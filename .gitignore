@@ -1,0 +1,8 @@
+# Ignore all bin directories
+**/bin/
+
+# Ignore log files
+*.log
+*.log.*
+generated/
+old_src/

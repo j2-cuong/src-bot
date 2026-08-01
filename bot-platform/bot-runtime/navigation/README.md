@@ -1,0 +1,3 @@
+# FT-03/04/05 navigation
+
+Current evidence: GS1 `FUN_0055BC00` (`0x800` obstacle), `FUN_0055C6B0`/`FUN_0055C820` (barrier), Client `FUN_00518370`/`FUN_00518320` (current walk/run serializer, hash `20A701...`). The planner owns immutable geometry and route choice; GS owns movement acceptance and authoritative position. The executor emits exactly the current 17-byte walk/run packet, enforces one pending command and a 5-frame-equivalent rate budget, and classifies blocked actor states separately from stuck. Missing region, invalid payload, stale generation, correction and no-progress paths fail closed. Live completion still requires captured current client/GS result fixtures.

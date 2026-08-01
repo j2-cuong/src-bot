@@ -1,0 +1,301 @@
+| STT | Nhóm | Tác phẩm | Phe | Bang hội | Username | Password | Tên nhân vật | Giới tính |
+| 001 | 01 | Xạ Điêu Tam Bộ Khúc | Chính diện | Thiên Minh | miribor | GioThu001! | QuáchTĩnh | Nam |
+| 002 | 01 | Xạ Điêu Tam Bộ Khúc | Chính diện | Thiên Minh | pilokel | MuaHa002! | HoàngDung | Nữ |
+| 003 | 01 | Xạ Điêu Tam Bộ Khúc | Chính diện | Thiên Minh | kelonex | KeoDau003! | DươngQuá | Nam |
+| 004 | 01 | Xạ Điêu Tam Bộ Khúc | Chính diện | Thiên Minh | navirim | BienNho004! | TiểuLongNữ | Nữ |
+| 005 | 01 | Xạ Điêu Tam Bộ Khúc | Chính diện | Thiên Minh | wenozen | NhoXanh005! | HồngThấtCông | Nam |
+| 006 | 01 | Xạ Điêu Tam Bộ Khúc | Chính diện | Thiên Minh | vemimir | BanhMi006! | ChuBáThông | Nam |
+| 007 | 02 | Xạ Điêu Tam Bộ Khúc | Phản diện | Hắc Minh | hirisol | LuaHong007! | ÂuDươngPhong | Nam |
+| 008 | 02 | Xạ Điêu Tam Bộ Khúc | Phản diện | Hắc Minh | rivaqin | MeVang008! | DươngKhang | Nam |
+| 009 | 02 | Xạ Điêu Tam Bộ Khúc | Phản diện | Hắc Minh | cavitav | SuaTuoi009! | CôngTônChỉ | Nam |
+| 010 | 02 | Xạ Điêu Tam Bộ Khúc | Phản diện | Hắc Minh | fenaros | SuongMai010! | LýMạcSầu | Nữ |
+| 011 | 02 | Xạ Điêu Tam Bộ Khúc | Phản diện | Hắc Minh | bemaval | TaoDo011! | CừuThiênNhận | Nam |
+| 012 | 02 | Xạ Điêu Tam Bộ Khúc | Phản diện | Hắc Minh | torator | NangMai012! | HoắcĐô | Nam |
+| 013 | 03 | Thiên Long Bát Bộ | Chính diện | Thiên Minh | qiralux | TrucXanh013! | TiêuPhong | Nam |
+| 014 | 03 | Thiên Long Bát Bộ | Chính diện | Thiên Minh | kelodak | CamNgot014! | ĐoànDự | Nam |
+| 015 | 03 | Thiên Long Bát Bộ | Chính diện | Thiên Minh | naviven | HoaSen015! | HưTrúc | Nam |
+| 016 | 03 | Thiên Long Bát Bộ | Chính diện | Thiên Minh | wenobor | ComNon016! | VươngNgữYên | Nữ |
+| 017 | 03 | Thiên Long Bát Bộ | Chính diện | Thiên Minh | vemikel | ChanhTuoi017! | AChâu | Nữ |
+| 018 | 03 | Thiên Long Bát Bộ | Chính diện | Thiên Minh | joranex | MayXanh018! | MộcUyểnThanh | Nữ |
+| 019 | 04 | Thiên Long Bát Bộ | Phản diện | Hắc Minh | sakorim | SaoDem019! | MộDungPhục | Nam |
+| 020 | 04 | Thiên Long Bát Bộ | Phản diện | Hắc Minh | galozen | DuaMat020! | ĐinhXuânThu | Nam |
+| 021 | 04 | Thiên Long Bát Bộ | Phản diện | Hắc Minh | lunomir | GioThu021! | CưuMaTrí | Nam |
+| 022 | 04 | Thiên Long Bát Bộ | Phản diện | Hắc Minh | bemasol | MuaHa022! | ĐoànDiênKhánh | Nam |
+| 023 | 04 | Thiên Long Bát Bộ | Phản diện | Hắc Minh | toraqin | KeoDau023! | KhangMẫn | Nữ |
+| 024 | 04 | Thiên Long Bát Bộ | Phản diện | Hắc Minh | qiratav | BienNho024! | DiệpNhịNương | Nữ |
+| 025 | 05 | Biên Thành Lãng Tử và Tiểu Lý Phi Đao | Chính diện | Thiên Minh | keloros | NhoXanh025! | PhóHồngTuyết | Nam |
+| 026 | 05 | Biên Thành Lãng Tử và Tiểu Lý Phi Đao | Chính diện | Thiên Minh | piloval | BanhMi026! | DiệpKhai | Nam |
+| 027 | 05 | Biên Thành Lãng Tử và Tiểu Lý Phi Đao | Chính diện | Thiên Minh | zavitor | LuaHong027! | ĐinhLinhLâm | Nữ |
+| 028 | 05 | Biên Thành Lãng Tử và Tiểu Lý Phi Đao | Chính diện | Thiên Minh | doralux | MeVang028! | LýTầmHoan | Nam |
+| 029 | 05 | Biên Thành Lãng Tử và Tiểu Lý Phi Đao | Chính diện | Thiên Minh | joradak | SuaTuoi029! | TônTiểuHồng | Nữ |
+| 030 | 05 | Biên Thành Lãng Tử và Tiểu Lý Phi Đao | Chính diện | Thiên Minh | sakoven | SuongMai030! | ThiếtTruyềnGiáp | Nam |
+| 031 | 06 | Biên Thành Lãng Tử và Tiểu Lý Phi Đao | Phản diện | Hắc Minh | galobor | TaoDo031! | MãKhôngQuần | Nam |
+| 032 | 06 | Biên Thành Lãng Tử và Tiểu Lý Phi Đao | Phản diện | Hắc Minh | lunokel | NangMai032! | ThượngQuanPhi | Nam |
+| 033 | 06 | Biên Thành Lãng Tử và Tiểu Lý Phi Đao | Phản diện | Hắc Minh | cavinex | TrucXanh033! | LongTiêuVân | Nam |
+| 034 | 06 | Biên Thành Lãng Tử và Tiểu Lý Phi Đao | Phản diện | Hắc Minh | fenarim | CamNgot034! | LâmTiênNhi | Nữ |
+| 035 | 06 | Biên Thành Lãng Tử và Tiểu Lý Phi Đao | Phản diện | Hắc Minh | yunozen | HoaSen035! | KinhVôMệnh | Nam |
+| 036 | 06 | Biên Thành Lãng Tử và Tiểu Lý Phi Đao | Phản diện | Hắc Minh | mirimir | ComNon036! | BáchHiểuSinh | Nam |
+| 037 | 07 | Đấu Phá Thương Khung | Chính diện | Thiên Minh | pilosol | ChanhTuoi037! | TiêuViêm | Nam |
+| 038 | 07 | Đấu Phá Thương Khung | Chính diện | Thiên Minh | zaviqin | MayXanh038! | DượcLão | Nam |
+| 039 | 07 | Đấu Phá Thương Khung | Chính diện | Thiên Minh | doratav | SaoDem039! | TiêuHuânNhi | Nữ |
+| 040 | 07 | Đấu Phá Thương Khung | Chính diện | Thiên Minh | joraros | DuaMat040! | MỹĐỗToa | Nữ |
+| 041 | 07 | Đấu Phá Thương Khung | Chính diện | Thiên Minh | vemival | GioThu041! | TiểuYTiên | Nữ |
+| 042 | 07 | Đấu Phá Thương Khung | Chính diện | Thiên Minh | hiritor | MuaHa042! | VânVận | Nữ |
+| 043 | 08 | Đấu Phá Thương Khung | Phản diện | Hắc Minh | rivalux | KeoDau043! | HồnThiênĐế | Nam |
+| 044 | 08 | Đấu Phá Thương Khung | Phản diện | Hắc Minh | cavidak | BienNho044! | HồnDiệtSinh | Nam |
+| 045 | 08 | Đấu Phá Thương Khung | Phản diện | Hắc Minh | fenaven | NhoXanh045! | VânSơn | Nam |
+| 046 | 08 | Đấu Phá Thương Khung | Phản diện | Hắc Minh | yunobor | BanhMi046! | MộCốtLãoNhân | Nam |
+| 047 | 08 | Đấu Phá Thương Khung | Phản diện | Hắc Minh | mirikel | LuaHong047! | HànPhong | Nam |
+| 048 | 08 | Đấu Phá Thương Khung | Phản diện | Hắc Minh | qiranex | MeVang048! | HồnNgọc | Nam |
+| 049 | 09 | Tuyệt Đại Song Kiêu | Chính diện | Thiên Minh | kelorim | SuaTuoi049! | TiểuNgưNhi | Nam |
+| 050 | 09 | Tuyệt Đại Song Kiêu | Chính diện | Thiên Minh | navizen | SuongMai050! | HoaVôKhuyết | Nam |
+| 051 | 09 | Tuyệt Đại Song Kiêu | Chính diện | Thiên Minh | wenomir | TaoDo051! | ThiếtTâmLan | Nữ |
+| 052 | 09 | Tuyệt Đại Song Kiêu | Chính diện | Thiên Minh | vemisol | NangMai052! | TôAnh | Nữ |
+| 053 | 09 | Tuyệt Đại Song Kiêu | Chính diện | Thiên Minh | hiriqin | TrucXanh053! | TrươngTinh | Nữ |
+| 054 | 09 | Tuyệt Đại Song Kiêu | Chính diện | Thiên Minh | rivatav | CamNgot054! | YếnNamThiên | Nam |
+| 055 | 10 | Tuyệt Đại Song Kiêu | Phản diện | Hắc Minh | caviros | HoaSen055! | YêuNguyệt | Nữ |
+| 056 | 10 | Tuyệt Đại Song Kiêu | Phản diện | Hắc Minh | lunoval | ComNon056! | GiangBiệtHạc | Nam |
+| 057 | 10 | Tuyệt Đại Song Kiêu | Phản diện | Hắc Minh | bemator | ChanhTuoi057! | GiangNgọcLang | Nam |
+| 058 | 10 | Tuyệt Đại Song Kiêu | Phản diện | Hắc Minh | toralux | MayXanh058! | NgụyVôNha | Nam |
+| 059 | 10 | Tuyệt Đại Song Kiêu | Phản diện | Hắc Minh | qiradak | SaoDem059! | BạchKhaiTâm | Nam |
+| 060 | 10 | Tuyệt Đại Song Kiêu | Phản diện | Hắc Minh | keloven | DuaMat060! | TiêuMễMễ | Nữ |
+| 061 | 11 | Tru Tiên | Chính diện | Thiên Minh | navibor | GioThu061! | TrươngTiểuPhàm | Nam |
+| 062 | 11 | Tru Tiên | Chính diện | Thiên Minh | wenokel | MuaHa062! | LụcTuyếtKỳ | Nữ |
+| 063 | 11 | Tru Tiên | Chính diện | Thiên Minh | doranex | KeoDau063! | BíchDao | Nữ |
+| 064 | 11 | Tru Tiên | Chính diện | Thiên Minh | jorarim | BienNho064! | ĐiềnBấtDịch | Nam |
+| 065 | 11 | Tru Tiên | Chính diện | Thiên Minh | sakozen | NhoXanh065! | LâmKinhVũ | Nam |
+| 066 | 11 | Tru Tiên | Chính diện | Thiên Minh | galomir | BanhMi066! | TăngThưThư | Nam |
+| 067 | 12 | Tru Tiên | Phản diện | Hắc Minh | lunosol | LuaHong067! | ThúThần | Nam |
+| 068 | 12 | Tru Tiên | Phản diện | Hắc Minh | bemaqin | MeVang068! | QuỷVương | Nam |
+| 069 | 12 | Tru Tiên | Phản diện | Hắc Minh | toratav | SuaTuoi069! | ĐộcThần | Nam |
+| 070 | 12 | Tru Tiên | Phản diện | Hắc Minh | qiraros | SuongMai070! | ThươngTùng | Nam |
+| 071 | 12 | Tru Tiên | Phản diện | Hắc Minh | mirival | TaoDo071! | NgọcDươngTử | Nam |
+| 072 | 12 | Tru Tiên | Phản diện | Hắc Minh | pilotor | NangMai072! | TamDiệuTiênTử | Nữ |
+| 073 | 13 | Đấu La Đại Lục | Chính diện | Thiên Minh | zavilux | TrucXanh073! | ĐườngTam | Nam |
+| 074 | 13 | Đấu La Đại Lục | Chính diện | Thiên Minh | doradak | CamNgot074! | ĐáiMộcBạch | Nam |
+| 075 | 13 | Đấu La Đại Lục | Chính diện | Thiên Minh | joraven | HoaSen075! | TiểuVũ | Nữ |
+| 076 | 13 | Đấu La Đại Lục | Chính diện | Thiên Minh | sakobor | ComNon076! | ChuTrúcThanh | Nữ |
+| 077 | 13 | Đấu La Đại Lục | Chính diện | Thiên Minh | galokel | ChanhTuoi077! | MãHồngTuấn | Nam |
+| 078 | 13 | Đấu La Đại Lục | Chính diện | Thiên Minh | rivanex | MayXanh078! | NinhVinhVinh | Nữ |
+| 079 | 14 | Đấu La Đại Lục | Phản diện | Hắc Minh | cavirim | SaoDem079! | BỉBỉĐông | Nữ |
+| 080 | 14 | Đấu La Đại Lục | Phản diện | Hắc Minh | fenazen | DuaMat080! | ThiênNhậnTuyết | Nữ |
+| 081 | 14 | Đấu La Đại Lục | Phản diện | Hắc Minh | yunomir | GioThu081! | ThiênĐạoLưu | Nam |
+| 082 | 14 | Đấu La Đại Lục | Phản diện | Hắc Minh | mirisol | MuaHa082! | CúcĐấuLa | Nam |
+| 083 | 14 | Đấu La Đại Lục | Phản diện | Hắc Minh | piloqin | KeoDau083! | QuỷĐấuLa | Nam |
+| 084 | 14 | Đấu La Đại Lục | Phản diện | Hắc Minh | zavitav | BienNho084! | ThiênTầmTật | Nam |
+| 085 | 15 | Tiên Nghịch | Chính diện | Thiên Minh | doraros | NhoXanh085! | VươngLâm | Nam |
+| 086 | 15 | Tiên Nghịch | Chính diện | Thiên Minh | wenoval | BanhMi086! | LýMộUyển | Nữ |
+| 087 | 15 | Tiên Nghịch | Chính diện | Thiên Minh | vemitor | LuaHong087! | TưĐồNam | Nam |
+| 088 | 15 | Tiên Nghịch | Chính diện | Thiên Minh | hirilux | MeVang088! | VươngBình | Nam |
+| 089 | 15 | Tiên Nghịch | Chính diện | Thiên Minh | rivadak | SuaTuoi089! | MộcBăngMi | Nữ |
+| 090 | 15 | Tiên Nghịch | Chính diện | Thiên Minh | caviven | SuongMai090! | LýThiếnMai | Nữ |
+| 091 | 16 | Tiên Nghịch | Phản diện | Hắc Minh | fenabor | TaoDo091! | ĐằngHóaNguyên | Nam |
+| 092 | 16 | Tiên Nghịch | Phản diện | Hắc Minh | yunokel | NangMai092! | ThiênVậnTử | Nam |
+| 093 | 16 | Tiên Nghịch | Phản diện | Hắc Minh | toranex | TrucXanh093! | ThácSâm | Nam |
+| 094 | 16 | Tiên Nghịch | Phản diện | Hắc Minh | qirarim | CamNgot094! | ThủyĐạoTử | Nam |
+| 095 | 16 | Tiên Nghịch | Phản diện | Hắc Minh | kelozen | HoaSen095! | DiệuÂmĐạoTôn | Nam |
+| 096 | 16 | Tiên Nghịch | Phản diện | Hắc Minh | navimir | ComNon096! | ThấtThảiĐạoNhân | Nam |
+| 097 | 17 | Ma Đạo Tổ Sư | Chính diện | Thiên Minh | wenosol | ChanhTuoi097! | NgụyVôTiện | Nam |
+| 098 | 17 | Ma Đạo Tổ Sư | Chính diện | Thiên Minh | vemiqin | MayXanh098! | LamVongCơ | Nam |
+| 099 | 17 | Ma Đạo Tổ Sư | Chính diện | Thiên Minh | hiritav | SaoDem099! | GiangTrừng | Nam |
+| 100 | 17 | Ma Đạo Tổ Sư | Chính diện | Thiên Minh | rivaros | DuaMat100! | ÔnNinh | Nam |
+| 101 | 17 | Ma Đạo Tổ Sư | Chính diện | Thiên Minh | galoval | GioThu101! | KimLăng | Nam |
+| 102 | 17 | Ma Đạo Tổ Sư | Chính diện | Thiên Minh | lunotor | MuaHa102! | ÔnTình | Nữ |
+| 103 | 18 | Ma Đạo Tổ Sư | Phản diện | Hắc Minh | bemalux | KeoDau103! | KimQuangDao | Nam |
+| 104 | 18 | Ma Đạo Tổ Sư | Phản diện | Hắc Minh | toradak | BienNho104! | ÔnNhượcHàn | Nam |
+| 105 | 18 | Ma Đạo Tổ Sư | Phản diện | Hắc Minh | qiraven | NhoXanh105! | ÔnTriều | Nam |
+| 106 | 18 | Ma Đạo Tổ Sư | Phản diện | Hắc Minh | kelobor | BanhMi106! | TiếtDương | Nam |
+| 107 | 18 | Ma Đạo Tổ Sư | Phản diện | Hắc Minh | navikel | LuaHong107! | KimTửHuân | Nam |
+| 108 | 18 | Ma Đạo Tổ Sư | Phản diện | Hắc Minh | zavinex | MeVang108! | VươngLinhKiều | Nữ |
+| 109 | 19 | Dragon Ball | Chính diện | Thiên Minh | dorarim | SuaTuoi109! | SonGoku | Nam |
+| 110 | 19 | Dragon Ball | Chính diện | Thiên Minh | jorazen | SuongMai110! | Vegeta | Nam |
+| 111 | 19 | Dragon Ball | Chính diện | Thiên Minh | sakomir | TaoDo111! | Krillin | Nam |
+| 112 | 19 | Dragon Ball | Chính diện | Thiên Minh | galosol | NangMai112! | Trunks | Nam |
+| 113 | 19 | Dragon Ball | Chính diện | Thiên Minh | lunoqin | TrucXanh113! | Piccolo | Nam |
+| 114 | 19 | Dragon Ball | Chính diện | Thiên Minh | bematav | CamNgot114! | Bulma | Nữ |
+| 115 | 20 | Dragon Ball | Phản diện | Hắc Minh | toraros | HoaSen115! | Frieza | Nam |
+| 116 | 20 | Dragon Ball | Phản diện | Hắc Minh | yunoval | ComNon116! | Raditz | Nam |
+| 117 | 20 | Dragon Ball | Phản diện | Hắc Minh | miritor | ChanhTuoi117! | Nappa | Nam |
+| 118 | 20 | Dragon Ball | Phản diện | Hắc Minh | pilolux | MayXanh118! | GokuBlack | Nam |
+| 119 | 20 | Dragon Ball | Phản diện | Hắc Minh | zavidak | SaoDem119! | Zamasu | Nam |
+| 120 | 20 | Dragon Ball | Phản diện | Hắc Minh | doraven | DuaMat120! | Dabura | Nam |
+| 121 | 21 | One Piece | Chính diện | Thiên Minh | jorabor | GioThu121! | MonkeyDLuffy | Nam |
+| 122 | 21 | One Piece | Chính diện | Thiên Minh | sakokel | MuaHa122! | RoronoaZoro | Nam |
+| 123 | 21 | One Piece | Chính diện | Thiên Minh | hirinex | KeoDau123! | Sanji | Nam |
+| 124 | 21 | One Piece | Chính diện | Thiên Minh | rivarim | BienNho124! | Usopp | Nam |
+| 125 | 21 | One Piece | Chính diện | Thiên Minh | cavizen | NhoXanh125! | Franky | Nam |
+| 126 | 21 | One Piece | Chính diện | Thiên Minh | fenamir | BanhMi126! | NicoRobin | Nữ |
+| 127 | 22 | One Piece | Phản diện | Hắc Minh | yunosol | LuaHong127! | Kaido | Nam |
+| 128 | 22 | One Piece | Phản diện | Hắc Minh | miriqin | MeVang128! | BigMom | Nữ |
+| 129 | 22 | One Piece | Phản diện | Hắc Minh | pilotav | SuaTuoi129! | Akainu | Nam |
+| 130 | 22 | One Piece | Phản diện | Hắc Minh | zaviros | SuongMai130! | Blackbeard | Nam |
+| 131 | 22 | One Piece | Phản diện | Hắc Minh | navival | TaoDo131! | Doflamingo | Nam |
+| 132 | 22 | One Piece | Phản diện | Hắc Minh | wenotor | NangMai132! | RobLucci | Nam |
+| 133 | 23 | Naruto | Chính diện | Thiên Minh | vemilux | TrucXanh133! | Naruto | Nam |
+| 134 | 23 | Naruto | Chính diện | Thiên Minh | hiridak | CamNgot134! | Sasuke | Nam |
+| 135 | 23 | Naruto | Chính diện | Thiên Minh | rivaven | HoaSen135! | Sakura | Nữ |
+| 136 | 23 | Naruto | Chính diện | Thiên Minh | cavibor | ComNon136! | Kakashi | Nam |
+| 137 | 23 | Naruto | Chính diện | Thiên Minh | fenakel | ChanhTuoi137! | Hinata | Nữ |
+| 138 | 23 | Naruto | Chính diện | Thiên Minh | bemanex | MayXanh138! | Shikamaru | Nam |
+| 139 | 24 | Naruto | Phản diện | Hắc Minh | torarim | SaoDem139! | Madara | Nam |
+| 140 | 24 | Naruto | Phản diện | Hắc Minh | qirazen | DuaMat140! | Obito | Nam |
+| 141 | 24 | Naruto | Phản diện | Hắc Minh | kelomir | GioThu141! | Kaguya | Nữ |
+| 142 | 24 | Naruto | Phản diện | Hắc Minh | navisol | MuaHa142! | Orochimaru | Nam |
+| 143 | 24 | Naruto | Phản diện | Hắc Minh | wenoqin | KeoDau143! | Kabuto | Nam |
+| 144 | 24 | Naruto | Phản diện | Hắc Minh | vemitav | BienNho144! | Danzo | Nam |
+| 145 | 25 | Bleach | Chính diện | Thiên Minh | hiriros | NhoXanh145! | IchigoKurosaki | Nam |
+| 146 | 25 | Bleach | Chính diện | Thiên Minh | sakoval | BanhMi146! | UraharaKisuke | Nam |
+| 147 | 25 | Bleach | Chính diện | Thiên Minh | galotor | LuaHong147! | ZarakiKenpachi | Nam |
+| 148 | 25 | Bleach | Chính diện | Thiên Minh | lunolux | MeVang148! | KuchikiByakuya | Nam |
+| 149 | 25 | Bleach | Chính diện | Thiên Minh | bemadak | SuaTuoi149! | AbaraiRenji | Nam |
+| 150 | 25 | Bleach | Chính diện | Thiên Minh | toraven | SuongMai150! | YoruichiShihoin | Nữ |
+| 151 | 26 | Bleach | Phản diện | Hắc Minh | qirabor | TaoDo151! | AizenSousuke | Nam |
+| 152 | 26 | Bleach | Phản diện | Hắc Minh | kelokel | NangMai152! | Yhwach | Nam |
+| 153 | 26 | Bleach | Phản diện | Hắc Minh | pilonex | TrucXanh153! | UlquiorraCifer | Nam |
+| 154 | 26 | Bleach | Phản diện | Hắc Minh | zavirim | CamNgot154! | Grimmjow | Nam |
+| 155 | 26 | Bleach | Phản diện | Hắc Minh | dorazen | HoaSen155! | Baraggan | Nam |
+| 156 | 26 | Bleach | Phản diện | Hắc Minh | joramir | ComNon156! | Bambietta | Nữ |
+| 157 | 27 | Thanh Gươm Diệt Quỷ | Chính diện | Thiên Minh | sakosol | ChanhTuoi157! | TanjiroKamado | Nam |
+| 158 | 27 | Thanh Gươm Diệt Quỷ | Chính diện | Thiên Minh | galoqin | MayXanh158! | NezukoKamado | Nữ |
+| 159 | 27 | Thanh Gươm Diệt Quỷ | Chính diện | Thiên Minh | lunotav | SaoDem159! | ZenitsuAgatsuma | Nam |
+| 160 | 27 | Thanh Gươm Diệt Quỷ | Chính diện | Thiên Minh | bemaros | DuaMat160! | Inosuke | Nam |
+| 161 | 27 | Thanh Gươm Diệt Quỷ | Chính diện | Thiên Minh | fenaval | GioThu161! | GiyuTomioka | Nam |
+| 162 | 27 | Thanh Gươm Diệt Quỷ | Chính diện | Thiên Minh | yunotor | MuaHa162! | KyojuroRengoku | Nam |
+| 163 | 28 | Thanh Gươm Diệt Quỷ | Phản diện | Hắc Minh | mirilux | KeoDau163! | MuzanKibutsuji | Nam |
+| 164 | 28 | Thanh Gươm Diệt Quỷ | Phản diện | Hắc Minh | pilodak | BienNho164! | Kokushibo | Nam |
+| 165 | 28 | Thanh Gươm Diệt Quỷ | Phản diện | Hắc Minh | zaviven | NhoXanh165! | Akaza | Nam |
+| 166 | 28 | Thanh Gươm Diệt Quỷ | Phản diện | Hắc Minh | dorabor | BanhMi166! | Hantengu | Nam |
+| 167 | 28 | Thanh Gươm Diệt Quỷ | Phản diện | Hắc Minh | jorakel | LuaHong167! | Gyokko | Nam |
+| 168 | 28 | Thanh Gươm Diệt Quỷ | Phản diện | Hắc Minh | veminex | MeVang168! | Nakime | Nữ |
+| 169 | 29 | Thần Thoại Trung Hoa | Chính diện | Thiên Minh | hiririm | SuaTuoi169! | HậuNghệ | Nam |
+| 170 | 29 | Thần Thoại Trung Hoa | Chính diện | Thiên Minh | rivazen | SuongMai170! | HằngNga | Nữ |
+| 171 | 29 | Thần Thoại Trung Hoa | Chính diện | Thiên Minh | cavimir | TaoDo171! | ThầnNông | Nam |
+| 172 | 29 | Thần Thoại Trung Hoa | Chính diện | Thiên Minh | fenasol | NangMai172! | PhụcHy | Nam |
+| 173 | 29 | Thần Thoại Trung Hoa | Chính diện | Thiên Minh | yunoqin | TrucXanh173! | HoàngĐế | Nam |
+| 174 | 29 | Thần Thoại Trung Hoa | Chính diện | Thiên Minh | miritav | CamNgot174! | TinhVệ | Nữ |
+| 175 | 30 | Thần Thoại Trung Hoa | Phản diện | Hắc Minh | piloros | HoaSen175! | XiVưu | Nam |
+| 176 | 30 | Thần Thoại Trung Hoa | Phản diện | Hắc Minh | keloval | ComNon176! | ĐátKỷ | Nữ |
+| 177 | 30 | Thần Thoại Trung Hoa | Phản diện | Hắc Minh | navitor | ChanhTuoi177! | TươngLiễu | Nam |
+| 178 | 30 | Thần Thoại Trung Hoa | Phản diện | Hắc Minh | wenolux | MayXanh178! | CộngCông | Nam |
+| 179 | 30 | Thần Thoại Trung Hoa | Phản diện | Hắc Minh | vemidak | SaoDem179! | VôChiKỳ | Nam |
+| 180 | 30 | Thần Thoại Trung Hoa | Phản diện | Hắc Minh | hiriven | DuaMat180! | ThânCôngBáo | Nam |
+| 181 | 31 | Trạch Thiên Ký | Chính diện | Thiên Minh | rivabor | GioThu181! | TrầnTrườngSinh | Nam |
+| 182 | 31 | Trạch Thiên Ký | Chính diện | Thiên Minh | cavikel | MuaHa182! | TừHữuDung | Nữ |
+| 183 | 31 | Trạch Thiên Ký | Chính diện | Thiên Minh | lunonex | KeoDau183! | LạcLạc | Nữ |
+| 184 | 31 | Trạch Thiên Ký | Chính diện | Thiên Minh | bemarim | BienNho184! | ĐườngThậpLục | Nam |
+| 185 | 31 | Trạch Thiên Ký | Chính diện | Thiên Minh | torazen | NhoXanh185! | ChiếtTụ | Nam |
+| 186 | 31 | Trạch Thiên Ký | Chính diện | Thiên Minh | qiramir | BanhMi186! | DưNhân | Nam |
+| 187 | 32 | Trạch Thiên Ký | Phản diện | Hắc Minh | kelosol | LuaHong187! | KếĐạoNhân | Nam |
+| 188 | 32 | Trạch Thiên Ký | Phản diện | Hắc Minh | naviqin | MeVang188! | NamKhách | Nữ |
+| 189 | 32 | Trạch Thiên Ký | Phản diện | Hắc Minh | wenotav | SuaTuoi189! | MaQuân | Nam |
+| 190 | 32 | Trạch Thiên Ký | Phản diện | Hắc Minh | vemiros | SuongMai190! | ChâuThông | Nam |
+| 191 | 32 | Trạch Thiên Ký | Phản diện | Hắc Minh | joraval | TaoDo191! | ChuLạc | Nam |
+| 192 | 32 | Trạch Thiên Ký | Phản diện | Hắc Minh | sakotor | NangMai192! | VôCùngBích | Nữ |
+| 193 | 33 | Tây Du Ký | Chính diện | Thiên Minh | galolux | TrucXanh193! | TônNgộKhông | Nam |
+| 194 | 33 | Tây Du Ký | Chính diện | Thiên Minh | lunodak | CamNgot194! | ĐườngTamTạng | Nam |
+| 195 | 33 | Tây Du Ký | Chính diện | Thiên Minh | bemaven | HoaSen195! | TrưBátGiới | Nam |
+| 196 | 33 | Tây Du Ký | Chính diện | Thiên Minh | torabor | ComNon196! | SaNgộTĩnh | Nam |
+| 197 | 33 | Tây Du Ký | Chính diện | Thiên Minh | qirakel | ChanhTuoi197! | QuanÂmBồTát | Nữ |
+| 198 | 33 | Tây Du Ký | Chính diện | Thiên Minh | mirinex | MayXanh198! | BạchLongMã | Nam |
+| 199 | 34 | Tây Du Ký | Phản diện | Hắc Minh | pilorim | SaoDem199! | NgưuMaVương | Nam |
+| 200 | 34 | Tây Du Ký | Phản diện | Hắc Minh | zavizen | DuaMat200! | BạchCốtTinh | Nữ |
+| 201 | 34 | Tây Du Ký | Phản diện | Hắc Minh | doramir | GioThu201! | LaSátNữ | Nữ |
+| 202 | 34 | Tây Du Ký | Phản diện | Hắc Minh | jorasol | MuaHa202! | HồngHàiNhi | Nam |
+| 203 | 34 | Tây Du Ký | Phản diện | Hắc Minh | sakoqin | KeoDau203! | LụcNhĩMỹHầu | Nam |
+| 204 | 34 | Tây Du Ký | Phản diện | Hắc Minh | galotav | BienNho204! | KimGiácĐạiVương | Nam |
+| 205 | 35 | Tam Quốc Diễn Nghĩa | Chính diện | Thiên Minh | lunoros | NhoXanh205! | GiaCátLượng | Nam |
+| 206 | 35 | Tam Quốc Diễn Nghĩa | Chính diện | Thiên Minh | cavival | BanhMi206! | LưuBị | Nam |
+| 207 | 35 | Tam Quốc Diễn Nghĩa | Chính diện | Thiên Minh | fenator | LuaHong207! | QuanVũ | Nam |
+| 208 | 35 | Tam Quốc Diễn Nghĩa | Chính diện | Thiên Minh | yunolux | MeVang208! | TrươngPhi | Nam |
+| 209 | 35 | Tam Quốc Diễn Nghĩa | Chính diện | Thiên Minh | miridak | SuaTuoi209! | TriệuVân | Nam |
+| 210 | 35 | Tam Quốc Diễn Nghĩa | Chính diện | Thiên Minh | piloven | SuongMai210! | HoàngNguyệtAnh | Nữ |
+| 211 | 36 | Tam Quốc Diễn Nghĩa | Phản diện | Hắc Minh | zavibor | TaoDo211! | TàoTháo | Nam |
+| 212 | 36 | Tam Quốc Diễn Nghĩa | Phản diện | Hắc Minh | dorakel | NangMai212! | TưMãÝ | Nam |
+| 213 | 36 | Tam Quốc Diễn Nghĩa | Phản diện | Hắc Minh | wenonex | TrucXanh213! | ĐổngTrác | Nam |
+| 214 | 36 | Tam Quốc Diễn Nghĩa | Phản diện | Hắc Minh | vemirim | CamNgot214! | ViênThiệu | Nam |
+| 215 | 36 | Tam Quốc Diễn Nghĩa | Phản diện | Hắc Minh | hirizen | HoaSen215! | TônQuyền | Nam |
+| 216 | 36 | Tam Quốc Diễn Nghĩa | Phản diện | Hắc Minh | rivamir | ComNon216! | ChuDu | Nam |
+| 217 | 37 | Thế Giới Hoàn Mỹ | Chính diện | Thiên Minh | cavisol | ChanhTuoi217! | ThạchHạo | Nam |
+| 218 | 37 | Thế Giới Hoàn Mỹ | Chính diện | Thiên Minh | fenaqin | MayXanh218! | LiễuThần | Nữ |
+| 219 | 37 | Thế Giới Hoàn Mỹ | Chính diện | Thiên Minh | yunotav | SaoDem219! | HỏaLinhNhi | Nữ |
+| 220 | 37 | Thế Giới Hoàn Mỹ | Chính diện | Thiên Minh | miriros | DuaMat220! | VânHi | Nữ |
+| 221 | 37 | Thế Giới Hoàn Mỹ | Chính diện | Thiên Minh | qiraval | GioThu221! | ThanhY | Nữ |
+| 222 | 37 | Thế Giới Hoàn Mỹ | Chính diện | Thiên Minh | kelotor | MuaHa222! | TàoVũSinh | Nam |
+| 223 | 38 | Thế Giới Hoàn Mỹ | Phản diện | Hắc Minh | navilux | KeoDau223! | AnLan | Nam |
+| 224 | 38 | Thế Giới Hoàn Mỹ | Phản diện | Hắc Minh | wenodak | BienNho224! | HạcVôSong | Nam |
+| 225 | 38 | Thế Giới Hoàn Mỹ | Phản diện | Hắc Minh | vemiven | NhoXanh225! | ThươngĐế | Nam |
+| 226 | 38 | Thế Giới Hoàn Mỹ | Phản diện | Hắc Minh | hiribor | BanhMi226! | HồngĐế | Nam |
+| 227 | 38 | Thế Giới Hoàn Mỹ | Phản diện | Hắc Minh | rivakel | LuaHong227! | ThiHàiTiênĐế | Nam |
+| 228 | 38 | Thế Giới Hoàn Mỹ | Phản diện | Hắc Minh | galonex | MeVang228! | DiệtThếLãoNhân | Nam |
+| 229 | 39 | Già Thiên | Chính diện | Thiên Minh | lunorim | SuaTuoi229! | DiệpPhàm | Nam |
+| 230 | 39 | Già Thiên | Chính diện | Thiên Minh | bemazen | SuongMai230! | CơTửNguyệt | Nữ |
+| 231 | 39 | Già Thiên | Chính diện | Thiên Minh | toramir | TaoDo231! | BàngBác | Nam |
+| 232 | 39 | Già Thiên | Chính diện | Thiên Minh | qirasol | NangMai232! | HắcHoàng | Nam |
+| 233 | 39 | Già Thiên | Chính diện | Thiên Minh | keloqin | TrucXanh233! | ĐoạnĐức | Nam |
+| 234 | 39 | Già Thiên | Chính diện | Thiên Minh | navitav | CamNgot234! | NgoanNhânĐế | Nữ |
+| 235 | 40 | Già Thiên | Phản diện | Hắc Minh | wenoros | HoaSen235! | BấtTửThiênHoàng | Nam |
+| 236 | 40 | Già Thiên | Phản diện | Hắc Minh | doraval | ComNon236! | BấtTửThiênHậu | Nữ |
+| 237 | 40 | Già Thiên | Phản diện | Hắc Minh | jorator | ChanhTuoi237! | ĐếTôn | Nam |
+| 238 | 40 | Già Thiên | Phản diện | Hắc Minh | sakolux | MayXanh238! | ThạchHoàng | Nam |
+| 239 | 40 | Già Thiên | Phản diện | Hắc Minh | galodak | SaoDem239! | LuânHồiChiChủ | Nam |
+| 240 | 40 | Già Thiên | Phản diện | Hắc Minh | lunoven | DuaMat240! | TiêuDaoThiênTôn | Nam |
+| 241 | 41 | Genshin Impact | Chính diện | Thiên Minh | bemabor | GioThu241! | Neuvillette | Nam |
+| 242 | 41 | Genshin Impact | Chính diện | Thiên Minh | torakel | MuaHa242! | RaidenShogun | Nữ |
+| 243 | 41 | Genshin Impact | Chính diện | Thiên Minh | yunonex | KeoDau243! | Zhongli | Nam |
+| 244 | 41 | Genshin Impact | Chính diện | Thiên Minh | miririm | BienNho244! | Furina | Nữ |
+| 245 | 41 | Genshin Impact | Chính diện | Thiên Minh | pilozen | NhoXanh245! | Nahida | Nữ |
+| 246 | 41 | Genshin Impact | Chính diện | Thiên Minh | zavimir | BanhMi246! | Aether | Nam |
+| 247 | 42 | Genshin Impact | Phản diện | Hắc Minh | dorasol | LuaHong247! | Pierro | Nam |
+| 248 | 42 | Genshin Impact | Phản diện | Hắc Minh | joraqin | MeVang248! | Dottore | Nam |
+| 249 | 42 | Genshin Impact | Phản diện | Hắc Minh | sakotav | SuaTuoi249! | Arlecchino | Nữ |
+| 250 | 42 | Genshin Impact | Phản diện | Hắc Minh | galoros | SuongMai250! | Signora | Nữ |
+| 251 | 42 | Genshin Impact | Phản diện | Hắc Minh | rivaval | TaoDo251! | Scaramouche | Nam |
+| 252 | 42 | Genshin Impact | Phản diện | Hắc Minh | cavitor | NangMai252! | Tartaglia | Nam |
+| 253 | 43 | Mortal Kombat | Chính diện | Thiên Minh | fenalux | TrucXanh253! | LiuKang | Nam |
+| 254 | 43 | Mortal Kombat | Chính diện | Thiên Minh | yunodak | CamNgot254! | Raiden | Nam |
+| 255 | 43 | Mortal Kombat | Chính diện | Thiên Minh | miriven | HoaSen255! | SubZero | Nam |
+| 256 | 43 | Mortal Kombat | Chính diện | Thiên Minh | pilobor | ComNon256! | Scorpion | Nam |
+| 257 | 43 | Mortal Kombat | Chính diện | Thiên Minh | zavikel | ChanhTuoi257! | Kitana | Nữ |
+| 258 | 43 | Mortal Kombat | Chính diện | Thiên Minh | navinex | MayXanh258! | SonyaBlade | Nữ |
+| 259 | 44 | Mortal Kombat | Phản diện | Hắc Minh | wenorim | SaoDem259! | ShaoKahn | Nam |
+| 260 | 44 | Mortal Kombat | Phản diện | Hắc Minh | vemizen | DuaMat260! | ShangTsung | Nam |
+| 261 | 44 | Mortal Kombat | Phản diện | Hắc Minh | hirimir | GioThu261! | QuanChi | Nam |
+| 262 | 44 | Mortal Kombat | Phản diện | Hắc Minh | rivasol | MuaHa262! | Kronika | Nữ |
+| 263 | 44 | Mortal Kombat | Phản diện | Hắc Minh | caviqin | KeoDau263! | Shinnok | Nam |
+| 264 | 44 | Mortal Kombat | Phản diện | Hắc Minh | fenatav | BienNho264! | Onaga | Nam |
+| 265 | 45 | Solo Leveling | Chính diện | Thiên Minh | yunoros | NhoXanh265! | SungJinwoo | Nam |
+| 266 | 45 | Solo Leveling | Chính diện | Thiên Minh | toraval | BanhMi266! | ChaHaein | Nữ |
+| 267 | 45 | Solo Leveling | Chính diện | Thiên Minh | qirator | LuaHong267! | ThomasAndre | Nam |
+| 268 | 45 | Solo Leveling | Chính diện | Thiên Minh | kelolux | MeVang268! | LiuZhigang | Nam |
+| 269 | 45 | Solo Leveling | Chính diện | Thiên Minh | navidak | SuaTuoi269! | BaekYoonho | Nam |
+| 270 | 45 | Solo Leveling | Chính diện | Thiên Minh | wenoven | SuongMai270! | ChoiJongin | Nam |
+| 271 | 46 | Solo Leveling | Phản diện | Hắc Minh | vemibor | TaoDo271! | Antares | Nam |
+| 272 | 46 | Solo Leveling | Phản diện | Hắc Minh | hirikel | NangMai272! | Baran | Nam |
+| 273 | 46 | Solo Leveling | Phản diện | Hắc Minh | sakonex | TrucXanh273! | Rakan | Nam |
+| 274 | 46 | Solo Leveling | Phản diện | Hắc Minh | galorim | CamNgot274! | Sillad | Nam |
+| 275 | 46 | Solo Leveling | Phản diện | Hắc Minh | lunozen | HoaSen275! | Querehsha | Nữ |
+| 276 | 46 | Solo Leveling | Phản diện | Hắc Minh | bemamir | ComNon276! | Tarnak | Nam |
+| 277 | 47 | Fate Stay Night | Chính diện | Thiên Minh | torasol | ChanhTuoi277! | ShirouEmiya | Nam |
+| 278 | 47 | Fate Stay Night | Chính diện | Thiên Minh | qiraqin | MayXanh278! | Saber | Nữ |
+| 279 | 47 | Fate Stay Night | Chính diện | Thiên Minh | kelotav | SaoDem279! | RinTohsaka | Nữ |
+| 280 | 47 | Fate Stay Night | Chính diện | Thiên Minh | naviros | DuaMat280! | Archer | Nam |
+| 281 | 47 | Fate Stay Night | Chính diện | Thiên Minh | zavival | GioThu281! | Lancer | Nam |
+| 282 | 47 | Fate Stay Night | Chính diện | Thiên Minh | dorator | MuaHa282! | Rider | Nữ |
+| 283 | 48 | Fate Stay Night | Phản diện | Hắc Minh | joralux | KeoDau283! | Gilgamesh | Nam |
+| 284 | 48 | Fate Stay Night | Phản diện | Hắc Minh | sakodak | BienNho284! | KireiKotomine | Nam |
+| 285 | 48 | Fate Stay Night | Phản diện | Hắc Minh | galoven | NhoXanh285! | ZoukenMatou | Nam |
+| 286 | 48 | Fate Stay Night | Phản diện | Hắc Minh | lunobor | BanhMi286! | DarkSakura | Nữ |
+| 287 | 48 | Fate Stay Night | Phản diện | Hắc Minh | bemakel | LuaHong287! | Medea | Nữ |
+| 288 | 48 | Fate Stay Night | Phản diện | Hắc Minh | fenanex | MeVang288! | TrueAssassin | Nam |
+| 289 | 49 | God of War | Chính diện | Thiên Minh | yunorim | SuaTuoi289! | Kratos | Nam |
+| 290 | 49 | God of War | Chính diện | Thiên Minh | mirizen | SuongMai290! | Atreus | Nam |
+| 291 | 49 | God of War | Chính diện | Thiên Minh | pilomir | TaoDo291! | Freya | Nữ |
+| 292 | 49 | God of War | Chính diện | Thiên Minh | zavisol | NangMai292! | Mimir | Nam |
+| 293 | 49 | God of War | Chính diện | Thiên Minh | doraqin | TrucXanh293! | Sindri | Nam |
+| 294 | 49 | God of War | Chính diện | Thiên Minh | joratav | CamNgot294! | Angrboda | Nữ |
+| 295 | 50 | God of War | Phản diện | Hắc Minh | sakoros | HoaSen295! | AllfatherOdin | Nam |
+| 296 | 50 | God of War | Phản diện | Hắc Minh | hirival | ComNon296! | ThorOdinson | Nam |
+| 297 | 50 | God of War | Phản diện | Hắc Minh | rivator | ChanhTuoi297! | Heimdall | Nam |
+| 298 | 50 | God of War | Phản diện | Hắc Minh | cavilux | MayXanh298! | Baldur | Nam |
+| 299 | 50 | God of War | Phản diện | Hắc Minh | fenadak | SaoDem299! | GodOfWarAres | Nam |
+| 300 | 50 | God of War | Phản diện | Hắc Minh | yunoven | DuaMat300! | KingZeus | Nam |
