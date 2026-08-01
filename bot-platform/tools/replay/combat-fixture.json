@@ -1,1 +1,0 @@
-{"profile":["slash"],"snapshot":{"Tick":10,"SelfCamp":1,"HP":100,"MaxHP":100,"MP":20,"Target":{"ID":"enemy","Camp":2,"Distance":10,"Alive":true,"Generation":1},"Learned":{"slash":{"ID":"slash","Level":1,"Range":30,"Cost":5,"Cooldown":2,"ReadyAt":9,"Tags":{}}},"Restrictions":{},"Allies":[]}}

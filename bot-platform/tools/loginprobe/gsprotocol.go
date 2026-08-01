@@ -5,7 +5,7 @@ import (
 	"fmt"
 )
 
-func loadProtocolSizes(string) (map[byte]int, error) {
+func loadProtocolSizes() (map[byte]int, error) {
 	// Version-79 fixed layouts, mapped from kprotocolsizeinit.h semantics and
 	// verified against the current GS packet-size capture. Protocols omitted
 	// here use the legacy variable framing: ProtocolType + WORD wLength.

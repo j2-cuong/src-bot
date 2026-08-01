@@ -1,0 +1,133 @@
+// Package controlqueue reads credential-free commands emitted by GameServer Lua.
+package controlqueue
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+const (
+	VersionV1          = "v1"
+	ActionLogin        = "LOGIN" // Backward-compatible role-or-username selector.
+	ActionLoginAccount = "LOGIN_ACCOUNT"
+	ActionLoginRole    = "LOGIN_ROLE"
+	ActionLoginBatch   = "LOGIN_BATCH"
+
+	MaxTargetBytes = 31
+)
+
+var (
+	queueFilePattern = regexp.MustCompile(`^commands_gs_([1-9][0-9]*)\.tsv$`)
+	requestIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]+$`)
+)
+
+// Command is a request from an authenticated in-game administrator. It never
+// contains a password; the consumer resolves credentials from its private
+// account store. Target is a username, role name, or batch size depending on
+// Action.
+type Command struct {
+	RequestID    string
+	Action       string
+	Target       string
+	AdminAccount string
+	AdminRole    string
+	ServerID     int
+	IssuedAtUnix int64
+
+	SourceFile   string
+	SourceOffset int64
+}
+
+// ParseLine parses one complete TSV command line without its line ending.
+func ParseLine(line string) (Command, error) {
+	if line == "" {
+		return Command{}, errors.New("empty command line")
+	}
+	if strings.ContainsAny(line, "\r\n\x00") {
+		return Command{}, errors.New("command line contains a forbidden control byte")
+	}
+
+	fields := strings.Split(line, "\t")
+	if len(fields) != 8 {
+		return Command{}, fmt.Errorf("expected 8 TSV fields, got %d", len(fields))
+	}
+	if fields[0] != VersionV1 {
+		return Command{}, fmt.Errorf("unsupported command version %q", fields[0])
+	}
+	if err := validateRequestID(fields[1]); err != nil {
+		return Command{}, err
+	}
+	switch fields[2] {
+	case ActionLogin, ActionLoginAccount, ActionLoginRole:
+		if err := validateTextField("target", fields[3], 1, MaxTargetBytes); err != nil {
+			return Command{}, err
+		}
+	case ActionLoginBatch:
+		if fields[3] != "10" && fields[3] != "20" {
+			return Command{}, fmt.Errorf("batch target must be 10 or 20")
+		}
+	default:
+		return Command{}, fmt.Errorf("unsupported command action %q", fields[2])
+	}
+	if err := validateTextField("admin account", fields[4], 1, 64); err != nil {
+		return Command{}, err
+	}
+	if err := validateTextField("admin role", fields[5], 1, 64); err != nil {
+		return Command{}, err
+	}
+
+	serverID, err := strconv.Atoi(fields[6])
+	if err != nil || serverID < 1 {
+		return Command{}, fmt.Errorf("invalid server id %q", fields[6])
+	}
+	issuedAt, err := strconv.ParseInt(fields[7], 10, 64)
+	if err != nil || issuedAt < 1 {
+		return Command{}, fmt.Errorf("invalid issued-at value %q", fields[7])
+	}
+
+	return Command{
+		RequestID:    fields[1],
+		Action:       fields[2],
+		Target:       fields[3],
+		AdminAccount: fields[4],
+		AdminRole:    fields[5],
+		ServerID:     serverID,
+		IssuedAtUnix: issuedAt,
+	}, nil
+}
+
+// QueueFileServerID validates a per-GameServer queue filename and returns its ID.
+func QueueFileServerID(name string) (int, bool) {
+	match := queueFilePattern.FindStringSubmatch(filepath.Base(name))
+	if match == nil {
+		return 0, false
+	}
+	serverID, err := strconv.Atoi(match[1])
+	return serverID, err == nil && serverID > 0
+}
+
+func validateRequestID(value string) error {
+	if len(value) < 1 || len(value) > 128 || !requestIDPattern.MatchString(value) {
+		return fmt.Errorf("invalid request id %q", value)
+	}
+	return nil
+}
+
+func validateTextField(name, value string, minimum, maximum int) error {
+	if len(value) < minimum || len(value) > maximum {
+		return fmt.Errorf("%s must be %d..%d bytes", name, minimum, maximum)
+	}
+	if strings.TrimSpace(value) != value {
+		return fmt.Errorf("%s has leading or trailing whitespace", name)
+	}
+	for index := 0; index < len(value); index++ {
+		if value[index] < 0x20 || value[index] == 0x7f {
+			return fmt.Errorf("%s contains a forbidden control byte", name)
+		}
+	}
+	return nil
+}

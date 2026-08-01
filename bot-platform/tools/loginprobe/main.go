@@ -1,11 +1,9 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/md5"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -14,9 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
-)
 
-const oldLoginPacketSize = 203
+	"kiemthe/bot-platform/bot-runtime/accounts"
+	"kiemthe/bot-platform/bot-runtime/bishop"
+)
 
 func loadLocalEnvironment() {
 	executable, err := os.Executable()
@@ -27,60 +26,55 @@ func loadLocalEnvironment() {
 	if err != nil {
 		return
 	}
+	allowed := map[string]struct{}{
+		"BOT_DB_HOST": {}, "BOT_DB_PORT": {}, "BOT_DB_USER": {}, "BOT_DB_PASSWORD": {}, "BOT_DB_NAME": {},
+	}
 	for _, line := range strings.Split(string(data), "\n") {
 		key, value, found := strings.Cut(strings.TrimSpace(line), "=")
-		if !found || !strings.HasPrefix(key, "BOT_") || os.Getenv(key) != "" {
+		if _, ok := allowed[key]; !found || !ok || os.Getenv(key) != "" {
 			continue
 		}
 		_ = os.Setenv(key, strings.TrimSpace(value))
 	}
 }
 
-func oldLoginPacket(account, password string, gameVersion, bishopVersion int32) ([]byte, error) {
-	account = strings.ToLower(strings.TrimSpace(account))
-	if len(account) < 1 || len(account) > 31 {
-		return nil, errors.New("ACCOUNT_LENGTH")
-	}
-	sum := md5.Sum([]byte(password))
-	digest := hex.EncodeToString(sum[:])
-	b := make([]byte, oldLoginPacketSize)
-	b[0] = 32
-	binary.LittleEndian.PutUint16(b[1:3], 202)
-	binary.LittleEndian.PutUint32(b[3:7], 0x050000)
-	copy(b[7:39], account)
-	copy(b[39:103], digest)
-	binary.LittleEndian.PutUint32(b[107:111], uint32(gameVersion))
-	binary.LittleEndian.PutUint32(b[111:115], uint32(bishopVersion))
-	return b, nil
-}
 func main() {
 	loadLocalEnvironment()
-	account, password := os.Getenv("BOT_ACCOUNT"), os.Getenv("BOT_PASSWORD")
-	handshakeOnly := os.Getenv("BOT_HANDSHAKE_ONLY") == "1"
-	if !handshakeOnly && (account == "" || password == "") {
-		logLoginError(account, "", "config", errors.New("BOT_ACCOUNT and BOT_PASSWORD are required"))
+	if err := runApplication(); err != nil {
+		fmt.Fprintf(os.Stderr, "STARTUP_ERROR error=%q\n", clean(err))
 		os.Exit(2)
 	}
-	port := 3517
-	if v := os.Getenv("BOT_BISHOP_PORT"); v != "" {
-		port, _ = strconv.Atoi(v)
+}
+
+func runAccount(record accounts.Account, port int, gameVersion int32, nativePlace uint16) {
+	runBot(record, port, gameVersion, nativePlace)
+}
+
+func runHandshake(port int) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	d := net.Dialer{}
+	c, err := d.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		logLoginError("", "", "bishop_connect", err)
+		return
 	}
-	var packet []byte
-	if !handshakeOnly {
-		var err error
-		gameVersion := int32(79)
-		bishopVersion := int32(3)
-		if value := os.Getenv("BOT_GAME_PROTOCOL_VERSION"); value != "" {
-			parsed, parseErr := strconv.ParseInt(value, 10, 32)
-			if parseErr != nil {
-				panic(parseErr)
-			}
-			gameVersion = int32(parsed)
-		}
-		packet, err = oldLoginPacket(account, password, gameVersion, bishopVersion)
-		if err != nil {
-			panic(err)
-		}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+	_, err = acceptSecurity(c)
+	if err != nil {
+		logLoginError("", "", "bishop_security", err)
+		return
+	}
+	fmt.Println("HANDSHAKE_OK service=bishop")
+}
+
+func runBot(record accounts.Account, port int, gameVersion int32, nativePlace uint16) {
+	account, password := record.Username, record.Password
+	packet, err := bishop.BuildOldLoginPacket(account, password, gameVersion, 3)
+	if err != nil {
+		logBishopLoginError(account, "packet", err)
+		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -97,107 +91,158 @@ func main() {
 		logLoginError(account, "", "bishop_security", err)
 		return
 	}
-	if handshakeOnly {
-		fmt.Println("HANDSHAKE_OK service=bishop")
-		return
-	}
-	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	if err = secure.send(packet); err != nil {
-		logLoginError(account, "", "bishop_login_send", err)
+		logBishopLoginError(account, "send", err)
 		return
 	}
-	response, readErr := secure.recv()
-	if readErr != nil {
-		logLoginError(account, "", "bishop_login_recv", readErr)
-		return
-	}
-	result, err := parseLoginResponse(response)
-	if err != nil {
-		logLoginError(account, "", "bishop_login_response", err)
-		return
-	}
-	if result != 1 {
-		logLoginError(account, "", "bishop_login", fmt.Errorf("result=%d", result))
-		return
-	}
+	_ = c.SetWriteDeadline(time.Time{})
 	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	var roleName string
-	var roleCount int
-	for attempt := 0; attempt < 8; attempt++ {
-		roleList, err := secure.recv()
-		if err != nil {
-			logLoginError(account, "", "role_list", err)
+	var roleList []byte
+	loginResponseReceived := false
+	for attempt := 0; attempt < 16; attempt++ {
+		response, readErr := secure.recv()
+		if readErr != nil {
+			logBishopLoginError(account, "receive", readErr)
 			return
 		}
-		if roleList[0] != 0x21 {
+		if len(response) == 0 {
 			continue
 		}
-		roleName, roleCount, err = parseFirstRole(roleList)
-		if err != nil {
-			logLoginError(account, "", "role_list", err)
+		switch response[0] {
+		case bishop.LoginProtocol:
+			result, err := bishop.ParseLoginResponse(response)
+			if err != nil {
+				logBishopLoginError(account, "response", err)
+				return
+			}
+			loginResponseReceived = true
+			if result != 1 {
+				logBishopLoginError(account, "result", fmt.Errorf("result=%d", result))
+				return
+			}
+			fmt.Printf("BISHOP_LOGIN_OK account=%s\n", account)
+		case bishop.RoleListProtocol:
+			roleList = response
+		}
+		if roleList != nil {
+			break
+		}
+	}
+	if roleList == nil {
+		if !loginResponseReceived {
+			logBishopLoginError(account, "role_list", errors.New("ROLE_LIST_NOT_RECEIVED"))
+		} else {
+			logLoginError(account, "", "role_list", errors.New("ROLE_LIST_NOT_RECEIVED"))
+		}
+		return
+	}
+
+	roles, err := bishop.ParseRoles(roleList)
+	if err != nil {
+		logLoginError(account, "", "role_list", err)
+		return
+	}
+	var roleName string
+	if len(roles) == 0 {
+		if record.RoleName == "" {
+			logRoleCreateError(account, "", "config", errors.New("BOT_ROLE_NAME is required when the account file has no matching row"))
 			return
 		}
-		break
+		createRequest, err := bishop.BuildCreateRolePacket(record.RoleName, record.Gender, nativePlace)
+		if err != nil {
+			logRoleCreateError(account, record.RoleName, "build", err)
+			return
+		}
+		_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
+		if err := secure.send(createRequest); err != nil {
+			logRoleCreateError(account, record.RoleName, "send", err)
+			return
+		}
+		_ = c.SetWriteDeadline(time.Time{})
+		_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+		createResult, err := receiveCreateRoleResult(secure)
+		if err != nil {
+			logRoleCreateError(account, record.RoleName, "response", err)
+			return
+		}
+		if !createResult.Succeeded {
+			logRoleCreateRejected(account, record.RoleName, createResult.FailReason)
+			return
+		}
+		roleName = createResult.RoleName
+		if roleName == "" {
+			roleName = record.RoleName
+		}
+		fmt.Printf("ROLE_CREATE_OK account=%s role=%s gender=%s\n", account, roleName, accounts.GenderName(record.Gender))
+	} else {
+		for _, existingRole := range roles {
+			if existingRole == record.RoleName {
+				roleName = existingRole
+				fmt.Printf("ROLE_CREATE_SKIP account=%s role=%s reason=existing\n", account, roleName)
+				break
+			}
+		}
+		if roleName == "" {
+			logLoginError(account, record.RoleName, "role_select", errors.New("configured role is not present on the account"))
+			return
+		}
 	}
-	if roleName == "" {
-		logLoginError(account, "", "role_select", fmt.Errorf("no role found (count=%d)", roleCount))
+	request, err := bishop.BuildRoleSelectPacket(roleName, password)
+	if err != nil {
+		logRoleSelectError(account, roleName, "build", err)
 		return
 	}
-	digestBytes := md5.Sum([]byte(password))
-	digest := hex.EncodeToString(digestBytes[:])
-	encryptedRole := encryptRoleName(roleName, digest)
-	reverseCrypt(encryptedRole)
-	request := make([]byte, 9+len(encryptedRole))
-	request[0] = 0x23
-	binary.LittleEndian.PutUint32(request[5:9], uint32(len(encryptedRole)))
-	copy(request[9:], encryptedRole)
+	_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	if err := secure.send(request); err != nil {
-		logLoginError(account, roleName, "role_select_send", err)
+		logRoleSelectError(account, roleName, "send", err)
 		return
 	}
+	_ = c.SetWriteDeadline(time.Time{})
 	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
 	gameNotice, err := secure.recv()
 	if err != nil {
-		logLoginError(account, roleName, "game_notice", err)
+		logRoleSelectError(account, roleName, "response", err)
 		return
 	}
 	if len(gameNotice) < 59 || gameNotice[0] != 0x23 {
-		logLoginError(account, roleName, "game_notice", fmt.Errorf("invalid response bytes=%d", len(gameNotice)))
+		logRoleSelectError(account, roleName, "response", fmt.Errorf("invalid response bytes=%d", len(gameNotice)))
 		return
 	}
 	ip := net.IP(gameNotice[53:57])
 	gsPort := binary.LittleEndian.Uint16(gameNotice[57:59])
 	gameResult := binary.LittleEndian.Uint32(gameNotice[33:37])
 	if gameResult != 1 {
-		logLoginError(account, roleName, "game_notice", fmt.Errorf("result=%d", gameResult))
+		logRoleSelectError(account, roleName, "result", fmt.Errorf("result=%d", gameResult))
 		return
 	}
+	fmt.Printf("ROLE_SELECT_OK account=%s role=%s\n", account, roleName)
 	gsConn, err := net.DialTimeout("tcp", net.JoinHostPort(ip.String(), strconv.Itoa(int(gsPort))), 3*time.Second)
 	if err != nil {
-		logLoginError(account, roleName, "gs_connect", err)
+		logGameEnterError(account, roleName, "connect", err)
 		return
 	}
 	defer gsConn.Close()
 	_ = gsConn.SetDeadline(time.Now().Add(8 * time.Second))
 	gsSecure, err := acceptSecurity(gsConn)
 	if err != nil {
-		logLoginError(account, roleName, "gs_security", err)
+		logGameEnterError(account, roleName, "security", err)
 		return
 	}
 	logicLogin := make([]byte, 19)
 	logicLogin[0] = 0x42
 	copy(logicLogin[1:17], gameNotice[37:53])
-	logicLogin[18] = 79
+	logicLogin[18] = byte(gameVersion)
 	if err := gsSecure.send(logicLogin); err != nil {
-		logLoginError(account, roleName, "gs_login_send", err)
+		logGameEnterError(account, roleName, "send", err)
 		return
 	}
 	// The handshake deadline must not remain as the write deadline for the
 	// server's later ping challenge, which normally arrives minutes later.
 	_ = gsConn.SetWriteDeadline(time.Time{})
-	fixedSizes, err := loadProtocolSizes(`D:\Soucre\dev_kiemthe\Sever\Gameserver\log\ptcstat.txt`)
+	fixedSizes, err := loadProtocolSizes()
 	if err != nil {
-		logLoginError(account, roleName, "gs_protocol_table", err)
+		logGameEnterError(account, roleName, "protocol_table", err)
 		return
 	}
 	var playerID uint32
@@ -205,23 +250,16 @@ func main() {
 	var loginCompletedAt time.Time
 	processStartedAt := time.Now()
 	var protocolStream gsProtocolStream
-	holdSeconds := 0
-	if value := os.Getenv("BOT_HOLD_SECONDS"); value != "" {
-		holdSeconds, _ = strconv.Atoi(value)
-	}
 	for frame := 0; ; frame++ {
 		_ = gsConn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		payload, recvErr := gsSecure.recv()
 		if recvErr != nil {
 			if ne, ok := recvErr.(net.Error); ok && ne.Timeout() {
-				if holdSeconds > 0 && !loginCompletedAt.IsZero() && time.Since(loginCompletedAt) >= time.Duration(holdSeconds)*time.Second {
-					return
-				}
 				frame--
 				continue
 			}
 			if loginCompletedAt.IsZero() {
-				logLoginError(account, roleName, "gs_recv", recvErr)
+				logGameEnterError(account, roleName, "receive", recvErr)
 			} else {
 				logDisconnected(account, roleName, recvErr)
 			}
@@ -289,14 +327,30 @@ func main() {
 				return
 			}
 			syncAckSent = true
+			if loginCompletedAt.IsZero() {
+				loginCompletedAt = time.Now()
+				fmt.Printf("GAME_ENTER_OK account=%s role=%s evidence=sync_ack\n", account, roleName)
+				fmt.Printf("LOGIN_OK account=%s role=%s\n", account, roleName)
+			}
 		}
 		if events.loginEnd && loginCompletedAt.IsZero() {
 			loginCompletedAt = time.Now()
+			fmt.Printf("GAME_ENTER_OK account=%s role=%s evidence=login_end\n", account, roleName)
 			fmt.Printf("LOGIN_OK account=%s role=%s\n", account, roleName)
 		}
-		if holdSeconds > 0 && !loginCompletedAt.IsZero() && time.Since(loginCompletedAt) >= time.Duration(holdSeconds)*time.Second {
-			return
+	}
+}
+
+func receiveCreateRoleResult(secure *securityStream) (bishop.CreateRoleResult, error) {
+	for {
+		payload, err := secure.recv()
+		if err != nil {
+			return bishop.CreateRoleResult{}, err
 		}
+		if len(payload) == 0 || payload[0] != bishop.CreateRoleResponseProtocol {
+			continue
+		}
+		return bishop.ParseCreateRoleResponse(payload)
 	}
 }
 
@@ -312,16 +366,33 @@ func loginGameCodeValue(gameCodeType byte, account string) (int32, bool) {
 	return int32(value), true
 }
 
-func parseLoginResponse(response []byte) (uint32, error) {
-	if len(response) < 115 || response[0] != 0x20 {
-		return 0, fmt.Errorf("invalid response bytes=%d", len(response))
-	}
-	param := binary.LittleEndian.Uint32(response[3:7])
-	return param & 0xff, nil
-}
-
 func logLoginError(account, role, stage string, err error) {
 	fmt.Fprintf(os.Stderr, "LOGIN_ERROR account=%s role=%s stage=%s error=%q\n", account, role, stage, clean(err))
+}
+
+func logBishopLoginError(account, stage string, err error) {
+	fmt.Fprintf(os.Stderr, "BISHOP_LOGIN_ERROR account=%s stage=%s error=%q\n", account, stage, clean(err))
+}
+
+func logRegistrationError(account, stage string, err error) {
+	fmt.Fprintf(os.Stderr, "REGISTER_ERROR account=%s stage=%s error=%q\n", account, stage, clean(err))
+}
+
+func logRoleCreateError(account, role, stage string, err error) {
+	fmt.Fprintf(os.Stderr, "ROLE_CREATE_ERROR account=%s role=%s stage=%s error=%q\n", account, role, stage, clean(err))
+}
+
+func logRoleCreateRejected(account, role string, reason byte) {
+	fmt.Fprintf(os.Stderr, "ROLE_CREATE_ERROR account=%s role=%s stage=response reason_code=%d reason=%s\n",
+		account, role, reason, bishop.RoleCreateFailureName(reason))
+}
+
+func logRoleSelectError(account, role, stage string, err error) {
+	fmt.Fprintf(os.Stderr, "ROLE_SELECT_ERROR account=%s role=%s stage=%s error=%q\n", account, role, stage, clean(err))
+}
+
+func logGameEnterError(account, role, stage string, err error) {
+	fmt.Fprintf(os.Stderr, "GAME_ENTER_ERROR account=%s role=%s stage=%s error=%q\n", account, role, stage, clean(err))
 }
 
 func logDisconnected(account, role string, err error) {
@@ -330,35 +401,12 @@ func logDisconnected(account, role string, err error) {
 
 func logConnectionError(account, role string, loginCompletedAt time.Time, stage string, err error) {
 	if loginCompletedAt.IsZero() {
-		logLoginError(account, role, stage, err)
+		logGameEnterError(account, role, stage, err)
 		return
 	}
 	logDisconnected(account, role, err)
 }
 
-func parseFirstRole(payload []byte) (string, int, error) {
-	if len(payload) < 11 || payload[0] != 0x21 {
-		return "", 0, errors.New("ROLE_LIST_INVALID")
-	}
-	dataLength := int(binary.LittleEndian.Uint32(payload[1:5]))
-	if dataLength < 1 || dataLength > len(payload)-10 {
-		return "", 0, errors.New("ROLE_LIST_LENGTH_INVALID")
-	}
-	data := append([]byte(nil), payload[10:10+dataLength]...)
-	reverseCrypt(data)
-	count := int(data[0])
-	if count == 0 {
-		return "", 0, nil
-	}
-	if len(data) < 33 {
-		return "", count, errors.New("ROLE_LIST_TRUNCATED")
-	}
-	name := data[1:33]
-	if end := bytes.IndexByte(name, 0); end >= 0 {
-		name = name[:end]
-	}
-	return string(name), count, nil
-}
 func clean(e error) string {
 	if e == nil {
 		return "none"

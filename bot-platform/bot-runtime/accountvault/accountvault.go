@@ -1,0 +1,710 @@
+// Package accountvault loads the machine-bound account catalog embedded in the
+// bot and manages durable password changes without storing plaintext on disk.
+package accountvault
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/accounts"
+	"kiemthe/bot-platform/bot-runtime/machineprotect"
+)
+
+const (
+	embeddedDataPurpose = "kiemthe/bot-platform/account-seed/v1"
+	journalPurpose      = "kiemthe/bot-platform/account-journal/v1"
+	journalVersion      = 1
+	maximumSeedJSONSize = 4 << 20
+)
+
+var (
+	// ErrAccountNotFound means no embedded account matches the requested name.
+	ErrAccountNotFound = errors.New("account was not found in the embedded catalog")
+	// ErrPendingNotFound means a password-change operation does not exist.
+	ErrPendingNotFound = errors.New("pending password change was not found")
+	// ErrPendingExists prevents concurrent password changes for one account.
+	ErrPendingExists = errors.New("account already has a pending password change")
+	// ErrPasswordUnchanged means the requested password is already effective.
+	ErrPasswordUnchanged = errors.New("new password matches the effective password")
+	// ErrEmbeddedDataMissing means accountpack has not generated account data.
+	ErrEmbeddedDataMissing = errors.New("embedded account data is missing; run tools/accountpack before building")
+)
+
+// Account is safe to expose from a management list. It intentionally contains
+// no password or password hash.
+type Account struct {
+	Username           string `json:"username"`
+	RoleName           string `json:"role_name"`
+	Gender             byte   `json:"gender"`
+	PasswordOverridden bool   `json:"password_overridden"`
+}
+
+// Credential is returned only to the internal login flow. Password is omitted
+// from JSON to reduce the chance of exposing it through an HTTP response.
+type Credential struct {
+	Account
+	Password string `json:"-"`
+}
+
+// PendingChange describes a durable password-change transaction without
+// exposing its proposed password.
+type PendingChange struct {
+	ID        string    `json:"id"`
+	Username  string    `json:"username"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// PendingCredential is for crash recovery inside trusted Go code. Password is
+// excluded from JSON so management endpoints cannot expose it accidentally.
+type PendingCredential struct {
+	PendingChange
+	Password string `json:"-"`
+}
+
+type seedRecord struct {
+	Username string `json:"u"`
+	Password string `json:"p"`
+	RoleName string `json:"r"`
+	Gender   byte   `json:"g"`
+}
+
+type journalState struct {
+	Version   int                        `json:"v"`
+	Overrides map[string]passwordRecord  `json:"o,omitempty"`
+	Pending   map[string]pendingPassword `json:"p,omitempty"`
+}
+
+type passwordRecord struct {
+	Password  string    `json:"p"`
+	ChangeID  string    `json:"id"`
+	UpdatedAt time.Time `json:"at"`
+}
+
+type pendingPassword struct {
+	Username  string    `json:"u"`
+	Password  string    `json:"p"`
+	CreatedAt time.Time `json:"at"`
+}
+
+type protector interface {
+	Protect(plaintext, purpose []byte) ([]byte, error)
+	Unprotect(ciphertext, purpose []byte) ([]byte, error)
+}
+
+type machineProtector struct{}
+
+func (machineProtector) Protect(plaintext, purpose []byte) ([]byte, error) {
+	return machineprotect.Protect(plaintext, purpose)
+}
+
+func (machineProtector) Unprotect(ciphertext, purpose []byte) ([]byte, error) {
+	return machineprotect.Unprotect(ciphertext, purpose)
+}
+
+// Vault owns the embedded catalog and the DPAPI-protected password journal.
+// Its methods are safe for concurrent use.
+type Vault struct {
+	mu              sync.RWMutex
+	journalPath     string
+	protector       protector
+	journalEntropy  []byte
+	catalogID       string
+	records         []seedRecord
+	usernameIndexes map[string]int
+	roleIndexes     map[string]int
+	journal         journalState
+}
+
+// Open decrypts the generated account catalog and loads a machine-bound
+// password override journal. journalPath must identify a writable local file.
+func Open(journalPath string) (*Vault, error) {
+	if len(embeddedAccountData) == 0 || embeddedAccountCount == 0 {
+		return nil, ErrEmbeddedDataMissing
+	}
+	return openEmbedded(embeddedAccountData, embeddedAccountCount, journalPath, machineProtector{})
+}
+
+// PackEmbedded converts validated account records to compact JSON, compresses
+// it, and protects it for the current Windows machine. It is intended for the
+// accountpack build tool.
+func PackEmbedded(records []accounts.Account) ([]byte, error) {
+	return packEmbedded(records, machineProtector{})
+}
+
+// List returns account metadata in source order and never includes passwords.
+func (vault *Vault) List() []Account {
+	vault.mu.RLock()
+	defer vault.mu.RUnlock()
+
+	result := make([]Account, 0, len(vault.records))
+	for _, record := range vault.records {
+		_, overridden := vault.journal.Overrides[record.Username]
+		result = append(result, Account{
+			Username:           record.Username,
+			RoleName:           record.RoleName,
+			Gender:             record.Gender,
+			PasswordOverridden: overridden,
+		})
+	}
+	return result
+}
+
+// Fingerprint returns a deterministic SHA-256 identifier for the complete
+// embedded catalog, including credentials, role names, genders, and row order.
+// It lets the database remember that this exact catalog was provisioned.
+func (vault *Vault) Fingerprint() string {
+	vault.mu.RLock()
+	defer vault.mu.RUnlock()
+	return vault.catalogID
+}
+
+// Find resolves either an account username or a role name. Username takes
+// precedence if a query could match both fields.
+func (vault *Vault) Find(query string) (Credential, bool) {
+	vault.mu.RLock()
+	defer vault.mu.RUnlock()
+
+	key := strings.ToLower(strings.TrimSpace(query))
+	index, found := vault.usernameIndexes[key]
+	if !found {
+		index, found = vault.roleIndexes[key]
+	}
+	if !found {
+		return Credential{}, false
+	}
+	return vault.credentialLocked(index), true
+}
+
+// FindUsername resolves only an account username. Use this for database
+// operations so a role with the same text cannot select another credential.
+func (vault *Vault) FindUsername(username string) (Credential, bool) {
+	vault.mu.RLock()
+	defer vault.mu.RUnlock()
+
+	index, found := vault.usernameIndexes[strings.ToLower(strings.TrimSpace(username))]
+	if !found {
+		return Credential{}, false
+	}
+	return vault.credentialLocked(index), true
+}
+
+// FindRole resolves only a role name. Use this for Lua/API bot selection so an
+// account with the same text cannot shadow a valid role.
+func (vault *Vault) FindRole(roleName string) (Credential, bool) {
+	vault.mu.RLock()
+	defer vault.mu.RUnlock()
+
+	index, found := vault.roleIndexes[strings.ToLower(strings.TrimSpace(roleName))]
+	if !found {
+		return Credential{}, false
+	}
+	return vault.credentialLocked(index), true
+}
+
+// Begin durably records a proposed password before the caller updates the game
+// account database. Call Commit after the database write or Rollback on error.
+func (vault *Vault) Begin(username, newPassword string) (PendingChange, error) {
+	vault.mu.Lock()
+	defer vault.mu.Unlock()
+
+	username = strings.ToLower(strings.TrimSpace(username))
+	index, found := vault.usernameIndexes[username]
+	if !found {
+		return PendingChange{}, ErrAccountNotFound
+	}
+	if err := accounts.ValidateCredentials(username, newPassword); err != nil {
+		return PendingChange{}, err
+	}
+	if vault.effectivePasswordLocked(username, index) == newPassword {
+		return PendingChange{}, ErrPasswordUnchanged
+	}
+	for _, change := range vault.journal.Pending {
+		if change.Username == username {
+			return PendingChange{}, ErrPendingExists
+		}
+	}
+
+	id, err := newChangeID()
+	if err != nil {
+		return PendingChange{}, err
+	}
+	createdAt := time.Now().UTC()
+	previous := cloneJournal(vault.journal)
+	vault.journal.Pending[id] = pendingPassword{
+		Username:  username,
+		Password:  newPassword,
+		CreatedAt: createdAt,
+	}
+	if err := vault.saveJournalLocked(); err != nil {
+		vault.journal = previous
+		return PendingChange{}, err
+	}
+	return PendingChange{ID: id, Username: username, CreatedAt: createdAt}, nil
+}
+
+// Commit makes a pending password effective after the caller successfully
+// updates the game account database.
+func (vault *Vault) Commit(changeID string) error {
+	vault.mu.Lock()
+	defer vault.mu.Unlock()
+
+	changeID = strings.TrimSpace(changeID)
+	change, found := vault.journal.Pending[changeID]
+	if !found {
+		return ErrPendingNotFound
+	}
+	previous := cloneJournal(vault.journal)
+	vault.journal.Overrides[change.Username] = passwordRecord{
+		Password:  change.Password,
+		ChangeID:  changeID,
+		UpdatedAt: time.Now().UTC(),
+	}
+	delete(vault.journal.Pending, changeID)
+	if err := vault.saveJournalLocked(); err != nil {
+		vault.journal = previous
+		return err
+	}
+	return nil
+}
+
+// Rollback removes a pending password after the database update fails.
+func (vault *Vault) Rollback(changeID string) error {
+	vault.mu.Lock()
+	defer vault.mu.Unlock()
+
+	changeID = strings.TrimSpace(changeID)
+	if _, found := vault.journal.Pending[changeID]; !found {
+		return ErrPendingNotFound
+	}
+	previous := cloneJournal(vault.journal)
+	delete(vault.journal.Pending, changeID)
+	if err := vault.saveJournalLocked(); err != nil {
+		vault.journal = previous
+		return err
+	}
+	return nil
+}
+
+// Pending returns durable incomplete changes in creation order. Passwords are
+// intentionally excluded; callers can reconcile them by operation ID.
+func (vault *Vault) Pending() []PendingChange {
+	vault.mu.RLock()
+	defer vault.mu.RUnlock()
+
+	result := make([]PendingChange, 0, len(vault.journal.Pending))
+	for id, change := range vault.journal.Pending {
+		result = append(result, PendingChange{
+			ID:        id,
+			Username:  change.Username,
+			CreatedAt: change.CreatedAt,
+		})
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].CreatedAt.Equal(result[j].CreatedAt) {
+			return result[i].ID < result[j].ID
+		}
+		return result[i].CreatedAt.Before(result[j].CreatedAt)
+	})
+	return result
+}
+
+// FindPending returns the proposed credential needed to reconcile a crash
+// between updating the game database and committing the local journal.
+func (vault *Vault) FindPending(changeID string) (PendingCredential, bool) {
+	vault.mu.RLock()
+	defer vault.mu.RUnlock()
+
+	changeID = strings.TrimSpace(changeID)
+	change, found := vault.journal.Pending[changeID]
+	if !found {
+		return PendingCredential{}, false
+	}
+	return PendingCredential{
+		PendingChange: PendingChange{
+			ID:        changeID,
+			Username:  change.Username,
+			CreatedAt: change.CreatedAt,
+		},
+		Password: change.Password,
+	}, true
+}
+
+func openEmbedded(blob []byte, expectedCount int, journalPath string, dataProtector protector) (*Vault, error) {
+	if strings.TrimSpace(journalPath) == "" {
+		return nil, errors.New("password journal path is required")
+	}
+	absolutePath, err := filepath.Abs(journalPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve password journal path: %w", err)
+	}
+	records, err := unpackEmbedded(blob, expectedCount, dataProtector)
+	if err != nil {
+		return nil, err
+	}
+
+	vault := &Vault{
+		journalPath:     absolutePath,
+		protector:       dataProtector,
+		journalEntropy:  catalogJournalPurpose(records),
+		catalogID:       catalogFingerprint(records),
+		records:         records,
+		usernameIndexes: make(map[string]int, len(records)),
+		roleIndexes:     make(map[string]int, len(records)),
+		journal: journalState{
+			Version:   journalVersion,
+			Overrides: make(map[string]passwordRecord),
+			Pending:   make(map[string]pendingPassword),
+		},
+	}
+	for index, record := range records {
+		vault.usernameIndexes[strings.ToLower(record.Username)] = index
+		vault.roleIndexes[strings.ToLower(record.RoleName)] = index
+	}
+	if err := vault.loadJournal(); err != nil {
+		return nil, err
+	}
+	return vault, nil
+}
+
+func catalogFingerprint(records []seedRecord) string {
+	hash := sha256.New()
+	var length [4]byte
+	writeField := func(value string) {
+		binary.LittleEndian.PutUint32(length[:], uint32(len(value)))
+		_, _ = hash.Write(length[:])
+		_, _ = io.WriteString(hash, value)
+	}
+	for _, record := range records {
+		writeField(record.Username)
+		writeField(record.Password)
+		writeField(record.RoleName)
+		_, _ = hash.Write([]byte{record.Gender})
+	}
+	return hex.EncodeToString(hash.Sum(nil))
+}
+
+func packEmbedded(records []accounts.Account, dataProtector protector) ([]byte, error) {
+	if len(records) == 0 {
+		return nil, errors.New("account catalog is empty")
+	}
+	compact := make([]seedRecord, 0, len(records))
+	seenAccounts := make(map[string]struct{}, len(records))
+	seenRoles := make(map[string]struct{}, len(records))
+	for _, record := range records {
+		if err := accounts.Validate(record); err != nil {
+			return nil, err
+		}
+		usernameKey := strings.ToLower(record.Username)
+		if _, exists := seenAccounts[usernameKey]; exists {
+			return nil, fmt.Errorf("duplicate account %q", record.Username)
+		}
+		roleKey := strings.ToLower(record.RoleName)
+		if _, exists := seenRoles[roleKey]; exists {
+			return nil, fmt.Errorf("duplicate role %q", record.RoleName)
+		}
+		seenAccounts[usernameKey] = struct{}{}
+		seenRoles[roleKey] = struct{}{}
+		compact = append(compact, seedRecord{
+			Username: strings.ToLower(record.Username),
+			Password: record.Password,
+			RoleName: record.RoleName,
+			Gender:   record.Gender,
+		})
+	}
+
+	jsonData, err := json.Marshal(compact)
+	if err != nil {
+		return nil, fmt.Errorf("encode embedded account JSON: %w", err)
+	}
+	defer clear(jsonData)
+
+	var compressed bytes.Buffer
+	compressor, err := gzip.NewWriterLevel(&compressed, gzip.BestCompression)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := compressor.Write(jsonData); err != nil {
+		_ = compressor.Close()
+		return nil, fmt.Errorf("compress embedded account JSON: %w", err)
+	}
+	if err := compressor.Close(); err != nil {
+		return nil, fmt.Errorf("finish embedded account compression: %w", err)
+	}
+	protected, err := dataProtector.Protect(compressed.Bytes(), []byte(embeddedDataPurpose))
+	if err != nil {
+		return nil, fmt.Errorf("protect embedded account data: %w", err)
+	}
+	return protected, nil
+}
+
+func unpackEmbedded(blob []byte, expectedCount int, dataProtector protector) ([]seedRecord, error) {
+	compressed, err := dataProtector.Unprotect(blob, []byte(embeddedDataPurpose))
+	if err != nil {
+		return nil, fmt.Errorf("unprotect embedded account data: %w", err)
+	}
+	defer clear(compressed)
+
+	reader, err := gzip.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return nil, fmt.Errorf("open embedded account compression: %w", err)
+	}
+	jsonData, readErr := io.ReadAll(io.LimitReader(reader, maximumSeedJSONSize+1))
+	closeErr := reader.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("read embedded account JSON: %w", readErr)
+	}
+	defer clear(jsonData)
+	if closeErr != nil {
+		return nil, fmt.Errorf("close embedded account compression: %w", closeErr)
+	}
+	if len(jsonData) > maximumSeedJSONSize {
+		return nil, errors.New("embedded account JSON exceeds the size limit")
+	}
+
+	var records []seedRecord
+	decoder := json.NewDecoder(bytes.NewReader(jsonData))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&records); err != nil {
+		return nil, fmt.Errorf("decode embedded account JSON: %w", err)
+	}
+	if err := ensureJSONEnd(decoder); err != nil {
+		return nil, err
+	}
+	if len(records) == 0 || expectedCount > 0 && len(records) != expectedCount {
+		return nil, fmt.Errorf("embedded account count mismatch: got %d, want %d", len(records), expectedCount)
+	}
+	if err := validateSeedRecords(records); err != nil {
+		return nil, err
+	}
+	return records, nil
+}
+
+func validateSeedRecords(records []seedRecord) error {
+	seenAccounts := make(map[string]struct{}, len(records))
+	seenRoles := make(map[string]struct{}, len(records))
+	for _, record := range records {
+		account := accounts.Account{
+			Username: record.Username,
+			Password: record.Password,
+			RoleName: record.RoleName,
+			Gender:   record.Gender,
+		}
+		if err := accounts.Validate(account); err != nil {
+			return fmt.Errorf("validate embedded account: %w", err)
+		}
+		usernameKey := strings.ToLower(record.Username)
+		if _, exists := seenAccounts[usernameKey]; exists {
+			return fmt.Errorf("duplicate embedded account %q", record.Username)
+		}
+		roleKey := strings.ToLower(record.RoleName)
+		if _, exists := seenRoles[roleKey]; exists {
+			return fmt.Errorf("duplicate embedded role %q", record.RoleName)
+		}
+		seenAccounts[usernameKey] = struct{}{}
+		seenRoles[roleKey] = struct{}{}
+	}
+	return nil
+}
+
+func (vault *Vault) credentialLocked(index int) Credential {
+	record := vault.records[index]
+	return Credential{
+		Account: Account{
+			Username:           record.Username,
+			RoleName:           record.RoleName,
+			Gender:             record.Gender,
+			PasswordOverridden: vault.hasOverrideLocked(record.Username),
+		},
+		Password: vault.effectivePasswordLocked(record.Username, index),
+	}
+}
+
+func (vault *Vault) effectivePasswordLocked(username string, index int) string {
+	if override, found := vault.journal.Overrides[username]; found {
+		return override.Password
+	}
+	return vault.records[index].Password
+}
+
+func (vault *Vault) hasOverrideLocked(username string) bool {
+	_, found := vault.journal.Overrides[username]
+	return found
+}
+
+func (vault *Vault) loadJournal() error {
+	protected, err := os.ReadFile(vault.journalPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read password journal: %w", err)
+	}
+	plaintext, err := vault.protector.Unprotect(protected, vault.journalEntropy)
+	if err != nil {
+		return fmt.Errorf("unprotect password journal: %w", err)
+	}
+	defer clear(plaintext)
+
+	var stored journalState
+	decoder := json.NewDecoder(bytes.NewReader(plaintext))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&stored); err != nil {
+		return fmt.Errorf("decode password journal: %w", err)
+	}
+	if err := ensureJSONEnd(decoder); err != nil {
+		return err
+	}
+	if stored.Version != journalVersion {
+		return fmt.Errorf("unsupported password journal version %d", stored.Version)
+	}
+	if stored.Overrides == nil {
+		stored.Overrides = make(map[string]passwordRecord)
+	}
+	if stored.Pending == nil {
+		stored.Pending = make(map[string]pendingPassword)
+	}
+	if err := vault.validateJournal(stored); err != nil {
+		return err
+	}
+	vault.journal = stored
+	return nil
+}
+
+func (vault *Vault) validateJournal(stored journalState) error {
+	pendingUsers := make(map[string]string, len(stored.Pending))
+	for username, override := range stored.Overrides {
+		index, found := vault.usernameIndexes[strings.ToLower(username)]
+		if !found || vault.records[index].Username != username {
+			return fmt.Errorf("password journal references unknown account %q", username)
+		}
+		if err := accounts.ValidateCredentials(username, override.Password); err != nil {
+			return fmt.Errorf("invalid password override for %q: %w", username, err)
+		}
+		if strings.TrimSpace(override.ChangeID) == "" || override.UpdatedAt.IsZero() {
+			return fmt.Errorf("invalid password override metadata for %q", username)
+		}
+	}
+	for id, pending := range stored.Pending {
+		if strings.TrimSpace(id) == "" || pending.CreatedAt.IsZero() {
+			return errors.New("invalid pending password metadata")
+		}
+		index, found := vault.usernameIndexes[strings.ToLower(pending.Username)]
+		if !found || vault.records[index].Username != pending.Username {
+			return fmt.Errorf("pending password references unknown account %q", pending.Username)
+		}
+		if err := accounts.ValidateCredentials(pending.Username, pending.Password); err != nil {
+			return fmt.Errorf("invalid pending password for %q: %w", pending.Username, err)
+		}
+		if previousID, exists := pendingUsers[pending.Username]; exists {
+			return fmt.Errorf("account %q has pending changes %q and %q", pending.Username, previousID, id)
+		}
+		pendingUsers[pending.Username] = id
+	}
+	return nil
+}
+
+func (vault *Vault) saveJournalLocked() error {
+	plaintext, err := json.Marshal(vault.journal)
+	if err != nil {
+		return fmt.Errorf("encode password journal: %w", err)
+	}
+	defer clear(plaintext)
+	protected, err := vault.protector.Protect(plaintext, vault.journalEntropy)
+	if err != nil {
+		return fmt.Errorf("protect password journal: %w", err)
+	}
+
+	directory := filepath.Dir(vault.journalPath)
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return fmt.Errorf("create password journal directory: %w", err)
+	}
+	temporary, err := os.CreateTemp(directory, "."+filepath.Base(vault.journalPath)+"-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create password journal temp file: %w", err)
+	}
+	temporaryPath := temporary.Name()
+	keepTemporary := true
+	defer func() {
+		_ = temporary.Close()
+		if keepTemporary {
+			_ = os.Remove(temporaryPath)
+		}
+	}()
+	if err := temporary.Chmod(0o600); err != nil {
+		return fmt.Errorf("restrict password journal permissions: %w", err)
+	}
+	if _, err := temporary.Write(protected); err != nil {
+		return fmt.Errorf("write password journal: %w", err)
+	}
+	if err := temporary.Sync(); err != nil {
+		return fmt.Errorf("sync password journal: %w", err)
+	}
+	if err := temporary.Close(); err != nil {
+		return fmt.Errorf("close password journal: %w", err)
+	}
+	if err := os.Rename(temporaryPath, vault.journalPath); err != nil {
+		return fmt.Errorf("replace password journal: %w", err)
+	}
+	keepTemporary = false
+	return nil
+}
+
+func catalogJournalPurpose(records []seedRecord) []byte {
+	hash := sha256.New()
+	for _, record := range records {
+		_, _ = io.WriteString(hash, record.Username)
+		_, _ = hash.Write([]byte{0})
+		_, _ = io.WriteString(hash, record.RoleName)
+		_, _ = hash.Write([]byte{0, record.Gender})
+	}
+	result := append([]byte(journalPurpose), 0)
+	return append(result, hash.Sum(nil)...)
+}
+
+func newChangeID() (string, error) {
+	var random [16]byte
+	if _, err := io.ReadFull(rand.Reader, random[:]); err != nil {
+		return "", fmt.Errorf("generate password change ID: %w", err)
+	}
+	return hex.EncodeToString(random[:]), nil
+}
+
+func cloneJournal(source journalState) journalState {
+	result := journalState{
+		Version:   source.Version,
+		Overrides: make(map[string]passwordRecord, len(source.Overrides)),
+		Pending:   make(map[string]pendingPassword, len(source.Pending)),
+	}
+	for key, value := range source.Overrides {
+		result.Overrides[key] = value
+	}
+	for key, value := range source.Pending {
+		result.Pending[key] = value
+	}
+	return result
+}
+
+func ensureJSONEnd(decoder *json.Decoder) error {
+	var trailing any
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("JSON contains trailing data")
+		}
+		return fmt.Errorf("decode trailing JSON data: %w", err)
+	}
+	return nil
+}
