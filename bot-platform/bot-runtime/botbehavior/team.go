@@ -1,0 +1,288 @@
+package botbehavior
+
+import (
+	"math/rand"
+	"strings"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/botlog"
+	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+	"kiemthe/bot-platform/bot-runtime/gsteam"
+)
+
+// TeamState theo dõi tình trạng tổ đội và tự động chấp nhận lời mời.
+//
+// Nguyên tắc quan trọng: KHÔNG bao giờ tự suy ra là đã vào đội. Server bỏ gói
+// im lặng ở nhiều nhánh, nên chỉ khi nhận được SELF_INFO hoặc SELF_ADD mới
+// được coi là đã vào đội thật.
+type TeamState struct {
+	config Config
+	log    *botlog.Logger
+	send   Sender
+	random *rand.Rand
+
+	teamID   uint32
+	leaderID uint32
+	members  []gsteam.Member
+	// pendingReplyAt là thời điểm sẽ trả lời lời mời đang chờ; zero nghĩa là
+	// không có lời mời nào.
+	pendingReplyAt time.Time
+	pendingInvite  gsteam.Invite
+	// repliedTo nhớ những lời mời đã trả lời để không gửi lại lần nữa; gửi lại
+	// vừa vô ích vừa tạo dấu hiệu bot.
+	repliedTo map[uint32]time.Time
+}
+
+// NewTeamState tạo bộ theo dõi tổ đội.
+func NewTeamState(config Config, log *botlog.Logger, send Sender, random *rand.Rand) *TeamState {
+	return &TeamState{
+		config:    config,
+		log:       log,
+		send:      send,
+		random:    random,
+		repliedTo: make(map[uint32]time.Time),
+	}
+}
+
+// Handle xử lý một gói tổ đội nhận từ server. Trả về true nếu gói thuộc về
+// package này.
+func (t *TeamState) Handle(packet gsprotocol.Packet, now time.Time) bool {
+	if packet.Protocol != gsteam.ProtocolS2C {
+		return false
+	}
+	subMessage, ok := gsteam.SubMessage(packet.Payload)
+	if !ok {
+		t.log.Error("TEAM_PACKET_SHORT", "bytes", len(packet.Payload))
+		return true
+	}
+
+	switch subMessage {
+	case gsteam.SyncInviteAdd:
+		t.onInvite(packet.Payload, now)
+	case gsteam.SyncGetApply:
+		t.onJoinRequest(packet.Payload)
+	case gsteam.SyncSelfInfo:
+		t.onSelfInfo(packet.Payload)
+	case gsteam.SyncSelfAdd:
+		t.log.Event("TEAM_SELF_ADD")
+	case gsteam.SyncAddMember:
+		t.log.Event("TEAM_MEMBER_ADDED")
+	case gsteam.SyncLeave:
+		t.onLeave(packet.Payload)
+	case gsteam.SyncMemberState:
+		t.onMemberState(packet.Payload)
+	case gsteam.SyncChangeLeader:
+		t.onChangeLeader(packet.Payload)
+	default:
+		t.log.Debug("TEAM_SUB_IGNORED", "sub", subMessage, "bytes", len(packet.Payload))
+	}
+	return true
+}
+
+// onInvite ghi nhận một lời mời vào đội và hẹn thời điểm trả lời.
+//
+// Lời mời sống 180-360 giây phía server (tập m_setInvite xoay hai ngăn, đổi
+// ngăn mỗi 180 giây), nên trễ vài giây là hoàn toàn an toàn.
+func (t *TeamState) onInvite(payload []byte, now time.Time) {
+	invite, ok := gsteam.ParseInvite(payload)
+	if !ok {
+		t.log.Error("TEAM_INVITE_PARSE_FAIL", "bytes", len(payload))
+		return
+	}
+	t.log.Event("TEAM_INVITE_RECEIVED", "leader_id", invite.LeaderID, "leader", invite.Name)
+
+	if !t.config.EnableTeam {
+		t.log.Event("TEAM_INVITE_SKIP", "reason", "disabled")
+		return
+	}
+	if t.teamID != 0 {
+		// Server bỏ luôn gói trả lời khi bot đã ở trong đội, gửi cũng vô ích.
+		t.log.Event("TEAM_INVITE_SKIP", "reason", "already_in_team", "team_id", t.teamID)
+		return
+	}
+	if !t.allowed(invite.Name) {
+		t.log.Event("TEAM_INVITE_SKIP", "reason", "not_in_whitelist", "leader", invite.Name)
+		return
+	}
+	if repliedAt, seen := t.repliedTo[invite.LeaderID]; seen && now.Sub(repliedAt) < 30*time.Second {
+		t.log.Event("TEAM_INVITE_SKIP", "reason", "already_replied", "leader", invite.Name)
+		return
+	}
+
+	delay := randomDuration(t.random, t.config.TeamReplyDelayMin, t.config.TeamReplyDelayMax)
+	t.pendingInvite = invite
+	t.pendingReplyAt = now.Add(delay)
+	t.log.Event("TEAM_INVITE_ACCEPT_SCHEDULED", "leader", invite.Name, "delay_ms", delay.Milliseconds())
+}
+
+// onJoinRequest xử lý trường hợp ngược lại: người chơi xin vào đội của bot khi
+// bot đang là đội trưởng.
+func (t *TeamState) onJoinRequest(payload []byte) {
+	request, ok := gsteam.ParseJoinRequest(payload)
+	if !ok {
+		t.log.Error("TEAM_JOIN_REQUEST_PARSE_FAIL", "bytes", len(payload))
+		return
+	}
+	t.log.Event("TEAM_JOIN_REQUEST", "player_id", request.PlayerID, "player", request.Name)
+	if !t.config.EnableTeam || !t.allowed(request.Name) {
+		t.log.Event("TEAM_JOIN_REQUEST_SKIP", "player", request.Name)
+		return
+	}
+	if err := t.send.Send(gsteam.BuildAcceptMember(request.PlayerID, true)); err != nil {
+		t.log.Error("TEAM_ACCEPT_MEMBER_SEND_FAIL", "player", request.Name, "error", err)
+		return
+	}
+	t.log.Event("TEAM_ACCEPT_MEMBER_SENT", "player", request.Name)
+}
+
+// onSelfInfo cập nhật trạng thái đội của chính bot. Đây là bằng chứng duy nhất
+// đáng tin cho biết bot đã ở trong đội.
+func (t *TeamState) onSelfInfo(payload []byte) {
+	info, ok := gsteam.ParseSelfInfo(payload)
+	if !ok {
+		t.log.Error("TEAM_SELF_INFO_PARSE_FAIL", "bytes", len(payload))
+		return
+	}
+	previous := t.teamID
+	t.teamID = info.TeamID
+	t.members = info.Members
+	if len(info.Members) > 0 {
+		// Dòng đầu trong danh sách là đội trưởng.
+		t.leaderID = info.Members[0].PlayerID
+	}
+	if previous != info.TeamID {
+		t.log.Event("TEAM_JOINED", "team_id", info.TeamID, "members", len(info.Members), "leader_id", t.leaderID)
+		return
+	}
+	t.log.Debug("TEAM_SELF_INFO", "team_id", info.TeamID, "members", len(info.Members))
+}
+
+// onLeave xử lý việc một thành viên rời đội, kể cả chính bot.
+func (t *TeamState) onLeave(payload []byte) {
+	playerID, ok := gsteam.ParseLeave(payload)
+	if !ok {
+		return
+	}
+	t.log.Event("TEAM_MEMBER_LEFT", "player_id", playerID)
+	remaining := t.members[:0]
+	for _, member := range t.members {
+		if member.PlayerID != playerID {
+			remaining = append(remaining, member)
+		}
+	}
+	t.members = remaining
+	if len(t.members) <= 1 {
+		t.log.Event("TEAM_DISBANDED", "team_id", t.teamID)
+		t.teamID, t.leaderID, t.members = 0, 0, nil
+	}
+}
+
+// onMemberState cập nhật map và trạng thái online của một đồng đội. Trường map
+// chính là thứ quyết định bot chạy bộ tới hay phải dùng Càn Khôn Phù.
+func (t *TeamState) onMemberState(payload []byte) {
+	state, ok := gsteam.ParseMemberState(payload)
+	if !ok {
+		return
+	}
+	for index := range t.members {
+		if t.members[index].PlayerID != state.PlayerID {
+			continue
+		}
+		t.members[index].Online = state.Online
+		t.members[index].Level = state.Level
+		t.members[index].MapID = state.MapID
+		t.log.Debug("TEAM_MEMBER_STATE", "player_id", state.PlayerID, "map_id", state.MapID, "online", state.Online)
+		return
+	}
+}
+
+// onChangeLeader ghi nhận đội trưởng mới.
+//
+// Bố cục S2C_TEAM_CHANGE_CAPTAIN: [4..7] dwTeamID, [8..11] dwMemberID — bất
+// chấp tên gọi, dwMemberID mới là PlayerID của ĐỘI TRƯỞNG MỚI; client gốc
+// (ProcChangeCaptain) tráo đúng thành viên đó lên vị trí 0 của danh sách.
+func (t *TeamState) onChangeLeader(payload []byte) {
+	if len(payload) < 12 {
+		return
+	}
+	teamID := gsprotocol.U32(payload, 4)
+	if t.teamID != 0 && teamID != t.teamID {
+		t.log.Error("TEAM_LEADER_CHANGED_OTHER_TEAM", "team_id", teamID, "own_team_id", t.teamID)
+		return
+	}
+	t.leaderID = gsprotocol.U32(payload, 8)
+	// Giữ quy ước "phần tử đầu là đội trưởng" giống client, để mọi chỗ đọc danh
+	// sách đều thấy một trạng thái nhất quán.
+	for index := range t.members {
+		if t.members[index].PlayerID == t.leaderID {
+			t.members[0], t.members[index] = t.members[index], t.members[0]
+			break
+		}
+	}
+	t.log.Event("TEAM_LEADER_CHANGED", "leader_id", t.leaderID)
+}
+
+// Tick gửi gói trả lời lời mời khi đã tới hẹn. Gọi định kỳ từ vòng lặp chính.
+func (t *TeamState) Tick(now time.Time) {
+	if t.pendingReplyAt.IsZero() || now.Before(t.pendingReplyAt) {
+		return
+	}
+	invite := t.pendingInvite
+	t.pendingReplyAt = time.Time{}
+
+	if t.teamID != 0 {
+		t.log.Event("TEAM_INVITE_DROP", "reason", "joined_meanwhile", "leader", invite.Name)
+		return
+	}
+	if err := t.send.Send(gsteam.BuildReplyInvite(invite.LeaderID, true)); err != nil {
+		t.log.Error("TEAM_REPLY_SEND_FAIL", "leader", invite.Name, "error", err)
+		return
+	}
+	t.repliedTo[invite.LeaderID] = now
+	// Server không trả lời gì khi từ chối gói này, nên im lặng sau đây là bình
+	// thường. Chỉ SELF_INFO tới mới xác nhận là đã vào đội.
+	t.log.Event("TEAM_REPLY_SENT", "leader", invite.Name, "leader_id", invite.LeaderID, "accept", true)
+}
+
+// allowed kiểm tra tên người mời có nằm trong whitelist không. Whitelist rỗng
+// nghĩa là chấp nhận tất cả.
+func (t *TeamState) allowed(name string) bool {
+	if len(t.config.TeamWhitelist) == 0 {
+		return true
+	}
+	for _, allowed := range t.config.TeamWhitelist {
+		if strings.EqualFold(strings.TrimSpace(allowed), strings.TrimSpace(name)) {
+			return true
+		}
+	}
+	return false
+}
+
+// InTeam cho biết bot có đang ở trong một đội hay không.
+func (t *TeamState) InTeam() bool {
+	return t.teamID != 0
+}
+
+// LeaderID trả về playerID của đội trưởng, 0 khi không ở trong đội.
+func (t *TeamState) LeaderID() uint32 {
+	return t.leaderID
+}
+
+// LeaderMapID trả về id map đội trưởng đang đứng và tên đội trưởng.
+// Kết quả thứ ba là false khi chưa biết thông tin đội trưởng.
+func (t *TeamState) LeaderMapID() (uint32, string, bool) {
+	for _, member := range t.members {
+		if member.PlayerID == t.leaderID {
+			return member.MapID, member.Name, true
+		}
+	}
+	return 0, "", false
+}
+
+// randomDuration chọn một khoảng thời gian ngẫu nhiên trong đoạn cho trước.
+func randomDuration(random *rand.Rand, min, max time.Duration) time.Duration {
+	if max <= min {
+		return min
+	}
+	return min + time.Duration(random.Int63n(int64(max-min)))
+}

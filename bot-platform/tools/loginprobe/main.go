@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/md5"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -15,6 +14,7 @@ import (
 
 	"kiemthe/bot-platform/bot-runtime/accounts"
 	"kiemthe/bot-platform/bot-runtime/bishop"
+	"kiemthe/bot-platform/bot-runtime/botlog"
 )
 
 func loadLocalEnvironment() {
@@ -28,6 +28,14 @@ func loadLocalEnvironment() {
 	}
 	allowed := map[string]struct{}{
 		"BOT_DB_HOST": {}, "BOT_DB_PORT": {}, "BOT_DB_USER": {}, "BOT_DB_PASSWORD": {}, "BOT_DB_NAME": {},
+		"BOT_BISHOP_PORT": {}, "BOT_HANDSHAKE_ONLY": {}, "BOT_GAME_PROTOCOL_VERSION": {}, "BOT_NATIVE_PLACE": {},
+		"BOT_MAPDATA_PATH": {}, "BOT_MAP_CACHE": {}, "BOT_VERBOSE_LOG": {},
+		"BOT_TEAM_AUTO_ACCEPT": {}, "BOT_TEAM_WHITELIST": {},
+		"BOT_MOVEMENT": {}, "BOT_MOUNT": {}, "BOT_FOLLOW_LEADER": {},
+		"BOT_FOLLOW_DISTANCE": {}, "BOT_FOLLOW_SPACING": {}, "BOT_FOLLOW_REPATH": {},
+		"BOT_FOLLOW_RECHECK_SECONDS": {}, "BOT_TELEPORT_COOLDOWN_SECONDS": {},
+		"BOT_TELEPORT_ITEM": {}, "BOT_ITEM_GRANT": {}, "BOT_GRANT_COUNT": {},
+		"BOT_MAX_NEW_REGIONS_PER_MINUTE": {}, "BOT_IDLE_MIN_SECONDS": {}, "BOT_IDLE_MAX_SECONDS": {},
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		key, value, found := strings.Cut(strings.TrimSpace(line), "=")
@@ -240,104 +248,13 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 	// The handshake deadline must not remain as the write deadline for the
 	// server's later ping challenge, which normally arrives minutes later.
 	_ = gsConn.SetWriteDeadline(time.Time{})
-	fixedSizes, err := loadProtocolSizes()
-	if err != nil {
-		logGameEnterError(account, roleName, "protocol_table", err)
-		return
-	}
-	var playerID uint32
-	var syncAckSent bool
-	var loginCompletedAt time.Time
-	processStartedAt := time.Now()
-	var protocolStream gsProtocolStream
-	for frame := 0; ; frame++ {
-		_ = gsConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		payload, recvErr := gsSecure.recv()
-		if recvErr != nil {
-			if ne, ok := recvErr.(net.Error); ok && ne.Timeout() {
-				frame--
-				continue
-			}
-			if loginCompletedAt.IsZero() {
-				logGameEnterError(account, roleName, "receive", recvErr)
-			} else {
-				logDisconnected(account, roleName, recvErr)
-			}
+	session := newGameSession(account, roleName, gsConn, gsSecure, runtimeProtocolTable, runtimeRouter, runtimeGranter, runtimeBehavior, botlog.New(account, roleName, runtimeVerboseLog))
+	if err := session.run(); err != nil {
+		if session.loggedIn() {
+			logDisconnected(account, roleName, err)
 			return
 		}
-		var events gsEvents
-		var inspectErr error
-		events, inspectErr = protocolStream.feed(payload, fixedSizes)
-		if inspectErr != nil {
-			events.lockCode = nil
-			events.ping = nil
-			// Unknown gameplay protocols must not abort the authenticated session.
-			// The protocol table is learned from ptcstat and can be incomplete.
-		}
-		if events.playerID != 0 {
-			playerID = events.playerID
-		}
-		for _, code := range events.lockCode {
-			reply := make([]byte, 5)
-			reply[0] = 0x4f
-			binary.LittleEndian.PutUint32(reply[1:], code)
-			if err := gsSecure.send(reply); err != nil {
-				logConnectionError(account, roleName, loginCompletedAt, "gs_lockcode_reply", err)
-				return
-			}
-		}
-		for _, serverTime := range events.ping {
-			reply := make([]byte, 9)
-			reply[0] = 108 // c2s_ping
-			binary.LittleEndian.PutUint32(reply[1:5], serverTime)
-			binary.LittleEndian.PutUint32(reply[5:9], uint32(time.Since(processStartedAt)/time.Millisecond))
-			_ = gsConn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-			if err := gsSecure.send(reply); err != nil {
-				logConnectionError(account, roleName, loginCompletedAt, "gs_ping_reply", err)
-				return
-			}
-			_ = gsConn.SetWriteDeadline(time.Time{})
-		}
-		for _, gameCodeType := range events.gameCode {
-			value, ok := loginGameCodeValue(gameCodeType, account)
-			if !ok {
-				logLoginError(account, roleName, "gs_gamecode", fmt.Errorf("unsupported type=%d", gameCodeType))
-				continue
-			}
-			reply := make([]byte, 6)
-			reply[0] = 183 // c2s_retgamecode
-			reply[1] = gameCodeType
-			binary.LittleEndian.PutUint32(reply[2:], uint32(value))
-			if err := gsSecure.send(reply); err != nil {
-				logConnectionError(account, roleName, loginCompletedAt, "gs_gamecode_reply", err)
-				return
-			}
-		}
-		if events.syncEnd && !syncAckSent {
-			if playerID == 0 {
-				logLoginError(account, roleName, "gs_sync_ack", errors.New("PLAYER_ID_MISSING"))
-				return
-			}
-			accountHash := md5.Sum([]byte(strings.ToLower(account)))
-			hardwareID := binary.LittleEndian.Uint32(accountHash[:4])
-			seed := binary.LittleEndian.Uint32(accountHash[4:8])
-			syncAck := buildSyncEnd(playerID, hardwareID, 0, seed)
-			if err := gsSecure.send(syncAck); err != nil {
-				logConnectionError(account, roleName, loginCompletedAt, "gs_sync_ack", err)
-				return
-			}
-			syncAckSent = true
-			if loginCompletedAt.IsZero() {
-				loginCompletedAt = time.Now()
-				fmt.Printf("GAME_ENTER_OK account=%s role=%s evidence=sync_ack\n", account, roleName)
-				fmt.Printf("LOGIN_OK account=%s role=%s\n", account, roleName)
-			}
-		}
-		if events.loginEnd && loginCompletedAt.IsZero() {
-			loginCompletedAt = time.Now()
-			fmt.Printf("GAME_ENTER_OK account=%s role=%s evidence=login_end\n", account, roleName)
-			fmt.Printf("LOGIN_OK account=%s role=%s\n", account, roleName)
-		}
+		logGameEnterError(account, roleName, "receive", err)
 	}
 }
 
@@ -354,6 +271,9 @@ func receiveCreateRoleResult(secure *securityStream) (bishop.CreateRoleResult, e
 	}
 }
 
+// loginGameCodeValue tính giá trị trả lời cho thử thách game code của server.
+// Công thức lấy từ client gốc: ghép tiền tố "tt" vào tên tài khoản viết thường
+// rồi tính trên hai ký tự cuối.
 func loginGameCodeValue(gameCodeType byte, account string) (int32, bool) {
 	if gameCodeType != 0 {
 		return 0, false

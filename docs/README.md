@@ -1,89 +1,44 @@
-# Tài liệu `src-bot`
-
-Đây là bộ tài liệu cho toàn bộ mã nguồn hiện tại trong `src-bot`, được lập từ code đang có tại thời điểm viết. Thư mục `old_src` bị loại khỏi phạm vi vì chỉ là code gốc đã cũ để tham khảo logic.
-
-## Bắt đầu từ đâu
-
-1. Đọc [Kiến trúc tổng thể](architecture.md) để hiểu các thành phần và luồng chạy.
-2. Đọc [Build và vận hành](build-and-run.md) để đóng gói, cấu hình và chạy `loginprobe.exe`.
-3. Khi sửa một phần cụ thể, mở tài liệu module tương ứng trong bảng dưới.
-4. Khi muốn lấy code dùng lại, xem [Cẩm nang tái sử dụng](reuse-cookbook.md).
-
-## Mục lục theo nhóm
-
-### Tổng quan và vận hành
+# Tài liệu bot AI Kiếm Thế (`src-bot`)
 
 | Tài liệu | Nội dung |
 |---|---|
-| [Kiến trúc tổng thể](architecture.md) | Thành phần, dependency, lifecycle, luồng đăng nhập và luồng điều khiển |
-| [Build và vận hành](build-and-run.md) | Yêu cầu môi trường, build hardened, triển khai, chạy và dừng chương trình |
-| [Cấu hình](configuration.md) | Toàn bộ biến môi trường, giá trị mặc định, nguồn cấu hình và hằng số vận hành |
-| [Cẩm nang tái sử dụng](reuse-cookbook.md) | Cách tách và dùng lại parser, vault, DB registrar, API, queue và protocol |
-| [Kiểm thử và giới hạn](testing-and-limitations.md) | Trạng thái test, rủi ro, giới hạn nền tảng và checklist thay đổi |
-| [Danh mục mã nguồn](source-inventory.md) | Ánh xạ từng file hiện tại sang tài liệu giải thích |
+| [features.md](features.md) | Bot hiện có chức năng gì + lưu ý từng chức năng |
+| [architecture.md](architecture.md) | Kiến trúc, khởi động, build, cấu hình, log |
+| [protocol.md](protocol.md) | Giao thức Bishop/GameServer, hệ toạ độ, dữ liệu địa hình, chi phí phía GS |
+| [roadmap-team-movement.md](roadmap-team-movement.md) | Kế hoạch: tự nhận PT + di chuyển tự nhiên toàn map |
+| [gameserver-scripts.md](gameserver-scripts.md) | **Script Lua trên server** — file nào mới/đã sửa, hàm nào, chép vào đâu |
+| [paths.md](paths.md) | **Đường dẫn cố định** — client, server, map, Ghidra, old_src |
 
-### Tính năng runtime
-
-| Tài liệu | Package/chức năng |
-|---|---|
-| [Đọc và kiểm tra danh sách tài khoản](features/accounts.md) | `bot-runtime/accounts` |
-| [Kho tài khoản mã hóa](features/account-vault.md) | `bot-runtime/accountvault` |
-| [Đăng ký DB và bảo vệ theo máy](features/registration-and-machine-protection.md) | `bot-runtime/registration`, `bot-runtime/machineprotect` |
-| [Giao thức Bishop](features/bishop-protocol.md) | `bot-runtime/bishop` |
-| [Admin HTTP API](features/admin-api.md) | `bot-runtime/adminapi` |
-| [Hàng đợi lệnh GameServer/Lua](features/control-queue.md) | `bot-runtime/controlqueue` |
-
-### Chương trình và công cụ
-
-| Tài liệu | Chương trình |
-|---|---|
-| [Loginprobe](tools/loginprobe.md) | Tiến trình bot chính, controller, đăng nhập và giữ phiên |
-| [Accountpack](tools/accountpack.md) | Sinh catalog mã hóa nhúng vào executable |
-
-### Tham chiếu
-
-| Tài liệu | Nội dung |
-|---|---|
-| [Giao thức mạng](reference/network-protocol.md) | Frame bảo mật, Bishop packet, GameServer stream và phản hồi challenge |
-| [Định dạng lệnh](reference/command-api.md) | HTTP request/response và lệnh TSV từ Lua |
-| [Định dạng dữ liệu](reference/data-formats.md) | File account, env, generated Go, journal và checkpoint |
-| [Log và xử lý sự cố](reference/logging-and-troubleshooting.md) | Ý nghĩa log, lỗi khởi động, lỗi đăng nhập và cách khoanh vùng |
-
-## Bản đồ mã nguồn
+**Bot đang là**: tiến trình quản lý tài khoản + đăng nhập tự động, giữ nhân vật online, tự nhận PT, đi lại trong map và bám theo đội trưởng.
+**Chưa là**: bot chiến đấu. Không đánh quái, không nhặt đồ, không làm nhiệm vụ, không chat.
 
 ```text
 src-bot/
 |-- bot-platform/
 |   |-- bot-runtime/
-|   |   |-- accounts/          # Parse và validate file account
-|   |   |-- accountvault/      # Catalog mã hóa + journal đổi mật khẩu
-|   |   |-- adminapi/          # HTTP API có Basic Auth
-|   |   |-- bishop/            # Packet login/create/select role
-|   |   |-- controlqueue/      # Đọc TSV queue + checkpoint
-|   |   |-- machineprotect/    # Windows DPAPI LocalMachine
-|   |   `-- registration/      # Đồng bộ account với MySQL
-|   |-- data_account/          # Dữ liệu đầu vào nhạy cảm
-|   `-- tools/
-|       |-- accountpack/       # Generator catalog nhúng
-|       `-- loginprobe/        # Executable chính
-|-- build/                     # Script build và artifact triển khai
-`-- docs/                      # Bộ tài liệu này
+|   |   |-- accounts, accountvault, machineprotect   # tài khoản + mã hoá
+|   |   |-- adminapi, controlqueue, registration     # điều khiển + DB
+|   |   |-- bishop                                   # packet đăng nhập
+|   |   |-- gsprotocol, gsworld, gsteam, gsmove, gsitem  # giao thức trong game
+|   |   |-- botbehavior, botlog                      # hành vi + log
+|   |   |-- mapdata                                  # địa hình + đồ thị đường đi
+|   |   `-- grantqueue                               # kênh xin vật phẩm
+|   |-- data_account/          # data.txt (nhạy cảm)
+|   `-- tools/{accountpack,loginprobe,protocolgen,mapdb}
+|-- build/gameserver-script/   # script Lua phải cài thủ công lên GameServer
+|-- build/                     # script build + artifact
+|-- old_src/                   # source game gốc (tham chiếu logic)
+`-- docs/
 ```
 
-## Nguyên tắc an toàn khi đọc và cập nhật tài liệu
+**Nguồn tham chiếu khi cần logic game** — đường dẫn cụ thể ở [paths.md](paths.md):
 
-- Không đưa username, password hoặc role thật từ `data_account/data.txt` vào tài liệu, log mẫu hay issue.
-- Không sửa trực tiếp `embedded_data_generated.go`; chạy `tools/accountpack` để sinh lại.
-- `loginprobe.credentials` và `loginprobe.queue-state.bin` là state mã hóa gắn với máy tạo/chạy, không phải file portable.
-- Mọi mô tả protocol trong tài liệu phản ánh đúng code hiện tại; chỗ nào chưa có xác nhận từ server thật phải được ghi là giả định hoặc giới hạn.
+1. `$OLDSRC` — source game **cũ**, chỉ là tham khảo. Dựng packet theo nó và **chạy thử trước**.
+2. `$GS\setting`, `$GS\map_publish` — dữ liệu vận hành thật của server đang chạy.
+3. Ghidra (`GS.gpr` → `GS1.exe`, `Game.exe`) — **chỉ khi packet dựng từ `old_src` không hoạt động**. Quy trình: [protocol.md §1](protocol.md#1-old_src-là-tham-khảo-không-phải-chân-lý).
 
-## Kiểm chứng snapshot
+**Ràng buộc thiết kế**: GameServer là nút cổ chai của cả hệ thống. Ưu tiên tính sẵn lúc build > tính lúc chạy phía bot > hỏi GS. Chi tiết chi phí: [protocol.md §5.1](protocol.md#51-một-lệnh-di-chuyển-tốn-gì-của-gameserver).
 
-Ở snapshot này đã chạy thành công:
+**Có phần chạy trên GameServer**: hai script Lua (`admincard.lua` đã sửa, `bot_item_grant.lua` mới) nằm ngoài repo này. Trước khi dựng lại server, đọc [gameserver-scripts.md](gameserver-scripts.md).
 
-```text
-go test ./...
-go vet ./...
-```
-
-Các package hiện không có file test, nên kết quả trên xác nhận compile/vet chứ chưa thay thế test hồi quy protocol, journal, queue hoặc end-to-end login. Markdown đã được kiểm tra link nội bộ, code fence và trailing whitespace; không tìm thấy credential account thật trong nội dung docs.
+**An toàn**: không đưa credential thật từ `data_account/data.txt` vào tài liệu/log/issue; không sửa tay `embedded_data_generated.go` (chạy `tools/accountpack`); `loginprobe.credentials` và `loginprobe.queue-state.bin` gắn theo máy, không portable.

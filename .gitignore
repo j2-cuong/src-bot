@@ -10,3 +10,10 @@ build/loginprobe.env
 bot-platform/tools/loginprobe/loginprobe.credentials
 build/bot-platform/loginprobe.credentials
 build/bot-platform/loginprobe.queue-state.bin
+
+# File du lieu dia hinh do tools/mapdb sinh ra luc build (~28 MB)
+mapdata.db
+*.exe
+
+# Local map extraction artifacts (PAK contents, manifests, and helper runtime)
+build/map-assets-extracted/

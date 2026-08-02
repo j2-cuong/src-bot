@@ -32,6 +32,9 @@ func runApplication() error {
 		runHandshake(port)
 		return nil
 	}
+	initRuntime()
+	defer closeRuntime()
+
 	gameVersion, err := configuredInt("BOT_GAME_PROTOCOL_VERSION", 79, 0, 255)
 	if err != nil {
 		return err
@@ -85,6 +88,8 @@ func runApplication() error {
 		_ = listener.Close()
 		return err
 	}
+	initItemGrant(queueDirectory, botRoleNames(vault))
+
 	checkpointPath, err := queueCheckpointPath()
 	if err != nil {
 		_ = listener.Close()
@@ -152,6 +157,19 @@ func runApplication() error {
 		return fmt.Errorf("shutdown admin API: %w", err)
 	}
 	return nil
+}
+
+// botRoleNames liệt kê tên nhân vật của mọi bot trong catalog, dùng làm danh bạ
+// cho script cấp vật phẩm phía GameServer.
+func botRoleNames(vault *accountvault.Vault) []string {
+	metadata := vault.List()
+	roles := make([]string, 0, len(metadata))
+	for _, account := range metadata {
+		if account.RoleName != "" {
+			roles = append(roles, account.RoleName)
+		}
+	}
+	return roles
 }
 
 func ensureAccountCatalog(registrar *registration.Registrar, vault *accountvault.Vault) error {

@@ -1,0 +1,264 @@
+package main
+
+import (
+	"crypto/md5"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/botbehavior"
+	"kiemthe/bot-platform/bot-runtime/botlog"
+	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+)
+
+// Id các protocol phiên phải tự trả lời để giữ kết nối. Những cái này không
+// thuộc về hành vi game nên xử lý ngay tại đây thay vì đẩy cho botbehavior.
+const (
+	protocolSyncPlayerEnd  uint8 = 67  // s2c_syncplayerend -> gửi sync ack
+	protocolLockCode       uint8 = 88  // s2c_lockcode      -> phản hồi chống bot
+	protocolPing           uint8 = 130 // s2c_ping          -> giữ kết nối
+	protocolPlayerLoginEnd uint8 = 165 // s2c_playerloginend
+	protocolAskGameCode    uint8 = 219 // s2c_askgamecode   -> phản hồi chống bot
+	protocolSyncCurPlayer  uint8 = 68  // s2c_synccurplayer -> lấy playerID
+
+	replyLockCode uint8 = 79  // c2s_lockcode
+	replyPing     uint8 = 108 // c2s_ping
+	replyGameCode uint8 = 183 // c2s_retgamecode
+)
+
+// secureSender bọc luồng đã mã hoá thành interface gửi gói cho botbehavior,
+// đồng thời khoá ghi để nhiều goroutine không xen kẽ gói vào nhau.
+type secureSender struct {
+	mu     sync.Mutex
+	stream *securityStream
+	conn   net.Conn
+}
+
+// Send gửi một gói đã dựng sẵn ra GameServer.
+func (s *secureSender) Send(packet []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_ = s.conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	defer s.conn.SetWriteDeadline(time.Time{})
+	return s.stream.send(packet)
+}
+
+// gameSession là một phiên đã vào game: đọc luồng packet, tự trả lời các gói
+// giữ kết nối và đẩy phần còn lại cho hành vi bot.
+type gameSession struct {
+	account  string
+	role     string
+	conn     net.Conn
+	stream   *securityStream
+	table    *gsprotocol.Table
+	packets  *gsprotocol.Stream
+	sender   *secureSender
+	bot      *botbehavior.Bot
+	log      *botlog.Logger
+	started  time.Time
+	playerID uint32
+
+	syncAckSent      bool
+	loginCompletedAt time.Time
+	lastUnknownLog   time.Time
+}
+
+// newGameSession dựng một phiên trên kết nối GameServer đã bắt tay xong.
+func newGameSession(account, role string, conn net.Conn, stream *securityStream,
+	table *gsprotocol.Table, router botbehavior.Router, granter botbehavior.ItemGranter,
+	config botbehavior.Config, log *botlog.Logger) *gameSession {
+
+	sender := &secureSender{stream: stream, conn: conn}
+	// Mỗi tài khoản một seed riêng để đàn bot không đồng pha: nếu tất cả cùng
+	// chọn đích và cùng đổi region một lúc thì tải dồn vào GameServer theo đợt.
+	seed := int64(binary.LittleEndian.Uint32(md5Sum(strings.ToLower(account))[:4]))
+	return &gameSession{
+		account: account,
+		role:    role,
+		conn:    conn,
+		stream:  stream,
+		table:   table,
+		packets: gsprotocol.NewStream(table),
+		sender:  sender,
+		bot:     botbehavior.New(config, log, sender, router, granter, role, seed),
+		log:     log,
+		started: time.Now(),
+	}
+}
+
+// run chạy vòng lặp đọc cho tới khi mất kết nối hoặc gặp lỗi không phục hồi được.
+func (s *gameSession) run() error {
+	fixed, dynamic := s.table.Counts()
+	s.log.Event("GS_SESSION_START",
+		"protocol_table", s.table.Len(), "fixed", fixed, "dynamic", dynamic,
+		"verified_overrides", fmt.Sprint(s.table.VerifiedIDs()))
+
+	defer s.bot.Close(time.Now())
+
+	for {
+		_ = s.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		payload, err := s.stream.recv()
+		now := time.Now()
+		if err != nil {
+			if networkError, ok := err.(net.Error); ok && networkError.Timeout() {
+				// Hết thời gian chờ đọc là bình thường: server chỉ gửi khi có
+				// việc. Dùng nhịp này để chạy các quyết định theo thời gian.
+				s.bot.Tick(now)
+				continue
+			}
+			return err
+		}
+
+		packets, unknowns := s.packets.Feed(payload)
+		for _, unknown := range unknowns {
+			s.reportUnknown(unknown, now)
+		}
+		for _, packet := range packets {
+			if err := s.dispatch(packet, now); err != nil {
+				return err
+			}
+		}
+		s.bot.Tick(now)
+	}
+}
+
+// dispatch xử lý một gói: tự trả lời các gói giữ kết nối, còn lại đẩy cho bot.
+func (s *gameSession) dispatch(packet gsprotocol.Packet, now time.Time) error {
+	switch packet.Protocol {
+	case protocolSyncCurPlayer:
+		if id := gsprotocol.U32(packet.Payload, 1); id != 0 {
+			s.playerID = id
+		}
+	case protocolLockCode:
+		return s.replyLockCode(packet.Payload)
+	case protocolPing:
+		return s.replyPing(packet.Payload)
+	case protocolAskGameCode:
+		return s.replyGameCode(packet.Payload)
+	case protocolSyncPlayerEnd:
+		if err := s.sendSyncAck(now); err != nil {
+			return err
+		}
+	case protocolPlayerLoginEnd:
+		s.markLoggedIn(now, "login_end")
+	}
+
+	s.bot.Handle(packet, now)
+	return nil
+}
+
+// replyLockCode trả lời thử thách chống bot bằng chính mã server gửi tới.
+func (s *gameSession) replyLockCode(payload []byte) error {
+	reply := make([]byte, 5)
+	reply[0] = replyLockCode
+	gsprotocol.PutU32(reply, 1, gsprotocol.U32(payload, 1))
+	if err := s.sender.Send(reply); err != nil {
+		return fmt.Errorf("gửi phản hồi lock code: %w", err)
+	}
+	s.log.Debug("GS_LOCKCODE_REPLY")
+	return nil
+}
+
+// replyPing trả lời ping của server kèm thời gian chạy của tiến trình.
+func (s *gameSession) replyPing(payload []byte) error {
+	reply := make([]byte, 9)
+	reply[0] = replyPing
+	gsprotocol.PutU32(reply, 1, gsprotocol.U32(payload, 1))
+	gsprotocol.PutU32(reply, 5, uint32(time.Since(s.started)/time.Millisecond))
+	if err := s.sender.Send(reply); err != nil {
+		return fmt.Errorf("gửi phản hồi ping: %w", err)
+	}
+	s.log.Debug("GS_PING_REPLY")
+	return nil
+}
+
+// replyGameCode trả lời thử thách game code, giá trị tính từ tên tài khoản.
+func (s *gameSession) replyGameCode(payload []byte) error {
+	codeType := gsprotocol.U8(payload, 3)
+	value, ok := loginGameCodeValue(codeType, s.account)
+	if !ok {
+		s.log.Error("GS_GAMECODE_UNSUPPORTED", "type", codeType)
+		return nil
+	}
+	reply := make([]byte, 6)
+	reply[0] = replyGameCode
+	reply[1] = codeType
+	gsprotocol.PutU32(reply, 2, uint32(value))
+	if err := s.sender.Send(reply); err != nil {
+		return fmt.Errorf("gửi phản hồi game code: %w", err)
+	}
+	s.log.Debug("GS_GAMECODE_REPLY", "type", codeType)
+	return nil
+}
+
+// sendSyncAck gửi xác nhận đồng bộ, bước cuối để server coi bot đã vào game.
+func (s *gameSession) sendSyncAck(now time.Time) error {
+	if s.syncAckSent {
+		return nil
+	}
+	if s.playerID == 0 {
+		s.log.Error("GS_SYNC_ACK_SKIP", "reason", "chưa biết player id")
+		return errors.New("PLAYER_ID_MISSING")
+	}
+	accountHash := md5Sum(strings.ToLower(s.account))
+	hardwareID := binary.LittleEndian.Uint32(accountHash[:4])
+	seed := binary.LittleEndian.Uint32(accountHash[4:8])
+	if err := s.sender.Send(buildSyncEnd(s.playerID, hardwareID, 0, seed)); err != nil {
+		return fmt.Errorf("gửi sync ack: %w", err)
+	}
+	s.syncAckSent = true
+	s.markLoggedIn(now, "sync_ack")
+	return nil
+}
+
+// markLoggedIn ghi nhận thời điểm vào game thành công, chỉ log một lần.
+func (s *gameSession) markLoggedIn(now time.Time, evidence string) {
+	if !s.loginCompletedAt.IsZero() {
+		return
+	}
+	s.loginCompletedAt = now
+	s.log.Event("GAME_ENTER_OK", "evidence", evidence)
+	s.log.Event("LOGIN_OK")
+}
+
+// reportUnknown ghi log protocol lạ, có tiết chế để không tràn log.
+//
+// Đây chính là danh sách cần đối chiếu với Ghidra khi nghi bảng kích thước sinh
+// từ old_src đã lệch so với server đang chạy.
+func (s *gameSession) reportUnknown(unknown gsprotocol.UnknownProtocol, now time.Time) {
+	if now.Sub(s.lastUnknownLog) < 10*time.Second {
+		return
+	}
+	s.lastUnknownLog = now
+	s.log.Error("GS_PROTOCOL_UNKNOWN",
+		"id", unknown.Protocol,
+		"count", unknown.Count,
+		"head_hex", hexString(unknown.Head),
+		"desyncs", s.packets.Desyncs(),
+		"seen", s.packets.UnknownSummary())
+}
+
+// loggedIn cho biết phiên đã vào game thành công hay chưa.
+func (s *gameSession) loggedIn() bool {
+	return !s.loginCompletedAt.IsZero()
+}
+
+// md5Sum tính MD5 của một chuỗi, dùng để sinh hardware id và seed ngẫu nhiên.
+func md5Sum(value string) []byte {
+	sum := md5.Sum([]byte(value))
+	return sum[:]
+}
+
+// hexString đổi một dãy byte thành chuỗi hex để in ra log.
+func hexString(data []byte) string {
+	const digits = "0123456789abcdef"
+	out := make([]byte, 0, len(data)*2)
+	for _, value := range data {
+		out = append(out, digits[value>>4], digits[value&0xf])
+	}
+	return string(out)
+}

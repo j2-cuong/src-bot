@@ -1,0 +1,243 @@
+// Package gsitem theo dõi túi đồ và dựng các gói dùng vật phẩm.
+//
+// Vật phẩm được server định danh bằng VỊ TRÍ Ô TRONG TÚI (room, x, y) chứ không
+// phải bằng id, nên muốn dùng một món đồ thì bắt buộc phải theo dõi túi trước.
+package gsitem
+
+import (
+	"sync"
+
+	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+)
+
+// Id các protocol liên quan tới vật phẩm và hộp thoại script.
+const (
+	ProtocolSyncItem   uint8 = 98  // s2c_syncitem: đồng bộ một ô trong túi
+	ProtocolRemoveItem uint8 = 99  // s2c_removeitem: xoá một vật phẩm
+	ProtocolUseItem    uint8 = 89  // c2s_playeruseitem
+	ProtocolUIScript   uint8 = 103 // s2c_playeruiscript: hộp thoại do script mở
+	ProtocolSelectUI   uint8 = 95  // c2s_playerselui: chọn một dòng trong hộp thoại
+	ProtocolUseResult  uint8 = 140 // s2c_useitem_result
+	UISelectDialog     uint8 = 0   // UI_SELECTDIALOG
+)
+
+// Template nhận dạng một loại vật phẩm theo bốn trường phân loại của game.
+type Template struct {
+	Genre      uint8
+	Detail     uint16
+	Particular uint16
+	Level      uint8
+}
+
+// QianKunFu10 và QianKunFu100 là hai loại Càn Khôn Phù — vật phẩm dịch chuyển
+// tới chỗ đồng đội. Bảng phân loại lấy từ setting item của server: {18,1,85,1}
+// cho loại 10 lần và {18,1,91,1} cho loại 100 lần.
+var (
+	QianKunFu10  = Template{Genre: 18, Detail: 1, Particular: 85, Level: 1}
+	QianKunFu100 = Template{Genre: 18, Detail: 1, Particular: 91, Level: 1}
+)
+
+// Item là một vật phẩm đang nằm trong túi, kèm vị trí ô để dùng nó.
+type Item struct {
+	ID       uint32
+	Room     uint8
+	X        uint8
+	Y        uint8
+	Template Template
+	Count    uint16
+}
+
+// Inventory giữ toàn bộ vật phẩm bot biết. An toàn khi dùng từ nhiều goroutine.
+type Inventory struct {
+	mu    sync.RWMutex
+	items map[uint32]Item
+}
+
+// NewInventory tạo một túi đồ rỗng.
+func NewInventory() *Inventory {
+	return &Inventory{items: make(map[uint32]Item)}
+}
+
+// Apply nạp một packet và cập nhật túi đồ. Trả về true nếu packet thuộc nhóm
+// vật phẩm, để nơi gọi biết có cần ghi log hay không.
+func (i *Inventory) Apply(packet gsprotocol.Packet) bool {
+	switch packet.Protocol {
+	case ProtocolSyncItem:
+		i.applySync(packet.Payload)
+		return true
+	case ProtocolRemoveItem:
+		i.remove(gsprotocol.U32(packet.Payload, 1))
+		return true
+	}
+	return false
+}
+
+// applySync đọc KITEM_SYNC (biến độ dài). Bố cục phần đầu:
+// [0] protocol, [1..2] wProtocolSize, [3] byRoom, [4] byY, [5] byX,
+// [6..9] nItemPrice, [10..13] nGameIndex, [14..17] dwID, [18] byGenre,
+// [19..20] wDetail, [21..22] wParticular, [23] byLevel, [24] byLucky,
+// [25..72] anGenInfo[12], [73] byVersion, [74..77] dwRandomSeed, [78..79] wCount.
+//
+// Chú ý: trong source gốc thứ tự khai báo là byRoom, byY, byX (comment trong
+// header bị chú thích ngược). Bot ghi log cả ba giá trị để đối chiếu lại khi
+// chạy thật trên server.
+func (i *Inventory) applySync(payload []byte) {
+	if len(payload) < 24 {
+		return
+	}
+	id := gsprotocol.U32(payload, 14)
+	if id == 0 {
+		return
+	}
+	item := Item{
+		ID:   id,
+		Room: gsprotocol.U8(payload, 3),
+		Y:    gsprotocol.U8(payload, 4),
+		X:    gsprotocol.U8(payload, 5),
+		Template: Template{
+			Genre:      gsprotocol.U8(payload, 18),
+			Detail:     gsprotocol.U16(payload, 19),
+			Particular: gsprotocol.U16(payload, 21),
+			Level:      gsprotocol.U8(payload, 23),
+		},
+		Count: gsprotocol.U16(payload, 78),
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.items[id] = item
+}
+
+// remove xoá một vật phẩm khỏi túi khi server báo đã mất.
+func (i *Inventory) remove(id uint32) {
+	if id == 0 {
+		return
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	delete(i.items, id)
+}
+
+// Find tìm vật phẩm đầu tiên khớp một trong các loại đã cho. Dùng để tìm Càn
+// Khôn Phù mà không cần biết bot đang giữ loại 10 lần hay 100 lần.
+func (i *Inventory) Find(templates ...Template) (Item, bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	for _, item := range i.items {
+		for _, template := range templates {
+			if item.Template == template {
+				return item, true
+			}
+		}
+	}
+	return Item{}, false
+}
+
+// Count trả về số vật phẩm đang theo dõi, dùng cho log chẩn đoán.
+func (i *Inventory) Count() int {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return len(i.items)
+}
+
+// BuildUseItem dựng gói dùng vật phẩm theo vị trí ô (KPLAYER_USEITEM, 4 byte):
+// [1] byRoom, [2] byX, [3] byY.
+func BuildUseItem(room, x, y uint8) []byte {
+	return []byte{ProtocolUseItem, room, x, y}
+}
+
+// UIScript là hộp thoại do script phía server mở ra, ví dụ danh sách đồng đội
+// khi dùng Càn Khôn Phù.
+type UIScript struct {
+	UIID      uint8
+	OptionNum uint8
+	Param1    uint8
+	Param2    uint8
+	Param     int32
+	Question  string
+	// Options contains selectable answers only. Select dialogs use pipe
+	// separators; other UI payloads may still use NUL-separated strings.
+	Options []string
+	Raw     []byte
+}
+
+// ParseUIScript đọc PLAYER_UISCRIPT_SYNC (biến độ dài):
+// [3] m_bUIId, [4] m_bOptionNum, [5] m_bParam1, [6] m_bParam2,
+// [7..10] m_nParam, [11..12] m_nBufferLen, [13..] nội dung.
+//
+// Định dạng nội dung chưa được xác nhận trên server thật, nên hàm giữ nguyên
+// Raw để log hex và đối chiếu lại.
+func ParseUIScript(payload []byte) (UIScript, bool) {
+	if len(payload) < 13 {
+		return UIScript{}, false
+	}
+	length := int(gsprotocol.U16(payload, 11))
+	end := 13 + length
+	if end > len(payload) {
+		end = len(payload)
+	}
+	content := payload[13:end]
+	script := UIScript{
+		UIID:      gsprotocol.U8(payload, 3),
+		OptionNum: gsprotocol.U8(payload, 4),
+		Param1:    gsprotocol.U8(payload, 5),
+		Param2:    gsprotocol.U8(payload, 6),
+		Param:     gsprotocol.I32(payload, 7),
+		Raw:       append([]byte(nil), content...),
+	}
+	if script.UIID == UISelectDialog && script.Param1 == 0 {
+		parts := splitPipe(content)
+		if len(parts) > 0 {
+			script.Question = parts[0]
+		}
+		for index := 1; index < len(parts) && len(script.Options) < int(script.OptionNum); index++ {
+			script.Options = append(script.Options, parts[index])
+		}
+		return script, true
+	}
+	for _, chunk := range splitNul(content) {
+		if chunk != "" {
+			script.Options = append(script.Options, chunk)
+		}
+	}
+	return script, true
+}
+
+func splitPipe(data []byte) []string {
+	result := make([]string, 0, 8)
+	start := 0
+	for index := 0; index <= len(data); index++ {
+		if index == len(data) || data[index] == '|' || data[index] == 0 {
+			result = append(result, string(data[start:index]))
+			start = index + 1
+		}
+	}
+	return result
+}
+
+// splitNul tách một khối byte thành các chuỗi ngăn cách bởi byte NUL.
+func splitNul(data []byte) []string {
+	result := make([]string, 0, 8)
+	start := 0
+	for index := 0; index <= len(data); index++ {
+		if index == len(data) || data[index] == 0 {
+			if index > start {
+				result = append(result, string(data[start:index]))
+			}
+			start = index + 1
+		}
+	}
+	return result
+}
+
+// BuildSelectUI dựng gói chọn một dòng trong hộp thoại script
+// (PLAYER_SELECTUI_COMMAND, 17 byte): [1..4] nSelectIndex, [5..8] nSelectType,
+// [9..12] nParam1, [13..16] nParam2.
+func BuildSelectUI(selectIndex, selectType, param1, param2 int32) []byte {
+	packet := make([]byte, 17)
+	packet[0] = ProtocolSelectUI
+	gsprotocol.PutI32(packet, 1, selectIndex)
+	gsprotocol.PutI32(packet, 5, selectType)
+	gsprotocol.PutI32(packet, 9, param1)
+	gsprotocol.PutI32(packet, 13, param2)
+	return packet
+}
