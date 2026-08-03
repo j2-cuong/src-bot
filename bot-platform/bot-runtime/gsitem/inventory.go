@@ -5,6 +5,7 @@
 package gsitem
 
 import (
+	"sort"
 	"sync"
 
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -130,6 +131,45 @@ func (i *Inventory) Find(templates ...Template) (Item, bool) {
 		}
 	}
 	return Item{}, false
+}
+
+// FindID tra một vật phẩm theo id.
+//
+// Vị trí ô ĐỔI khi túi được sắp xếp lại, nên trước mỗi lệnh tác động lên vật
+// phẩm phải tra lại theo id chứ không dùng vị trí đã ghi nhớ từ trước.
+func (i *Inventory) FindID(id uint32) (Item, bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	item, ok := i.items[id]
+	return item, ok
+}
+
+// Snapshot trả về bản sao toàn bộ vật phẩm đang theo dõi.
+//
+// Thứ tự map trong Go là ngẫu nhiên, nên hàm này sắp xếp theo (Room, Y, X) để
+// bot mặc đồ theo một trình tự ỔN ĐỊNH giữa các lần chạy. Không có nó thì cùng
+// một tình huống lại sinh ra chuỗi packet khác nhau, rất khó truy lỗi.
+func (i *Inventory) Snapshot() []Item {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+
+	result := make([]Item, 0, len(i.items))
+	for _, item := range i.items {
+		result = append(result, item)
+	}
+	sort.Slice(result, func(a, b int) bool {
+		if result[a].Room != result[b].Room {
+			return result[a].Room < result[b].Room
+		}
+		if result[a].Y != result[b].Y {
+			return result[a].Y < result[b].Y
+		}
+		if result[a].X != result[b].X {
+			return result[a].X < result[b].X
+		}
+		return result[a].ID < result[b].ID
+	})
+	return result
 }
 
 // Count trả về số vật phẩm đang theo dõi, dùng cho log chẩn đoán.

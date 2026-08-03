@@ -11,6 +11,14 @@ set "ENV_TEMPLATE=%BUILD_DIR%loginprobe.env.example"
 set "ACCOUNT_INPUT=%BOT_PLATFORM%\data_account\data.txt"
 set "MAPDATA_SOURCE=%BUILD_DIR%bot-platform\mapdata.db"
 
+rem Thu muc GameServer chua setting item, dung de sinh bang dieu kien mac do.
+rem Dat BOT_GAMESERVER_DIR de tro sang cho khac.
+if defined BOT_GAMESERVER_DIR (
+    set "GAMESERVER_SETTING=%BOT_GAMESERVER_DIR%"
+) else (
+    set "GAMESERVER_SETTING=%SOURCE_ROOT%\..\Sever\Gameserver"
+)
+
 if defined BOT_MAPDATA_SOURCE (
     set "MAPDATA_SOURCE=%BOT_MAPDATA_SOURCE%"
 ) else if not exist "%MAPDATA_SOURCE%" if exist "%BOT_PLATFORM%\mapdata.db" (
@@ -47,7 +55,7 @@ if not exist "%LOCAL_ENV%" (
     echo [NOTICE] Created "%LOCAL_ENV%". Set the DB connection before running loginprobe.exe.
 )
 
-powershell -NoProfile -Command "$allowed = @('BOT_DB_HOST','BOT_DB_PORT','BOT_DB_USER','BOT_DB_PASSWORD','BOT_DB_NAME','BOT_BISHOP_PORT','BOT_HANDSHAKE_ONLY','BOT_GAME_PROTOCOL_VERSION','BOT_NATIVE_PLACE','BOT_MAPDATA_PATH','BOT_MAP_CACHE','BOT_FOLLOW_DISTANCE','BOT_FOLLOW_SPACING','BOT_FOLLOW_REPATH','BOT_FOLLOW_RECHECK_SECONDS','BOT_TELEPORT_COOLDOWN_SECONDS','BOT_VERBOSE_LOG','BOT_TEAM_AUTO_ACCEPT','BOT_TEAM_WHITELIST','BOT_MOVEMENT','BOT_MOUNT','BOT_FOLLOW_LEADER','BOT_TELEPORT_ITEM','BOT_ITEM_GRANT','BOT_GRANT_COUNT','BOT_MAX_NEW_REGIONS_PER_MINUTE','BOT_IDLE_MIN_SECONDS','BOT_IDLE_MAX_SECONDS'); $unsupported = @(); $lineNumber = 0; foreach ($raw in Get-Content -LiteralPath '%LOCAL_ENV%') { $lineNumber++; $line = $raw.Trim(); if (-not $line -or $line.StartsWith('#')) { continue }; $key = ($line -split '=', 2)[0].Trim(); if ($allowed -notcontains $key) { $unsupported += $lineNumber } }; if ($unsupported.Count -gt 0) { Write-Error ('ENV contains unsupported entries at line(s): ' + ($unsupported -join ', ') + '. Values are suppressed.'); exit 1 }"
+powershell -NoProfile -Command "$allowed = @('BOT_DB_HOST','BOT_DB_PORT','BOT_DB_USER','BOT_DB_PASSWORD','BOT_DB_NAME','BOT_BISHOP_PORT','BOT_HANDSHAKE_ONLY','BOT_GAME_PROTOCOL_VERSION','BOT_NATIVE_PLACE','BOT_MAPDATA_PATH','BOT_MAP_CACHE','BOT_FOLLOW_DISTANCE','BOT_FOLLOW_SPACING','BOT_FOLLOW_REPATH','BOT_FOLLOW_RECHECK_SECONDS','BOT_FOLLOW_RECALL_DISTANCE','BOT_FOLLOW_RECALL_MIN_GAP','BOT_TELEPORT_COOLDOWN_SECONDS','BOT_TELEPORT_RETRY_COOLDOWN_SECONDS','BOT_VERBOSE_LOG','BOT_TEAM_AUTO_ACCEPT','BOT_TEAM_WHITELIST','BOT_MOVEMENT','BOT_MOUNT','BOT_SPREAD','BOT_SPREAD_SPACING','BOT_FOLLOW_LEADER','BOT_TELEPORT_ITEM','BOT_ITEM_GRANT','BOT_GRANT_COUNT','BOT_MAX_NEW_REGIONS_PER_MINUTE','BOT_IDLE_MIN_SECONDS','BOT_IDLE_MAX_SECONDS','BOT_ONBOARD','BOT_ONBOARD_EXISTING_ROLE','BOT_ONBOARD_HORSE','BOT_ONBOARD_HORSE_NAME','BOT_AUTO_EQUIP'); $unsupported = @(); $lineNumber = 0; foreach ($raw in Get-Content -LiteralPath '%LOCAL_ENV%') { $lineNumber++; $line = $raw.Trim(); if (-not $line -or $line.StartsWith('#')) { continue }; $key = ($line -split '=', 2)[0].Trim(); if ($allowed -notcontains $key) { $unsupported += $lineNumber } }; if ($unsupported.Count -gt 0) { Write-Error ('ENV contains unsupported entries at line(s): ' + ($unsupported -join ', ') + '. Values are suppressed.'); exit 1 }"
 if errorlevel 1 exit /b 1
 
 powershell -NoProfile -Command "$stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $build = [IO.Path]::GetFullPath('%BUILD_DIR%'); if (-not $stage.StartsWith($build, [StringComparison]::OrdinalIgnoreCase)) { Write-Error 'Unsafe staging path.'; exit 1 }; if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop }"
@@ -66,6 +74,17 @@ rem Cong cu chay luc build: doc header trong old_src va xuat ra file .go.
 rem Khong file header nao duoc dong goi vao binary hay dua len server.
 go run ./tools/protocolgen -old-src ../old_src -out bot-runtime/gsprotocol/sizes_generated.go
 if errorlevel 1 goto :FAILED
+
+rem Bang dieu kien mac trang bi, doc tu setting cua GameServer dang chay.
+rem Chi sinh lai khi may build co san thu muc setting; may khong co thi dung
+rem bang da commit truoc do.
+if exist "%GAMESERVER_SETTING%\setting\item\001\equip" (
+    echo [equipgen] sinh lai bang dieu kien mac trang bi tu setting GameServer
+    go run ./tools/equipgen -gs "%GAMESERVER_SETTING%" -output bot-runtime/gsequip/table_generated.go
+    if errorlevel 1 goto :FAILED
+) else (
+    echo [NOTICE] Khong thay setting GameServer tai "%GAMESERVER_SETTING%"; dung bang trang bi da commit.
+)
 
 if exist "%MAPDATA_SOURCE%" (
     echo [MAPDATA] Staging native terrain database...

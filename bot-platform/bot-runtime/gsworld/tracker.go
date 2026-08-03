@@ -14,12 +14,13 @@ import (
 
 // Id các protocol mà tracker quan tâm.
 const (
-	ProtocolSyncWorld     uint8 = 73 // s2c_syncworld: map hiện tại
-	ProtocolSyncNpc       uint8 = 78 // s2c_syncnpc: vị trí đầy đủ của một NPC
-	ProtocolSyncNpcMin    uint8 = 79 // s2c_syncnpcmin: đồng bộ vị trí định kỳ
-	ProtocolSyncNpcMin2   uint8 = 80 // s2c_syncnpcmin2: bản đầy đủ hơn, cùng phần đầu
-	ProtocolSyncCurPlayer uint8 = 68 // s2c_synccurplayer: cho biết npc id của chính bot
-	ProtocolNpcRemove     uint8 = 82 // s2c_npcremove: đối tượng rời khỏi tầm nhìn
+	ProtocolSyncWorld     uint8 = 73  // s2c_syncworld: map hiện tại
+	ProtocolSyncNpc       uint8 = 78  // s2c_syncnpc: vị trí đầy đủ của một NPC
+	ProtocolSyncNpcMin    uint8 = 79  // s2c_syncnpcmin: đồng bộ vị trí định kỳ
+	ProtocolSyncNpcMin2   uint8 = 80  // s2c_syncnpcmin2: bản đầy đủ hơn, cùng phần đầu
+	ProtocolSyncCurPlayer uint8 = 68  // s2c_synccurplayer: cho biết npc id của chính bot
+	ProtocolNpcRemove     uint8 = 82  // s2c_npcremove: đối tượng rời khỏi tầm nhìn
+	ProtocolNpcPos        uint8 = 193 // s2c_npcpos: dịch chuyển tại chỗ, không đi bộ
 )
 
 // Position là một vị trí trong hệ toạ độ MPS.
@@ -57,17 +58,29 @@ type World struct {
 	region     int32
 	mapName    string
 	entities   map[uint32]Entity
-	players    map[uint32]uint32
+	fullSynced map[uint32]struct{}
+	// players và owners là HAI CHIỀU của cùng một liên kết PlayerID <-> npc id.
+	//
+	// Liên kết này sống LÂU HƠN bản thân đối tượng trong tầm nhìn, và đó là điều
+	// quyết định cả tính năng bám theo đội trưởng — xem removeEntity.
+	players map[uint32]uint32
+	owners  map[uint32]uint32
 	// mapChanges đếm số lần bot thực sự đổi map. Phần bám theo đội trưởng dùng
 	// nó để biết cú dịch chuyển bằng Càn Khôn Phù đã tới nơi.
 	mapChanges uint64
+	// selfJumps đếm số lần server DỜI bot tới một chỗ khác mà không phải do bot
+	// tự đi (s2c_npcpos). Càn Khôn Phù dùng trong CÙNG map chỉ để lại dấu vết
+	// này chứ không sinh gói đổi map nào.
+	selfJumps uint64
 }
 
 // NewWorld tạo một bộ theo dõi thế giới rỗng.
 func NewWorld() *World {
 	return &World{
-		entities: make(map[uint32]Entity),
-		players:  make(map[uint32]uint32),
+		entities:   make(map[uint32]Entity),
+		fullSynced: make(map[uint32]struct{}),
+		players:    make(map[uint32]uint32),
+		owners:     make(map[uint32]uint32),
 	}
 }
 
@@ -86,6 +99,9 @@ func (w *World) Apply(packet gsprotocol.Packet) bool {
 		return true
 	case ProtocolSyncNpcMin, ProtocolSyncNpcMin2:
 		w.applyNpcMin(packet.Payload)
+		return true
+	case ProtocolNpcPos:
+		w.applyNpcPos(packet.Payload)
 		return true
 	case ProtocolNpcRemove:
 		w.removeEntity(gsprotocol.U32(packet.Payload, 1))
@@ -141,15 +157,24 @@ func (w *World) applyWorldSync(payload []byte) {
 	}
 	// Đổi map thì mọi thứ nhìn thấy ở map cũ đều hết giá trị. Giữ lại là bot sẽ
 	// tưởng đội trưởng vẫn đứng ở toạ độ cũ và chạy tới một chỗ vô nghĩa.
+	//
+	// Liên kết PlayerID <-> npc id cũng phải xoá: npc id được cấp lại theo từng
+	// SubWorld, id cũ ở map mới có thể là một đối tượng hoàn toàn khác.
 	clear(w.entities)
+	clear(w.fullSynced)
 	clear(w.players)
+	clear(w.owners)
 	w.hasSelf = false
 	w.mapChanges++
 }
 
-// applyNpcSync reads the packed KNPC_SYNC prefix. Team packets identify a
-// player by PlayerID, while movement packets identify the same actor by NPC
-// dwID, so the owner field is required to join the two streams.
+// applyNpcSync đọc phần đầu đã đóng gói của KNPC_SYNC.
+//
+// Gói tổ đội gọi tên người chơi bằng PlayerID, còn gói di chuyển gọi cùng nhân
+// vật đó bằng npc dwID. Trường dwOwnerId trong gói NÀY là cây cầu duy nhất nối
+// hai luồng lại — và server chỉ gửi nó theo region ($OLDSRC knpc.cpp:5255,
+// SendSyncData -> SendDataToNearRegion). Đó là lý do liên kết thu được ở đây
+// phải được giữ lại kể cả khi đối tượng ra khỏi tầm nhìn.
 func (w *World) applyNpcSync(payload []byte) {
 	if len(payload) < 46 {
 		return
@@ -170,15 +195,20 @@ func (w *World) applyNpcSync(payload []byte) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	entity := w.entities[id]
-	if entity.PlayerID != 0 && entity.PlayerID != playerID && w.players[entity.PlayerID] == id {
-		delete(w.players, entity.PlayerID)
+	if previous, bound := w.owners[id]; bound && previous != playerID {
+		if w.players[previous] == id {
+			delete(w.players, previous)
+		}
+		delete(w.owners, id)
 	}
 	entity.ID = id
 	entity.PlayerID = playerID
 	entity.Position = position
 	w.entities[id] = entity
+	w.fullSynced[id] = struct{}{}
 	if playerID != 0 {
 		w.players[playerID] = id
+		w.owners[id] = playerID
 	}
 	if id == w.selfID {
 		w.self = entity
@@ -192,6 +222,11 @@ func (w *World) applyNpcSync(payload []byte) {
 //
 // Cảnh báo tên gọi: MapX/MapY ở đây LÀ TOẠ ĐỘ MPS chứ không phải chỉ số ô;
 // server gán thẳng GetMpsPos() vào chúng.
+//
+// Gói này là thứ DUY NHẤT cho biết đồng đội đang ở đâu khi họ đứng ngoài tầm
+// nhìn: KNpc::SyncMin gửi nó thẳng cho mọi thành viên tổ đội cùng SubWorld, bất
+// kể khoảng cách ($OLDSRC knpc.cpp:5520-5560). Nhưng nó KHÔNG mang PlayerID,
+// nên phải tra lại liên kết đã học được từ gói 78.
 func (w *World) applyNpcMin(payload []byte) {
 	if len(payload) < 17 {
 		return
@@ -206,6 +241,7 @@ func (w *World) applyNpcMin(payload []byte) {
 	defer w.mu.Unlock()
 	entity := w.entities[id]
 	entity.ID = id
+	entity.PlayerID = w.owners[id]
 	entity.Position = Position{
 		X: int32(gsprotocol.Bits(first, 4, 28)),
 		Y: int32(gsprotocol.Bits(second, 6, 26)),
@@ -220,7 +256,57 @@ func (w *World) applyNpcMin(payload []byte) {
 	}
 }
 
+// applyNpcPos đọc NPC_POS_SYNC (17 byte): [1..4] ID, [5..8] MapY, [9..12] MapX,
+// [13..16] ExParam. Chú ý Y ĐỨNG TRƯỚC X, đúng theo khai báo struct gốc.
+//
+// Server gửi gói này khi DỜI một nhân vật tới chỗ khác thay vì cho đi bộ
+// (KNpc::SyncPos). Với bot thì trường hợp quan trọng nhất là Càn Khôn Phù dùng
+// trong cùng một map: KNpc::ChangeWorld thấy SubWorld không đổi nên chỉ SetPos
+// rồi SyncPos, KHÔNG hề gửi s2c_syncworld. Không đọc gói này thì bot không có
+// cách nào biết mình vừa được dịch chuyển.
+func (w *World) applyNpcPos(payload []byte) {
+	if len(payload) < 13 {
+		return
+	}
+	id := gsprotocol.U32(payload, 1)
+	if id == 0 {
+		return
+	}
+	position := Position{
+		X: gsprotocol.I32(payload, 9),
+		Y: gsprotocol.I32(payload, 5),
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	entity := w.entities[id]
+	entity.ID = id
+	entity.PlayerID = w.owners[id]
+	entity.Position = position
+	// Bị dời chỗ thì vector di chuyển cũ hết nghĩa; giữ lại là nơi gọi tưởng
+	// nhân vật vẫn đang chạy về đích cũ.
+	entity.DeltaX, entity.DeltaY = 0, 0
+	w.entities[id] = entity
+	if id == w.selfID {
+		w.self = entity
+		w.hasSelf = true
+		w.selfJumps++
+	}
+}
+
 // removeEntity xoá một đối tượng đã rời khỏi tầm nhìn để bảng không phình mãi.
+//
+// Liên kết PlayerID <-> npc id thì GIỮ LẠI, và đây là điểm mấu chốt của việc
+// bám theo đội trưởng trong cùng một map:
+//
+//	s2c_npcremove chỉ có nghĩa "ra khỏi region của bot", không phải "rời map".
+//	Server vẫn tiếp tục gửi s2c_syncnpcmin của đội trưởng cho bot vì hai bên
+//	cùng tổ đội. Nếu xoá liên kết ở đây thì những gói vị trí đó trở thành vô
+//	danh, bot không nhận ra đội trưởng nữa và đứng im vĩnh viễn — trong khi
+//	toạ độ vẫn đang chảy về đều đặn.
+//
+// Liên kết chỉ hết hạn khi đổi map (applyWorldSync) hoặc khi chính npc id đó
+// được gói 78 gán cho một người khác.
 func (w *World) removeEntity(id uint32) {
 	if id == 0 {
 		return
@@ -228,11 +314,9 @@ func (w *World) removeEntity(id uint32) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if id != w.selfID {
-		if entity, ok := w.entities[id]; ok && entity.PlayerID != 0 && w.players[entity.PlayerID] == id {
-			delete(w.players, entity.PlayerID)
-		}
 		delete(w.entities, id)
 	}
+	delete(w.fullSynced, id)
 }
 
 // Self trả về trạng thái của chính bot. Kết quả thứ hai là false khi chưa nhận
@@ -288,6 +372,15 @@ func (w *World) Entity(id uint32) (Entity, bool) {
 	return entity, ok
 }
 
+// HasFullNpc reports whether protocol 78 supplied the identity fields for an
+// NPC. Mini sync packets contain coordinates but cannot identify a PlayerID.
+func (w *World) HasFullNpc(id uint32) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	_, ok := w.fullSynced[id]
+	return ok
+}
+
 // EntityByPlayerID resolves a team PlayerID to the NPC entity used by world
 // movement packets.
 func (w *World) EntityByPlayerID(playerID uint32) (Entity, bool) {
@@ -299,6 +392,25 @@ func (w *World) EntityByPlayerID(playerID uint32) (Entity, bool) {
 	}
 	entity, ok := w.entities[npcID]
 	return entity, ok
+}
+
+// KnowsPlayer cho biết bot đã học được npc id của một PlayerID hay chưa.
+//
+// Biết id mà chưa thấy đối tượng là chuyện bình thường: người đó vừa ra khỏi
+// region, gói vị trí kế tiếp sẽ dựng lại họ.
+func (w *World) KnowsPlayer(playerID uint32) bool {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	_, ok := w.players[playerID]
+	return ok
+}
+
+// SelfJumps trả về số lần server DỜI bot đi chỗ khác (s2c_npcpos). Nơi gọi so
+// sánh hai lần đọc để biết một cú dịch chuyển trong cùng map đã xảy ra.
+func (w *World) SelfJumps() uint64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.selfJumps
 }
 
 // EntityCount trả về số đối tượng đang trong tầm nhìn, dùng cho log chẩn đoán.

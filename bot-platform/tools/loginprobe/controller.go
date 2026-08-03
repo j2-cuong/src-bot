@@ -167,6 +167,26 @@ func (controller *botController) startResolvedCredential(credential accountvault
 	return nil
 }
 
+func accountFromCredential(credential accountvault.Credential) accounts.Account {
+	return accounts.Account{
+		Username: credential.Username,
+		Password: credential.Password,
+		CharacterData: accounts.CharacterData{
+			Sequence:        credential.Sequence,
+			TeamNumber:      credential.TeamNumber,
+			TeamPosition:    credential.TeamPosition,
+			TongName:        credential.TongName,
+			KinName:         credential.KinName,
+			KinLeaderName:   credential.KinLeaderName,
+			KinLeaderOffice: credential.KinLeaderOffice,
+			RoleName:        credential.RoleName,
+			Gender:          credential.Gender,
+			Faction:         credential.Faction,
+			Route:           credential.Route,
+		},
+	}
+}
+
 func (controller *botController) startCredential(credential accountvault.Credential, mode string) bool {
 	usernameKey := strings.ToLower(credential.Username)
 
@@ -178,12 +198,7 @@ func (controller *botController) startCredential(credential accountvault.Credent
 	controller.active[usernameKey] = struct{}{}
 	controller.mu.Unlock()
 
-	record := accounts.Account{
-		Username: credential.Username,
-		Password: credential.Password,
-		RoleName: credential.RoleName,
-		Gender:   credential.Gender,
-	}
+	record := accountFromCredential(credential)
 	go func() {
 		defer func() {
 			controller.mu.Lock()

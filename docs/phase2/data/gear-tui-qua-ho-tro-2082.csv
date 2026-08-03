@@ -1,0 +1,481 @@
+faction_id,route_id,sex,chu_thich_lua,AddItem_args,ten_vat_pham,o_trang_bi,yeu_cau_mac,series_template,file_setting,dong_lua
+2,1,0,Thiên Vương Thương Nam,2|9|810|10|1|12,Yểm Nhật Khôi,0/HEAD,LEVEL=99; SEX=0,1,purple/helm.txt,29
+2,1,0,Thiên Vương Thương Nam,2|3|812|10|1|12,Kính Hoa Khải,1/BODY,LEVEL=97; SEX=0,5,purple/armor.txt,31
+2,1,0,Thiên Vương Thương Nam,2|8|410|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,4,purple/belt.txt,33
+2,1,0,Thiên Vương Thương Nam,2|10|312|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,2,purple/cuff.txt,35
+2,1,0,Thiên Vương Thương Nam,2|7|412|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,3,purple/boots.txt,37
+2,1,0,Thiên Vương Thương Nam,2|5|316|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,5,purple/necklace.txt,39
+2,1,0,Thiên Vương Thương Nam,2|4|210|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,4,purple/ring.txt,41
+2,1,0,Thiên Vương Thương Nam,2|11|410|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,2,purple/pendant.txt,43
+2,1,0,Thiên Vương Thương Nam,2|6|211|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,3,purple/amulet.txt,45
+2,1,0,Thiên Vương Thương Nam,2|1|751|10|1|12,Phá Thiên Kích,3/WEAPON,LEVEL=100,1,purple/meleeweapon.txt,47
+2,1,1,Thiên Vương Thương Nữ,2|9|820|10|1|12,Song Phượng Triều Thiên Quan,0/HEAD,LEVEL=99; SEX=1,1,purple/helm.txt,51
+2,1,1,Thiên Vương Thương Nữ,2|3|822|10|1|12,Tích Lịch Kim Phượng Giáp,1/BODY,LEVEL=97; SEX=1,5,purple/armor.txt,53
+2,1,1,Thiên Vương Thương Nữ,2|8|420|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,4,purple/belt.txt,55
+2,1,1,Thiên Vương Thương Nữ,2|10|322|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,2,purple/cuff.txt,57
+2,1,1,Thiên Vương Thương Nữ,2|7|422|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,3,purple/boots.txt,59
+2,1,1,Thiên Vương Thương Nữ,2|5|316|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,5,purple/necklace.txt,61
+2,1,1,Thiên Vương Thương Nữ,2|4|210|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,4,purple/ring.txt,63
+2,1,1,Thiên Vương Thương Nữ,2|11|420|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,2,purple/pendant.txt,65
+2,1,1,Thiên Vương Thương Nữ,2|6|211|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,3,purple/amulet.txt,67
+2,1,1,Thiên Vương Thương Nữ,2|1|751|10|1|12,Phá Thiên Kích,3/WEAPON,LEVEL=100,1,purple/meleeweapon.txt,69
+2,2,0,Thiên Vương Chùy Nam,2|9|810|10|1|12,Yểm Nhật Khôi,0/HEAD,LEVEL=99; SEX=0,1,purple/helm.txt,73
+2,2,0,Thiên Vương Chùy Nam,2|3|812|10|1|12,Kính Hoa Khải,1/BODY,LEVEL=97; SEX=0,5,purple/armor.txt,75
+2,2,0,Thiên Vương Chùy Nam,2|8|410|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,4,purple/belt.txt,77
+2,2,0,Thiên Vương Chùy Nam,2|10|312|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,2,purple/cuff.txt,79
+2,2,0,Thiên Vương Chùy Nam,2|7|412|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,3,purple/boots.txt,81
+2,2,0,Thiên Vương Chùy Nam,2|5|316|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,5,purple/necklace.txt,83
+2,2,0,Thiên Vương Chùy Nam,2|4|210|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,4,purple/ring.txt,85
+2,2,0,Thiên Vương Chùy Nam,2|11|410|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,2,purple/pendant.txt,87
+2,2,0,Thiên Vương Chùy Nam,2|6|211|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,3,purple/amulet.txt,89
+2,2,0,Thiên Vương Chùy Nam,2|1|761|10|1|12,Phá Thiên Chùy,3/WEAPON,LEVEL=100,1,purple/meleeweapon.txt,91
+2,2,1,Thiên Vương Chùy Nữ,2|9|820|10|1|12,Song Phượng Triều Thiên Quan,0/HEAD,LEVEL=99; SEX=1,1,purple/helm.txt,95
+2,2,1,Thiên Vương Chùy Nữ,2|3|822|10|1|12,Tích Lịch Kim Phượng Giáp,1/BODY,LEVEL=97; SEX=1,5,purple/armor.txt,97
+2,2,1,Thiên Vương Chùy Nữ,2|8|420|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,4,purple/belt.txt,99
+2,2,1,Thiên Vương Chùy Nữ,2|10|322|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,2,purple/cuff.txt,101
+2,2,1,Thiên Vương Chùy Nữ,2|7|422|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,3,purple/boots.txt,103
+2,2,1,Thiên Vương Chùy Nữ,2|5|316|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,5,purple/necklace.txt,105
+2,2,1,Thiên Vương Chùy Nữ,2|4|210|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,4,purple/ring.txt,107
+2,2,1,Thiên Vương Chùy Nữ,2|11|420|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,2,purple/pendant.txt,109
+2,2,1,Thiên Vương Chùy Nữ,2|6|211|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,3,purple/amulet.txt,111
+2,2,1,Thiên Vương Chùy Nữ,2|1|761|10|1|12,Phá Thiên Chùy,3/WEAPON,LEVEL=100,1,purple/meleeweapon.txt,113
+1,1,0,Thiếu Lâm Nam Đao,2|9|830|10|1|12,Tu La Phát Kết,0/HEAD,LEVEL=99; SEX=0,1,purple/helm.txt,118
+1,1,0,Thiếu Lâm Nam Đao,2|3|832|10|1|12,Thiên Nhẫn Bí Trang,1/BODY,LEVEL=97; SEX=0,5,purple/armor.txt,120
+1,1,0,Thiếu Lâm Nam Đao,2|8|410|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,4,purple/belt.txt,122
+1,1,0,Thiếu Lâm Nam Đao,2|10|312|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,2,purple/cuff.txt,124
+1,1,0,Thiếu Lâm Nam Đao,2|7|412|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,3,purple/boots.txt,126
+1,1,0,Thiếu Lâm Nam Đao,2|5|316|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,5,purple/necklace.txt,128
+1,1,0,Thiếu Lâm Nam Đao,2|4|210|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,4,purple/ring.txt,130
+1,1,0,Thiếu Lâm Nam Đao,2|11|410|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,2,purple/pendant.txt,132
+1,1,0,Thiếu Lâm Nam Đao,2|6|211|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,3,purple/amulet.txt,134
+1,1,0,Thiếu Lâm Nam Đao,2|1|731|10|1|12,Yển Nguyệt Đao,3/WEAPON,LEVEL=100,1,purple/meleeweapon.txt,136
+1,1,1,Thiếu Lâm Nữ Đao,2|9|830|10|1|12,Tu La Phát Kết,0/HEAD,LEVEL=99; SEX=0,1,purple/helm.txt,140
+1,1,1,Thiếu Lâm Nữ Đao,2|3|832|10|1|12,Thiên Nhẫn Bí Trang,1/BODY,LEVEL=97; SEX=0,5,purple/armor.txt,142
+1,1,1,Thiếu Lâm Nữ Đao,2|8|410|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,4,purple/belt.txt,144
+1,1,1,Thiếu Lâm Nữ Đao,2|10|312|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,2,purple/cuff.txt,146
+1,1,1,Thiếu Lâm Nữ Đao,2|7|412|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,3,purple/boots.txt,148
+1,1,1,Thiếu Lâm Nữ Đao,2|5|316|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,5,purple/necklace.txt,150
+1,1,1,Thiếu Lâm Nữ Đao,2|4|210|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,4,purple/ring.txt,152
+1,1,1,Thiếu Lâm Nữ Đao,2|11|410|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,2,purple/pendant.txt,154
+1,1,1,Thiếu Lâm Nữ Đao,2|6|211|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,3,purple/amulet.txt,156
+1,1,1,Thiếu Lâm Nữ Đao,2|1|731|10|1|12,Yển Nguyệt Đao,3/WEAPON,LEVEL=100,1,purple/meleeweapon.txt,158
+1,2,0,Thiếu Lâm Nam Bổng,2|9|810|10|1|12,Yểm Nhật Khôi,0/HEAD,LEVEL=99; SEX=0,1,purple/helm.txt,162
+1,2,0,Thiếu Lâm Nam Bổng,2|3|812|10|1|12,Kính Hoa Khải,1/BODY,LEVEL=97; SEX=0,5,purple/armor.txt,164
+1,2,0,Thiếu Lâm Nam Bổng,2|8|410|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,4,purple/belt.txt,166
+1,2,0,Thiếu Lâm Nam Bổng,2|10|312|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,2,purple/cuff.txt,168
+1,2,0,Thiếu Lâm Nam Bổng,2|7|412|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,3,purple/boots.txt,170
+1,2,0,Thiếu Lâm Nam Bổng,2|5|316|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,5,purple/necklace.txt,172
+1,2,0,Thiếu Lâm Nam Bổng,2|4|210|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,4,purple/ring.txt,174
+1,2,0,Thiếu Lâm Nam Bổng,2|11|410|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,2,purple/pendant.txt,176
+1,2,0,Thiếu Lâm Nam Bổng,2|6|211|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,3,purple/amulet.txt,178
+1,2,0,Thiếu Lâm Nam Bổng,2|1|741|10|1|12,Kim Cô Bổng,3/WEAPON,LEVEL=100,1,purple/meleeweapon.txt,180
+1,2,1,Thiếu Lâm Nữ Bổng,2|9|810|10|1|12,Yểm Nhật Khôi,0/HEAD,LEVEL=99; SEX=0,1,purple/helm.txt,184
+1,2,1,Thiếu Lâm Nữ Bổng,2|3|812|10|1|12,Kính Hoa Khải,1/BODY,LEVEL=97; SEX=0,5,purple/armor.txt,186
+1,2,1,Thiếu Lâm Nữ Bổng,2|8|410|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,4,purple/belt.txt,188
+1,2,1,Thiếu Lâm Nữ Bổng,2|10|312|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,2,purple/cuff.txt,190
+1,2,1,Thiếu Lâm Nữ Bổng,2|7|412|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,3,purple/boots.txt,192
+1,2,1,Thiếu Lâm Nữ Bổng,2|5|316|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,5,purple/necklace.txt,194
+1,2,1,Thiếu Lâm Nữ Bổng,2|4|210|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,4,purple/ring.txt,196
+1,2,1,Thiếu Lâm Nữ Bổng,2|11|410|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,2,purple/pendant.txt,198
+1,2,1,Thiếu Lâm Nữ Bổng,2|6|211|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,3,purple/amulet.txt,200
+1,2,1,Thiếu Lâm Nữ Bổng,2|1|741|10|1|12,Kim Cô Bổng,3/WEAPON,LEVEL=100,1,purple/meleeweapon.txt,202
+3,2,0,ĐMTT Nam,2|9|850|10|1|12,Tu La Phát Kết,0/HEAD,LEVEL=99; SEX=0,2,purple/helm.txt,207
+3,2,0,ĐMTT Nam,2|3|852|10|1|12,Thiên Nhẫn Bí Trang,1/BODY,LEVEL=97; SEX=0,3,purple/armor.txt,209
+3,2,0,ĐMTT Nam,2|8|430|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,1,purple/belt.txt,211
+3,2,0,ĐMTT Nam,2|10|332|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,5,purple/cuff.txt,213
+3,2,0,ĐMTT Nam,2|7|432|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,4,purple/boots.txt,215
+3,2,0,ĐMTT Nam,2|5|322|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,3,purple/necklace.txt,217
+3,2,0,ĐMTT Nam,2|4|220|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,1,purple/ring.txt,219
+3,2,0,ĐMTT Nam,2|11|430|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,5,purple/pendant.txt,221
+3,2,0,ĐMTT Nam,2|6|221|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,4,purple/amulet.txt,223
+3,2,0,ĐMTT Nam,2|2|100|10|1|12,Thiên Ngoại Phi Tiên,3/WEAPON,LEVEL=100,2,purple/rangeweapon.txt,225
+3,2,1,ĐMTT Nữ,2|9|860|10|1|12,Huyền Tê Diện Tráo,0/HEAD,LEVEL=99; SEX=1,2,purple/helm.txt,229
+3,2,1,ĐMTT Nữ,2|3|862|10|1|12,Cửu Vĩ Bạch Hồ Cầu,1/BODY,LEVEL=97; SEX=1,3,purple/armor.txt,231
+3,2,1,ĐMTT Nữ,2|8|440|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,1,purple/belt.txt,233
+3,2,1,ĐMTT Nữ,2|10|342|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,5,purple/cuff.txt,235
+3,2,1,ĐMTT Nữ,2|7|442|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,4,purple/boots.txt,237
+3,2,1,ĐMTT Nữ,2|5|322|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,3,purple/necklace.txt,239
+3,2,1,ĐMTT Nữ,2|4|220|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,1,purple/ring.txt,241
+3,2,1,ĐMTT Nữ,2|11|440|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,5,purple/pendant.txt,243
+3,2,1,ĐMTT Nữ,2|6|221|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,4,purple/amulet.txt,245
+3,2,1,ĐMTT Nữ,2|2|100|10|1|12,Thiên Ngoại Phi Tiên,3/WEAPON,LEVEL=100,2,purple/rangeweapon.txt,247
+3,1,0,ĐMHT Nam,2|9|850|10|1|12,Tu La Phát Kết,0/HEAD,LEVEL=99; SEX=0,2,purple/helm.txt,251
+3,1,0,ĐMHT Nam,2|3|852|10|1|12,Thiên Nhẫn Bí Trang,1/BODY,LEVEL=97; SEX=0,3,purple/armor.txt,253
+3,1,0,ĐMHT Nam,2|8|430|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,1,purple/belt.txt,255
+3,1,0,ĐMHT Nam,2|10|332|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,5,purple/cuff.txt,257
+3,1,0,ĐMHT Nam,2|7|432|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,4,purple/boots.txt,259
+3,1,0,ĐMHT Nam,2|5|322|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,3,purple/necklace.txt,261
+3,1,0,ĐMHT Nam,2|4|220|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,1,purple/ring.txt,263
+3,1,0,ĐMHT Nam,2|11|430|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,5,purple/pendant.txt,265
+3,1,0,ĐMHT Nam,2|6|221|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,4,purple/amulet.txt,267
+3,1,0,ĐMHT Nam,2|2|90|10|1|12,Long Hành Đao,3/WEAPON,LEVEL=100,2,purple/rangeweapon.txt,269
+3,1,1,ĐMHT Nữ,2|9|860|10|1|12,Huyền Tê Diện Tráo,0/HEAD,LEVEL=99; SEX=1,2,purple/helm.txt,273
+3,1,1,ĐMHT Nữ,2|3|862|10|1|12,Cửu Vĩ Bạch Hồ Cầu,1/BODY,LEVEL=97; SEX=1,3,purple/armor.txt,275
+3,1,1,ĐMHT Nữ,2|8|440|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,1,purple/belt.txt,277
+3,1,1,ĐMHT Nữ,2|10|342|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,5,purple/cuff.txt,279
+3,1,1,ĐMHT Nữ,2|7|442|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,4,purple/boots.txt,281
+3,1,1,ĐMHT Nữ,2|5|322|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,3,purple/necklace.txt,283
+3,1,1,ĐMHT Nữ,2|4|220|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,1,purple/ring.txt,285
+3,1,1,ĐMHT Nữ,2|11|440|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,5,purple/pendant.txt,287
+3,1,1,ĐMHT Nữ,2|6|221|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,4,purple/amulet.txt,289
+3,1,1,ĐMHT Nữ,2|2|90|10|1|12,Long Hành Đao,3/WEAPON,LEVEL=100,2,purple/rangeweapon.txt,291
+4,1,0,5 Độc Đao Nam,2|9|850|10|1|12,Tu La Phát Kết,0/HEAD,LEVEL=99; SEX=0,2,purple/helm.txt,295
+4,1,0,5 Độc Đao Nam,2|3|852|10|1|12,Thiên Nhẫn Bí Trang,1/BODY,LEVEL=97; SEX=0,3,purple/armor.txt,297
+4,1,0,5 Độc Đao Nam,2|8|430|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,1,purple/belt.txt,299
+4,1,0,5 Độc Đao Nam,2|10|332|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,5,purple/cuff.txt,301
+4,1,0,5 Độc Đao Nam,2|7|432|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,4,purple/boots.txt,303
+4,1,0,5 Độc Đao Nam,2|5|322|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,3,purple/necklace.txt,305
+4,1,0,5 Độc Đao Nam,2|4|220|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,1,purple/ring.txt,307
+4,1,0,5 Độc Đao Nam,2|11|430|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,5,purple/pendant.txt,309
+4,1,0,5 Độc Đao Nam,2|6|221|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,4,purple/amulet.txt,311
+4,1,0,5 Độc Đao Nam,2|1|771|10|1|12,Yển Nguyệt Đao,3/WEAPON,LEVEL=100,2,purple/meleeweapon.txt,313
+4,1,1,5 Độc Đao Nữ,2|9|860|10|1|12,Huyền Tê Diện Tráo,0/HEAD,LEVEL=99; SEX=1,2,purple/helm.txt,317
+4,1,1,5 Độc Đao Nữ,2|3|862|10|1|12,Cửu Vĩ Bạch Hồ Cầu,1/BODY,LEVEL=97; SEX=1,3,purple/armor.txt,319
+4,1,1,5 Độc Đao Nữ,2|8|440|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,1,purple/belt.txt,321
+4,1,1,5 Độc Đao Nữ,2|10|342|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,5,purple/cuff.txt,323
+4,1,1,5 Độc Đao Nữ,2|7|442|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,4,purple/boots.txt,325
+4,1,1,5 Độc Đao Nữ,2|5|322|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,3,purple/necklace.txt,327
+4,1,1,5 Độc Đao Nữ,2|4|220|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,1,purple/ring.txt,329
+4,1,1,5 Độc Đao Nữ,2|11|440|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,5,purple/pendant.txt,331
+4,1,1,5 Độc Đao Nữ,2|6|221|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,4,purple/amulet.txt,333
+4,1,1,5 Độc Đao Nữ,2|1|771|10|1|12,Yển Nguyệt Đao,3/WEAPON,LEVEL=100,2,purple/meleeweapon.txt,335
+4,2,0,5 Độc Chưởng Nam,2|9|870|10|1|12,Thông Thiên Phát Quán,0/HEAD,LEVEL=99; SEX=0,2,purple/helm.txt,339
+4,2,0,5 Độc Chưởng Nam,2|3|872|10|1|12,Giáng Sa Bào,1/BODY,LEVEL=97; SEX=0,3,purple/armor.txt,341
+4,2,0,5 Độc Chưởng Nam,2|8|430|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,1,purple/belt.txt,343
+4,2,0,5 Độc Chưởng Nam,2|10|332|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,5,purple/cuff.txt,345
+4,2,0,5 Độc Chưởng Nam,2|7|432|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,4,purple/boots.txt,347
+4,2,0,5 Độc Chưởng Nam,2|5|322|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,3,purple/necklace.txt,349
+4,2,0,5 Độc Chưởng Nam,2|4|220|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,1,purple/ring.txt,351
+4,2,0,5 Độc Chưởng Nam,2|11|430|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,5,purple/pendant.txt,353
+4,2,0,5 Độc Chưởng Nam,2|6|221|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,4,purple/amulet.txt,355
+4,2,0,5 Độc Chưởng Nam,2|1|781|10|1|12,Thanh Long Triền Thủ,3/WEAPON,LEVEL=100,2,purple/meleeweapon.txt,357
+4,2,1,5 Độc Chưởng Nữ,2|9|880|10|1|12,Trường Sinh Phát Kết,0/HEAD,LEVEL=99; SEX=1,2,purple/helm.txt,361
+4,2,1,5 Độc Chưởng Nữ,2|3|882|10|1|12,Trầm Hương Sam,1/BODY,LEVEL=97; SEX=1,3,purple/armor.txt,363
+4,2,1,5 Độc Chưởng Nữ,2|8|440|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,1,purple/belt.txt,365
+4,2,1,5 Độc Chưởng Nữ,2|10|342|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,5,purple/cuff.txt,367
+4,2,1,5 Độc Chưởng Nữ,2|7|442|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,4,purple/boots.txt,369
+4,2,1,5 Độc Chưởng Nữ,2|5|322|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,3,purple/necklace.txt,371
+4,2,1,5 Độc Chưởng Nữ,2|4|220|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,1,purple/ring.txt,373
+4,2,1,5 Độc Chưởng Nữ,2|11|440|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,5,purple/pendant.txt,375
+4,2,1,5 Độc Chưởng Nữ,2|6|221|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,4,purple/amulet.txt,377
+4,2,1,5 Độc Chưởng Nữ,2|1|781|10|1|12,Thanh Long Triền Thủ,3/WEAPON,LEVEL=100,2,purple/meleeweapon.txt,379
+11,2,0,MGK Nam,2|9|850|10|1|12,Tu La Phát Kết,0/HEAD,LEVEL=99; SEX=0,2,purple/helm.txt,383
+11,2,0,MGK Nam,2|3|852|10|1|12,Thiên Nhẫn Bí Trang,1/BODY,LEVEL=97; SEX=0,3,purple/armor.txt,385
+11,2,0,MGK Nam,2|8|430|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,1,purple/belt.txt,387
+11,2,0,MGK Nam,2|10|332|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,5,purple/cuff.txt,389
+11,2,0,MGK Nam,2|7|432|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,4,purple/boots.txt,391
+11,2,0,MGK Nam,2|5|322|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,3,purple/necklace.txt,393
+11,2,0,MGK Nam,2|4|220|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,1,purple/ring.txt,395
+11,2,0,MGK Nam,2|11|430|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,5,purple/pendant.txt,397
+11,2,0,MGK Nam,2|6|221|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,4,purple/amulet.txt,399
+11,2,0,MGK Nam,2|1|1001|10|1|12,Long Uyên Kiếm,3/WEAPON,LEVEL=100,2,purple/meleeweapon.txt,401
+11,2,1,MGK Nữ,2|9|860|10|1|12,Huyền Tê Diện Tráo,0/HEAD,LEVEL=99; SEX=1,2,purple/helm.txt,405
+11,2,1,MGK Nữ,2|3|862|10|1|12,Cửu Vĩ Bạch Hồ Cầu,1/BODY,LEVEL=97; SEX=1,3,purple/armor.txt,407
+11,2,1,MGK Nữ,2|8|440|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,1,purple/belt.txt,409
+11,2,1,MGK Nữ,2|10|342|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,5,purple/cuff.txt,411
+11,2,1,MGK Nữ,2|7|442|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,4,purple/boots.txt,413
+11,2,1,MGK Nữ,2|5|322|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,3,purple/necklace.txt,415
+11,2,1,MGK Nữ,2|4|220|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,1,purple/ring.txt,417
+11,2,1,MGK Nữ,2|11|440|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,5,purple/pendant.txt,419
+11,2,1,MGK Nữ,2|6|221|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,4,purple/amulet.txt,421
+11,2,1,MGK Nữ,2|1|1001|10|1|12,Long Uyên Kiếm,3/WEAPON,LEVEL=100,2,purple/meleeweapon.txt,423
+11,1,0,Minh Giáo Chùy Nam,2|9|850|10|1|12,Tu La Phát Kết,0/HEAD,LEVEL=99; SEX=0,2,purple/helm.txt,427
+11,1,0,Minh Giáo Chùy Nam,2|3|852|10|1|12,Thiên Nhẫn Bí Trang,1/BODY,LEVEL=97; SEX=0,3,purple/armor.txt,429
+11,1,0,Minh Giáo Chùy Nam,2|8|430|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,1,purple/belt.txt,431
+11,1,0,Minh Giáo Chùy Nam,2|10|332|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,5,purple/cuff.txt,433
+11,1,0,Minh Giáo Chùy Nam,2|7|432|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,4,purple/boots.txt,435
+11,1,0,Minh Giáo Chùy Nam,2|5|322|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,3,purple/necklace.txt,437
+11,1,0,Minh Giáo Chùy Nam,2|4|220|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,1,purple/ring.txt,439
+11,1,0,Minh Giáo Chùy Nam,2|11|430|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,5,purple/pendant.txt,441
+11,1,0,Minh Giáo Chùy Nam,2|6|221|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,4,purple/amulet.txt,443
+11,1,0,Minh Giáo Chùy Nam,2|1|991|10|1|12,Phá Thiên Chùy,3/WEAPON,LEVEL=100,2,purple/meleeweapon.txt,445
+11,1,1,MGC Nữ,2|9|860|10|1|12,Huyền Tê Diện Tráo,0/HEAD,LEVEL=99; SEX=1,2,purple/helm.txt,449
+11,1,1,MGC Nữ,2|3|862|10|1|12,Cửu Vĩ Bạch Hồ Cầu,1/BODY,LEVEL=97; SEX=1,3,purple/armor.txt,451
+11,1,1,MGC Nữ,2|8|440|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,1,purple/belt.txt,453
+11,1,1,MGC Nữ,2|10|342|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,5,purple/cuff.txt,455
+11,1,1,MGC Nữ,2|7|442|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,4,purple/boots.txt,457
+11,1,1,MGC Nữ,2|5|322|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,3,purple/necklace.txt,459
+11,1,1,MGC Nữ,2|4|220|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,1,purple/ring.txt,461
+11,1,1,MGC Nữ,2|11|440|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,5,purple/pendant.txt,463
+11,1,1,MGC Nữ,2|6|221|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,4,purple/amulet.txt,465
+11,1,1,MGC Nữ,2|1|991|10|1|12,Phá Thiên Chùy,3/WEAPON,LEVEL=100,2,purple/meleeweapon.txt,467
+12,2,0,ĐTK Nam,2|9|910|10|1|12,Thông Thiên Phát Quán,0/HEAD,LEVEL=99; SEX=0,3,purple/helm.txt,471
+12,2,0,ĐTK Nam,2|3|912|10|1|12,Giáng Sa Bào,1/BODY,LEVEL=97; SEX=0,1,purple/armor.txt,473
+12,2,0,ĐTK Nam,2|8|450|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,5,purple/belt.txt,475
+12,2,0,ĐTK Nam,2|10|352|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,4,purple/cuff.txt,477
+12,2,0,ĐTK Nam,2|7|452|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,2,purple/boots.txt,479
+12,2,0,ĐTK Nam,2|5|328|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,1,purple/necklace.txt,481
+12,2,0,ĐTK Nam,2|4|230|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,5,purple/ring.txt,483
+12,2,0,ĐTK Nam,2|11|450|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,4,purple/pendant.txt,485
+12,2,0,ĐTK Nam,2|6|231|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,2,purple/amulet.txt,487
+12,2,0,ĐTK Nam,2|1|821|10|1|12,Long Uyên Kiếm,3/WEAPON,LEVEL=100,3,purple/meleeweapon.txt,489
+12,2,1,ĐTK nữ,2|9|920|10|1|12,Trường Sinh Phát Kết,0/HEAD,LEVEL=99; SEX=1,3,purple/helm.txt,493
+12,2,1,ĐTK nữ,2|3|922|10|1|12,Trầm Hương Sam,1/BODY,LEVEL=97; SEX=1,1,purple/armor.txt,495
+12,2,1,ĐTK nữ,2|8|460|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,5,purple/belt.txt,497
+12,2,1,ĐTK nữ,2|10|362|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,4,purple/cuff.txt,499
+12,2,1,ĐTK nữ,2|7|462|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,2,purple/boots.txt,501
+12,2,1,ĐTK nữ,2|5|328|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,1,purple/necklace.txt,503
+12,2,1,ĐTK nữ,2|4|230|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,5,purple/ring.txt,505
+12,2,1,ĐTK nữ,2|11|460|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,4,purple/pendant.txt,507
+12,2,1,ĐTK nữ,2|6|231|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,2,purple/amulet.txt,509
+12,2,1,ĐTK nữ,2|1|821|10|1|12,Long Uyên Kiếm,3/WEAPON,LEVEL=100,3,purple/meleeweapon.txt,511
+12,1,0,ĐTC Nam,2|9|890|10|1|12,Yểm Nhật Khôi,0/HEAD,LEVEL=99; SEX=0,3,purple/helm.txt,515
+12,1,0,ĐTC Nam,2|3|892|10|1|12,Kính Hoa Khải,1/BODY,LEVEL=97; SEX=0,1,purple/armor.txt,517
+12,1,0,ĐTC Nam,2|8|450|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,5,purple/belt.txt,519
+12,1,0,ĐTC Nam,2|10|352|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,4,purple/cuff.txt,521
+12,1,0,ĐTC Nam,2|7|452|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,2,purple/boots.txt,523
+12,1,0,ĐTC Nam,2|5|328|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,1,purple/necklace.txt,525
+12,1,0,ĐTC Nam,2|4|230|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,5,purple/ring.txt,527
+12,1,0,ĐTC Nam,2|11|450|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,4,purple/pendant.txt,529
+12,1,0,ĐTC Nam,2|6|231|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,2,purple/amulet.txt,531
+12,1,0,ĐTC Nam,2|1|801|10|1|12,Thanh Long Triền Thủ,3/WEAPON,LEVEL=100,3,purple/meleeweapon.txt,533
+12,1,1,ĐTC Nữ,2|9|900|10|1|12,Song Phượng Triều Thiên Quan,0/HEAD,LEVEL=99; SEX=1,3,purple/helm.txt,537
+12,1,1,ĐTC Nữ,2|3|902|10|1|12,Tích Lịch Kim Phượng Giáp,1/BODY,LEVEL=97; SEX=1,1,purple/armor.txt,539
+12,1,1,ĐTC Nữ,2|8|460|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,5,purple/belt.txt,541
+12,1,1,ĐTC Nữ,2|10|362|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,4,purple/cuff.txt,543
+12,1,1,ĐTC Nữ,2|7|462|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,2,purple/boots.txt,545
+12,1,1,ĐTC Nữ,2|5|328|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,1,purple/necklace.txt,547
+12,1,1,ĐTC Nữ,2|4|230|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,5,purple/ring.txt,549
+12,1,1,ĐTC Nữ,2|11|460|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,4,purple/pendant.txt,551
+12,1,1,ĐTC Nữ,2|6|231|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,2,purple/amulet.txt,553
+12,1,1,ĐTC Nữ,2|1|801|10|1|12,Thanh Long Triền Thủ,3/WEAPON,LEVEL=100,3,purple/meleeweapon.txt,555
+5,1,0,Nam Nga Mi Chưởng,2|9|920|10|1|12,Trường Sinh Phát Kết,0/HEAD,LEVEL=99; SEX=1,3,purple/helm.txt,559
+5,1,0,Nam Nga Mi Chưởng,2|3|922|10|1|12,Trầm Hương Sam,1/BODY,LEVEL=97; SEX=1,1,purple/armor.txt,561
+5,1,0,Nam Nga Mi Chưởng,2|8|460|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,5,purple/belt.txt,563
+5,1,0,Nam Nga Mi Chưởng,2|10|362|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,4,purple/cuff.txt,565
+5,1,0,Nam Nga Mi Chưởng,2|7|462|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,2,purple/boots.txt,567
+5,1,0,Nam Nga Mi Chưởng,2|5|328|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,1,purple/necklace.txt,569
+5,1,0,Nam Nga Mi Chưởng,2|4|230|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,5,purple/ring.txt,571
+5,1,0,Nam Nga Mi Chưởng,2|11|460|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,4,purple/pendant.txt,573
+5,1,0,Nam Nga Mi Chưởng,2|6|231|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,2,purple/amulet.txt,575
+5,1,0,Nam Nga Mi Chưởng,2|1|811|10|1|12,Thanh Long Triền Thủ,3/WEAPON,LEVEL=100,3,purple/meleeweapon.txt,577
+5,1,1,Nữ Nga Mi Chưởng,2|9|920|10|1|12,Trường Sinh Phát Kết,0/HEAD,LEVEL=99; SEX=1,3,purple/helm.txt,581
+5,1,1,Nữ Nga Mi Chưởng,2|3|922|10|1|12,Trầm Hương Sam,1/BODY,LEVEL=97; SEX=1,1,purple/armor.txt,583
+5,1,1,Nữ Nga Mi Chưởng,2|8|460|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,5,purple/belt.txt,585
+5,1,1,Nữ Nga Mi Chưởng,2|10|362|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,4,purple/cuff.txt,587
+5,1,1,Nữ Nga Mi Chưởng,2|7|462|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,2,purple/boots.txt,589
+5,1,1,Nữ Nga Mi Chưởng,2|5|328|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,1,purple/necklace.txt,591
+5,1,1,Nữ Nga Mi Chưởng,2|4|230|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,5,purple/ring.txt,593
+5,1,1,Nữ Nga Mi Chưởng,2|11|460|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,4,purple/pendant.txt,595
+5,1,1,Nữ Nga Mi Chưởng,2|6|231|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,2,purple/amulet.txt,597
+5,1,1,Nữ Nga Mi Chưởng,2|1|811|10|1|12,Thanh Long Triền Thủ,3/WEAPON,LEVEL=100,3,purple/meleeweapon.txt,599
+5,2,0,Nam Nga Mi Kiếm,2|9|920|10|1|12,Trường Sinh Phát Kết,0/HEAD,LEVEL=99; SEX=1,3,purple/helm.txt,603
+5,2,0,Nam Nga Mi Kiếm,2|3|922|10|1|12,Trầm Hương Sam,1/BODY,LEVEL=97; SEX=1,1,purple/armor.txt,605
+5,2,0,Nam Nga Mi Kiếm,2|8|460|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,5,purple/belt.txt,607
+5,2,0,Nam Nga Mi Kiếm,2|10|362|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,4,purple/cuff.txt,609
+5,2,0,Nam Nga Mi Kiếm,2|7|462|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,2,purple/boots.txt,611
+5,2,0,Nam Nga Mi Kiếm,2|5|328|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,1,purple/necklace.txt,613
+5,2,0,Nam Nga Mi Kiếm,2|4|230|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,5,purple/ring.txt,615
+5,2,0,Nam Nga Mi Kiếm,2|11|460|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,4,purple/pendant.txt,617
+5,2,0,Nam Nga Mi Kiếm,2|6|231|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,2,purple/amulet.txt,619
+5,2,0,Nam Nga Mi Kiếm,2|1|821|10|1|12,Long Uyên Kiếm,3/WEAPON,LEVEL=100,3,purple/meleeweapon.txt,621
+5,2,1,Nữ Nga Mi Kiếm,2|9|920|10|1|12,Trường Sinh Phát Kết,0/HEAD,LEVEL=99; SEX=1,3,purple/helm.txt,625
+5,2,1,Nữ Nga Mi Kiếm,2|3|922|10|1|12,Trầm Hương Sam,1/BODY,LEVEL=97; SEX=1,1,purple/armor.txt,627
+5,2,1,Nữ Nga Mi Kiếm,2|8|460|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,5,purple/belt.txt,629
+5,2,1,Nữ Nga Mi Kiếm,2|10|362|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,4,purple/cuff.txt,631
+5,2,1,Nữ Nga Mi Kiếm,2|7|462|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,2,purple/boots.txt,633
+5,2,1,Nữ Nga Mi Kiếm,2|5|328|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,1,purple/necklace.txt,635
+5,2,1,Nữ Nga Mi Kiếm,2|4|230|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,5,purple/ring.txt,637
+5,2,1,Nữ Nga Mi Kiếm,2|11|460|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,4,purple/pendant.txt,639
+5,2,1,Nữ Nga Mi Kiếm,2|6|231|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,2,purple/amulet.txt,641
+5,2,1,Nữ Nga Mi Kiếm,2|1|821|10|1|12,Long Uyên Kiếm,3/WEAPON,LEVEL=100,3,purple/meleeweapon.txt,643
+6,2,0,TYD Nam,2|9|910|10|1|12,Thông Thiên Phát Quán,0/HEAD,LEVEL=99; SEX=0,3,purple/helm.txt,647
+6,2,0,TYD Nam,2|3|912|10|1|12,Giáng Sa Bào,1/BODY,LEVEL=97; SEX=0,1,purple/armor.txt,649
+6,2,0,TYD Nam,2|8|450|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,5,purple/belt.txt,651
+6,2,0,TYD Nam,2|10|352|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,4,purple/cuff.txt,653
+6,2,0,TYD Nam,2|7|452|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,2,purple/boots.txt,655
+6,2,0,TYD Nam,2|5|328|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,1,purple/necklace.txt,657
+6,2,0,TYD Nam,2|4|230|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,5,purple/ring.txt,659
+6,2,0,TYD Nam,2|11|450|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,4,purple/pendant.txt,661
+6,2,0,TYD Nam,2|6|231|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,2,purple/amulet.txt,663
+6,2,0,TYD Nam,2|1|791|10|1|12,Yển Nguyệt Đao,3/WEAPON,LEVEL=100,3,purple/meleeweapon.txt,665
+6,2,1,TYD Nữ,2|9|920|10|1|12,Trường Sinh Phát Kết,0/HEAD,LEVEL=99; SEX=1,3,purple/helm.txt,669
+6,2,1,TYD Nữ,2|3|922|10|1|12,Trầm Hương Sam,1/BODY,LEVEL=97; SEX=1,1,purple/armor.txt,671
+6,2,1,TYD Nữ,2|8|460|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,5,purple/belt.txt,673
+6,2,1,TYD Nữ,2|10|362|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,4,purple/cuff.txt,675
+6,2,1,TYD Nữ,2|7|462|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,2,purple/boots.txt,677
+6,2,1,TYD Nữ,2|5|328|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,1,purple/necklace.txt,679
+6,2,1,TYD Nữ,2|4|230|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,5,purple/ring.txt,681
+6,2,1,TYD Nữ,2|11|460|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,4,purple/pendant.txt,683
+6,2,1,TYD Nữ,2|6|231|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,2,purple/amulet.txt,685
+6,2,1,TYD Nữ,2|1|791|10|1|12,Yển Nguyệt Đao,3/WEAPON,LEVEL=100,3,purple/meleeweapon.txt,687
+6,1,0,TYK Nam,2|9|910|10|1|12,Thông Thiên Phát Quán,0/HEAD,LEVEL=99; SEX=0,3,purple/helm.txt,691
+6,1,0,TYK Nam,2|3|912|10|1|12,Giáng Sa Bào,1/BODY,LEVEL=97; SEX=0,1,purple/armor.txt,693
+6,1,0,TYK Nam,2|8|450|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,5,purple/belt.txt,695
+6,1,0,TYK Nam,2|10|352|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,4,purple/cuff.txt,697
+6,1,0,TYK Nam,2|7|452|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,2,purple/boots.txt,699
+6,1,0,TYK Nam,2|5|328|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,1,purple/necklace.txt,701
+6,1,0,TYK Nam,2|4|230|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,5,purple/ring.txt,703
+6,1,0,TYK Nam,2|11|450|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,4,purple/pendant.txt,705
+6,1,0,TYK Nam,2|6|231|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,2,purple/amulet.txt,707
+6,1,0,TYK Nam,2|1|821|10|1|12,Long Uyên Kiếm,3/WEAPON,LEVEL=100,3,purple/meleeweapon.txt,709
+6,1,1,TYK Nữ,2|9|920|10|1|12,Trường Sinh Phát Kết,0/HEAD,LEVEL=99; SEX=1,3,purple/helm.txt,713
+6,1,1,TYK Nữ,2|3|922|10|1|12,Trầm Hương Sam,1/BODY,LEVEL=97; SEX=1,1,purple/armor.txt,715
+6,1,1,TYK Nữ,2|8|460|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,5,purple/belt.txt,717
+6,1,1,TYK Nữ,2|10|362|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,4,purple/cuff.txt,719
+6,1,1,TYK Nữ,2|7|462|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,2,purple/boots.txt,721
+6,1,1,TYK Nữ,2|5|328|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,1,purple/necklace.txt,723
+6,1,1,TYK Nữ,2|4|230|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,5,purple/ring.txt,725
+6,1,1,TYK Nữ,2|11|460|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,4,purple/pendant.txt,727
+6,1,1,TYK Nữ,2|6|231|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,2,purple/amulet.txt,729
+6,1,1,TYK Nữ,2|1|821|10|1|12,Long Uyên Kiếm,3/WEAPON,LEVEL=100,3,purple/meleeweapon.txt,731
+7,1,0,Cái Bang Rồng Nam,2|9|950|10|1|12,Tu La Phát Kết,0/HEAD,LEVEL=99; SEX=0,4,purple/helm.txt,735
+7,1,0,Cái Bang Rồng Nam,2|3|952|10|1|12,Thiên Nhẫn Bí Trang,1/BODY,LEVEL=97; SEX=0,2,purple/armor.txt,737
+7,1,0,Cái Bang Rồng Nam,2|8|470|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,3,purple/belt.txt,739
+7,1,0,Cái Bang Rồng Nam,2|10|372|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,1,purple/cuff.txt,741
+7,1,0,Cái Bang Rồng Nam,2|7|472|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,5,purple/boots.txt,743
+7,1,0,Cái Bang Rồng Nam,2|5|334|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,2,purple/necklace.txt,745
+7,1,0,Cái Bang Rồng Nam,2|4|240|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,3,purple/ring.txt,747
+7,1,0,Cái Bang Rồng Nam,2|11|470|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,1,purple/pendant.txt,749
+7,1,0,Cái Bang Rồng Nam,2|6|241|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,5,purple/amulet.txt,751
+7,1,0,Cái Bang Rồng Nam,2|1|851|10|1|12,Thanh Long Triền Thủ,3/WEAPON,LEVEL=100,4,purple/meleeweapon.txt,753
+7,1,1,Cái Bang Rồng Nữ,2|9|960|10|1|12,Huyền Tê Diện Tráo,0/HEAD,LEVEL=99; SEX=1,4,purple/helm.txt,757
+7,1,1,Cái Bang Rồng Nữ,2|3|962|10|1|12,Cửu Vĩ Bạch Hồ Cầu,1/BODY,LEVEL=97; SEX=1,2,purple/armor.txt,759
+7,1,1,Cái Bang Rồng Nữ,2|8|480|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,3,purple/belt.txt,761
+7,1,1,Cái Bang Rồng Nữ,2|10|382|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,1,purple/cuff.txt,763
+7,1,1,Cái Bang Rồng Nữ,2|7|482|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,5,purple/boots.txt,765
+7,1,1,Cái Bang Rồng Nữ,2|5|334|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,2,purple/necklace.txt,767
+7,1,1,Cái Bang Rồng Nữ,2|4|240|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,3,purple/ring.txt,769
+7,1,1,Cái Bang Rồng Nữ,2|11|480|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,1,purple/pendant.txt,771
+7,1,1,Cái Bang Rồng Nữ,2|6|241|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,5,purple/amulet.txt,773
+7,1,1,Cái Bang Rồng Nữ,2|1|851|10|1|12,Thanh Long Triền Thủ,3/WEAPON,LEVEL=100,4,purple/meleeweapon.txt,775
+7,2,0,Cái Bang Bổng Nam,2|9|950|10|1|12,Tu La Phát Kết,0/HEAD,LEVEL=99; SEX=0,4,purple/helm.txt,779
+7,2,0,Cái Bang Bổng Nam,2|3|952|10|1|12,Thiên Nhẫn Bí Trang,1/BODY,LEVEL=97; SEX=0,2,purple/armor.txt,781
+7,2,0,Cái Bang Bổng Nam,2|8|470|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,3,purple/belt.txt,783
+7,2,0,Cái Bang Bổng Nam,2|10|372|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,1,purple/cuff.txt,785
+7,2,0,Cái Bang Bổng Nam,2|7|472|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,5,purple/boots.txt,787
+7,2,0,Cái Bang Bổng Nam,2|5|334|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,2,purple/necklace.txt,789
+7,2,0,Cái Bang Bổng Nam,2|4|240|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,3,purple/ring.txt,791
+7,2,0,Cái Bang Bổng Nam,2|11|470|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,1,purple/pendant.txt,793
+7,2,0,Cái Bang Bổng Nam,2|6|241|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,5,purple/amulet.txt,795
+7,2,0,Cái Bang Bổng Nam,2|1|831|10|1|12,Kim Cô Bổng,3/WEAPON,LEVEL=100,4,purple/meleeweapon.txt,797
+7,2,1,Cái Bang Bổng Nữ,2|9|960|10|1|12,Huyền Tê Diện Tráo,0/HEAD,LEVEL=99; SEX=1,4,purple/helm.txt,801
+7,2,1,Cái Bang Bổng Nữ,2|3|962|10|1|12,Cửu Vĩ Bạch Hồ Cầu,1/BODY,LEVEL=97; SEX=1,2,purple/armor.txt,803
+7,2,1,Cái Bang Bổng Nữ,2|8|480|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,3,purple/belt.txt,805
+7,2,1,Cái Bang Bổng Nữ,2|10|382|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,1,purple/cuff.txt,807
+7,2,1,Cái Bang Bổng Nữ,2|7|482|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,5,purple/boots.txt,809
+7,2,1,Cái Bang Bổng Nữ,2|5|334|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,2,purple/necklace.txt,811
+7,2,1,Cái Bang Bổng Nữ,2|4|240|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,3,purple/ring.txt,813
+7,2,1,Cái Bang Bổng Nữ,2|11|480|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,1,purple/pendant.txt,815
+7,2,1,Cái Bang Bổng Nữ,2|6|241|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,5,purple/amulet.txt,817
+7,2,1,Cái Bang Bổng Nữ,2|1|831|10|1|12,Kim Cô Bổng,3/WEAPON,LEVEL=100,4,purple/meleeweapon.txt,819
+8,2,0,Ma Nhẫn Nam,2|9|950|10|1|12,Tu La Phát Kết,0/HEAD,LEVEL=99; SEX=0,4,purple/helm.txt,823
+8,2,0,Ma Nhẫn Nam,2|3|952|10|1|12,Thiên Nhẫn Bí Trang,1/BODY,LEVEL=97; SEX=0,2,purple/armor.txt,825
+8,2,0,Ma Nhẫn Nam,2|8|470|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,3,purple/belt.txt,827
+8,2,0,Ma Nhẫn Nam,2|10|372|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,1,purple/cuff.txt,829
+8,2,0,Ma Nhẫn Nam,2|7|472|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,5,purple/boots.txt,831
+8,2,0,Ma Nhẫn Nam,2|5|334|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,2,purple/necklace.txt,833
+8,2,0,Ma Nhẫn Nam,2|4|240|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,3,purple/ring.txt,835
+8,2,0,Ma Nhẫn Nam,2|11|470|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,1,purple/pendant.txt,837
+8,2,0,Ma Nhẫn Nam,2|6|241|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,5,purple/amulet.txt,839
+8,2,0,Ma Nhẫn Nam,2|1|861|10|1|12,Yển Nguyệt Đao,3/WEAPON,LEVEL=100,4,purple/meleeweapon.txt,841
+8,2,1,Ma Nhẫn Nữ,2|9|960|10|1|12,Huyền Tê Diện Tráo,0/HEAD,LEVEL=99; SEX=1,4,purple/helm.txt,845
+8,2,1,Ma Nhẫn Nữ,2|3|962|10|1|12,Cửu Vĩ Bạch Hồ Cầu,1/BODY,LEVEL=97; SEX=1,2,purple/armor.txt,847
+8,2,1,Ma Nhẫn Nữ,2|8|480|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,3,purple/belt.txt,849
+8,2,1,Ma Nhẫn Nữ,2|10|382|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,1,purple/cuff.txt,851
+8,2,1,Ma Nhẫn Nữ,2|7|482|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,5,purple/boots.txt,853
+8,2,1,Ma Nhẫn Nữ,2|5|334|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,2,purple/necklace.txt,855
+8,2,1,Ma Nhẫn Nữ,2|4|240|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,3,purple/ring.txt,857
+8,2,1,Ma Nhẫn Nữ,2|11|480|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,1,purple/pendant.txt,859
+8,2,1,Ma Nhẫn Nữ,2|6|241|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,5,purple/amulet.txt,861
+8,2,1,Ma Nhẫn Nữ,2|1|861|10|1|12,Yển Nguyệt Đao,3/WEAPON,LEVEL=100,4,purple/meleeweapon.txt,863
+8,1,0,Thiên Nhẫn Thương Nam,2|9|930|10|1|12,Yểm Nhật Khôi,0/HEAD,LEVEL=99; SEX=0,4,purple/helm.txt,867
+8,1,0,Thiên Nhẫn Thương Nam,2|3|932|10|1|12,Kính Hoa Khải,1/BODY,LEVEL=97; SEX=0,2,purple/armor.txt,869
+8,1,0,Thiên Nhẫn Thương Nam,2|8|470|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,3,purple/belt.txt,871
+8,1,0,Thiên Nhẫn Thương Nam,2|10|372|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,1,purple/cuff.txt,873
+8,1,0,Thiên Nhẫn Thương Nam,2|7|472|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,5,purple/boots.txt,875
+8,1,0,Thiên Nhẫn Thương Nam,2|5|334|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,2,purple/necklace.txt,877
+8,1,0,Thiên Nhẫn Thương Nam,2|4|240|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,3,purple/ring.txt,879
+8,1,0,Thiên Nhẫn Thương Nam,2|11|470|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,1,purple/pendant.txt,881
+8,1,0,Thiên Nhẫn Thương Nam,2|6|241|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,5,purple/amulet.txt,883
+8,1,0,Thiên Nhẫn Thương Nam,2|1|841|10|1|12,Phá Thiên Kích,3/WEAPON,LEVEL=100,4,purple/meleeweapon.txt,885
+8,1,1,THiên Nhẫn Kích Nữ,2|9|940|10|1|12,Song Phượng Triều Thiên Quan,0/HEAD,LEVEL=99; SEX=1,4,purple/helm.txt,889
+8,1,1,THiên Nhẫn Kích Nữ,2|3|942|10|1|12,Tích Lịch Kim Phượng Giáp,1/BODY,LEVEL=97; SEX=1,2,purple/armor.txt,891
+8,1,1,THiên Nhẫn Kích Nữ,2|8|480|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,3,purple/belt.txt,893
+8,1,1,THiên Nhẫn Kích Nữ,2|10|382|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,1,purple/cuff.txt,895
+8,1,1,THiên Nhẫn Kích Nữ,2|7|482|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,5,purple/boots.txt,897
+8,1,1,THiên Nhẫn Kích Nữ,2|5|334|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,2,purple/necklace.txt,899
+8,1,1,THiên Nhẫn Kích Nữ,2|4|240|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,3,purple/ring.txt,901
+8,1,1,THiên Nhẫn Kích Nữ,2|11|480|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,1,purple/pendant.txt,903
+8,1,1,THiên Nhẫn Kích Nữ,2|6|241|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,5,purple/amulet.txt,905
+8,1,1,THiên Nhẫn Kích Nữ,2|1|841|10|1|12,Phá Thiên Kích,3/WEAPON,LEVEL=100,4,purple/meleeweapon.txt,907
+9,1,0,Võ Đang Khí Nam,2|9|990|10|1|12,Thông Thiên Phát Quán,0/HEAD,LEVEL=99; SEX=0,5,purple/helm.txt,911
+9,1,0,Võ Đang Khí Nam,2|3|992|10|1|12,Giáng Sa Bào,1/BODY,LEVEL=97; SEX=0,4,purple/armor.txt,913
+9,1,0,Võ Đang Khí Nam,2|8|490|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,2,purple/belt.txt,915
+9,1,0,Võ Đang Khí Nam,2|10|392|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,3,purple/cuff.txt,917
+9,1,0,Võ Đang Khí Nam,2|7|492|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,1,purple/boots.txt,919
+9,1,0,Võ Đang Khí Nam,2|5|340|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,4,purple/necklace.txt,921
+9,1,0,Võ Đang Khí Nam,2|4|250|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,2,purple/ring.txt,923
+9,1,0,Võ Đang Khí Nam,2|11|490|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,3,purple/pendant.txt,925
+9,1,0,Võ Đang Khí Nam,2|6|251|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,1,purple/amulet.txt,927
+9,1,0,Võ Đang Khí Nam,2|1|891|10|1|12,Long Uyên Kiếm,3/WEAPON,LEVEL=100,5,purple/meleeweapon.txt,929
+9,1,1,Võ Đang Khí Nữ,2|9|1000|10|1|12,Trường Sinh Phát Kết,0/HEAD,LEVEL=99; SEX=1,5,purple/helm.txt,933
+9,1,1,Võ Đang Khí Nữ,2|3|1002|10|1|12,Trầm Hương Sam,1/BODY,LEVEL=97; SEX=1,4,purple/armor.txt,935
+9,1,1,Võ Đang Khí Nữ,2|8|500|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,2,purple/belt.txt,937
+9,1,1,Võ Đang Khí Nữ,2|10|402|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,3,purple/cuff.txt,939
+9,1,1,Võ Đang Khí Nữ,2|7|502|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,1,purple/boots.txt,941
+9,1,1,Võ Đang Khí Nữ,2|5|340|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,4,purple/necklace.txt,943
+9,1,1,Võ Đang Khí Nữ,2|4|250|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,2,purple/ring.txt,945
+9,1,1,Võ Đang Khí Nữ,2|11|500|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,3,purple/pendant.txt,947
+9,1,1,Võ Đang Khí Nữ,2|6|251|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,1,purple/amulet.txt,949
+9,1,1,Võ Đang Khí Nữ,2|1|891|10|1|12,Long Uyên Kiếm,3/WEAPON,LEVEL=100,5,purple/meleeweapon.txt,951
+9,2,0,Võ đang kiếm nam,2|9|970|10|1|12,Yểm Nhật Khôi,0/HEAD,LEVEL=99; SEX=0,5,purple/helm.txt,955
+9,2,0,Võ đang kiếm nam,2|3|972|10|1|12,Kính Hoa Khải,1/BODY,LEVEL=97; SEX=0,4,purple/armor.txt,957
+9,2,0,Võ đang kiếm nam,2|8|490|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,2,purple/belt.txt,959
+9,2,0,Võ đang kiếm nam,2|10|392|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,3,purple/cuff.txt,961
+9,2,0,Võ đang kiếm nam,2|7|492|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,1,purple/boots.txt,963
+9,2,0,Võ đang kiếm nam,2|5|340|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,4,purple/necklace.txt,965
+9,2,0,Võ đang kiếm nam,2|4|250|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,2,purple/ring.txt,967
+9,2,0,Võ đang kiếm nam,2|11|490|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,3,purple/pendant.txt,969
+9,2,0,Võ đang kiếm nam,2|6|251|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,1,purple/amulet.txt,971
+9,2,0,Võ đang kiếm nam,2|1|881|10|1|12,Long Uyên Kiếm,3/WEAPON,LEVEL=100,5,purple/meleeweapon.txt,973
+9,2,1,Võ đang kiếm nữ,2|9|980|10|1|12,Song Phượng Triều Thiên Quan,0/HEAD,LEVEL=99; SEX=1,5,purple/helm.txt,977
+9,2,1,Võ đang kiếm nữ,2|3|982|10|1|12,Tích Lịch Kim Phượng Giáp,1/BODY,LEVEL=97; SEX=1,4,purple/armor.txt,979
+9,2,1,Võ đang kiếm nữ,2|8|500|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,2,purple/belt.txt,981
+9,2,1,Võ đang kiếm nữ,2|10|402|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,3,purple/cuff.txt,983
+9,2,1,Võ đang kiếm nữ,2|7|502|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,1,purple/boots.txt,985
+9,2,1,Võ đang kiếm nữ,2|5|340|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,4,purple/necklace.txt,987
+9,2,1,Võ đang kiếm nữ,2|4|250|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,2,purple/ring.txt,989
+9,2,1,Võ đang kiếm nữ,2|11|500|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,3,purple/pendant.txt,991
+9,2,1,Võ đang kiếm nữ,2|6|251|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,1,purple/amulet.txt,993
+9,2,1,Võ đang kiếm nữ,2|1|881|10|1|12,Long Uyên Kiếm,3/WEAPON,LEVEL=100,5,purple/meleeweapon.txt,995
+10,2,0,CLK Nam,2|9|990|10|1|12,Thông Thiên Phát Quán,0/HEAD,LEVEL=99; SEX=0,5,purple/helm.txt,999
+10,2,0,CLK Nam,2|3|992|10|1|12,Giáng Sa Bào,1/BODY,LEVEL=97; SEX=0,4,purple/armor.txt,1001
+10,2,0,CLK Nam,2|8|490|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,2,purple/belt.txt,1003
+10,2,0,CLK Nam,2|10|392|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,3,purple/cuff.txt,1005
+10,2,0,CLK Nam,2|7|492|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,1,purple/boots.txt,1007
+10,2,0,CLK Nam,2|5|340|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,4,purple/necklace.txt,1009
+10,2,0,CLK Nam,2|4|250|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,2,purple/ring.txt,1011
+10,2,0,CLK Nam,2|11|490|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,3,purple/pendant.txt,1013
+10,2,0,CLK Nam,2|6|251|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,1,purple/amulet.txt,1015
+10,2,0,CLK Nam,2|1|901|10|1|12,Long Uyên Kiếm,3/WEAPON,LEVEL=100,5,purple/meleeweapon.txt,1017
+10,2,1,CLK Nũ,2|9|1000|10|1|12,Trường Sinh Phát Kết,0/HEAD,LEVEL=99; SEX=1,5,purple/helm.txt,1021
+10,2,1,CLK Nũ,2|3|1002|10|1|12,Trầm Hương Sam,1/BODY,LEVEL=97; SEX=1,4,purple/armor.txt,1023
+10,2,1,CLK Nũ,2|8|500|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,2,purple/belt.txt,1025
+10,2,1,CLK Nũ,2|10|402|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,3,purple/cuff.txt,1027
+10,2,1,CLK Nũ,2|7|502|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,1,purple/boots.txt,1029
+10,2,1,CLK Nũ,2|5|340|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,4,purple/necklace.txt,1031
+10,2,1,CLK Nũ,2|4|250|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,2,purple/ring.txt,1033
+10,2,1,CLK Nũ,2|11|500|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,3,purple/pendant.txt,1035
+10,2,1,CLK Nũ,2|6|251|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,1,purple/amulet.txt,1037
+10,2,1,CLK Nũ,2|1|901|10|1|12,Long Uyên Kiếm,3/WEAPON,LEVEL=100,5,purple/meleeweapon.txt,1039
+10,1,0,CLĐ Nam,2|9|990|10|1|12,Thông Thiên Phát Quán,0/HEAD,LEVEL=99; SEX=0,5,purple/helm.txt,1043
+10,1,0,CLĐ Nam,2|3|992|10|1|12,Giáng Sa Bào,1/BODY,LEVEL=97; SEX=0,4,purple/armor.txt,1045
+10,1,0,CLĐ Nam,2|8|490|10|1|12,Võ Hầu Thúc Đái,2/BELT,LEVEL=95; SEX=0,2,purple/belt.txt,1047
+10,1,0,CLĐ Nam,2|10|392|10|1|12,Thiên Tàm Hộ Uyển,5/CUFF,LEVEL=93; SEX=0,3,purple/cuff.txt,1049
+10,1,0,CLĐ Nam,2|7|492|10|1|12,Thiên Tàm Ngoa,4/FOOT,LEVEL=91; SEX=0,1,purple/boots.txt,1051
+10,1,0,CLĐ Nam,2|5|340|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,4,purple/necklace.txt,1053
+10,1,0,CLĐ Nam,2|4|250|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,2,purple/ring.txt,1055
+10,1,0,CLĐ Nam,2|11|490|10|1|12,Bắc Minh Bội,9/PENDANT,LEVEL=94; SEX=0,3,purple/pendant.txt,1057
+10,1,0,CLĐ Nam,2|6|251|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,1,purple/amulet.txt,1059
+10,1,0,CLĐ Nam,2|1|871|10|1|12,Yển Nguyệt Đao,3/WEAPON,LEVEL=100,5,purple/meleeweapon.txt,1061
+10,1,1,CLĐ Nữ,2|9|1000|10|1|12,Trường Sinh Phát Kết,0/HEAD,LEVEL=99; SEX=1,5,purple/helm.txt,1065
+10,1,1,CLĐ Nữ,2|3|1002|10|1|12,Trầm Hương Sam,1/BODY,LEVEL=97; SEX=1,4,purple/armor.txt,1067
+10,1,1,CLĐ Nữ,2|8|500|10|1|12,Việt Nữ Ngọc Đái,2/BELT,LEVEL=95; SEX=1,2,purple/belt.txt,1069
+10,1,1,CLĐ Nữ,2|10|402|10|1|12,Long Phượng Huyết Ngọc Trạc,5/CUFF,LEVEL=93; SEX=1,3,purple/cuff.txt,1071
+10,1,1,CLĐ Nữ,2|7|502|10|1|12,Phi Phượng Ngoa,4/FOOT,LEVEL=91; SEX=1,1,purple/boots.txt,1073
+10,1,1,CLĐ Nữ,2|5|340|10|1|12,Triều Lộ Liên,8/NECKLACE,LEVEL=98,4,purple/necklace.txt,1075
+10,1,1,CLĐ Nữ,2|4|250|10|1|12,Ứng Long Giới,7/RING,LEVEL=96,2,purple/ring.txt,1077
+10,1,1,CLĐ Nữ,2|11|500|10|1|12,Long Diên Hương Nang,9/PENDANT,LEVEL=94; SEX=1,3,purple/pendant.txt,1079
+10,1,1,CLĐ Nữ,2|6|251|10|1|12,Tiên Duyên Phù,6/AMULET,LEVEL=92,1,purple/amulet.txt,1081
+10,1,1,CLĐ Nữ,2|1|871|10|1|12,Yển Nguyệt Đao,3/WEAPON,LEVEL=100,5,purple/meleeweapon.txt,1083

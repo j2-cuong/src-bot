@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"kiemthe/bot-platform/bot-runtime/accounts"
 	"kiemthe/bot-platform/bot-runtime/botbehavior"
 	"kiemthe/bot-platform/bot-runtime/grantqueue"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -120,9 +121,20 @@ func behaviorConfigFromEnvironment() botbehavior.Config {
 	config.EnableTeam = envBool("BOT_TEAM_AUTO_ACCEPT", config.EnableTeam)
 	config.EnableMovement = envBool("BOT_MOVEMENT", config.EnableMovement)
 	config.EnableMount = envBool("BOT_MOUNT", config.EnableMount)
+	config.EnableSpread = envBool("BOT_SPREAD", config.EnableSpread)
 	config.EnableFollowLeader = envBool("BOT_FOLLOW_LEADER", config.EnableFollowLeader)
 	config.EnableTeleportItem = envBool("BOT_TELEPORT_ITEM", config.EnableTeleportItem)
 	config.EnableItemGrant = envBool("BOT_ITEM_GRANT", config.EnableItemGrant)
+	config.EnableAutoEquip = envBool("BOT_AUTO_EQUIP", config.EnableAutoEquip)
+	// Công tắc dừng khẩn cho phần khởi tạo nhân vật. Môn phái và hệ phái KHÔNG
+	// đặt qua biến môi trường: chúng là thuộc tính của từng nhân vật, nằm ở
+	// bảng tạo nhân vật, không phải cấu hình tiến trình.
+	config.EnableOnboard = envBool("BOT_ONBOARD", config.EnableOnboard)
+	config.OnboardExistingRole = envBool("BOT_ONBOARD_EXISTING_ROLE", config.OnboardExistingRole)
+	config.OnboardHorse = envBool("BOT_ONBOARD_HORSE", config.OnboardHorse)
+	// Tên ngựa là sở thích chứ không phải ràng buộc: bốn con trong dây cương chỉ
+	// khác tạo hình, nên nó ở biến môi trường chứ không ở bảng tạo nhân vật.
+	config.OnboardHorseName = strings.TrimSpace(os.Getenv("BOT_ONBOARD_HORSE_NAME"))
 
 	if value := envInt("BOT_GRANT_COUNT", config.GrantCount); value >= 1 && value <= grantqueue.MaxCountPerRequest {
 		config.GrantCount = value
@@ -149,18 +161,70 @@ func behaviorConfigFromEnvironment() botbehavior.Config {
 	if value := envInt("BOT_FOLLOW_SPACING", int(config.FollowSpacing)); value >= 0 && value <= 1000 {
 		config.FollowSpacing = float64(value)
 	}
+	// Khoảng cách giữa hai bot cạnh nhau lúc tản. Quá nhỏ thì vẫn nhìn như chồng
+	// nhau, quá lớn thì cả nhóm trải ra nhiều region và tự làm nặng server.
+	if value := envInt("BOT_SPREAD_SPACING", int(config.SpreadSpacing)); value >= 32 && value <= 1000 {
+		config.SpreadSpacing = float64(value)
+	}
 	if value := envInt("BOT_FOLLOW_REPATH", int(config.FollowRepath)); value >= 32 && value <= 4000 {
 		config.FollowRepath = float64(value)
 	}
 	if seconds := envInt("BOT_FOLLOW_RECHECK_SECONDS", int(config.FollowRecheck.Seconds())); seconds >= 1 && seconds <= 60 {
 		config.FollowRecheck = durationSeconds(seconds)
 	}
-	if seconds := envInt("BOT_TELEPORT_COOLDOWN_SECONDS", int(config.TeleportCooldown.Seconds())); seconds >= 5 {
+	// Hai biến này chỉ còn được đọc để tương thích file env cũ. Logic hiện tại
+	// luôn chạy bộ cùng map và chỉ dùng phù khi khác SubWorld.
+	if value := envInt("BOT_FOLLOW_RECALL_DISTANCE", int(config.FollowRecallDistance)); value >= 0 && value <= 100000 {
+		config.FollowRecallDistance = float64(value)
+	}
+	if value := envInt("BOT_FOLLOW_RECALL_MIN_GAP", int(config.FollowRecallMinGap)); value >= 0 && value <= 10000 {
+		config.FollowRecallMinGap = float64(value)
+	}
+	if seconds := envInt("BOT_TELEPORT_COOLDOWN_SECONDS", int(config.TeleportCooldown.Seconds())); seconds >= 1 {
 		config.TeleportCooldown = durationSeconds(seconds)
+	}
+	if seconds := envInt("BOT_TELEPORT_RETRY_COOLDOWN_SECONDS", int(config.TeleportRetryCooldown.Seconds())); seconds >= 1 {
+		config.TeleportRetryCooldown = durationSeconds(seconds)
 	}
 
 	if whitelist := strings.TrimSpace(os.Getenv("BOT_TEAM_WHITELIST")); whitelist != "" {
 		config.TeamWhitelist = splitAndTrim(whitelist)
+	}
+	return config
+}
+
+// behaviorForAccount ghép cấu hình toàn tiến trình với phần riêng của từng
+// nhân vật (môn phái, hệ phái) lấy từ bảng tạo nhân vật.
+//
+// Hai giá trị này KHÔNG phải cấu hình tiến trình: mỗi nhân vật một phái, và
+// chọn rồi thì không đổi được. Chúng nằm ở bảng tài khoản cùng chỗ với tên nhân
+// vật và giới tính, là nơi duy nhất biết chúng thuộc về ai.
+func behaviorForAccount(record accounts.Account) botbehavior.Config {
+	config := runtimeBehavior
+	config.OnboardFaction = record.Faction
+	config.OnboardRoute = record.Route
+	// STT là chỗ của bot này trong đội hình tản. Nó phải liên tục và duy nhất —
+	// đúng thứ accounts.ValidateCatalog đã bảo đảm — nên hai bot không bao giờ
+	// đứng chồng lên nhau.
+	config.SpreadSlot = int(record.Sequence)
+	// Chỗ đứng trong hàng khi bám theo đội trưởng, để sáu con cùng đội giãn đều
+	// thay vì bốc ngẫu nhiên rồi trùng nhau.
+	config.TeamPosition = record.TeamPosition
+	if !config.EnableOnboard {
+		return config
+	}
+	if record.Faction == 0 {
+		fmt.Printf("ONBOARD_NOT_CONFIGURED account=%s role=%s hint=%q\n",
+			record.Username, record.RoleName,
+			"thêm cột Môn phái và Hệ phái vào data_account/data.txt rồi chạy lại tools/accountpack")
+		return config
+	}
+	// Kiểm lại một lần nữa dù accounts.Validate đã kiểm lúc nạp: dữ liệu nhúng
+	// có thể được sinh từ một phiên bản bảng cũ hơn.
+	if err := accounts.ValidateFaction(record); err != nil {
+		fmt.Fprintf(stderrTarget, "ONBOARD_CONFIG_ERROR account=%s error=%q\n", record.Username, clean(err))
+		config.OnboardFaction = 0
+		config.OnboardRoute = 0
 	}
 	return config
 }

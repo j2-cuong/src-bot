@@ -75,6 +75,11 @@ Hai nguồn: process environment (ưu tiên cao) và file `loginprobe.env` cạn
 | `BOT_HANDSHAKE_ONLY` | `false` | `1/true/yes/on` hoặc `0/false/no/off` | **chỉ process** |
 | `BOT_GAME_PROTOCOL_VERSION` | `79` | `0..255` | **chỉ process** |
 | `BOT_NATIVE_PLACE` | `1` | `1..8` | **chỉ process** |
+| `BOT_ONBOARD` | `true` | `1/true/yes/on` hoặc `0/false/no/off` | **chỉ process** |
+
+Biến hành vi khác (`BOT_TEAM_AUTO_ACCEPT`, `BOT_MOVEMENT`, `BOT_MOUNT`, `BOT_FOLLOW_LEADER`, `BOT_TELEPORT_ITEM`, `BOT_ITEM_GRANT`, `BOT_GRANT_COUNT`, `BOT_FOLLOW_*`, `BOT_IDLE_*`, `BOT_MAX_NEW_REGIONS_PER_MINUTE`, `BOT_TEAM_WHITELIST`) đọc trong `behaviorConfigFromEnvironment` (`tools/loginprobe/runtime.go`), đều **chỉ process**.
+
+**Môn phái và hệ phái KHÔNG có biến môi trường.** Chúng là thuộc tính của từng nhân vật, nằm ở bảng tạo nhân vật `data_account/data.txt` (cột `Môn phái`, `Hệ phái`) — xem [phase2/07 §2](phase2/07-hien-thuc-trong-bot.md#2-cấu-hình-nằm-ở-bảng-tạo-nhân-vật). `BOT_ONBOARD` chỉ là công tắc dừng khẩn cho cả tính năng.
 
 Hằng số chưa cấu hình được (hard-code): admin API `127.0.0.1:18080`, body limit 16 KiB, HTTP timeout 5/10/15/60 s, queue poll 500 ms, queue max line 4096 B, nhớ 4096 request ID, cửa sổ lệnh Lua ±5 phút, reconnect 5 s, Bishop connect 5 s / handshake 3 s.
 

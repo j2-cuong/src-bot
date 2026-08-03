@@ -44,6 +44,29 @@ type Config struct {
 	// ArriveRadius là bán kính MPS coi như đã tới nơi.
 	ArriveRadius float64
 
+	// EnableSpread bật việc tản ra khỏi điểm hồi sinh ngay sau khi vào game.
+	//
+	// Mọi nhân vật mới đều xuất hiện ở đúng một toạ độ (playerevent.lua:172 gọi
+	// me.NewWorld(24, 1767, 3540)), nên gọi 20 bot lên là 20 nhân vật chồng khít
+	// lên nhau. Không có bước này thì chúng đứng nguyên như vậy cho tới lần đi
+	// lang thang đầu tiên, mà lần đó còn phải chờ hết IdleMin.
+	EnableSpread bool
+	// SpreadSpacing là khoảng cách MPS giữa hai bot cạnh nhau trong đội hình tản.
+	SpreadSpacing float64
+	// SpreadSlot là chỗ của bot này trong đội hình, lấy từ STT của nhân vật trong
+	// bảng tài khoản.
+	//
+	// Dùng số thứ tự thay vì toạ độ ngẫu nhiên là có chủ ý: STT liên tục và duy
+	// nhất, nên hai bot KHÔNG BAO GIỜ chọn trúng cùng một chỗ. Ngẫu nhiên thì với
+	// 20 bot trên một vòng tròn nhỏ, trùng chỗ là chuyện thường.
+	//
+	// 0 nghĩa là bảng tài khoản không có cột STT; khi đó bot lùi về offset ngẫu
+	// nhiên, vẫn hơn là đứng chồng.
+	SpreadSlot int
+	// SpreadReadyTimeout là thời gian chờ biết vị trí của chính mình trước khi bỏ
+	// qua bước tản.
+	SpreadReadyTimeout time.Duration
+
 	// EnableMount bật việc lên ngựa khi di chuyển.
 	EnableMount bool
 	// MountWait là thời gian chờ server xác nhận lên ngựa trước khi xuất phát.
@@ -56,6 +79,10 @@ type Config struct {
 	// FollowSpacing là độ lệch ngang tối đa giữa các thành viên, để nhiều bot
 	// không chồng lên nhau thành một cột.
 	FollowSpacing float64
+	// TeamPosition là chỗ của bot này trong tổ đội (1..6), lấy từ bảng tài khoản.
+	// Nó quyết định bot đứng lệch sang bên nào khi bám theo đội trưởng. 0 nghĩa
+	// là bảng không có cột Nhóm, khi đó độ lệch bốc ngẫu nhiên.
+	TeamPosition byte
 	// FollowRecheck là chu kỳ xem xét lại tình hình đội trưởng. Xem xét không
 	// tốn gói tin nào, chỉ khi quyết định thay đổi mới có lệnh gửi đi.
 	FollowRecheck time.Duration
@@ -69,17 +96,101 @@ type Config struct {
 	// LeaderMemory là thời gian còn tin vào vị trí cuối cùng nhìn thấy của đội
 	// trưởng sau khi họ ra khỏi tầm nhìn.
 	LeaderMemory time.Duration
+	// FollowRecallDistance được giữ để tương thích cấu hình cũ nhưng không còn
+	// dùng. Cùng map luôn chạy bộ; chỉ khác SubWorld mới được dùng Càn Khôn Phù.
+	FollowRecallDistance float64
+	// LeaderLostRecall được giữ để tương thích cấu hình cũ. Mất dấu không còn là
+	// điều kiện dùng phù; bot xin lại thông tin đội để xác định map chính xác.
+	LeaderLostRecall time.Duration
+	// FollowRecallMinGap được giữ để tương thích cấu hình cũ. Hàng rào hiện tại
+	// mạnh hơn: nhìn thấy đội trưởng trong World là cấm dùng phù ở mọi khoảng cách.
+	FollowRecallMinGap float64
 
-	// EnableTeleportItem cho phép dùng Càn Khôn Phù khi đội trưởng ở map khác.
-	// Cùng map thì luôn lên ngựa chạy tới, không tiêu phù.
+	// EnableTeleportItem cho phép dùng Càn Khôn Phù khi đội trưởng ở SubWorld khác.
+	// Cùng SubWorld luôn chạy bộ, không tiêu vật phẩm.
 	EnableTeleportItem bool
-	// TeleportCooldown là khoảng cách tối thiểu giữa hai lần dùng phù.
+	// TeleportCooldown là nhịp tối thiểu giữa hai lần dùng phù THÀNH CÔNG. Chỉ
+	// để tránh dùng dồn dập, không phải hàng rào của server.
 	TeleportCooldown time.Duration
+	// TeleportRetryCooldown là thời gian chờ sau một lần dùng phù TRƯỢT. Dài hơn
+	// hẳn cooldown thường: trượt nghĩa là có gì đó sai, thử lại ngay chỉ đốt phù.
+	TeleportRetryCooldown time.Duration
 	// TeleportDialogTimeout là thời gian chờ hộp thoại chọn đồng đội hiện ra
-	// sau khi dùng phù.
+	// sau khi dùng phù. Hộp thoại do script sinh ngay trong lượt xử lý gói dùng
+	// đồ, nên chờ lâu là vô ích.
 	TeleportDialogTimeout time.Duration
-	// TeleportTimeout là thời gian chờ đổi map sau khi đã chọn đồng đội.
+	// TeleportTimeout là thời gian chờ tới nơi sau khi đã chọn đồng đội.
+	//
+	// Phải đủ để bọc THỜI GIAN NIỆM 10 GIÂY của script: khi nhân vật đang ở
+	// trạng thái chiến đấu, qiankunfu.lua không dịch chuyển ngay mà chạy
+	// GeneralProcess 10 giây. Đặt ngắn hơn con số đó là bot bỏ cuộc đúng lúc
+	// server sắp chuyển nó đi.
 	TeleportTimeout time.Duration
+
+	// EnableOnboard bật phần khởi tạo nhân vật: gắn túi mở rộng, gia nhập môn
+	// phái, chốt hệ phái, mở Túi Tân Thủ nhận đồ hỗ trợ, đổi ngựa ở Dây Cương
+	// Thần Bí rồi mặc tất cả lên người.
+	//
+	// Điều kiện chạy đọc từ SERVER: nhân vật CHƯA CÓ MÔN PHÁI thì chạy, vì đó
+	// đúng là nhân vật vừa tạo và chưa nhập môn. Xem NewOnboarder và
+	// OnboardExistingRole.
+	EnableOnboard bool
+	// OnboardExistingRole cho phép chạy phần khởi tạo cả với nhân vật ĐÃ CÓ MÔN
+	// PHÁI từ trước.
+	//
+	// Mặc định tắt. Nhân vật đã có phái nghĩa là chuỗi khởi tạo đã chạy xong ở
+	// một phiên trước, và mọi bước còn lại đều bị server chặn sẵn (task 3022 cho
+	// bộ đồ, hệ phái khoá tới cấp 60) — chạy lại chỉ tốn gói tin.
+	//
+	// Bật khi cần chữa một nhân vật nhập môn xong nhưng chưa kịp nhận đồ. Vẫn an
+	// toàn ở mức chấp nhận được vì mọi bước tự kiểm bằng gói server chứ không suy
+	// từ cấu hình: đã có phái thì bỏ qua bước nhập môn, đã chốt hệ thì bỏ qua
+	// bước cộng điểm, và số lần cộng điểm bị chặn cứng.
+	OnboardExistingRole bool
+	// OnboardFaction là môn phái muốn gia nhập (1..12), 0 nghĩa là không cấu
+	// hình và bỏ qua toàn bộ phần này. Giá trị lấy từ bảng tạo nhân vật.
+	OnboardFaction byte
+	// OnboardRoute là hệ phái (1 hoặc 2). Chốt rồi thì khoá tới cấp 60.
+	OnboardRoute byte
+	// OnboardReadyTimeout là thời gian chờ đủ điều kiện bắt đầu: nhận được gói
+	// s2c_synccurplayer và thấy Túi Tân Thủ trong túi đồ.
+	OnboardReadyTimeout time.Duration
+	// OnboardStepTimeout là thời gian chờ tối đa cho một bước hộp thoại hoặc
+	// một lệnh mặc đồ.
+	OnboardStepTimeout time.Duration
+	// OnboardRetryDelay là giãn cách giữa hai lần gửi lại lệnh cộng điểm kỹ năng.
+	OnboardRetryDelay time.Duration
+	// OnboardEquipDelay là khoảng nghỉ giữa hai lệnh mặc đồ, để 11 gói không
+	// dồn vào một nhịp.
+	OnboardEquipDelay time.Duration
+	// OnboardGearSettle là thời gian chờ cho đủ các gói s2c_syncitem sau khi
+	// nhận đồ, trước khi bắt đầu mặc.
+	OnboardGearSettle time.Duration
+	// OnboardBagRetries là số lần mở lại Túi Tân Thủ khi hộp thoại không tới.
+	// Chỉ áp dụng cho thao tác mở túi; bấm chọn thì không bao giờ thử lại.
+	OnboardBagRetries int
+	// OnboardHorse bật bước dùng Dây Cương Thần Bí để đổi lấy một con ngựa.
+	//
+	// Bước này là PHỤ: không có dây cương trong túi, hoặc hộp thoại không tới,
+	// thì bot ghi log rồi đi thẳng tới bước mặc đồ. Mất một con ngựa không đáng
+	// để bỏ dở cả bộ trang bị.
+	OnboardHorse bool
+	// OnboardHorseName là tên con ngựa muốn chọn trong hộp thoại dây cương, ví
+	// dụ "Hãn Huyết Bảo Mã". Để trống thì bot lấy dòng đầu tiên không phải dòng
+	// huỷ — bốn con trong danh sách chỉ khác nhau ở tạo hình.
+	OnboardHorseName string
+
+	// EnableAutoEquip bật việc tự mặc trang bị tốt nhất mà cấp hiện tại cho phép,
+	// chạy suốt phiên chứ không chỉ lúc tạo nhân vật.
+	EnableAutoEquip bool
+	// AutoEquipInterval là chu kỳ rà lại túi đồ. Không cần dày: túi chỉ đổi khi
+	// nhặt được đồ, mà việc rà không sinh gói tin nào.
+	AutoEquipInterval time.Duration
+	// AutoEquipDelay là khoảng nghỉ giữa hai lệnh mặc, để cả bộ 11 món không dồn
+	// vào một nhịp.
+	AutoEquipDelay time.Duration
+	// AutoEquipTimeout là thời gian chờ server trả kết quả một lệnh mặc.
+	AutoEquipTimeout time.Duration
 
 	// EnableItemGrant cho phép xin GameServer cấp Càn Khôn Phù khi túi hết.
 	// Yêu cầu đi qua file trong bot-control, không qua giao thức game, nên
@@ -111,21 +222,52 @@ func DefaultConfig() Config {
 		MaxNewRegionsPerMinute: 2,
 		ArriveRadius:           96,
 
+		// Cùng bậc với FollowSpacing: đủ để nhìn ra từng nhân vật riêng biệt mà
+		// vẫn là một cụm, không phải một đám rải khắp map.
+		EnableSpread:       true,
+		SpreadSpacing:      150,
+		SpreadReadyTimeout: 20 * time.Second,
+
 		EnableMount: true,
 		MountWait:   time.Second,
 
 		EnableFollowLeader:   true,
-		FollowDistance:       220,
-		FollowSpacing:        140,
+		FollowDistance:       90,
+		FollowSpacing:        50,
 		FollowRecheck:        time.Second,
 		FollowRepath:         260,
 		FollowRepathInterval: 3 * time.Second,
 		LeaderMemory:         45 * time.Second,
+		FollowRecallDistance: 3000,
+		LeaderLostRecall:     8 * time.Second,
+		// Rộng hơn hẳn FollowDistance (90): sau một cú phù bot rơi đâu đó quanh
+		// đội trưởng, và mọi chỗ trong bán kính này đều thừa gần để chạy bộ.
+		FollowRecallMinGap: 600,
 
-		EnableTeleportItem:    true,
-		TeleportCooldown:      30 * time.Second,
-		TeleportDialogTimeout: 15 * time.Second,
-		TeleportTimeout:       30 * time.Second,
+		EnableTeleportItem: true,
+		TeleportCooldown:   3 * time.Second,
+		// Trượt thì chờ lâu, thành công thì đi tiếp gần như ngay: hai tình huống
+		// này khác hẳn nhau nên không dùng chung một con số.
+		TeleportRetryCooldown: 20 * time.Second,
+		TeleportDialogTimeout: 8 * time.Second,
+		// 10 giây niệm của script khi ở trạng thái chiến đấu, cộng biên an toàn.
+		TeleportTimeout: 16 * time.Second,
+
+		// Khởi tạo nhân vật bật sẵn, nhưng vẫn cần hai điều kiện nữa mới chạy:
+		// bảng tài khoản phải ghi môn phái, và nhân vật phải chưa có phái.
+		EnableOnboard:       true,
+		OnboardReadyTimeout: 30 * time.Second,
+		OnboardStepTimeout:  15 * time.Second,
+		OnboardRetryDelay:   3 * time.Second,
+		OnboardEquipDelay:   400 * time.Millisecond,
+		OnboardGearSettle:   2 * time.Second,
+		OnboardBagRetries:   2,
+		OnboardHorse:        true,
+
+		EnableAutoEquip:   true,
+		AutoEquipInterval: 60 * time.Second,
+		AutoEquipDelay:    600 * time.Millisecond,
+		AutoEquipTimeout:  10 * time.Second,
 
 		EnableItemGrant: true,
 		GrantCount:      5,

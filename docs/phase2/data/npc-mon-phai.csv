@@ -1,0 +1,101 @@
+vai_tro,faction_id,npc_template_id,npc_name,map_id,map_name,map_type,info_file,XPos_MPS,YPos_MPS,cell_x,cell_y
+jieyinren,1,3507,Tịch Huyễn,1,Vân Trung Trấn,village,yunzhongzhen,46336,100832,1448,3151
+jieyinren,1,3507,Tịch Huyễn,2,Long Môn Trấn,village,longmenzhen,58560,115840,1830,3620
+jieyinren,1,3507,Tịch Huyễn,3,Vĩnh Lạc Trấn,village,yonglezhen,47680,104704,1490,3272
+jieyinren,1,3507,Tịch Huyễn,4,Đạo Hương Thôn,village,daoxiangcun,51872,100704,1621,3147
+jieyinren,1,3507,Tịch Huyễn,5,Giang Tân Thôn,village,jiangjincun,48928,98048,1529,3064
+jieyinren,1,3507,Tịch Huyễn,6,Thạch Cổ Trấn,village,shiguzhen,50048,97408,1564,3044
+jieyinren,1,3507,Tịch Huyễn,7,Long Tuyền Thôn,village,longquancun,49888,101632,1559,3176
+jieyinren,1,3507,Tịch Huyễn,8,Ba Lăng Huyện,village,balingxian,55072,111520,1721,3485
+jieyinren,3,3513,Đường Tế Dân,1,Vân Trung Trấn,village,yunzhongzhen,46336,101760,1448,3180
+jieyinren,3,3513,Đường Tế Dân,2,Long Môn Trấn,village,longmenzhen,59392,117088,1856,3659
+jieyinren,3,3513,Đường Tế Dân,3,Vĩnh Lạc Trấn,village,yonglezhen,48768,105632,1524,3301
+jieyinren,3,3513,Đường Tế Dân,4,Đạo Hương Thôn,village,daoxiangcun,52032,99616,1626,3113
+jieyinren,3,3513,Đường Tế Dân,5,Giang Tân Thôn,village,jiangjincun,48160,99552,1505,3111
+jieyinren,3,3513,Đường Tế Dân,6,Thạch Cổ Trấn,village,shiguzhen,49728,96256,1554,3008
+jieyinren,3,3513,Đường Tế Dân,7,Long Tuyền Thôn,village,longquancun,48960,101312,1530,3166
+jieyinren,3,3513,Đường Tế Dân,8,Ba Lăng Huyện,village,balingxian,55840,112320,1745,3510
+jieyinren,4,3519,Biên Nhất Xuân,1,Vân Trung Trấn,village,yunzhongzhen,46912,101664,1466,3177
+jieyinren,4,3519,Biên Nhất Xuân,2,Long Môn Trấn,village,longmenzhen,59520,116480,1860,3640
+jieyinren,4,3519,Biên Nhất Xuân,3,Vĩnh Lạc Trấn,village,yonglezhen,48320,106496,1510,3328
+jieyinren,4,3519,Biên Nhất Xuân,4,Đạo Hương Thôn,village,daoxiangcun,52864,99648,1652,3114
+jieyinren,4,3519,Biên Nhất Xuân,5,Giang Tân Thôn,village,jiangjincun,47808,100480,1494,3140
+jieyinren,4,3519,Biên Nhất Xuân,6,Thạch Cổ Trấn,village,shiguzhen,48960,96704,1530,3022
+jieyinren,4,3519,Biên Nhất Xuân,7,Long Tuyền Thôn,village,longquancun,48320,101888,1510,3184
+jieyinren,4,3519,Biên Nhất Xuân,8,Ba Lăng Huyện,village,balingxian,55168,112736,1724,3523
+jieyinren,5,3525,Huyền Tịnh,1,Vân Trung Trấn,village,yunzhongzhen,46976,102528,1468,3204
+jieyinren,5,3525,Huyền Tịnh,2,Long Môn Trấn,village,longmenzhen,59936,116480,1873,3640
+jieyinren,5,3525,Huyền Tịnh,3,Vĩnh Lạc Trấn,village,yonglezhen,48992,106880,1531,3340
+jieyinren,5,3525,Huyền Tịnh,4,Đạo Hương Thôn,village,daoxiangcun,53856,100000,1683,3125
+jieyinren,5,3525,Huyền Tịnh,5,Giang Tân Thôn,village,jiangjincun,47040,100896,1470,3153
+jieyinren,5,3525,Huyền Tịnh,6,Thạch Cổ Trấn,village,shiguzhen,48608,97088,1519,3034
+jieyinren,5,3525,Huyền Tịnh,7,Long Tuyền Thôn,village,longquancun,47968,100608,1499,3144
+jieyinren,5,3525,Huyền Tịnh,8,Ba Lăng Huyện,village,balingxian,55840,113632,1745,3551
+jieyinren,6,3531,Tô Nhã,1,Vân Trung Trấn,village,yunzhongzhen,47520,102272,1485,3196
+jieyinren,6,3531,Tô Nhã,2,Long Môn Trấn,village,longmenzhen,60000,115872,1875,3621
+jieyinren,6,3531,Tô Nhã,3,Vĩnh Lạc Trấn,village,yonglezhen,49600,106368,1550,3324
+jieyinren,6,3531,Tô Nhã,4,Đạo Hương Thôn,village,daoxiangcun,54528,101024,1704,3157
+jieyinren,6,3531,Tô Nhã,5,Giang Tân Thôn,village,jiangjincun,46720,101600,1460,3175
+jieyinren,6,3531,Tô Nhã,6,Thạch Cổ Trấn,village,shiguzhen,47968,97440,1499,3045
+jieyinren,6,3531,Tô Nhã,7,Long Tuyền Thôn,village,longquancun,47520,100672,1485,3146
+jieyinren,6,3531,Tô Nhã,8,Ba Lăng Huyện,village,balingxian,55264,114272,1727,3571
+jieyinren,7,3537,La Tuấn,1,Vân Trung Trấn,village,yunzhongzhen,48096,102272,1503,3196
+jieyinren,7,3537,La Tuấn,2,Long Môn Trấn,village,longmenzhen,60032,115136,1876,3598
+jieyinren,7,3537,La Tuấn,3,Vĩnh Lạc Trấn,village,yonglezhen,51264,107296,1602,3353
+jieyinren,7,3537,La Tuấn,4,Đạo Hương Thôn,village,daoxiangcun,55392,101344,1731,3167
+jieyinren,7,3537,La Tuấn,5,Giang Tân Thôn,village,jiangjincun,47968,101632,1499,3176
+jieyinren,7,3537,La Tuấn,6,Thạch Cổ Trấn,village,shiguzhen,47392,97888,1481,3059
+jieyinren,7,3537,La Tuấn,7,Long Tuyền Thôn,village,longquancun,46976,103296,1468,3228
+jieyinren,7,3537,La Tuấn,8,Ba Lăng Huyện,village,balingxian,55072,113600,1721,3550
+jieyinren,8,3543,Tạ Phi Kinh,1,Vân Trung Trấn,village,yunzhongzhen,47968,103168,1499,3224
+jieyinren,8,3543,Tạ Phi Kinh,2,Long Môn Trấn,village,longmenzhen,60704,115232,1897,3601
+jieyinren,8,3543,Tạ Phi Kinh,3,Vĩnh Lạc Trấn,village,yonglezhen,51872,107776,1621,3368
+jieyinren,8,3543,Tạ Phi Kinh,4,Đạo Hương Thôn,village,daoxiangcun,54848,102560,1714,3205
+jieyinren,8,3543,Tạ Phi Kinh,5,Giang Tân Thôn,village,jiangjincun,48480,102528,1515,3204
+jieyinren,8,3543,Tạ Phi Kinh,6,Thạch Cổ Trấn,village,shiguzhen,46528,98912,1454,3091
+jieyinren,8,3543,Tạ Phi Kinh,7,Long Tuyền Thôn,village,longquancun,46304,102656,1447,3208
+jieyinren,8,3543,Tạ Phi Kinh,8,Ba Lăng Huyện,village,balingxian,54144,113664,1692,3552
+jieyinren,9,3549,Minh Tuệ,1,Vân Trung Trấn,village,yunzhongzhen,48608,102848,1519,3214
+jieyinren,9,3549,Minh Tuệ,2,Long Môn Trấn,village,longmenzhen,60832,114624,1901,3582
+jieyinren,9,3549,Minh Tuệ,3,Vĩnh Lạc Trấn,village,yonglezhen,52576,108512,1643,3391
+jieyinren,9,3549,Minh Tuệ,4,Đạo Hương Thôn,village,daoxiangcun,55872,103136,1746,3223
+jieyinren,9,3549,Minh Tuệ,5,Giang Tân Thôn,village,jiangjincun,49280,102656,1540,3208
+jieyinren,9,3549,Minh Tuệ,6,Thạch Cổ Trấn,village,shiguzhen,46688,99968,1459,3124
+jieyinren,9,3549,Minh Tuệ,7,Long Tuyền Thôn,village,longquancun,45536,104704,1423,3272
+jieyinren,9,3549,Minh Tuệ,8,Ba Lăng Huyện,village,balingxian,54336,112736,1698,3523
+jieyinren,10,3555,Quy Kinh Tinh,1,Vân Trung Trấn,village,yunzhongzhen,49472,102144,1546,3192
+jieyinren,10,3555,Quy Kinh Tinh,2,Long Môn Trấn,village,longmenzhen,61312,114624,1916,3582
+jieyinren,10,3555,Quy Kinh Tinh,3,Vĩnh Lạc Trấn,village,yonglezhen,52640,107424,1645,3357
+jieyinren,10,3555,Quy Kinh Tinh,4,Đạo Hương Thôn,village,daoxiangcun,55392,103680,1731,3240
+jieyinren,10,3555,Quy Kinh Tinh,5,Giang Tân Thôn,village,jiangjincun,49568,103776,1549,3243
+jieyinren,10,3555,Quy Kinh Tinh,6,Thạch Cổ Trấn,village,shiguzhen,45728,99968,1429,3124
+jieyinren,10,3555,Quy Kinh Tinh,7,Long Tuyền Thôn,village,longquancun,45696,103616,1428,3238
+jieyinren,10,3555,Quy Kinh Tinh,8,Ba Lăng Huyện,village,balingxian,53856,112736,1683,3523
+jieyinren,11,3474,Đồng Lăng,1,Vân Trung Trấn,village,yunzhongzhen,48160,100736,1505,3148
+jieyinren,11,3474,Đồng Lăng,2,Long Môn Trấn,village,longmenzhen,59072,113792,1846,3556
+jieyinren,11,3474,Đồng Lăng,3,Vĩnh Lạc Trấn,village,yonglezhen,51488,106336,1609,3323
+jieyinren,11,3474,Đồng Lăng,4,Đạo Hương Thôn,village,daoxiangcun,54464,104768,1702,3274
+jieyinren,11,3474,Đồng Lăng,5,Giang Tân Thôn,village,jiangjincun,51232,102336,1601,3198
+jieyinren,11,3474,Đồng Lăng,6,Thạch Cổ Trấn,village,shiguzhen,44480,101152,1390,3161
+jieyinren,11,3474,Đồng Lăng,7,Long Tuyền Thôn,village,longquancun,46720,104160,1460,3255
+jieyinren,11,3474,Đồng Lăng,8,Ba Lăng Huyện,village,balingxian,54112,110720,1691,3460
+jieyinren,12,3480,Đoàn Tu Tịnh,1,Vân Trung Trấn,village,yunzhongzhen,48768,101504,1524,3172
+jieyinren,12,3480,Đoàn Tu Tịnh,2,Long Môn Trấn,village,longmenzhen,58496,114464,1828,3577
+jieyinren,12,3480,Đoàn Tu Tịnh,3,Vĩnh Lạc Trấn,village,yonglezhen,52000,106752,1625,3336
+jieyinren,12,3480,Đoàn Tu Tịnh,4,Đạo Hương Thôn,village,daoxiangcun,55136,104096,1723,3253
+jieyinren,12,3480,Đoàn Tu Tịnh,5,Giang Tân Thôn,village,jiangjincun,50304,102368,1572,3199
+jieyinren,12,3480,Đoàn Tu Tịnh,6,Thạch Cổ Trấn,village,shiguzhen,45280,100320,1415,3135
+jieyinren,12,3480,Đoàn Tu Tịnh,7,Long Tuyền Thôn,village,longquancun,46304,105216,1447,3288
+jieyinren,12,3480,Đoàn Tu Tịnh,8,Ba Lăng Huyện,village,balingxian,54080,111968,1690,3499
+zhangmenren,1,3512,Huyền Từ,9,Thiếu Lâm Phái,faction,shaolinpai,55488,97856,1734,3058
+zhangmenren,2,3506,Dương Thiết Tâm,22,Thiên Vương Bang,faction,tianwangbang,54720,95328,1710,2979
+zhangmenren,3,3518,Đường Hiểu,18,Đường Môn,faction,tangmen,53120,101504,1660,3172
+zhangmenren,4,3524,Cổ Yên Nhiên,20,Ngũ Độc Giáo,faction,wudujiao,46432,95232,1451,2976
+zhangmenren,5,3530,Vô Tưởng Sư Thái,16,Nga My Phái,faction,emeipai,54912,92800,1716,2900
+zhangmenren,6,3536,Doãn Tiêu Vũ,17,Thúy Yên Môn,faction,cuiyanmen,43232,93824,1351,2932
+zhangmenren,7,3542,Thạch Hiên Viên,15,Cái Bang,faction,gaibang,54816,99776,1713,3118
+zhangmenren,8,3548,Hoàn Nhan Tương,10,Thiên Nhẫn Giáo,faction,tianrenjiao,57632,105344,1801,3292
+zhangmenren,9,3554,Vương Trùng Dương,14,Võ Đang Phái,faction,wudangpai,44832,94368,1401,2949
+zhangmenren,10,3560,Tống Thu Thạch,12,Côn Lôn Phái,faction,kunlunpai,52192,96800,1631,3025
+zhangmenren,11,3479,Phương Hành Giác,224,Minh Giáo,faction,mingjiao,56096,96544,1753,3017
+zhangmenren,12,3500,Đoàn Trí Hưng,19,Đại Lý Đoàn Thị,faction,daliduanshi,54336,99616,1698,3113

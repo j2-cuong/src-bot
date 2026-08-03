@@ -164,12 +164,36 @@ func ParseMemberState(payload []byte) (MemberState, bool) {
 	}, true
 }
 
+// ParseAddMember reads S2C_TEAM_ADD_MEMBER. Layout after the 4-byte team
+// header: level, sex, faction, online, roleNo(2), mapID(4), playerID(4), name(32).
+func ParseAddMember(payload []byte) (Member, bool) {
+	if len(payload) < 50 {
+		return Member{}, false
+	}
+	return Member{
+		PlayerID: gsprotocol.U32(payload, 14),
+		Level:    gsprotocol.U8(payload, 4),
+		Online:   gsprotocol.U8(payload, 7) != 0,
+		MapID:    gsprotocol.U32(payload, 10),
+		Name:     gsprotocol.CString(payload, 18, nameSize),
+	}, true
+}
+
 // ParseLeave đọc playerID của thành viên vừa rời đội.
 func ParseLeave(payload []byte) (uint32, bool) {
 	if len(payload) < 8 {
 		return 0, false
 	}
 	return gsprotocol.U32(payload, 4), true
+}
+
+// BuildApplyInfo asks the server to resend this character's complete team
+// state. targetNPCID is the current NPC dwID from s2c_synccurplayer; the server
+// rejects the request when it does not match the caller's live NPC.
+func BuildApplyInfo(targetNPCID uint32) []byte {
+	packet := newPacket(8, CommandApplyInfo)
+	gsprotocol.PutU32(packet, 4, targetNPCID)
+	return packet
 }
 
 // BuildReplyInvite dựng gói trả lời lời mời vào đội (C2S_TEAM_REPLY_INVITE).

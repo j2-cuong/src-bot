@@ -16,8 +16,9 @@
 | 12 | Di chuyển toàn map + lên/xuống ngựa | Xong | Cần `mapdata.db`; ngựa phải mặc sẵn |
 | 13 | Bám theo đội trưởng | Xong | Càn Khôn Phù chưa chọn được đồng đội |
 | 14 | Tự xin cấp Càn Khôn Phù | Xong | Cần cài script Lua phía GameServer |
+| 15 | Khởi tạo nhân vật: nhập môn, chốt hệ phái, nhận + mặc đồ hỗ trợ | Đã code, chưa chạy thật | Ba cửa một chiều; phụ thuộc một hàm Lua chưa rõ có trên GS |
 
-**Chưa có**: chat, kỹ năng, đánh quái, nhặt đồ, nhiệm vụ, mua vật phẩm ở NPC. Không có file `*_test.go` nào — log là công cụ kiểm chứng.
+**Chưa có**: chat, kỹ năng, đánh quái, nhặt đồ, nhiệm vụ, mua vật phẩm ở NPC.
 
 ---
 
@@ -225,6 +226,32 @@ Chu trình: chọn đích → tìm đường → **lên ngựa** → đi từng 
 - Thiếu `mapdata.db` **không phải lỗi chết**: bot vẫn đăng nhập, giữ phiên, nhận PT và vẫn bám đội trưởng bằng cách đi thẳng — chỉ là không né được vật cản. Log ghi `MOVE_DIRECT` kèm lý do.
 - Cấu hình: `BOT_MOVEMENT`, `BOT_MOUNT`, `BOT_MAX_NEW_REGIONS_PER_MINUTE`, `BOT_IDLE_MIN_SECONDS`, `BOT_IDLE_MAX_SECONDS`, `BOT_MAPDATA_PATH`, `BOT_MAP_CACHE`, `BOT_VERBOSE_LOG`.
 
+### Tản đội hình khi vừa vào map
+
+`botbehavior/spread.go`
+
+Mọi nhân vật mới xuất hiện ở **đúng một toạ độ** (`$GS\script\player\playerevent.lua:172` gọi `me.NewWorld(24, 1767, 3540)`), và cả đội cùng dịch chuyển thì server cũng thả tất cả xuống một chỗ. Gọi 20 bot lên là 20 nhân vật chồng khít: nhìn log toạ độ không phân biệt được con nào, và cả nhóm dồn vào đúng một region.
+
+Ngay sau khi biết mình đứng đâu, mỗi bot đi **một chặng ngắn** tới ô của riêng nó trong một đội hình lục giác quanh chỗ vừa xuất hiện:
+
+| | |
+|---|---|
+| Đánh số chỗ | Theo **STT** trong bảng tài khoản (`SpreadSlot`) |
+| Vòng 0 | 1 chỗ — ngay tâm, STT 1 không phải đi đâu cả |
+| Vòng `r` | `6r` chỗ, bán kính `r × SpreadSpacing` |
+
+Dùng STT thay cho toạ độ ngẫu nhiên là điểm mấu chốt: STT liên tục và duy nhất (`accounts.ValidateCatalog` bảo đảm) nên **hai bot không bao giờ chọn trúng cùng một chỗ**. Ngẫu nhiên thì với 20 bot trên một vòng tròn nhỏ, trùng chỗ là chuyện thường và chúng lại chồng lên nhau đúng như cũ.
+
+Bán kính chỉ lớn theo **căn** của số bot nên nhóm vẫn là một cụm, không trải khắp map — với `SpreadSpacing = 150`: 6 bot gói trong 150 MPS, 20 bot trong 450 MPS, 300 bot trong 1.500 MPS, và khoảng cách nhỏ nhất giữa hai chỗ bất kỳ vẫn là ~150 MPS.
+
+**Lưu ý**
+
+- Chạy **một lần cho mỗi lần vào map**, và chỉ khi bot **không** bám theo đội trưởng — lúc bám theo thì Follower đã tự giãn hàng ngang.
+- Chốt sổ trước khi gửi lệnh: đi được hay không cũng chỉ thử một lần. Thử lại một chỗ mà địa hình không cho đứng chỉ tạo vòng lặp, còn đứng lệch chỗ một chút thì không đáng để đánh đổi.
+- Đích được nắn về ô đi được gần nhất như mọi lệnh đi khác, nên chỗ rơi vào tường vẫn dùng được.
+- Bảng tài khoản không có cột `STT` thì lùi về offset ngẫu nhiên — vẫn hơn là đứng chồng.
+- Cấu hình: `BOT_SPREAD`, `BOT_SPREAD_SPACING`. Log: `SPREAD_MOVE`, và `spread_moves` trong `BOT_STATS`.
+
 ## 13. Bám theo đội trưởng
 
 `botbehavior/follow.go`
@@ -237,12 +264,36 @@ Bot nhắm tới điểm **phía sau** đội trưởng chứ không nhắm vào
 
 - Đội trưởng đang đi → hướng "phía sau" lấy ngược vector `wDx/wDy` của họ.
 - Đội trưởng đứng yên → lấy hướng từ họ về phía bot, để bot dừng ở phía mình đang tới thay vì chạy vòng qua người.
-- Mỗi bot cộng thêm một **độ lệch ngang riêng** sinh từ seed tài khoản, nên nhiều bot cùng đội không xếp chồng lên một điểm.
+- Mỗi bot cộng thêm một **độ lệch ngang riêng**, chia theo **vị trí trong tổ đội** (cột `Nhóm` của bảng tài khoản): sáu chỗ trải đều lên đoạn `[-FollowSpacing, +FollowSpacing]`. Chia theo vị trí chứ không bốc ngẫu nhiên vì hai bot bốc trúng hai số gần nhau — mà chúng còn dùng chung `FollowDistance` — là chồng khít lên nhau. Bảng không có cột `Nhóm` thì lùi về ngẫu nhiên.
 - Điểm tính ra được nắn về ô đi được gần nhất trước khi tìm đường: toạ độ lượng giác rất dễ rơi vào tường, mà gửi lệnh đi vào tường thì server chỉ cho nhân vật đứng chết.
 
 Ngưỡng tính lại đường **nới rộng theo khoảng cách còn lại** (`max(FollowRepath, gap/4)`) cộng khoảng cách tối thiểu 3 giây giữa hai lần. Ở xa 4.000 MPS thì đội trưởng nhích 300 MPS chẳng đổi được hướng đi; tính lại chỉ tốn A* và thêm một tràng lệnh chạy.
 
 Đội trưởng ra khỏi tầm nhìn thì bot đi tới chỗ nhìn thấy lần cuối trong 45 giây — thường là đủ để họ hiện lại trong luồng đồng bộ.
+
+### Hàng rào chống vòng lặp đốt phù
+
+**Bot đang nhìn thấy đội trưởng và cách họ dưới `FollowRecallMinGap` (600 MPS) thì tuyệt đối không tiêu Càn Khôn Phù**, bất kể lý do gọi phù là gì. Nó chạy bộ.
+
+Đây không phải tham số tinh chỉnh mà là hàng rào sửa một lỗi thật: phù thả bot xuống **cạnh** đội trưởng chứ không chồng khít lên toạ độ của họ, nên mọi điều kiện "phải gọi phù" mà không xét khoảng cách thật sẽ đúng lại ngay sau khi vừa dịch chuyển xong — bot gọi phù liên tục trong khi đang đứng sát người cần bám.
+
+Điều kiện bị sai chính là `dwMapId` trong gói tổ đội, và lý do nằm ở chỗ hai gói mang trường đó lấy từ **hai nguồn khác nhau**:
+
+| Gói | Nguồn `dwMapId` | Gửi khi nào |
+|---|---|---|
+| `S2C_TEAM_SELF_INFO` | `pGCPlayer->GetMapId()` — bản ghi bên GameCenter (`$OLDSRC kplayerteammanager_gs.cpp:358`, có nhánh điền thẳng `0` ở `:369`) | lúc vào đội |
+| `S2C_TEAM_MEMBER_STATE` | `Npc[...].m_SubWorldIndex` sống (`$OLDSRC kplayerteam.cpp:676`) | **chỉ khi có thay đổi** |
+
+Nghĩa là bot có thể ôm một `dwMapId` sai suốt cả phiên nếu đội trưởng không đổi map lần nào sau khi bot vào đội — và cứ thế gọi phù mãi dù hai bên đứng cạnh nhau.
+
+Nhìn thấy được thực thể của đội trưởng là bằng chứng **mạnh hơn**: `gsworld` xoá sạch danh sách thực thể mỗi lần đổi map, và server chỉ gửi `s2c_syncnpcmin` của đồng đội **cùng SubWorld**. Nên khi mắt và gói tin mâu thuẫn, mắt thắng.
+
+Hai chỗ liên quan cũng đã sửa theo:
+
+- Gọi phù bất thành (hết đồ, còn cooldown, hoặc bị hàng rào chặn) **không còn làm bot đứng chết**: nó bám tiếp như cùng map. Nếu thật sự khác map thì bước sau không thấy đội trưởng và tự quay lại đường gọi phù.
+- Kết luận "mất dấu đội trưởng" phải chờ đủ `LeaderLostRecall` **kể cả khi chưa từng nhìn thấy họ**. Liên kết `PlayerID ↔ npc id` chỉ tới theo `s2c_syncnpc` của region và bị xoá mỗi lần đổi map, nên vừa dịch chuyển xong mà kết luận ngay là mất dấu thì bot lại gọi phù tiếp trong khi đang đứng cạnh đội trưởng.
+
+Log: `FOLLOW_RECALL_SKIP` (giữ nhịp 10 giây, kèm `gap` và `min_gap`). Cấu hình: `BOT_FOLLOW_RECALL_MIN_GAP`, đặt `0` để tắt hàng rào.
 
 ### Khác map — Càn Khôn Phù
 
@@ -296,3 +347,31 @@ Bốn lớp chặn phía Lua, phòng khi file bị sai hoặc còn sót từ l�
 - Xác nhận lấy từ **gói đồng bộ túi đồ của game** (phù xuất hiện trong túi), không phải từ file ack — không cần bắt tay qua lại.
 - Nhiều GameServer cùng đọc một file: máy nào không có nhân vật đó online thì bỏ qua, không đánh dấu, để máy đúng xử lý.
 - Cấu hình: `BOT_ITEM_GRANT`, `BOT_GRANT_COUNT`.
+
+---
+
+## 15. Khởi tạo nhân vật: nhập môn, chốt hệ phái, nhận và mặc đồ hỗ trợ
+
+`bot-runtime/botbehavior/onboard.go` + `gsfaction` + `gschar` + `gsskill` + `gsitem/equip.go`
+
+Chạy **một lần duy nhất, ở chính phiên vừa tạo nhân vật** (`ROLE_CREATE_OK`). Đăng nhập lại nhân vật cũ thì không chạy: cả ba việc đều là cửa một chiều phía server — đổi môn phái phải qua Tẩy Tuỷ Đảo, hệ phái khoá tới cấp 60, và bộ đồ chốt bằng task `(3022,1)`.
+
+Năm giai đoạn, đúng thứ tự thao tác của người chơi. Từ bước 2 trở đi tất cả đi qua **Túi Tân Thủ** `{18,1,351,1}` mà nhân vật mới được cấp sẵn — không cần đi tới NPC nào:
+
+0. Gắn 3 túi mở rộng 15 ô có sẵn lên thanh gắn túi. Phải làm **trước**: bước nhận đồ đòi 20 ô trống cho 11 món, mà 3 túi đó lúc mới tạo còn nằm rời trong hành trang, chưa nới được chỗ nào.
+1. Dùng túi → chọn "Gia nhập môn phái (12 phái)" → chọn phái → bái sư.
+2. Gửi `c2s_fightskill_extend` cộng một điểm vào skill đầu của hệ phái. Đây là cách **duy nhất** chốt `nRouteId` — không có hộp thoại nào làm việc đó.
+3. Dùng túi lần hai → "Hỗ Trợ Tân Thủ" → "Trang Bị 5x" → chọn phái → chọn hệ. Nhận 10 trang bị + 1 mật tịch.
+4. Mặc từng món bằng `c2s_switchitem`, vũ khí để cuối cùng.
+
+**Cấu hình nằm ở bảng tạo nhân vật**, không phải biến môi trường: thêm hai cột `Môn phái` và `Hệ phái` vào `data_account/data.txt` rồi chạy lại `tools/accountpack`. Bỏ trống thì bot bỏ qua toàn bộ phần này. Cấu hình sai (nữ + Thiếu Lâm, nam + Nga My, thiếu hệ phái) bị từ chối ngay lúc nạp bảng, vì server từ chối trong im lặng.
+
+**Lưu ý**
+
+- Tên nhân vật trong bảng **không được chứa chữ số** — chặn ngay lúc nạp bảng.
+- Nhập môn gọi `me.LeaveTeam()` phía server ⇒ **đá bot khỏi tổ đội**. Vì vậy nó chạy trước khi bot vào PT, và bot đứng yên cho tới khi xong.
+- Hai mốc quan trọng — đã nhập môn, đã chốt hệ — xác nhận bằng `s2c_synccurplayer` chứ không suy từ "đã bấm nút".
+- Không hard-code chỉ số hộp thoại: menu gốc của túi đổi theo trạng thái nhân vật. Khớp bằng chuỗi, sau khi bóc tag màu.
+- Sai một bước là **dừng hẳn** (`ONBOARD_ABORTED`), không tự thử lại.
+- Công tắc dừng khẩn: `BOT_ONBOARD=0`.
+- Tài liệu đầy đủ (giao thức, cây hội thoại, bảng đồ theo phái, rủi ro): [phase2/](phase2/README.md).

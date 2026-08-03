@@ -8,8 +8,11 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"kiemthe/bot-platform/bot-runtime/gsfaction"
 )
 
 const (
@@ -19,12 +22,17 @@ const (
 
 // Account contains only the fields required to register an account and create
 // its initial role. SourceLine points to the row in the source account file.
+//
+// Faction and Route drive the one-time character setup that runs right after
+// the role is created: joining a sect and locking its skill branch. Both are
+// optional; zero means the bot skips that step entirely. They are deliberately
+// part of the character table rather than a process-wide setting, because they
+// are per-character and cannot be changed once the server has accepted them.
 type Account struct {
 	SourceLine int
 	Username   string
 	Password   string
-	RoleName   string
-	Gender     byte
+	CharacterData
 }
 
 var accountNamePattern = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
@@ -47,8 +55,8 @@ func LoadFile(path string) ([]Account, error) {
 	return accounts, nil
 }
 
-// Parse reads the pipe-delimited account table used by data_account/data.txt.
-// Columns unrelated to registration and role creation are intentionally ignored.
+// Parse reads the pipe-delimited account and character table used by
+// data_account/data.txt.
 func Parse(reader io.Reader) ([]Account, error) {
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -80,7 +88,10 @@ func Parse(reader io.Reader) ([]Account, error) {
 			if len(columns) != 9 {
 				return nil, fmt.Errorf("line %d: expected 9 columns, got %d", lineNumber, len(columns))
 			}
-			columnsLayout = accountColumns{username: 5, password: 6, role: 7, gender: 8}
+			columnsLayout = accountColumns{
+				sequence: -1, team: -1, tong: -1, kin: -1, kinLeader: -1,
+				username: 5, password: 6, role: 7, gender: 8, faction: -1, route: -1,
+			}
 			hasLayout = true
 		}
 		if !columnsLayout.fits(len(columns)) {
@@ -95,8 +106,50 @@ func Parse(reader io.Reader) ([]Account, error) {
 			SourceLine: lineNumber,
 			Username:   strings.ToLower(columns[columnsLayout.username]),
 			Password:   columns[columnsLayout.password],
-			RoleName:   columns[columnsLayout.role],
-			Gender:     gender,
+			CharacterData: CharacterData{
+				RoleName: columns[columnsLayout.role],
+				Gender:   gender,
+			},
+		}
+		if columnsLayout.hasOrganizationColumns() {
+			sequence, parseErr := parsePositiveUint16(columns[columnsLayout.sequence], "STT")
+			if parseErr != nil {
+				return nil, fmt.Errorf("line %d: %w", lineNumber, parseErr)
+			}
+			team, parseErr := parsePositiveUint16(columns[columnsLayout.team], "Nh\u00f3m")
+			if parseErr != nil {
+				return nil, fmt.Errorf("line %d: %w", lineNumber, parseErr)
+			}
+			expectedTeam := (sequence-1)/6 + 1
+			if team != expectedTeam {
+				return nil, fmt.Errorf("line %d: Nh\u00f3m %d does not match STT %d (want %d)",
+					lineNumber, team, sequence, expectedTeam)
+			}
+			leaderName, leaderOffice, parseErr := ParseKinLeaderMetadata(columns[columnsLayout.kinLeader])
+			if parseErr != nil {
+				return nil, fmt.Errorf("line %d: %w", lineNumber, parseErr)
+			}
+			account.Sequence = sequence
+			account.TeamNumber = team
+			account.TeamPosition = byte((sequence-1)%6 + 1)
+			account.TongName = columns[columnsLayout.tong]
+			account.KinName = columns[columnsLayout.kin]
+			account.KinLeaderName = leaderName
+			account.KinLeaderOffice = leaderOffice
+		}
+		// Môn phái và hệ phái là cột TUỲ CHỌN: bảng cũ không có chúng vẫn nạp
+		// được, chỉ là bot bỏ qua phần khởi tạo nhân vật.
+		if columnsLayout.faction >= 0 && columnsLayout.faction < len(columns) {
+			account.Faction, err = gsfaction.Parse(columns[columnsLayout.faction])
+			if err != nil {
+				return nil, fmt.Errorf("line %d: %w", lineNumber, err)
+			}
+		}
+		if columnsLayout.route >= 0 && columnsLayout.route < len(columns) {
+			account.Route, err = gsfaction.ParseRoute(account.Faction, columns[columnsLayout.route])
+			if err != nil {
+				return nil, fmt.Errorf("line %d: %w", lineNumber, err)
+			}
 		}
 		if err := Validate(account); err != nil {
 			return nil, fmt.Errorf("line %d: %w", lineNumber, err)
@@ -120,26 +173,65 @@ func Parse(reader io.Reader) ([]Account, error) {
 	if len(result) == 0 {
 		return nil, errors.New("no account rows found")
 	}
+	if err := ValidateCatalog(result); err != nil {
+		return nil, fmt.Errorf("validate account catalog: %w", err)
+	}
 	return result, nil
 }
 
+// accountColumns holds the column index of every recognised field. Optional
+// fields keep -1 when the header does not declare them.
 type accountColumns struct {
-	username int
-	password int
-	role     int
-	gender   int
+	sequence  int
+	team      int
+	tong      int
+	kin       int
+	kinLeader int
+	username  int
+	password  int
+	role      int
+	gender    int
+	faction   int
+	route     int
 }
 
 func (columns accountColumns) fits(columnCount int) bool {
-	return columns.username < columnCount && columns.password < columnCount &&
-		columns.role < columnCount && columns.gender < columnCount
+	indexes := []int{
+		columns.sequence, columns.team, columns.tong, columns.kin, columns.kinLeader,
+		columns.username, columns.password, columns.role, columns.gender,
+		columns.faction, columns.route,
+	}
+	for _, index := range indexes {
+		if index >= columnCount {
+			return false
+		}
+	}
+	return true
+}
+
+func (columns accountColumns) hasOrganizationColumns() bool {
+	return columns.sequence >= 0 && columns.team >= 0 && columns.tong >= 0 &&
+		columns.kin >= 0 && columns.kinLeader >= 0
 }
 
 func detectAccountColumns(columns []string) (accountColumns, bool, error) {
-	detected := accountColumns{username: -1, password: -1, role: -1, gender: -1}
+	detected := accountColumns{
+		sequence: -1, team: -1, tong: -1, kin: -1, kinLeader: -1,
+		username: -1, password: -1, role: -1, gender: -1, faction: -1, route: -1,
+	}
 	isHeader := false
 	for index, value := range columns {
 		switch canonicalColumnName(value) {
+		case "sequence":
+			detected.sequence = index
+		case "team":
+			detected.team = index
+		case "tong":
+			detected.tong = index
+		case "kin":
+			detected.kin = index
+		case "kin_leader":
+			detected.kinLeader = index
 		case "username":
 			detected.username = index
 			isHeader = true
@@ -150,6 +242,10 @@ func detectAccountColumns(columns []string) (accountColumns, bool, error) {
 			detected.role = index
 		case "gender":
 			detected.gender = index
+		case "faction":
+			detected.faction = index
+		case "route":
+			detected.route = index
 		}
 	}
 	if !isHeader {
@@ -158,11 +254,24 @@ func detectAccountColumns(columns []string) (accountColumns, bool, error) {
 	if detected.username < 0 || detected.password < 0 || detected.role < 0 || detected.gender < 0 {
 		return accountColumns{}, true, errors.New("header must contain Username, Password, role name, and gender columns")
 	}
+	if (detected.kin >= 0 || detected.kinLeader >= 0) && !detected.hasOrganizationColumns() {
+		return accountColumns{}, true, errors.New("organization header must contain STT, Nh\u00f3m, Bang h\u1ed9i, Gia T\u1ed9c, and T\u1ed9c tr\u01b0\u1edfng columns")
+	}
 	return detected, true, nil
 }
 
 func canonicalColumnName(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "stt", "sequence":
+		return "sequence"
+	case "nhom", "nh\u00f3m", "team", "group":
+		return "team"
+	case "bang hoi", "bang h\u1ed9i", "tong", "guild":
+		return "tong"
+	case "gia toc", "gia t\u1ed9c", "kin", "clan":
+		return "kin"
+	case "toc truong", "t\u1ed9c tr\u01b0\u1edfng", "kin leader", "clan leader":
+		return "kin_leader"
 	case "username":
 		return "username"
 	case "password":
@@ -171,9 +280,21 @@ func canonicalColumnName(value string) string {
 		return "role"
 	case "gender", "gioi tinh", "gi\u1edbi t\u00ednh":
 		return "gender"
+	case "faction", "mon phai", "m\u00f4n ph\u00e1i":
+		return "faction"
+	case "route", "he phai", "h\u1ec7 ph\u00e1i":
+		return "route"
 	default:
 		return ""
 	}
+}
+
+func parsePositiveUint16(value, field string) (uint16, error) {
+	parsed, err := strconv.ParseUint(strings.TrimSpace(value), 10, 16)
+	if err != nil || parsed == 0 {
+		return 0, fmt.Errorf("%s must be an integer from 1 to 65535", field)
+	}
+	return uint16(parsed), nil
 }
 
 // ParseGender converts supported data-file gender values to protocol values.
@@ -204,8 +325,38 @@ func Validate(account Account) error {
 	if len(account.RoleName) < 1 || len(account.RoleName) > 31 || strings.IndexByte(account.RoleName, 0) >= 0 {
 		return fmt.Errorf("role name for account %q must be 1..31 bytes", account.Username)
 	}
+	// Tên nhân vật trong game không chứa chữ số. Chặn ở đây để một dòng gõ nhầm
+	// không đi tới tận Bishop rồi bị từ chối lúc tạo nhân vật.
+	if index := strings.IndexAny(account.RoleName, "0123456789"); index >= 0 {
+		return fmt.Errorf("role name %q for account %q must not contain digits",
+			account.RoleName, account.Username)
+	}
 	if account.Gender > GenderFemale {
 		return fmt.Errorf("invalid gender %d for account %q", account.Gender, account.Username)
+	}
+	if err := validateCharacterOrganization(account.CharacterData); err != nil {
+		return fmt.Errorf("account %q: %w", account.Username, err)
+	}
+	return ValidateFaction(account)
+}
+
+// ValidateFaction rejects a sect/branch pair the server would never accept.
+//
+// This has to fail at load time, not at run time: joining a sect and locking a
+// skill branch are both one-way on the server, so a female character configured
+// for Thiếu Lâm must be caught before the bot ever logs in.
+func ValidateFaction(account Account) error {
+	if account.Faction == 0 && account.Route == 0 {
+		return nil
+	}
+	if account.Faction == 0 {
+		return fmt.Errorf("account %q sets a branch without a sect", account.Username)
+	}
+	if account.Route == 0 {
+		return fmt.Errorf("account %q sets a sect without a branch", account.Username)
+	}
+	if err := gsfaction.Validate(account.Faction, account.Route, account.Gender); err != nil {
+		return fmt.Errorf("account %q: %w", account.Username, err)
 	}
 	return nil
 }

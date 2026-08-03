@@ -31,6 +31,11 @@ type TeamState struct {
 	// repliedTo nhớ những lời mời đã trả lời để không gửi lại lần nữa; gửi lại
 	// vừa vô ích vừa tạo dấu hiệu bot.
 	repliedTo map[uint32]time.Time
+
+	// revision tăng mỗi khi có thay đổi ĐÁNG PHẢN ỨNG NGAY: đổi đội, đổi đội
+	// trưởng, hoặc đồng đội sang map khác. Phần bám theo so hai lần đọc để bỏ
+	// qua nhịp chờ định kỳ — đội trưởng đổi map là lúc từng giây đều đắt.
+	revision uint64
 }
 
 // NewTeamState tạo bộ theo dõi tổ đội.
@@ -66,7 +71,7 @@ func (t *TeamState) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	case gsteam.SyncSelfAdd:
 		t.log.Event("TEAM_SELF_ADD")
 	case gsteam.SyncAddMember:
-		t.log.Event("TEAM_MEMBER_ADDED")
+		t.onAddMember(packet.Payload)
 	case gsteam.SyncLeave:
 		t.onLeave(packet.Payload)
 	case gsteam.SyncMemberState:
@@ -146,15 +151,50 @@ func (t *TeamState) onSelfInfo(payload []byte) {
 	previous := t.teamID
 	t.teamID = info.TeamID
 	t.members = info.Members
+	if t.pendingInvite.LeaderID != 0 {
+		for index := range t.members {
+			if t.members[index].PlayerID == t.pendingInvite.LeaderID && t.members[index].Name == "" {
+				t.members[index].Name = t.pendingInvite.Name
+			}
+		}
+	}
 	if len(info.Members) > 0 {
 		// Dòng đầu trong danh sách là đội trưởng.
 		t.leaderID = info.Members[0].PlayerID
+	} else {
+		t.leaderID = 0
 	}
+	t.revision++
 	if previous != info.TeamID {
 		t.log.Event("TEAM_JOINED", "team_id", info.TeamID, "members", len(info.Members), "leader_id", t.leaderID)
 		return
 	}
 	t.log.Debug("TEAM_SELF_INFO", "team_id", info.TeamID, "members", len(info.Members))
+}
+
+// onAddMember keeps the local roster complete. Without this, later map-state
+// packets for a member who joined after SELF_INFO are silently discarded.
+func (t *TeamState) onAddMember(payload []byte) {
+	member, ok := gsteam.ParseAddMember(payload)
+	if !ok || member.PlayerID == 0 {
+		t.log.Error("TEAM_ADD_MEMBER_PARSE_FAIL", "bytes", len(payload))
+		return
+	}
+	for index := range t.members {
+		if t.members[index].PlayerID == member.PlayerID {
+			t.members[index] = member
+			t.revision++
+			t.log.Event("TEAM_MEMBER_UPDATED", "player_id", member.PlayerID, "map_id", member.MapID)
+			return
+		}
+	}
+	if len(t.members) >= gsteam.MaxMember {
+		t.log.Error("TEAM_MEMBER_ADD_FULL", "player_id", member.PlayerID)
+		return
+	}
+	t.members = append(t.members, member)
+	t.revision++
+	t.log.Event("TEAM_MEMBER_ADDED", "player_id", member.PlayerID, "map_id", member.MapID, "member", member.Name)
 }
 
 // onLeave xử lý việc một thành viên rời đội, kể cả chính bot.
@@ -181,18 +221,49 @@ func (t *TeamState) onLeave(payload []byte) {
 // chính là thứ quyết định bot chạy bộ tới hay phải dùng Càn Khôn Phù.
 func (t *TeamState) onMemberState(payload []byte) {
 	state, ok := gsteam.ParseMemberState(payload)
-	if !ok {
+	if !ok || state.PlayerID == 0 || t.teamID == 0 {
 		return
 	}
 	for index := range t.members {
 		if t.members[index].PlayerID != state.PlayerID {
 			continue
 		}
+		moved := t.members[index].MapID != state.MapID
 		t.members[index].Online = state.Online
 		t.members[index].Level = state.Level
 		t.members[index].MapID = state.MapID
+		if moved {
+			// Đổi map là thay đổi duy nhất trong gói này bắt bot phải hành động,
+			// và hành động đó tốn thời gian (dùng phù, chờ hộp thoại, chờ server
+			// chuyển map). Đánh dấu để nhịp quyết định kế tiếp chạy ngay.
+			t.revision++
+			t.log.Event("TEAM_MEMBER_MAP_CHANGED",
+				"player_id", state.PlayerID, "map_id", state.MapID,
+				"leader", state.PlayerID == t.leaderID)
+		}
 		t.log.Debug("TEAM_MEMBER_STATE", "player_id", state.PlayerID, "map_id", state.MapID, "online", state.Online)
 		return
+	}
+
+	// A state packet can race ahead of SELF_INFO/ADD_MEMBER. Keep it instead of
+	// dropping the only fresh MapID; a later full snapshot will replace it.
+	member := gsteam.Member{
+		PlayerID: state.PlayerID,
+		Online:   state.Online,
+		Level:    state.Level,
+		MapID:    state.MapID,
+	}
+	if state.PlayerID == t.leaderID && t.pendingInvite.LeaderID == state.PlayerID {
+		member.Name = t.pendingInvite.Name
+	}
+	if len(t.members) < gsteam.MaxMember {
+		if state.PlayerID == t.leaderID {
+			t.members = append([]gsteam.Member{member}, t.members...)
+		} else {
+			t.members = append(t.members, member)
+		}
+		t.revision++
+		t.log.Event("TEAM_MEMBER_STATE_CACHED", "player_id", state.PlayerID, "map_id", state.MapID)
 	}
 }
 
@@ -219,6 +290,7 @@ func (t *TeamState) onChangeLeader(payload []byte) {
 			break
 		}
 	}
+	t.revision++
 	t.log.Event("TEAM_LEADER_CHANGED", "leader_id", t.leaderID)
 }
 
@@ -266,6 +338,12 @@ func (t *TeamState) InTeam() bool {
 // LeaderID trả về playerID của đội trưởng, 0 khi không ở trong đội.
 func (t *TeamState) LeaderID() uint32 {
 	return t.leaderID
+}
+
+// Revision trả về số lần trạng thái đội đổi theo hướng cần phản ứng ngay. Nơi
+// gọi chỉ so sánh với giá trị lần trước, không diễn giải con số.
+func (t *TeamState) Revision() uint64 {
+	return t.revision
 }
 
 // LeaderMapID trả về id map đội trưởng đang đứng và tên đội trưởng.

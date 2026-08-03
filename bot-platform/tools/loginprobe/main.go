@@ -152,6 +152,11 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 		return
 	}
 	var roleName string
+	// roleCreated chỉ nói "phiên này vừa tạo nhân vật". Nó KHÔNG còn là điều kiện
+	// bật phần khởi tạo — điều kiện đó là nhân vật chưa có môn phái, đọc từ gói
+	// server sau khi vào game (xem Onboarder.tickWaitReady). Cờ này chỉ mở đường
+	// cho trường hợp nhân vật vừa tạo xong đã kịp nhập môn rồi mới đứt chuỗi.
+	roleCreated := false
 	if len(roles) == 0 {
 		if record.RoleName == "" {
 			logRoleCreateError(account, "", "config", errors.New("BOT_ROLE_NAME is required when the account file has no matching row"))
@@ -182,6 +187,7 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 		if roleName == "" {
 			roleName = record.RoleName
 		}
+		roleCreated = true
 		fmt.Printf("ROLE_CREATE_OK account=%s role=%s gender=%s\n", account, roleName, accounts.GenderName(record.Gender))
 	} else {
 		for _, existingRole := range roles {
@@ -225,37 +231,164 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 		return
 	}
 	fmt.Printf("ROLE_SELECT_OK account=%s role=%s\n", account, roleName)
-	gsConn, err := net.DialTimeout("tcp", net.JoinHostPort(ip.String(), strconv.Itoa(int(gsPort))), 3*time.Second)
+	var guid [16]byte
+	copy(guid[:], gameNotice[37:53])
+	target := gameServerTarget{
+		Hosts: []string{ip.String()},
+		Port:  gsPort,
+		GUID:  guid,
+	}
+	currentRoleCreated := roleCreated
+	handoffCount := 0
+	for {
+		exchange, connectedHost, loggedIn, sessionErr := runGameServerTarget(
+			record, roleName, target, gameVersion, currentRoleCreated)
+		if sessionErr != nil {
+			if handoffCount > 0 {
+				fmt.Fprintf(os.Stderr,
+					"GS_EXCHANGE_CONNECT_ERROR account=%s role=%s port=%d error=%q\n",
+					account, roleName, target.Port, clean(sessionErr))
+			}
+			if loggedIn {
+				logDisconnected(account, roleName, sessionErr)
+				return
+			}
+			stage := "receive"
+			var stageErr *gameServerStageError
+			if errors.As(sessionErr, &stageErr) {
+				stage = stageErr.Stage
+			}
+			logGameEnterError(account, roleName, stage, sessionErr)
+			return
+		}
+		if exchange == nil {
+			return
+		}
+
+		handoffCount++
+		currentRoleCreated = false
+		target = gameServerTarget{
+			// Bản client đang chạy dùng host GS/login hiện tại với cổng mới.
+			// IP trong packet chỉ là đường dự phòng vì có thể là địa chỉ nội bộ.
+			Hosts: exchangeHostCandidates(connectedHost, exchange.AdvertisedIP),
+			Port:  exchange.Port,
+			GUID:  exchange.GUID,
+		}
+		fmt.Printf("GS_EXCHANGE_START account=%s role=%s hosts=%s port=%d handoff=%d\n",
+			account, roleName, strings.Join(target.Hosts, ","), target.Port, handoffCount)
+	}
+}
+
+type gameServerTarget struct {
+	Hosts []string
+	Port  uint16
+	GUID  [16]byte
+}
+
+type gameServerStageError struct {
+	Stage string
+	Err   error
+}
+
+func (stageErr *gameServerStageError) Error() string {
+	return stageErr.Err.Error()
+}
+
+func (stageErr *gameServerStageError) Unwrap() error {
+	return stageErr.Err
+}
+
+func exchangeHostCandidates(currentHost string, advertisedIP net.IP) []string {
+	hosts := make([]string, 0, 2)
+	appendHost := func(host string) {
+		host = strings.TrimSpace(host)
+		if host == "" {
+			return
+		}
+		for _, existing := range hosts {
+			if strings.EqualFold(existing, host) {
+				return
+			}
+		}
+		hosts = append(hosts, host)
+	}
+	appendHost(currentHost)
+	if advertisedIP != nil && !advertisedIP.IsUnspecified() {
+		appendHost(advertisedIP.String())
+	}
+	return hosts
+}
+
+func buildLogicLogin(guid [16]byte, gameVersion int32) []byte {
+	packet := make([]byte, 19)
+	packet[0] = 0x42
+	copy(packet[1:17], guid[:])
+	packet[18] = byte(gameVersion)
+	return packet
+}
+
+func runGameServerTarget(record accounts.Account, roleName string, target gameServerTarget,
+	gameVersion int32, roleCreated bool) (*gameServerExchange, string, bool, error) {
+
+	gsConn, gsSecure, connectedHost, err := connectGameServer(target)
 	if err != nil {
-		logGameEnterError(account, roleName, "connect", err)
-		return
+		return nil, "", false, err
 	}
 	defer gsConn.Close()
-	_ = gsConn.SetDeadline(time.Now().Add(8 * time.Second))
-	gsSecure, err := acceptSecurity(gsConn)
-	if err != nil {
-		logGameEnterError(account, roleName, "security", err)
-		return
-	}
-	logicLogin := make([]byte, 19)
-	logicLogin[0] = 0x42
-	copy(logicLogin[1:17], gameNotice[37:53])
-	logicLogin[18] = byte(gameVersion)
-	if err := gsSecure.send(logicLogin); err != nil {
-		logGameEnterError(account, roleName, "send", err)
-		return
+
+	if err := gsSecure.send(buildLogicLogin(target.GUID, gameVersion)); err != nil {
+		return nil, connectedHost, false, &gameServerStageError{
+			Stage: "send",
+			Err:   fmt.Errorf("send logic login: %w", err),
+		}
 	}
 	// The handshake deadline must not remain as the write deadline for the
 	// server's later ping challenge, which normally arrives minutes later.
 	_ = gsConn.SetWriteDeadline(time.Time{})
-	session := newGameSession(account, roleName, gsConn, gsSecure, runtimeProtocolTable, runtimeRouter, runtimeGranter, runtimeBehavior, botlog.New(account, roleName, runtimeVerboseLog))
-	if err := session.run(); err != nil {
-		if session.loggedIn() {
-			logDisconnected(account, roleName, err)
-			return
-		}
-		logGameEnterError(account, roleName, "receive", err)
+	session := newGameSession(record.Username, roleName, gsConn, gsSecure, runtimeProtocolTable,
+		runtimeRouter, runtimeGranter, behaviorForAccount(record),
+		botlog.New(record.Username, roleName, runtimeVerboseLog), roleCreated)
+	err = session.run()
+	if err == nil {
+		return nil, connectedHost, session.loggedIn(), nil
 	}
+	var exchange *gameServerExchange
+	if errors.As(err, &exchange) {
+		return exchange, connectedHost, session.loggedIn(), nil
+	}
+	return nil, connectedHost, session.loggedIn(), err
+}
+
+func connectGameServer(target gameServerTarget) (net.Conn, *securityStream, string, error) {
+	if target.Port == 0 || len(target.Hosts) == 0 {
+		return nil, nil, "", &gameServerStageError{
+			Stage: "connect",
+			Err:   errors.New("GAME_SERVER_TARGET_INVALID"),
+		}
+	}
+	var lastErr *gameServerStageError
+	for _, host := range target.Hosts {
+		address := net.JoinHostPort(host, strconv.Itoa(int(target.Port)))
+		conn, err := net.DialTimeout("tcp", address, 3*time.Second)
+		if err != nil {
+			lastErr = &gameServerStageError{
+				Stage: "connect",
+				Err:   fmt.Errorf("connect %s: %w", address, err),
+			}
+			continue
+		}
+		_ = conn.SetDeadline(time.Now().Add(8 * time.Second))
+		secure, err := acceptSecurity(conn)
+		if err == nil {
+			return conn, secure, host, nil
+		}
+		_ = conn.Close()
+		lastErr = &gameServerStageError{
+			Stage: "security",
+			Err:   fmt.Errorf("security %s: %w", address, err),
+		}
+	}
+	return nil, nil, "", lastErr
 }
 
 func receiveCreateRoleResult(secure *securityStream) (bishop.CreateRoleResult, error) {

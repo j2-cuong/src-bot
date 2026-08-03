@@ -18,17 +18,48 @@ import (
 // Id các protocol phiên phải tự trả lời để giữ kết nối. Những cái này không
 // thuộc về hành vi game nên xử lý ngay tại đây thay vì đẩy cho botbehavior.
 const (
-	protocolSyncPlayerEnd  uint8 = 67  // s2c_syncplayerend -> gửi sync ack
-	protocolLockCode       uint8 = 88  // s2c_lockcode      -> phản hồi chống bot
-	protocolPing           uint8 = 130 // s2c_ping          -> giữ kết nối
-	protocolPlayerLoginEnd uint8 = 165 // s2c_playerloginend
-	protocolAskGameCode    uint8 = 219 // s2c_askgamecode   -> phản hồi chống bot
-	protocolSyncCurPlayer  uint8 = 68  // s2c_synccurplayer -> lấy playerID
+	protocolNotifyPlayerExchange uint8 = 66  // s2c_notifyplayerexchange -> đổi GameServer trực tiếp
+	protocolSyncPlayerEnd        uint8 = 67  // s2c_syncplayerend -> gửi sync ack
+	protocolLockCode             uint8 = 88  // s2c_lockcode      -> phản hồi chống bot
+	protocolPing                 uint8 = 130 // s2c_ping          -> giữ kết nối
+	protocolPlayerLoginEnd       uint8 = 165 // s2c_playerloginend
+	protocolAskGameCode          uint8 = 219 // s2c_askgamecode   -> phản hồi chống bot
+	protocolSyncCurPlayer        uint8 = 68  // s2c_synccurplayer -> lấy playerID
 
 	replyLockCode uint8 = 79  // c2s_lockcode
 	replyPing     uint8 = 108 // c2s_ping
 	replyGameCode uint8 = 183 // c2s_retgamecode
 )
+
+const playerExchangePacketSize = 23
+
+// gameServerExchange là tín hiệu điều khiển transport, không phải lỗi phiên.
+// Server gửi GUID mới cùng cổng GS đích; client phải nối thẳng sang GS đó thay
+// vì chờ socket cũ bị đóng rồi đăng nhập lại từ Bishop.
+type gameServerExchange struct {
+	GUID         [16]byte
+	AdvertisedIP net.IP
+	Port         uint16
+}
+
+func (exchange *gameServerExchange) Error() string {
+	return "GAME_SERVER_EXCHANGE"
+}
+
+func parseGameServerExchange(payload []byte) (*gameServerExchange, error) {
+	if len(payload) != playerExchangePacketSize {
+		return nil, fmt.Errorf("GAME_SERVER_EXCHANGE_LENGTH_INVALID: got=%d want=%d", len(payload), playerExchangePacketSize)
+	}
+	if payload[0] != protocolNotifyPlayerExchange {
+		return nil, fmt.Errorf("GAME_SERVER_EXCHANGE_PROTOCOL_INVALID: got=%d", payload[0])
+	}
+	exchange := &gameServerExchange{
+		AdvertisedIP: net.IPv4(payload[17], payload[18], payload[19], payload[20]),
+		Port:         binary.LittleEndian.Uint16(payload[21:23]),
+	}
+	copy(exchange.GUID[:], payload[1:17])
+	return exchange, nil
+}
 
 // secureSender bọc luồng đã mã hoá thành interface gửi gói cho botbehavior,
 // đồng thời khoá ghi để nhiều goroutine không xen kẽ gói vào nhau.
@@ -68,9 +99,13 @@ type gameSession struct {
 }
 
 // newGameSession dựng một phiên trên kết nối GameServer đã bắt tay xong.
+//
+// roleCreated phải là true CHỈ KHI phiên này vừa tạo nhân vật. Nó bật phần khởi
+// tạo nhân vật (nhập môn, chốt hệ phái, nhận và mặc đồ hỗ trợ) — cả ba đều
+// không quay lại được nên tuyệt đối không chạy ở lần đăng nhập sau.
 func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 	table *gsprotocol.Table, router botbehavior.Router, granter botbehavior.ItemGranter,
-	config botbehavior.Config, log *botlog.Logger) *gameSession {
+	config botbehavior.Config, log *botlog.Logger, roleCreated bool) *gameSession {
 
 	sender := &secureSender{stream: stream, conn: conn}
 	// Mỗi tài khoản một seed riêng để đàn bot không đồng pha: nếu tất cả cùng
@@ -84,7 +119,7 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 		table:   table,
 		packets: gsprotocol.NewStream(table),
 		sender:  sender,
-		bot:     botbehavior.New(config, log, sender, router, granter, role, seed),
+		bot:     botbehavior.New(config, log, sender, router, granter, role, seed, roleCreated),
 		log:     log,
 		started: time.Now(),
 	}
@@ -129,6 +164,21 @@ func (s *gameSession) run() error {
 // dispatch xử lý một gói: tự trả lời các gói giữ kết nối, còn lại đẩy cho bot.
 func (s *gameSession) dispatch(packet gsprotocol.Packet, now time.Time) error {
 	switch packet.Protocol {
+	case protocolNotifyPlayerExchange:
+		exchange, err := parseGameServerExchange(packet.Payload)
+		if err != nil {
+			return err
+		}
+		if exchange.Port == 0 || exchange.AdvertisedIP.IsUnspecified() {
+			s.log.Event("GS_EXCHANGE_REFUSED",
+				"advertised_ip", exchange.AdvertisedIP.String(),
+				"port", exchange.Port)
+			return nil
+		}
+		s.log.Event("GS_EXCHANGE_NOTICE",
+			"advertised_ip", exchange.AdvertisedIP.String(),
+			"port", exchange.Port)
+		return exchange
 	case protocolSyncCurPlayer:
 		if id := gsprotocol.U32(packet.Payload, 1); id != 0 {
 			s.playerID = id

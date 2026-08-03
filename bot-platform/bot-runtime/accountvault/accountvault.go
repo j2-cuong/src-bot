@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	embeddedDataPurpose = "kiemthe/bot-platform/account-seed/v1"
+	embeddedDataPurpose = "kiemthe/bot-platform/account-seed/v2"
 	journalPurpose      = "kiemthe/bot-platform/account-journal/v1"
 	journalVersion      = 1
 	maximumSeedJSONSize = 4 << 20
@@ -47,10 +47,19 @@ var (
 // Account is safe to expose from a management list. It intentionally contains
 // no password or password hash.
 type Account struct {
-	Username           string `json:"username"`
-	RoleName           string `json:"role_name"`
-	Gender             byte   `json:"gender"`
-	PasswordOverridden bool   `json:"password_overridden"`
+	Username           string              `json:"username"`
+	Sequence           uint16              `json:"sequence"`
+	TeamNumber         uint16              `json:"team_number"`
+	TeamPosition       byte                `json:"team_position"`
+	TongName           string              `json:"tong_name"`
+	KinName            string              `json:"kin_name"`
+	KinLeaderName      string              `json:"kin_leader_name"`
+	KinLeaderOffice    accounts.TongOffice `json:"kin_leader_office"`
+	RoleName           string              `json:"role_name"`
+	Gender             byte                `json:"gender"`
+	Faction            byte                `json:"faction,omitempty"`
+	Route              byte                `json:"route,omitempty"`
+	PasswordOverridden bool                `json:"password_overridden"`
 }
 
 // Credential is returned only to the internal login flow. Password is omitted
@@ -76,10 +85,20 @@ type PendingCredential struct {
 }
 
 type seedRecord struct {
-	Username string `json:"u"`
-	Password string `json:"p"`
-	RoleName string `json:"r"`
-	Gender   byte   `json:"g"`
+	Username        string              `json:"u"`
+	Password        string              `json:"p"`
+	Sequence        uint16              `json:"s"`
+	TeamNumber      uint16              `json:"n"`
+	TeamPosition    byte                `json:"o"`
+	TongName        string              `json:"b"`
+	KinName         string              `json:"k"`
+	KinLeaderName   string              `json:"l"`
+	KinLeaderOffice accounts.TongOffice `json:"i,omitempty"`
+	RoleName        string              `json:"r"`
+	Gender          byte                `json:"g"`
+	// Optional numeric values are omitted to keep the protected catalog compact.
+	Faction byte `json:"f,omitempty"`
+	Route   byte `json:"t,omitempty"`
 }
 
 type journalState struct {
@@ -155,8 +174,17 @@ func (vault *Vault) List() []Account {
 		_, overridden := vault.journal.Overrides[record.Username]
 		result = append(result, Account{
 			Username:           record.Username,
+			Sequence:           record.Sequence,
+			TeamNumber:         record.TeamNumber,
+			TeamPosition:       record.TeamPosition,
+			TongName:           record.TongName,
+			KinName:            record.KinName,
+			KinLeaderName:      record.KinLeaderName,
+			KinLeaderOffice:    record.KinLeaderOffice,
 			RoleName:           record.RoleName,
 			Gender:             record.Gender,
+			Faction:            record.Faction,
+			Route:              record.Route,
 			PasswordOverridden: overridden,
 		})
 	}
@@ -164,7 +192,7 @@ func (vault *Vault) List() []Account {
 }
 
 // Fingerprint returns a deterministic SHA-256 identifier for the complete
-// embedded catalog, including credentials, role names, genders, and row order.
+// embedded catalog, including credentials, character metadata, and row order.
 // It lets the database remember that this exact catalog was provisioned.
 func (vault *Vault) Fingerprint() string {
 	vault.mu.RLock()
@@ -383,16 +411,28 @@ func openEmbedded(blob []byte, expectedCount int, journalPath string, dataProtec
 func catalogFingerprint(records []seedRecord) string {
 	hash := sha256.New()
 	var length [4]byte
+	var number [2]byte
 	writeField := func(value string) {
 		binary.LittleEndian.PutUint32(length[:], uint32(len(value)))
 		_, _ = hash.Write(length[:])
 		_, _ = io.WriteString(hash, value)
 	}
+	writeUint16 := func(value uint16) {
+		binary.LittleEndian.PutUint16(number[:], value)
+		_, _ = hash.Write(number[:])
+	}
 	for _, record := range records {
 		writeField(record.Username)
 		writeField(record.Password)
+		writeUint16(record.Sequence)
+		writeUint16(record.TeamNumber)
+		_, _ = hash.Write([]byte{record.TeamPosition})
+		writeField(record.TongName)
+		writeField(record.KinName)
+		writeField(record.KinLeaderName)
+		_, _ = hash.Write([]byte{byte(record.KinLeaderOffice)})
 		writeField(record.RoleName)
-		_, _ = hash.Write([]byte{record.Gender})
+		_, _ = hash.Write([]byte{record.Gender, record.Faction, record.Route})
 	}
 	return hex.EncodeToString(hash.Sum(nil))
 }
@@ -400,6 +440,9 @@ func catalogFingerprint(records []seedRecord) string {
 func packEmbedded(records []accounts.Account, dataProtector protector) ([]byte, error) {
 	if len(records) == 0 {
 		return nil, errors.New("account catalog is empty")
+	}
+	if err := accounts.ValidateCatalog(records); err != nil {
+		return nil, err
 	}
 	compact := make([]seedRecord, 0, len(records))
 	seenAccounts := make(map[string]struct{}, len(records))
@@ -419,10 +462,19 @@ func packEmbedded(records []accounts.Account, dataProtector protector) ([]byte, 
 		seenAccounts[usernameKey] = struct{}{}
 		seenRoles[roleKey] = struct{}{}
 		compact = append(compact, seedRecord{
-			Username: strings.ToLower(record.Username),
-			Password: record.Password,
-			RoleName: record.RoleName,
-			Gender:   record.Gender,
+			Username:        strings.ToLower(record.Username),
+			Password:        record.Password,
+			Sequence:        record.Sequence,
+			TeamNumber:      record.TeamNumber,
+			TeamPosition:    record.TeamPosition,
+			TongName:        record.TongName,
+			KinName:         record.KinName,
+			KinLeaderName:   record.KinLeaderName,
+			KinLeaderOffice: record.KinLeaderOffice,
+			RoleName:        record.RoleName,
+			Gender:          record.Gender,
+			Faction:         record.Faction,
+			Route:           record.Route,
 		})
 	}
 
@@ -494,14 +546,26 @@ func unpackEmbedded(blob []byte, expectedCount int, dataProtector protector) ([]
 }
 
 func validateSeedRecords(records []seedRecord) error {
+	catalog := make([]accounts.Account, 0, len(records))
 	seenAccounts := make(map[string]struct{}, len(records))
 	seenRoles := make(map[string]struct{}, len(records))
 	for _, record := range records {
 		account := accounts.Account{
 			Username: record.Username,
 			Password: record.Password,
-			RoleName: record.RoleName,
-			Gender:   record.Gender,
+			CharacterData: accounts.CharacterData{
+				Sequence:        record.Sequence,
+				TeamNumber:      record.TeamNumber,
+				TeamPosition:    record.TeamPosition,
+				TongName:        record.TongName,
+				KinName:         record.KinName,
+				KinLeaderName:   record.KinLeaderName,
+				KinLeaderOffice: record.KinLeaderOffice,
+				RoleName:        record.RoleName,
+				Gender:          record.Gender,
+				Faction:         record.Faction,
+				Route:           record.Route,
+			},
 		}
 		if err := accounts.Validate(account); err != nil {
 			return fmt.Errorf("validate embedded account: %w", err)
@@ -516,6 +580,10 @@ func validateSeedRecords(records []seedRecord) error {
 		}
 		seenAccounts[usernameKey] = struct{}{}
 		seenRoles[roleKey] = struct{}{}
+		catalog = append(catalog, account)
+	}
+	if err := accounts.ValidateCatalog(catalog); err != nil {
+		return fmt.Errorf("validate embedded catalog: %w", err)
 	}
 	return nil
 }
@@ -525,8 +593,17 @@ func (vault *Vault) credentialLocked(index int) Credential {
 	return Credential{
 		Account: Account{
 			Username:           record.Username,
+			Sequence:           record.Sequence,
+			TeamNumber:         record.TeamNumber,
+			TeamPosition:       record.TeamPosition,
+			TongName:           record.TongName,
+			KinName:            record.KinName,
+			KinLeaderName:      record.KinLeaderName,
+			KinLeaderOffice:    record.KinLeaderOffice,
 			RoleName:           record.RoleName,
 			Gender:             record.Gender,
+			Faction:            record.Faction,
+			Route:              record.Route,
 			PasswordOverridden: vault.hasOverrideLocked(record.Username),
 		},
 		Password: vault.effectivePasswordLocked(record.Username, index),

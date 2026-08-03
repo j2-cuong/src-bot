@@ -1,0 +1,1161 @@
+package botbehavior
+
+import (
+	"strings"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/botlog"
+	"kiemthe/bot-platform/bot-runtime/gschar"
+	"kiemthe/bot-platform/bot-runtime/gsfaction"
+	"kiemthe/bot-platform/bot-runtime/gsitem"
+	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+	"kiemthe/bot-platform/bot-runtime/gsskill"
+)
+
+// NewbieBag là Túi Tân Thủ {18,1,351,1} — vật phẩm nhân vật mới được cấp sẵn
+// lúc đăng nhập lần đầu ($GS\script\player\playerevent.lua:173).
+//
+// Đây là cửa vào của cả ba việc: nhập môn, nhận đồ hỗ trợ và (gián tiếp) mặc
+// đồ. Túi Quà Hỗ Trợ {18,1,2082,1} là vật phẩm KHÁC, dòng cấp nó đã bị comment
+// trên server nên bot không trông vào.
+var NewbieBag = gsitem.Template{Genre: 18, Detail: 1, Particular: 351, Level: 1}
+
+// MysticReins là Dây Cương Thần Bí — vật phẩm đổi lấy một con ngựa trong bốn
+// con cho sẵn.
+//
+// Server đang chạy có HAI bản mang cùng tên, khác nhau ở hạn dùng của ngựa và ở
+// chuỗi dòng xác nhận ($GS\setting\item\001\other\scriptitem.txt:375 và :1075).
+// Cả hai dùng chung class `shenmijiangsheng`, cùng một cây hộp thoại, nên bot
+// nhận cả hai và không cần biết mình đang cầm bản nào.
+var MysticReins = []gsitem.Template{
+	{Genre: 18, Detail: 1, Particular: 237, Level: 1},
+	{Genre: 18, Detail: 1, Particular: 638, Level: 1},
+}
+
+// Các chuỗi phải khớp trong hộp thoại. Nguồn: $GS\script\event\minievent\
+// newplayergift.lua, $GS\script\npc\faction\menpainpc.lua và
+// $GS\script\item\class\shenmijiangsheng{,2}.lua.
+//
+// Khớp theo tiền tố sau khi bóc tag màu, vì server CẮT mỗi lựa chọn còn 100
+// byte (KLuaPlayer::LuaSelect) và chuỗi tiếng Việt tốn 2-3 byte mỗi ký tự có dấu.
+const (
+	optionJoinFaction = "Gia nhập môn phái"
+	optionJoinConfirm = "Sư phụ, xin nhận của đệ tử một lạy."
+	optionJoinAck     = "Đệ tử xin tuân lệnh"
+	optionSupportMenu = "Hỗ Trợ Tân Thủ"
+	optionSupportGear = "Trang Bị 5x"
+	// optionHorseCancel là TIỀN TỐ chung của dòng huỷ trong cả hai bản dây cương:
+	// "Để ta suy nghĩ đã" và "Để ta suy nghĩ lại.". Bot dùng nó để loại dòng huỷ
+	// rồi lấy dòng còn lại, thay vì tin vào chỉ số cố định.
+	optionHorseCancel = "Để ta suy nghĩ"
+)
+
+// horseConfirmOptions là dòng xác nhận đổi ngựa. Hai bản script viết khác nhau
+// nên phải thử cả hai: "Chắc chắn sử dụng" (bản 237) và "Được ta chọn con này"
+// (bản 638).
+var horseConfirmOptions = []string{"Chắc chắn sử dụng", "Được ta chọn con này"}
+
+// onboardState là bước hiện tại của quá trình khởi tạo nhân vật.
+type onboardState int
+
+const (
+	onboardIdle         onboardState = iota // chưa bắt đầu hoặc đã dừng hẳn
+	onboardWaitReady                        // chờ biết trạng thái nhân vật và tìm ra túi
+	onboardExtBags                          // gắn 3 túi mở rộng lên thanh gắn túi
+	onboardJoinRoot                         // đã dùng túi, chờ menu gốc
+	onboardJoinPick                         // chờ menu 12 môn phái
+	onboardJoinConfirm                      // chờ hộp thoại bái sư
+	onboardJoinAck                          // chờ hộp thoại xác nhận đã nhập môn
+	onboardJoinVerify                       // chờ gói 124 báo nFaction đã đổi
+	onboardRouteVerify                      // đã gửi cộng điểm, chờ nRouteId đổi
+	onboardGearRoot                         // đã dùng túi lần hai, chờ menu gốc
+	onboardGearSupport                      // chờ menu "Hỗ Trợ Tân Thủ"
+	onboardGearFaction                      // chờ menu chọn phái của bộ đồ
+	onboardGearRoute                        // chờ menu chọn hệ phái của bộ đồ
+	onboardGearWait                         // chờ trang bị vào túi
+	onboardHorsePick                        // đã dùng dây cương, chờ menu 4 con ngựa
+	onboardHorseConfirm                     // chờ hộp thoại xác nhận đổi ngựa
+	onboardHorseWait                        // chờ ngựa vào túi
+	onboardEquip                            // đang lần lượt mặc
+	onboardDone                             // xong
+	onboardFailed                           // dừng vì lỗi, không tự thử lại
+)
+
+// name trả về tên bước để in ra log.
+func (s onboardState) name() string {
+	switch s {
+	case onboardWaitReady:
+		return "wait_ready"
+	case onboardExtBags:
+		return "ext_bags"
+	case onboardJoinRoot:
+		return "join_root"
+	case onboardJoinPick:
+		return "join_pick"
+	case onboardJoinConfirm:
+		return "join_confirm"
+	case onboardJoinAck:
+		return "join_ack"
+	case onboardJoinVerify:
+		return "join_verify"
+	case onboardRouteVerify:
+		return "route_verify"
+	case onboardGearRoot:
+		return "gear_root"
+	case onboardGearSupport:
+		return "gear_support"
+	case onboardGearFaction:
+		return "gear_faction"
+	case onboardGearRoute:
+		return "gear_route"
+	case onboardGearWait:
+		return "gear_wait"
+	case onboardHorsePick:
+		return "horse_pick"
+	case onboardHorseConfirm:
+		return "horse_confirm"
+	case onboardHorseWait:
+		return "horse_wait"
+	case onboardEquip:
+		return "equip"
+	case onboardDone:
+		return "done"
+	case onboardFailed:
+		return "failed"
+	}
+	return "idle"
+}
+
+// active cho biết bước này còn đang chạy dở, tức là bot phải đứng yên.
+func (s onboardState) active() bool {
+	return s != onboardIdle && s != onboardDone && s != onboardFailed
+}
+
+// Onboarder lo phần khởi tạo nhân vật, chạy MỘT LẦN ở lần đăng nhập đầu tiên,
+// đúng thứ tự thao tác của người chơi:
+//
+//  1. Gắn 3 túi mở rộng 15 ô có sẵn lên thanh gắn túi — làm TRƯỚC, vì bước nhận
+//     đồ đòi 20 ô trống và bộ đồ có tới 11 món.
+//  2. Gia nhập môn phái.
+//  3. Chốt hệ phái bằng một điểm kỹ năng.
+//  4. Mở Túi Tân Thủ nhận bộ đồ hỗ trợ.
+//  5. Đổi Dây Cương Thần Bí lấy một con ngựa, nếu trong túi có.
+//  6. Mặc tất cả lên người, mỗi ô trang bị một món.
+//
+// Ba bước giữa đều là CỬA MỘT CHIỀU phía server:
+//
+//   - Nhập môn: đổi phái phải qua Tẩy Tuỷ Đảo.
+//   - Chốt hệ phái: khoá tới cấp 60.
+//   - Nhận đồ: chốt bằng task (3022,1), một nhân vật một lần.
+//
+// Vì vậy nguyên tắc ở đây ngược với phần bám theo đội trưởng: THÀ DỪNG CÒN HƠN
+// ĐOÁN. Mỗi bước chỉ đi tiếp khi tìm đúng dòng cần bấm; sai một chỗ là dừng hẳn
+// và ghi log để người vận hành xem, không tự thử lại.
+//
+// Ngoại lệ là bước đổi ngựa: nó không phải cửa một chiều và không phải điều kiện
+// của bước nào khác, nên hỏng ở đó thì bỏ qua chứ không bỏ dở cả bộ đồ.
+//
+// Mọi hàng rào của server đều trượt trong im lặng (không có gói báo lỗi), nên
+// hai mốc quan trọng — đã nhập môn và đã chốt hệ — đều xác nhận bằng gói
+// s2c_playerfactiondata chứ không suy từ "đã bấm nút".
+type Onboarder struct {
+	config    Config
+	log       *botlog.Logger
+	send      Sender
+	character *gschar.Tracker
+	inventory *gsitem.Inventory
+	team      *TeamState
+
+	faction gsfaction.Faction
+	route   gsfaction.Route
+	// roleCreated là true khi chính phiên này vừa tạo nhân vật. Chỉ dùng để cho
+	// phép chạy tiếp trên nhân vật ĐÃ CÓ PHÁI — trường hợp chuỗi khởi tạo bị đứt
+	// giữa chừng ở ngay lần chạy trước.
+	roleCreated bool
+
+	state      onboardState
+	stateSince time.Time
+	// lastAction là lúc gửi gói gần nhất, dùng để giãn nhịp cho giống người thật.
+	lastAction time.Time
+	// bagRetries đếm số lần mở lại túi khi hộp thoại không tới. Mở túi là thao
+	// tác vô hại (chỉ sinh hộp thoại) nên thử lại được, khác với bấm chọn.
+	bagRetries int
+
+	// equipQueue là danh sách món còn phải mặc, dựng một lần khi vào bước mặc.
+	equipQueue []gsitem.Item
+	equipIndex int
+	// equipSent là lúc gửi lệnh mặc gần nhất; chờ s2c_switchitem rồi mới gửi tiếp.
+	equipSent   time.Time
+	equipWait   bool
+	equipOK     int
+	equipFailed int
+
+	// switchWait đánh dấu đang chờ kết quả một lệnh gắn túi mở rộng.
+	switchWait bool
+	switchSent time.Time
+	// switchItemID là id túi vừa gửi lệnh gắn. Nhớ id chứ không tra ngược theo
+	// toạ độ trong gói trả về: hai ô túi có thể đã đổi chỗ trong lúc chờ.
+	switchItemID uint32
+	// extBagsOn đếm số túi đã gắn được, chỉ để ghi log.
+	extBagsOn int
+	// extBagFails nhớ id những túi server đã từ chối, để không thử lại mãi.
+	extBagFails map[uint32]bool
+	// barClaimed đánh dấu ô đã gửi lệnh gắn. Không dựa hẳn vào túi đồ được: thứ
+	// tự s2c_syncitem so với s2c_switchitem không có gì bảo đảm, mà chọn trúng
+	// ô vừa gắn thì lệnh sau sẽ HOÁN ĐỔI hai túi thay vì gắn thêm.
+	barClaimed [gsitem.ExtBagBarSlots]bool
+
+	// routeTries đếm số lần đã gửi lệnh cộng điểm kỹ năng. Mỗi lần server chấp
+	// nhận là tiêu một điểm thật, nên con số này bị chặn cứng.
+	routeTries int
+
+	// horsesBefore là số ngựa trong túi lúc bấm dùng dây cương. Script đổi ngựa
+	// xoá dây cương rồi mới AddItem, và cả hai việc đó về bằng gói riêng — đếm
+	// ngựa tăng lên là dấu hiệu duy nhất chắc chắn rằng đổi đã xong.
+	horsesBefore int
+}
+
+// maxRouteTries là số lần tối đa gửi lệnh chốt hệ phái.
+//
+// Server báo kết quả bằng s2c_playerfactiondata ngay trong cùng lượt xử lý; gói
+// đó không tới nghĩa là lệnh đã trượt, gửi thêm chỉ đốt điểm kỹ năng vô ích.
+const maxRouteTries = 2
+
+// NewOnboarder tạo bộ khởi tạo nhân vật.
+//
+// Ở đây chỉ kiểm phần CẤU HÌNH. Điều kiện thật sự — nhân vật đã có môn phái hay
+// chưa — nằm trong gói s2c_synccurplayer, mà lúc dựng Onboarder thì chưa đăng
+// nhập xong nên chưa có nó; quyết định đó do tickWaitReady đưa ra.
+//
+// roleCreated chỉ để mở đường cho một trường hợp: nhân vật ĐÃ CÓ PHÁI nhưng
+// chính phiên này vừa tạo ra nó, tức chuỗi khởi tạo đứt giữa chừng ngay trong
+// lần chạy trước.
+func NewOnboarder(config Config, log *botlog.Logger, send Sender, character *gschar.Tracker,
+	inventory *gsitem.Inventory, team *TeamState, roleCreated bool) *Onboarder {
+
+	onboarder := &Onboarder{
+		config:      config,
+		log:         log,
+		send:        send,
+		character:   character,
+		inventory:   inventory,
+		team:        team,
+		roleCreated: roleCreated,
+		state:       onboardIdle,
+		extBagFails: make(map[uint32]bool),
+	}
+	if !config.EnableOnboard {
+		return onboarder
+	}
+	faction, ok := gsfaction.Get(config.OnboardFaction)
+	if !ok {
+		log.Event("ONBOARD_SKIPPED", "reason", "no_faction_configured")
+		return onboarder
+	}
+	route, ok := faction.Route(config.OnboardRoute)
+	if !ok {
+		log.Error("ONBOARD_CONFIG_INVALID",
+			"faction", faction.Name, "route_id", config.OnboardRoute)
+		return onboarder
+	}
+	onboarder.faction = faction
+	onboarder.route = route
+	onboarder.state = onboardWaitReady
+	log.Event("ONBOARD_ARMED",
+		"faction_id", faction.ID, "faction", faction.Name,
+		"route_id", route.ID, "route", route.Name,
+		"skill_id", route.FirstSkillID,
+		"role_created", roleCreated)
+	return onboarder
+}
+
+// Active cho biết quá trình còn đang chạy. Khi true, bot không đi lang thang:
+// hộp thoại script khoá thao tác nhân vật, và đi lại giữa chừng chỉ làm rối.
+func (o *Onboarder) Active() bool {
+	return o != nil && o.state.active()
+}
+
+// Phase trả về tên bước hiện tại để ghi vào log định kỳ.
+func (o *Onboarder) Phase() string {
+	if o == nil {
+		return "idle"
+	}
+	return o.state.name()
+}
+
+// Handle nhận các gói mà Onboarder quan tâm ngoài hộp thoại: kết quả đổi chỗ
+// vật phẩm khi đang mặc đồ. Trả về true nếu gói đã được xử lý ở đây.
+func (o *Onboarder) Handle(packet gsprotocol.Packet, now time.Time) bool {
+	if o == nil || !o.state.active() {
+		return false
+	}
+	switch packet.Protocol {
+	case gsitem.ProtocolSwitchResult:
+		o.onSwitchResult(packet.Payload, now)
+		return true
+	case gsitem.ProtocolSwitchEnd:
+		// "Đã xử lý xong", không phải "đã thành công". Server luôn gửi gói này,
+		// còn s2c_switchitem thì KHÔNG: hai nhánh đầu của c2sSwitchItem
+		// (m_bForbidMoveAndThrowItem, IsDupedItem) thoát trước khi gọi
+		// SwitchItem ($OLDSRC kplayeritem.cpp:3307-3336).
+		//
+		// ⇒ nhận 141 mà chưa thấy 126 = đã trượt. Xử lý luôn thay vì ngồi chờ
+		// hết thời gian chờ.
+		o.onSwitchEnd(now)
+		return true
+	case gsskill.ProtocolS2C:
+		if points, ok := gsskill.ParseSkillPoint(packet.Payload); ok {
+			o.log.Debug("ONBOARD_SKILL_POINTS_LEFT", "points", points)
+		}
+		return false
+	}
+	return false
+}
+
+// Tick chạy các bước không do hộp thoại thúc đẩy: mở túi, cộng điểm kỹ năng,
+// chờ vật phẩm, mặc đồ, và canh thời gian chờ.
+//
+// Trả về true khi quá trình còn đang chạy, để nơi gọi giữ bot đứng yên.
+func (o *Onboarder) Tick(now time.Time) bool {
+	if o == nil || !o.state.active() {
+		return false
+	}
+	if o.stateSince.IsZero() {
+		o.stateSince = now
+	}
+
+	character := o.character.State()
+	switch o.state {
+	case onboardWaitReady:
+		o.tickWaitReady(character, now)
+	case onboardExtBags:
+		o.tickExtBags(character, now)
+	case onboardJoinVerify:
+		o.tickJoinVerify(character, now)
+	case onboardRouteVerify:
+		o.tickRouteVerify(character, now)
+	case onboardGearWait:
+		o.tickGearWait(now)
+	case onboardHorseWait:
+		o.tickHorseWait(now)
+	case onboardEquip:
+		o.tickEquip(now)
+	default:
+		// Các bước còn lại chờ hộp thoại. Quá hạn thì mở lại túi nếu còn lượt,
+		// vì hộp thoại có thể đã bị một script khác chen ngang.
+		o.tickDialogTimeout(now)
+	}
+	return o.state.active()
+}
+
+// tickWaitReady chờ đủ điều kiện để bắt đầu: đã biết trạng thái nhân vật, chưa
+// vào tổ đội, và Túi Tân Thủ đã nằm trong túi đồ.
+func (o *Onboarder) tickWaitReady(character gschar.State, now time.Time) {
+	if !character.HasCurPlayer {
+		o.failAfter(now, o.config.OnboardReadyTimeout, "no_curplayer_sync")
+		return
+	}
+	// Điều kiện chạy đọc từ SERVER, không từ cấu hình: CHƯA CÓ MÔN PHÁI nghĩa là
+	// nhân vật vẫn đang ở lần đăng nhập đầu tiên và chưa nhập môn — đúng tình
+	// huống cần khởi tạo, bất kể phiên này có tạo nhân vật hay không. Lấy mốc này
+	// thay cho "phiên vừa tạo nhân vật" để một lần rớt mạng giữa chừng không bỏ
+	// lại một nhân vật không phái vĩnh viễn.
+	//
+	// Đã có phái thì mọi bước còn lại đều bị server chặn sẵn, nên mặc định là
+	// đứng im.
+	if character.Faction != 0 && !o.roleCreated && !o.config.OnboardExistingRole {
+		o.log.Event("ONBOARD_SKIPPED",
+			"reason", "already_joined",
+			"faction", character.Faction,
+			"hint", "đặt BOT_ONBOARD_EXISTING_ROLE=1 nếu vẫn muốn nhận đồ và mặc lại")
+		o.advance(now, onboardIdle)
+		return
+	}
+	// Join2 gọi me.LeaveTeam() (menpainpc.lua:339). Nhập môn khi đang trong đội
+	// sẽ đá bot ra, nên chờ tới lúc chưa vào đội — với nhân vật vừa tạo thì
+	// điều kiện này gần như luôn đúng ngay.
+	if o.team != nil && o.team.InTeam() {
+		o.failAfter(now, o.config.OnboardReadyTimeout, "in_team")
+		return
+	}
+	if err := gsfaction.Validate(o.faction.ID, o.route.ID, character.Sex); err != nil {
+		o.fail(now, "sex_limit", "error", err.Error(), "sex", character.Sex)
+		return
+	}
+
+	// Túi mở rộng trước tiên: bước nhận đồ đòi 20 ô trống và bộ đồ có 11 món,
+	// nên phải nới túi xong mới đi tiếp.
+	o.advance(now, onboardExtBags)
+	o.tickExtBags(character, now)
+}
+
+// tickExtBags gắn lần lượt các túi mở rộng có sẵn trong hành trang lên thanh
+// gắn túi.
+//
+// Nhân vật mới được cấp 3 túi 15 ô ($GS\script\player\playerevent.lua:182)
+// nhưng chúng nằm rời trong hành trang, chưa dùng được. Gắn lên thanh mới nới
+// được chỗ chứa: server gọi ResizeRoom cho phòng túi mở rộng tương ứng ngay
+// trong KSwitchItem::DropExtBagBar.
+//
+// Không có túi nào để gắn cũng KHÔNG phải lỗi — nhân vật cũ có thể đã gắn sẵn.
+func (o *Onboarder) tickExtBags(character gschar.State, now time.Time) {
+	if o.switchWait {
+		if now.Sub(o.switchSent) < o.config.OnboardStepTimeout {
+			return
+		}
+		o.log.Error("ONBOARD_EXTBAG_TIMEOUT", "item_id", o.switchItemID, "attached", o.extBagsOn)
+		// Hết giờ cũng coi như trượt: thử lại cùng một túi mà server đang im
+		// chỉ tạo vòng lặp.
+		if o.switchItemID != 0 {
+			o.extBagFails[o.switchItemID] = true
+		}
+		o.switchWait = false
+	}
+	if now.Sub(o.lastAction) < o.config.OnboardEquipDelay {
+		return
+	}
+
+	item, slot, ok := o.nextExtBag()
+	if !ok {
+		o.log.Event("ONBOARD_EXTBAGS_DONE", "attached", o.extBagsOn)
+		o.startJoin(character, now)
+		return
+	}
+	if err := o.send.Send(gsitem.BuildAttachExtBag(item.Room, item.X, item.Y, slot)); err != nil {
+		o.fail(now, "extbag_send_failed", "error", err.Error())
+		return
+	}
+	o.log.Event("ONBOARD_EXTBAG_SENT",
+		"slot", slot, "room", item.Room, "x", item.X, "y", item.Y,
+		"detail", item.Template.Detail)
+	o.barClaimed[slot] = true
+	o.switchItemID = item.ID
+	o.lastAction = now
+	o.switchSent = now
+	o.switchWait = true
+}
+
+// nextExtBag chọn túi mở rộng kế tiếp cần gắn và ô trống trên thanh cho nó.
+//
+// Kết quả thứ ba là false khi không còn gì để làm: hết túi trong hành trang,
+// hoặc thanh đã đầy cả 3 ô.
+func (o *Onboarder) nextExtBag() (gsitem.Item, uint8, bool) {
+	used := o.barSlotsInUse()
+	slot := uint8(0)
+	for ; slot < gsitem.ExtBagBarSlots; slot++ {
+		if !used[slot] {
+			break
+		}
+	}
+	if slot >= gsitem.ExtBagBarSlots {
+		return gsitem.Item{}, 0, false
+	}
+	for _, item := range o.inventory.Snapshot() {
+		if !gsitem.IsExtBag(item.Template.Genre) || !gsitem.IsBagRoom(item.Room) {
+			continue
+		}
+		if o.extBagFails[item.ID] {
+			continue
+		}
+		return item, slot, true
+	}
+	return gsitem.Item{}, 0, false
+}
+
+// barSlotsInUse đánh dấu những ô trên thanh gắn túi đã có túi, gộp cả những ô
+// bot vừa gửi lệnh gắn nhưng chưa thấy túi đồ cập nhật.
+func (o *Onboarder) barSlotsInUse() [gsitem.ExtBagBarSlots]bool {
+	used := o.barClaimed
+	for _, item := range o.inventory.Snapshot() {
+		if item.Room == gsitem.RoomExtBagBar && item.X < gsitem.ExtBagBarSlots {
+			used[item.X] = true
+		}
+	}
+	return used
+}
+
+// startJoin vào bước nhập môn, hoặc bỏ qua nếu nhân vật đã có phái.
+//
+// Trạng thái đọc từ server chứ không từ cấu hình, nên chạy lại vẫn an toàn.
+func (o *Onboarder) startJoin(character gschar.State, now time.Time) {
+	if character.Faction != 0 {
+		if character.Faction != o.faction.ID {
+			o.fail(now, "faction_mismatch",
+				"want", o.faction.ID, "have", character.Faction)
+			return
+		}
+		o.log.Event("ONBOARD_JOIN_SKIP", "reason", "already_joined", "faction", o.faction.Name)
+		o.advance(now, onboardRouteVerify)
+		o.sendAddSkillPoint(now)
+		return
+	}
+	o.openBag(now, onboardJoinRoot)
+}
+
+// tickJoinVerify chờ server xác nhận đã nhập môn.
+func (o *Onboarder) tickJoinVerify(character gschar.State, now time.Time) {
+	if character.Faction == o.faction.ID {
+		o.log.Event("ONBOARD_JOINED", "faction_id", o.faction.ID, "faction", o.faction.Name)
+		o.advance(now, onboardRouteVerify)
+		o.sendAddSkillPoint(now)
+		return
+	}
+	if character.Faction != 0 {
+		o.fail(now, "joined_wrong_faction", "want", o.faction.ID, "have", character.Faction)
+		return
+	}
+	o.failAfter(now, o.config.OnboardStepTimeout, "join_not_confirmed")
+}
+
+// tickRouteVerify chờ server xác nhận đã chốt hệ phái.
+//
+// MỖI LẦN GỬI LẠI LÀ TIÊU THÊM MỘT ĐIỂM KỸ NĂNG thật, nên không gửi theo chu
+// kỳ. Server báo đổi hệ phái bằng s2c_playerfactiondata ngay trong cùng lượt xử
+// lý, nên nếu gói đó không tới thì lệnh đã trượt chứ không phải đang chậm — gửi
+// thêm cũng vô ích. Chỉ cho đúng một lần thử lại, phòng gói đầu rơi trên đường.
+func (o *Onboarder) tickRouteVerify(character gschar.State, now time.Time) {
+	if character.Route == o.route.ID {
+		o.log.Event("ONBOARD_ROUTE_SET", "route_id", o.route.ID, "route", o.route.Name)
+		o.openBag(now, onboardGearRoot)
+		return
+	}
+	if character.Route != 0 {
+		o.fail(now, "route_mismatch", "want", o.route.ID, "have", character.Route)
+		return
+	}
+	if character.HasCurPlayer && character.SkillPoints == 0 {
+		o.fail(now, "no_skill_points", "level", character.Level)
+		return
+	}
+	if o.routeTries < maxRouteTries && now.Sub(o.lastAction) >= o.config.OnboardRetryDelay {
+		o.sendAddSkillPoint(now)
+	}
+	o.failAfter(now, o.config.OnboardStepTimeout, "route_not_confirmed")
+}
+
+// tickGearWait chờ trang bị vào túi sau khi chọn xong hệ phái trong menu.
+//
+// Không đếm đủ 11 món mới đi tiếp: chỉ cần thấy ít nhất một món trang bị mới là
+// đủ để chuyển sang bước mặc, còn lại sẽ được nhặt trong chính vòng mặc.
+func (o *Onboarder) tickGearWait(now time.Time) {
+	queue := o.pendingEquipment()
+	if len(queue) == 0 {
+		o.failAfter(now, o.config.OnboardStepTimeout, "no_equipment_received")
+		return
+	}
+	// Chờ thêm một nhịp cho đủ 11 gói s2c_syncitem rồi mới mặc, để không phải
+	// quét lại túi nhiều lần.
+	if now.Sub(o.stateSince) < o.config.OnboardGearSettle {
+		return
+	}
+	o.log.Event("ONBOARD_GEAR_RECEIVED", "items", len(queue))
+	o.startHorse(now)
+}
+
+// startHorse dùng Dây Cương Thần Bí để đổi lấy một con ngựa.
+//
+// Làm TRƯỚC bước mặc chứ không sau: con ngựa đổi được cũng đi vào cùng ô trang
+// bị như mọi món khác, nên để nó có mặt trong túi từ lúc dựng hàng đợi thì cả
+// bộ chỉ cần một lượt mặc.
+//
+// Không có dây cương KHÔNG phải lỗi: nó không nằm trong bộ quà tân thủ mặc định
+// mà tới từ nguồn khác, và nhân vật mới đã có sẵn một con ngựa cấp 50.
+func (o *Onboarder) startHorse(now time.Time) {
+	if !o.config.OnboardHorse {
+		o.startEquip(now)
+		return
+	}
+	reins, ok := o.inventory.Find(MysticReins...)
+	if !ok || !gsitem.IsBagRoom(reins.Room) {
+		o.log.Event("ONBOARD_HORSE_SKIP", "reason", "no_reins")
+		o.startEquip(now)
+		return
+	}
+	if err := o.send.Send(gsitem.BuildUseItem(reins.Room, reins.X, reins.Y)); err != nil {
+		o.abandonHorse(now, "reins_use_failed", "error", err.Error())
+		return
+	}
+	o.horsesBefore = o.bagHorseCount()
+	o.log.Event("ONBOARD_REINS_USED",
+		"room", reins.Room, "x", reins.X, "y", reins.Y,
+		"particular", reins.Template.Particular, "horses_in_bag", o.horsesBefore)
+	o.lastAction = now
+	o.advance(now, onboardHorsePick)
+}
+
+// chooseHorse bấm một con ngựa trong menu bốn con của dây cương.
+//
+// Bốn con chỉ khác nhau ở tạo hình — cùng yêu cầu cấp 90, cùng thuộc tính — nên
+// lấy dòng đầu tiên không phải dòng huỷ là đủ. Đặt OnboardHorseName nếu muốn
+// một con cụ thể.
+func (o *Onboarder) chooseHorse(script gsitem.UIScript, now time.Time) bool {
+	index, ok := o.pickHorseOption(script.Options)
+	if !ok {
+		o.abandonHorse(now, "horse_option_missing",
+			"options", strings.Join(script.Options, " | "))
+		return true
+	}
+	if err := o.send.Send(gsitem.BuildSelectUI(int32(index), 0, 0, 0)); err != nil {
+		o.abandonHorse(now, "horse_select_failed", "error", err.Error())
+		return true
+	}
+	o.log.Event("ONBOARD_HORSE_PICKED", "option", index, "name", script.Options[index])
+	o.lastAction = now
+	o.advance(now, onboardHorseConfirm)
+	return true
+}
+
+// pickHorseOption chọn dòng ngựa cần bấm.
+func (o *Onboarder) pickHorseOption(options []string) (int, bool) {
+	if want := strings.TrimSpace(o.config.OnboardHorseName); want != "" {
+		if index, ok := matchDialogOption(options, want); ok {
+			return index, true
+		}
+		// Tên cấu hình không có trong danh sách thì vẫn đổi ngựa, chỉ là lấy con
+		// khác: bốn con tương đương nhau, bỏ cả bước vì gõ sai một cái tên thì
+		// thiệt hơn.
+		o.log.Event("ONBOARD_HORSE_NAME_ABSENT", "want", want)
+	}
+	return firstActionableOption(options)
+}
+
+// confirmHorse bấm dòng xác nhận của hộp thoại "ngựa sẽ tự động khóa".
+func (o *Onboarder) confirmHorse(script gsitem.UIScript, now time.Time) bool {
+	index, ok := 0, false
+	for _, want := range horseConfirmOptions {
+		if index, ok = matchDialogOption(script.Options, want); ok {
+			break
+		}
+	}
+	if !ok {
+		// Hai bản script viết dòng xác nhận khác nhau, và bản thứ ba nếu có cũng
+		// sẽ khác nữa. Cây hộp thoại thì cố định: đúng một dòng đồng ý, một dòng
+		// huỷ — loại dòng huỷ ra là còn lại dòng cần bấm.
+		index, ok = firstActionableOption(script.Options)
+	}
+	if !ok {
+		o.abandonHorse(now, "horse_confirm_missing",
+			"options", strings.Join(script.Options, " | "))
+		return true
+	}
+	if err := o.send.Send(gsitem.BuildSelectUI(int32(index), 0, 0, 0)); err != nil {
+		o.abandonHorse(now, "horse_confirm_failed", "error", err.Error())
+		return true
+	}
+	o.log.Event("ONBOARD_HORSE_CONFIRMED", "option", index, "text", script.Options[index])
+	o.lastAction = now
+	o.advance(now, onboardHorseWait)
+	return true
+}
+
+// tickHorseWait chờ con ngựa vào túi sau khi đã xác nhận.
+//
+// Script xoá dây cương rồi mới AddItem (shenmijiangsheng.lua:41-44), nên số ngựa
+// trong túi tăng lên là mốc chắc chắn nhất — chắc hơn "dây cương đã biến mất",
+// vì hai gói đó tới rời nhau.
+func (o *Onboarder) tickHorseWait(now time.Time) {
+	if o.bagHorseCount() > o.horsesBefore {
+		o.log.Event("ONBOARD_HORSE_RECEIVED")
+		o.startEquip(now)
+		return
+	}
+	if now.Sub(o.stateSince) >= o.config.OnboardStepTimeout {
+		o.abandonHorse(now, "horse_not_received")
+	}
+}
+
+// abandonHorse bỏ bước đổi ngựa và đi thẳng tới bước mặc đồ.
+//
+// Đây KHÔNG phải fail: đổi ngựa không phải cửa một chiều và không phải điều kiện
+// của bước nào khác. Bỏ dở bộ trang bị vì một con ngựa là đánh đổi sai.
+func (o *Onboarder) abandonHorse(now time.Time, reason string, keyValues ...any) {
+	if o.state == onboardHorsePick || o.state == onboardHorseConfirm {
+		o.closeDialog()
+	}
+	o.log.Event("ONBOARD_HORSE_SKIPPED", append([]any{"reason", reason}, keyValues...)...)
+	o.startEquip(now)
+}
+
+// bagHorseCount đếm số ngựa đang nằm trong túi.
+func (o *Onboarder) bagHorseCount() int {
+	total := 0
+	for _, item := range o.inventory.Snapshot() {
+		if !gsitem.IsEquipGenre(item.Template.Genre) || !gsitem.IsBagRoom(item.Room) {
+			continue
+		}
+		if slot, ok := gsitem.EquipSlot(item.Template.Detail); ok && slot == gsitem.SlotHorse {
+			total++
+		}
+	}
+	return total
+}
+
+// startEquip dựng hàng đợi mặc đồ và vào việc ngay trong cùng nhịp: chờ thêm một
+// vòng Tick chỉ để gửi gói đầu tiên là lãng phí, mà nhịp Tick lại phụ thuộc vào
+// lúc server im lặng.
+func (o *Onboarder) startEquip(now time.Time) {
+	o.equipQueue = o.pendingEquipment()
+	o.equipIndex = 0
+	o.equipWait = false
+	o.log.Event("ONBOARD_EQUIP_QUEUED", "items", len(o.equipQueue))
+	o.advance(now, onboardEquip)
+	o.tickEquip(now)
+}
+
+// firstActionableOption trả về dòng đầu tiên không phải dòng huỷ.
+//
+// Hộp thoại của dây cương luôn kết thúc bằng một dòng "Để ta suy nghĩ...", và
+// đó là dòng DUY NHẤT không đưa quá trình đi tiếp. Loại nó ra rồi lấy dòng đầu
+// tiên còn lại là cách chọn không phụ thuộc chỉ số cố định lẫn tên vật phẩm.
+func firstActionableOption(options []string) (int, bool) {
+	cancel := normalizeDialogText(optionHorseCancel)
+	for index, option := range options {
+		text := normalizeDialogText(option)
+		if text == "" || strings.HasPrefix(text, cancel) {
+			continue
+		}
+		return index, true
+	}
+	return 0, false
+}
+
+// tickEquip gửi lần lượt lệnh mặc từng món, mỗi lần một gói và chờ kết quả.
+func (o *Onboarder) tickEquip(now time.Time) {
+	if o.equipWait {
+		if now.Sub(o.equipSent) < o.config.OnboardStepTimeout {
+			return
+		}
+		o.log.Error("ONBOARD_EQUIP_TIMEOUT", "index", o.equipIndex)
+		o.equipFailed++
+		o.equipWait = false
+		o.equipIndex++
+	}
+	if o.equipIndex >= len(o.equipQueue) {
+		o.log.Event("ONBOARD_DONE",
+			"faction", o.faction.Name, "route", o.route.Name,
+			"equipped", o.equipOK, "failed", o.equipFailed)
+		o.advance(now, onboardDone)
+		return
+	}
+	if now.Sub(o.lastAction) < o.config.OnboardEquipDelay {
+		return
+	}
+
+	item := o.equipQueue[o.equipIndex]
+	// Túi đã đổi từ lúc dựng hàng đợi: món có thể đã được mặc hoặc đã dịch ô.
+	current, ok := o.inventory.FindID(item.ID)
+	if !ok || !gsitem.IsBagRoom(current.Room) {
+		o.equipIndex++
+		return
+	}
+	slot, ok := gsitem.EquipSlot(current.Template.Detail)
+	if !ok {
+		o.equipIndex++
+		return
+	}
+	packet := gsitem.BuildEquip(current.Room, current.X, current.Y, slot)
+	if err := o.send.Send(packet); err != nil {
+		o.fail(now, "equip_send_failed", "error", err.Error())
+		return
+	}
+	o.log.Event("ONBOARD_EQUIP_SENT",
+		"index", o.equipIndex, "slot", gsitem.SlotName(slot),
+		"genre", current.Template.Genre, "detail", current.Template.Detail,
+		"particular", current.Template.Particular, "level", current.Template.Level)
+	o.lastAction = now
+	o.equipSent = now
+	o.equipWait = true
+}
+
+// onSwitchResult đọc s2c_switchitem — kết quả THẬT của một lệnh mặc đồ.
+//
+// bSuccess = 0 gần như luôn là TestInvalid: thiếu cấp hoặc sai giới tính. Thử
+// lại chỉ tốn gói tin, nên bỏ qua món đó và đi tiếp.
+func (o *Onboarder) onSwitchResult(payload []byte, now time.Time) {
+	result, ok := gsitem.ParseSwitchResult(payload)
+	if !ok {
+		o.log.Error("ONBOARD_SWITCH_PARSE_FAIL", "bytes", len(payload))
+		return
+	}
+	if o.state == onboardExtBags && o.switchWait {
+		o.onExtBagResult(result, now)
+		return
+	}
+	if o.state != onboardEquip || !o.equipWait {
+		return
+	}
+	if result.Success {
+		o.equipOK++
+		o.log.Event("ONBOARD_EQUIP_OK", "slot", gsitem.SlotName(result.DropX))
+	} else {
+		o.equipFailed++
+		o.log.Error("ONBOARD_EQUIP_REJECTED",
+			"slot", gsitem.SlotName(result.DropX),
+			"hint", "thường là thiếu cấp hoặc sai giới tính (TestInvalid)")
+	}
+	o.equipWait = false
+	o.equipIndex++
+	o.lastAction = now
+}
+
+// onSwitchEnd xử lý s2c_switchitem_end khi bot vẫn đang chờ kết quả.
+//
+// Tới được đây nghĩa là server đã xử lý xong lệnh mà KHÔNG gửi s2c_switchitem —
+// chỉ xảy ra ở hai nhánh thoát sớm của c2sSwitchItem. Coi như trượt.
+func (o *Onboarder) onSwitchEnd(now time.Time) {
+	switch {
+	case o.state == onboardExtBags && o.switchWait:
+		o.log.Error("ONBOARD_EXTBAG_NO_RESULT", "item_id", o.switchItemID)
+		o.switchWait = false
+		o.lastAction = now
+		if o.switchItemID != 0 {
+			o.extBagFails[o.switchItemID] = true
+		}
+	case o.state == onboardEquip && o.equipWait:
+		o.log.Error("ONBOARD_EQUIP_NO_RESULT", "index", o.equipIndex)
+		o.equipFailed++
+		o.equipWait = false
+		o.equipIndex++
+		o.lastAction = now
+	}
+}
+
+// onExtBagResult đọc kết quả một lệnh gắn túi mở rộng.
+//
+// Thất bại không dừng cả quá trình: túi mở rộng chỉ để nới chỗ chứa, thiếu một
+// cái vẫn còn hai cái. Nhớ id đã trượt để vòng sau không thử lại chính nó.
+func (o *Onboarder) onExtBagResult(result gsitem.SwitchResult, now time.Time) {
+	o.switchWait = false
+	o.lastAction = now
+	if result.Success {
+		o.extBagsOn++
+		o.log.Event("ONBOARD_EXTBAG_OK", "slot", result.DropX, "attached", o.extBagsOn)
+		return
+	}
+	// Trả ô lại cho túi kế tiếp: lệnh trượt thì ô vẫn trống.
+	if result.DropX < gsitem.ExtBagBarSlots {
+		o.barClaimed[result.DropX] = false
+	}
+	if o.switchItemID != 0 {
+		o.extBagFails[o.switchItemID] = true
+	}
+	o.log.Error("ONBOARD_EXTBAG_REJECTED",
+		"item_id", o.switchItemID, "slot", result.DropX)
+}
+
+// HandleDialog trả lời hộp thoại script. Trả về true khi hộp thoại này thuộc về
+// quá trình khởi tạo — nơi gọi không được đưa nó cho thành phần khác nữa.
+func (o *Onboarder) HandleDialog(script gsitem.UIScript, now time.Time) bool {
+	if o == nil || !o.state.active() {
+		return false
+	}
+	if script.UIID != gsitem.UISelectDialog {
+		return false
+	}
+
+	switch o.state {
+	case onboardJoinRoot:
+		return o.chooseRootMenu(script, now, optionJoinFaction, onboardJoinPick, "join")
+	case onboardJoinPick:
+		return o.choose(script, now, o.faction.Name, onboardJoinConfirm, "join_faction")
+	case onboardJoinConfirm:
+		return o.choose(script, now, optionJoinConfirm, onboardJoinAck, "join_confirm")
+	case onboardJoinAck:
+		// Hộp thoại cuối chỉ có một dòng. Bấm để đóng rồi chờ gói 124 xác nhận.
+		if !o.choose(script, now, optionJoinAck, onboardJoinVerify, "join_ack") {
+			// Một số nhánh không hiện dòng này; đóng hộp thoại và đi tiếp.
+			o.closeDialog()
+			o.advance(now, onboardJoinVerify)
+		}
+		return true
+	case onboardGearRoot:
+		return o.chooseRootMenu(script, now, optionSupportMenu, onboardGearSupport, "gear")
+	case onboardGearSupport:
+		return o.choose(script, now, optionSupportGear, onboardGearFaction, "gear_support")
+	case onboardGearFaction:
+		// Menu chọn phái có 12 dòng. Ít hơn nghĩa là script đã chặn: túi không đủ
+		// 20 ô trống, hoặc nhân vật đã nhận trang bị rồi (task 3022).
+		if len(script.Options) < int(gsfaction.Count) {
+			o.fail(now, "gear_menu_rejected",
+				"options", len(script.Options),
+				"text", dialogText(script))
+			return true
+		}
+		return o.choose(script, now, o.faction.MenuName, onboardGearRoute, "gear_faction")
+	case onboardGearRoute:
+		if o.choose(script, now, o.route.MenuName, onboardGearWait, "gear_route") {
+			return true
+		}
+		return true
+	case onboardHorsePick:
+		return o.chooseHorse(script, now)
+	case onboardHorseConfirm:
+		return o.confirmHorse(script, now)
+	}
+	return false
+}
+
+// chooseRootMenu bấm một dòng trong menu gốc của Túi Tân Thủ.
+//
+// Menu gốc thay đổi theo trạng thái nhân vật: dòng "Gia nhập môn phái" chỉ xuất
+// hiện khi chưa có phái, hai dòng nhập code biến mất khi đã nhận. Vì vậy tuyệt
+// đối không dùng chỉ số cố định.
+func (o *Onboarder) chooseRootMenu(script gsitem.UIScript, now time.Time,
+	want string, next onboardState, stage string) bool {
+
+	if o.choose(script, now, want, next, stage) {
+		return true
+	}
+	// Không thấy dòng cần bấm. Với bước nhập môn, khả năng cao là nhân vật đã
+	// có phái từ trước — để bước xác nhận đọc gói 124 quyết định.
+	if o.state == onboardJoinRoot {
+		o.closeDialog()
+		o.log.Event("ONBOARD_JOIN_OPTION_ABSENT", "reason", "có thể đã nhập môn từ trước")
+		o.advance(now, onboardJoinVerify)
+		return true
+	}
+	o.closeDialog()
+	o.fail(now, "root_option_missing", "want", want, "options", strings.Join(script.Options, " | "))
+	return true
+}
+
+// choose tìm dòng khớp want rồi gửi c2s_playerselui.
+//
+// Trả về false khi không tìm thấy dòng nào — nơi gọi tự quyết định coi đó là
+// lỗi hay là tình huống hợp lệ.
+func (o *Onboarder) choose(script gsitem.UIScript, now time.Time,
+	want string, next onboardState, stage string) bool {
+
+	index, ok := matchDialogOption(script.Options, want)
+	if !ok {
+		return false
+	}
+	if err := o.send.Send(gsitem.BuildSelectUI(int32(index), 0, 0, 0)); err != nil {
+		o.fail(now, "select_send_failed", "stage", stage, "error", err.Error())
+		return true
+	}
+	o.log.Event("ONBOARD_SELECT",
+		"stage", stage, "option", index, "want", want, "text", script.Options[index])
+	o.lastAction = now
+	o.advance(now, next)
+	return true
+}
+
+// closeDialog đóng hộp thoại đang mở bằng chỉ số âm.
+//
+// ProcessPlayerSelectFromUI đặt m_nAvailableAnswerNum = 0 khi nSelectIndex < 0
+// ($OLDSRC kplayer.cpp:3697), tức là huỷ sạch chứ không chọn bừa một dòng.
+func (o *Onboarder) closeDialog() {
+	if err := o.send.Send(gsitem.BuildSelectUI(-1, 0, 0, 0)); err != nil {
+		o.log.Error("ONBOARD_DIALOG_CLOSE_FAIL", "error", err.Error())
+	}
+}
+
+// openBag dùng Túi Tân Thủ để mở menu gốc.
+func (o *Onboarder) openBag(now time.Time, next onboardState) {
+	bag, ok := o.inventory.Find(NewbieBag)
+	if !ok {
+		o.failAfter(now, o.config.OnboardReadyTimeout, "newbie_bag_not_found")
+		return
+	}
+	if !gsitem.IsBagRoom(bag.Room) {
+		o.fail(now, "newbie_bag_not_in_bag_room", "room", bag.Room)
+		return
+	}
+	if err := o.send.Send(gsitem.BuildUseItem(bag.Room, bag.X, bag.Y)); err != nil {
+		o.fail(now, "use_item_failed", "error", err.Error())
+		return
+	}
+	o.log.Event("ONBOARD_BAG_USED",
+		"room", bag.Room, "x", bag.X, "y", bag.Y, "next", next.name())
+	o.lastAction = now
+	o.advance(now, next)
+}
+
+// sendAddSkillPoint gửi lệnh cộng một điểm kỹ năng để chốt hệ phái.
+//
+// Mỗi lần gọi tiêu một điểm kỹ năng thật khi server chấp nhận, nên số lần gọi
+// bị chặn cứng bởi maxRouteTries.
+func (o *Onboarder) sendAddSkillPoint(now time.Time) {
+	packet := gsskill.BuildAddSkillPoint(int32(o.route.ID), o.route.FirstSkillID)
+	if err := o.send.Send(packet); err != nil {
+		o.fail(now, "skill_point_send_failed", "error", err.Error())
+		return
+	}
+	o.routeTries++
+	o.log.Event("ONBOARD_ROUTE_REQUESTED",
+		"route_id", o.route.ID, "route", o.route.Name,
+		"skill_id", o.route.FirstSkillID, "try", o.routeTries)
+	o.lastAction = now
+}
+
+// pendingEquipment chọn cho MỖI ô trang bị đúng một món trong túi, xếp theo
+// slotOrder — ngựa trước, vũ khí cuối.
+//
+// Một món mỗi ô là bắt buộc chứ không phải gọn gàng cho vui: sau bước dây cương,
+// túi có HAI con ngựa (con cấp 50 nhân vật mới được cấp sẵn và con cấp 90 vừa
+// đổi). Mặc lần lượt cả hai thì lệnh thứ hai HOÁN ĐỔI con vừa mặc trở lại túi,
+// và con nào nằm trên người là do thứ tự duyệt túi quyết định.
+//
+// Thang điểm dùng chung với Equipper (scoreCandidate) để hai bên không kéo qua
+// kéo lại: Equipper chạy suốt phiên, nếu nó chấm khác thì ngay nhịp rà đầu tiên
+// nó sẽ đổi lại món Onboarder vừa mặc.
+//
+// Vũ khí để CUỐI vì nó có mốc cấp cao nhất trong bộ (LEVEL = 50 với bộ Túi Tân
+// Thủ): nếu món nào phải trượt thì để nó trượt sau cùng, đừng chặn 10 món kia.
+func (o *Onboarder) pendingEquipment() []gsitem.Item {
+	who := characterFor(o.character.State())
+
+	best := make(map[uint8]candidate)
+	for _, item := range o.inventory.Snapshot() {
+		if !gsitem.IsEquipGenre(item.Template.Genre) || !gsitem.IsBagRoom(item.Room) {
+			continue
+		}
+		slot, ok := gsitem.EquipSlot(item.Template.Detail)
+		if !ok {
+			continue
+		}
+		entry := scoreCandidate(item, who)
+		if !entry.usable() {
+			continue
+		}
+		if current, exists := best[slot]; exists && !entry.better(current) {
+			continue
+		}
+		best[slot] = entry
+	}
+
+	queue := make([]gsitem.Item, 0, len(best))
+	for _, slot := range slotOrder {
+		if entry, ok := best[slot]; ok {
+			queue = append(queue, entry.item)
+		}
+	}
+	return queue
+}
+
+// advance chuyển sang bước kế tiếp và ghi lại mốc thời gian.
+func (o *Onboarder) advance(now time.Time, next onboardState) {
+	if o.state == next {
+		return
+	}
+	o.log.Debug("ONBOARD_STATE", "from", o.state.name(), "to", next.name())
+	o.state = next
+	o.stateSince = now
+}
+
+// failAfter dừng quá trình khi một bước chờ quá lâu.
+func (o *Onboarder) failAfter(now time.Time, limit time.Duration, reason string) {
+	if now.Sub(o.stateSince) < limit {
+		return
+	}
+	o.fail(now, reason)
+}
+
+// fail dừng hẳn quá trình. KHÔNG tự thử lại: mọi bước ở đây đều một chiều, và
+// thử lại một chuỗi hộp thoại đã lệch chỉ làm hỏng thêm.
+func (o *Onboarder) fail(now time.Time, reason string, keyValues ...any) {
+	fields := append([]any{"reason", reason, "state", o.state.name(),
+		"faction", o.faction.Name, "route", o.route.Name}, keyValues...)
+	o.log.Error("ONBOARD_ABORTED", fields...)
+	o.advance(now, onboardFailed)
+}
+
+// tickDialogTimeout xử lý trường hợp hộp thoại không tới.
+//
+// Mở lại túi là thao tác vô hại — chỉ sinh một hộp thoại mới — nên thử lại được
+// vài lần. Bấm chọn thì không: server bỏ qua lần bấm thứ hai vào cùng một hộp
+// thoại, và bấm vào hộp thoại khác thì chọn nhầm mục.
+func (o *Onboarder) tickDialogTimeout(now time.Time) {
+	if now.Sub(o.stateSince) < o.config.OnboardStepTimeout {
+		return
+	}
+	// Hộp thoại dây cương không tới thì bỏ con ngựa, không bỏ bộ đồ.
+	if o.state == onboardHorsePick || o.state == onboardHorseConfirm {
+		o.abandonHorse(now, "dialog_timeout")
+		return
+	}
+	retryable := o.state == onboardJoinRoot || o.state == onboardGearRoot
+	if !retryable || o.bagRetries >= o.config.OnboardBagRetries {
+		o.fail(now, "dialog_timeout", "retries", o.bagRetries)
+		return
+	}
+	o.bagRetries++
+	o.log.Event("ONBOARD_BAG_RETRY", "state", o.state.name(), "attempt", o.bagRetries)
+	o.closeDialog()
+	target := o.state
+	o.stateSince = now
+	o.openBag(now, target)
+}
+
+// stripDialogTags bóc tag định dạng khỏi một dòng hộp thoại.
+//
+// Chuỗi server gửi còn nguyên <color=yellow>...<color>, <pic=135>, <enter>.
+// So sánh mà không bóc thì không bao giờ khớp.
+func stripDialogTags(value string) string {
+	var builder strings.Builder
+	builder.Grow(len(value))
+	depth := 0
+	for _, character := range value {
+		switch character {
+		case '<':
+			depth++
+		case '>':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 {
+				builder.WriteRune(character)
+			}
+		}
+	}
+	return builder.String()
+}
+
+// normalizeDialogText chuẩn hoá một dòng để so khớp: bóc tag, gộp khoảng trắng,
+// hạ chữ thường.
+func normalizeDialogText(value string) string {
+	return strings.ToLower(strings.Join(strings.Fields(stripDialogTags(value)), " "))
+}
+
+// matchDialogOption tìm dòng khớp want trong danh sách lựa chọn.
+//
+// Hai vòng, cố ý theo thứ tự này:
+//
+//  1. Khớp CHÍNH XÁC. Bắt buộc phải ưu tiên, vì "Thiên Vương" vừa là tên một
+//     môn phái vừa là tiền tố của "Thiên Vương Thương".
+//  2. Khớp tiền tố hai chiều, dùng khi server đã CẮT dòng còn 100 byte.
+//
+// Vòng 2 chỉ chấp nhận khi có ĐÚNG MỘT dòng khớp. Nhập nhằng thì trả về false —
+// thà dừng còn hơn bấm nhầm một cửa một chiều.
+func matchDialogOption(options []string, want string) (int, bool) {
+	target := normalizeDialogText(want)
+	if target == "" {
+		return 0, false
+	}
+	for index, option := range options {
+		if normalizeDialogText(option) == target {
+			return index, true
+		}
+	}
+
+	found := -1
+	for index, option := range options {
+		normalized := normalizeDialogText(option)
+		if normalized == "" {
+			continue
+		}
+		if !strings.HasPrefix(target, normalized) && !strings.HasPrefix(normalized, target) {
+			continue
+		}
+		if found >= 0 {
+			return 0, false
+		}
+		found = index
+	}
+	if found < 0 {
+		return 0, false
+	}
+	return found, true
+}

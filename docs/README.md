@@ -8,6 +8,7 @@
 | [roadmap-team-movement.md](roadmap-team-movement.md) | Kế hoạch: tự nhận PT + di chuyển tự nhiên toàn map |
 | [gameserver-scripts.md](gameserver-scripts.md) | **Script Lua trên server** — file nào mới/đã sửa, hàm nào, chép vào đâu |
 | [paths.md](paths.md) | **Đường dẫn cố định** — client, server, map, Ghidra, old_src |
+| [phase2/](phase2/README.md) | Kế hoạch: gia nhập môn phái, nhận đồ hỗ trợ từ Túi Tân Thủ, mặc lên |
 
 **Bot đang là**: tiến trình quản lý tài khoản + đăng nhập tự động, giữ nhân vật online, tự nhận PT, đi lại trong map và bám theo đội trưởng.
 **Chưa là**: bot chiến đấu. Không đánh quái, không nhặt đồ, không làm nhiệm vụ, không chat.
@@ -20,6 +21,7 @@ src-bot/
 |   |   |-- adminapi, controlqueue, registration     # điều khiển + DB
 |   |   |-- bishop                                   # packet đăng nhập
 |   |   |-- gsprotocol, gsworld, gsteam, gsmove, gsitem  # giao thức trong game
+|   |   |-- gschar, gsskill, gsfaction               # nhân vật, kỹ năng, bảng môn phái
 |   |   |-- botbehavior, botlog                      # hành vi + log
 |   |   |-- mapdata                                  # địa hình + đồ thị đường đi
 |   |   `-- grantqueue                               # kênh xin vật phẩm
@@ -29,6 +31,7 @@ src-bot/
 |-- build/                     # script build + artifact
 |-- old_src/                   # source game gốc (tham chiếu logic)
 `-- docs/
+    `-- phase2/                # môn phái + đồ hỗ trợ (kèm data/ sinh tự động)
 ```
 
 **Nguồn tham chiếu khi cần logic game** — đường dẫn cụ thể ở [paths.md](paths.md):
