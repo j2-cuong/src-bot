@@ -49,19 +49,41 @@ func queueCheckpointPath() (string, error) {
 }
 
 func resolveLuaCommandDirectory() (string, error) {
-	candidates := gameServerDirectories()
+	if configured := strings.TrimSpace(os.Getenv("BOT_GAMESERVER_DIR")); configured != "" {
+		absolute, err := filepath.Abs(configured)
+		if err != nil {
+			return "", fmt.Errorf("resolve BOT_GAMESERVER_DIR: %w", err)
+		}
+		return resolveLuaCommandDirectoryFromCandidates([]string{absolute})
+	}
+	return resolveLuaCommandDirectoryFromCandidates(gameServerDirectories())
+}
+
+func resolveLuaCommandDirectoryFromCandidates(candidates []string) (string, error) {
 	checked := make([]string, 0, len(candidates))
 	for _, gameServerDirectory := range candidates {
 		checked = append(checked, gameServerDirectory)
-		if info, err := os.Stat(gameServerDirectory); err == nil && info.IsDir() {
-			queueDirectory := filepath.Join(gameServerDirectory, "bot-control")
-			if err := os.MkdirAll(queueDirectory, 0o700); err != nil {
-				return "", err
-			}
-			return queueDirectory, nil
+		if !isOperationalGameServerDirectory(gameServerDirectory) {
+			continue
 		}
+		queueDirectory := filepath.Join(gameServerDirectory, "bot-control")
+		if err := os.MkdirAll(queueDirectory, 0o700); err != nil {
+			return "", err
+		}
+		return queueDirectory, nil
 	}
-	return "", fmt.Errorf("Gameserver bot-control directory not found (checked %s)", strings.Join(checked, ", "))
+	return "", fmt.Errorf("operational Gameserver directory not found (checked %s)", strings.Join(checked, ", "))
+}
+
+// A deploy package can contain Sever/Gameserver/script beside loginprobe.exe.
+// The live server is the candidate that also owns the runtime setting tree.
+func isOperationalGameServerDirectory(directory string) bool {
+	info, err := os.Stat(directory)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	settingInfo, err := os.Stat(filepath.Join(directory, "setting"))
+	return err == nil && settingInfo.IsDir()
 }
 
 func gameServerDirectories() []string {
@@ -75,6 +97,20 @@ func gameServerDirectories() []string {
 
 	result := make([]string, 0, 12)
 	seen := make(map[string]struct{})
+	appendCandidate := func(candidate string) {
+		candidate = filepath.Clean(candidate)
+		key := strings.ToLower(candidate)
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		result = append(result, candidate)
+	}
+	if configured := strings.TrimSpace(os.Getenv("BOT_GAMESERVER_DIR")); configured != "" {
+		if absolute, err := filepath.Abs(configured); err == nil {
+			appendCandidate(absolute)
+		}
+	}
 	for _, start := range starts {
 		current, err := filepath.Abs(start)
 		if err != nil {
@@ -82,11 +118,7 @@ func gameServerDirectories() []string {
 		}
 		for depth := 0; depth < 8; depth++ {
 			candidate := filepath.Clean(filepath.Join(current, "Sever", "Gameserver"))
-			key := strings.ToLower(candidate)
-			if _, exists := seen[key]; !exists {
-				seen[key] = struct{}{}
-				result = append(result, candidate)
-			}
+			appendCandidate(candidate)
 			parent := filepath.Dir(current)
 			if parent == current {
 				break

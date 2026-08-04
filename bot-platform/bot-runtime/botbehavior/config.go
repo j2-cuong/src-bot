@@ -11,7 +11,11 @@
 //  3. Một chặng một lệnh, không gửi lặp theo chu kỳ.
 package botbehavior
 
-import "time"
+import (
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/mapdata"
+)
 
 // Config gom mọi tham số điều chỉnh hành vi. Tất cả đều sửa được ở một chỗ,
 // không rải hằng số trong thân hàm, để siết tải về gần 0 mà không phải sửa code.
@@ -66,6 +70,12 @@ type Config struct {
 	// SpreadReadyTimeout là thời gian chờ biết vị trí của chính mình trước khi bỏ
 	// qua bước tản.
 	SpreadReadyTimeout time.Duration
+
+	// HangoutSpacing là khoảng cách MPS giữa hai bot cạnh nhau khi tụ tập quanh
+	// một NPC tiệm/dịch vụ trong thành thị lúc đi lang thang (xem hangout.go).
+	// Dùng chung đội hình lục giác với SpreadSpacing (hexOffset), tách hằng số
+	// riêng vì khoảng sân trước một NPC hẹp hơn hẳn khoảng tản lúc mới hồi sinh.
+	HangoutSpacing float64
 
 	// EnableMount bật việc lên ngựa khi di chuyển.
 	EnableMount bool
@@ -192,6 +202,33 @@ type Config struct {
 	// AutoEquipTimeout là thời gian chờ server trả kết quả một lệnh mặc.
 	AutoEquipTimeout time.Duration
 
+	// EnableOrganization bật phần tự lập tộc và bang hội.
+	//
+	// Mặc định TẮT. Nó gửi những lệnh KHÔNG quay lại được (tạo tộc, tạo bang,
+	// bổ nhiệm chức vụ) và tiêu tiền thật của nhân vật, nên phải là một quyết
+	// định có ý thức chứ không phải hành vi mặc định.
+	EnableOrganization bool
+	// EnableOrganizationCashGrant cho phép xin GameServer cấp bạc để lập tộc/bang.
+	EnableOrganizationCashGrant bool
+	// OrganizationCashInterval là giãn cách tối thiểu giữa hai lần xin bạc.
+	OrganizationCashInterval time.Duration
+	// OrganizationMapID / OrganizationMapName là map tập kết: Dương Châu Phủ.
+	// Tên dùng để chọn đúng dòng trong hộp thoại Xa Phu.
+	OrganizationMapID   int32
+	OrganizationMapName string
+	// OrganizationDriverTemplateID là id bản mẫu NPC Xa Phu.
+	OrganizationDriverTemplateID uint16
+	// OrganizationDriverSpots contains static spawn points keyed by map template
+	// id. Runtime loads these from Gameserver setting; defaults cover deployments
+	// where the source setting tree is unavailable.
+	OrganizationDriverSpots map[int32][]mapdata.Point
+	// OrganizationEnvoyX/Y là toạ độ MPS của NPC Đặc sứ Võ Lâm Minh Chủ.
+	OrganizationEnvoyX int32
+	OrganizationEnvoyY int32
+	// OrganizationTravelStepTimeout là thời gian chờ tối đa cho một bước của
+	// chuyến đi: hộp thoại Xa Phu hiện ra, hoặc server đổi map.
+	OrganizationTravelStepTimeout time.Duration
+
 	// EnableItemGrant cho phép xin GameServer cấp Càn Khôn Phù khi túi hết.
 	// Yêu cầu đi qua file trong bot-control, không qua giao thức game, nên
 	// người chơi thật không kích hoạt được.
@@ -227,6 +264,7 @@ func DefaultConfig() Config {
 		EnableSpread:       true,
 		SpreadSpacing:      150,
 		SpreadReadyTimeout: 20 * time.Second,
+		HangoutSpacing:     60,
 
 		EnableMount: true,
 		MountWait:   time.Second,
@@ -273,5 +311,17 @@ func DefaultConfig() Config {
 		GrantCount:      5,
 		GrantCooldown:   5 * time.Minute,
 		GrantWait:       30 * time.Second,
+
+		// Tắt sẵn: xem chú thích ở EnableOrganization.
+		EnableOrganization:            false,
+		EnableOrganizationCashGrant:   true,
+		OrganizationCashInterval:      30 * time.Second,
+		OrganizationMapID:             26,
+		OrganizationMapName:           "Dương Châu Phủ",
+		OrganizationDriverTemplateID:  2597,
+		OrganizationDriverSpots:       fallbackOrganizationDriverSpots,
+		OrganizationEnvoyX:            50368,
+		OrganizationEnvoyY:            107968,
+		OrganizationTravelStepTimeout: 12 * time.Second,
 	}
 }

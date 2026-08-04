@@ -34,6 +34,16 @@ type Entity struct {
 	ID       uint32
 	PlayerID uint32
 	Position Position
+	// TemplateID là wTemplateId trong KNPC_SYNC — id BẢN MẪU của NPC, tra được
+	// trong $GS\setting\map\map_info\<map>\info.txt. Đây là cách duy nhất nhận ra
+	// một NPC cụ thể (Xa Phu 2597, Đặc sứ 2606) mà không hard-code dwID, vì dwID
+	// được cấp lại mỗi lần server dựng lại thế giới.
+	//
+	// Chỉ gói 78 mang trường này; gói đồng bộ rút gọn không có, nên giá trị được
+	// GIỮ LẠI qua các lần cập nhật vị trí.
+	TemplateID uint16
+	// Kind là byKind: 1 là người chơi, các giá trị khác là NPC.
+	Kind uint8
 	// DeltaX/DeltaY là vector tới đích của đối tượng. Cả hai bằng 0 nghĩa là
 	// đối tượng đang đứng yên — đây là cách bot biết mình đã đi tới nơi.
 	DeltaX int16
@@ -204,6 +214,8 @@ func (w *World) applyNpcSync(payload []byte) {
 	entity.ID = id
 	entity.PlayerID = playerID
 	entity.Position = position
+	entity.TemplateID = gsprotocol.U16(payload, 9)
+	entity.Kind = kind
 	w.entities[id] = entity
 	w.fullSynced[id] = struct{}{}
 	if playerID != 0 {
@@ -411,6 +423,32 @@ func (w *World) SelfJumps() uint64 {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	return w.selfJumps
+}
+
+// NearestByTemplate tìm NPC sống gần một điểm nhất theo id bản mẫu.
+//
+// Không hard-code dwID của NPC: id đó được cấp lại mỗi lần server dựng thế giới,
+// và một map có thể có nhiều bản sao cùng bản mẫu (Phượng Tường có 4 Xa Phu).
+// Kết quả thứ hai là false khi chưa nhìn thấy NPC nào thuộc bản mẫu đó.
+func (w *World) NearestByTemplate(templateID uint16, from Position) (Entity, bool) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	var best Entity
+	var bestDistance float64
+	found := false
+	for _, entity := range w.entities {
+		if entity.TemplateID != templateID || entity.ID == w.selfID {
+			continue
+		}
+		deltaX := float64(entity.Position.X - from.X)
+		deltaY := float64(entity.Position.Y - from.Y)
+		distance := deltaX*deltaX + deltaY*deltaY
+		if !found || distance < bestDistance {
+			best, bestDistance, found = entity, distance, true
+		}
+	}
+	return best, found
 }
 
 // EntityCount trả về số đối tượng đang trong tầm nhìn, dùng cho log chẩn đoán.

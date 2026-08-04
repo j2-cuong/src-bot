@@ -17,36 +17,63 @@ import (
 	"kiemthe/bot-platform/bot-runtime/botlog"
 )
 
+// loadLocalEnvironment nạp file cấu hình nằm cạnh executable.
+//
+// Điều kiện nhận là TIỀN TỐ `BOT_`, không phải danh sách liệt kê tay. Mục đích
+// của bộ lọc là chặn file này đụng tới biến môi trường của hệ thống (PATH, TEMP)
+// — tiền tố làm đúng việc đó mà không thể lạc hậu so với cấu hình.
+//
+// Trước đây chỗ này là một danh sách trắng viết tay, và nó thiếu TOÀN BỘ nhóm
+// `BOT_ORG*` cùng `BOT_ONBOARD*`, `BOT_SPREAD*`, `BOT_AUTO_EQUIP`. Hậu quả: làm
+// đúng từng chữ theo tài liệu vẫn không bật được phần tổ chức, và không có dấu
+// hiệu nào báo là dòng cấu hình đã bị bỏ. Một danh sách phải sửa mỗi lần thêm
+// tham số là một danh sách sẽ quên.
 func loadLocalEnvironment() {
 	executable, err := os.Executable()
 	if err != nil {
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(filepath.Dir(executable), "loginprobe.env"))
+	path := filepath.Join(filepath.Dir(executable), "loginprobe.env")
+	data, err := os.ReadFile(path)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "ENV_FILE_SKIP path=%q reason=%q\n", path, "không đọc được, dùng biến môi trường của tiến trình")
 		return
 	}
-	allowed := map[string]struct{}{
-		"BOT_DB_HOST": {}, "BOT_DB_PORT": {}, "BOT_DB_USER": {}, "BOT_DB_PASSWORD": {}, "BOT_DB_NAME": {},
-		"BOT_BISHOP_PORT": {}, "BOT_HANDSHAKE_ONLY": {}, "BOT_GAME_PROTOCOL_VERSION": {}, "BOT_NATIVE_PLACE": {},
-		"BOT_MAPDATA_PATH": {}, "BOT_MAP_CACHE": {}, "BOT_VERBOSE_LOG": {},
-		"BOT_TEAM_AUTO_ACCEPT": {}, "BOT_TEAM_WHITELIST": {},
-		"BOT_MOVEMENT": {}, "BOT_MOUNT": {}, "BOT_FOLLOW_LEADER": {},
-		"BOT_FOLLOW_DISTANCE": {}, "BOT_FOLLOW_SPACING": {}, "BOT_FOLLOW_REPATH": {},
-		"BOT_FOLLOW_RECHECK_SECONDS": {}, "BOT_TELEPORT_COOLDOWN_SECONDS": {},
-		"BOT_TELEPORT_ITEM": {}, "BOT_ITEM_GRANT": {}, "BOT_GRANT_COUNT": {},
-		"BOT_MAX_NEW_REGIONS_PER_MINUTE": {}, "BOT_IDLE_MIN_SECONDS": {}, "BOT_IDLE_MAX_SECONDS": {},
-	}
+	applied := make([]string, 0, 32)
+	skipped := make([]string, 0, 4)
 	for _, line := range strings.Split(string(data), "\n") {
-		key, value, found := strings.Cut(strings.TrimSpace(line), "=")
-		if _, ok := allowed[key]; !found || !ok || os.Getenv(key) != "" {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, found := strings.Cut(line, "=")
+		key = strings.TrimSpace(key)
+		if !found {
+			continue
+		}
+		if !strings.HasPrefix(key, "BOT_") {
+			skipped = append(skipped, key)
+			continue
+		}
+		// Biến đặt sẵn ở tiến trình thắng file: đó là đường tạm thời đổi một tham số
+		// cho đúng một lần chạy mà không phải sửa file.
+		if os.Getenv(key) != "" {
 			continue
 		}
 		_ = os.Setenv(key, strings.TrimSpace(value))
+		applied = append(applied, key)
+	}
+	// Chỉ in TÊN khoá, không bao giờ in giá trị: file này chứa mật khẩu cơ sở dữ
+	// liệu. Có dòng này thì lần sau nhìn log là biết ngay tham số nào đã vào.
+	fmt.Printf("ENV_FILE_OK path=%q applied=%d keys=%s\n", path, len(applied), strings.Join(applied, ","))
+	if len(skipped) > 0 {
+		fmt.Fprintf(os.Stderr, "ENV_FILE_IGNORED keys=%s reason=%q\n",
+			strings.Join(skipped, ","), "chỉ nhận khoá bắt đầu bằng BOT_")
 	}
 }
 
 func main() {
+	installConsoleFilter()
 	loadLocalEnvironment()
 	if err := runApplication(); err != nil {
 		fmt.Fprintf(os.Stderr, "STARTUP_ERROR error=%q\n", clean(err))
@@ -54,8 +81,16 @@ func main() {
 	}
 }
 
-func runAccount(record accounts.Account, port int, gameVersion int32, nativePlace uint16) {
-	runBot(record, port, gameVersion, nativePlace)
+type accountRunResult struct {
+	Permanent bool
+	LoggedIn  bool
+	Duration  time.Duration
+	Reason    string
+}
+
+func runAccount(record accounts.Account, port int, gameVersion int32, nativePlace uint16,
+	onLoggedIn func()) accountRunResult {
+	return runBot(record, port, gameVersion, nativePlace, onLoggedIn)
 }
 
 func runHandshake(port int) {
@@ -77,11 +112,18 @@ func runHandshake(port int) {
 	fmt.Println("HANDSHAKE_OK service=bishop")
 }
 
-func runBot(record accounts.Account, port int, gameVersion int32, nativePlace uint16) {
+func runBot(record accounts.Account, port int, gameVersion int32, nativePlace uint16,
+	onLoggedIn func()) (result accountRunResult) {
+	started := time.Now()
+	result.Reason = "connection_ended"
+	defer func() { result.Duration = time.Since(started) }()
+
 	account, password := record.Username, record.Password
 	packet, err := bishop.BuildOldLoginPacket(account, password, gameVersion, 3)
 	if err != nil {
 		logBishopLoginError(account, "packet", err)
+		result.Permanent = true
+		result.Reason = "login_packet_invalid"
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -119,14 +161,20 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 		}
 		switch response[0] {
 		case bishop.LoginProtocol:
-			result, err := bishop.ParseLoginResponse(response)
+			loginResult, err := bishop.ParseLoginResponse(response)
 			if err != nil {
 				logBishopLoginError(account, "response", err)
 				return
 			}
 			loginResponseReceived = true
-			if result != 1 {
-				logBishopLoginError(account, "result", fmt.Errorf("result=%d", result))
+			if loginResult != 1 {
+				logBishopLoginError(account, "result", fmt.Errorf("result=%d", loginResult))
+				resultPermanent := bishopLoginFailurePermanent(loginResult)
+				if resultPermanent {
+					// Account/password and policy failures cannot recover by reconnecting.
+					result.Permanent = true
+				}
+				result.Reason = fmt.Sprintf("bishop_result_%d", loginResult)
 				return
 			}
 			fmt.Printf("BISHOP_LOGIN_OK account=%s\n", account)
@@ -160,11 +208,15 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 	if len(roles) == 0 {
 		if record.RoleName == "" {
 			logRoleCreateError(account, "", "config", errors.New("BOT_ROLE_NAME is required when the account file has no matching row"))
+			result.Permanent = true
+			result.Reason = "role_name_missing"
 			return
 		}
 		createRequest, err := bishop.BuildCreateRolePacket(record.RoleName, record.Gender, nativePlace)
 		if err != nil {
 			logRoleCreateError(account, record.RoleName, "build", err)
+			result.Permanent = true
+			result.Reason = "role_create_packet_invalid"
 			return
 		}
 		_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
@@ -181,6 +233,8 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 		}
 		if !createResult.Succeeded {
 			logRoleCreateRejected(account, record.RoleName, createResult.FailReason)
+			result.Permanent = createRoleFailurePermanent(createResult.FailReason)
+			result.Reason = "role_create_" + strings.ToLower(bishop.RoleCreateFailureName(createResult.FailReason))
 			return
 		}
 		roleName = createResult.RoleName
@@ -198,13 +252,19 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 			}
 		}
 		if roleName == "" {
-			logLoginError(account, record.RoleName, "role_select", errors.New("configured role is not present on the account"))
+			logLoginError(account, record.RoleName, "role_select",
+				fmt.Errorf("configured role is not present on the account; existing_roles=%s",
+					strings.Join(roles, ",")))
+			result.Permanent = true
+			result.Reason = "configured_role_missing"
 			return
 		}
 	}
 	request, err := bishop.BuildRoleSelectPacket(roleName, password)
 	if err != nil {
 		logRoleSelectError(account, roleName, "build", err)
+		result.Permanent = true
+		result.Reason = "role_select_packet_invalid"
 		return
 	}
 	_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
@@ -242,7 +302,8 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 	handoffCount := 0
 	for {
 		exchange, connectedHost, loggedIn, sessionErr := runGameServerTarget(
-			record, roleName, target, gameVersion, currentRoleCreated)
+			record, roleName, target, gameVersion, currentRoleCreated, onLoggedIn)
+		result.LoggedIn = result.LoggedIn || loggedIn
 		if sessionErr != nil {
 			if handoffCount > 0 {
 				fmt.Fprintf(os.Stderr,
@@ -328,7 +389,7 @@ func buildLogicLogin(guid [16]byte, gameVersion int32) []byte {
 }
 
 func runGameServerTarget(record accounts.Account, roleName string, target gameServerTarget,
-	gameVersion int32, roleCreated bool) (*gameServerExchange, string, bool, error) {
+	gameVersion int32, roleCreated bool, onLoggedIn func()) (*gameServerExchange, string, bool, error) {
 
 	gsConn, gsSecure, connectedHost, err := connectGameServer(target)
 	if err != nil {
@@ -347,7 +408,8 @@ func runGameServerTarget(record accounts.Account, roleName string, target gameSe
 	_ = gsConn.SetWriteDeadline(time.Time{})
 	session := newGameSession(record.Username, roleName, gsConn, gsSecure, runtimeProtocolTable,
 		runtimeRouter, runtimeGranter, behaviorForAccount(record),
-		botlog.New(record.Username, roleName, runtimeVerboseLog), roleCreated)
+		botlog.New(record.Username, roleName, runtimeVerboseLog), roleCreated,
+		organizationHooks(), onLoggedIn)
 	err = session.run()
 	if err == nil {
 		return nil, connectedHost, session.loggedIn(), nil
@@ -402,6 +464,19 @@ func receiveCreateRoleResult(secure *securityStream) (bishop.CreateRoleResult, e
 		}
 		return bishop.ParseCreateRoleResponse(payload)
 	}
+}
+
+func bishopLoginFailurePermanent(result uint32) bool {
+	switch result {
+	case 2, 5, 6, 14, 15, 20, 21:
+		return false
+	default:
+		return true
+	}
+}
+
+func createRoleFailurePermanent(reason byte) bool {
+	return reason != bishop.CreateRoleFailureNone && reason != bishop.CreateRoleFailureUnknown
 }
 
 // loginGameCodeValue tính giá trị trả lời cho thử thách game code của server.

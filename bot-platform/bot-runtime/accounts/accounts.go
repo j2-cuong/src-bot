@@ -89,7 +89,7 @@ func Parse(reader io.Reader) ([]Account, error) {
 				return nil, fmt.Errorf("line %d: expected 9 columns, got %d", lineNumber, len(columns))
 			}
 			columnsLayout = accountColumns{
-				sequence: -1, team: -1, tong: -1, kin: -1, kinLeader: -1,
+				sequence: -1, team: -1, tong: -1, kin: -1, kinLeader: -1, kinAssistant: -1,
 				username: 5, password: 6, role: 7, gender: 8, faction: -1, route: -1,
 			}
 			hasLayout = true
@@ -136,6 +136,11 @@ func Parse(reader io.Reader) ([]Account, error) {
 			account.KinName = columns[columnsLayout.kin]
 			account.KinLeaderName = leaderName
 			account.KinLeaderOffice = leaderOffice
+			// Tộc phó là cột tuỳ chọn: bảng chưa có nó vẫn nạp bình thường, bot
+			// chỉ bỏ qua bước bổ nhiệm.
+			if columnsLayout.kinAssistant >= 0 && columnsLayout.kinAssistant < len(columns) {
+				account.KinAssistantName = strings.TrimSpace(columns[columnsLayout.kinAssistant])
+			}
 		}
 		// Môn phái và hệ phái là cột TUỲ CHỌN: bảng cũ không có chúng vẫn nạp
 		// được, chỉ là bot bỏ qua phần khởi tạo nhân vật.
@@ -182,22 +187,24 @@ func Parse(reader io.Reader) ([]Account, error) {
 // accountColumns holds the column index of every recognised field. Optional
 // fields keep -1 when the header does not declare them.
 type accountColumns struct {
-	sequence  int
-	team      int
-	tong      int
-	kin       int
-	kinLeader int
-	username  int
-	password  int
-	role      int
-	gender    int
-	faction   int
-	route     int
+	sequence     int
+	team         int
+	tong         int
+	kin          int
+	kinLeader    int
+	kinAssistant int
+	username     int
+	password     int
+	role         int
+	gender       int
+	faction      int
+	route        int
 }
 
 func (columns accountColumns) fits(columnCount int) bool {
 	indexes := []int{
 		columns.sequence, columns.team, columns.tong, columns.kin, columns.kinLeader,
+		columns.kinAssistant,
 		columns.username, columns.password, columns.role, columns.gender,
 		columns.faction, columns.route,
 	}
@@ -216,7 +223,7 @@ func (columns accountColumns) hasOrganizationColumns() bool {
 
 func detectAccountColumns(columns []string) (accountColumns, bool, error) {
 	detected := accountColumns{
-		sequence: -1, team: -1, tong: -1, kin: -1, kinLeader: -1,
+		sequence: -1, team: -1, tong: -1, kin: -1, kinLeader: -1, kinAssistant: -1,
 		username: -1, password: -1, role: -1, gender: -1, faction: -1, route: -1,
 	}
 	isHeader := false
@@ -232,6 +239,8 @@ func detectAccountColumns(columns []string) (accountColumns, bool, error) {
 			detected.kin = index
 		case "kin_leader":
 			detected.kinLeader = index
+		case "kin_assistant":
+			detected.kinAssistant = index
 		case "username":
 			detected.username = index
 			isHeader = true
@@ -272,6 +281,8 @@ func canonicalColumnName(value string) string {
 		return "kin"
 	case "toc truong", "t\u1ed9c tr\u01b0\u1edfng", "kin leader", "clan leader":
 		return "kin_leader"
+	case "toc pho", "t\u1ed9c ph\u00f3", "kin assistant", "clan assistant":
+		return "kin_assistant"
 	case "username":
 		return "username"
 	case "password":
@@ -322,8 +333,8 @@ func Validate(account Account) error {
 	if err := ValidateCredentials(account.Username, account.Password); err != nil {
 		return err
 	}
-	if len(account.RoleName) < 1 || len(account.RoleName) > 31 || strings.IndexByte(account.RoleName, 0) >= 0 {
-		return fmt.Errorf("role name for account %q must be 1..31 bytes", account.Username)
+	if len(account.RoleName) < 6 || len(account.RoleName) > 31 || strings.IndexByte(account.RoleName, 0) >= 0 {
+		return fmt.Errorf("role name for account %q must be 6..31 bytes", account.Username)
 	}
 	// Tên nhân vật trong game không chứa chữ số. Chặn ở đây để một dòng gõ nhầm
 	// không đi tới tận Bishop rồi bị từ chối lúc tạo nhân vật.

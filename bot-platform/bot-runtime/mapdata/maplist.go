@@ -247,8 +247,9 @@ func LoadTraps(settingRoot, infoFile string) ([]TrapPoint, error) {
 // NpcSpot là vị trí một NPC đứng, lấy từ info.txt của map. NPC không bao giờ
 // được đặt trong vật cản nên đây là điểm đi được đã xác nhận sẵn.
 type NpcSpot struct {
-	Name     string
-	Position Point
+	Name       string
+	TemplateID uint16
+	Position   Point
 }
 
 // LoadNpcSpots đọc info.txt của một map và trả về mọi NPC có toạ độ hợp lệ.
@@ -259,7 +260,7 @@ func LoadNpcSpots(path string) ([]NpcSpot, error) {
 	}
 	defer file.Close()
 
-	const columnName, columnX, columnY = 0, 14, 15
+	const columnName, columnTemplateID, columnX, columnY = 0, 2, 14, 15
 	result := make([]NpcSpot, 0, 128)
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
@@ -271,17 +272,62 @@ func LoadNpcSpots(path string) ([]NpcSpot, error) {
 		if len(columns) <= columnY {
 			continue
 		}
+		templateID, errTemplate := strconv.Atoi(strings.TrimSpace(columns[columnTemplateID]))
 		x, errX := strconv.Atoi(strings.TrimSpace(columns[columnX]))
 		y, errY := strconv.Atoi(strings.TrimSpace(columns[columnY]))
-		if errX != nil || errY != nil || x <= 0 || y <= 0 {
+		if errTemplate != nil || templateID <= 0 || templateID > 0xffff || errX != nil || errY != nil || x <= 0 || y <= 0 {
 			continue
 		}
 		result = append(result, NpcSpot{
-			Name:     strings.TrimSpace(columns[columnName]),
-			Position: Point{X: int32(x), Y: int32(y)},
+			Name:       strings.TrimSpace(columns[columnName]),
+			TemplateID: uint16(templateID),
+			Position:   Point{X: int32(x), Y: int32(y)},
 		})
 	}
 	return result, scanner.Err()
+}
+
+// LoadNpcTemplateSpots reads every map with an info file and indexes all spawn
+// points for one NPC template by map template id. Characters can reconnect in
+// task and event maps, so restricting this to city/village maps can strand them.
+func LoadNpcTemplateSpots(settingRoot string, templateID uint16) (map[int32][]Point, error) {
+	maps, err := LoadMapList(MapListPath(settingRoot))
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[int32][]Point)
+	spotsByInfoFile := make(map[string][]NpcSpot)
+	missingInfoFiles := make(map[string]bool)
+	for _, info := range maps {
+		if info.InfoFile == "" {
+			continue
+		}
+		if missingInfoFiles[info.InfoFile] {
+			continue
+		}
+		spots, loaded := spotsByInfoFile[info.InfoFile]
+		if !loaded {
+			spots, err = LoadNpcSpots(NpcInfoPath(settingRoot, info.InfoFile))
+			if err != nil {
+				if os.IsNotExist(err) {
+					missingInfoFiles[info.InfoFile] = true
+					continue
+				}
+				return nil, fmt.Errorf("load NPC spots for map %d: %w", info.TemplateID, err)
+			}
+			spotsByInfoFile[info.InfoFile] = spots
+		}
+		for _, spot := range spots {
+			if spot.TemplateID == templateID {
+				mapID := int32(info.TemplateID)
+				result[mapID] = append(result[mapID], spot.Position)
+			}
+		}
+	}
+	if len(result) == 0 {
+		return nil, fmt.Errorf("NPC template %d has no spawn in %s", templateID, settingRoot)
+	}
+	return result, nil
 }
 
 // NpcInfoPath dựng đường dẫn tới info.txt của một map trong thư mục setting.

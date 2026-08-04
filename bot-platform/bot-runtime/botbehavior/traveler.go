@@ -1,0 +1,315 @@
+package botbehavior
+
+import (
+	"math"
+	"strings"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/botlog"
+	"kiemthe/bot-platform/bot-runtime/gsdialog"
+	"kiemthe/bot-platform/bot-runtime/gsitem"
+	"kiemthe/bot-platform/bot-runtime/gsworld"
+	"kiemthe/bot-platform/bot-runtime/mapdata"
+)
+
+// travelPhase là bước hiện tại của chuyến đi Dương Châu.
+type travelPhase int
+
+const (
+	travelIdle       travelPhase = iota
+	travelToDriver               // đi tới chỗ Xa Phu
+	travelOpenDriver             // đã gửi gói mở hộp thoại, chờ hộp thoại
+	travelWaitMap                // đã chọn Dương Châu, chờ server đổi map
+	travelToEnvoy                // đã ở map đích, đi tới chỗ NPC Đặc sứ
+	travelArrived                // đã đứng đúng chỗ
+)
+
+func (phase travelPhase) name() string {
+	switch phase {
+	case travelToDriver:
+		return "to_driver"
+	case travelOpenDriver:
+		return "open_driver"
+	case travelWaitMap:
+		return "wait_map"
+	case travelToEnvoy:
+		return "to_envoy"
+	case travelArrived:
+		return "arrived"
+	}
+	return "idle"
+}
+
+// Traveler đưa một bot tới đứng cạnh NPC Đặc sứ Võ Lâm Minh Chủ ở Dương Châu.
+//
+// Chỉ NGƯỜI CHỦ TRÌ nghi thức cần nó. Những người còn lại đang ở cùng tổ đội
+// nên phần bám theo đội trưởng sẵn có sẽ tự xin Càn Khôn Phù rồi kéo họ tới —
+// một anchor tự đi, cả đội theo sau, ít hộp thoại chồng nhau hơn hẳn so với
+// việc bốn bot cùng bấm Xa Phu.
+type Traveler struct {
+	config Config
+	log    *botlog.Logger
+	send   Sender
+	world  *gsworld.World
+	mover  *Mover
+
+	phase      travelPhase
+	phaseSince time.Time
+	driverID   uint32
+	attempts   int
+	// Missing driver syncs used to produce one line per behavior tick. Keep the
+	// diagnostic useful without flooding the console while the bot walks there.
+	lastDriverMissingLog time.Time
+	// slot quyết định chỗ đứng riêng quanh NPC để nhiều bot không chồng hình.
+	slot int
+}
+
+// NewTraveler tạo bộ điều khiển chuyến đi.
+func NewTraveler(config Config, log *botlog.Logger, send Sender, world *gsworld.World, mover *Mover) *Traveler {
+	return &Traveler{config: config, log: log, send: send, world: world, mover: mover, slot: config.SpreadSlot}
+}
+
+// Arrived cho biết bot đã đứng đúng chỗ tập kết chưa.
+func (t *Traveler) Arrived() bool { return t.phase == travelArrived }
+
+// Phase trả về tên bước hiện tại, dùng cho log.
+func (t *Traveler) Phase() string { return t.phase.name() }
+
+// Reset đưa chuyến đi về trạng thái chưa bắt đầu.
+func (t *Traveler) Reset(now time.Time, reason string) {
+	if t.phase == travelIdle {
+		return
+	}
+	t.log.Debug("ORG_TRAVEL_RESET", "from", t.phase.name(), "reason", reason)
+	t.phase = travelIdle
+	t.phaseSince = now
+	t.driverID = 0
+	t.attempts = 0
+	t.lastDriverMissingLog = time.Time{}
+}
+
+// Tick chạy một nhịp của chuyến đi. Trả về true khi Traveler đang giữ quyền
+// điều khiển di chuyển.
+func (t *Traveler) Tick(now time.Time) bool {
+	self, known := t.world.Self()
+	if !known {
+		return true // giữ quyền, chờ biết mình đang ở đâu
+	}
+	selfPoint := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+
+	// Đã ở map đích rồi thì mọi bước liên quan tới Xa Phu đều thừa. Kiểm điều này
+	// TRƯỚC mọi bước khác để một cú dịch chuyển bằng Càn Khôn Phù cũng được nhận ra.
+	if t.world.MapTemplateID() == t.config.OrganizationMapID {
+		return t.tickAtDestination(now, selfPoint)
+	}
+
+	switch t.phase {
+	case travelWaitMap:
+		if now.Sub(t.phaseSince) <= t.config.OrganizationTravelStepTimeout {
+			return true
+		}
+		t.log.Event("ORG_TRAVEL_MAP_TIMEOUT", "map_id", t.world.MapTemplateID())
+		t.setPhase(now, travelIdle, "map_timeout")
+		return true
+
+	case travelOpenDriver:
+		if now.Sub(t.phaseSince) <= t.config.OrganizationTravelStepTimeout {
+			return true
+		}
+		t.attempts++
+		t.log.Event("ORG_TRAVEL_DIALOG_TIMEOUT", "attempts", t.attempts, "driver_id", t.driverID)
+		t.setPhase(now, travelIdle, "dialog_timeout")
+		return true
+	}
+
+	// Tìm Xa Phu gần nhất trong tầm nhìn. NPC là đối tượng tĩnh nên chỉ cần một
+	// lần đồng bộ đầy đủ là biết; không hard-code dwID vì id đó đổi mỗi lần
+	// server dựng lại thế giới.
+	driver, found := t.world.NearestByTemplate(t.config.OrganizationDriverTemplateID, self.Position)
+	if !found {
+		t.seekDriver(now, selfPoint)
+		return true
+	}
+	t.lastDriverMissingLog = time.Time{}
+
+	driverPoint := mapdata.Point{X: driver.Position.X, Y: driver.Position.Y}
+	distance := mapdata.Distance(selfPoint, driverPoint)
+	if distance > gsdialog.InteractRadius {
+		if !t.mover.Busy() {
+			t.setPhase(now, travelToDriver, "walk_to_driver")
+			t.mover.GoTo(now, driverPoint, true)
+		}
+		return true
+	}
+	if t.mover.Busy() {
+		// Hộp thoại NPC không mở được khi nhân vật còn đang chạy dở một chặng.
+		t.mover.Stop(now, "at_driver")
+	}
+	if err := t.send.Send(gsdialog.BuildOpen(driver.ID)); err != nil {
+		t.log.Error("ORG_TRAVEL_OPEN_FAIL", "driver_id", driver.ID, "error", err)
+		return true
+	}
+	t.driverID = driver.ID
+	t.setPhase(now, travelOpenDriver, "dialog_sent")
+	t.log.Event("ORG_TRAVEL_DRIVER_OPENED",
+		"driver_id", driver.ID, "template", driver.TemplateID, "distance", int(distance))
+	return true
+}
+
+// seekDriver walks to a static Xa Phu spawn from the server's map_info data.
+// The NPC's runtime id is still resolved from world sync before interaction;
+// the static point only gets the bot close enough for that sync to arrive.
+func (t *Traveler) seekDriver(now time.Time, selfPoint mapdata.Point) {
+	mapID := t.world.MapTemplateID()
+	target, known := nearestOrganizationDriverSpot(
+		t.config.OrganizationDriverSpots, mapID, t.config.OrganizationDriverTemplateID, selfPoint)
+	if !known {
+		t.logDriverMissing(now, mapID, mapdata.Point{}, false)
+		t.mover.Wander(now)
+		return
+	}
+
+	if mapdata.Distance(selfPoint, target) <= t.config.ArriveRadius {
+		if t.mover.Busy() {
+			t.mover.Stop(now, "at_driver_spawn")
+		}
+		t.logDriverMissing(now, mapID, target, true)
+		return
+	}
+	if t.mover.Busy() {
+		return
+	}
+	if t.mover.GoTo(now, target, true) {
+		t.setPhase(now, travelToDriver, "seek_driver_spawn")
+		t.log.Debug("ORG_TRAVEL_DRIVER_SEEK",
+			"template", t.config.OrganizationDriverTemplateID,
+			"map_id", mapID,
+			"x", target.X,
+			"y", target.Y)
+		return
+	}
+
+	// No route was available. Wait instead of falling back to random movement;
+	// another full NPC sync may still resolve the runtime id.
+	t.logDriverMissing(now, mapID, target, true)
+}
+
+func (t *Traveler) logDriverMissing(now time.Time, mapID int32, target mapdata.Point, hasTarget bool) {
+	const interval = 30 * time.Second
+	if !t.lastDriverMissingLog.IsZero() && now.Sub(t.lastDriverMissingLog) < interval {
+		return
+	}
+	t.lastDriverMissingLog = now
+	if hasTarget {
+		t.log.Debug("ORG_TRAVEL_DRIVER_NOT_VISIBLE",
+			"template", t.config.OrganizationDriverTemplateID,
+			"map_id", mapID,
+			"waiting_at_x", target.X,
+			"waiting_at_y", target.Y)
+		return
+	}
+	t.log.Debug("ORG_TRAVEL_DRIVER_NOT_VISIBLE",
+		"template", t.config.OrganizationDriverTemplateID,
+		"map_id", mapID,
+		"reason", "no_static_spawn")
+}
+
+// tickAtDestination xử lý phần sau khi đã ở Dương Châu.
+func (t *Traveler) tickAtDestination(now time.Time, selfPoint mapdata.Point) bool {
+	target := t.envoySlot()
+	distance := mapdata.Distance(selfPoint, target)
+	if distance <= t.config.ArriveRadius {
+		if t.mover.Busy() {
+			t.mover.Stop(now, "at_envoy")
+		}
+		if t.phase != travelArrived {
+			t.setPhase(now, travelArrived, "at_envoy")
+			t.log.Event("ORG_TRAVEL_ARRIVED",
+				"map_id", t.world.MapTemplateID(), "x", selfPoint.X, "y", selfPoint.Y)
+		}
+		return true
+	}
+	if t.phase != travelToEnvoy {
+		t.setPhase(now, travelToEnvoy, "walk_to_envoy")
+	}
+	if !t.mover.Busy() {
+		t.mover.GoTo(now, target, true)
+	}
+	return true
+}
+
+// envoySlot chia cho mỗi bot một chỗ đứng riêng trên vòng tròn quanh NPC.
+//
+// Dùng STT thay vì toạ độ ngẫu nhiên: STT liên tục và duy nhất nên hai bot không
+// bao giờ chọn trúng cùng một điểm, trong khi ngẫu nhiên trên một vòng tròn nhỏ
+// thì trùng chỗ là chuyện thường.
+func (t *Traveler) envoySlot() mapdata.Point {
+	center := mapdata.Point{X: t.config.OrganizationEnvoyX, Y: t.config.OrganizationEnvoyY}
+	if t.slot <= 0 {
+		return center
+	}
+	const slotsPerRing = 8
+	ring := (t.slot-1)/slotsPerRing + 1
+	index := (t.slot - 1) % slotsPerRing
+	radius := 96.0 + float64(ring-1)*32.0
+	angle := 2 * math.Pi * float64(index) / slotsPerRing
+	return mapdata.Point{
+		X: center.X + int32(radius*math.Cos(angle)),
+		Y: center.Y + int32(radius*math.Sin(angle)),
+	}
+}
+
+// HandleDialog trả lời hộp thoại của Xa Phu.
+//
+// Trả về true khi đã xử lý hộp thoại này. Chỉ nhận khi ĐANG chờ đúng nó: một
+// hộp thoại khác bị bấm nhầm còn tệ hơn là không bấm.
+func (t *Traveler) HandleDialog(script gsitem.UIScript, now time.Time) bool {
+	if t.phase != travelOpenDriver {
+		return false
+	}
+	if script.UIID != gsitem.UISelectDialog {
+		return false
+	}
+	// Chọn theo CHỮ chứ không theo chỉ số: chefu.lua dựng danh sách động và chèn
+	// thêm mục "Xa Phu chinh chiến" khi đang có chiến trường. matchDialogOption
+	// dùng chung với phần khởi tạo nhân vật, và nó từ chối khi có nhiều dòng
+	// khớp mập mờ thay vì đoán bừa.
+	index, found := matchDialogOption(script.Options, t.config.OrganizationMapName)
+	if !found {
+		t.log.Event("ORG_TRAVEL_DESTINATION_NOT_FOUND",
+			"want", t.config.OrganizationMapName,
+			"options", strings.Join(script.Options, "|"))
+		t.setPhase(now, travelIdle, "destination_missing")
+		return true
+	}
+	if err := t.send.Send(gsitem.BuildSelectUI(int32(index), 0, 0, 0)); err != nil {
+		t.log.Error("ORG_TRAVEL_SELECT_FAIL", "option", index, "error", err)
+		return true
+	}
+	t.setPhase(now, travelWaitMap, "destination_selected")
+	t.log.Event("ORG_TRAVEL_DESTINATION_SELECTED",
+		"option", index, "text", script.Options[index], "want", t.config.OrganizationMapName)
+	return true
+}
+
+// OnMapChanged xử lý thời điểm server vừa chuyển bot sang map khác.
+func (t *Traveler) OnMapChanged(now time.Time) {
+	if t.phase == travelWaitMap && t.world.MapTemplateID() == t.config.OrganizationMapID {
+		t.log.Event("ORG_TRAVEL_MAP_REACHED", "map_id", t.world.MapTemplateID())
+		t.setPhase(now, travelToEnvoy, "map_reached")
+		return
+	}
+	if t.phase != travelIdle && t.phase != travelArrived {
+		t.setPhase(now, travelIdle, "map_changed")
+	}
+}
+
+func (t *Traveler) setPhase(now time.Time, phase travelPhase, reason string) {
+	if t.phase == phase {
+		t.phaseSince = now
+		return
+	}
+	t.log.Debug("ORG_TRAVEL_PHASE", "from", t.phase.name(), "to", phase.name(), "reason", reason)
+	t.phase = phase
+	t.phaseSince = now
+}

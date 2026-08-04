@@ -47,7 +47,7 @@ function Restart-InX86PowerShell($BoundParameters) {
 
 Restart-InX86PowerShell $scriptBoundParameters
 
-$repoRoot = Split-Path -Parent $PSScriptRoot
+$repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\.."))
 $workspaceRoot = Split-Path -Parent $repoRoot
 if ([string]::IsNullOrWhiteSpace($ServerPak)) {
     $ServerPak = Join-Path $workspaceRoot "Sever\Gameserver\pak\map_publish_s.pak"
@@ -68,7 +68,7 @@ if ([string]::IsNullOrWhiteSpace($SelectionFile)) {
     $SelectionFile = Join-Path $repoRoot "map.txt"
 }
 if ([string]::IsNullOrWhiteSpace($OutputRoot)) {
-    $OutputRoot = Join-Path $PSScriptRoot "map-assets-extracted"
+    $OutputRoot = Join-Path $repoRoot "build\map-assets-extracted"
 }
 
 function Resolve-RequiredFile([string]$Path, [string]$Label) {

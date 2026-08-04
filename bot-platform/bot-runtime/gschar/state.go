@@ -29,9 +29,12 @@ const (
 	// KPlayerFaction::ChangeFactionRoute ($OLDSRC ...\kplayerfaction.cpp:90-94),
 	// tức là cả JoinFaction lẫn SelectRoute đều đi qua đây.
 	ProtocolFactionData uint8 = 124
-	// ProtocolSyncNpc là s2c_syncnpc: KNPC_SYNC, biến độ dài. Chỉ dùng để lấy
-	// CẤP ĐỘ, vì CURPLAYER_SYNC không có trường đó.
+	// ProtocolSyncNpc là s2c_syncnpc: KNPC_SYNC, biến độ dài. Dùng để lấy CẤP ĐỘ
+	// (CURPLAYER_SYNC không có trường đó) và PHE.
 	ProtocolSyncNpc uint8 = 78
+	// ProtocolSyncMoney là s2c_syncmoney: KPLAYER_MONEY_SYNC, 9 byte. Đây là gói
+	// DUY NHẤT báo tiền đổi sau khi đã vào game.
+	ProtocolSyncMoney uint8 = 100
 )
 
 // State là ảnh chụp trạng thái nhân vật tại một thời điểm.
@@ -45,8 +48,20 @@ type State struct {
 	Route byte
 	// Sex là 0 nam, 1 nữ.
 	Sex byte
-	// Camp là trận doanh, chỉ có trong gói s2c_playerfactiondata.
+	// Camp là trận doanh (1 Tống, 2 Kim, 3 trung lập). 0 nghĩa là chưa chọn phe,
+	// và server từ chối mọi thao tác lập tộc/lập bang khi camp bằng 0.
+	//
+	// Có HAI nguồn và cả hai đều cần: gói s2c_playerfactiondata chỉ được gửi khi
+	// ĐỔI môn phái/hệ phái, nên lúc mới đăng nhập nó không tới. KNPC_SYNC của
+	// chính bot mới là nguồn có mặt ngay từ đầu.
 	Camp byte
+	// Cash là bạc thường mang trên người. Lập tộc cần 500.000, lập bang cần
+	// 3.000.000, và server trừ tiền ở đúng trường này.
+	Cash uint32
+	// SaveMoney là bạc gửi ngân hàng; không tính vào điều kiện lập tộc/bang.
+	SaveMoney uint32
+	// HasCash là true khi đã đọc được số bạc ít nhất một lần.
+	HasCash bool
 	// SkillPoints là wRemainFightSkillPoint — số điểm kỹ năng chưa tiêu. Phải
 	// lớn hơn 0 mới chốt được hệ phái.
 	SkillPoints uint16
@@ -72,10 +87,46 @@ func (s State) RouteChosen() (chosen, known bool) {
 	return s.Route != 0, s.HasCurPlayer
 }
 
+// pendingNpcLimit chặn bản đồ chờ phình ra nếu vì lý do gì đó gói 68 không bao
+// giờ tới. Một region đông người vẫn chỉ vài chục thực thể, nên con số này rộng
+// gấp nhiều lần mức cần thiết mà vẫn có trần.
+const pendingNpcLimit = 1024
+
+// npcVitals là phần KNPC_SYNC mà package này quan tâm.
+type npcVitals struct {
+	level byte
+	camp  byte
+}
+
 // Tracker giữ trạng thái nhân vật. An toàn khi dùng từ nhiều goroutine.
 type Tracker struct {
 	mu    sync.RWMutex
 	state State
+
+	// pendingNpc giữ cấp độ và phe của những gói KNPC_SYNC tới TRƯỚC khi bot biết
+	// npc id của chính mình.
+	//
+	// Thứ tự của server cố định và ngược với thứ tự bot cần. KPlayer::SendSyncData_BaseInfo
+	// ($OLDSRC kplayer.cpp:1671) làm đúng ba việc theo thứ tự này:
+	//
+	//	1673  SubWorld[...].SendSyncData(m_nPlayerIndex)      // NPC xung quanh
+	//	1678  Npc[m_nIndex].SendSyncData(m_nNetConnectIdx)    // KNPC_SYNC của CHÍNH MÌNH
+	//	1685  SendSyncData_BaseInfo_PlayerAttr(...)           // s2c_synccurplayer
+	//
+	// Chú thích ngay trên dòng 1685 nói rõ thứ tự đó là bắt buộc, để client kịp
+	// dựng đối tượng Npc trước khi nhận thuộc tính nhân vật. Nhưng gói duy nhất
+	// mang cấp độ và phe lại chính là KNPC_SYNC ở dòng 1678, còn npc id để nhận ra
+	// nó là của mình thì mãi dòng 1685 mới tới.
+	//
+	// Server KHÔNG gửi lại gói đó: `Npc[m_nIndex].SendSyncData(<client của chính
+	// mình>)` chỉ xuất hiện ở đường đăng nhập này và đường xem trận
+	// (kplayer.cpp:4698). Bỏ qua đợt đầu là mất cấp độ và phe SUỐT PHIÊN — và cả
+	// hai đều là hàng rào cứng của việc lập tộc.
+	//
+	// gsworld không dính lỗi này vì nó cất mọi thực thể vào bản đồ rồi nhặt lại
+	// lúc biết id (`gsworld.setSelfID`). Đây là bản tương đương, thu hẹp còn đúng
+	// hai trường package này cần.
+	pendingNpc map[uint32]npcVitals
 }
 
 // NewTracker tạo một bộ theo dõi rỗng.
@@ -96,8 +147,25 @@ func (t *Tracker) Apply(packet gsprotocol.Packet) bool {
 		return t.applyFactionData(packet.Payload)
 	case ProtocolSyncNpc:
 		return t.applyNpcSync(packet.Payload)
+	case ProtocolSyncMoney:
+		return t.applyMoney(packet.Payload)
 	}
 	return false
+}
+
+// applyMoney đọc KPLAYER_MONEY_SYNC (9 byte, $OLDSRC kprotocol.h:2451):
+//
+//	[1..4] dwCash   [5..8] dwSave
+func (t *Tracker) applyMoney(payload []byte) bool {
+	if len(payload) < 9 {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.state.Cash = gsprotocol.U32(payload, 1)
+	t.state.SaveMoney = gsprotocol.U32(payload, 5)
+	t.state.HasCash = true
+	return true
 }
 
 // applyFactionData đọc KPLAYER_FACTION_DATA (3 byte, $OLDSRC kprotocol.h:704):
@@ -140,7 +208,8 @@ func (t *Tracker) applyFactionData(payload []byte) bool {
 //	[33]     byPortrait
 //	[34]     bySex:2 (bit 0-1) + byExtRepState:6 (bit 2-7)
 //	[35]     byFactionId:4 (bit 0-3) + byRouteId:4 (bit 4-7)
-//	[36..49] wSectStat, wWorldStat, nCashMoney, nSaveMoney, nPrestige
+//	[36..37] wSectStat   [38..39] wWorldStat
+//	[40..43] nCashMoney  [44..47] nSaveMoney  [48..49] nPrestige
 //
 // Bitfield BYTE liên tiếp trong MSVC gói chung một byte, BIT THẤP TRƯỚC.
 func (t *Tracker) applyCurPlayer(payload []byte) bool {
@@ -158,6 +227,22 @@ func (t *Tracker) applyCurPlayer(payload []byte) bool {
 	t.state.Faction = byte(gsprotocol.Bits(flags, 0, 4))
 	t.state.Route = byte(gsprotocol.Bits(flags, 4, 4))
 	t.state.HasCurPlayer = true
+	// Gói này là lần DUY NHẤT bot biết số bạc lúc vào game; mọi thay đổi sau đó
+	// đi bằng s2c_syncmoney.
+	if len(payload) >= 48 {
+		t.state.Cash = gsprotocol.U32(payload, 40)
+		t.state.SaveMoney = gsprotocol.U32(payload, 44)
+		t.state.HasCash = true
+	}
+	// Tới đây mới biết npc id của chính mình, nên bây giờ mới nhặt được cấp độ và
+	// phe từ gói KNPC_SYNC đã tới trước đó. Xem chú thích ở Tracker.pendingNpc.
+	if t.state.NpcID != 0 {
+		if vitals, waiting := t.pendingNpc[t.state.NpcID]; waiting {
+			t.applyOwnVitals(vitals)
+		}
+	}
+	// Đã biết id thì bản đồ chờ hết việc; giữ lại chỉ tốn bộ nhớ.
+	t.pendingNpc = nil
 	return true
 }
 
@@ -168,26 +253,66 @@ func (t *Tracker) applyCurPlayer(payload []byte) bool {
 //	[7..8]   wNpcEnchant
 //	[9..10]  wTemplateId
 //	[11..12] byKind:4 | byLevel:8 | bySeries:3 | byIgnoreBarrier:1  (WORD)
+//	[13]     byDoing:5 | byChangeColorScheme:3
+//	[14..17] dwCurrentLife:28 | byCamp:4       (DWORD, camp ở 4 BIT CAO)
 //
 // Chỉ nhận gói của chính mình; NPC khác không liên quan tới trạng thái nhân vật.
+//
+// Phe đọc ở đây chứ không chờ gói 124: KNpc::SendSyncData gán
+// `sNpcSync.byCamp = (BYTE)m_Camp` ($OLDSRC knpc.cpp:5149) và LuaGetCamp trả về
+// đúng `m_Camp` đó, nên hai bên nhìn cùng một giá trị. Gói 124 chỉ được gửi khi
+// ĐỔI môn phái/hệ phái nên không bao giờ tới ở một phiên đăng nhập bình thường.
 func (t *Tracker) applyNpcSync(payload []byte) bool {
-	if len(payload) < 13 {
+	if len(payload) < 18 {
 		return false
 	}
 	id := gsprotocol.U32(payload, 3)
 	if id == 0 {
 		return false
 	}
-	packed := uint32(gsprotocol.U16(payload, 11))
+	vitals := npcVitals{
+		level: byte(gsprotocol.Bits(uint32(gsprotocol.U16(payload, 11)), 4, 8)),
+		camp:  byte(gsprotocol.Bits(gsprotocol.U32(payload, 14), 28, 4)),
+	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.state.NpcID == 0 || id != t.state.NpcID {
+	// Chưa biết mình là npc nào thì cất lại đã: gói của CHÍNH BOT nằm trong đợt
+	// này và server không gửi lại nó. Xem chú thích ở Tracker.pendingNpc.
+	if t.state.NpcID == 0 {
+		t.rememberNpcVitals(id, vitals)
 		return false
 	}
-	t.state.Level = byte(gsprotocol.Bits(packed, 4, 8))
-	t.state.HasLevel = true
+	if id != t.state.NpcID {
+		return false
+	}
+	t.applyOwnVitals(vitals)
 	return true
+}
+
+// rememberNpcVitals cất một gói KNPC_SYNC lại chờ tới lúc biết id của chính mình.
+// Nơi gọi phải đang giữ khoá ghi.
+func (t *Tracker) rememberNpcVitals(id uint32, vitals npcVitals) {
+	if len(t.pendingNpc) >= pendingNpcLimit {
+		return
+	}
+	if t.pendingNpc == nil {
+		t.pendingNpc = make(map[uint32]npcVitals)
+	}
+	t.pendingNpc[id] = vitals
+}
+
+// applyOwnVitals nạp cấp độ và phe lấy từ KNPC_SYNC của chính bot. Nơi gọi phải
+// đang giữ khoá ghi.
+//
+// Phe bằng 0 KHÔNG được ghi đè: nó nghĩa là chưa chọn phe, mà gói 124 có thể đã
+// nói một giá trị thật trước đó.
+func (t *Tracker) applyOwnVitals(vitals npcVitals) {
+	t.state.Level = vitals.level
+	t.state.HasLevel = true
+	if vitals.camp != 0 {
+		t.state.Camp = vitals.camp
+	}
 }
 
 // State trả về ảnh chụp hiện tại.

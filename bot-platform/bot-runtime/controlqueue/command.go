@@ -16,9 +16,23 @@ const (
 	ActionLoginAccount = "LOGIN_ACCOUNT"
 	ActionLoginRole    = "LOGIN_ROLE"
 	ActionLoginBatch   = "LOGIN_BATCH"
+	// ActionTeamDismiss giải tán một PT nghi thức lập tộc/bang đang hoạt động.
+	// Target có dạng "KIN:<tên tộc>" hoặc "TONG:<tên bang>".
+	ActionTeamDismiss = "TEAM_DISMISS"
+
+	// LoginBatchAll là target đặc biệt của ActionLoginBatch: gọi TOÀN BỘ tài
+	// khoản trong catalog, không giới hạn ở một mốc cố định.
+	LoginBatchAll = "ALL"
 
 	MaxTargetBytes = 31
 )
+
+// loginBatchSizes là các mốc số lượng cố định được phép cho LOGIN_BATCH,
+// ngoài LoginBatchAll. Danh sách trắng thay vì một khoảng số: một giá trị tuỳ
+// ý từ Thẻ Admin không nên gọi lên một số bot bất kỳ ngoài dự kiến.
+var loginBatchSizes = map[string]struct{}{
+	"10": {}, "20": {}, "100": {}, "200": {},
+}
 
 var (
 	queueFilePattern = regexp.MustCompile(`^commands_gs_([1-9][0-9]*)\.tsv$`)
@@ -67,8 +81,12 @@ func ParseLine(line string) (Command, error) {
 			return Command{}, err
 		}
 	case ActionLoginBatch:
-		if fields[3] != "10" && fields[3] != "20" {
-			return Command{}, fmt.Errorf("batch target must be 10 or 20")
+		if _, ok := loginBatchSizes[fields[3]]; !ok && fields[3] != LoginBatchAll {
+			return Command{}, fmt.Errorf("batch target must be 10, 20, 100, 200, or %s", LoginBatchAll)
+		}
+	case ActionTeamDismiss:
+		if err := validateTextField("target", fields[3], 1, MaxTargetBytes); err != nil {
+			return Command{}, err
 		}
 	default:
 		return Command{}, fmt.Errorf("unsupported command action %q", fields[2])

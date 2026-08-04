@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"kiemthe/bot-platform/bot-runtime/accounts"
 	"kiemthe/bot-platform/bot-runtime/accountvault"
 	"kiemthe/bot-platform/bot-runtime/adminapi"
 	"kiemthe/bot-platform/bot-runtime/controlqueue"
@@ -88,7 +89,16 @@ func runApplication() error {
 		_ = listener.Close()
 		return err
 	}
+	records := botCharacterRecords(vault)
 	initItemGrant(queueDirectory, botRoleNames(vault))
+	creationEnabled := initOrganization(records)
+	creatorCount, creatorErr := publishKinCreatorRoster(queueDirectory, records, creationEnabled)
+	if creatorErr != nil {
+		_ = listener.Close()
+		return fmt.Errorf("publish Kin creator roster in %q: %w", queueDirectory, creatorErr)
+	}
+	fmt.Printf("KIN_CREATOR_ROSTER_OK path=%q creators=%d source=embedded_catalog\n",
+		queueDirectory, creatorCount)
 
 	checkpointPath, err := queueCheckpointPath()
 	if err != nil {
@@ -138,6 +148,7 @@ func runApplication() error {
 			errCh <- fmt.Errorf("run Lua command queue: %w", pollErr)
 		}
 	}()
+	go runTeamStatusWriter(ctx, queueDirectory)
 
 	fmt.Printf("ACCOUNT_CATALOG_OK records=%d encrypted_journal=%q\n", len(vault.List()), journalPath)
 	fmt.Printf("BOT_START_MODE mode=gm_command_only catalog=%d batch_options=10,20\n", len(vault.List()))
@@ -170,6 +181,36 @@ func botRoleNames(vault *accountvault.Vault) []string {
 		}
 	}
 	return roles
+}
+
+// botCharacterRecords trả về phần METADATA nhân vật của mọi bot, không kèm mật
+// khẩu, để dựng catalog tổ chức.
+//
+// Dùng Vault.List() chứ không đọc lại data.txt: file nguồn không có mặt trên máy
+// chạy bot, và bảng nhúng mới là thứ đã được ký theo máy.
+func botCharacterRecords(vault *accountvault.Vault) []accounts.Account {
+	metadata := vault.List()
+	records := make([]accounts.Account, 0, len(metadata))
+	for _, account := range metadata {
+		records = append(records, accounts.Account{
+			Username: account.Username,
+			CharacterData: accounts.CharacterData{
+				Sequence:         account.Sequence,
+				TeamNumber:       account.TeamNumber,
+				TeamPosition:     account.TeamPosition,
+				TongName:         account.TongName,
+				KinName:          account.KinName,
+				KinLeaderName:    account.KinLeaderName,
+				KinLeaderOffice:  account.KinLeaderOffice,
+				KinAssistantName: account.KinAssistantName,
+				RoleName:         account.RoleName,
+				Gender:           account.Gender,
+				Faction:          account.Faction,
+				Route:            account.Route,
+			},
+		})
+	}
+	return records
 }
 
 func ensureAccountCatalog(registrar *registration.Registrar, vault *accountvault.Vault) error {

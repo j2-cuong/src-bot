@@ -17,6 +17,7 @@
 | 13 | Bám theo đội trưởng | Xong | Càn Khôn Phù chưa chọn được đồng đội |
 | 14 | Tự xin cấp Càn Khôn Phù | Xong | Cần cài script Lua phía GameServer |
 | 15 | Khởi tạo nhân vật: nhập môn, chốt hệ phái, nhận + mặc đồ hỗ trợ | Đã code, chưa chạy thật | Ba cửa một chiều; phụ thuộc một hàm Lua chưa rõ có trên GS |
+| 16 | Tự lập tộc và bang, mời thành viên, bổ nhiệm chức vụ | Đã code, chưa chạy thật | Tắt sẵn; cần cấp 50 + có phe + bản Lua cấp bạc mới. Xem [phase3/](phase3/README.md) |
 
 **Chưa có**: chat, kỹ năng, đánh quái, nhặt đồ, nhiệm vụ, mua vật phẩm ở NPC.
 
@@ -325,9 +326,9 @@ Bước 1 và 3 là bắt buộc: cú dịch chuyển mất vài giây và độ
 
 ## 14. Tự xin GameServer cấp Càn Khôn Phù
 
-`bot-runtime/grantqueue` + `build/gameserver-script/bot_item_grant.lua`
+`bot-runtime/grantqueue` + `build/bot-platform/Sever/Gameserver/script/botai/bot_item_grant.lua`
 
-Khi cần dịch chuyển tới đội trưởng ở map khác mà túi hết phù, bot ghi một dòng yêu cầu vào `$GSot-control\grants.tsv`. Script Lua trên GameServer quét file mỗi 3 giây rồi gọi `AddItem`. Mặc định xin **5 phù** mỗi lần.
+Khi cần dịch chuyển tới đội trưởng ở map khác mà túi hết phù, bot ghi một dòng yêu cầu vào `$GS\bot-control\grants.tsv`. Script Lua trên GameServer quét file mỗi 3 giây rồi gọi `AddItem`. Mặc định xin **5 phù** mỗi lần.
 
 **Kênh này một chiều và người chơi thật không dùng được**, vì:
 

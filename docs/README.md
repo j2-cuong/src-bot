@@ -9,6 +9,7 @@
 | [gameserver-scripts.md](gameserver-scripts.md) | **Script Lua trên server** — file nào mới/đã sửa, hàm nào, chép vào đâu |
 | [paths.md](paths.md) | **Đường dẫn cố định** — client, server, map, Ghidra, old_src |
 | [phase2/](phase2/README.md) | Kế hoạch: gia nhập môn phái, nhận đồ hỗ trợ từ Túi Tân Thủ, mặc lên |
+| [phase3/](phase3/README.md) | **Tự lập tộc và bang hội**: PT nghi thức, mời thành viên, chuyển chính thức, bổ nhiệm chức vụ |
 
 **Bot đang là**: tiến trình quản lý tài khoản + đăng nhập tự động, giữ nhân vật online, tự nhận PT, đi lại trong map và bám theo đội trưởng.
 **Chưa là**: bot chiến đấu. Không đánh quái, không nhặt đồ, không làm nhiệm vụ, không chat.
@@ -21,14 +22,17 @@ src-bot/
 |   |   |-- adminapi, controlqueue, registration     # điều khiển + DB
 |   |   |-- bishop                                   # packet đăng nhập
 |   |   |-- gsprotocol, gsworld, gsteam, gsmove, gsitem  # giao thức trong game
+|   |   |-- gsscript, gskin, gstong, gsdialog        # gọi Lua, tộc, bang, hộp thoại NPC
 |   |   |-- gschar, gsskill, gsfaction               # nhân vật, kỹ năng, bảng môn phái
+|   |   |-- organization                             # điều phối lập tộc/bang
 |   |   |-- botbehavior, botlog                      # hành vi + log
 |   |   |-- mapdata                                  # địa hình + đồ thị đường đi
 |   |   `-- grantqueue                               # kênh xin vật phẩm
 |   |-- data_account/          # data.txt (nhạy cảm)
-|   `-- tools/{accountpack,loginprobe,protocolgen,mapdb}
-|-- build/gameserver-script/   # script Lua phải cài thủ công lên GameServer
-|-- build/                     # script build + artifact
+|   `-- tools/{accountpack,loginprobe,protocolgen,mapdb,mapextract,nativepathcheck}
+|-- build/
+|   |-- build-loginprobe.bat + loginprobe.env.example
+|   `-- bot-platform/          # runtime + cây Sever chứa đúng các Lua cần triển khai
 |-- old_src/                   # source game gốc (tham chiếu logic)
 `-- docs/
     `-- phase2/                # môn phái + đồ hỗ trợ (kèm data/ sinh tự động)

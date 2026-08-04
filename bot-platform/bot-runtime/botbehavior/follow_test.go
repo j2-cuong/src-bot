@@ -55,7 +55,7 @@ func TestFollowLeaderSameMapWithoutTerrainSendsDirectRun(t *testing.T) {
 	config := DefaultConfig()
 	config.EnableMount = false
 	config.FollowSpacing = 0
-	bot := New(config, botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false)
+	bot := New(config, botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false, OrganizationHooks{})
 	bot.team.teamID = 1
 	bot.team.leaderID = leaderPlayerID
 	bot.team.members = []gsteam.Member{{PlayerID: leaderPlayerID, MapID: mapID, Name: "Administrator", Online: true}}
@@ -93,7 +93,7 @@ func TestFollowLeaderStaysPutWhenAlreadyInRange(t *testing.T) {
 	sender := &captureSender{}
 	config := DefaultConfig()
 	config.EnableMount = false
-	bot := New(config, botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false)
+	bot := New(config, botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false, OrganizationHooks{})
 	bot.team.teamID = 1
 	bot.team.leaderID = leaderPlayerID
 	bot.team.members = []gsteam.Member{{PlayerID: leaderPlayerID, MapID: mapID, Name: "Administrator", Online: true}}
@@ -123,7 +123,7 @@ func TestFollowLeaderSameMapVeryFarRunsWithoutUsingTeleport(t *testing.T) {
 	config := DefaultConfig()
 	config.EnableMount = false
 	config.FollowSpacing = 0
-	bot := New(config, botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false)
+	bot := New(config, botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false, OrganizationHooks{})
 	setTestTeam(bot, leaderPlayerID, mapID, "Administrator")
 
 	bot.Handle(worldPacket(mapID, mapID), now)
@@ -156,7 +156,7 @@ func TestVisibleLeaderOverridesStaleDifferentTeamMap(t *testing.T) {
 	config := DefaultConfig()
 	config.EnableMount = false
 	config.FollowSpacing = 0
-	bot := New(config, botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false)
+	bot := New(config, botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false, OrganizationHooks{})
 	setTestTeam(bot, leaderPlayerID, staleLeaderMap, "Administrator")
 
 	bot.Handle(worldPacket(selfMapID, selfMapID), now)
@@ -186,7 +186,7 @@ func TestUnknownLeaderMapNeverUsesTeleportAndRefreshesTeam(t *testing.T) {
 	sender := &captureSender{}
 	config := DefaultConfig()
 	config.EnableMount = false
-	bot := New(config, botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false)
+	bot := New(config, botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false, OrganizationHooks{})
 	setTestTeam(bot, leaderPlayerID, 0, "Administrator")
 
 	bot.Handle(worldPacket(selfMapID, selfMapID), now)
@@ -218,7 +218,7 @@ func TestDifferentMapUsesTeleportImmediately(t *testing.T) {
 	sender := &captureSender{}
 	config := DefaultConfig()
 	config.EnableMount = false
-	bot := New(config, botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false)
+	bot := New(config, botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false, OrganizationHooks{})
 	setTestTeam(bot, leaderPlayerID, leaderMapID, "Administrator")
 
 	bot.Handle(worldPacket(selfMapID, selfMapID), now)
@@ -240,7 +240,7 @@ func TestDifferentMapUsesTeleportImmediately(t *testing.T) {
 func TestTeleportDialogSelectsMatchingLeaderWithZeroBasedIndex(t *testing.T) {
 	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
 	sender := &captureSender{}
-	bot := New(DefaultConfig(), botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false)
+	bot := New(DefaultConfig(), botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false, OrganizationHooks{})
 	bot.follower.phase = phaseUsedItem
 	bot.follower.phaseSince = now
 	bot.follower.dialogLeader = "Administrator"
@@ -272,7 +272,7 @@ func TestTeleportDialogSelectsMatchingLeaderWithZeroBasedIndex(t *testing.T) {
 func TestMapChangeAfterTeleportRemountsAndForgetsLeaderPosition(t *testing.T) {
 	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
 	sender := &captureSender{}
-	bot := New(DefaultConfig(), botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false)
+	bot := New(DefaultConfig(), botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false, OrganizationHooks{})
 	bot.team.teamID = 1
 	bot.team.leaderID = 1
 	bot.team.members = []gsteam.Member{{PlayerID: 1, MapID: 24, Name: "Administrator", Online: true}}
@@ -299,7 +299,7 @@ func TestSubWorldChangeWithSameTemplateCompletesTeleport(t *testing.T) {
 	sender := &captureSender{}
 	config := DefaultConfig()
 	config.EnableMount = false
-	bot := New(config, botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false)
+	bot := New(config, botlog.New("test", "follower", false), sender, nil, nil, "follower", 1, false, OrganizationHooks{})
 	setTestTeam(bot, 1, 1004, "Administrator")
 
 	bot.Handle(worldPacket(24, 24), now)

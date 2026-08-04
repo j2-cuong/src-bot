@@ -6,10 +6,13 @@ set "SOURCE_ROOT=%BUILD_DIR%.."
 set "BOT_PLATFORM=%SOURCE_ROOT%\bot-platform"
 set "OUTPUT_DIR=%BUILD_DIR%bot-platform"
 set "STAGE_DIR=%BUILD_DIR%.loginprobe-stage"
-set "LOCAL_ENV=%BUILD_DIR%loginprobe.env"
+set "LOCAL_ENV=%OUTPUT_DIR%\loginprobe.env"
 set "ENV_TEMPLATE=%BUILD_DIR%loginprobe.env.example"
 set "ACCOUNT_INPUT=%BOT_PLATFORM%\data_account\data.txt"
 set "MAPDATA_SOURCE=%BUILD_DIR%bot-platform\mapdata.db"
+set "SERVER_ROOT=%SOURCE_ROOT%\..\Sever"
+set "SERVER_PACKAGE=%OUTPUT_DIR%\Sever"
+set "MAPDATA_IN_PLACE="
 
 rem Thu muc GameServer chua setting item, dung de sinh bang dieu kien mac do.
 rem Dat BOT_GAMESERVER_DIR de tro sang cho khac.
@@ -25,6 +28,8 @@ if defined BOT_MAPDATA_SOURCE (
     set "MAPDATA_SOURCE=%BOT_PLATFORM%\mapdata.db"
 )
 for %%I in ("%MAPDATA_SOURCE%") do set "MAPDATA_SOURCE=%%~fI"
+for %%I in ("%OUTPUT_DIR%\mapdata.db") do set "OUTPUT_MAPDATA=%%~fI"
+if /I "%MAPDATA_SOURCE%"=="%OUTPUT_MAPDATA%" set "MAPDATA_IN_PLACE=1"
 
 if defined BOT_MAPDATA_SOURCE if not exist "%MAPDATA_SOURCE%" (
     echo [ERROR] BOT_MAPDATA_SOURCE was not found: "%MAPDATA_SOURCE%"
@@ -49,13 +54,19 @@ if errorlevel 1 (
     exit /b 1
 )
 
+if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%"
+if errorlevel 1 exit /b 1
+
 if not exist "%LOCAL_ENV%" (
     copy /Y "%ENV_TEMPLATE%" "%LOCAL_ENV%" >nul
     if errorlevel 1 exit /b 1
     echo [NOTICE] Created "%LOCAL_ENV%". Set the DB connection before running loginprobe.exe.
 )
 
-powershell -NoProfile -Command "$allowed = @('BOT_DB_HOST','BOT_DB_PORT','BOT_DB_USER','BOT_DB_PASSWORD','BOT_DB_NAME','BOT_BISHOP_PORT','BOT_HANDSHAKE_ONLY','BOT_GAME_PROTOCOL_VERSION','BOT_NATIVE_PLACE','BOT_MAPDATA_PATH','BOT_MAP_CACHE','BOT_FOLLOW_DISTANCE','BOT_FOLLOW_SPACING','BOT_FOLLOW_REPATH','BOT_FOLLOW_RECHECK_SECONDS','BOT_FOLLOW_RECALL_DISTANCE','BOT_FOLLOW_RECALL_MIN_GAP','BOT_TELEPORT_COOLDOWN_SECONDS','BOT_TELEPORT_RETRY_COOLDOWN_SECONDS','BOT_VERBOSE_LOG','BOT_TEAM_AUTO_ACCEPT','BOT_TEAM_WHITELIST','BOT_MOVEMENT','BOT_MOUNT','BOT_SPREAD','BOT_SPREAD_SPACING','BOT_FOLLOW_LEADER','BOT_TELEPORT_ITEM','BOT_ITEM_GRANT','BOT_GRANT_COUNT','BOT_MAX_NEW_REGIONS_PER_MINUTE','BOT_IDLE_MIN_SECONDS','BOT_IDLE_MAX_SECONDS','BOT_ONBOARD','BOT_ONBOARD_EXISTING_ROLE','BOT_ONBOARD_HORSE','BOT_ONBOARD_HORSE_NAME','BOT_AUTO_EQUIP'); $unsupported = @(); $lineNumber = 0; foreach ($raw in Get-Content -LiteralPath '%LOCAL_ENV%') { $lineNumber++; $line = $raw.Trim(); if (-not $line -or $line.StartsWith('#')) { continue }; $key = ($line -split '=', 2)[0].Trim(); if ($allowed -notcontains $key) { $unsupported += $lineNumber } }; if ($unsupported.Count -gt 0) { Write-Error ('ENV contains unsupported entries at line(s): ' + ($unsupported -join ', ') + '. Values are suppressed.'); exit 1 }"
+powershell -NoProfile -Command "$root = [IO.Path]::GetFullPath('%SERVER_ROOT%'); $files = @('Gameserver\script\preload\preload_gs.lua','Gameserver\script\botai\bot_item_grant.lua','Gameserver\script\item\class\admincard.lua','Gameserver\script\kin\kindef.lua','Gameserver\script\kin\kinnpc.lua','Gameserver\script\kin\kinlogic_gs.lua','Gamecenter\script\kin\kindef.lua','Gamecenter\script\kin\kinlogic_gc.lua','Gamecenter\script\tong\tongdef.lua'); $missing = @($files | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root $_) -PathType Leaf) }); if ($missing) { Write-Error ('Missing server script(s): ' + ($missing -join ', ')); exit 1 }"
+if errorlevel 1 exit /b 1
+
+powershell -NoProfile -Command "$allowed = @('BOT_DB_HOST','BOT_DB_PORT','BOT_DB_USER','BOT_DB_PASSWORD','BOT_DB_NAME','BOT_BISHOP_PORT','BOT_HANDSHAKE_ONLY','BOT_GAME_PROTOCOL_VERSION','BOT_NATIVE_PLACE','BOT_GAMESERVER_DIR','BOT_LOGIN_MAX_CONCURRENT','BOT_LOGIN_START_INTERVAL_MS','BOT_RECONNECT_MIN_SECONDS','BOT_RECONNECT_MAX_SECONDS','BOT_RECONNECT_STABLE_SECONDS','BOT_MAPDATA_PATH','BOT_MAP_CACHE','BOT_FOLLOW_DISTANCE','BOT_FOLLOW_SPACING','BOT_FOLLOW_REPATH','BOT_FOLLOW_RECHECK_SECONDS','BOT_FOLLOW_RECALL_DISTANCE','BOT_FOLLOW_RECALL_MIN_GAP','BOT_TELEPORT_COOLDOWN_SECONDS','BOT_TELEPORT_RETRY_COOLDOWN_SECONDS','BOT_VERBOSE_LOG','BOT_TEAM_AUTO_ACCEPT','BOT_TEAM_WHITELIST','BOT_MOVEMENT','BOT_MOUNT','BOT_SPREAD','BOT_SPREAD_SPACING','BOT_HANGOUT_SPACING','BOT_FOLLOW_LEADER','BOT_TELEPORT_ITEM','BOT_ITEM_GRANT','BOT_GRANT_COUNT','BOT_MAX_NEW_REGIONS_PER_MINUTE','BOT_IDLE_MIN_SECONDS','BOT_IDLE_MAX_SECONDS','BOT_ONBOARD','BOT_ONBOARD_EXISTING_ROLE','BOT_ONBOARD_HORSE','BOT_ONBOARD_HORSE_NAME','BOT_AUTO_EQUIP','BOT_ORGANIZATION','BOT_ORG_CREATE','BOT_ORG_INVITE','BOT_ORG_PROMOTE','BOT_ORG_OFFICE','BOT_ORG_TRAVEL','BOT_ORG_CASH_GRANT','BOT_ORG_FRIENDSHIP','BOT_ORG_REPLACE_OFFICE','BOT_ORG_REQUIRE_YANGZHOU','BOT_ORG_KIN_PARTY_SIZE','BOT_ORG_TONG_PARTY_SIZE','BOT_ORG_SERVER_KIN_CAP','BOT_ORG_KIN_MIN_LEVEL'); $unsupported = @(); $lineNumber = 0; foreach ($raw in Get-Content -LiteralPath '%LOCAL_ENV%') { $lineNumber++; $line = $raw.Trim(); if (-not $line -or $line.StartsWith('#')) { continue }; $key = ($line -split '=', 2)[0].Trim(); if ($allowed -notcontains $key) { $unsupported += $lineNumber } }; if ($unsupported.Count -gt 0) { Write-Error ('ENV contains unsupported entries at line(s): ' + ($unsupported -join ', ') + '. Values are suppressed.'); exit 1 }"
 if errorlevel 1 exit /b 1
 
 powershell -NoProfile -Command "$stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $build = [IO.Path]::GetFullPath('%BUILD_DIR%'); if (-not $stage.StartsWith($build, [StringComparison]::OrdinalIgnoreCase)) { Write-Error 'Unsafe staging path.'; exit 1 }; if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop }"
@@ -87,13 +98,14 @@ if exist "%GAMESERVER_SETTING%\setting\item\001\equip" (
 )
 
 if exist "%MAPDATA_SOURCE%" (
-    echo [MAPDATA] Staging native terrain database...
-    powershell -NoProfile -Command "$path = [IO.Path]::GetFullPath('%MAPDATA_SOURCE%'); $bytes = [IO.File]::ReadAllBytes($path); if ($bytes.Length -lt 16 -or [Text.Encoding]::ASCII.GetString($bytes, 0, 15) -ne 'SQLite format 3') { Write-Error ('Invalid mapdata SQLite file: ' + $path); exit 1 }; Copy-Item -LiteralPath $path -Destination '%STAGE_DIR%\mapdata.db' -Force"
+    echo [MAPDATA] Validating native terrain database...
+    powershell -NoProfile -Command "$path = [IO.Path]::GetFullPath('%MAPDATA_SOURCE%'); $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete; $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share); try { $header = New-Object byte[] 16; if ($stream.Read($header, 0, $header.Length) -lt 16 -or [Text.Encoding]::ASCII.GetString($header, 0, 15) -ne 'SQLite format 3') { Write-Error ('Invalid mapdata SQLite file: ' + $path); exit 1 }; if ('%MAPDATA_IN_PLACE%' -ne '1') { $stream.Position = 0; $destination = [IO.File]::Open('%STAGE_DIR%\mapdata.db', [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None); try { $stream.CopyTo($destination) } finally { $destination.Dispose() } } } finally { $stream.Dispose() }"
     if errorlevel 1 goto :FAILED
+    if defined MAPDATA_IN_PLACE echo [MAPDATA] Preserving live deployment database in place.
 ) else (
     echo [NOTICE] mapdata.db was not found. Team follow falls back to straight-line movement with no obstacle avoidance.
     echo [NOTICE] Expected source: "%MAPDATA_SOURCE%"
-    echo [NOTICE] Build it with: go run ./tools/mapdb -assets ..uild\map-assets-extracted -out ..uildot-platform\mapdata.db
+    echo [NOTICE] Build it with: go run ./tools/mapdb -assets ..\build\map-assets-extracted -out ..\build\bot-platform\mapdata.db
 )
 
 set "CGO_ENABLED=0"
@@ -114,7 +126,7 @@ if defined BUILD_ID (
     goto :FAILED
 )
 
-powershell -NoProfile -Command "$latin1 = [Text.Encoding]::GetEncoding(28591); $binary = $latin1.GetString([IO.File]::ReadAllBytes('%STAGE_DIR%\loginprobe.exe')); $hits = 0; Get-Content -LiteralPath '%ACCOUNT_INPUT%' -Encoding UTF8 | ForEach-Object { $line = $_.Trim(); if (-not $line.StartsWith('|')) { return }; $fields = @($line.Trim('|').Split('|') | ForEach-Object { $_.Trim() }); if ($fields.Count -lt 9 -or $fields[5] -eq 'Username') { return }; foreach ($index in 5..7) { $value = $fields[$index]; if ($value) { $needle = $latin1.GetString([Text.Encoding]::UTF8.GetBytes($value)); if ($binary.Contains($needle)) { $hits++ } } } }; if ($hits -gt 0) { Write-Error ('Plaintext account catalog data detected in EXE (' + $hits + ' hit(s)); values are suppressed.'); exit 1 }"
+powershell -NoProfile -Command "$latin1 = [Text.Encoding]::GetEncoding(28591); $binary = $latin1.GetString([IO.File]::ReadAllBytes('%STAGE_DIR%\loginprobe.exe')); $hits = 0; Get-Content -LiteralPath '%ACCOUNT_INPUT%' -Encoding UTF8 | ForEach-Object { $line = $_.Trim(); if (-not $line.StartsWith('|')) { return }; $fields = @($line.Trim('|').Split('|') | ForEach-Object { $_.Trim() }); if ($fields.Count -lt 12 -or $fields[9] -eq 'Username') { return }; foreach ($index in 9..11) { $value = $fields[$index]; if ($value) { $needle = $latin1.GetString([Text.Encoding]::UTF8.GetBytes($value)); if ($binary.Contains($needle)) { $hits++ } } } }; if ($hits -gt 0) { Write-Error ('Plaintext account catalog data detected in EXE (' + $hits + ' hit(s)); values are suppressed.'); exit 1 }"
 if errorlevel 1 goto :FAILED
 
 popd
@@ -127,6 +139,9 @@ if errorlevel 1 exit /b 1
 if exist "%STAGE_DIR%\mapdata.db" (
     copy /Y "%STAGE_DIR%\mapdata.db" "%OUTPUT_DIR%\mapdata.db" >nul
     if errorlevel 1 exit /b 1
+) else if defined MAPDATA_IN_PLACE (
+    rem The source is the live deployment file itself. It was validated above;
+    rem do not overwrite or delete it while a running process may hold it open.
 ) else if exist "%OUTPUT_DIR%\mapdata.db" (
     del /F /Q "%OUTPUT_DIR%\mapdata.db" >nul
     if exist "%OUTPUT_DIR%\mapdata.db" (
@@ -134,6 +149,8 @@ if exist "%STAGE_DIR%\mapdata.db" (
         exit /b 1
     )
 )
+powershell -NoProfile -Command "$output = [IO.Path]::GetFullPath('%OUTPUT_DIR%'); $package = [IO.Path]::GetFullPath('%SERVER_PACKAGE%'); if (-not $package.StartsWith(($output.TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase)) { Write-Error 'Unsafe server package path.'; exit 1 }; if (Test-Path -LiteralPath $package) { Remove-Item -LiteralPath $package -Recurse -Force -ErrorAction Stop }; $source = [IO.Path]::GetFullPath('%SERVER_ROOT%'); $files = @('Gameserver\script\preload\preload_gs.lua','Gameserver\script\botai\bot_item_grant.lua','Gameserver\script\item\class\admincard.lua','Gameserver\script\kin\kindef.lua','Gameserver\script\kin\kinnpc.lua','Gameserver\script\kin\kinlogic_gs.lua','Gamecenter\script\kin\kindef.lua','Gamecenter\script\kin\kinlogic_gc.lua','Gamecenter\script\tong\tongdef.lua'); foreach ($relative in $files) { $from = Join-Path $source $relative; $to = Join-Path $package $relative; New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($to)) | Out-Null; Copy-Item -LiteralPath $from -Destination $to -Force }"
+if errorlevel 1 exit /b 1
 powershell -NoProfile -Command "$stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $build = [IO.Path]::GetFullPath('%BUILD_DIR%'); if (-not $stage.StartsWith($build, [StringComparison]::OrdinalIgnoreCase)) { Write-Error 'Unsafe staging path.'; exit 1 }; for ($attempt = 1; $attempt -le 5; $attempt++) { try { if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction Stop }; exit 0 } catch { if ($attempt -eq 5) { throw }; Start-Sleep -Milliseconds 200 } }"
 if errorlevel 1 exit /b 1
 
@@ -145,10 +162,10 @@ if exist "%OUTPUT_DIR%\loginprobe.queue-state.json" (
     )
 )
 
-powershell -NoProfile -Command "$allowed = @('loginprobe.env','loginprobe.exe','loginprobe.credentials','loginprobe.queue-state.bin','mapdata.db'); $files = @(Get-ChildItem -LiteralPath '%OUTPUT_DIR%' -Force -File); $names = @($files.Name); $unexpected = @($files | Where-Object { $allowed -notcontains $_.Name }); if ($unexpected) { $unexpected | ForEach-Object { Write-Error ('Unexpected deployment file: ' + $_.Name) }; exit 1 }; $missing = @('loginprobe.env','loginprobe.exe') | Where-Object { $names -notcontains $_ }; if ($missing) { Write-Error ('Missing required deployment file(s): ' + ($missing -join ', ')); exit 1 }; $directories = @(Get-ChildItem -LiteralPath '%OUTPUT_DIR%' -Force -Directory); if ($directories) { $directories | ForEach-Object { Write-Error ('Unexpected deployment directory: ' + $_.Name) }; exit 1 }"
+powershell -NoProfile -Command "$output = [IO.Path]::GetFullPath('%OUTPUT_DIR%'); $allowed = @('loginprobe.env','loginprobe.exe','loginprobe.credentials','loginprobe.queue-state.bin','mapdata.db'); $files = @(Get-ChildItem -LiteralPath $output -Force -File); $names = @($files.Name); $unexpected = @($files | Where-Object { $allowed -notcontains $_.Name }); if ($unexpected) { $unexpected | ForEach-Object { Write-Error ('Unexpected deployment file: ' + $_.Name) }; exit 1 }; $missing = @('loginprobe.env','loginprobe.exe') | Where-Object { $names -notcontains $_ }; if ($missing) { Write-Error ('Missing required deployment file(s): ' + ($missing -join ', ')); exit 1 }; $unexpectedDirectories = @(Get-ChildItem -LiteralPath $output -Force -Directory | Where-Object { $_.Name -ne 'Sever' }); if ($unexpectedDirectories) { $unexpectedDirectories | ForEach-Object { Write-Error ('Unexpected deployment directory: ' + $_.Name) }; exit 1 }; $expectedScripts = @('Sever\Gameserver\script\preload\preload_gs.lua','Sever\Gameserver\script\botai\bot_item_grant.lua','Sever\Gameserver\script\item\class\admincard.lua','Sever\Gameserver\script\kin\kindef.lua','Sever\Gameserver\script\kin\kinnpc.lua','Sever\Gameserver\script\kin\kinlogic_gs.lua','Sever\Gamecenter\script\kin\kindef.lua','Sever\Gamecenter\script\kin\kinlogic_gc.lua','Sever\Gamecenter\script\tong\tongdef.lua') | Sort-Object; $actualScripts = @(Get-ChildItem -LiteralPath (Join-Path $output 'Sever') -Recurse -Force -File | ForEach-Object { $_.FullName.Substring($output.Length + 1) } | Sort-Object); if (Compare-Object $actualScripts $expectedScripts) { Write-Error ('Server script package does not match the manifest. Actual: ' + ($actualScripts -join ', ')); exit 1 }; $reparse = @(Get-ChildItem -LiteralPath $output -Recurse -Force | Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }); if ($reparse) { $reparse | ForEach-Object { Write-Error ('Deployment package must not contain reparse points: ' + $_.FullName) }; exit 1 }"
 if errorlevel 1 exit /b 1
 
-powershell -NoProfile -Command "$stateFiles = @(Get-Item -LiteralPath '%OUTPUT_DIR%\loginprobe.credentials','%OUTPUT_DIR%\loginprobe.queue-state.bin' -ErrorAction SilentlyContinue); if ($stateFiles.Count -gt 0) { $latin1 = [Text.Encoding]::GetEncoding(28591); $needles = @(); Get-Content -LiteralPath '%ACCOUNT_INPUT%' -Encoding UTF8 | ForEach-Object { $line = $_.Trim(); if (-not $line.StartsWith('|')) { return }; $fields = @($line.Trim('|').Split('|') | ForEach-Object { $_.Trim() }); if ($fields.Count -lt 9 -or $fields[5] -eq 'Username') { return }; foreach ($index in 5..7) { if ($fields[$index]) { $needles += $latin1.GetString([Text.Encoding]::UTF8.GetBytes($fields[$index])) } } }; $hits = 0; foreach ($stateFile in $stateFiles) { $binary = $latin1.GetString([IO.File]::ReadAllBytes($stateFile.FullName)); foreach ($needle in $needles) { if ($needle -and $binary.Contains($needle)) { $hits++ } } }; if ($hits -gt 0) { Write-Error ('Plaintext account catalog data detected in encrypted runtime state (' + $hits + ' hit(s)); values are suppressed.'); exit 1 } }"
+powershell -NoProfile -Command "$stateFiles = @(Get-Item -LiteralPath '%OUTPUT_DIR%\loginprobe.credentials','%OUTPUT_DIR%\loginprobe.queue-state.bin' -ErrorAction SilentlyContinue); if ($stateFiles.Count -gt 0) { $latin1 = [Text.Encoding]::GetEncoding(28591); $needles = @(); Get-Content -LiteralPath '%ACCOUNT_INPUT%' -Encoding UTF8 | ForEach-Object { $line = $_.Trim(); if (-not $line.StartsWith('|')) { return }; $fields = @($line.Trim('|').Split('|') | ForEach-Object { $_.Trim() }); if ($fields.Count -lt 12 -or $fields[9] -eq 'Username') { return }; foreach ($index in 9..11) { if ($fields[$index]) { $needles += $latin1.GetString([Text.Encoding]::UTF8.GetBytes($fields[$index])) } } }; $hits = 0; foreach ($stateFile in $stateFiles) { $binary = $latin1.GetString([IO.File]::ReadAllBytes($stateFile.FullName)); foreach ($needle in $needles) { if ($needle -and $binary.Contains($needle)) { $hits++ } } }; if ($hits -gt 0) { Write-Error ('Plaintext account catalog data detected in encrypted runtime state (' + $hits + ' hit(s)); values are suppressed.'); exit 1 } }"
 if errorlevel 1 exit /b 1
 
 powershell -NoProfile -Command "$artifact = Get-ChildItem -LiteralPath '%OUTPUT_DIR%' -Force -File | Sort-Object Name; Write-Output '[ARTIFACTS]'; $artifact | ForEach-Object { Write-Output ('ARTIFACT name={0} bytes={1}' -f $_.Name, $_.Length) }; foreach ($name in @('loginprobe.exe','mapdata.db')) { $path = Join-Path '%OUTPUT_DIR%' $name; if (Test-Path -LiteralPath $path) { $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant(); Write-Output ('SHA256 ' + $name + '=' + $hash) } }"

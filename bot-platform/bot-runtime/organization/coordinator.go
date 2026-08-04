@@ -1,0 +1,1082 @@
+package organization
+
+import (
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/gskin"
+	"kiemthe/bot-platform/bot-runtime/gsscript"
+	"kiemthe/bot-platform/bot-runtime/gsteam"
+	"kiemthe/bot-platform/bot-runtime/gstong"
+)
+
+// Plan là việc mà một phiên phải làm trong nhịp này. Tối đa một việc.
+//
+// Coordinator KHÔNG gửi gói: nó chỉ trả về, còn phiên tự gửi qua socket của
+// chính nó sau khi đã kiểm generation. Nhờ vậy không có goroutine lạ nào chen
+// gói vào giữa luồng của một phiên khác.
+type Plan struct {
+	// Packets là các gói phải gửi, theo đúng thứ tự.
+	Packets [][]byte
+	// Travel yêu cầu phiên giành quyền di chuyển và đi tới chỗ NPC Đặc sứ.
+	Travel bool
+	// Hold yêu cầu phiên đứng yên: đã tới nơi rồi, đi lang thang tiếp chỉ làm
+	// hỏng điều kiện tập kết.
+	Hold bool
+	// CashTarget khác 0 nghĩa là phải xin cấp bạc tới mốc này.
+	CashTarget uint64
+	// State và Reason chỉ để ghi log.
+	State  string
+	Reason string
+	// KinMutation is committed only after Organizer confirms every packet was
+	// written successfully. This keeps retry/cooldown state honest on send errors.
+	KinMutation KinMutation
+}
+
+type KinMutation struct {
+	Kind     KinMutationKind
+	MemberID gsscript.KinMemberID
+}
+
+type KinMutationKind uint8
+
+const (
+	KinMutationNone KinMutationKind = iota
+	KinMutationPromote
+	KinMutationSetAssistant
+)
+
+// Empty cho biết nhịp này coordinator không giao việc gì.
+func (plan Plan) Empty() bool {
+	return len(plan.Packets) == 0 && !plan.Travel && !plan.Hold && plan.CashTarget == 0
+}
+
+// Event là một dòng log có cấu trúc do coordinator sinh ra.
+type Event struct {
+	Name   string
+	Fields []any
+}
+
+// Coordinator là bộ điều phối dùng chung cho toàn tiến trình.
+type Coordinator struct {
+	config  Config
+	catalog *Catalog
+
+	mu             sync.Mutex
+	roles          map[string]*roleState
+	teams          map[uint16]*teamRuntime
+	teamDismissals map[uint32]*teamDismissRuntime
+	kins           map[string]*kinRuntime
+	tongs          map[string]*tongRuntime
+	// friendRetries is shared by configured-team and Kin friendship scans so an
+	// overlapping roster uses one bounded retry budget for each directed pair.
+	friendRetries    map[string]map[string]friendRetry
+	lastFriendAction map[string]time.Time
+	events           []Event
+}
+
+// New tạo coordinator từ cấu hình và catalog đã dựng.
+func New(config Config, catalog *Catalog) *Coordinator {
+	coordinator := &Coordinator{
+		config:           config,
+		catalog:          catalog,
+		roles:            make(map[string]*roleState),
+		teams:            make(map[uint16]*teamRuntime),
+		teamDismissals:   make(map[uint32]*teamDismissRuntime),
+		kins:             make(map[string]*kinRuntime),
+		tongs:            make(map[string]*tongRuntime),
+		friendRetries:    make(map[string]map[string]friendRetry),
+		lastFriendAction: make(map[string]time.Time),
+	}
+	for _, number := range catalog.TeamNumbers() {
+		spec, _ := catalog.Team(number)
+		coordinator.teams[number] = &teamRuntime{
+			spec:       spec,
+			invited:    make(map[string]time.Time),
+			friendDone: make(map[string]bool),
+		}
+	}
+	for _, name := range catalog.KinNames() {
+		spec, _ := catalog.Kin(name)
+		coordinator.kins[strings.ToLower(name)] = &kinRuntime{
+			spec:       spec,
+			state:      kinWaitSelf,
+			invited:    make(map[string]kinInviteAttempt),
+			asked:      make(map[gsscript.KinMemberID]time.Time),
+			friendDone: make(map[string]bool),
+		}
+	}
+	for _, name := range catalog.TongNames() {
+		spec, _ := catalog.Tong(name)
+		coordinator.tongs[strings.ToLower(name)] = &tongRuntime{
+			spec:    spec,
+			state:   tongWaitKins,
+			invited: make(map[string]time.Time),
+		}
+	}
+	return coordinator
+}
+
+// Config trả về cấu hình đang dùng.
+func (c *Coordinator) Config() Config { return c.config }
+
+// Catalog trả về catalog đang dùng.
+func (c *Coordinator) Catalog() *Catalog { return c.catalog }
+
+// Register ghi nhận một phiên vừa vào game. Trả về false khi nhân vật không có
+// trong catalog tổ chức — khi đó phiên bỏ qua toàn bộ phần này.
+func (c *Coordinator) Register(role string, generation uint64) bool {
+	info, ok := c.catalog.Role(role)
+	if !ok {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := strings.ToLower(role)
+	state := c.roles[key]
+	if state != nil && state.snapshot.Generation != generation {
+		c.resetFriendshipGeneration(key)
+	}
+	if state == nil {
+		state = &roleState{info: info}
+		c.roles[key] = state
+	}
+	state.info = info
+	state.online = true
+	state.snapshot = Snapshot{Generation: generation}
+	state.friendReadyAt = time.Time{}
+	// Kết nối lại thì mọi lời mời đang chờ đều mất hiệu lực: server đã xoá
+	// pending event của phiên cũ, trả lời bây giờ chỉ nhận về im lặng.
+	state.pendingKinInvite = nil
+	state.pendingTongInvite = nil
+	state.pendingTeamDismissID = 0
+	return true
+}
+
+// Unregister báo phiên đã kết thúc.
+func (c *Coordinator) Unregister(role string, generation uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.roles[strings.ToLower(role)]
+	if state == nil || state.snapshot.Generation != generation {
+		return
+	}
+	state.online = false
+	state.pendingKinInvite = nil
+	state.pendingTongInvite = nil
+	state.pendingTeamDismissID = 0
+	// Nhân vật rớt mạng giữa lúc đang lập tộc thì đội hình đã đóng băng không
+	// còn đủ người; huỷ để lượt sau chọn lại thay vì chờ hết deadline.
+	c.dropIntentsFor(strings.ToLower(role))
+}
+
+// Plan cập nhật trạng thái của một nhân vật rồi trả về việc phải làm.
+func (c *Coordinator) Plan(role string, snapshot Snapshot, now time.Time) Plan {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	key := strings.ToLower(role)
+	state := c.roles[key]
+	if state == nil {
+		return Plan{}
+	}
+	if snapshot.Generation != state.snapshot.Generation {
+		// Ảnh chụp của một phiên đã chết. Bỏ qua thay vì ghi đè lên phiên mới.
+		return Plan{}
+	}
+	wasFriendReady := state.snapshot.PlayerID != 0
+	state.snapshot = snapshot
+	state.seenAt = now
+	state.online = true
+	if snapshot.PlayerID == 0 {
+		state.friendReadyAt = time.Time{}
+	} else if !wasFriendReady || state.friendReadyAt.IsZero() {
+		// Relation data is loaded asynchronously around game entry. Waiting one
+		// friendship interval avoids spending the first attempt before GC finished
+		// loading either player's relation table.
+		state.friendReadyAt = now
+	}
+	c.finishTeamDismissals(now)
+
+	if !c.config.Enabled {
+		return Plan{}
+	}
+
+	// Trả lời lời mời luôn đi trước mọi việc khác: lời mời tộc hết hạn sau 5
+	// phút và lời mời PT còn ngắn hơn.
+	if plan, ok := c.replyPendingInvite(state, now); ok {
+		return plan
+	}
+	if target := state.pendingTeamDismissID; target != 0 {
+		if snapshot.TeamID != target {
+			state.pendingTeamDismissID = 0
+		} else {
+			if !state.lastAction.IsZero() && now.Sub(state.lastAction) < c.config.ActionInterval {
+				return Plan{State: "admin_server_team_dismissing",
+					Reason: fmt.Sprintf("team_id:%d", target)}
+			}
+			packet := gsteam.BuildLeave()
+			action := "admin_leave_server_team"
+			if snapshot.TeamLeaderID != 0 && snapshot.TeamLeaderID == snapshot.PlayerID {
+				packet = gsteam.BuildDismiss()
+				action = "admin_dismiss_server_team"
+			}
+			state.lastAction = now
+			return Plan{Packets: [][]byte{packet}, State: action,
+				Reason: fmt.Sprintf("team_id:%d", target)}
+		}
+	}
+	// Lệnh giải tán từ admin cũng đi trước hàng đợi bình thường: đây là thao
+	// tác thủ công, không phải bước tự động, và không được để ActionInterval
+	// trì hoãn.
+	if state.pendingLeaveTeam {
+		state.pendingLeaveTeam = false
+		state.lastAction = now
+		return Plan{Packets: [][]byte{gsteam.BuildLeave()}, State: "admin_leave_team"}
+	}
+	if plan, handled := c.planAdminTeamDismiss(state, now); handled {
+		return plan
+	}
+	if plan, handled := c.planRitualTeamRelease(state, now); handled {
+		return plan
+	}
+	// Server tự thăng một THÀNH VIÊN lên đội trưởng khi đội trưởng cũ bị gỡ khỏi
+	// PT (rớt mạng giữa lúc PT nghi thức chưa dựng xong) — xem
+	// KGC_TeamLogic::LogicDelTeamMember, old_src/gameworld/gc_core/kgc_teammanager.cpp:293.
+	// Không tự rời thì nhân vật này kẹt "đã ở trong đội" mãi mãi và không bao giờ
+	// nhận được lời mời PT mới khi người chủ trì thật dựng lại từ đầu — đây chính
+	// là cách một PT nghi thức "tách" thành hai PT nhìn tưởng như độc lập.
+	if plan, ok := c.leaveUnexpectedCaptaincy(state, now); ok {
+		return plan
+	}
+	if !state.lastAction.IsZero() && now.Sub(state.lastAction) < c.config.ActionInterval {
+		// Vẫn cho phép giữ quyền di chuyển trong lúc chờ, nếu không mỗi nhịp chờ
+		// lại thả bot về chế độ đi lang thang.
+		return c.holdingPlan(state)
+	}
+
+	plan := c.planForRole(state, now)
+	if !plan.Empty() && len(plan.Packets) > 0 {
+		state.lastAction = now
+	}
+	return plan
+}
+
+// ConfirmPlanSent commits retry bookkeeping only after the session socket has
+// accepted the complete plan.
+func (c *Coordinator) ConfirmPlanSent(role string, plan Plan, now time.Time) {
+	if plan.KinMutation.Kind == KinMutationNone {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kin := c.kinForLeader(role)
+	if kin == nil || plan.KinMutation.MemberID == 0 {
+		return
+	}
+	switch plan.KinMutation.Kind {
+	case KinMutationPromote:
+		kin.asked[plan.KinMutation.MemberID] = now
+		kin.lastPromote = now
+	case KinMutationSetAssistant:
+		kin.assistantAsked = now
+		kin.assistantMemberID = plan.KinMutation.MemberID
+	}
+}
+
+// leaveUnexpectedCaptaincy cleans up a promoted captain only while a Kin/Tong
+// founding ritual owns the party. Outside a ritual, promoted captaincy can be
+// a legitimate manual party and must be preserved.
+func (c *Coordinator) leaveUnexpectedCaptaincy(state *roleState, now time.Time) (Plan, bool) {
+	snapshot := state.snapshot
+	if snapshot.TeamID == 0 || snapshot.TeamLeaderID == 0 || snapshot.TeamLeaderID != snapshot.PlayerID {
+		return Plan{}, false
+	}
+	role := state.info.RoleName
+	// Outside a founding ritual this can be a legitimate manual party (or a
+	// configured party whose old captain disconnected). Keeping it also stops
+	// the configured leader from creating a second party key on reconnect.
+	if c.activeKinIntentFor(role) == nil && c.activeTongIntentFor(role) == nil {
+		return Plan{}, false
+	}
+	if state.info.TeamPosition == 1 {
+		return Plan{}, false // configured persistent-team leader
+	}
+	if kinSpec, ok := c.catalog.Kin(state.info.KinName); ok && strings.EqualFold(kinSpec.LeaderName, role) {
+		return Plan{}, false // đúng là tộc trưởng, được phép cầm PT
+	}
+	if tongSpec, ok := c.catalog.Tong(state.info.TongName); ok {
+		if masterKin, ok := c.catalog.Kin(tongSpec.MasterKin); ok && strings.EqualFold(masterKin.LeaderName, role) {
+			return Plan{}, false // đúng là bang chủ, được phép cầm PT
+		}
+	}
+	state.lastAction = now
+	c.log("ORG_UNEXPECTED_CAPTAIN_LEAVE", "role", role, "team_id", snapshot.TeamID)
+	return Plan{Packets: [][]byte{gsteam.BuildLeave()}, State: "unexpected_captain"}, true
+}
+
+// holdingPlan giữ nguyên quyền di chuyển của một nhân vật đang trong nghi thức,
+// kể cả ở những nhịp không có việc mới.
+func (c *Coordinator) holdingPlan(state *roleState) Plan {
+	kin := c.activeKinIntentFor(state.info.RoleName)
+	if kin != nil && strings.EqualFold(kin.spec.LeaderName, state.info.RoleName) {
+		if kin.state == kinTravel {
+			return Plan{Travel: true, State: kin.state.String()}
+		}
+		if kin.state >= kinEnsureCash && kin.state <= kinWaitSync {
+			return Plan{Hold: true, State: kin.state.String()}
+		}
+	}
+	tong := c.activeTongIntentFor(state.info.RoleName)
+	if tong != nil && c.isTongKey(tong, state.info.RoleName) {
+		if tong.state == tongTravel {
+			return Plan{Travel: true, State: tong.state.String()}
+		}
+		if tong.state >= tongEnsureCash && tong.state <= tongWaitSync {
+			return Plan{Hold: true, State: tong.state.String()}
+		}
+	}
+	return Plan{}
+}
+
+// planForRole quyết định việc của một nhân vật theo vai trò cấu hình của nó.
+func (c *Coordinator) planForRole(state *roleState, now time.Time) Plan {
+	role := state.info.RoleName
+	if until, paused := c.configuredTeamAutomationPaused(state, now); paused {
+		reason := "dismiss_in_progress"
+		if !until.IsZero() {
+			reason = until.Format(time.RFC3339)
+		}
+		return Plan{State: "team_cooldown", Reason: reason}
+	}
+
+	// Bang chủ chạy FSM bang TRƯỚC FSM tộc: bang chủ luôn đồng thời là một tộc
+	// trưởng, và bang chỉ lập được sau khi tộc đã xong, nên đặt bang trước không
+	// làm chậm tộc mà lại giúp bang không bị FSM tộc chiếm mất lượt khi tộc đã
+	// ở trạng thái chỉ còn chờ.
+	if tong := c.tongForKey(role); tong != nil {
+		if plan := c.stepTong(tong, state, now); !plan.Empty() {
+			return c.appendFriendship(plan, state, now)
+		}
+	}
+	if kin := c.kinForLeader(role); kin != nil {
+		if plan := c.stepKin(kin, state, now); !plan.Empty() {
+			return c.appendFriendship(plan, state, now)
+		}
+	}
+	if plan := c.planConfiguredTeam(state, now); !plan.Empty() {
+		return plan
+	}
+	// Người tham gia nghi thức giữ nguyên vị trí, không đi lang thang.
+	return c.appendFriendship(c.holdingPlan(state), state, now)
+}
+
+// replyPendingInvite trả về gói chấp nhận lời mời đang chờ, nếu có.
+func (c *Coordinator) replyPendingInvite(state *roleState, now time.Time) (Plan, bool) {
+	if !c.config.InviteEnabled {
+		return Plan{}, false
+	}
+	if invite := state.pendingKinInvite; invite != nil {
+		state.pendingKinInvite = nil
+		if invite.Generation != state.snapshot.Generation {
+			return Plan{}, false
+		}
+		if now.Sub(invite.ReceivedAt) > c.config.InviteTTL {
+			c.log("ORG_INVITE_EXPIRED", "type", "kin", "role", state.info.RoleName, "kin", invite.KinName)
+			return Plan{}, false
+		}
+		if state.snapshot.Kin.KinID != 0 {
+			return Plan{}, false
+		}
+		packet, err := gsscript.BuildKinInviteReply(invite.KinID, invite.InviterID, true)
+		if err != nil {
+			c.log("ORG_INVITE_BUILD_FAIL", "type", "kin", "role", state.info.RoleName, "error", err.Error())
+			return Plan{}, false
+		}
+		state.lastAction = now
+		c.log("ORG_INVITE_ACCEPTED",
+			"type", "kin", "role", state.info.RoleName,
+			"kin", invite.KinName, "inviter", invite.InviterName)
+		return Plan{Packets: [][]byte{packet}, State: "accept_kin_invite"}, true
+	}
+	if invite := state.pendingTongInvite; invite != nil {
+		state.pendingTongInvite = nil
+		if invite.Generation != state.snapshot.Generation {
+			return Plan{}, false
+		}
+		if now.Sub(invite.ReceivedAt) > c.config.InviteTTL {
+			c.log("ORG_INVITE_EXPIRED", "type", "tong", "role", state.info.RoleName, "tong", invite.TongName)
+			return Plan{}, false
+		}
+		if state.snapshot.Kin.TongID != 0 {
+			return Plan{}, false
+		}
+		packet, err := gsscript.BuildTongInviteReply(invite.InviterPlayerID, true)
+		if err != nil {
+			c.log("ORG_INVITE_BUILD_FAIL", "type", "tong", "role", state.info.RoleName, "error", err.Error())
+			return Plan{}, false
+		}
+		state.lastAction = now
+		c.log("ORG_INVITE_ACCEPTED",
+			"type", "tong", "role", state.info.RoleName,
+			"tong", invite.TongName, "inviter", invite.InviterName)
+		return Plan{Packets: [][]byte{packet}, State: "accept_tong_invite"}, true
+	}
+	return Plan{}, false
+}
+
+// OnKinInvite nhận callback Kin:InviteAdd_C2 và quyết định có chấp nhận không.
+//
+// Bốn điều kiện, thiếu một cái là bỏ qua im lặng: đúng tộc cấu hình, người mời
+// đúng là tộc trưởng hoặc tộc phó cấu hình, bản thân chưa có tộc, và tính năng
+// mời đang bật. Không bao giờ nhận lời mời ngẫu nhiên.
+func (c *Coordinator) OnKinInvite(role string, kinID gsscript.KinID, inviter gsscript.KinMemberID,
+	kinName, inviterName string, now time.Time) {
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.roles[strings.ToLower(role)]
+	if state == nil {
+		return
+	}
+	reject := func(reason string) {
+		c.log("ORG_INVITE_REJECTED", "type", "kin", "role", role,
+			"kin", kinName, "inviter", inviterName, "reason", reason)
+	}
+	if !c.config.Enabled || !c.config.InviteEnabled {
+		reject("disabled")
+		return
+	}
+	if !strings.EqualFold(kinName, state.info.KinName) {
+		reject("kin_mismatch")
+		return
+	}
+	spec, ok := c.catalog.Kin(state.info.KinName)
+	if !ok {
+		reject("kin_unknown")
+		return
+	}
+	if !strings.EqualFold(inviterName, spec.LeaderName) &&
+		!strings.EqualFold(inviterName, spec.AssistantName) {
+		reject("inviter_not_configured")
+		return
+	}
+	if state.snapshot.Kin.KinID != 0 {
+		reject("already_in_kin")
+		return
+	}
+	state.pendingKinInvite = &kinInvite{
+		KinID:       kinID,
+		InviterID:   inviter,
+		KinName:     kinName,
+		InviterName: inviterName,
+		ReceivedAt:  now,
+		Generation:  state.snapshot.Generation,
+	}
+}
+
+// OnTongInvite nhận callback Tong:InviteAdd_C2.
+//
+// Người trả lời phải là tộc trưởng (server đòi figure <= 2, bot siết thành đúng
+// tộc trưởng) và tộc của họ chưa thuộc bang nào.
+func (c *Coordinator) OnTongInvite(role string, inviterPlayerID gsscript.PlayerID,
+	tongName, inviterName string, now time.Time) {
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.roles[strings.ToLower(role)]
+	if state == nil {
+		return
+	}
+	reject := func(reason string) {
+		c.log("ORG_INVITE_REJECTED", "type", "tong", "role", role,
+			"tong", tongName, "inviter", inviterName, "reason", reason)
+	}
+	if !c.config.Enabled || !c.config.InviteEnabled {
+		reject("disabled")
+		return
+	}
+	if !strings.EqualFold(tongName, state.info.TongName) {
+		reject("tong_mismatch")
+		return
+	}
+	spec, ok := c.catalog.Kin(state.info.KinName)
+	if !ok || !strings.EqualFold(spec.LeaderName, state.info.RoleName) {
+		reject("not_kin_leader")
+		return
+	}
+	tong, ok := c.catalog.Tong(state.info.TongName)
+	if !ok {
+		reject("tong_unknown")
+		return
+	}
+	masterKin, ok := c.catalog.Kin(tong.MasterKin)
+	if !ok || !strings.EqualFold(masterKin.LeaderName, inviterName) {
+		reject("inviter_not_master")
+		return
+	}
+	if state.snapshot.Kin.TongID != 0 {
+		reject("already_in_tong")
+		return
+	}
+	state.pendingTongInvite = &tongInvite{
+		InviterPlayerID: inviterPlayerID,
+		TongName:        tongName,
+		InviterName:     inviterName,
+		ReceivedAt:      now,
+		Generation:      state.snapshot.Generation,
+	}
+}
+
+// OnKinCreateResult handles the explicit GS rejection callback. Success still
+// relies on authoritative Kin state sync; this path only avoids a known
+// rejection sitting in wait_sync until the generic timeout expires.
+func (c *Coordinator) OnKinCreateResult(role, kinName string, result, attempt int32, reason string, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	state := c.roles[strings.ToLower(role)]
+	if state == nil || result >= 1 {
+		return
+	}
+	kin := c.kinForLeader(role)
+	if kin == nil || !strings.EqualFold(kin.spec.Name, kinName) {
+		return
+	}
+	if kin.state != kinWaitSync {
+		return
+	}
+	if attempt <= 0 || attempt != kin.createAttempt {
+		c.log("ORG_KIN_CREATE_RESULT_STALE", "kin", kin.spec.Name,
+			"result", result, "attempt", attempt, "current_attempt", kin.createAttempt)
+		return
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "server_rejected"
+	}
+	kin.party = nil
+	if result >= -4 && result <= -1 {
+		c.log("ORG_KIN_CREATE_REJECTED", "kin", kin.spec.Name,
+			"result", result, "reason", reason, "attempt", attempt)
+		c.blockKin(kin, now, fmt.Sprintf("create_rejected:%d:%s", result, reason))
+		return
+	}
+	c.log("ORG_KIN_CREATE_RETRYABLE", "kin", kin.spec.Name,
+		"result", result, "reason", reason, "attempt", attempt)
+	kin.blockedReason = ""
+	c.setKinState(kin, kinWaitParty, now,
+		fmt.Sprintf("create_retryable:%d:%s", result, reason))
+}
+
+// AllowTeamInvite protects temporary Kin/Tong ritual parties. Outside an
+// active ritual, a group-free bot remains available for a manual invitation;
+// configured teams and their Admin cooldown must not turn it into a closed
+// party slot.
+func (c *Coordinator) AllowTeamInvite(role, inviter string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.config.Enabled {
+		return true
+	}
+	state := c.roles[strings.ToLower(role)]
+	if state == nil {
+		return true
+	}
+	if team := c.configuredTeamFor(state); team != nil && !team.cooldownUntil.IsZero() {
+		return true
+	}
+	if kin := c.activeKinIntentFor(role); kin != nil {
+		return strings.EqualFold(kin.spec.LeaderName, inviter)
+	}
+	if tong := c.activeTongIntentFor(role); tong != nil {
+		masterKin, ok := c.catalog.Kin(tong.spec.MasterKin)
+		return ok && strings.EqualFold(masterKin.LeaderName, inviter)
+	}
+	return true
+}
+
+// AllowTeamJoin validates a join request received by a bot captain. Founding
+// rituals stay closed to unrelated applicants; ordinary and Admin-cooldown
+// parties remain manually usable.
+func (c *Coordinator) AllowTeamJoin(captain, applicant string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.config.Enabled {
+		return true
+	}
+	state := c.roles[strings.ToLower(strings.TrimSpace(captain))]
+	if state == nil {
+		return true
+	}
+	if team := c.configuredTeamFor(state); team != nil && !team.cooldownUntil.IsZero() {
+		return true
+	}
+	if leader, party, ok := c.ritualPartyFor(captain); ok {
+		return strings.EqualFold(leader, captain) && containsFold(party, applicant)
+	}
+	return true
+}
+
+// ObserveKinState nạp KINSTATE mới nhất của một nhân vật.
+func (c *Coordinator) ObserveKinState(role string, state gskin.State) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry := c.roles[strings.ToLower(role)]; entry != nil {
+		entry.snapshot.Kin = state
+	}
+}
+
+// ObserveKinRoster nạp BASEINFO mới nhất.
+func (c *Coordinator) ObserveKinRoster(role string, info gskin.BaseInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.roles[strings.ToLower(role)]
+	if entry == nil {
+		return
+	}
+	copied := info
+	entry.snapshot.KinRoster = &copied
+}
+
+// OnKinMemberAdded wakes the leader FSM after the asynchronous GC mutation.
+func (c *Coordinator) OnKinMemberAdded(role string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.invalidateKinRosterLocked(role)
+}
+
+// OnKinMemberPromoted records the successful callback and forces a full roster
+// refresh. Member2Regular does not advance KinDataVer on this server.
+func (c *Coordinator) OnKinMemberPromoted(role string, memberID gsscript.KinMemberID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kin := c.invalidateKinRosterLocked(role)
+	if kin != nil && memberID != 0 {
+		delete(kin.asked, memberID)
+	}
+}
+
+// OnKinAssistantSet starts the office cooldown only after the server confirms
+// success, then forces the authoritative roster to be read on a later tick.
+func (c *Coordinator) OnKinAssistantSet(role string, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kin := c.invalidateKinRosterLocked(role)
+	if kin == nil {
+		return
+	}
+	kin.lastAssistant = now
+	kin.assistantAsked = time.Time{}
+	kin.assistantMemberID = 0
+}
+
+func (c *Coordinator) invalidateKinRosterLocked(role string) *kinRuntime {
+	info, ok := c.catalog.Role(role)
+	if !ok {
+		return nil
+	}
+	kin := c.kins[strings.ToLower(info.KinName)]
+	if kin == nil {
+		return nil
+	}
+	// A callback is broadcast to the Kin. Clear every coordinator copy so a
+	// non-leader callback cannot leave an authoritative-looking stale snapshot.
+	for _, name := range kin.spec.MemberNames {
+		if entry := c.roles[strings.ToLower(name)]; entry != nil {
+			entry.snapshot.KinRoster = nil
+		}
+	}
+	kin.lastRefresh = time.Time{}
+	return kin
+}
+
+// ObserveTongBase nạp Tong BASEINFO mới nhất.
+func (c *Coordinator) ObserveTongBase(role string, info gstong.BaseInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.roles[strings.ToLower(role)]
+	if entry == nil {
+		return
+	}
+	copied := info
+	entry.snapshot.TongBase = &copied
+}
+
+// ObserveTongKins nạp ALL_KIN_INFO mới nhất.
+func (c *Coordinator) ObserveTongKins(role string, info gstong.AllKinInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry := c.roles[strings.ToLower(role)]
+	if entry == nil {
+		return
+	}
+	copied := info
+	entry.snapshot.TongKins = &copied
+}
+
+// DrainEvents lấy và xoá các sự kiện log đã tích luỹ.
+//
+// Coordinator không tự ghi log: nó bị gọi từ nhiều phiên, mỗi phiên có logger
+// riêng gắn tên nhân vật. Trả sự kiện ra ngoài để phiên nào lấy được thì ghi,
+// và tất cả cùng đi qua một đường ghi file duy nhất.
+func (c *Coordinator) DrainEvents() []Event {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.events) == 0 {
+		return nil
+	}
+	events := c.events
+	c.events = nil
+	return events
+}
+
+func (c *Coordinator) log(name string, fields ...any) {
+	// Giới hạn hàng đợi: nếu vì lý do gì đó không ai lấy sự kiện ra thì bộ nhớ
+	// không được phép phình mãi.
+	const maxEvents = 4096
+	if len(c.events) >= maxEvents {
+		c.events = c.events[len(c.events)-maxEvents/2:]
+	}
+	c.events = append(c.events, Event{Name: name, Fields: fields})
+}
+
+// roleSnapshot trả về trạng thái một nhân vật theo tên. Người gọi phải giữ khoá.
+func (c *Coordinator) roleSnapshot(name string) *roleState {
+	return c.roles[strings.ToLower(strings.TrimSpace(name))]
+}
+
+// TeamSummary mô tả một PT nghi thức (lập tộc hoặc lập bang) đang đóng băng,
+// dùng để hiển thị cho admin qua Thẻ Admin. Chỉ những PT còn đang giữ người
+// (state từ BuildParty tới WaitSync) mới xuất hiện ở đây — tộc/bang đã xong
+// việc thì server đã tự giải tán PT từ lâu, không còn gì để "giải tán" nữa.
+type TeamSummary struct {
+	// Kind is "team" for persistent configured teams. The legacy kin/tong
+	// values remain supported by RequestTeamDismiss for in-flight rituals.
+	Kind string
+	// Name là tên tộc (Kind=kin) hoặc tên bang (Kind=tong) — cũng là khoá dùng
+	// để gọi RequestTeamDismiss.
+	Name string
+	// TongName là bang mà tộc này thuộc về, rỗng nếu tộc không thuộc bang nào.
+	// Chỉ có ý nghĩa khi Kind=kin.
+	TongName     string
+	Leader       string
+	Members      []string
+	State        string
+	TeamID       uint32
+	LeaderOnline bool
+	OnlineCount  int
+}
+
+// Describe trả về một dòng tóm tắt cho admin đọc, ví dụ:
+// "Bang ThiênMinh - Tộc ThiênKiếm - Team QuáchTĩnh (4 người, travel)".
+func (summary TeamSummary) Describe() string {
+	switch summary.Kind {
+	case "team":
+		return fmt.Sprintf("PT server %d - Trưởng %s - %d người - %d bot online - %s",
+			summary.TeamID, summary.Leader, len(summary.Members), summary.OnlineCount, summary.State)
+	case "tong":
+		return fmt.Sprintf("Bang %s - Team %s (%d tộc trưởng, %s)",
+			summary.Name, summary.Leader, len(summary.Members), summary.State)
+	default:
+		if summary.TongName != "" {
+			return fmt.Sprintf("Bang %s - Tộc %s - Team %s (%d người, %s)",
+				summary.TongName, summary.Name, summary.Leader, len(summary.Members), summary.State)
+		}
+		return fmt.Sprintf("Tộc %s - Team %s (%d người, %s)",
+			summary.Name, summary.Leader, len(summary.Members), summary.State)
+	}
+}
+
+// TeamSummaries liệt kê mọi PT nghi thức đang hoạt động, thứ tự tất định để
+// admin đọc log/màn hình không thấy thứ tự nhảy lung tung giữa hai lần gọi.
+func (c *Coordinator) TeamSummaries() []TeamSummary {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	c.finishTeamDismissals(now)
+	return c.teamSummariesLocked(now)
+}
+
+type teamSummaryBuilder struct {
+	summary      TeamSummary
+	leaderID     gsscript.PlayerID
+	rosterSeenAt time.Time
+	botNames     []string
+}
+
+func (c *Coordinator) teamSummariesLocked(now time.Time) []TeamSummary {
+	grouped := make(map[uint32]*teamSummaryBuilder)
+	for _, state := range c.roles {
+		if !state.online || state.snapshot.TeamID == 0 {
+			continue
+		}
+		teamID := state.snapshot.TeamID
+		builder := grouped[teamID]
+		if builder == nil {
+			builder = &teamSummaryBuilder{summary: TeamSummary{
+				Kind: "team", Name: fmt.Sprintf("%d", teamID), TeamID: teamID, State: "active",
+			}}
+			grouped[teamID] = builder
+		}
+		builder.summary.OnlineCount++
+		builder.botNames = append(builder.botNames, state.info.RoleName)
+		if state.snapshot.PlayerID != 0 && state.snapshot.PlayerID == state.snapshot.TeamLeaderID {
+			builder.summary.Leader = state.info.RoleName
+			builder.summary.LeaderOnline = true
+		}
+		if state.seenAt.After(builder.rosterSeenAt) ||
+			(state.seenAt.Equal(builder.rosterSeenAt) &&
+				len(state.snapshot.TeamMembers) > len(builder.summary.Members)) {
+			builder.summary.Members = append([]string(nil), state.snapshot.TeamMembers...)
+			builder.leaderID = state.snapshot.TeamLeaderID
+			builder.rosterSeenAt = state.seenAt
+		}
+		if c.activeTongIntentFor(state.info.RoleName) != nil {
+			builder.summary.State = "tong_ritual"
+		} else if builder.summary.State == "active" && c.activeKinIntentFor(state.info.RoleName) != nil {
+			builder.summary.State = "kin_ritual"
+		}
+	}
+
+	summaries := make([]TeamSummary, 0, len(grouped))
+	for teamID, builder := range grouped {
+		for _, name := range builder.botNames {
+			if !containsFold(builder.summary.Members, name) {
+				builder.summary.Members = append(builder.summary.Members, name)
+			}
+		}
+		if builder.summary.Leader == "" && builder.leaderID != 0 {
+			for _, state := range c.roles {
+				if state.online && state.snapshot.TeamID == teamID &&
+					state.snapshot.PlayerID == builder.leaderID {
+					builder.summary.Leader = state.info.RoleName
+					builder.summary.LeaderOnline = true
+					break
+				}
+			}
+		}
+		if builder.summary.Leader == "" && len(builder.summary.Members) > 0 {
+			builder.summary.Leader = builder.summary.Members[0]
+		}
+		if builder.summary.Leader == "" {
+			builder.summary.Leader = "không rõ"
+		}
+		if _, dismissing := c.teamDismissals[teamID]; dismissing {
+			builder.summary.State = "dismissing"
+		}
+		summaries = append(summaries, builder.summary)
+	}
+	sort.Slice(summaries, func(a, b int) bool { return summaries[a].TeamID < summaries[b].TeamID })
+	return summaries
+}
+
+// KinSummary mô tả trạng thái TỔNG QUÁT của một tộc, không giới hạn ở giai
+// đoạn còn đang dựng PT nghi thức như TeamSummary. Lý do cần tách riêng: hảo
+// hữu chỉ bắt đầu SAU khi tộc đã lập xong (kin.state vượt qua kinWaitSync),
+// tức đúng lúc TeamSummary đã ngừng liệt kê tộc này — nếu chỉ có TeamSummary
+// thì tiến độ hảo hữu vĩnh viễn không có chỗ hiển thị cho admin xem.
+type KinSummary struct {
+	Name     string
+	TongName string
+	Leader   string
+	State    string
+	// Created cho biết tộc đã thực sự tồn tại trên server chưa (đọc từ KinID
+	// của chính tộc trưởng, không suy từ kin.state để tránh lệch nếu tộc trưởng
+	// đang offline).
+	Created bool
+	// RosterCount là số người server xác nhận đang trong tộc; 0 nếu chưa xin
+	// được BASEINFO (ví dụ tộc trưởng đang offline).
+	RosterCount     int
+	ConfiguredCount int
+	// FriendDone counts configured roles that exhausted the bounded retry
+	// schedule for every peer. There is no relation-result callback, so this is
+	// delivery progress rather than confirmed friend pairs.
+	FriendDone  int
+	FriendTotal int
+	// InviteStatus exposes the deduplicated reason an online configured member
+	// is currently skipped. It is empty while no actionable invite is blocked.
+	InviteStatus string
+}
+
+// Describe trả về một dòng tóm tắt, ví dụ:
+// "Bang ThiênMinh - Tộc ThiênKiếm - Trưởng QuáchTĩnh - 4/4 người - lịch hảo hữu 4/4"
+// hoặc, khi tộc chưa lập xong: "Tộc ThiênKiếm - Trưởng QuáchTĩnh (build_party, chưa lập)".
+func (summary KinSummary) Describe() string {
+	place := fmt.Sprintf("Tộc %s", summary.Name)
+	if summary.TongName != "" {
+		place = fmt.Sprintf("Bang %s - %s", summary.TongName, place)
+	}
+	if !summary.Created {
+		return fmt.Sprintf("%s - Trưởng %s (%s, chưa lập)", place, summary.Leader, summary.State)
+	}
+	description := fmt.Sprintf("%s - Trưởng %s - %d/%d người - lịch hảo hữu %d/%d",
+		place, summary.Leader, summary.RosterCount, summary.ConfiguredCount,
+		summary.FriendDone, summary.FriendTotal)
+	if summary.InviteStatus != "" {
+		description += " - mời tộc: " + summary.InviteStatus
+	}
+	return description
+}
+
+// KinSummaries liệt kê MỌI tộc đã cấu hình, không lọc theo trạng thái như
+// TeamSummaries — đây là danh sách để THEO DÕI, không phải để thao tác.
+func (c *Coordinator) KinSummaries() []KinSummary {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	summaries := make([]KinSummary, 0, len(c.kins))
+	for _, kin := range c.kins {
+		leader := c.roleSnapshot(kin.spec.LeaderName)
+		created := leader != nil && leader.snapshot.Kin.KinID != 0
+		roster := 0
+		if leader != nil && leader.snapshot.KinRoster != nil &&
+			leader.snapshot.KinRoster.KinID == leader.snapshot.Kin.KinID {
+			roster = len(leader.snapshot.KinRoster.Members)
+		}
+		friendDone := 0
+		for _, name := range kin.spec.MemberNames {
+			if kin.friendDone[strings.ToLower(name)] {
+				friendDone++
+			}
+		}
+		inviteStatus := kin.inviteWaitReason
+		if inviteStatus == "" && len(kin.inviteSkipReasons) > 0 {
+			keys := make([]string, 0, len(kin.inviteSkipReasons))
+			for key := range kin.inviteSkipReasons {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+			const statusLimit = 3
+			parts := make([]string, 0, min(len(keys), statusLimit))
+			for _, key := range keys[:min(len(keys), statusLimit)] {
+				parts = append(parts, key+":"+kin.inviteSkipReasons[key].reason)
+			}
+			inviteStatus = strings.Join(parts, ",")
+			if len(keys) > statusLimit {
+				inviteStatus += fmt.Sprintf(",+%d", len(keys)-statusLimit)
+			}
+		}
+		summaries = append(summaries, KinSummary{
+			Name:            kin.spec.Name,
+			TongName:        kin.spec.TongName,
+			Leader:          kin.spec.LeaderName,
+			State:           kin.state.String(),
+			Created:         created,
+			RosterCount:     roster,
+			ConfiguredCount: len(kin.spec.MemberNames),
+			FriendDone:      friendDone,
+			FriendTotal:     len(kin.spec.MemberNames),
+			InviteStatus:    inviteStatus,
+		})
+	}
+	sort.Slice(summaries, func(a, b int) bool { return summaries[a].Name < summaries[b].Name })
+	return summaries
+}
+
+// RequestTeamDismiss giải tán một PT nghi thức đang hoạt động: mọi thành viên
+// đã đăng ký (đang có phiên sống) nhận lệnh rời PT ngay nhịp Tick kế tiếp của
+// chính họ, và tộc/bang liên quan quay lại bước chọn đội hình từ đầu.
+//
+// Đây là thao tác thủ công (qua Thẻ Admin), không phải một bước trong FSM tự
+// động — nên không đụng tới invited/asked hay lịch sử mời, chỉ dọn đội hình
+// đang đóng băng để lần chọn sau không vấp phải người "đang bị giữ".
+func (c *Coordinator) RequestTeamDismiss(kind, name string) (TeamSummary, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	key := strings.ToLower(strings.TrimSpace(name))
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "team":
+		parsed, err := strconv.ParseUint(strings.TrimSpace(name), 10, 32)
+		if err != nil || parsed == 0 {
+			return TeamSummary{}, fmt.Errorf("organization: team %q không hợp lệ", name)
+		}
+		teamID := uint32(parsed)
+		now := time.Now()
+		c.finishTeamDismissals(now)
+		var summary *TeamSummary
+		for _, candidate := range c.teamSummariesLocked(now) {
+			if candidate.TeamID == teamID {
+				copy := candidate
+				summary = &copy
+				break
+			}
+		}
+		if summary == nil {
+			return TeamSummary{}, fmt.Errorf("organization: không có PT server %d đang hoạt động", teamID)
+		}
+		dismissal := &teamDismissRuntime{affectedTeams: make(map[uint16]struct{})}
+		// The captain's roster can be newer than another bot's own snapshot. Use
+		// both views so a cross-configured-team ritual cannot rebuild one of its
+		// source teams immediately after the shared server party is dismissed.
+		for _, roleName := range summary.Members {
+			if info, ok := c.catalog.Role(roleName); ok && info.TeamNumber != 0 {
+				dismissal.affectedTeams[info.TeamNumber] = struct{}{}
+			}
+		}
+		for _, state := range c.roles {
+			if !state.online || state.snapshot.TeamID != teamID {
+				continue
+			}
+			state.pendingTeamDismissID = teamID
+			if state.info.TeamNumber != 0 {
+				dismissal.affectedTeams[state.info.TeamNumber] = struct{}{}
+			}
+		}
+		c.teamDismissals[teamID] = dismissal
+		c.log("ORG_SERVER_TEAM_DISMISS_REQUESTED", "team_id", teamID,
+			"members", strings.Join(summary.Members, ","))
+		return *summary, nil
+	case "kin":
+		kin := c.kins[key]
+		if kin == nil {
+			return TeamSummary{}, fmt.Errorf("organization: không có tộc %q", name)
+		}
+		if kin.state < kinBuildParty || kin.state > kinWaitSync || len(kin.party) == 0 {
+			return TeamSummary{}, fmt.Errorf("organization: tộc %q không có PT nghi thức đang hoạt động", name)
+		}
+		summary := TeamSummary{
+			Kind: "kin", Name: kin.spec.Name, TongName: kin.spec.TongName,
+			Leader: kin.spec.LeaderName, Members: append([]string(nil), kin.party...), State: kin.state.String(),
+		}
+		for _, role := range kin.party {
+			if member := c.roles[strings.ToLower(role)]; member != nil {
+				member.pendingLeaveTeam = true
+			}
+		}
+		c.log("ORG_PARTY_DISMISSED_BY_ADMIN", "kind", "kin", "kin", kin.spec.Name,
+			"members", strings.Join(kin.party, ","))
+		kin.party = nil
+		c.setKinState(kin, kinWaitParty, time.Now(), "admin_dismiss")
+		return summary, nil
+	case "tong":
+		tong := c.tongs[key]
+		if tong == nil {
+			return TeamSummary{}, fmt.Errorf("organization: không có bang %q", name)
+		}
+		if tong.state < tongBuildParty || tong.state > tongWaitSync || len(tong.party) == 0 {
+			return TeamSummary{}, fmt.Errorf("organization: bang %q không có PT nghi thức đang hoạt động", name)
+		}
+		summary := TeamSummary{
+			Kind: "tong", Name: tong.spec.Name, Leader: tong.party[0],
+			Members: append([]string(nil), tong.party...), State: tong.state.String(),
+		}
+		for _, role := range tong.party {
+			if member := c.roles[strings.ToLower(role)]; member != nil {
+				member.pendingLeaveTeam = true
+			}
+		}
+		c.log("ORG_PARTY_DISMISSED_BY_ADMIN", "kind", "tong", "tong", tong.spec.Name,
+			"members", strings.Join(tong.party, ","))
+		tong.party = nil
+		c.setTongState(tong, tongWaitKins, time.Now(), "admin_dismiss")
+		return summary, nil
+	default:
+		return TeamSummary{}, fmt.Errorf("organization: loại %q không hợp lệ, phải là team, kin hoặc tong", kind)
+	}
+}

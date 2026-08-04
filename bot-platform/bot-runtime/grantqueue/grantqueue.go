@@ -17,6 +17,8 @@
 package grantqueue
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -37,6 +39,24 @@ const (
 	MaxCountPerRequest = 5
 )
 
+// Hai mốc bạc DUY NHẤT được phép xin, khớp hằng số của server:
+// CREATE_KIN_MONEY ($GS\script\kin\kindef.lua:33) và CREATE_TONG_MONEY
+// ($GS\script\tong\tongdef.lua:16).
+//
+// Là danh sách trắng chứ không phải khoảng giá trị, và phía Lua kiểm lại y hệt:
+// một kênh cấp tiền theo số tuỳ ý là thứ không nên tồn tại, kể cả khi chỉ bot
+// mới ghi được vào file.
+const (
+	CashCreateKin  uint64 = 500000
+	CashCreateTong uint64 = 3000000
+)
+
+// allowedCashTargets là bảng tra của hai mốc trên.
+var allowedCashTargets = map[uint64]struct{}{
+	CashCreateKin:  {},
+	CashCreateTong: {},
+}
+
 // Template nhận dạng một loại vật phẩm theo bốn trường phân loại của game.
 type Template struct {
 	Genre      int
@@ -50,9 +70,11 @@ func (t Template) String() string {
 	return fmt.Sprintf("%d/%d/%d/%d", t.Genre, t.Detail, t.Particular, t.Level)
 }
 
-// Queue là kênh gửi yêu cầu cấp vật phẩm tới GameServer.
+// Queue là kênh gửi yêu cầu cấp tài nguyên tới GameServer.
 type Queue struct {
 	directory string
+	// bootID phân biệt các lần chạy của tiến trình trong id yêu cầu.
+	bootID string
 
 	mu            sync.Mutex
 	sequence      int64
@@ -69,7 +91,15 @@ func Open(directory string) (*Queue, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("%s không phải thư mục", directory)
 	}
-	return &Queue{directory: directory, online: make(map[string]time.Time)}, nil
+	var boot [6]byte
+	if _, err := rand.Read(boot[:]); err != nil {
+		return nil, fmt.Errorf("sinh boot id: %w", err)
+	}
+	return &Queue{
+		directory: directory,
+		bootID:    hex.EncodeToString(boot[:]),
+		online:    make(map[string]time.Time),
+	}, nil
 }
 
 // PublishRoster ghi danh bạ nhân vật bot ra đĩa.
@@ -92,13 +122,15 @@ func (q *Queue) PublishRoster(roles []string) error {
 
 // RequestItem xin cấp một vật phẩm cho nhân vật bot.
 //
-// Định dạng dòng (9 cột, phân tách bằng tab):
+// Định dạng dòng (10 cột, phân tách bằng tab):
 //
-//	v1  requestID  roleName  genre  detail  particular  level  count  issuedAtUnix
+//	v2  requestID  roleName  ITEM  genre  detail  particular  level  count  issuedAtUnix
+//
+// Dòng `v1` cũ (9 cột, không có từ khoá ITEM) vẫn được script Lua hiểu để bản
+// script cũ và bản mới cùng chạy được trong lúc nâng cấp.
 func (q *Queue) RequestItem(role string, template Template, count int, now time.Time) (string, error) {
-	role = strings.TrimSpace(role)
-	if role == "" || strings.ContainsAny(role, "\t\r\n") {
-		return "", fmt.Errorf("tên nhân vật không hợp lệ")
+	if err := validateRole(role); err != nil {
+		return "", err
 	}
 	if count < 1 || count > MaxCountPerRequest {
 		return "", fmt.Errorf("số lượng phải trong khoảng 1..%d", MaxCountPerRequest)
@@ -106,23 +138,78 @@ func (q *Queue) RequestItem(role string, template Template, count int, now time.
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.sequence++
-	requestID := fmt.Sprintf("%d-%s-%d", now.Unix(), sanitize(role), q.sequence)
-	line := fmt.Sprintf("v1\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d\n",
-		requestID, role,
+	requestID := q.nextRequestIDLocked(role, now)
+	line := fmt.Sprintf("v2\t%s\t%s\tITEM\t%d\t%d\t%d\t%d\t%d\t%d\n",
+		requestID, strings.TrimSpace(role),
 		template.Genre, template.Detail, template.Particular, template.Level,
 		count, now.Unix())
+	if err := q.appendLocked(line); err != nil {
+		return "", err
+	}
+	return requestID, nil
+}
 
+// RequestCash xin nâng số bạc thường của nhân vật lên một MỐC TUYỆT ĐỐI.
+//
+// Cố tình không có API "cộng thêm N bạc": mốc tuyệt đối làm cho yêu cầu trở
+// thành idempotent một cách tự nhiên. Nếu file bị đọc hai lần, hoặc bot gửi lại
+// sau khi mất kết nối, phía Lua tính delta = max(0, target - hiện có) nên lần
+// thứ hai cộng 0 thay vì cộng thêm một lần nữa.
+//
+// target phải là một trong hai mốc CashCreateKin / CashCreateTong.
+func (q *Queue) RequestCash(role string, target uint64, now time.Time) (string, error) {
+	if err := validateRole(role); err != nil {
+		return "", err
+	}
+	if _, allowed := allowedCashTargets[target]; !allowed {
+		return "", fmt.Errorf("mốc bạc %d không nằm trong danh sách cho phép", target)
+	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	requestID := q.nextRequestIDLocked(role, now)
+	line := fmt.Sprintf("v2\t%s\t%s\tCASH\t%d\t%d\n",
+		requestID, strings.TrimSpace(role), target, now.Unix())
+	if err := q.appendLocked(line); err != nil {
+		return "", err
+	}
+	return requestID, nil
+}
+
+// nextRequestIDLocked sinh một id yêu cầu duy nhất. Người gọi phải giữ khoá.
+//
+// Gồm cả bootID: chỉ dùng thời điểm + số đếm thì sau khi tiến trình khởi động
+// lại trong cùng một giây, id có thể trùng với một yêu cầu cũ mà phía Lua đã
+// ghi vào danh sách đã xử lý, và yêu cầu mới sẽ bị bỏ qua im lặng.
+func (q *Queue) nextRequestIDLocked(role string, now time.Time) string {
+	q.sequence++
+	return fmt.Sprintf("%s-%d-%s-%d", q.bootID, now.Unix(), sanitize(role), q.sequence)
+}
+
+// appendLocked ghi thêm một dòng vào file yêu cầu. Người gọi phải giữ khoá.
+func (q *Queue) appendLocked(line string) error {
 	file, err := os.OpenFile(filepath.Join(q.directory, requestFileName),
 		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return "", err
+		return err
 	}
-	defer file.Close()
 	if _, err := file.WriteString(line); err != nil {
-		return "", err
+		file.Close()
+		return err
 	}
-	return requestID, file.Sync()
+	if err := file.Sync(); err != nil {
+		file.Close()
+		return err
+	}
+	return file.Close()
+}
+
+func validateRole(role string) error {
+	role = strings.TrimSpace(role)
+	if role == "" || strings.ContainsAny(role, "\t\r\n") {
+		return fmt.Errorf("tên nhân vật không hợp lệ")
+	}
+	return nil
 }
 
 // Completed cho biết một yêu cầu đã được GameServer xử lý hay chưa, bằng cách

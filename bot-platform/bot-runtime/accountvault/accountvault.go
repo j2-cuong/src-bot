@@ -55,6 +55,7 @@ type Account struct {
 	KinName            string              `json:"kin_name"`
 	KinLeaderName      string              `json:"kin_leader_name"`
 	KinLeaderOffice    accounts.TongOffice `json:"kin_leader_office"`
+	KinAssistantName   string              `json:"kin_assistant_name,omitempty"`
 	RoleName           string              `json:"role_name"`
 	Gender             byte                `json:"gender"`
 	Faction            byte                `json:"faction,omitempty"`
@@ -85,17 +86,18 @@ type PendingCredential struct {
 }
 
 type seedRecord struct {
-	Username        string              `json:"u"`
-	Password        string              `json:"p"`
-	Sequence        uint16              `json:"s"`
-	TeamNumber      uint16              `json:"n"`
-	TeamPosition    byte                `json:"o"`
-	TongName        string              `json:"b"`
-	KinName         string              `json:"k"`
-	KinLeaderName   string              `json:"l"`
-	KinLeaderOffice accounts.TongOffice `json:"i,omitempty"`
-	RoleName        string              `json:"r"`
-	Gender          byte                `json:"g"`
+	Username         string              `json:"u"`
+	Password         string              `json:"p"`
+	Sequence         uint16              `json:"s"`
+	TeamNumber       uint16              `json:"n"`
+	TeamPosition     byte                `json:"o"`
+	TongName         string              `json:"b"`
+	KinName          string              `json:"k"`
+	KinLeaderName    string              `json:"l"`
+	KinLeaderOffice  accounts.TongOffice `json:"i,omitempty"`
+	KinAssistantName string              `json:"a,omitempty"`
+	RoleName         string              `json:"r"`
+	Gender           byte                `json:"g"`
 	// Optional numeric values are omitted to keep the protected catalog compact.
 	Faction byte `json:"f,omitempty"`
 	Route   byte `json:"t,omitempty"`
@@ -181,6 +183,7 @@ func (vault *Vault) List() []Account {
 			KinName:            record.KinName,
 			KinLeaderName:      record.KinLeaderName,
 			KinLeaderOffice:    record.KinLeaderOffice,
+			KinAssistantName:   record.KinAssistantName,
 			RoleName:           record.RoleName,
 			Gender:             record.Gender,
 			Faction:            record.Faction,
@@ -431,6 +434,7 @@ func catalogFingerprint(records []seedRecord) string {
 		writeField(record.KinName)
 		writeField(record.KinLeaderName)
 		_, _ = hash.Write([]byte{byte(record.KinLeaderOffice)})
+		writeField(record.KinAssistantName)
 		writeField(record.RoleName)
 		_, _ = hash.Write([]byte{record.Gender, record.Faction, record.Route})
 	}
@@ -462,19 +466,20 @@ func packEmbedded(records []accounts.Account, dataProtector protector) ([]byte, 
 		seenAccounts[usernameKey] = struct{}{}
 		seenRoles[roleKey] = struct{}{}
 		compact = append(compact, seedRecord{
-			Username:        strings.ToLower(record.Username),
-			Password:        record.Password,
-			Sequence:        record.Sequence,
-			TeamNumber:      record.TeamNumber,
-			TeamPosition:    record.TeamPosition,
-			TongName:        record.TongName,
-			KinName:         record.KinName,
-			KinLeaderName:   record.KinLeaderName,
-			KinLeaderOffice: record.KinLeaderOffice,
-			RoleName:        record.RoleName,
-			Gender:          record.Gender,
-			Faction:         record.Faction,
-			Route:           record.Route,
+			Username:         strings.ToLower(record.Username),
+			Password:         record.Password,
+			Sequence:         record.Sequence,
+			TeamNumber:       record.TeamNumber,
+			TeamPosition:     record.TeamPosition,
+			TongName:         record.TongName,
+			KinName:          record.KinName,
+			KinLeaderName:    record.KinLeaderName,
+			KinLeaderOffice:  record.KinLeaderOffice,
+			KinAssistantName: record.KinAssistantName,
+			RoleName:         record.RoleName,
+			Gender:           record.Gender,
+			Faction:          record.Faction,
+			Route:            record.Route,
 		})
 	}
 
@@ -554,17 +559,18 @@ func validateSeedRecords(records []seedRecord) error {
 			Username: record.Username,
 			Password: record.Password,
 			CharacterData: accounts.CharacterData{
-				Sequence:        record.Sequence,
-				TeamNumber:      record.TeamNumber,
-				TeamPosition:    record.TeamPosition,
-				TongName:        record.TongName,
-				KinName:         record.KinName,
-				KinLeaderName:   record.KinLeaderName,
-				KinLeaderOffice: record.KinLeaderOffice,
-				RoleName:        record.RoleName,
-				Gender:          record.Gender,
-				Faction:         record.Faction,
-				Route:           record.Route,
+				Sequence:         record.Sequence,
+				TeamNumber:       record.TeamNumber,
+				TeamPosition:     record.TeamPosition,
+				TongName:         record.TongName,
+				KinName:          record.KinName,
+				KinLeaderName:    record.KinLeaderName,
+				KinLeaderOffice:  record.KinLeaderOffice,
+				KinAssistantName: record.KinAssistantName,
+				RoleName:         record.RoleName,
+				Gender:           record.Gender,
+				Faction:          record.Faction,
+				Route:            record.Route,
 			},
 		}
 		if err := accounts.Validate(account); err != nil {
@@ -600,6 +606,7 @@ func (vault *Vault) credentialLocked(index int) Credential {
 			KinName:            record.KinName,
 			KinLeaderName:      record.KinLeaderName,
 			KinLeaderOffice:    record.KinLeaderOffice,
+			KinAssistantName:   record.KinAssistantName,
 			RoleName:           record.RoleName,
 			Gender:             record.Gender,
 			Faction:            record.Faction,

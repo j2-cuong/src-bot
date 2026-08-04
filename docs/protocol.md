@@ -246,7 +246,7 @@ Nguồn: `KSubWorld::Mps2Map` / `Map2Mps`.
 Server đọc địa hình từ:
 
 ```text
-$GS\map_publish\<MapRes>_<regionY:%03d>\<regionX:%03d>_region_s.dat
+$GS\map_publish\<MapRes>\v_<regionY:%03d>\<regionX:%03d>_region_s.dat
 ```
 
 Mỗi file **2100 byte**:
@@ -290,7 +290,7 @@ Header `XPackFileHeader` 32 byte: `'PACK'`, số mục, offset bảng chỉ mụ
 
 Đã kiểm tra thực tế: **mọi file region trong pak đều có phương thức `0x20` = nén UCL**. Thử giải nén bằng nrv2b thì 109 byte đầu ra **đúng hoàn toàn** (`06 00 00 00` = 6 section, section 0 dài `0x800` = 2048) rồi lệch — đúng thuật toán nhưng sai ở nhánh mã hoá độ dài match. Đã dò 96 tổ hợp tham số của nrv2b/nrv2d mà chưa khớp.
 
-Vì vậy `tools/mapdb` hiện **chỉ đọc file đã giải nén** trong `build/map-assets-extracted` (do `build/extract-map-paks.ps1` sinh ra). Map còn nằm trong pak phải giải nén sẵn một lần. Ai muốn hoàn thiện phần này thì bắt đầu từ chỗ "109 byte đầu đúng" ở trên. Bản client tương ứng là `$CLIENT\pak\map_publish_c.pak` (file `region_c.dat`, cùng khung header nhưng khác tập section).
+Vì vậy `tools/mapdb` hiện **chỉ đọc file đã giải nén** trong `build/map-assets-extracted` (do `tools/mapextract/extract-map-paks.ps1` sinh ra). Map còn nằm trong pak phải giải nén sẵn một lần. Ai muốn hoàn thiện phần này thì bắt đầu từ chỗ "109 byte đầu đúng" ở trên. Bản client tương ứng là `$CLIENT\pak\map_publish_c.pak` (file `region_c.dat`, cùng khung header nhưng khác tập section).
 
 ## 9. Danh sách map
 

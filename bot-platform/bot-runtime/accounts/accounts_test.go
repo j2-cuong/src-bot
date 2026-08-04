@@ -94,6 +94,15 @@ func TestParseRejectsRoleNameWithDigits(t *testing.T) {
 	}
 }
 
+func TestParseRejectsRoleNameShorterThanGoddessMinimum(t *testing.T) {
+	table := headerBase + "\n" +
+		"| 001 | 01 | Xạ Điêu | Chính diện | Thiên Minh | botuser01 | matkhau123 | Bulma | Nữ |\n"
+
+	if _, err := Parse(strings.NewReader(table)); err == nil {
+		t.Fatal("tên nhân vật ngắn hơn 6 byte phải bị từ chối trước khi gọi Goddess")
+	}
+}
+
 func TestParseRejectsUnknownFaction(t *testing.T) {
 	table := headerSect + "\n" +
 		"| 001 | 01 | Xạ Điêu | Chính diện | Thiên Minh | botuser01 | matkhau123 | Nhân Vật A | Nam | Nhật Nguyệt Thần Giáo | 1 |\n"
@@ -104,13 +113,13 @@ func TestParseRejectsUnknownFaction(t *testing.T) {
 }
 
 func TestParseCharacterOrganization(t *testing.T) {
-	roles := []string{"Alpha", "Bravo", "Charlie", "Delta", "Echoo", "Foxtrot"}
+	roles := []string{"Alphaa", "Bravoo", "Charlie", "Deltaa", "Echooo", "Foxtrot"}
 	var table strings.Builder
 	table.WriteString(headerOrganization)
 	table.WriteByte('\n')
 	for index, role := range roles {
 		fmt.Fprintf(&table,
-			"| %03d | 01 | Work | Side | ThienMinh | botuser%02d | matkhau123 | %s | Nam | | | ThienKiem | Alpha (Bang chủ) |\n",
+			"| %03d | 01 | Work | Side | ThienMinh | botuser%02d | matkhau123 | %s | Nam | | | ThienKiem | Alphaa (Bang chủ) |\n",
 			index+1, index+1, role)
 	}
 
@@ -120,7 +129,7 @@ func TestParseCharacterOrganization(t *testing.T) {
 	}
 	first, last := parsed[0], parsed[5]
 	if first.Sequence != 1 || first.TeamNumber != 1 || !first.IsTeamLeader() ||
-		first.KinLeaderName != "Alpha" || first.KinLeaderOffice != TongOfficeMaster || !first.IsKinLeader() {
+		first.KinLeaderName != "Alphaa" || first.KinLeaderOffice != TongOfficeMaster || !first.IsKinLeader() {
 		t.Fatalf("unexpected first character data: %+v", first.CharacterData)
 	}
 	if last.TeamPosition != 6 || last.IsTeamLeader() || last.IsKinLeader() {
@@ -130,7 +139,7 @@ func TestParseCharacterOrganization(t *testing.T) {
 
 func TestParseRejectsTeamNumberThatDoesNotMatchSequence(t *testing.T) {
 	table := headerOrganization + "\n" +
-		"| 001 | 02 | Work | Side | ThienMinh | botuser01 | matkhau123 | Alpha | Nam | | | ThienKiem | Alpha |\n"
+		"| 001 | 02 | Work | Side | ThienMinh | botuser01 | matkhau123 | Alphaa | Nam | | | ThienKiem | Alphaa |\n"
 	if _, err := Parse(strings.NewReader(table)); err == nil {
 		t.Fatal("team number that does not match STT must be rejected")
 	}
@@ -154,7 +163,7 @@ func TestValidateCatalogOrganizationRules(t *testing.T) {
 
 	nonLeader := validOrganizationCatalog()
 	for index := range nonLeader {
-		nonLeader[index].KinLeaderName = "Bravo"
+		nonLeader[index].KinLeaderName = "Bravoo"
 	}
 	if err := ValidateCatalog(nonLeader); err == nil {
 		t.Fatal("Kin leader outside team position 1 was accepted")
@@ -183,7 +192,7 @@ func TestKinLeaderMetadataRoundTrip(t *testing.T) {
 }
 
 func validOrganizationCatalog() []Account {
-	roles := []string{"Alpha", "Bravo", "Charlie", "Delta", "Echoo", "Foxtrot"}
+	roles := []string{"Alphaa", "Bravoo", "Charlie", "Deltaa", "Echooo", "Foxtrot"}
 	records := make([]Account, 0, len(roles))
 	for index, role := range roles {
 		records = append(records, Account{
@@ -195,7 +204,7 @@ func validOrganizationCatalog() []Account {
 				TeamPosition:    byte(index + 1),
 				TongName:        "ThienMinh",
 				KinName:         "ThienKiem",
-				KinLeaderName:   "Alpha",
+				KinLeaderName:   "Alphaa",
 				KinLeaderOffice: TongOfficeMaster,
 				RoleName:        role,
 			},

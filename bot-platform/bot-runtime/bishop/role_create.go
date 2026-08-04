@@ -27,7 +27,7 @@ const (
 
 // BuildCreateRolePacket builds the fixed-size legacy create-role request.
 func BuildCreateRolePacket(roleName string, gender byte, nativePlace uint16) ([]byte, error) {
-	if len(roleName) < 1 || len(roleName) > 31 || bytes.IndexByte([]byte(roleName), 0) >= 0 {
+	if len(roleName) < 6 || len(roleName) > 31 || bytes.IndexByte([]byte(roleName), 0) >= 0 {
 		return nil, errors.New("ROLE_NAME_LENGTH_INVALID")
 	}
 	if gender > 1 {

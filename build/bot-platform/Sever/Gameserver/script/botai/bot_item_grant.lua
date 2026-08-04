@@ -1,5 +1,6 @@
 -- ---------------------------------------------------------------------------
--- Cấp vật phẩm cho nhân vật Bot AI theo yêu cầu của tiến trình Go.
+-- Cấp tài nguyên (vật phẩm và bạc) cho nhân vật Bot AI theo yêu cầu của tiến
+-- trình Go.
 --
 -- KÊNH MỘT CHIỀU. Yêu cầu đến từ FILE trong thư mục bot-control trên máy
 -- server, không đến từ bất kỳ gói tin nào của client. Người chơi thật không có
@@ -16,7 +17,7 @@
 -- (dòng 9 của preload_gs.lua), thêm vào cuối file là an toàn.
 --
 -- Năm lớp bảo vệ, phòng khi file yêu cầu bị sai hoặc bị can thiệp:
---   1. Chỉ cấp các vật phẩm nằm trong danh sách trắng bên dưới.
+--   1. Chỉ cấp vật phẩm và mốc bạc nằm trong danh sách trắng bên dưới.
 --   2. Chỉ cấp cho tên nhân vật có trong danh bạ bot do tiến trình Go ghi ra.
 --   3. Chỉ cấp khi tiến trình Go còn NHỊP TIM tươi cho nhân vật đó.
 --   4. Chặn số lượng mỗi lần và nhịp cấp cho mỗi nhân vật.
@@ -53,6 +54,19 @@ tb.tbAllowedItem = {
 	["18,1,85,1"] = 1,
 	["18,1,91,1"] = 1,
 };
+
+-- Danh sách trắng MỐC BẠC được phép nâng tới. Đúng hai hằng số của server:
+-- Kin.CREATE_KIN_MONEY = 500000 và Tong.CREATE_TONG_MONEY = 3000000.
+--
+-- Là danh sách trắng chứ không phải khoảng giá trị: một kênh cấp tiền theo số
+-- tuỳ ý không nên tồn tại, kể cả khi chỉ tiến trình Go mới ghi được file.
+tb.tbAllowedCash = {
+	[500000]  = 1,
+	[3000000] = 1,
+};
+
+tb.nMaxCash       = 3000000;  -- trần cứng, kiểm lại lần nữa sau danh sách trắng
+tb.nEarnReason    = 102;      -- Player.emKEARN_EVENT, dùng cho nhật ký tiền tệ
 
 tb.tbProcessed   = tb.tbProcessed or {};   -- id yêu cầu đã xử lý
 tb.tbLastGrant   = tb.tbLastGrant or {};   -- thời điểm cấp gần nhất theo tên nhân vật
@@ -175,45 +189,55 @@ function tb:OnTimer()
 	return 1;
 end
 
--- ProcessRow kiểm tra và thực hiện một dòng yêu cầu.
+-- ProcessRow kiểm tra phần CHUNG của một dòng rồi giao cho hàm theo loại.
 --
--- Định dạng 9 cột:
---   v1  requestId  roleName  genre  detail  particular  level  count  issuedAt
+-- Hai định dạng cùng được hiểu, để bản script này chạy được với cả bản Go cũ:
+--
+--   v1  requestId  roleName  genre detail particular level  count  issuedAt   (9 cột)
+--   v2  requestId  roleName  ITEM  genre detail particular level count issuedAt (10 cột)
+--   v2  requestId  roleName  CASH  targetCash  issuedAt                        (6 cột)
 function tb:ProcessRow(tbRow, nNow)
-	if (not tbRow or #tbRow < 9 or tbRow[1] ~= "v1") then
+	if (not tbRow or #tbRow < 6) then
 		return 0;
 	end
 
+	local szVersion   = tbRow[1];
 	local szRequestId = tbRow[2];
 	local szRoleName  = tbRow[3];
-	local nGenre      = tonumber(tbRow[4]);
-	local nDetail     = tonumber(tbRow[5]);
-	local nParticular = tonumber(tbRow[6]);
-	local nLevel      = tonumber(tbRow[7]);
-	local nCount      = tonumber(tbRow[8]);
-	local nIssuedAt   = tonumber(tbRow[9]);
+	local szKind, nIssuedAt;
+
+	if (szVersion == "v1") then
+		if (#tbRow < 9) then
+			return 0;
+		end
+		szKind    = "ITEM";
+		nIssuedAt = tonumber(tbRow[9]);
+	elseif (szVersion == "v2") then
+		szKind = tbRow[4];
+		if (szKind == "ITEM") then
+			if (#tbRow < 10) then
+				return 0;
+			end
+			nIssuedAt = tonumber(tbRow[10]);
+		elseif (szKind == "CASH") then
+			nIssuedAt = tonumber(tbRow[6]);
+		else
+			return 0;
+		end
+	else
+		return 0;
+	end
 
 	if (not szRequestId or szRequestId == "" or self.tbProcessed[szRequestId]) then
 		return 0;   -- trùng id hoặc dòng hỏng
 	end
-	if (not szRoleName or szRoleName == "") then
-		return 0;
-	end
-	if (not nGenre or not nDetail or not nParticular or not nLevel or not nCount or not nIssuedAt) then
+	if (not szRoleName or szRoleName == "" or not nIssuedAt) then
 		return 0;
 	end
 
 	-- Yêu cầu quá cũ: bỏ hẳn và đánh dấu đã xử lý để khỏi xét lại mỗi vòng.
 	if (nNow - nIssuedAt > self.nMaxAgeSeconds or nIssuedAt - nNow > self.nMaxAgeSeconds) then
 		self.tbProcessed[szRequestId] = 1;
-		return 0;
-	end
-
-	-- Lớp 1: vật phẩm phải nằm trong danh sách trắng.
-	local szKey = string.format("%d,%d,%d,%d", nGenre, nDetail, nParticular, nLevel);
-	if (self.tbAllowedItem[szKey] ~= 1) then
-		self.tbProcessed[szRequestId] = 1;
-		print("[BotItemGrant] tu choi vat pham ngoai danh sach trang: "..szKey);
 		return 0;
 	end
 
@@ -231,11 +255,7 @@ function tb:ProcessRow(tbRow, nNow)
 		return 0;
 	end
 
-	-- Lớp 4: chặn số lượng và nhịp cấp.
-	if (nCount < 1 or nCount > self.nMaxCount) then
-		self.tbProcessed[szRequestId] = 1;
-		return 0;
-	end
+	-- Lớp 4: nhịp cấp cho mỗi nhân vật.
 	local nLast = self.tbLastGrant[szRoleName] or 0;
 	if (nNow - nLast < self.nPerRoleCd) then
 		return 0;   -- chưa đánh dấu xử lý, để vòng sau xét lại
@@ -253,6 +273,41 @@ function tb:ProcessRow(tbRow, nNow)
 		return 0;
 	end
 
+	if (szKind == "CASH") then
+		return self:ProcessCash(tbRow, szVersion, szRequestId, szRoleName, pPlayer, nNow);
+	end
+	return self:ProcessItem(tbRow, szVersion, szRequestId, szRoleName, pPlayer, nNow);
+end
+
+-- ProcessItem cấp vật phẩm. Cột đầu của phần dữ liệu lệch một ô giữa v1 và v2.
+function tb:ProcessItem(tbRow, szVersion, szRequestId, szRoleName, pPlayer, nNow)
+	local nBase = 4;
+	if (szVersion == "v2") then
+		nBase = 5;
+	end
+
+	local nGenre      = tonumber(tbRow[nBase]);
+	local nDetail     = tonumber(tbRow[nBase + 1]);
+	local nParticular = tonumber(tbRow[nBase + 2]);
+	local nLevel      = tonumber(tbRow[nBase + 3]);
+	local nCount      = tonumber(tbRow[nBase + 4]);
+
+	if (not nGenre or not nDetail or not nParticular or not nLevel or not nCount) then
+		return 0;
+	end
+
+	-- Lớp 1: vật phẩm phải nằm trong danh sách trắng.
+	local szKey = string.format("%d,%d,%d,%d", nGenre, nDetail, nParticular, nLevel);
+	if (self.tbAllowedItem[szKey] ~= 1) then
+		self.tbProcessed[szRequestId] = 1;
+		print("[BotItemGrant] tu choi vat pham ngoai danh sach trang: "..szKey);
+		return 0;
+	end
+	if (nCount < 1 or nCount > self.nMaxCount) then
+		self.tbProcessed[szRequestId] = 1;
+		return 0;
+	end
+
 	local nGiven = 0;
 	for i = 1, nCount do
 		local pItem = pPlayer.AddItem(nGenre, nDetail, nParticular, nLevel);
@@ -263,9 +318,47 @@ function tb:ProcessRow(tbRow, nNow)
 
 	self.tbProcessed[szRequestId] = 1;
 	self.tbLastGrant[szRoleName]  = nNow;
-	self:AppendDone(szRequestId, szRoleName, szKey, nGiven);
+	self:AppendDone(szRequestId, szRoleName, "ITEM", szKey, nGiven);
 	print(string.format("[BotItemGrant] da cap %d/%d [%s] cho %s (req=%s)",
 		nGiven, nCount, szKey, szRoleName, szRequestId));
+	return 1;
+end
+
+-- ProcessCash nâng số bạc thường của nhân vật lên một MỐC TUYỆT ĐỐI.
+--
+-- Cố ý không nhận "cộng thêm N": mốc tuyệt đối làm cho yêu cầu tự nó idempotent.
+-- File bị đọc lại, hoặc bot gửi lại sau khi mất kết nối, thì delta bằng 0 chứ
+-- không cộng thêm một lần nữa.
+function tb:ProcessCash(tbRow, szVersion, szRequestId, szRoleName, pPlayer, nNow)
+	local nTarget = tonumber(tbRow[5]);
+	if (not nTarget) then
+		return 0;
+	end
+
+	-- Lớp 1: mốc phải nằm trong danh sách trắng, rồi vẫn kiểm trần cứng lần nữa.
+	if (self.tbAllowedCash[nTarget] ~= 1 or nTarget > self.nMaxCash) then
+		self.tbProcessed[szRequestId] = 1;
+		print("[BotItemGrant] tu choi moc bac ngoai danh sach trang: "..tostring(nTarget));
+		return 0;
+	end
+
+	local nOldCash = pPlayer.nCashMoney;
+	local nDelta   = nTarget - nOldCash;
+	if (nDelta < 0) then
+		nDelta = 0;
+	end
+
+	local nNewCash = nOldCash;
+	if (nDelta > 0) then
+		pPlayer.Earn(nDelta, self.nEarnReason);
+		nNewCash = pPlayer.nCashMoney;
+	end
+
+	self.tbProcessed[szRequestId] = 1;
+	self.tbLastGrant[szRoleName]  = nNow;
+	self:AppendDone(szRequestId, szRoleName, "CASH", tostring(nTarget), nDelta);
+	print(string.format("[BotItemGrant] bac cua %s: cu=%d moc=%d delta=%d moi=%d (req=%s)",
+		szRoleName, nOldCash, nTarget, nDelta, nNewCash, szRequestId));
 	return 1;
 end
 
@@ -273,13 +366,14 @@ end
 --
 -- Đây chỉ là thông tin phụ: cách xác nhận chính của bot vẫn là thấy vật phẩm
 -- xuất hiện trong túi qua gói đồng bộ của game.
-function tb:AppendDone(szRequestId, szRoleName, szItemKey, nGiven)
+function tb:AppendDone(szRequestId, szRoleName, szKind, szDetail, nGiven)
 	if (not KFile.ReadTxtFile(self.szDoneFile)) then
-		if (KFile.WriteFile(self.szDoneFile, "RequestId\tRoleName\tItem\tGiven\n") ~= 1) then
+		if (KFile.WriteFile(self.szDoneFile, "RequestId\tRoleName\tKind\tDetail\tGiven\n") ~= 1) then
 			return 0;
 		end
 	end
-	local szLine = string.format("%s\t%s\t%s\t%d\n", szRequestId, szRoleName, szItemKey, nGiven);
+	local szLine = string.format("%s\t%s\t%s\t%s\t%d\n",
+		szRequestId, szRoleName, szKind, szDetail, nGiven);
 	return KFile.AppendFile(self.szDoneFile, szLine);
 end
 

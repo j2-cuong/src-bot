@@ -9,6 +9,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
 	"kiemthe/bot-platform/bot-runtime/gsworld"
+	"kiemthe/bot-platform/bot-runtime/organization"
 )
 
 // Bot ghép các mảnh hành vi lại: theo dõi thế giới, túi đồ, tổ đội, bám theo
@@ -30,6 +31,8 @@ type Bot struct {
 	spreader  *Spreader
 	onboarder *Onboarder
 	equipper  *Equipper
+	traveler  *Traveler
+	organizer *Organizer
 	random    *rand.Rand
 
 	role    string
@@ -60,15 +63,17 @@ const (
 // roleCreated chỉ cho phép chạy tiếp trên nhân vật đã có phái, tức khi chuỗi
 // khởi tạo đứt giữa chừng ngay trong phiên vừa rồi.
 func New(config Config, log *botlog.Logger, send Sender, router Router, granter ItemGranter,
-	role string, seed int64, roleCreated bool) *Bot {
+	role string, seed int64, roleCreated bool, organization OrganizationHooks) *Bot {
 
 	random := rand.New(rand.NewSource(seed))
 	world := gsworld.NewWorld()
 	character := gschar.NewTracker()
 	inventory := gsitem.NewInventory()
 	team := NewTeamState(config, log, send, random)
+	team.SetSelfName(role)
 	mover := NewMover(config, log, send, world, router, random)
-	return &Bot{
+	traveler := NewTraveler(config, log, send, world, mover)
+	bot := &Bot{
 		config:      config,
 		log:         log,
 		send:        send,
@@ -83,9 +88,29 @@ func New(config Config, log *botlog.Logger, send Sender, router Router, granter 
 		spreader:    NewSpreader(config, log, world, mover, random),
 		onboarder:   NewOnboarder(config, log, send, character, inventory, team, roleCreated),
 		equipper:    NewEquipper(config, log, send, character, inventory),
+		traveler:    traveler,
 		random:      random,
 		npcRequests: make(map[uint32]time.Time),
 	}
+	if config.EnableOrganization && organization.Coordinator != nil {
+		bot.organizer = NewOrganizer(config, log, send, world, character, team, mover, traveler,
+			organization.Coordinator, organization.Cash, role, organization.Generation)
+	}
+	return bot
+}
+
+// OrganizationHooks là các thứ phần tổ chức cần từ bên ngoài phiên.
+//
+// Gom thành một struct thay vì thêm ba tham số nữa vào New: New đã có tám tham
+// số, và ba trong số đó luôn đi cùng nhau.
+type OrganizationHooks struct {
+	// Coordinator là bộ điều phối dùng chung cho cả tiến trình. nil để tắt.
+	Coordinator *organization.Coordinator
+	// Cash là kênh xin cấp bạc. nil thì bot chỉ lập được tộc/bang khi đã sẵn tiền.
+	Cash CashGranter
+	// Generation tăng mỗi lần phiên kết nối lại, để coordinator bỏ được ảnh chụp
+	// của phiên đã chết.
+	Generation uint64
 }
 
 // Handle nạp một packet đã tách khung và phân phối cho các thành phần con.
@@ -98,15 +123,22 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 	b.handleNpcDiscovery(packet, now)
 
 	if b.world.Apply(packet) {
+		if self, known := b.world.Self(); known && self.PlayerID != 0 {
+			b.team.SetSelfPlayerID(self.PlayerID)
+		}
 		if packet.Protocol == gsworld.ProtocolSyncWorld {
 			b.onWorldSync(now)
 		}
 		return
 	}
 	if b.inventory.Apply(packet) {
+		b.equipper.OnInventoryChanged(now)
 		return
 	}
 	if b.team.Handle(packet, now) {
+		return
+	}
+	if b.organizer.Handle(packet, now) {
 		return
 	}
 	if b.mover.Handle(packet.Protocol, packet.Payload) {
@@ -210,6 +242,7 @@ func (b *Bot) onWorldSync(now time.Time) {
 		"map", b.world.MapName())
 	b.mover.Reset(now, "map_changed")
 	b.follower.OnMapChanged(now)
+	b.organizer.OnMapChanged(now)
 	// Cả đội cùng dịch chuyển thì server thả tất cả xuống đúng một toạ độ, y như
 	// lúc mới tạo nhân vật — phải tản lại.
 	b.spreader.OnMapChanged(now)
@@ -232,6 +265,12 @@ func (b *Bot) onDialog(payload []byte, now time.Time) {
 		"text", dialogText(script))
 	b.log.Debug("DIALOG_RAW", "hex", hexPreview(script.Raw, 96))
 	if b.follower.HandleDialog(script, now) {
+		return
+	}
+	// Xa Phu đứng sau Càn Khôn Phù nhưng trước phần khởi tạo nhân vật: hai bên
+	// chỉ nhận hộp thoại khi đang thực sự chờ đúng nó, nên thứ tự ở đây chỉ
+	// quyết định ai được hỏi trước chứ không ai nhận nhầm của ai.
+	if b.traveler.HandleDialog(script, now) {
 		return
 	}
 	b.onboarder.HandleDialog(script, now)
@@ -257,6 +296,14 @@ func (b *Bot) Tick(now time.Time) {
 	// Mặc đồ chạy song song với việc đi lại: nó chỉ động tới túi đồ, không tranh
 	// quyền điều khiển di chuyển với ai.
 	b.equipper.Tick(now)
+
+	// Nghi thức lập tộc/bang đứng trên bám theo và đi lang thang. Chỉ NGƯỜI CHỦ
+	// TRÌ mới bị giữ quyền di chuyển ở đây; những người tham gia còn lại vẫn đi
+	// qua Follower để dùng Càn Khôn Phù bám theo đội trưởng như thường lệ.
+	if b.organizer.Tick(now) {
+		b.mover.Tick(now)
+		return
+	}
 
 	// Không bám theo ai thì việc đầu tiên là đứng vào chỗ của mình, rồi mới tới
 	// chuyện đi lang thang. Lúc đang bám theo đội trưởng thì bỏ qua: Follower đã
@@ -288,6 +335,9 @@ func (b *Bot) Tick(now time.Time) {
 			"onboard_phase", b.onboarder.Phase(),
 			"spread_moves", b.spreader.Moves(),
 			"follow_phase", phase,
+			"org_active", b.organizer.Active(),
+			"org_state", b.organizer.State(),
+			"travel_phase", b.traveler.Phase(),
 			"mounted", b.mover.Mounted(),
 			"legs_sent", legs,
 			"stuck", stuck,
@@ -307,6 +357,7 @@ func (b *Bot) Close(now time.Time) {
 	if b.granter != nil && b.role != "" {
 		b.granter.MarkOffline(b.role, now)
 	}
+	b.organizer.Close()
 }
 
 // World cho phép nơi gọi đọc trạng thái thế giới, phục vụ log và chẩn đoán.

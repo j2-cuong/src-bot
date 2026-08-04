@@ -186,7 +186,7 @@ func TestOnboardFullFlow(t *testing.T) {
 	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
 	sender := &captureSender{}
 	bot := New(onboardConfig(faction.ID, route.ID), botlog.New("test", "onboard", false),
-		sender, nil, nil, "onboard", 1, true)
+		sender, nil, nil, "onboard", 1, true, OrganizationHooks{})
 
 	// Chưa có gói 68 thì chưa làm gì.
 	bot.Tick(now)
@@ -354,7 +354,7 @@ func TestOnboardAttachesExtBagsBeforeJoining(t *testing.T) {
 	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
 	sender := &captureSender{}
 	bot := New(onboardConfig(2, 1), botlog.New("test", "onboard", false),
-		sender, nil, nil, "onboard", 1, true)
+		sender, nil, nil, "onboard", 1, true, OrganizationHooks{})
 
 	bot.Handle(charPacket(selfNPC, gsfaction.SexMale, 0, 0, 30), now)
 	bot.Handle(bagItemPacket(1, 0, 0,
@@ -408,7 +408,7 @@ func TestOnboardSkipsExtBagsWhenBarFull(t *testing.T) {
 	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
 	sender := &captureSender{}
 	bot := New(onboardConfig(2, 1), botlog.New("test", "onboard", false),
-		sender, nil, nil, "onboard", 1, true)
+		sender, nil, nil, "onboard", 1, true, OrganizationHooks{})
 
 	bot.Handle(charPacket(0x1000, gsfaction.SexMale, 0, 0, 30), now)
 	bot.Handle(bagItemPacket(1, 0, 0,
@@ -434,7 +434,7 @@ func TestOnboardContinuesWhenExtBagRejected(t *testing.T) {
 	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
 	sender := &captureSender{}
 	bot := New(onboardConfig(2, 1), botlog.New("test", "onboard", false),
-		sender, nil, nil, "onboard", 1, true)
+		sender, nil, nil, "onboard", 1, true, OrganizationHooks{})
 
 	bot.Handle(charPacket(0x1000, gsfaction.SexMale, 0, 0, 30), now)
 	bot.Handle(bagItemPacket(1, 0, 0,
@@ -465,7 +465,7 @@ func TestOnboardSkippedWhenAlreadyJoined(t *testing.T) {
 	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
 	sender := &captureSender{}
 	bot := New(onboardConfig(2, 1), botlog.New("test", "onboard", false),
-		sender, nil, nil, "onboard", 1, false)
+		sender, nil, nil, "onboard", 1, false, OrganizationHooks{})
 
 	bot.Handle(charPacket(0x1000, gsfaction.SexMale, 2, 1, 30), now)
 	bot.Handle(bagItemPacket(1, 1, 2,
@@ -480,13 +480,76 @@ func TestOnboardSkippedWhenAlreadyJoined(t *testing.T) {
 	}
 }
 
+// TestOnboardRecoversRouteAfterReconnect kiểm đúng trạng thái bị kẹt ngoài
+// thực tế: phiên trước đã nhập môn rồi rớt mạng trước khi chốt hệ. Phiên mới
+// không còn cờ roleCreated nhưng vẫn phải đi tiếp thay vì bỏ qua vĩnh viễn.
+func TestOnboardRecoversRouteAfterReconnect(t *testing.T) {
+	now := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
+	sender := &captureSender{}
+	config := onboardConfig(2, 1)
+	if config.OnboardExistingRole {
+		t.Fatal("test cần cấu hình phục hồi role cũ đang tắt")
+	}
+	bot := New(config, botlog.New("test", "onboard", false),
+		sender, nil, nil, "onboard", 1, false, OrganizationHooks{})
+
+	bot.Handle(charPacket(0x1000, gsfaction.SexMale, 2, 0, 30), now)
+	bot.Handle(bagItemPacket(1, 1, 2,
+		NewbieBag.Genre, NewbieBag.Detail, NewbieBag.Particular, NewbieBag.Level), now)
+	bot.Tick(now.Add(time.Second))
+
+	if countPackets(sender, gsitem.ProtocolUseItem) != 0 {
+		t.Fatal("đã có phái mà vẫn mở túi để nhập môn lại")
+	}
+	if countPackets(sender, gsskill.ProtocolC2S) != 1 {
+		t.Fatalf("gửi %d lệnh chốt hệ, mong đợi 1", countPackets(sender, gsskill.ProtocolC2S))
+	}
+	if bot.onboarder.Phase() != "route_verify" {
+		t.Fatalf("bước hiện tại %q, mong đợi route_verify", bot.onboarder.Phase())
+	}
+
+	// Khi server xác nhận hệ phái, luồng phục hồi phải tiếp tục sang nhận đồ,
+	// không chỉ gửi được lệnh chốt hệ rồi lại dừng.
+	now = now.Add(2 * time.Second)
+	bot.Handle(factionDataPacket(2, 1, 1), now)
+	bot.Tick(now)
+	if countPackets(sender, gsitem.ProtocolUseItem) != 1 {
+		t.Fatalf("mở Túi Tân Thủ %d lần sau khi chốt hệ, mong đợi 1",
+			countPackets(sender, gsitem.ProtocolUseItem))
+	}
+	if bot.onboarder.Phase() != "gear_root" {
+		t.Fatalf("bước hiện tại %q, mong đợi gear_root", bot.onboarder.Phase())
+	}
+}
+
+// TestOnboardDoesNotRecoverWrongFaction giữ hàng rào một chiều: nếu nhân vật
+// đã vào phái khác cấu hình thì không được cộng điểm hệ hay mở menu nhận đồ.
+func TestOnboardDoesNotRecoverWrongFaction(t *testing.T) {
+	now := time.Date(2026, 8, 4, 12, 0, 0, 0, time.UTC)
+	sender := &captureSender{}
+	bot := New(onboardConfig(2, 1), botlog.New("test", "onboard", false),
+		sender, nil, nil, "onboard", 1, false, OrganizationHooks{})
+
+	bot.Handle(charPacket(0x1000, gsfaction.SexMale, 3, 0, 30), now)
+	bot.Handle(bagItemPacket(1, 1, 2,
+		NewbieBag.Genre, NewbieBag.Detail, NewbieBag.Particular, NewbieBag.Level), now)
+	bot.Tick(now.Add(time.Second))
+
+	if len(sender.packets) != 0 {
+		t.Fatalf("gửi %d gói dù nhân vật đang ở sai môn phái", len(sender.packets))
+	}
+	if bot.onboarder.Active() {
+		t.Fatal("Onboarder phải dừng khi môn phái hiện tại không khớp cấu hình")
+	}
+}
+
 // TestOnboardStopsOnSexLimit kiểm hàng rào giới tính: Thiếu Lâm chỉ nhận nam.
 // Server sẽ từ chối trong im lặng, nên bot phải tự dừng trước khi gửi gì.
 func TestOnboardStopsOnSexLimit(t *testing.T) {
 	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
 	sender := &captureSender{}
 	bot := New(onboardConfig(1, 1), botlog.New("test", "onboard", false),
-		sender, nil, nil, "onboard", 1, true)
+		sender, nil, nil, "onboard", 1, true, OrganizationHooks{})
 
 	bot.Handle(charPacket(0x1000, gsfaction.SexFemale, 0, 0, 30), now)
 	bot.Handle(bagItemPacket(1, 1, 2,
@@ -507,7 +570,7 @@ func TestOnboardStopsWhenGearMenuRejected(t *testing.T) {
 	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
 	sender := &captureSender{}
 	bot := New(onboardConfig(2, 1), botlog.New("test", "onboard", false),
-		sender, nil, nil, "onboard", 1, true)
+		sender, nil, nil, "onboard", 1, true, OrganizationHooks{})
 
 	// Vào thẳng bước chờ menu chọn phái của bộ đồ.
 	bot.onboarder.state = onboardGearFaction
@@ -528,7 +591,7 @@ func TestOnboardSkipsJoinWhenAlreadyInFaction(t *testing.T) {
 	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
 	sender := &captureSender{}
 	bot := New(onboardConfig(2, 1), botlog.New("test", "onboard", false),
-		sender, nil, nil, "onboard", 1, true)
+		sender, nil, nil, "onboard", 1, true, OrganizationHooks{})
 
 	bot.Handle(charPacket(0x1000, gsfaction.SexMale, 2, 0, 30), now)
 	bot.Handle(bagItemPacket(1, 1, 2,
@@ -553,7 +616,7 @@ func TestOnboardDoesNotRelyOnCurPlayerSyncForFactionChange(t *testing.T) {
 	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
 	sender := &captureSender{}
 	bot := New(onboardConfig(2, 1), botlog.New("test", "onboard", false),
-		sender, nil, nil, "onboard", 1, true)
+		sender, nil, nil, "onboard", 1, true, OrganizationHooks{})
 
 	// Chỉ có một gói 68 lúc vào game: chưa phái, chưa hệ.
 	bot.Handle(charPacket(selfNPC, gsfaction.SexMale, 0, 0, 30), now)
@@ -596,7 +659,7 @@ func TestOnboardLimitsSkillPointSpending(t *testing.T) {
 	config.OnboardRetryDelay = 0
 	config.OnboardStepTimeout = time.Hour // để timeout không che mất lỗi
 	bot := New(config, botlog.New("test", "onboard", false),
-		sender, nil, nil, "onboard", 1, true)
+		sender, nil, nil, "onboard", 1, true, OrganizationHooks{})
 
 	// Đã có phái, chưa có hệ -> vào thẳng bước chốt hệ phái.
 	bot.Handle(charPacket(0x1000, gsfaction.SexMale, 2, 0, 30), now)
@@ -619,7 +682,7 @@ func TestOnboardTreatsSwitchEndWithoutResultAsFailure(t *testing.T) {
 	now := time.Date(2026, 8, 3, 12, 0, 0, 0, time.UTC)
 	sender := &captureSender{}
 	bot := New(onboardConfig(2, 1), botlog.New("test", "onboard", false),
-		sender, nil, nil, "onboard", 1, true)
+		sender, nil, nil, "onboard", 1, true, OrganizationHooks{})
 
 	bot.Handle(charPacket(0x1000, gsfaction.SexMale, 0, 0, 30), now)
 	bot.Handle(bagItemPacket(1, 0, 0,
@@ -652,7 +715,7 @@ func TestOnboardStopsWhenNoSkillPoints(t *testing.T) {
 	now := time.Date(2026, 8, 2, 12, 0, 0, 0, time.UTC)
 	sender := &captureSender{}
 	bot := New(onboardConfig(2, 1), botlog.New("test", "onboard", false),
-		sender, nil, nil, "onboard", 1, true)
+		sender, nil, nil, "onboard", 1, true, OrganizationHooks{})
 
 	bot.Handle(charPacket(0x1000, gsfaction.SexMale, 2, 0, 0), now)
 	bot.Handle(bagItemPacket(1, 1, 2,

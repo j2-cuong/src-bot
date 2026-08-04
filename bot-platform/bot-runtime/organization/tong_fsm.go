@@ -1,0 +1,452 @@
+package organization
+
+import (
+	"strings"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/gsscript"
+	"kiemthe/bot-platform/bot-runtime/gstong"
+)
+
+// tongState là bước hiện tại của việc lập một bang.
+type tongState int
+
+const (
+	tongWaitKins   tongState = iota // chờ đủ tộc đã tồn tại và tộc trưởng online
+	tongBuildParty                  // dựng PT ba tộc trưởng
+	tongTravel
+	tongEnsureCash
+	tongCreate
+	tongWaitSync
+	tongInviteKins
+	tongOffices
+	tongDone
+	tongBlocked
+)
+
+func (state tongState) String() string {
+	switch state {
+	case tongWaitKins:
+		return "wait_kins"
+	case tongBuildParty:
+		return "build_party"
+	case tongTravel:
+		return "travel"
+	case tongEnsureCash:
+		return "ensure_cash"
+	case tongCreate:
+		return "create"
+	case tongWaitSync:
+		return "wait_sync"
+	case tongInviteKins:
+		return "invite_kins"
+	case tongOffices:
+		return "offices"
+	case tongDone:
+		return "done"
+	case tongBlocked:
+		return "blocked"
+	}
+	return "unknown"
+}
+
+// tongRuntime là trạng thái chạy của một bang.
+type tongRuntime struct {
+	spec  *TongSpec
+	state tongState
+	since time.Time
+
+	// party là ba tộc trưởng đã đóng băng, bang chủ đứng đầu.
+	party []string
+	// invited nhớ lần gần nhất đã mời một tộc vào bang, khoá là tên TỘC.
+	invited map[string]time.Time
+
+	lastRefresh   time.Time
+	lastAppoint   time.Time
+	lastCreate    time.Time
+	tongFull      bool
+	blockedReason string
+}
+
+// tongForKey trả về bang mà nhân vật này làm bang chủ.
+func (c *Coordinator) tongForKey(role string) *tongRuntime {
+	info, ok := c.catalog.Role(role)
+	if !ok || info.TongName == "" {
+		return nil
+	}
+	tong := c.tongs[strings.ToLower(info.TongName)]
+	if tong == nil || !c.isTongKey(tong, role) {
+		return nil
+	}
+	return tong
+}
+
+// isTongKey cho biết nhân vật có phải bang chủ cấu hình của bang này không.
+func (c *Coordinator) isTongKey(tong *tongRuntime, role string) bool {
+	masterKin, ok := c.catalog.Kin(tong.spec.MasterKin)
+	return ok && strings.EqualFold(masterKin.LeaderName, role)
+}
+
+// activeTongIntentFor trả về bang đang giữ nhân vật này trong PT nghi thức.
+func (c *Coordinator) activeTongIntentFor(role string) *tongRuntime {
+	for _, tong := range c.tongs {
+		if tong.state < tongBuildParty || tong.state > tongWaitSync {
+			continue
+		}
+		if containsFold(tong.party, role) {
+			return tong
+		}
+	}
+	return nil
+}
+
+func (c *Coordinator) setTongState(tong *tongRuntime, next tongState, now time.Time, reason string) {
+	if tong.state == next {
+		return
+	}
+	c.log("ORG_STATE_CHANGE", "scope", "tong", "tong", tong.spec.Name,
+		"from", tong.state.String(), "to", next.String(), "reason", reason)
+	tong.state = next
+	tong.since = now
+}
+
+func (c *Coordinator) blockTong(tong *tongRuntime, now time.Time, reason string) Plan {
+	if tong.blockedReason != reason {
+		tong.blockedReason = reason
+		c.log("ORG_BLOCKED", "scope", "tong", "tong", tong.spec.Name, "reason", reason)
+	}
+	c.setTongState(tong, tongBlocked, now, reason)
+	return Plan{State: tongBlocked.String(), Reason: reason}
+}
+
+// stepTong chạy một nhịp của FSM bang. master là trạng thái của bang chủ.
+func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Time) Plan {
+	if tong.state == tongBlocked || tong.state == tongDone {
+		return Plan{State: tong.state.String(), Reason: tong.blockedReason}
+	}
+	snapshot := master.snapshot
+
+	// Bang chủ phải có tộc trước đã: server đòi người gọi CreateTong là tộc
+	// trưởng của một tộc đang tồn tại.
+	if snapshot.Kin.KinID == 0 {
+		return Plan{State: tong.state.String(), Reason: "master_has_no_kin"}
+	}
+	if snapshot.Kin.Figure != 1 {
+		return Plan{State: tong.state.String(), Reason: "master_not_kin_captain"}
+	}
+
+	if snapshot.Kin.TongID != 0 {
+		if tong.state < tongInviteKins {
+			c.setTongState(tong, tongInviteKins, now, "tong_already_exists")
+			tong.party = nil
+		}
+		return c.stepTongPostCreate(tong, master, now)
+	}
+
+	switch tong.state {
+	case tongWaitKins:
+		party, ok := c.selectTongParty(tong, master)
+		if !ok {
+			return Plan{State: tong.state.String(), Reason: "wait_kin_leaders"}
+		}
+		tong.party = party
+		c.log("ORG_PARTY_SELECTED", "kind", "tong", "tong", tong.spec.Name,
+			"key", party[0], "members", strings.Join(party[1:], ","), "size", len(party))
+		c.setTongState(tong, tongBuildParty, now, "party_selected")
+		return Plan{Hold: true, State: tong.state.String(), Reason: "release_persistent_teams"}
+
+	case tongBuildParty:
+		return c.stepBuildParty(tong.party, snapshot, now, tong.since,
+			c.config.PartyAssembleTimeout,
+			func(reason string) { c.setTongState(tong, tongWaitKins, now, reason); tong.party = nil },
+			func() { c.setTongState(tong, tongTravel, now, "party_ready") },
+			tong.state.String())
+
+	case tongTravel:
+		if !c.config.TravelEnabled {
+			c.setTongState(tong, tongEnsureCash, now, "travel_disabled")
+			return Plan{State: tong.state.String()}
+		}
+		if now.Sub(tong.since) > c.config.TravelTimeout {
+			c.setTongState(tong, tongWaitKins, now, "travel_timeout")
+			tong.party = nil
+			return Plan{}
+		}
+		if c.partyAtEnvoy(tong.party) {
+			c.setTongState(tong, tongEnsureCash, now, "party_at_envoy")
+			return Plan{Hold: true, State: tong.state.String()}
+		}
+		return Plan{Travel: true, State: tong.state.String(), Reason: "rally_yangzhou"}
+
+	case tongEnsureCash:
+		if !snapshot.HasCash {
+			return Plan{Hold: true, State: tong.state.String(), Reason: "wait_cash_sync"}
+		}
+		if uint64(snapshot.Cash) >= c.config.CashCreateTong {
+			c.setTongState(tong, tongCreate, now, "cash_ready")
+			return Plan{Hold: true, State: tong.state.String()}
+		}
+		if !c.config.CashGrantEnabled {
+			return c.blockTong(tong, now, "cash_grant_disabled")
+		}
+		if now.Sub(tong.since) > c.config.CashTimeout {
+			tong.since = now
+		}
+		return Plan{Hold: true, CashTarget: c.config.CashCreateTong, State: tong.state.String()}
+
+	case tongCreate:
+		if !c.config.CreateEnabled {
+			return c.blockTong(tong, now, "create_disabled")
+		}
+		if c.config.RequireYangzhou && !c.partyAtEnvoy(tong.party) {
+			c.setTongState(tong, tongTravel, now, "party_left_envoy")
+			return Plan{}
+		}
+		if !teamMatches(snapshot.TeamMembers, tong.party) {
+			c.setTongState(tong, tongWaitKins, now, "party_drifted")
+			tong.party = nil
+			return Plan{}
+		}
+		packet, err := gsscript.BuildTongCreate(tong.spec.Name, snapshot.Camp)
+		if err != nil {
+			return c.blockTong(tong, now, "build_create_failed:"+err.Error())
+		}
+		tong.lastCreate = now
+		c.setTongState(tong, tongWaitSync, now, "create_sent")
+		c.log("ORG_TONG_CREATE_SENT", "tong", tong.spec.Name, "camp", uint8(snapshot.Camp),
+			"cash", snapshot.Cash, "party", strings.Join(tong.party, ","))
+		return Plan{Packets: [][]byte{packet}, Hold: true, State: tong.state.String()}
+
+	case tongWaitSync:
+		if now.Sub(tong.since) <= c.config.CreateTimeout {
+			return Plan{Hold: true, State: tong.state.String(), Reason: "wait_tong_sync"}
+		}
+		c.log("ORG_TONG_CREATE_TIMEOUT", "tong", tong.spec.Name,
+			"waited_seconds", int(now.Sub(tong.since).Seconds()))
+		c.setTongState(tong, tongWaitKins, now, "create_timeout")
+		tong.party = nil
+		return Plan{Packets: [][]byte{gstong.BuildRefresh(-1)}}
+	}
+	return Plan{State: tong.state.String()}
+}
+
+// selectTongParty chọn bang chủ cộng đúng số tộc trưởng còn thiếu.
+//
+// Ứng viên là tộc trưởng của các tộc KHÁC cùng bang, tộc đã tồn tại và chưa có
+// bang. Thứ tự lấy theo thứ tự tất định trong catalog (bang chủ, phó bang chủ,
+// rồi trưởng lão theo tên) nên hai lần chạy cho cùng một đội hình.
+func (c *Coordinator) selectTongParty(tong *tongRuntime, master *roleState) ([]string, bool) {
+	if master.snapshot.PlayerID == 0 || !master.snapshot.Camp.Valid() {
+		return nil, false
+	}
+	party := []string{master.info.RoleName}
+	need := c.config.TongPartySize - 1
+
+	for _, kinName := range tong.spec.KinNames {
+		if len(party) > need {
+			break
+		}
+		if strings.EqualFold(kinName, tong.spec.MasterKin) {
+			continue
+		}
+		kinSpec, ok := c.catalog.Kin(kinName)
+		if !ok {
+			continue
+		}
+		state := c.roleSnapshot(kinSpec.LeaderName)
+		if state == nil || !state.online || state.snapshot.PlayerID == 0 {
+			continue
+		}
+		// Tộc trưởng phải đã có tộc, đang là tộc trưởng thật, và tộc chưa có bang.
+		if state.snapshot.Kin.KinID == 0 || state.snapshot.Kin.Figure != 1 ||
+			state.snapshot.Kin.TongID != 0 {
+			continue
+		}
+		if c.activeKinIntentFor(kinSpec.LeaderName) != nil ||
+			c.activeTongIntentFor(kinSpec.LeaderName) != nil {
+			continue
+		}
+		party = append(party, kinSpec.LeaderName)
+	}
+	if len(party) != c.config.TongPartySize {
+		return nil, false
+	}
+	return party, true
+}
+
+// stepTongPostCreate mời tộc còn thiếu rồi đối chiếu chức vụ.
+func (c *Coordinator) stepTongPostCreate(tong *tongRuntime, master *roleState, now time.Time) Plan {
+	snapshot := master.snapshot
+	kins := snapshot.TongKins
+
+	if kins == nil {
+		return c.refreshTong(tong, now, "wait_all_kins")
+	}
+	if snapshot.TongBase != nil && !strings.EqualFold(snapshot.TongBase.Name, tong.spec.Name) {
+		return c.blockTong(tong, now, "tong_name_drift:"+snapshot.TongBase.Name)
+	}
+
+	if plan, done := c.stepTongInvite(tong, kins, now); !done {
+		return plan
+	}
+	if plan, done := c.stepTongOffices(tong, kins, now); !done {
+		return plan
+	}
+
+	// Cùng lý do với bên tộc: tộc chưa vào bang phần lớn chỉ là tộc trưởng đang
+	// offline. Chốt DONE ở đây là bang chủ ngừng quan sát vĩnh viễn.
+	var missing []string
+	for _, kinName := range tong.spec.KinNames {
+		if _, joined := kins.FindName(kinName); !joined {
+			missing = append(missing, kinName)
+		}
+	}
+	if len(missing) > 0 && kins.Count() < c.config.TongKinCap {
+		return c.refreshTong(tong, now, "waiting_kins:"+strings.Join(missing, ","))
+	}
+	c.setTongState(tong, tongDone, now, "postconditions_met")
+	c.log("ORG_TONG_DONE", "tong", tong.spec.Name, "kins", kins.Count())
+	return Plan{State: tongDone.String()}
+}
+
+func (c *Coordinator) refreshTong(tong *tongRuntime, now time.Time, reason string) Plan {
+	if !tong.lastRefresh.IsZero() && now.Sub(tong.lastRefresh) < c.config.RefreshInterval {
+		return Plan{State: tong.state.String(), Reason: reason}
+	}
+	tong.lastRefresh = now
+	return Plan{
+		Packets: [][]byte{gstong.BuildRefresh(-1), gstong.BuildRequestAllKins()},
+		State:   tong.state.String(),
+		Reason:  reason,
+	}
+}
+
+// stepTongInvite mời các tộc cấu hình chưa vào bang.
+func (c *Coordinator) stepTongInvite(tong *tongRuntime, kins *gstong.AllKinInfo, now time.Time) (Plan, bool) {
+	if !c.config.InviteEnabled {
+		return Plan{}, true
+	}
+	if kins.Count() >= c.config.TongKinCap {
+		if !tong.tongFull {
+			tong.tongFull = true
+			c.log("ORG_TONG_FULL", "tong", tong.spec.Name, "kins", kins.Count())
+		}
+		return Plan{}, true
+	}
+	tong.tongFull = false
+
+	for _, kinName := range tong.spec.KinNames {
+		if _, joined := kins.FindName(kinName); joined {
+			continue
+		}
+		kinSpec, ok := c.catalog.Kin(kinName)
+		if !ok {
+			continue
+		}
+		state := c.roleSnapshot(kinSpec.LeaderName)
+		// Mời được thì tộc trưởng phải online (server tra bằng PlayerID), đã có
+		// tộc, đang là tộc trưởng và tộc chưa thuộc bang nào.
+		if state == nil || !state.online || state.snapshot.PlayerID == 0 ||
+			state.snapshot.Kin.KinID == 0 || state.snapshot.Kin.Figure != 1 ||
+			state.snapshot.Kin.TongID != 0 {
+			continue
+		}
+		if last, invited := tong.invited[strings.ToLower(kinName)]; invited &&
+			now.Sub(last) < c.config.InviteTTL {
+			continue
+		}
+		packet, err := gsscript.BuildTongInvite(state.snapshot.PlayerID)
+		if err != nil {
+			c.log("ORG_INVITE_BUILD_FAIL", "type", "tong", "tong", tong.spec.Name,
+				"target_kin", kinName, "error", err.Error())
+			continue
+		}
+		tong.invited[strings.ToLower(kinName)] = now
+		c.setTongState(tong, tongInviteKins, now, "invite_kin")
+		c.log("ORG_INVITE_SENT", "type", "tong", "tong", tong.spec.Name,
+			"target_kin", kinName, "target", kinSpec.LeaderName,
+			"target_player_id", uint32(state.snapshot.PlayerID))
+		return Plan{
+			Packets: [][]byte{packet, gstong.BuildRequestAllKins()},
+			State:   tongInviteKins.String(),
+		}, false
+	}
+	return Plan{}, true
+}
+
+// stepTongOffices đối chiếu chức vụ bang với cấu hình.
+//
+// Chỉ có ĐÚNG MỘT lệnh được gửi ở đây: bổ nhiệm phó bang chủ. Bang chủ nhận
+// figure 1 khi lập bang, còn trưởng lão nhận figure 0 khi vào bang, nên hai
+// chức vụ đó chỉ cần XÁC MINH — và server cũng không có lệnh hạ an toàn về
+// slot chung 0 nếu chúng lệch.
+func (c *Coordinator) stepTongOffices(tong *tongRuntime, kins *gstong.AllKinInfo, now time.Time) (Plan, bool) {
+	if !c.config.OfficeEnabled {
+		return Plan{}, true
+	}
+
+	master, joined := kins.FindName(tong.spec.MasterKin)
+	if !joined {
+		return c.blockTong(tong, now, "master_kin_missing"), false
+	}
+	if master.TongFigure != gstong.FigureMaster {
+		return c.blockTong(tong, now, "master_figure_drift:"+master.TongFigure.Name()), false
+	}
+
+	for _, elderKin := range tong.spec.ElderKins {
+		entry, joined := kins.FindName(elderKin)
+		if !joined {
+			return Plan{State: tongOffices.String(), Reason: "elder_not_joined:" + elderKin}, false
+		}
+		if entry.TongFigure != gstong.FigureElder {
+			return c.blockTong(tong, now, "elder_figure_drift:"+elderKin+":"+entry.TongFigure.Name()), false
+		}
+	}
+
+	if tong.spec.ViceKin == "" {
+		return Plan{}, true
+	}
+	vice, joined := kins.FindName(tong.spec.ViceKin)
+	if !joined {
+		return Plan{State: tongOffices.String(), Reason: "vice_not_joined"}, false
+	}
+	if vice.TongFigure == gstong.FigureViceMaster {
+		return Plan{}, true
+	}
+	if vice.TongFigure != gstong.FigureElder {
+		return c.blockTong(tong, now, "vice_figure_drift:"+vice.TongFigure.Name()), false
+	}
+	// Nếu một tộc khác đang giữ slot phó bang chủ thì server sẽ tự hạ nó xuống.
+	// Mặc định không làm: đó là cướp chức của một tộc ngoài cấu hình.
+	for _, entry := range kins.Kins {
+		if entry.Deleted || entry.KinID == vice.KinID {
+			continue
+		}
+		if entry.TongFigure == gstong.FigureViceMaster && !c.config.ReplaceOffice {
+			return c.blockTong(tong, now, "office_drift_vice:"+entry.Name), false
+		}
+	}
+	captain, hasCaptain := vice.Captain()
+	if !hasCaptain {
+		// Không có bản ghi tộc trưởng trong đồng bộ: xin lại thay vì đoán id.
+		return c.refreshTong(tong, now, "vice_captain_unknown"), false
+	}
+	if !tong.lastAppoint.IsZero() && now.Sub(tong.lastAppoint) < c.config.SyncTimeout {
+		return Plan{State: tongOffices.String(), Reason: "appoint_pending"}, false
+	}
+	packet, err := gsscript.BuildTongSetViceMaster(vice.KinID, captain.MemberID)
+	if err != nil {
+		return c.blockTong(tong, now, "build_appoint_failed:"+err.Error()), false
+	}
+	tong.lastAppoint = now
+	c.setTongState(tong, tongOffices, now, "appoint_vice")
+	c.log("ORG_TONG_OFFICE_RECONCILE", "tong", tong.spec.Name,
+		"kin", vice.Name, "kin_id", uint32(vice.KinID),
+		"captain_member_id", uint32(captain.MemberID),
+		"desired_figure", int(gstong.FigureViceMaster),
+		"actual_figure", int(vice.TongFigure))
+	return Plan{
+		Packets: [][]byte{packet, gstong.BuildRequestAllKins()},
+		State:   tongOffices.String(),
+	}, false
+}

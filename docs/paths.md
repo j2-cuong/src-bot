@@ -28,6 +28,9 @@ Lưu ý: thư mục server tên `Sever` (thiếu chữ `r`). Đó là tên thậ
 | Packet Bishop | `$BOT\bot-platform\bot-runtime\bishop` |
 | Script build | `$BOT\build\build-loginprobe.bat` |
 | Artifact triển khai | `$BOT\build\bot-platform` |
+| Lua triển khai GS/GC | `$BOT\build\bot-platform\Sever` |
+| Công cụ giải nén map | `$BOT\bot-platform\tools\mapextract\extract-map-paks.ps1` |
+| Công cụ kiểm tra native path | `$BOT\bot-platform\tools\nativepathcheck` |
 
 ## Source game gốc (tham khảo)
 
@@ -54,7 +57,7 @@ Lưu ý: thư mục server tên `Sever` (thiếu chữ `r`). Đó là tên thậ
 | Danh sách map (TSV) | `$GS\setting\map\maplist.txt` |
 | Danh sách map (INI) | `$GS\setting\map\maplist.ini` |
 | NPC từng map | `$GS\setting\map\map_info\<InfoFile>\info.txt` |
-| Ô bẫy sang map khác | `$GS\setting\map\map_info\<InfoFile>	rap	o_<đích>.txt` (2 cột TRAPX/TRAPY, toạ độ MPS) |
+| Ô bẫy sang map khác | `$GS\setting\map\map_info\<InfoFile>\trap\to_<đích>.txt` (2 cột TRAPX/TRAPY, toạ độ MPS) |
 | Địa hình đã giải nén | `$GS\map_publish\<ResName>\v_<Y>\<X>_region_s.dat` |
 | Địa hình đóng gói | `$GS\pak\map_publish_s.pak` |
 | Chỉ mục pak (text) | `$GS\pak\map_publish_s.pak.txt` |
@@ -64,19 +67,19 @@ Lưu ý: thư mục server tên `Sever` (thiếu chữ `r`). Đó là tên thậ
 
 ## Dữ liệu địa hình của bot
 
-Sinh một lần bằng `build/extract-map-paks.ps1` rồi `tools/mapdb`; runtime chỉ đọc file cuối cùng.
+Sinh một lần bằng `tools/mapextract/extract-map-paks.ps1` rồi `tools/mapdb`; runtime chỉ đọc file cuối cùng.
 
 | Nội dung | Đường dẫn |
 |---|---|
 | Tài sản đã trích xuất | `build\map-assets-extracted\` |
 | Danh sách map id được phép | `build\map-assets-extracted\manifest\selected-map-ids.tsv` |
 | `path.txt` theo tài nguyên | `build\map-assets-extracted\client-named\map_publish\<ResName>\path.txt` |
-| `region_s.dat` theo tài nguyên | `build\map-assets-extracted\server\map_publish\<ResName>_<Y>\<X>_region_s.dat` |
-| File bot đọc lúc chạy | `buildot-platform\mapdata.db` (cạnh `loginprobe.exe`) |
+| `region_s.dat` theo tài nguyên | `build\map-assets-extracted\server\map_publish\<ResName>\v_<Y>\<X>_region_s.dat` |
+| File bot đọc lúc chạy | `build\bot-platform\mapdata.db` (cạnh `loginprobe.exe`) |
 
 ```powershell
 cd bot-platform
-go run ./tools/mapdb -assets ..uild\map-assets-extracted -gs "$GS" -out ..uildot-platform\mapdata.db
+go run ./tools/mapdb -assets ..\build\map-assets-extracted -gs "$GS" -out ..\build\bot-platform\mapdata.db
 ```
 
 ## Client

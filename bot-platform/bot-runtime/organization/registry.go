@@ -1,0 +1,157 @@
+package organization
+
+import (
+	"math"
+	"strings"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/gskin"
+	"kiemthe/bot-platform/bot-runtime/gsscript"
+	"kiemthe/bot-platform/bot-runtime/gstong"
+)
+
+// Snapshot là ảnh chụp trạng thái một phiên bot tại một nhịp Tick.
+//
+// Mọi trường đều là thứ SERVER đã nói, không phải suy diễn từ cấu hình. Đây là
+// nguyên tắc chi phối cả package: cấu hình nói bot NÊN ở đâu, snapshot nói nó
+// ĐANG ở đâu, và mọi quyết định chỉ được dựa vào cái sau.
+type Snapshot struct {
+	// Generation tăng mỗi lần phiên kết nối lại. Mọi hành động đã cấp cho
+	// generation cũ đều hết hiệu lực.
+	Generation uint64
+
+	PlayerID  gsscript.PlayerID
+	SelfNpcID uint32
+
+	MapTemplateID int32
+	SubWorldID    int32
+	X             int32
+	Y             int32
+	HasPosition   bool
+
+	Level byte
+	Camp  gsscript.Camp
+	Cash  uint32
+	// HasCash phân biệt "chưa biết tiền" với "biết là 0".
+	HasCash bool
+
+	TeamID       uint32
+	TeamLeaderID gsscript.PlayerID
+	TeamMembers  []string
+
+	// Kin là KINSTATE của chính bot; KinID = 0 nghĩa là chưa có tộc.
+	Kin gskin.State
+	// KinRoster là BASEINFO gần nhất, nil khi chưa xin được.
+	KinRoster *gskin.BaseInfo
+	// TongBase và TongKins chỉ có ở nhân vật đang thuộc một bang.
+	TongBase *gstong.BaseInfo
+	TongKins *gstong.AllKinInfo
+
+	// MoverBusy cho biết bot đang đi dở một chặng.
+	MoverBusy bool
+}
+
+// roleState là những gì coordinator nhớ về một nhân vật giữa các nhịp.
+type roleState struct {
+	info     RoleInfo
+	snapshot Snapshot
+	seenAt   time.Time
+	online   bool
+	// friendReadyAt is the first tick with a valid PlayerID for this generation.
+	// Relation data can lag behind game entry, so friendship waits briefly.
+	friendReadyAt time.Time
+
+	// pendingKinInvite / pendingTongInvite là lời mời đã được kiểm và đang chờ
+	// phiên tương ứng gửi câu trả lời.
+	pendingKinInvite  *kinInvite
+	pendingTongInvite *tongInvite
+
+	// lastAction chặn việc cấp hai việc liên tiếp quá gần nhau cho cùng một
+	// nhân vật.
+	lastAction time.Time
+
+	// pendingLeaveTeam là cờ do admin đặt (qua Thẻ Admin): nhân vật này phải rời
+	// PT hiện tại ngay nhịp sau. Tách khỏi FSM tộc/bang vì đây là lệnh thủ công,
+	// không phải bước trong luồng tự động.
+	pendingLeaveTeam bool
+
+	// pendingTeamDismissID targets one concrete server team. Keeping the ID avoids
+	// making a bot leave a different party if its team changes before the next tick.
+	pendingTeamDismissID uint32
+}
+
+// kinInvite là một lời mời vào tộc đã qua kiểm chứng.
+type kinInvite struct {
+	KinID       gsscript.KinID
+	InviterID   gsscript.KinMemberID
+	KinName     string
+	InviterName string
+	ReceivedAt  time.Time
+	Generation  uint64
+}
+
+// tongInvite là một lời mời tộc vào bang đã qua kiểm chứng.
+type tongInvite struct {
+	InviterPlayerID gsscript.PlayerID
+	TongName        string
+	InviterName     string
+	ReceivedAt      time.Time
+	Generation      uint64
+}
+
+// eligibleForKinCreate cho biết nhân vật này đủ điều kiện đứng trong PT lập tộc.
+//
+// Bốn hàng rào đều là của SERVER ($GS\script\kin\kinnpc.lua:18), không phải quy
+// ước của bot: chưa có tộc, đủ cấp, có phe, và biết PlayerID để mời vào đội.
+func (state *roleState) eligibleForKinCreate(config Config) bool {
+	return state.online &&
+		state.snapshot.PlayerID != 0 &&
+		state.snapshot.Kin.KinID == 0 &&
+		state.snapshot.Level >= config.KinCreateMinLevel &&
+		state.snapshot.Camp.Valid()
+}
+
+// eligibleForKinInvite cho biết nhân vật này có thể được mời vào tộc.
+func (state *roleState) eligibleForKinInvite(config Config) bool {
+	return state.online &&
+		state.snapshot.PlayerID != 0 &&
+		state.snapshot.Kin.KinID == 0 &&
+		state.snapshot.Level >= config.KinInviteMinLevel &&
+		state.snapshot.Camp.Valid()
+}
+
+// atEnvoy cho biết nhân vật đã đứng đúng chỗ tập kết chưa.
+func (state *roleState) atEnvoy(config Config) bool {
+	if !state.online || !state.snapshot.HasPosition {
+		return false
+	}
+	if state.snapshot.MapTemplateID != config.YangzhouMapID {
+		return false
+	}
+	deltaX := float64(state.snapshot.X - config.EnvoyX)
+	deltaY := float64(state.snapshot.Y - config.EnvoyY)
+	return math.Hypot(deltaX, deltaY) <= config.EnvoyRadius
+}
+
+// teamMatches kiểm tra danh sách đội KHỚP CHÍNH XÁC tập tên mong muốn.
+//
+// "Chính xác" là cố ý: thiếu người thì server từ chối, còn thừa người thì người
+// lạ đó vào tộc cùng nhóm sáng lập và nhận luôn figure chính thức. Cả hai đều
+// không được phép, nên điều kiện là bằng nhau chứ không phải bao hàm.
+func teamMatches(members []string, expected []string) bool {
+	if len(members) != len(expected) {
+		return false
+	}
+	remaining := make(map[string]int, len(expected))
+	for _, name := range expected {
+		remaining[strings.ToLower(strings.TrimSpace(name))]++
+	}
+	for _, name := range members {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if remaining[key] == 0 {
+			return false
+		}
+		remaining[key]--
+	}
+	return true
+}

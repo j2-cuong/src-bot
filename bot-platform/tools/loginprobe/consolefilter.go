@@ -1,0 +1,86 @@
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// installConsoleFilter thay os.Stdout bằng đầu ghi của một pipe, rồi lọc lại
+// từng dòng trước khi in ra màn hình thật.
+//
+// Lý do cần một bộ lọc TOÀN CỤC thay vì sửa từng chỗ gọi fmt.Printf: có hơn 30
+// điểm in trực tiếp rải khắp main.go/controller.go/application.go/runtime.go,
+// cộng với mọi dòng Event()/Debug() của botlog.Logger (chạy mỗi nhịp Tick cho
+// từng bot — đây mới là nguồn spam "move, xin càn khôn, mặc đồ"). Chặn ở một
+// chỗ duy nhất, ngay chỗ ghi ra file descriptor thật, là cách duy nhất không
+// phải sửa từng nơi mà vẫn chắc chắn không sót.
+//
+// KHÔNG đụng tới os.Stderr: mọi Logger.Error(...) và mọi lỗi ghi thẳng bằng
+// fmt.Fprintf(os.Stderr, ...) vẫn ra màn hình y như cũ — đúng yêu cầu "log lỗi
+// của các phase khác được phép in".
+func installConsoleFilter() {
+	real := os.Stdout
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		// Không lọc được thì thà in nguyên xi còn hơn im lặng mất hết log.
+		return
+	}
+	os.Stdout = writer
+
+	go func() {
+		scanner := bufio.NewScanner(reader)
+		scanner.Buffer(make([]byte, 64*1024), 1<<20)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if consoleLineAllowed(line) {
+				fmt.Fprintln(real, line)
+			}
+		}
+	}()
+}
+
+// consoleLineAllowed cho biết một dòng log có được phép lên màn hình không.
+//
+// Phiên làm việc này chỉ cần thấy: log phase 3 (tiền tố "ORG_"/"ORGANIZATION"),
+// mục Thao tác Team vừa bổ sung ("BOT_TEAM_DISMISS_*"), và thông báo tài khoản
+// login thành công ("LOGIN_OK"/"GAME_ENTER_OK"). Toàn bộ log khác (di chuyển,
+// xin Càn Khôn Phù, mặc đồ, khởi tạo nhân vật, thống kê định kỳ...) đều bị bỏ —
+// chúng không mất, chỉ không còn lên MÀN HÌNH; đổi hướng ra file
+// (`loginprobe.exe > phase3.log`) vẫn thấy đủ vì bộ lọc này chỉ áp cho stdout
+// của tiến trình, không xoá logic ghi log.
+//
+// Mọi dòng trong codebase đều theo khuôn "TÊN_SỰ_KIỆN khoá=giá_trị ...", nên so
+// khớp đúng TỪ ĐẦU TIÊN là đủ, không cần phân tích cả dòng.
+func consoleLineAllowed(line string) bool {
+	name, _, _ := strings.Cut(strings.TrimSpace(line), " ")
+	if name == "ORG_CALLBACK_UNSTRUCTURED" {
+		return false
+	}
+	if name == "ORG_CALLBACK" {
+		return strings.Contains(line, " name=Kin:") ||
+			strings.Contains(line, " name=Tong:") ||
+			strings.Contains(line, " name=\"Kin:") ||
+			strings.Contains(line, " name=\"Tong:")
+	}
+	switch {
+	case strings.HasPrefix(name, "ORG_"),
+		strings.HasPrefix(name, "ORGANIZATION"),
+		strings.HasPrefix(name, "BOT_TEAM_DISMISS"):
+		return true
+	}
+	switch name {
+	case "LOGIN_OK", "GAME_ENTER_OK", "ADMIN_API_OK", "BOT_COMMAND_QUEUE_OK", "BOT_COMMAND_OK":
+		return true
+	// Vòng đời kết nối của một phiên: cần để thấy một tài khoản có đang
+	// RỚT MẠNG RỒI NỐI LẠI LIÊN TỤC hay không — nếu không thấy dòng nào ở đây
+	// mà phase 3 cũng đứng im thì đó là bằng chứng phiên vẫn sống, cứ đang chờ
+	// server; ngược lại thấy lặp đi lặp lại thì đó mới đúng là đầu mối kẹt.
+	// Không phải log tần suất cao (một dòng mỗi lần kết nối, không phải mỗi
+	// nhịp Tick) nên không tính là "spam" mà bản lọc này được lập ra để chặn.
+	case "ACCOUNT_CONNECT_START", "RECONNECT_SCHEDULED":
+		return true
+	}
+	return false
+}

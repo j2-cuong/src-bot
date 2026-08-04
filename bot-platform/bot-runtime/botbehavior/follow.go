@@ -55,7 +55,7 @@ func (p followPhase) name() string {
 //
 // Có hai đường bám theo tách biệt hoàn toàn:
 //
-//   - Cùng SubWorld: luôn chạy bộ (trên lưng ngựa), bất kể xa hay tạm mất dấu.
+//   - Cùng SubWorld: di chuyển tới đội trưởng, ở xa bắt buộc cưỡi ngựa.
 //   - Khác SubWorld: mới được dùng Càn Khôn Phù.
 //
 // Thực thể đội trưởng trong World là bằng chứng cùng SubWorld mạnh hơn MapID
@@ -82,6 +82,9 @@ type Follower struct {
 	// lateral là độ lệch ngang riêng của bot này khi đứng sau đội trưởng. Không
 	// có nó thì cả đội xếp chồng lên một điểm.
 	lateral float64
+	// leaderNear tạo hysteresis cho việc lên/xuống ngựa: sau khi đã tới gần, đội
+	// trưởng phải ra khỏi một vòng rộng hơn mới khiến bot lên ngựa đuổi tiếp.
+	leaderNear bool
 
 	lastLeaderPos  mapdata.Point
 	hasLeaderPos   bool
@@ -157,8 +160,23 @@ func formationLateral(config Config, random *rand.Rand) float64 {
 // không bật chế độ đi lang thang đè lên.
 func (f *Follower) Tick(now time.Time) bool {
 	if !f.config.EnableFollowLeader || !f.team.InTeam() {
+		f.leaderNear = false
 		if f.phase != phaseIdle {
 			f.setPhase(now, phaseIdle, "left_team")
+		}
+		return false
+	}
+	// Chính mình là đội trưởng thì không có ai để bám theo.
+	//
+	// Không có nhánh này, đội trưởng tự tra ra CHÍNH MÌNH trong World, thấy
+	// khoảng cách bằng 0 nên tưởng đã tới nơi, rồi gọi Mover.Stop mỗi nhịp —
+	// tức là tự khoá chân mình vĩnh viễn. Chuyện này chỉ lộ ra từ phase 3, khi
+	// bot bắt đầu tự tạo tổ đội thay vì luôn được người khác mời.
+	if self, known := f.world.Self(); known && self.PlayerID != 0 &&
+		self.PlayerID == f.team.LeaderID() {
+		f.leaderNear = false
+		if f.phase != phaseIdle {
+			f.setPhase(now, phaseIdle, "self_is_leader")
 		}
 		return false
 	}
@@ -290,17 +308,29 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 	// a non-zero lateral offset permanently "too far" even after arrival, so
 	// each recheck chooses another point on the ring around a stationary leader.
 	formationRadius := math.Hypot(f.config.FollowDistance, f.lateral)
-	const stopSlack = 24.0
-	if gap <= formationRadius+stopSlack {
+	// ArriveRadius vừa là sai số vị trí thực tế, vừa tạo một vành đủ rộng để đội
+	// trưởng nhích vài bước không làm bot lên/xuống ngựa liên tục. Khi đã vào vùng
+	// gần, phải ra xa thêm một ArriveRadius nữa mới bắt đầu đuổi lại.
+	nearSlack := max(24.0, f.config.ArriveRadius)
+	nearRadius := formationRadius + nearSlack
+	resumeRadius := nearRadius + nearSlack
+	inNearRange := gap <= nearRadius || (f.leaderNear && gap <= resumeRadius)
+	if inNearRange {
+		f.leaderNear = true
 		if f.mover.Busy() {
 			f.mover.Stop(now, "leader_in_range")
 		}
+		// Gọi cả khi Mover đang idle: bot có thể đã cưỡi ngựa từ hành trình trước
+		// hoặc vừa nhận một ACK lên ngựa muộn sau khi đích đã bị huỷ.
+		f.mover.Dismount(now, "leader_near")
 		f.log.Debug("FOLLOW_IN_RANGE",
 			"leader", leaderName,
 			"gap", int(gap),
-			"formation_radius", int(formationRadius))
+			"near_radius", int(nearRadius),
+			"resume_radius", int(resumeRadius))
 		return
 	}
+	f.leaderNear = false
 	target := f.formationPoint(selfPoint, leaderPoint, leaderDelta, leaderMoving)
 	if goal, hasGoal := f.mover.Goal(); f.mover.Busy() && hasGoal {
 		// Ngưỡng tính lại đường nới rộng theo khoảng cách còn lại. Ở xa 4000 MPS
@@ -325,7 +355,7 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 		"target_x", target.X, "target_y", target.Y,
 		"leader_moving", leaderMoving,
 		"visible", seen)
-	f.mover.GoTo(now, target, true)
+	f.mover.GoToMounted(now, target, true)
 }
 
 // formationPoint tính điểm đứng phía sau đội trưởng.
@@ -421,6 +451,7 @@ func (f *Follower) arrivedAfterTeleport(now time.Time) bool {
 		"waited_ms", now.Sub(f.phaseSince).Milliseconds())
 	f.setPhase(now, phaseIdle, "self_moved")
 	f.hasLeaderPos = false
+	f.leaderNear = false
 	// Khoảng chờ "mất dấu" phải đếm lại từ đây: npc id của đội trưởng chỉ học
 	// được qua gói s2c_syncnpc của region, và bot vừa bị dời sang chỗ khác.
 	f.blindSince = time.Time{}
@@ -577,6 +608,7 @@ func (f *Follower) OnMapChanged(now time.Time) {
 	}
 	f.setPhase(now, phaseIdle, "map_changed")
 	f.hasLeaderPos = false
+	f.leaderNear = false
 	f.blindSince = time.Time{}
 	f.lastCheck = time.Time{}
 	f.dialogLeader = ""

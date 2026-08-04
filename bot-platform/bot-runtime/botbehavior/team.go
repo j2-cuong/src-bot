@@ -12,9 +12,8 @@ import (
 
 // TeamState theo dõi tình trạng tổ đội và tự động chấp nhận lời mời.
 //
-// Nguyên tắc quan trọng: KHÔNG bao giờ tự suy ra là đã vào đội. Server bỏ gói
-// im lặng ở nhiều nhánh, nên chỉ khi nhận được SELF_INFO hoặc SELF_ADD mới
-// được coi là đã vào đội thật.
+// Nguyên tắc quan trọng: KHÔNG bao giờ tự suy ra là đã vào đội. Chỉ callback
+// CREATE_OK hoặc SELF_INFO từ server mới được thay đổi TeamID cục bộ.
 type TeamState struct {
 	config Config
 	log    *botlog.Logger
@@ -24,6 +23,14 @@ type TeamState struct {
 	teamID   uint32
 	leaderID uint32
 	members  []gsteam.Member
+	selfName string
+	// selfCreatedTeam distinguishes a create acknowledgement waiting for world
+	// identity from an incomplete SELF_INFO for a team led by somebody else.
+	selfCreatedTeam bool
+	// selfPlayerID cho phép phân biệt "chính bot rời PT" với "một đồng
+	// đội rời PT". Server chỉ gửi một SyncLeave mang PlayerID của chính
+	// client khi giải tán, nên không thể suy ra việc rời nhóm từ số member còn lại.
+	selfPlayerID uint32
 	// pendingReplyAt là thời điểm sẽ trả lời lời mời đang chờ; zero nghĩa là
 	// không có lời mời nào.
 	pendingReplyAt time.Time
@@ -36,6 +43,51 @@ type TeamState struct {
 	// trưởng, hoặc đồng đội sang map khác. Phần bám theo so hai lần đọc để bỏ
 	// qua nhịp chờ định kỳ — đội trưởng đổi map là lúc từng giây đều đắt.
 	revision uint64
+
+	// inviteGate là cổng bổ sung do phần tổ chức cài vào. Trong lúc bot đang
+	// tham gia một nghi thức lập tộc/lập bang, PT là tài nguyên của nghi thức đó
+	// và nhận lời mời từ người khác nghĩa là mất người đúng lúc cần họ.
+	inviteGate func(inviter string) bool
+	joinGate   func(applicant string) bool
+}
+
+// SetInviteGate cài thêm một điều kiện nhận lời mời vào đội. nil để gỡ bỏ.
+func (t *TeamState) SetInviteGate(gate func(inviter string) bool) {
+	t.inviteGate = gate
+}
+
+// SetJoinGate restricts applications received while this bot is captain.
+func (t *TeamState) SetJoinGate(gate func(applicant string) bool) {
+	t.joinGate = gate
+}
+
+// SetSelfPlayerID nạp PlayerID của chính bot sau khi world tracker đã nhận
+// đủ gói đồng bộ NPC. PlayerID không đổi trong suốt phiên nhân vật.
+func (t *TeamState) SetSelfPlayerID(playerID uint32) {
+	if playerID != 0 {
+		t.selfPlayerID = playerID
+		if t.selfCreatedTeam && t.teamID != 0 && t.leaderID == 0 {
+			t.leaderID = playerID
+			t.members = []gsteam.Member{{PlayerID: playerID, Online: true, Name: t.selfName}}
+			t.revision++
+		}
+	}
+}
+
+// SetSelfName supplies the configured role name used to seed the roster after
+// this character creates a team. The create acknowledgement has no name field.
+func (t *TeamState) SetSelfName(name string) {
+	t.selfName = strings.TrimSpace(name)
+	if t.teamID == 0 || t.selfPlayerID == 0 {
+		return
+	}
+	for index := range t.members {
+		if t.members[index].PlayerID == t.selfPlayerID && t.members[index].Name == "" {
+			t.members[index].Name = t.selfName
+			t.revision++
+			return
+		}
+	}
 }
 
 // NewTeamState tạo bộ theo dõi tổ đội.
@@ -68,6 +120,8 @@ func (t *TeamState) Handle(packet gsprotocol.Packet, now time.Time) bool {
 		t.onJoinRequest(packet.Payload)
 	case gsteam.SyncSelfInfo:
 		t.onSelfInfo(packet.Payload)
+	case gsteam.SyncCreateOK:
+		t.onCreateOK(packet.Payload)
 	case gsteam.SyncSelfAdd:
 		t.log.Event("TEAM_SELF_ADD")
 	case gsteam.SyncAddMember:
@@ -82,6 +136,30 @@ func (t *TeamState) Handle(packet gsprotocol.Packet, now time.Time) bool {
 		t.log.Debug("TEAM_SUB_IGNORED", "sub", subMessage, "bytes", len(packet.Payload))
 	}
 	return true
+}
+
+// onCreateOK records the server-assigned TeamID immediately. The server does
+// not always follow this acknowledgement with SELF_INFO, so ignoring it leaves
+// the bot believing it is ungrouped until the next login.
+func (t *TeamState) onCreateOK(payload []byte) {
+	result, ok := gsteam.ParseCreateResult(payload)
+	if !ok {
+		t.log.Error("TEAM_CREATE_OK_PARSE_FAIL", "bytes", len(payload))
+		return
+	}
+	previous := t.teamID
+	t.teamID = result.TeamID
+	t.leaderID = t.selfPlayerID
+	t.selfCreatedTeam = true
+	t.members = nil
+	if t.selfPlayerID != 0 {
+		t.members = []gsteam.Member{{PlayerID: t.selfPlayerID, Online: true, Name: t.selfName}}
+	}
+	t.pendingReplyAt = time.Time{}
+	t.pendingInvite = gsteam.Invite{}
+	t.revision++
+	t.log.Event("TEAM_CREATED", "team_id", result.TeamID, "leader_id", t.leaderID,
+		"previous_team_id", previous)
 }
 
 // onInvite ghi nhận một lời mời vào đội và hẹn thời điểm trả lời.
@@ -109,6 +187,10 @@ func (t *TeamState) onInvite(payload []byte, now time.Time) {
 		t.log.Event("TEAM_INVITE_SKIP", "reason", "not_in_whitelist", "leader", invite.Name)
 		return
 	}
+	if t.inviteGate != nil && !t.inviteGate(invite.Name) {
+		t.log.Event("TEAM_INVITE_SKIP", "reason", "organization_gate", "leader", invite.Name)
+		return
+	}
 	if repliedAt, seen := t.repliedTo[invite.LeaderID]; seen && now.Sub(repliedAt) < 30*time.Second {
 		t.log.Event("TEAM_INVITE_SKIP", "reason", "already_replied", "leader", invite.Name)
 		return
@@ -133,6 +215,10 @@ func (t *TeamState) onJoinRequest(payload []byte) {
 		t.log.Event("TEAM_JOIN_REQUEST_SKIP", "player", request.Name)
 		return
 	}
+	if t.joinGate != nil && !t.joinGate(request.Name) {
+		t.log.Event("TEAM_JOIN_REQUEST_SKIP", "player", request.Name, "reason", "organization_gate")
+		return
+	}
 	if err := t.send.Send(gsteam.BuildAcceptMember(request.PlayerID, true)); err != nil {
 		t.log.Error("TEAM_ACCEPT_MEMBER_SEND_FAIL", "player", request.Name, "error", err)
 		return
@@ -150,6 +236,7 @@ func (t *TeamState) onSelfInfo(payload []byte) {
 	}
 	previous := t.teamID
 	t.teamID = info.TeamID
+	t.selfCreatedTeam = false
 	t.members = info.Members
 	if t.pendingInvite.LeaderID != 0 {
 		for index := range t.members {
@@ -165,6 +252,13 @@ func (t *TeamState) onSelfInfo(payload []byte) {
 		t.leaderID = 0
 	}
 	t.revision++
+	if previous != 0 && info.TeamID == 0 {
+		t.pendingReplyAt = time.Time{}
+		t.pendingInvite = gsteam.Invite{}
+		clear(t.repliedTo)
+		t.log.Event("TEAM_LEFT", "team_id", previous)
+		return
+	}
 	if previous != info.TeamID {
 		t.log.Event("TEAM_JOINED", "team_id", info.TeamID, "members", len(info.Members), "leader_id", t.leaderID)
 		return
@@ -204,6 +298,16 @@ func (t *TeamState) onLeave(payload []byte) {
 		return
 	}
 	t.log.Event("TEAM_MEMBER_LEFT", "player_id", playerID)
+	if t.selfPlayerID != 0 && playerID == t.selfPlayerID {
+		t.log.Event("TEAM_LEFT", "team_id", t.teamID)
+		t.teamID, t.leaderID, t.members = 0, 0, nil
+		t.selfCreatedTeam = false
+		t.pendingReplyAt = time.Time{}
+		t.pendingInvite = gsteam.Invite{}
+		clear(t.repliedTo)
+		t.revision++
+		return
+	}
 	remaining := t.members[:0]
 	for _, member := range t.members {
 		if member.PlayerID != playerID {
@@ -211,9 +315,12 @@ func (t *TeamState) onLeave(payload []byte) {
 		}
 	}
 	t.members = remaining
+	t.revision++
 	if len(t.members) <= 1 {
 		t.log.Event("TEAM_DISBANDED", "team_id", t.teamID)
 		t.teamID, t.leaderID, t.members = 0, 0, nil
+		t.selfCreatedTeam = false
+		clear(t.repliedTo)
 	}
 }
 
@@ -282,6 +389,9 @@ func (t *TeamState) onChangeLeader(payload []byte) {
 		return
 	}
 	t.leaderID = gsprotocol.U32(payload, 8)
+	if t.leaderID != t.selfPlayerID {
+		t.selfCreatedTeam = false
+	}
 	// Giữ quy ước "phần tử đầu là đội trưởng" giống client, để mọi chỗ đọc danh
 	// sách đều thấy một trạng thái nhất quán.
 	for index := range t.members {
@@ -304,6 +414,11 @@ func (t *TeamState) Tick(now time.Time) {
 
 	if t.teamID != 0 {
 		t.log.Event("TEAM_INVITE_DROP", "reason", "joined_meanwhile", "leader", invite.Name)
+		return
+	}
+	if t.inviteGate != nil && !t.inviteGate(invite.Name) {
+		t.pendingInvite = gsteam.Invite{}
+		t.log.Event("TEAM_INVITE_DROP", "reason", "organization_gate_changed", "leader", invite.Name)
 		return
 	}
 	if err := t.send.Send(gsteam.BuildReplyInvite(invite.LeaderID, true)); err != nil {
@@ -338,6 +453,26 @@ func (t *TeamState) InTeam() bool {
 // LeaderID trả về playerID của đội trưởng, 0 khi không ở trong đội.
 func (t *TeamState) LeaderID() uint32 {
 	return t.leaderID
+}
+
+// TeamID trả về id đội hiện tại, 0 khi không ở trong đội.
+func (t *TeamState) TeamID() uint32 {
+	return t.teamID
+}
+
+// MemberNames trả về tên mọi thành viên đang trong đội.
+//
+// Bỏ qua bản ghi chưa có tên: gói trạng thái thành viên có thể tới trước gói
+// thông tin đội, và một dòng chưa có tên không chứng minh được ai đang ở trong
+// đội — dùng nó để đối chiếu đội hình sẽ cho kết quả sai.
+func (t *TeamState) MemberNames() []string {
+	names := make([]string, 0, len(t.members))
+	for _, member := range t.members {
+		if strings.TrimSpace(member.Name) != "" {
+			names = append(names, member.Name)
+		}
+	}
+	return names
 }
 
 // Revision trả về số lần trạng thái đội đổi theo hướng cần phản ứng ngay. Nơi

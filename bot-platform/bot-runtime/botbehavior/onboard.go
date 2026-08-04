@@ -361,15 +361,27 @@ func (o *Onboarder) tickWaitReady(character gschar.State, now time.Time) {
 	// thay cho "phiên vừa tạo nhân vật" để một lần rớt mạng giữa chừng không bỏ
 	// lại một nhân vật không phái vĩnh viễn.
 	//
-	// Đã có phái thì mọi bước còn lại đều bị server chặn sẵn, nên mặc định là
-	// đứng im.
+	// Đã có phái nhưng chưa có hệ là một trạng thái khởi tạo dở dang có thể tồn
+	// tại qua lần đăng nhập sau. Phải tiếp tục chốt hệ dù roleCreated của phiên
+	// mới là false; nếu không bot sẽ mắc kẹt vĩnh viễn ở đúng trạng thái này.
+	//
+	// Chỉ tự phục hồi khi phái hiện tại khớp cấu hình và hệ vẫn bằng 0. Nhân vật
+	// đã chốt hệ tiếp tục dùng hàng rào OnboardExistingRole như trước, tránh mở
+	// lại chuỗi nhận/mặc đồ trên một nhân vật cũ.
 	if character.Faction != 0 && !o.roleCreated && !o.config.OnboardExistingRole {
-		o.log.Event("ONBOARD_SKIPPED",
-			"reason", "already_joined",
-			"faction", character.Faction,
-			"hint", "đặt BOT_ONBOARD_EXISTING_ROLE=1 nếu vẫn muốn nhận đồ và mặc lại")
-		o.advance(now, onboardIdle)
-		return
+		if character.Faction == o.faction.ID && character.Route == 0 {
+			o.log.Event("ONBOARD_RECOVERING",
+				"reason", "route_missing_after_join",
+				"faction", character.Faction)
+		} else {
+			o.log.Event("ONBOARD_SKIPPED",
+				"reason", "already_joined",
+				"faction", character.Faction,
+				"route", character.Route,
+				"hint", "đặt BOT_ONBOARD_EXISTING_ROLE=1 nếu vẫn muốn nhận đồ và mặc lại")
+			o.advance(now, onboardIdle)
+			return
+		}
 	}
 	// Join2 gọi me.LeaveTeam() (menpainpc.lua:339). Nhập môn khi đang trong đội
 	// sẽ đá bot ra, nên chờ tới lúc chưa vào đội — với nhân vật vừa tạo thì

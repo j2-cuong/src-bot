@@ -34,13 +34,15 @@ const (
 
 // Mã lệnh con chiều client -> server (enumTEAM_COMMAND_*).
 const (
-	CommandApplyInfo    uint8 = 1  // hỏi thông tin đội
-	CommandCreate       uint8 = 2  // tạo đội
-	CommandApplyJoin    uint8 = 4  // xin vào đội người khác
-	CommandAcceptMember uint8 = 6  // đồng ý cho người khác vào đội mình
-	CommandLeave        uint8 = 7  // rời đội
-	CommandInviteAdd    uint8 = 11 // mời người khác vào đội
-	CommandReplyInvite  uint8 = 13 // trả lời lời mời
+	CommandApplyInfo     uint8 = 1  // hỏi thông tin đội
+	CommandCreate        uint8 = 2  // tạo đội
+	CommandApplyJoin     uint8 = 4  // xin vào đội người khác
+	CommandAcceptMember  uint8 = 6  // đồng ý cho người khác vào đội mình
+	CommandLeave         uint8 = 7  // rời đội
+	CommandDismiss       uint8 = 10 // giải tán đội (chỉ đội trưởng)
+	CommandInviteAdd     uint8 = 11 // mời người khác vào đội theo PlayerID
+	CommandInviteAddName uint8 = 12 // mời người khác vào đội theo TÊN
+	CommandReplyInvite   uint8 = 13 // trả lời lời mời
 )
 
 // MaxMember là số thành viên tối đa một đội (KD_MAX_TEAM_MEMBER).
@@ -76,6 +78,12 @@ type Member struct {
 type SelfInfo struct {
 	TeamID  uint32
 	Members []Member
+}
+
+// CreateResult is the acknowledgement sent after this character creates a
+// team. Unlike SyncSelfInfo, it only carries the new server TeamID.
+type CreateResult struct {
+	TeamID uint32
 }
 
 // MemberState là cập nhật trạng thái một thành viên (S2C_TEAM_MEMBER_STATE).
@@ -150,6 +158,16 @@ func ParseSelfInfo(payload []byte) (SelfInfo, bool) {
 	return info, true
 }
 
+// ParseCreateResult reads S2C_TEAM_CREATE_TEAM_SUCCESS. Layout:
+// [4..7] dwTeamID.
+func ParseCreateResult(payload []byte) (CreateResult, bool) {
+	if len(payload) < 8 {
+		return CreateResult{}, false
+	}
+	result := CreateResult{TeamID: gsprotocol.U32(payload, 4)}
+	return result, result.TeamID != 0
+}
+
 // ParseMemberState đọc cập nhật trạng thái một thành viên.
 // Bố cục: [4..7] nPlayerId, [8] btOnline, [9] btLevel, [10..13] dwMapId.
 func ParseMemberState(payload []byte) (MemberState, bool) {
@@ -222,6 +240,42 @@ func BuildAcceptMember(playerID uint32, accept bool) []byte {
 // BuildLeave dựng gói rời đội (C2S_APPLY_LEAVE_TEAM). Tổng 8 byte, tham số bỏ trống.
 func BuildLeave() []byte {
 	return newPacket(8, CommandLeave)
+}
+
+// BuildCreate dựng gói tạo đội (C2S_CREATE_TEAM). Tổng 8 byte, tham số bỏ trống.
+//
+// Server có thể tự tạo đội khi nhận lời mời từ người chưa có đội, nhưng FSM vẫn
+// gửi lệnh này tường minh: có một bước riêng thì mới có timeout riêng và log
+// riêng, thay vì đoán xem việc mời đã kéo theo việc tạo hay chưa.
+func BuildCreate() []byte {
+	return newPacket(8, CommandCreate)
+}
+
+// BuildInvite dựng gói mời vào đội theo PlayerID. Tổng 8 byte: [4..7] PlayerID.
+func BuildInvite(playerID uint32) []byte {
+	packet := newPacket(8, CommandInviteAdd)
+	gsprotocol.PutU32(packet, 4, playerID)
+	return packet
+}
+
+// BuildInviteByName dựng gói mời vào đội theo TÊN nhân vật.
+// Tổng 36 byte: [4..35] chuỗi 32 byte đệm NUL.
+//
+// Đây là đường chính khi lập tộc/bang: coordinator biết tên từ bảng tài khoản
+// nhưng chưa chắc biết PlayerID của người đang ở GameServer khác, còn server thì
+// tự tra tên hộ.
+func BuildInviteByName(name string) []byte {
+	packet := newPacket(4+nameSize, CommandInviteAddName)
+	gsprotocol.PutCString(packet, 4, nameSize, name)
+	return packet
+}
+
+// BuildDismiss dựng gói giải tán đội. Tổng 8 byte, tham số bỏ trống.
+//
+// Chỉ dùng để dọn PT nghi thức khi việc lập tộc/bang thất bại. Lập thành công
+// thì chính server giải tán đội (KTeam.DisbandTeam trong OnKinNameResult_GS2).
+func BuildDismiss() []byte {
+	return newPacket(8, CommandDismiss)
 }
 
 // newPacket cấp phát một packet tổ đội chiều client với header đã điền sẵn:

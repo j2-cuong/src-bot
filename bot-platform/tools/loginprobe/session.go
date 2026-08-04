@@ -33,6 +33,8 @@ const (
 
 const playerExchangePacketSize = 23
 
+const gameLoginTimeout = 30 * time.Second
+
 // gameServerExchange là tín hiệu điều khiển transport, không phải lỗi phiên.
 // Server gửi GUID mới cùng cổng GS đích; client phải nối thẳng sang GS đó thay
 // vì chờ socket cũ bị đóng rồi đăng nhập lại từ Bishop.
@@ -81,17 +83,18 @@ func (s *secureSender) Send(packet []byte) error {
 // gameSession là một phiên đã vào game: đọc luồng packet, tự trả lời các gói
 // giữ kết nối và đẩy phần còn lại cho hành vi bot.
 type gameSession struct {
-	account  string
-	role     string
-	conn     net.Conn
-	stream   *securityStream
-	table    *gsprotocol.Table
-	packets  *gsprotocol.Stream
-	sender   *secureSender
-	bot      *botbehavior.Bot
-	log      *botlog.Logger
-	started  time.Time
-	playerID uint32
+	account    string
+	role       string
+	conn       net.Conn
+	stream     *securityStream
+	table      *gsprotocol.Table
+	packets    *gsprotocol.Stream
+	sender     *secureSender
+	bot        *botbehavior.Bot
+	log        *botlog.Logger
+	started    time.Time
+	playerID   uint32
+	onLoggedIn func()
 
 	syncAckSent      bool
 	loginCompletedAt time.Time
@@ -105,7 +108,8 @@ type gameSession struct {
 // không quay lại được nên tuyệt đối không chạy ở lần đăng nhập sau.
 func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 	table *gsprotocol.Table, router botbehavior.Router, granter botbehavior.ItemGranter,
-	config botbehavior.Config, log *botlog.Logger, roleCreated bool) *gameSession {
+	config botbehavior.Config, log *botlog.Logger, roleCreated bool,
+	organization botbehavior.OrganizationHooks, onLoggedIn func()) *gameSession {
 
 	sender := &secureSender{stream: stream, conn: conn}
 	// Mỗi tài khoản một seed riêng để đàn bot không đồng pha: nếu tất cả cùng
@@ -119,9 +123,11 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 		table:   table,
 		packets: gsprotocol.NewStream(table),
 		sender:  sender,
-		bot:     botbehavior.New(config, log, sender, router, granter, role, seed, roleCreated),
-		log:     log,
-		started: time.Now(),
+		bot: botbehavior.New(config, log, sender, router, granter, role, seed, roleCreated,
+			organization),
+		log:        log,
+		started:    time.Now(),
+		onLoggedIn: onLoggedIn,
 	}
 }
 
@@ -140,6 +146,9 @@ func (s *gameSession) run() error {
 		now := time.Now()
 		if err != nil {
 			if networkError, ok := err.(net.Error); ok && networkError.Timeout() {
+				if s.loginCompletedAt.IsZero() && now.Sub(s.started) >= gameLoginTimeout {
+					return errors.New("GAME_ENTER_TIMEOUT")
+				}
 				// Hết thời gian chờ đọc là bình thường: server chỉ gửi khi có
 				// việc. Dùng nhịp này để chạy các quyết định theo thời gian.
 				s.bot.Tick(now)
@@ -271,6 +280,9 @@ func (s *gameSession) markLoggedIn(now time.Time, evidence string) {
 		return
 	}
 	s.loginCompletedAt = now
+	if s.onLoggedIn != nil {
+		s.onLoggedIn()
+	}
 	s.log.Event("GAME_ENTER_OK", "evidence", evidence)
 	s.log.Event("LOGIN_OK")
 }

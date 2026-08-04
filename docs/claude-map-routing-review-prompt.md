@@ -16,8 +16,8 @@ The product goal is reliable team-captain following:
 - Repository: `D:\Soucre\dev_kiemthe\src-bot`
 - User selection: `D:\Soucre\dev_kiemthe\src-bot\map.txt`
 - Clean export: `D:\Soucre\dev_kiemthe\src-bot\build\map-assets-extracted`
-- Extractor: `D:\Soucre\dev_kiemthe\src-bot\build\extract-map-paks.ps1`
-- Native-path validator: `D:\Soucre\dev_kiemthe\src-bot\build\validate-native-paths.go`
+- Extractor: `D:\Soucre\dev_kiemthe\src-bot\bot-platform\tools\mapextract\extract-map-paks.ps1`
+- Native-path validator: `D:\Soucre\dev_kiemthe\src-bot\bot-platform\tools\nativepathcheck\main.go`
 - Exact selected IDs: `D:\Soucre\dev_kiemthe\src-bot\build\map-assets-extracted\manifest\selected-map-ids.tsv`
 - Selected resources: `D:\Soucre\dev_kiemthe\src-bot\build\map-assets-extracted\manifest\selected-resources.csv`
 - Validation report: `D:\Soucre\dev_kiemthe\src-bot\build\map-assets-extracted\manifest\native-path-validation.json`

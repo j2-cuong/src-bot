@@ -140,19 +140,33 @@ func (s *Spreader) offset() (x, y float64) {
 	// Không có STT thì không có cách nào chia chỗ cho khỏi đụng nhau; lệch ngẫu
 	// nhiên vẫn hơn đứng chồng khít.
 	if s.config.SpreadSlot <= 0 {
-		angle := s.random.Float64() * 2 * math.Pi
-		radius := spacing * (1 + s.random.Float64()*2)
-		return radius * math.Cos(angle), radius * math.Sin(angle)
+		return randomRingOffset(s.random, spacing)
 	}
+	return hexOffset(s.config.SpreadSlot, spacing)
+}
 
-	// STT đếm từ 1, đội hình đếm từ 0: nhân vật đầu bảng đứng ngay tâm.
-	slot := s.config.SpreadSlot - 1
-	if slot == 0 {
+// hexOffset trả về độ lệch MPS của "slot" (đếm từ 1) trong đội hình lục giác
+// quanh một tâm, spacing MPS giữa hai vòng liền kề. Dùng chung giữa Spreader
+// (tản khỏi điểm hồi sinh) và Mover (tụ tập quanh NPC tiệm khi đi lang thang),
+// để hai hệ thống khác nhau vẫn không bao giờ xếp hai bot chồng lên nhau.
+//
+// STT đếm từ 1, đội hình đếm từ 0: nhân vật đầu bảng đứng ngay tâm.
+func hexOffset(sequenceSlot int, spacing float64) (x, y float64) {
+	slot := sequenceSlot - 1
+	if slot <= 0 {
 		return 0, 0
 	}
 	ring, index := hexRing(slot)
 	angle := 2 * math.Pi * float64(index) / float64(6*ring)
 	radius := spacing * float64(ring)
+	return radius * math.Cos(angle), radius * math.Sin(angle)
+}
+
+// randomRingOffset lùi về một điểm ngẫu nhiên quanh tâm khi không có STT để
+// chia chỗ tất định.
+func randomRingOffset(random *rand.Rand, spacing float64) (x, y float64) {
+	angle := random.Float64() * 2 * math.Pi
+	radius := spacing * (1 + random.Float64()*2)
 	return radius * math.Cos(angle), radius * math.Sin(angle)
 }
 

@@ -19,17 +19,28 @@ const (
 // CharacterData contains the per-character configuration attached to an
 // account. TeamPosition is one-based; position 1 is always the team leader.
 type CharacterData struct {
-	Sequence        uint16
-	TeamNumber      uint16
-	TeamPosition    byte
-	TongName        string
-	KinName         string
-	KinLeaderName   string
+	Sequence      uint16
+	TeamNumber    uint16
+	TeamPosition  byte
+	TongName      string
+	KinName       string
+	KinLeaderName string
+	// KinLeaderOffice là chức vụ trong BANG của tộc trưởng, không phải chức vụ
+	// trong tộc. Không tái sử dụng nó cho tộc phó.
 	KinLeaderOffice TongOffice
-	RoleName        string
-	Gender          byte
-	Faction         byte
-	Route           byte
+	// KinAssistantName là nhân vật sẽ được bổ nhiệm TỘC PHÓ. Cột riêng chứ không
+	// suy ra lúc chạy: suy ra thì mỗi lần khởi động lại có thể chọn trúng người
+	// khác nếu thứ tự online đổi, và chức vụ đã bổ nhiệm thì không tự rút lại.
+	KinAssistantName string
+	RoleName         string
+	Gender           byte
+	Faction          byte
+	Route            byte
+}
+
+// IsKinAssistant reports whether this character is the configured Kin assistant.
+func (data CharacterData) IsKinAssistant() bool {
+	return data.KinAssistantName != "" && strings.EqualFold(data.RoleName, data.KinAssistantName)
 }
 
 // IsTeamLeader reports whether this character is first in its six-person team.
@@ -110,8 +121,9 @@ func ValidateCatalog(records []Account) error {
 	}
 
 	type kinAssignment struct {
-		leader string
-		office TongOffice
+		leader    string
+		office    TongOffice
+		assistant string
 	}
 	kinAssignments := make(map[string]kinAssignment)
 	roles := make(map[string]Account, len(records))
@@ -134,9 +146,15 @@ func ValidateCatalog(records []Account) error {
 		roles[roleKey] = record
 
 		kinKey := organizationKey(record.TongName, record.KinName)
-		assignment := kinAssignment{leader: record.KinLeaderName, office: record.KinLeaderOffice}
+		assignment := kinAssignment{
+			leader:    record.KinLeaderName,
+			office:    record.KinLeaderOffice,
+			assistant: record.KinAssistantName,
+		}
 		if existing, exists := kinAssignments[kinKey]; exists &&
-			(!strings.EqualFold(existing.leader, assignment.leader) || existing.office != assignment.office) {
+			(!strings.EqualFold(existing.leader, assignment.leader) ||
+				existing.office != assignment.office ||
+				!strings.EqualFold(existing.assistant, assignment.assistant)) {
 			return fmt.Errorf("Kin %q in Tong %q has inconsistent leader metadata", record.KinName, record.TongName)
 		}
 		kinAssignments[kinKey] = assignment
@@ -163,6 +181,22 @@ func ValidateCatalog(records []Account) error {
 		if !leader.IsTeamLeader() {
 			return fmt.Errorf("Kin leader %q must be first in a team", assignment.leader)
 		}
+		// Cột tộc phó là tuỳ chọn để bảng cũ vẫn nạp được, nhưng khi có thì phải
+		// trỏ đúng một người trong chính tộc đó và khác tộc trưởng: server từ
+		// chối tự bổ nhiệm, và bổ nhiệm nhầm tộc là trao quyền cho người lạ.
+		if assignment.assistant == "" {
+			continue
+		}
+		assistant, exists := roles[strings.ToLower(assignment.assistant)]
+		if !exists {
+			return fmt.Errorf("Kin assistant %q does not exist in the account catalog", assignment.assistant)
+		}
+		if organizationKey(assistant.TongName, assistant.KinName) != key {
+			return fmt.Errorf("Kin assistant %q belongs to a different Tong or Kin", assignment.assistant)
+		}
+		if strings.EqualFold(assignment.assistant, assignment.leader) {
+			return fmt.Errorf("Kin assistant %q must not be the Kin leader", assignment.assistant)
+		}
 	}
 	return nil
 }
@@ -188,6 +222,13 @@ func validateCharacterOrganization(data CharacterData) error {
 	if err := validateOrganizationName("Kin leader", data.KinLeaderName); err != nil {
 		return err
 	}
+	// Tộc phó là cột TUỲ CHỌN: bảng chưa có nó vẫn nạp được, chỉ là bot bỏ qua
+	// bước bổ nhiệm. Có thì phải là tên hợp lệ.
+	if strings.TrimSpace(data.KinAssistantName) != "" {
+		if strings.IndexByte(data.KinAssistantName, 0) >= 0 {
+			return fmt.Errorf("Kin assistant name contains a NUL byte")
+		}
+	}
 	if data.KinLeaderOffice > TongOfficeMaster {
 		return fmt.Errorf("invalid Tong office %d", data.KinLeaderOffice)
 	}
@@ -197,7 +238,8 @@ func validateCharacterOrganization(data CharacterData) error {
 func characterOrganizationEmpty(data CharacterData) bool {
 	return data.Sequence == 0 && data.TeamNumber == 0 && data.TeamPosition == 0 &&
 		strings.TrimSpace(data.TongName) == "" && strings.TrimSpace(data.KinName) == "" &&
-		strings.TrimSpace(data.KinLeaderName) == "" && data.KinLeaderOffice == TongOfficeNone
+		strings.TrimSpace(data.KinLeaderName) == "" && data.KinLeaderOffice == TongOfficeNone &&
+		strings.TrimSpace(data.KinAssistantName) == ""
 }
 
 func validateOrganizationName(field, value string) error {

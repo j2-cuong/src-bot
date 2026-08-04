@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/accounts"
@@ -12,6 +13,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/grantqueue"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
+	"kiemthe/bot-platform/bot-runtime/organization"
 )
 
 // Trạng thái dùng chung cho mọi phiên bot trong tiến trình. Bảng protocol và
@@ -23,10 +25,101 @@ var (
 	runtimeVerboseLog    bool
 	runtimeMapLibrary    *mapdata.Library
 	runtimeGranter       botbehavior.ItemGranter
+	runtimeCashGranter   botbehavior.CashGranter
+
+	// runtimeCoordinator là bộ điều phối tổ chức DÙNG CHUNG cho cả tiến trình.
+	// Đúng một cái: việc chọn đội hình lập tộc cần nhìn nhiều phiên cùng lúc.
+	runtimeCoordinator *organization.Coordinator
+	// runtimeGeneration cấp số thế hệ cho từng lần một phiên vào game, để
+	// coordinator bỏ được ảnh chụp của phiên đã chết.
+	runtimeGeneration atomic.Uint64
 
 	// stderrTarget tách ra để phần còn lại của package ghi lỗi qua một đường duy nhất.
 	stderrTarget = os.Stderr
 )
+
+// organizationHooks dựng bộ móc nối cho một phiên sắp vào game.
+func organizationHooks() botbehavior.OrganizationHooks {
+	return botbehavior.OrganizationHooks{
+		Coordinator: runtimeCoordinator,
+		Cash:        runtimeCashGranter,
+		Generation:  runtimeGeneration.Add(1),
+	}
+}
+
+// initOrganization dựng catalog tổ chức và bộ điều phối dùng chung.
+//
+// Thất bại ở đây KHÔNG dừng tiến trình: mọi thứ khác của bot vẫn chạy được, chỉ
+// mất phần lập tộc/bang. Nhưng phải ghi rõ lý do, vì im lặng bỏ qua một tính
+// năng đã bật là cách chắc chắn nhất để mất cả buổi đi tìm xem nó chạy chưa.
+func initOrganization(records []accounts.Account) bool {
+	if !runtimeBehavior.EnableOrganization {
+		fmt.Printf("ORGANIZATION_DISABLED reason=config\n")
+		return false
+	}
+	config := organizationConfigFromEnvironment()
+	if err := config.Validate(); err != nil {
+		fmt.Fprintf(stderrTarget, "ORGANIZATION_CONFIG_ERROR error=%q\n", clean(err))
+		return false
+	}
+	catalog, err := organization.BuildCatalog(records, config)
+	if err != nil {
+		fmt.Fprintf(stderrTarget, "ORGANIZATION_CATALOG_ERROR error=%q\n", clean(err))
+		return false
+	}
+	runtimeCoordinator = organization.New(config, catalog)
+
+	roles, kins, tongs, assistants, largestKin := catalog.Summary()
+	fmt.Printf("ORGANIZATION_OK roles=%d kins=%d tongs=%d assistants=%d largest_kin=%d "+
+		"kin_party=%d tong_party=%d server_kin_cap=%d create=%v invite=%v promote=%v office=%v travel=%v friendship=%v\n",
+		roles, kins, tongs, assistants, largestKin,
+		config.KinPartySize, config.TongPartySize, config.ServerKinCap,
+		config.CreateEnabled, config.InviteEnabled, config.PromotionEnabled,
+		config.OfficeEnabled, config.TravelEnabled, config.FriendshipEnabled)
+	// Tộc đông hơn cap của server là lệch DỮ LIỆU, không phải lỗi kỹ thuật: các
+	// tộc còn lại vẫn chạy đúng. Cảnh báo một lần rồi đi tiếp thay vì từ chối
+	// khởi động.
+	if largestKin > config.ServerKinCap {
+		fmt.Fprintf(stderrTarget,
+			"ORGANIZATION_CAP_MISMATCH largest_kin=%d server_cap=%d hint=%q\n",
+			largestKin, config.ServerKinCap,
+			"nâng MEMBER_LIMITED ở cả Gameserver và Gamecenter, hoặc chuyển bớt nhân vật sang tộc khác")
+	}
+	return config.CreateEnabled
+}
+
+// organizationConfigFromEnvironment dựng cấu hình tổ chức từ biến môi trường.
+//
+// Chỉ những thứ VẬN HÀNH mới ở đây. Server figure, tên hàm RPC và mốc bạc là
+// hằng số compile-time trong gsscript/grantqueue: server không kiểm khoảng hợp
+// lệ của chúng, nên một giá trị sai lọt từ file cấu hình sẽ gán chức vụ bừa.
+func organizationConfigFromEnvironment() organization.Config {
+	config := organization.DefaultConfig()
+	config.Enabled = true
+	config.CreateEnabled = envBool("BOT_ORG_CREATE", config.CreateEnabled)
+	config.InviteEnabled = envBool("BOT_ORG_INVITE", config.InviteEnabled)
+	config.PromotionEnabled = envBool("BOT_ORG_PROMOTE", config.PromotionEnabled)
+	config.OfficeEnabled = envBool("BOT_ORG_OFFICE", config.OfficeEnabled)
+	config.TravelEnabled = envBool("BOT_ORG_TRAVEL", config.TravelEnabled)
+	config.CashGrantEnabled = envBool("BOT_ORG_CASH_GRANT", config.CashGrantEnabled)
+	config.FriendshipEnabled = envBool("BOT_ORG_FRIENDSHIP", config.FriendshipEnabled)
+	config.ReplaceOffice = envBool("BOT_ORG_REPLACE_OFFICE", config.ReplaceOffice)
+	config.RequireYangzhou = envBool("BOT_ORG_REQUIRE_YANGZHOU", config.RequireYangzhou)
+
+	if value := envInt("BOT_ORG_KIN_PARTY_SIZE", config.KinPartySize); value > 0 {
+		config.KinPartySize = value
+	}
+	if value := envInt("BOT_ORG_TONG_PARTY_SIZE", config.TongPartySize); value > 0 {
+		config.TongPartySize = value
+	}
+	if value := envInt("BOT_ORG_SERVER_KIN_CAP", config.ServerKinCap); value > 0 {
+		config.ServerKinCap = value
+	}
+	if value := envInt("BOT_ORG_KIN_MIN_LEVEL", int(config.KinCreateMinLevel)); value > 0 && value < 256 {
+		config.KinCreateMinLevel = byte(value)
+	}
+	return config
+}
 
 // mapDataFileName là tên file dữ liệu địa hình nằm cạnh executable, do
 // tools/mapdb sinh ra lúc build.
@@ -40,6 +133,7 @@ const mapDataFileName = "mapdata.db"
 func initRuntime() {
 	runtimeBehavior = behaviorConfigFromEnvironment()
 	runtimeVerboseLog = runtimeBehavior.EnableMovement && envBool("BOT_VERBOSE_LOG", false)
+	initOrganizationDriverSpots()
 
 	fixed, dynamic := runtimeProtocolTable.Counts()
 	fmt.Printf("PROTOCOL_TABLE_OK entries=%d fixed=%d dynamic=%d verified_overrides=%v\n",
@@ -66,14 +160,48 @@ func initRuntime() {
 		path, stats.Maps, stats.Resources, stats.Traps, stats.Manifest)
 }
 
-// initItemGrant mở kênh xin vật phẩm và công bố danh bạ nhân vật bot.
+func initOrganizationDriverSpots() {
+	if !runtimeBehavior.EnableOrganization || !runtimeBehavior.EnableMovement {
+		return
+	}
+	checked := make([]string, 0, 8)
+	for _, gameServerRoot := range gameServerDirectories() {
+		settingRoot := filepath.Join(gameServerRoot, "setting")
+		mapList := mapdata.MapListPath(settingRoot)
+		if _, err := os.Stat(mapList); err != nil {
+			continue
+		}
+		checked = append(checked, settingRoot)
+		spots, err := mapdata.LoadNpcTemplateSpots(
+			settingRoot, runtimeBehavior.OrganizationDriverTemplateID)
+		if err != nil {
+			fmt.Fprintf(stderrTarget,
+				"ORG_TRAVEL_DRIVER_SETTING_ERROR path=%q error=%q\n", settingRoot, clean(err))
+			continue
+		}
+		runtimeBehavior.OrganizationDriverSpots = spots
+		pointCount := 0
+		for _, mapSpots := range spots {
+			pointCount += len(mapSpots)
+		}
+		fmt.Printf("ORG_TRAVEL_DRIVER_SETTING_OK path=%q template=%d maps=%d points=%d\n",
+			settingRoot, runtimeBehavior.OrganizationDriverTemplateID, len(spots), pointCount)
+		return
+	}
+	fmt.Printf("ORG_TRAVEL_DRIVER_SETTING_FALLBACK template=%d checked=%q\n",
+		runtimeBehavior.OrganizationDriverTemplateID, strings.Join(checked, ","))
+}
+
+// initItemGrant mở hàng đợi cấp tài nguyên và công bố danh bạ nhân vật bot.
 //
 // Danh bạ là lớp bảo vệ cuối: script Lua chỉ cấp đồ cho tên có trong đó, nên
 // dù một dòng yêu cầu bị sai hay còn sót lại từ lần chạy trước, nó cũng không
 // thể cấp đồ cho người chơi thật.
 func initItemGrant(queueDirectory string, roles []string) {
-	if !runtimeBehavior.EnableItemGrant {
-		fmt.Printf("ITEM_GRANT_DISABLED reason=config\n")
+	itemEnabled := runtimeBehavior.EnableItemGrant
+	cashEnabled := runtimeBehavior.EnableOrganization && runtimeBehavior.EnableOrganizationCashGrant
+	if !itemEnabled && !cashEnabled {
+		fmt.Printf("GRANT_QUEUE_DISABLED reason=config\n")
 		return
 	}
 	queue, err := grantqueue.Open(queueDirectory)
@@ -88,9 +216,17 @@ func initItemGrant(queueDirectory string, roles []string) {
 	if err := queue.Cleanup(); err != nil {
 		fmt.Fprintf(stderrTarget, "ITEM_GRANT_CLEANUP_ERROR error=%q\n", clean(err))
 	}
-	runtimeGranter = queue
-	fmt.Printf("ITEM_GRANT_OK dir=%q roster=%d max_per_request=%d\n",
-		queueDirectory, len(roles), grantqueue.MaxCountPerRequest)
+	// Cùng một hàng đợi phục vụ cả vật phẩm lẫn bạc, nhưng hai quyền được bật
+	// độc lập. Tắt cấp item không được vô tình cắt luôn bạc lập tộc/bang.
+	if itemEnabled {
+		runtimeGranter = queue
+	}
+	if cashEnabled {
+		runtimeCashGranter = queue
+	}
+	fmt.Printf("GRANT_QUEUE_OK dir=%q roster=%d items=%v cash=%v max_per_request=%d cash_targets=%d/%d\n",
+		queueDirectory, len(roles), itemEnabled, cashEnabled, grantqueue.MaxCountPerRequest,
+		grantqueue.CashCreateKin, grantqueue.CashCreateTong)
 }
 
 // closeRuntime đóng file dữ liệu địa hình khi tiến trình kết thúc.
@@ -126,6 +262,11 @@ func behaviorConfigFromEnvironment() botbehavior.Config {
 	config.EnableTeleportItem = envBool("BOT_TELEPORT_ITEM", config.EnableTeleportItem)
 	config.EnableItemGrant = envBool("BOT_ITEM_GRANT", config.EnableItemGrant)
 	config.EnableAutoEquip = envBool("BOT_AUTO_EQUIP", config.EnableAutoEquip)
+	// Phần tổ chức tắt sẵn: nó gửi những lệnh không quay lại được (tạo tộc, tạo
+	// bang, bổ nhiệm chức vụ) và tiêu tiền thật của nhân vật.
+	config.EnableOrganization = envBool("BOT_ORGANIZATION", config.EnableOrganization)
+	config.EnableOrganizationCashGrant = envBool("BOT_ORG_CASH_GRANT",
+		config.EnableOrganizationCashGrant)
 	// Công tắc dừng khẩn cho phần khởi tạo nhân vật. Môn phái và hệ phái KHÔNG
 	// đặt qua biến môi trường: chúng là thuộc tính của từng nhân vật, nằm ở
 	// bảng tạo nhân vật, không phải cấu hình tiến trình.
@@ -165,6 +306,11 @@ func behaviorConfigFromEnvironment() botbehavior.Config {
 	// nhau, quá lớn thì cả nhóm trải ra nhiều region và tự làm nặng server.
 	if value := envInt("BOT_SPREAD_SPACING", int(config.SpreadSpacing)); value >= 32 && value <= 1000 {
 		config.SpreadSpacing = float64(value)
+	}
+	// Khoảng cách giữa hai bot cạnh nhau khi tụ tập quanh NPC tiệm trong thành
+	// thị lúc đi lang thang — xem botbehavior/hangout.go.
+	if value := envInt("BOT_HANGOUT_SPACING", int(config.HangoutSpacing)); value >= 32 && value <= 1000 {
+		config.HangoutSpacing = float64(value)
 	}
 	if value := envInt("BOT_FOLLOW_REPATH", int(config.FollowRepath)); value >= 32 && value <= 4000 {
 		config.FollowRepath = float64(value)
