@@ -91,6 +91,7 @@ func runApplication() error {
 	}
 	records := botCharacterRecords(vault)
 	initItemGrant(queueDirectory, botRoleNames(vault))
+	initAdminOperations(queueDirectory, records)
 	creationEnabled := initOrganization(records)
 	creatorCount, creatorErr := publishKinCreatorRoster(queueDirectory, records, creationEnabled)
 	if creatorErr != nil {

@@ -33,10 +33,18 @@ type Bot struct {
 	equipper  *Equipper
 	traveler  *Traveler
 	organizer *Organizer
+	crafter   *CraftController
+	trader    *ShellTradeController
+	daily     *DailyResourceController
+	repairer  *RepairController
+	forge     *ForgeController
+	arbiter   *ItemOperationArbiter
 	random    *rand.Rand
 
-	role    string
-	granter ItemGranter
+	role       string
+	granter    ItemGranter
+	operations AdminOperations
+	limiter    *OperationLimiter
 
 	lastStats      time.Time
 	lastMapID      int32
@@ -44,6 +52,7 @@ type Bot struct {
 	seenMapID      bool
 	lastDialog     time.Time
 	npcRequests    map[uint32]time.Time
+	itemStationary bool
 }
 
 const (
@@ -64,6 +73,21 @@ const (
 // khởi tạo đứt giữa chừng ngay trong phiên vừa rồi.
 func New(config Config, log *botlog.Logger, send Sender, router Router, granter ItemGranter,
 	role string, seed int64, roleCreated bool, organization OrganizationHooks) *Bot {
+	return newBot(config, log, send, router, granter, nil, nil, nil, role, seed, roleCreated, organization)
+}
+
+// NewWithOperations keeps New backward compatible while allowing the runtime
+// to attach the independent bot-only server bridge.
+func NewWithOperations(config Config, log *botlog.Logger, send Sender, router Router,
+	granter ItemGranter, operations AdminOperations, limiter *OperationLimiter, craftCatalog *CraftCatalog,
+	role string, seed int64, roleCreated bool, organization OrganizationHooks) *Bot {
+	return newBot(config, log, send, router, granter, operations, limiter, craftCatalog,
+		role, seed, roleCreated, organization)
+}
+
+func newBot(config Config, log *botlog.Logger, send Sender, router Router, granter ItemGranter,
+	operations AdminOperations, limiter *OperationLimiter, craftCatalog *CraftCatalog,
+	role string, seed int64, roleCreated bool, organization OrganizationHooks) *Bot {
 
 	random := rand.New(rand.NewSource(seed))
 	world := gsworld.NewWorld()
@@ -73,12 +97,15 @@ func New(config Config, log *botlog.Logger, send Sender, router Router, granter 
 	team.SetSelfName(role)
 	mover := NewMover(config, log, send, world, router, random)
 	traveler := NewTraveler(config, log, send, world, mover)
+	arbiter := &ItemOperationArbiter{}
 	bot := &Bot{
 		config:      config,
 		log:         log,
 		send:        send,
 		role:        role,
 		granter:     granter,
+		operations:  operations,
+		limiter:     limiter,
 		world:       world,
 		character:   character,
 		inventory:   inventory,
@@ -87,10 +114,47 @@ func New(config Config, log *botlog.Logger, send Sender, router Router, granter 
 		follower:    NewFollower(config, log, send, world, team, inventory, mover, granter, role, random),
 		spreader:    NewSpreader(config, log, world, mover, random),
 		onboarder:   NewOnboarder(config, log, send, character, inventory, team, roleCreated),
-		equipper:    NewEquipper(config, log, send, character, inventory),
+		equipper:    NewControlledEquipper(config, log, send, character, inventory, arbiter, limiter),
 		traveler:    traveler,
+		arbiter:     arbiter,
 		random:      random,
 		npcRequests: make(map[uint32]time.Time),
+	}
+	if config.EnableCraft || config.EnableShellCraft {
+		shopTrigger := NewNPCShopTrigger(log, world, mover, config.MaterialVendorSpots)
+		bot.crafter = NewCraftController(log, send, character, inventory, operations, role,
+			craftCatalog, arbiter, limiter, shopTrigger)
+		equipmentCount := 0
+		shellCount := 0
+		if config.EnableCraft {
+			equipmentCount = config.CraftCount
+		}
+		if config.EnableShellCraft {
+			shellCount = config.ShellCraftCount
+		}
+		if err := bot.crafter.QueueAutomatic(equipmentCount, config.ShellCraftRecipeID, shellCount); err != nil {
+			log.Error("CRAFT_QUEUE_ERROR", "error", err)
+			bot.crafter = nil
+		}
+	}
+	if config.EnableShellTrade {
+		bot.trader = NewShellTradeController(log, send, world, team, inventory, arbiter, limiter)
+	}
+	if config.EnableDailyPartyResource {
+		bot.daily = NewDailyResourceController(config, log, operations, limiter, team, role)
+	}
+	if config.EnableRepair {
+		bot.repairer = NewRepairController(log, send, inventory, operations, role, arbiter, limiter)
+	}
+	if config.EnableForge || config.EnableCrystalExchange || config.EnableEnhanceTransfer {
+		bot.forge = NewForgeController(ForgeControllerConfig{
+			Role:                  role,
+			EnableForge:           config.EnableForge,
+			EnableCrystalExchange: config.EnableCrystalExchange,
+			EnableEnhanceTransfer: config.EnableEnhanceTransfer,
+			ActionTimeout:         config.AdminRequestWait,
+			RetryDelay:            config.AdminRequestCooldown,
+		}, log, send, character, inventory, operations, arbiter, limiter)
 	}
 	if config.EnableOrganization && organization.Coordinator != nil {
 		bot.organizer = NewOrganizer(config, log, send, world, character, team, mover, traveler,
@@ -147,19 +211,37 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 	if b.onboarder.Handle(packet, now) {
 		return
 	}
+	itemHandled := b.handleItemPacket(packet, now)
+	// Hộp thoại phải đi qua onDialog để các workflow NPC đọc đúng nội dung menu.
+	if packet.Protocol == gsitem.ProtocolUIScript {
+		b.onDialog(packet.Payload, now)
+		return
+	}
+	if itemHandled {
+		return
+	}
 	// Onboarder được quyền nhận kết quả đổi chỗ vật phẩm TRƯỚC: lúc nó còn chạy
 	// thì Equipper phải đứng ngoài, nếu không hai bên cùng nhận một kết quả và
 	// cùng tưởng đó là của lệnh mình vừa gửi.
 	if b.equipper.Handle(packet, now) {
 		return
 	}
-	if packet.Protocol == gsitem.ProtocolUIScript {
-		b.onDialog(packet.Payload, now)
-		return
-	}
 	if packet.Protocol == gsitem.ProtocolUseResult {
 		b.log.Debug("USE_ITEM_RESULT", "bytes", len(packet.Payload))
 	}
+}
+
+func (b *Bot) handleItemPacket(packet gsprotocol.Packet, now time.Time) bool {
+	if packet.Protocol != gsitem.ProtocolUIScript && b.forge != nil && b.forge.Handle(packet, now) {
+		return true
+	}
+	if b.repairer != nil && b.repairer.Handle(packet, now) {
+		return true
+	}
+	if b.crafter != nil && b.crafter.Handle(packet, now) {
+		return true
+	}
+	return b.trader != nil && b.trader.Handle(packet, now)
 }
 
 // handleNpcDiscovery mirrors the original client's SyncNpcMin recovery path.
@@ -283,6 +365,14 @@ func (b *Bot) Tick(now time.Time) {
 	if b.granter != nil && b.role != "" {
 		b.granter.MarkOnline(b.role, now)
 	}
+	if b.operations != nil && b.role != "" {
+		b.operations.MarkOnline(b.role, now)
+	}
+	watchdogThreshold := 3 * b.config.AdminRequestWait
+	if watchdogThreshold <= 0 {
+		watchdogThreshold = 90 * time.Second
+	}
+	b.arbiter.WarnIfOverdue(b.log, now, watchdogThreshold)
 
 	b.team.Tick(now)
 	// Khởi tạo nhân vật chạy trước và giành quyền tuyệt đối: hộp thoại script
@@ -293,16 +383,29 @@ func (b *Bot) Tick(now time.Time) {
 		b.mover.Tick(now)
 		return
 	}
-	// Mặc đồ chạy song song với việc đi lại: nó chỉ động tới túi đồ, không tranh
-	// quyền điều khiển di chuyển với ai.
-	b.equipper.Tick(now)
-
 	// Nghi thức lập tộc/bang đứng trên bám theo và đi lang thang. Chỉ NGƯỜI CHỦ
 	// TRÌ mới bị giữ quyền di chuyển ở đây; những người tham gia còn lại vẫn đi
 	// qua Follower để dùng Càn Khôn Phù bám theo đội trưởng như thường lệ.
 	if b.organizer.Tick(now) {
 		b.mover.Tick(now)
 		return
+	}
+	// Khi đang tham gia nghi thức nhưng không phải người chủ trì, vẫn cho
+	// Follower đưa nhân vật tới đội trưởng; tạm hoãn mọi workflow vật phẩm để
+	// không tranh trạng thái với bước giải tán/lập lại PT của Tộc/Bang.
+	organizationActive := b.organizer.Active()
+	if !organizationActive {
+		if b.daily != nil {
+			b.daily.Tick(now)
+		}
+		if b.tickItemWorkflows(now) {
+			b.mover.Tick(now)
+			return
+		}
+		b.itemStationary = false
+		// Equipper phải đứng sau ForgeController để món mới yếu cường hóa không
+		// được mặc thẳng, bỏ qua luồng chuyển trực tiếp đã khóa theo old/new ID.
+		b.equipper.Tick(now)
 	}
 
 	// Không bám theo ai thì việc đầu tiên là đứng vào chỗ của mình, rồi mới tới
@@ -351,11 +454,69 @@ func (b *Bot) Tick(now time.Time) {
 	}
 }
 
+// tickItemWorkflows chạy tối đa một workflow giữ túi đồ. Forge được hỏi trước
+// auto-equip để bảo toàn cường hóa; các luồng còn lại dừng đường đi cũ trong
+// lúc chờ GeneralProcess/kết quả vật phẩm.
+func (b *Bot) tickItemWorkflows(now time.Time) bool {
+	if b.forge != nil && b.forge.Active() {
+		b.holdStillForItems(now, "forge")
+		b.forge.Tick(now)
+		return true
+	}
+	if b.repairer != nil && b.repairer.Active() {
+		b.holdStillForItems(now, "repair")
+		b.repairer.Tick(now)
+		return true
+	}
+	if b.crafter != nil && b.crafter.Active() {
+		b.holdStillForItems(now, "craft")
+		b.crafter.Tick(now)
+		return true
+	}
+	if b.trader != nil && b.trader.Active() {
+		b.holdStillForItems(now, "shell_trade")
+		b.trader.Tick(now)
+		return true
+	}
+
+	if b.forge != nil {
+		b.forge.Tick(now)
+		if b.forge.Active() {
+			b.holdStillForItems(now, "forge")
+			return true
+		}
+	}
+	if b.repairer != nil && b.repairer.Tick(now) {
+		b.holdStillForItems(now, "repair")
+		return true
+	}
+	if b.crafter != nil && b.crafter.Tick(now) {
+		b.holdStillForItems(now, "craft")
+		return true
+	}
+	if b.trader != nil && b.trader.Tick(now) {
+		b.holdStillForItems(now, "shell_trade")
+		return true
+	}
+	return false
+}
+
+func (b *Bot) holdStillForItems(now time.Time, owner string) {
+	if b.itemStationary {
+		return
+	}
+	b.itemStationary = true
+	b.mover.Reset(now, "item_workflow_"+owner)
+}
+
 // Close tắt nhịp tim khi phiên game kết thúc, thu hẹp khoảng thời gian mà một
 // yêu cầu cũ còn có thể được GameServer chấp nhận.
 func (b *Bot) Close(now time.Time) {
 	if b.granter != nil && b.role != "" {
 		b.granter.MarkOffline(b.role, now)
+	}
+	if b.operations != nil && b.role != "" {
+		b.operations.MarkOffline(b.role, now)
 	}
 	b.organizer.Close()
 }

@@ -1,0 +1,715 @@
+package botbehavior
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/botlog"
+	"kiemthe/bot-platform/bot-runtime/gschar"
+	"kiemthe/bot-platform/bot-runtime/gsenhance"
+	"kiemthe/bot-platform/bot-runtime/gsitem"
+	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+)
+
+const (
+	forgeOwner                       = "forge"
+	maxCrystalExchangeBatches        = 8
+	minAutomaticCrystalExchangeLevel = 4
+	maxTransferEnhance               = 16
+)
+
+// ForgeControllerConfig contains the independent replacement and crystal
+// exchange switches. The GameServer revalidates every direct transfer.
+type ForgeControllerConfig struct {
+	Role string
+
+	EnableForge           bool
+	EnableCrystalExchange bool
+	EnableEnhanceTransfer bool
+
+	ActionTimeout time.Duration
+	RetryDelay    time.Duration
+}
+
+// CrystalExchangeRequest is executed directly through AdminOperations, never
+// through the item grant queue.
+type CrystalExchangeRequest struct {
+	FromLevel uint8
+	ToLevel   uint8
+	Bind      bool
+	Batches   int
+}
+
+type crystalExchangeFlight struct {
+	request      CrystalExchangeRequest
+	requestID    string
+	origin       string
+	inputBefore  int
+	outputBefore int
+	receiptOK    bool
+	deadline     time.Time
+}
+
+type forgeState uint8
+
+const (
+	forgeIdle forgeState = iota
+	forgeSwitchNew
+	forgeWaitSwitch
+	forgeSubmitTransfer
+	forgeWaitTransferReceipt
+	forgeWaitTransferSync
+	forgeRollbackOld
+	forgeWaitRollback
+)
+
+// ForgeController serializes equipment replacement and standalone crystal
+// exchange. Replacement always equips the candidate first, then asks the
+// internal GameServer bridge to transfer the old enhancement directly.
+type ForgeController struct {
+	config     ForgeControllerConfig
+	log        *botlog.Logger
+	send       Sender
+	character  *gschar.Tracker
+	inventory  *gsitem.Inventory
+	operations AdminOperations
+	arbiter    *ItemOperationArbiter
+	limiter    *OperationLimiter
+
+	state      forgeState
+	stateSince time.Time
+	blockedBy  string
+
+	slot            uint8
+	oldID           uint32
+	newID           uint32
+	expectedEnhance uint8
+
+	switchResultSeen bool
+	switchResultOK   bool
+	transferRequest  string
+	rollbackReason   string
+
+	pendingExchange *CrystalExchangeRequest
+	pendingOrigin   string
+	exchangeFlight  *crystalExchangeFlight
+	exchangeRetryAt time.Time
+	skippedUntil    map[uint32]time.Time
+	blockedUntil    time.Time
+}
+
+func NewForgeController(config ForgeControllerConfig, log *botlog.Logger, send Sender,
+	character *gschar.Tracker, inventory *gsitem.Inventory, operations AdminOperations,
+	arbiter *ItemOperationArbiter, limiter *OperationLimiter) *ForgeController {
+
+	if config.ActionTimeout <= 0 {
+		config.ActionTimeout = 30 * time.Second
+	}
+	if config.RetryDelay <= 0 {
+		config.RetryDelay = 5 * time.Minute
+	}
+	return &ForgeController{
+		config:       config,
+		log:          log,
+		send:         send,
+		character:    character,
+		inventory:    inventory,
+		operations:   operations,
+		arbiter:      arbiter,
+		limiter:      limiter,
+		skippedUntil: make(map[uint32]time.Time),
+	}
+}
+
+// Active reports whether the controller owns an item workflow.
+func (c *ForgeController) Active() bool {
+	if c == nil {
+		return false
+	}
+	pendingOwned := c.pendingExchange != nil && c.arbiter != nil && c.arbiter.OwnedBy(forgeOwner)
+	return c.state != forgeIdle || c.exchangeFlight != nil || pendingOwned
+}
+
+func (c *ForgeController) Blocked() (string, bool) {
+	if c == nil || c.blockedBy == "" {
+		return "", false
+	}
+	return c.blockedBy, true
+}
+
+// QueueCrystalExchange schedules one adjacent-level exchange.
+func (c *ForgeController) QueueCrystalExchange(request CrystalExchangeRequest) error {
+	if c == nil {
+		return errors.New("forge controller is nil")
+	}
+	if c.state != forgeIdle || c.pendingExchange != nil || c.exchangeFlight != nil {
+		return errors.New("forge controller is already active")
+	}
+	if !c.config.EnableCrystalExchange {
+		return errors.New("crystal exchange is disabled")
+	}
+	if request.Batches < 1 || request.Batches > maxCrystalExchangeBatches {
+		return fmt.Errorf("crystal exchange batches must be in 1..%d", maxCrystalExchangeBatches)
+	}
+	if request.ToLevel == request.FromLevel+1 {
+		if _, err := gsenhance.UpgradeIntent(request.FromLevel); err != nil {
+			return err
+		}
+	} else if request.FromLevel == request.ToLevel+1 {
+		if _, err := gsenhance.DowngradeIntent(request.FromLevel); err != nil {
+			return err
+		}
+	} else {
+		return gsenhance.ErrInvalidExchangeLevel
+	}
+	copy := request
+	c.pendingExchange = &copy
+	c.pendingOrigin = "queued"
+	return nil
+}
+
+// Handle records the authoritative equipment-switch acknowledgement. Direct
+// transfer completion is observed through the private queue receipt and item sync.
+func (c *ForgeController) Handle(packet gsprotocol.Packet, _ time.Time) bool {
+	if c == nil || packet.Protocol != gsitem.ProtocolSwitchResult ||
+		(c.state != forgeWaitSwitch && c.state != forgeWaitRollback) {
+		return false
+	}
+	result, ok := gsitem.ParseSwitchResult(packet.Payload)
+	if !ok {
+		return false
+	}
+	c.switchResultSeen = true
+	c.switchResultOK = result.Success
+	return true
+}
+
+// Tick advances at most one packet or internal admin request.
+func (c *ForgeController) Tick(now time.Time) {
+	if c == nil || now.IsZero() || c.inventory == nil || c.arbiter == nil {
+		return
+	}
+	if c.blockedBy != "" && !now.Before(c.blockedUntil) {
+		c.blockedBy = ""
+		c.blockedUntil = time.Time{}
+	}
+	if c.exchangeFlight != nil {
+		c.waitExchange(now)
+		return
+	}
+	if c.state == forgeIdle {
+		if c.pendingExchange != nil {
+			c.tickExchange(now)
+			return
+		}
+		if (c.config.EnableForge || c.config.EnableEnhanceTransfer) && c.startReplacement(now) {
+			c.tickActive(now)
+			return
+		}
+		if c.config.EnableCrystalExchange && c.operations != nil && !now.Before(c.exchangeRetryAt) {
+			if request, ok := c.nextAutomaticUpgrade(c.inventory.Snapshot()); ok {
+				c.pendingExchange = &request
+				c.pendingOrigin = "auto_upgrade"
+				c.tickExchange(now)
+			}
+		}
+		return
+	}
+	c.tickActive(now)
+}
+
+func (c *ForgeController) tickActive(now time.Time) {
+	switch c.state {
+	case forgeSwitchNew:
+		c.sendSwitchNew(now)
+	case forgeWaitSwitch:
+		c.waitSwitch(now)
+	case forgeSubmitTransfer:
+		c.submitTransfer(now)
+	case forgeWaitTransferReceipt:
+		c.waitTransferReceipt(now)
+	case forgeWaitTransferSync:
+		c.waitTransferSync(now)
+	case forgeRollbackOld:
+		c.sendRollbackOld(now)
+	case forgeWaitRollback:
+		c.waitRollback(now)
+	}
+}
+
+func (c *ForgeController) tickExchange(now time.Time) {
+	if c.pendingExchange == nil {
+		return
+	}
+	if c.operations == nil {
+		c.logError("FORGE_EXCHANGE_FAIL", "error", "admin operations unavailable")
+		c.pendingExchange = nil
+		c.pendingOrigin = ""
+		c.exchangeRetryAt = now.Add(c.config.RetryDelay)
+		if c.state != forgeIdle {
+			c.block(now, "crystal_exchange_admin_unavailable")
+		}
+		return
+	}
+	if !c.arbiter.Acquire(forgeOwner, now) || !c.allow(now) {
+		return
+	}
+	request := *c.pendingExchange
+	origin := c.pendingOrigin
+	if origin == "" {
+		origin = "queued"
+	}
+	c.submitExchange(request, origin, now)
+}
+
+func (c *ForgeController) submitExchange(request CrystalExchangeRequest, origin string, now time.Time) {
+	snapshot := c.inventory.Snapshot()
+	inputBefore := crystalBoundCount(snapshot, request.FromLevel, request.Bind)
+	outputBefore := crystalBoundCount(snapshot, request.ToLevel, request.Bind)
+	bind := 0
+	if request.Bind {
+		bind = 1
+	}
+	requestID, err := c.operations.RequestCrystalExchange(c.config.Role,
+		int(request.FromLevel), int(request.ToLevel), bind, request.Batches, now)
+	if err != nil {
+		c.logError("FORGE_EXCHANGE_FAIL", "error", err)
+		c.pendingExchange = nil
+		c.pendingOrigin = ""
+		c.exchangeRetryAt = now.Add(c.config.RetryDelay)
+		c.arbiter.Release(forgeOwner)
+		return
+	}
+	c.logEvent("FORGE_EXCHANGE_REQUESTED", "request_id", requestID,
+		"from", request.FromLevel, "to", request.ToLevel, "bind", bind,
+		"batches", request.Batches, "origin", origin)
+	c.exchangeFlight = &crystalExchangeFlight{
+		request: request, requestID: requestID, origin: origin,
+		inputBefore: inputBefore, outputBefore: outputBefore,
+	}
+	c.pendingExchange = nil
+	c.pendingOrigin = ""
+}
+
+func (c *ForgeController) waitExchange(now time.Time) {
+	flight := c.exchangeFlight
+	if flight == nil {
+		return
+	}
+	if !flight.receiptOK {
+		status, detail, found := c.operations.OperationStatus(flight.requestID)
+		if !found {
+			// The GameServer queue may be backlogged. Keep the arbiter until the
+			// request reaches a terminal receipt instead of issuing a duplicate.
+			return
+		}
+		if status != "OK" {
+			c.failExchange(now, "crystal_exchange_rejected: "+detail)
+			return
+		}
+		flight.receiptOK = true
+		flight.deadline = now.Add(c.config.ActionTimeout)
+	}
+
+	request := flight.request
+	inputPerBatch, outputPerBatch := exchangeBatchCounts(request)
+	snapshot := c.inventory.Snapshot()
+	inputNow := crystalBoundCount(snapshot, request.FromLevel, request.Bind)
+	outputNow := crystalBoundCount(snapshot, request.ToLevel, request.Bind)
+	inputSynced := inputNow <= flight.inputBefore-inputPerBatch*request.Batches
+	outputSynced := outputNow >= flight.outputBefore+outputPerBatch*request.Batches
+	if inputSynced && outputSynced {
+		c.logEvent("FORGE_EXCHANGE_OK", "request_id", flight.requestID,
+			"from", request.FromLevel, "to", request.ToLevel, "batches", request.Batches,
+			"origin", flight.origin)
+		c.exchangeFlight = nil
+		c.exchangeRetryAt = now
+		c.arbiter.Release(forgeOwner)
+		return
+	}
+	if !flight.deadline.IsZero() && !now.Before(flight.deadline) {
+		c.failExchange(now, "crystal_exchange_inventory_timeout")
+	}
+}
+
+func (c *ForgeController) failExchange(now time.Time, reason string) {
+	origin := ""
+	requestID := ""
+	if c.exchangeFlight != nil {
+		origin = c.exchangeFlight.origin
+		requestID = c.exchangeFlight.requestID
+	}
+	c.logError("FORGE_EXCHANGE_ABORT", "reason", reason, "request_id", requestID, "origin", origin)
+	c.exchangeFlight = nil
+	c.pendingExchange = nil
+	c.pendingOrigin = ""
+	c.exchangeRetryAt = now.Add(c.config.RetryDelay)
+	c.arbiter.Release(forgeOwner)
+}
+
+func (c *ForgeController) startReplacement(now time.Time) bool {
+	if c.character == nil {
+		return false
+	}
+	state := c.character.State()
+	if !state.HasLevel {
+		return false
+	}
+	oldItem, newItem, slot, ok := c.findReplacement(now, state)
+	if !ok {
+		return false
+	}
+	needsTransfer := newItem.Enhance < oldItem.Enhance
+	if needsTransfer {
+		if oldItem.Enhance == 0 || oldItem.Enhance > maxTransferEnhance {
+			c.skip(newItem.ID, now, "enhance_transfer_level_unsupported")
+			return false
+		}
+		if oldItem.Enhance < gsenhance.MaxEnhanceTarget {
+			if !c.config.EnableForge {
+				return false
+			}
+		} else if !c.config.EnableEnhanceTransfer {
+			c.skip(newItem.ID, now, "enhance_transfer_disabled")
+			return false
+		}
+		if c.operations == nil {
+			c.skip(newItem.ID, now, "forge_admin_unavailable")
+			return false
+		}
+	} else if !c.config.EnableForge {
+		return false
+	}
+	if !c.arbiter.Acquire(forgeOwner, now) {
+		return false
+	}
+	c.slot = slot
+	c.oldID = oldItem.ID
+	c.newID = newItem.ID
+	c.expectedEnhance = oldItem.Enhance
+	c.setState(forgeSwitchNew, now)
+	c.logEvent("FORGE_REPLACEMENT_START", "slot", gsitem.SlotName(slot),
+		"old_id", oldItem.ID, "new_id", newItem.ID, "old_enhance", oldItem.Enhance,
+		"new_enhance", newItem.Enhance, "direct_transfer", needsTransfer)
+	return true
+}
+
+func (c *ForgeController) findReplacement(now time.Time, state gschar.State) (gsitem.Item, gsitem.Item, uint8, bool) {
+	who := characterFor(state)
+	worn := make(map[uint8]candidate)
+	best := make(map[uint8]candidate)
+	for _, item := range c.inventory.Snapshot() {
+		if !gsitem.IsEquipGenre(item.Template.Genre) || !item.HasSyncFields(gsitem.SyncEquipmentFields) {
+			continue
+		}
+		slot, ok := gsitem.EquipSlot(item.Template.Detail)
+		if !ok {
+			continue
+		}
+		entry := scoreCandidate(item, who)
+		if item.Room == gsitem.RoomEquip {
+			worn[item.X] = entry
+			continue
+		}
+		if !gsitem.IsBagRoom(item.Room) || !entry.usable() {
+			continue
+		}
+		if until := c.skippedUntil[item.ID]; now.Before(until) {
+			continue
+		}
+		if current, exists := best[slot]; !exists || entry.better(current) {
+			best[slot] = entry
+		}
+	}
+	for _, slot := range slotOrder {
+		oldEntry, occupied := worn[slot]
+		newEntry, found := best[slot]
+		if !occupied || !found || !newEntry.known || !newEntry.better(oldEntry) {
+			continue
+		}
+		return oldEntry.item, newEntry.item, slot, true
+	}
+	return gsitem.Item{}, gsitem.Item{}, 0, false
+}
+
+func (c *ForgeController) sendSwitchNew(now time.Time) {
+	item, ok := c.inventory.FindID(c.newID)
+	if !ok || !gsitem.IsBagRoom(item.Room) || !item.HasSyncFields(gsitem.SyncEquipmentFields) {
+		c.block(now, "new_item_not_in_bag")
+		return
+	}
+	if !c.allow(now) {
+		return
+	}
+	if c.send == nil {
+		c.block(now, "sender_unavailable")
+		return
+	}
+	if err := c.send.Send(gsitem.BuildEquip(item.Room, item.X, item.Y, c.slot)); err != nil {
+		c.block(now, "switch_send_failed: "+err.Error())
+		return
+	}
+	c.switchResultSeen = false
+	c.switchResultOK = false
+	c.setState(forgeWaitSwitch, now)
+}
+
+func (c *ForgeController) waitSwitch(now time.Time) {
+	newItem, newOK := c.inventory.FindID(c.newID)
+	oldItem, oldOK := c.inventory.FindID(c.oldID)
+	if newOK && newItem.HasSyncFields(gsitem.SyncEquipmentFields) &&
+		newItem.Room == gsitem.RoomEquip && newItem.X == c.slot && oldOK &&
+		oldItem.HasSyncFields(gsitem.SyncEquipmentFields) && gsitem.IsBagRoom(oldItem.Room) {
+		if newItem.Enhance >= c.expectedEnhance {
+			c.complete("FORGE_REPLACEMENT_OK")
+			return
+		}
+		c.setState(forgeSubmitTransfer, now)
+		return
+	}
+	if c.switchResultSeen && !c.switchResultOK {
+		c.abort(now, "switch_rejected")
+		return
+	}
+	if c.expired(now) {
+		c.block(now, "switch_sync_timeout")
+	}
+}
+
+func (c *ForgeController) submitTransfer(now time.Time) {
+	if c.operations == nil {
+		c.block(now, "enhance_transfer_admin_unavailable")
+		return
+	}
+	newItem, newOK := c.inventory.FindID(c.newID)
+	oldItem, oldOK := c.inventory.FindID(c.oldID)
+	if !newOK || !newItem.HasSyncFields(gsitem.SyncEquipmentFields) ||
+		newItem.Room != gsitem.RoomEquip || newItem.X != c.slot || !oldOK ||
+		!oldItem.HasSyncFields(gsitem.SyncEquipmentFields) || !gsitem.IsBagRoom(oldItem.Room) {
+		c.block(now, "enhance_transfer_inventory_changed")
+		return
+	}
+	if oldItem.Enhance != c.expectedEnhance || newItem.Enhance >= c.expectedEnhance {
+		c.block(now, "enhance_transfer_level_changed")
+		return
+	}
+	if !c.allow(now) {
+		return
+	}
+	requestID, err := c.operations.RequestEnhanceTransferDirect(c.config.Role,
+		c.oldID, c.newID, c.expectedEnhance, now)
+	if err != nil {
+		c.block(now, "enhance_transfer_request_failed: "+err.Error())
+		return
+	}
+	c.transferRequest = requestID
+	c.logEvent("FORGE_TRANSFER_REQUESTED", "request_id", requestID,
+		"old_id", c.oldID, "new_id", c.newID, "expected_enhance", c.expectedEnhance)
+	c.setState(forgeWaitTransferReceipt, now)
+}
+
+func (c *ForgeController) waitTransferReceipt(now time.Time) {
+	status, detail, found := c.operations.OperationStatus(c.transferRequest)
+	if !found {
+		// Do not release the item arbiter while the GS queue still owns this
+		// request; a duplicate transfer could delete or regenerate twice.
+		return
+	}
+	if status != "OK" {
+		reason := "enhance_transfer_rejected: " + detail
+		oldItem, oldExists := c.inventory.FindID(c.oldID)
+		if oldExists && gsitem.IsBagRoom(oldItem.Room) {
+			c.rollbackReason = reason
+			c.setState(forgeRollbackOld, now)
+			return
+		}
+		c.block(now, reason)
+		return
+	}
+	c.logEvent("FORGE_TRANSFER_RECEIPT_OK", "request_id", c.transferRequest, "detail", detail)
+	c.setState(forgeWaitTransferSync, now)
+}
+
+func (c *ForgeController) waitTransferSync(now time.Time) {
+	newItem, newOK := c.inventory.FindID(c.newID)
+	_, oldExists := c.inventory.FindID(c.oldID)
+	if newOK && newItem.HasSyncFields(gsitem.SyncEquipmentFields) &&
+		newItem.Room == gsitem.RoomEquip && newItem.X == c.slot &&
+		!oldExists && newItem.Enhance == c.expectedEnhance {
+		c.complete("FORGE_TRANSFER_OK")
+		return
+	}
+	if newOK && newItem.HasSyncFields(gsitem.SyncEquipmentFields) && newItem.Enhance > c.expectedEnhance {
+		c.block(now, "enhance_transfer_exceeded_expected_level")
+		return
+	}
+	if c.expired(now) {
+		c.block(now, "enhance_transfer_inventory_timeout")
+	}
+}
+
+func (c *ForgeController) sendRollbackOld(now time.Time) {
+	oldItem, oldOK := c.inventory.FindID(c.oldID)
+	newItem, newOK := c.inventory.FindID(c.newID)
+	if !oldOK || !gsitem.IsBagRoom(oldItem.Room) || !newOK ||
+		newItem.Room != gsitem.RoomEquip || newItem.X != c.slot {
+		c.block(now, c.rollbackReason+": rollback_inventory_changed")
+		return
+	}
+	if !c.allow(now) {
+		return
+	}
+	if c.send == nil {
+		c.block(now, c.rollbackReason+": rollback_sender_unavailable")
+		return
+	}
+	if err := c.send.Send(gsitem.BuildEquip(oldItem.Room, oldItem.X, oldItem.Y, c.slot)); err != nil {
+		c.block(now, c.rollbackReason+": rollback_send_failed: "+err.Error())
+		return
+	}
+	c.switchResultSeen = false
+	c.switchResultOK = false
+	c.setState(forgeWaitRollback, now)
+}
+
+func (c *ForgeController) waitRollback(now time.Time) {
+	oldItem, oldOK := c.inventory.FindID(c.oldID)
+	newItem, newOK := c.inventory.FindID(c.newID)
+	if oldOK && oldItem.Room == gsitem.RoomEquip && oldItem.X == c.slot &&
+		newOK && gsitem.IsBagRoom(newItem.Room) {
+		c.logEvent("FORGE_TRANSFER_ROLLBACK_OK", "old_id", c.oldID, "new_id", c.newID)
+		c.block(now, c.rollbackReason)
+		return
+	}
+	if c.switchResultSeen && !c.switchResultOK {
+		c.block(now, c.rollbackReason+": rollback_rejected")
+		return
+	}
+	if c.expired(now) {
+		c.block(now, c.rollbackReason+": rollback_sync_timeout")
+	}
+}
+
+func (c *ForgeController) complete(event string) {
+	c.logEvent(event, "slot", gsitem.SlotName(c.slot), "new_id", c.newID)
+	c.reset()
+	c.arbiter.Release(forgeOwner)
+}
+
+func (c *ForgeController) abort(now time.Time, reason string) {
+	if c.newID != 0 {
+		c.skippedUntil[c.newID] = now.Add(c.config.RetryDelay)
+	}
+	c.logError("FORGE_ABORT", "reason", reason)
+	c.reset()
+	c.arbiter.Release(forgeOwner)
+}
+
+func (c *ForgeController) block(now time.Time, reason string) {
+	oldID := c.oldID
+	newID := c.newID
+	if newID != 0 {
+		c.skippedUntil[newID] = now.Add(c.config.RetryDelay)
+	}
+	c.logError("FORGE_BLOCKED", "reason", reason, "old_id", oldID, "new_id", newID,
+		"retry_after", c.config.RetryDelay)
+	c.reset()
+	c.blockedBy = reason
+	c.blockedUntil = now.Add(c.config.RetryDelay)
+	c.arbiter.Release(forgeOwner)
+}
+
+func (c *ForgeController) reset() {
+	c.state = forgeIdle
+	c.stateSince = time.Time{}
+	c.blockedBy = ""
+	c.blockedUntil = time.Time{}
+	c.slot = 0
+	c.oldID = 0
+	c.newID = 0
+	c.expectedEnhance = 0
+	c.switchResultSeen = false
+	c.switchResultOK = false
+	c.transferRequest = ""
+	c.rollbackReason = ""
+	c.pendingExchange = nil
+	c.pendingOrigin = ""
+	c.exchangeFlight = nil
+}
+
+func (c *ForgeController) setState(state forgeState, now time.Time) {
+	c.state = state
+	c.stateSince = now
+}
+
+func (c *ForgeController) expired(now time.Time) bool {
+	return !c.stateSince.IsZero() && now.Sub(c.stateSince) >= c.config.ActionTimeout
+}
+
+func (c *ForgeController) allow(now time.Time) bool {
+	return c.limiter == nil || c.limiter.Allow(now)
+}
+
+func (c *ForgeController) skip(itemID uint32, now time.Time, reason string) {
+	c.skippedUntil[itemID] = now.Add(c.config.RetryDelay)
+	c.logEvent("FORGE_REPLACEMENT_SKIPPED", "item_id", itemID, "reason", reason)
+}
+
+func (c *ForgeController) logEvent(event string, fields ...any) {
+	if c.log != nil {
+		c.log.Event(event, fields...)
+	}
+}
+
+func (c *ForgeController) logError(event string, fields ...any) {
+	if c.log != nil {
+		c.log.Error(event, fields...)
+	}
+}
+
+func isExchangeCrystal(item gsitem.Item, level uint8, bound bool) bool {
+	return item.HasSyncFields(gsitem.SyncCraftFields) && gsitem.IsBagRoom(item.Room) &&
+		item.Template.Genre == gsenhance.CrystalGenre &&
+		item.Template.Detail == gsenhance.CrystalDetail &&
+		item.Template.Particular == gsenhance.CrystalParticular &&
+		item.Template.Level == level && item.Bound == bound
+}
+
+func crystalBoundCount(items []gsitem.Item, level uint8, bound bool) int {
+	total := 0
+	for _, item := range items {
+		if isExchangeCrystal(item, level, bound) {
+			total += int(item.Count)
+		}
+	}
+	return total
+}
+
+func (c *ForgeController) nextAutomaticUpgrade(items []gsitem.Item) (CrystalExchangeRequest, bool) {
+	for level := uint8(minAutomaticCrystalExchangeLevel); level < gsenhance.MaxCrystalLevel; level++ {
+		for _, bound := range []bool{false, true} {
+			batches := crystalBoundCount(items, level, bound) / 3
+			if batches == 0 {
+				continue
+			}
+			if batches > maxCrystalExchangeBatches {
+				batches = maxCrystalExchangeBatches
+			}
+			return CrystalExchangeRequest{
+				FromLevel: level,
+				ToLevel:   level + 1,
+				Bind:      bound,
+				Batches:   batches,
+			}, true
+		}
+	}
+	return CrystalExchangeRequest{}, false
+}
+
+func exchangeBatchCounts(request CrystalExchangeRequest) (input, output int) {
+	if request.ToLevel == request.FromLevel+1 {
+		return 3, 1
+	}
+	return 1, 3
+}

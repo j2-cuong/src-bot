@@ -136,9 +136,11 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 	}
 
 	if snapshot.Kin.TongID != 0 {
+		// Release the ritual intent as soon as the server confirms the Tong so
+		// all three Kin captains can rebuild their configured member parties.
+		tong.party = nil
 		if tong.state < tongInviteKins {
 			c.setTongState(tong, tongInviteKins, now, "tong_already_exists")
-			tong.party = nil
 		}
 		return c.stepTongPostCreate(tong, master, now)
 	}

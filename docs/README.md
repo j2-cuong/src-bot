@@ -10,6 +10,7 @@
 | [paths.md](paths.md) | **Đường dẫn cố định** — client, server, map, Ghidra, old_src |
 | [phase2/](phase2/README.md) | Kế hoạch: gia nhập môn phái, nhận đồ hỗ trợ từ Túi Tân Thủ, mặc lên |
 | [phase3/](phase3/README.md) | **Tự lập tộc và bang hội**: PT nghi thức, mời thành viên, chuyển chính thức, bổ nhiệm chức vụ |
+| [phase4/](phase4/README.md) | **Chịu tải 300 bot**: điểm đứt gãy logic, phân tích quá tải GC/GS, khắc phục và refactor |
 
 **Bot đang là**: tiến trình quản lý tài khoản + đăng nhập tự động, giữ nhân vật online, tự nhận PT, đi lại trong map và bám theo đội trưởng.
 **Chưa là**: bot chiến đấu. Không đánh quái, không nhặt đồ, không làm nhiệm vụ, không chat.
@@ -35,7 +36,9 @@ src-bot/
 |   `-- bot-platform/          # runtime + cây Sever chứa đúng các Lua cần triển khai
 |-- old_src/                   # source game gốc (tham chiếu logic)
 `-- docs/
-    `-- phase2/                # môn phái + đồ hỗ trợ (kèm data/ sinh tự động)
+    |-- phase2/                # môn phái + đồ hỗ trợ (kèm data/ sinh tự động)
+    |-- phase3/                # tự lập tộc và bang hội
+    `-- phase4/                # chịu tải 300 bot: đứt gãy logic, quá tải, refactor
 ```
 
 **Nguồn tham chiếu khi cần logic game** — đường dẫn cụ thể ở [paths.md](paths.md):

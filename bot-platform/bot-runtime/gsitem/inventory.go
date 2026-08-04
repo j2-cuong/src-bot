@@ -13,13 +13,14 @@ import (
 
 // Id các protocol liên quan tới vật phẩm và hộp thoại script.
 const (
-	ProtocolSyncItem   uint8 = 98  // s2c_syncitem: đồng bộ một ô trong túi
-	ProtocolRemoveItem uint8 = 99  // s2c_removeitem: xoá một vật phẩm
-	ProtocolUseItem    uint8 = 89  // c2s_playeruseitem
-	ProtocolUIScript   uint8 = 103 // s2c_playeruiscript: hộp thoại do script mở
-	ProtocolSelectUI   uint8 = 95  // c2s_playerselui: chọn một dòng trong hộp thoại
-	ProtocolUseResult  uint8 = 140 // s2c_useitem_result
-	UISelectDialog     uint8 = 0   // UI_SELECTDIALOG
+	ProtocolSyncItem      uint8 = 98  // s2c_syncitem: đồng bộ một ô trong túi
+	ProtocolRemoveItem    uint8 = 99  // s2c_removeitem: xoá một vật phẩm
+	ProtocolUseItem       uint8 = 89  // c2s_playeruseitem
+	ProtocolUIScript      uint8 = 103 // s2c_playeruiscript: hộp thoại do script mở
+	ProtocolSelectUI      uint8 = 95  // c2s_playerselui: chọn một dòng trong hộp thoại
+	ProtocolUseResult     uint8 = 140 // s2c_useitem_result
+	ProtocolItemCountSync uint8 = 164 // s2c_itemcountsync: đổi số lượng của một stack
+	UISelectDialog        uint8 = 0   // UI_SELECTDIALOG
 )
 
 // Template nhận dạng một loại vật phẩm theo bốn trường phân loại của game.
@@ -29,6 +30,26 @@ type Template struct {
 	Particular uint16
 	Level      uint8
 }
+
+// SyncFields records which variable-length KITEM_SYNC sections were present.
+// A false zero value is intentionally different from a synchronized field
+// whose actual value is zero (for example an unbound item).
+type SyncFields uint8
+
+const (
+	SyncGenInfo SyncFields = 1 << iota
+	SyncCount
+	SyncRandomMagic
+	SyncEnhance
+	SyncPacked
+)
+
+const (
+	// SyncCraftFields is the minimum needed to count a stack by series/binding.
+	SyncCraftFields = SyncCount | SyncPacked
+	// SyncEquipmentFields is the minimum needed to inspect enhance and durability.
+	SyncEquipmentFields = SyncEnhance | SyncPacked
+)
 
 // QianKunFu10 và QianKunFu100 là hai loại Càn Khôn Phù — vật phẩm dịch chuyển
 // tới chỗ đồng đội. Bảng phân loại lấy từ setting item của server: {18,1,85,1}
@@ -40,12 +61,26 @@ var (
 
 // Item là một vật phẩm đang nằm trong túi, kèm vị trí ô để dùng nó.
 type Item struct {
-	ID       uint32
-	Room     uint8
-	X        uint8
-	Y        uint8
-	Template Template
-	Count    uint16
+	ID            uint32
+	Room          uint8
+	X             uint8
+	Y             uint8
+	Template      Template
+	Count         uint16
+	GenInfo       [12]int32
+	RandomMagic   [6]uint8
+	Enhance       uint8
+	Strengthen    uint8
+	Series        uint8
+	Bound         bool
+	MaxDurability uint16
+	Durability    uint16
+	Synced        SyncFields
+}
+
+// HasSyncFields distinguishes missing packet fields from legitimate zero values.
+func (item Item) HasSyncFields(fields SyncFields) bool {
+	return item.Synced&fields == fields
 }
 
 // Inventory giữ toàn bộ vật phẩm bot biết. An toàn khi dùng từ nhiều goroutine.
@@ -69,6 +104,9 @@ func (i *Inventory) Apply(packet gsprotocol.Packet) bool {
 	case ProtocolRemoveItem:
 		i.remove(gsprotocol.U32(packet.Payload, 1))
 		return true
+	case ProtocolItemCountSync:
+		i.applyCount(packet.Payload)
+		return true
 	}
 	return false
 }
@@ -77,12 +115,15 @@ func (i *Inventory) Apply(packet gsprotocol.Packet) bool {
 // [0] protocol, [1..2] wProtocolSize, [3] byRoom, [4] byY, [5] byX,
 // [6..9] nItemPrice, [10..13] nGameIndex, [14..17] dwID, [18] byGenre,
 // [19..20] wDetail, [21..22] wParticular, [23] byLevel, [24] byLucky,
-// [25..72] anGenInfo[12], [73] byVersion, [74..77] dwRandomSeed, [78..79] wCount.
+// [25..72] anGenInfo[12], [73] byVersion, [74..77] dwRandomSeed, [78..79] wCount,
+// [80..85] byRandomMa[6], [86] byEnhance, [87..90] packed series/bind/durability.
 //
 // Chú ý: trong source gốc thứ tự khai báo là byRoom, byY, byX (comment trong
 // header bị chú thích ngược). Bot ghi log cả ba giá trị để đối chiếu lại khi
 // chạy thật trên server.
 func (i *Inventory) applySync(payload []byte) {
+	// Keep accepting the legacy prefix: older captures/tests may omit the trailing
+	// view fields, while real GameServer packets include the complete structure.
 	if len(payload) < 24 {
 		return
 	}
@@ -101,10 +142,58 @@ func (i *Inventory) applySync(payload []byte) {
 			Particular: gsprotocol.U16(payload, 21),
 			Level:      gsprotocol.U8(payload, 23),
 		},
-		Count: gsprotocol.U16(payload, 78),
+		Count: 1,
+	}
+	if len(payload) >= 73 {
+		for index := range item.GenInfo {
+			item.GenInfo[index] = gsprotocol.I32(payload, 25+index*4)
+		}
+		item.Synced |= SyncGenInfo
+	}
+	if len(payload) >= 80 {
+		item.Count = gsprotocol.U16(payload, 78)
+		item.Synced |= SyncCount
+	}
+	if len(payload) >= 86 {
+		copy(item.RandomMagic[:], payload[80:86])
+		item.Synced |= SyncRandomMagic
+	}
+	if len(payload) >= 87 {
+		rawEnhance := gsprotocol.U8(payload, 86)
+		item.Enhance = rawEnhance & 0x3f
+		item.Strengthen = rawEnhance >> 6
+		item.Synced |= SyncEnhance
+	}
+	if len(payload) >= 91 {
+		packed := gsprotocol.U32(payload, 87)
+		item.Series = uint8(gsprotocol.Bits(packed, 0, 3))
+		item.Bound = gsprotocol.Bits(packed, 3, 1) != 0
+		item.MaxDurability = uint16(gsprotocol.Bits(packed, 4, 10))
+		item.Durability = uint16(gsprotocol.Bits(packed, 14, 10))
+		item.Synced |= SyncPacked
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	i.items[id] = item
+}
+
+// applyCount đọc KITEM_COUNT_SYNC (7 byte): item id và số lượng stack mới.
+func (i *Inventory) applyCount(payload []byte) {
+	if len(payload) < 7 {
+		return
+	}
+	id := gsprotocol.U32(payload, 1)
+	if id == 0 {
+		return
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	item, ok := i.items[id]
+	if !ok {
+		return
+	}
+	item.Count = gsprotocol.U16(payload, 5)
+	item.Synced |= SyncCount
 	i.items[id] = item
 }
 

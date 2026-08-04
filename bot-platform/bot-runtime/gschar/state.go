@@ -35,6 +35,12 @@ const (
 	// ProtocolSyncMoney là s2c_syncmoney: KPLAYER_MONEY_SYNC, 9 byte. Đây là gói
 	// DUY NHẤT báo tiền đổi sau khi đã vào game.
 	ProtocolSyncMoney uint8 = 100
+	// ProtocolSyncGatherPoint/MakePoint chỉ đồng bộ giá trị hiện tại.
+	ProtocolSyncGatherPoint uint8 = 196
+	ProtocolSyncMakePoint   uint8 = 197
+	// Hai gói Ex đồng bộ cả giá trị hiện tại lẫn giới hạn.
+	ProtocolSyncGatherPointEx uint8 = 198
+	ProtocolSyncMakePointEx   uint8 = 199
 )
 
 // State là ảnh chụp trạng thái nhân vật tại một thời điểm.
@@ -62,6 +68,16 @@ type State struct {
 	SaveMoney uint32
 	// HasCash là true khi đã đọc được số bạc ít nhất một lần.
 	HasCash bool
+	// GatherPoint là hoạt lực; MakePoint là tinh lực theo tên trường của source gốc.
+	GatherPoint uint32
+	MakePoint   uint32
+	// Hai giới hạn chỉ có trong gói sync mở rộng 198/199.
+	GatherPointMax    uint32
+	MakePointMax      uint32
+	HasGatherPoint    bool
+	HasMakePoint      bool
+	HasGatherPointMax bool
+	HasMakePointMax   bool
 	// SkillPoints là wRemainFightSkillPoint — số điểm kỹ năng chưa tiêu. Phải
 	// lớn hơn 0 mới chốt được hệ phái.
 	SkillPoints uint16
@@ -149,8 +165,47 @@ func (t *Tracker) Apply(packet gsprotocol.Packet) bool {
 		return t.applyNpcSync(packet.Payload)
 	case ProtocolSyncMoney:
 		return t.applyMoney(packet.Payload)
+	case ProtocolSyncGatherPoint:
+		return t.applyPoint(packet.Payload, false, false)
+	case ProtocolSyncMakePoint:
+		return t.applyPoint(packet.Payload, true, false)
+	case ProtocolSyncGatherPointEx:
+		return t.applyPoint(packet.Payload, false, true)
+	case ProtocolSyncMakePointEx:
+		return t.applyPoint(packet.Payload, true, true)
 	}
 	return false
+}
+
+// applyPoint đọc PLAYER_GTP/MKP_SNYC. Gói thường dài 5 byte chứa current;
+// gói Ex dài 9 byte chứa current rồi max.
+func (t *Tracker) applyPoint(payload []byte, makePoint, extended bool) bool {
+	required := 5
+	if extended {
+		required = 9
+	}
+	if len(payload) < required {
+		return false
+	}
+	current := gsprotocol.U32(payload, 1)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if makePoint {
+		t.state.MakePoint = current
+		t.state.HasMakePoint = true
+		if extended {
+			t.state.MakePointMax = gsprotocol.U32(payload, 5)
+			t.state.HasMakePointMax = true
+		}
+		return true
+	}
+	t.state.GatherPoint = current
+	t.state.HasGatherPoint = true
+	if extended {
+		t.state.GatherPointMax = gsprotocol.U32(payload, 5)
+		t.state.HasGatherPointMax = true
+	}
+	return true
 }
 
 // applyMoney đọc KPLAYER_MONEY_SYNC (9 byte, $OLDSRC kprotocol.h:2451):
@@ -223,6 +278,10 @@ func (t *Tracker) applyCurPlayer(payload []byte) bool {
 	t.state.NpcID = gsprotocol.U32(payload, 1)
 	t.state.Potential = gsprotocol.U16(payload, 5)
 	t.state.SkillPoints = gsprotocol.U16(payload, 7)
+	t.state.GatherPoint = gsprotocol.U32(payload, 25)
+	t.state.MakePoint = gsprotocol.U32(payload, 29)
+	t.state.HasGatherPoint = true
+	t.state.HasMakePoint = true
 	t.state.Sex = byte(gsprotocol.Bits(uint32(payload[34]), 0, 2))
 	t.state.Faction = byte(gsprotocol.Bits(flags, 0, 4))
 	t.state.Route = byte(gsprotocol.Bits(flags, 4, 4))

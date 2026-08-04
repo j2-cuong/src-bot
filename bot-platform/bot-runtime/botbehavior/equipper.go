@@ -31,6 +31,8 @@ type Equipper struct {
 	send      Sender
 	character *gschar.Tracker
 	inventory *gsitem.Inventory
+	arbiter   *ItemOperationArbiter
+	limiter   *OperationLimiter
 
 	nextScan  time.Time
 	lastLevel byte
@@ -102,6 +104,14 @@ func (c candidate) better(other candidate) bool {
 // NewEquipper tạo bộ giữ trang bị.
 func NewEquipper(config Config, log *botlog.Logger, send Sender,
 	character *gschar.Tracker, inventory *gsitem.Inventory) *Equipper {
+	return NewControlledEquipper(config, log, send, character, inventory, nil, nil)
+}
+
+// NewControlledEquipper shares the inventory lane and process-wide action
+// budget with the other item workflows.
+func NewControlledEquipper(config Config, log *botlog.Logger, send Sender,
+	character *gschar.Tracker, inventory *gsitem.Inventory, arbiter *ItemOperationArbiter,
+	limiter *OperationLimiter) *Equipper {
 
 	return &Equipper{
 		config:      config,
@@ -109,6 +119,8 @@ func NewEquipper(config Config, log *botlog.Logger, send Sender,
 		send:        send,
 		character:   character,
 		inventory:   inventory,
+		arbiter:     arbiter,
+		limiter:     limiter,
 		retryAt:     make(map[uint32]time.Time),
 		failures:    make(map[uint32]int),
 		pendingSlot: make(map[uint8]pendingEquipSync),
@@ -272,6 +284,11 @@ func (e *Equipper) scan(now time.Time, state gschar.State) {
 			if !entry.known || !entry.better(current) {
 				continue
 			}
+			// A lower enhancement needs the private transfer workflow. Equipper
+			// must never bypass it when the feature is disabled or rejected.
+			if entry.item.Enhance < current.item.Enhance {
+				continue
+			}
 		}
 		// Ô trống thì món lạ vẫn đáng mặc: không biết yêu cầu của nó không có
 		// nghĩa là không mặc được, mà mặc hụt cũng chỉ tốn đúng một gói.
@@ -335,7 +352,21 @@ func (e *Equipper) equip(now time.Time, entry, current candidate, occupied bool,
 		e.nextScan = now.Add(e.config.AutoEquipDelay)
 		return
 	}
+	if e.arbiter != nil && !e.arbiter.Acquire("equipper", now) {
+		e.nextScan = now.Add(e.config.AutoEquipDelay)
+		return
+	}
+	if e.limiter != nil && !e.limiter.Allow(now) {
+		if e.arbiter != nil {
+			e.arbiter.Release("equipper")
+		}
+		e.nextScan = now.Add(e.config.AutoEquipDelay)
+		return
+	}
 	if err := e.send.Send(gsitem.BuildEquip(item.Room, item.X, item.Y, slot)); err != nil {
+		if e.arbiter != nil {
+			e.arbiter.Release("equipper")
+		}
 		e.log.Error("EQUIP_SEND_FAIL", "slot", gsitem.SlotName(slot), "error", err)
 		e.nextScan = now.Add(e.config.AutoEquipDelay)
 		return
@@ -397,6 +428,9 @@ func (e *Equipper) finish(now time.Time, success bool, reason string) {
 	}
 	e.waiting = false
 	e.waitingID = 0
+	if e.arbiter != nil {
+		e.arbiter.Release("equipper")
+	}
 }
 
 // retryDelay phân biệt từ chối thật với lỗi vận chuyển tạm thời. bSuccess=0 có

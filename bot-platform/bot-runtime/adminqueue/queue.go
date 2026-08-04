@@ -1,0 +1,513 @@
+// Package adminqueue provides the typed file bridge for bot-only server
+// operations. It stays separate from grantqueue so the deployed item grant
+// protocol and its cooldown behavior remain unchanged.
+package adminqueue
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	RequestFileName = "bot_ops.tsv"
+	DoneFileName    = "bot_ops_done.tsv"
+	RosterFileName  = "bot_ops_roster.tsv"
+	PolicyFileName  = "bot_ops_policy.tsv"
+	OnlineFileName  = "bot_ops_online.tsv"
+
+	DailyResourceAmount = 22500
+	// One batch performs four item mutations (3->1 or 1->3). Eight batches
+	// stay within the GameServer's 32-work budget for a single poll.
+	MaxExchangeBatches = 8
+	maxReceiptCache    = 16384
+	receiptCacheTrim   = 1024
+)
+
+type Operation string
+
+const (
+	OpLifeSkillLevel        Operation = "LIFESKILL_LEVEL"
+	OpPartyDailyResource    Operation = "PARTY_DAILY_RESOURCE"
+	OpCraftGoodsCash        Operation = "CRAFT_GOODS_CASH"
+	OpRepairKimTe           Operation = "REPAIR_KIMTE"
+	OpCrystalExchange       Operation = "CRYSTAL_EXCHANGE"
+	OpEnhanceTransferDirect Operation = "ENHANCE_TRANSFER_DIRECT"
+)
+
+type RosterEntry struct {
+	RoleName     string
+	TeamNumber   uint16
+	TeamPosition byte
+}
+
+type Policy struct {
+	EnhanceTransferRechargeThreshold int
+}
+
+type Receipt struct {
+	RequestID string
+	RoleName  string
+	Operation Operation
+	Status    string
+	Detail    string
+	UnixTime  int64
+}
+
+type Queue struct {
+	directory string
+	// bootID also binds roster, heartbeat, and requests to one bot process.
+	// The bot-control directory ACL remains the local trust boundary.
+	bootID string
+
+	mu             sync.Mutex
+	sequence       uint64
+	online         map[string]time.Time
+	lastHeartbeat  time.Time
+	receipts       map[string]Receipt
+	receiptOrder   []string
+	receiptOffset  int64
+	receiptTail    string
+	receiptMod     time.Time
+	receiptChecked time.Time
+	compactPending bool
+}
+
+func Open(directory string) (*Queue, error) {
+	info, err := os.Stat(directory)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", directory)
+	}
+	var boot [16]byte
+	if _, err := rand.Read(boot[:]); err != nil {
+		return nil, fmt.Errorf("create boot id: %w", err)
+	}
+	return &Queue{
+		directory: directory,
+		bootID:    hex.EncodeToString(boot[:]),
+		online:    make(map[string]time.Time),
+		receipts:  make(map[string]Receipt),
+	}, nil
+}
+
+func (q *Queue) Directory() string { return q.directory }
+
+func (q *Queue) PublishRoster(entries []RosterEntry) error {
+	var builder strings.Builder
+	builder.WriteString("RoleName\tTeamNumber\tTeamPosition\tSessionToken\n")
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		role := strings.TrimSpace(entry.RoleName)
+		key := strings.ToLower(role)
+		if validateRole(role) != nil || entry.TeamNumber == 0 || entry.TeamPosition < 1 || entry.TeamPosition > 6 {
+			continue
+		}
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		fmt.Fprintf(&builder, "%s\t%d\t%d\t%s\n", role, entry.TeamNumber, entry.TeamPosition, q.bootID)
+	}
+	return writeFileAtomic(filepath.Join(q.directory, RosterFileName), builder.String())
+}
+
+func (q *Queue) PublishPolicy(policy Policy) error {
+	if policy.EnhanceTransferRechargeThreshold < 0 {
+		return fmt.Errorf("enhance transfer recharge threshold must not be negative")
+	}
+	content := fmt.Sprintf("Key\tValue\nEnhanceTransferRechargeThreshold\t%d\nDailyResourceAmount\t%d\n",
+		policy.EnhanceTransferRechargeThreshold, DailyResourceAmount)
+	return writeFileAtomic(filepath.Join(q.directory, PolicyFileName), content)
+}
+
+func (q *Queue) RequestLifeSkillRecipe(role string, recipeID uint16, now time.Time) (string, error) {
+	if recipeID == 0 {
+		return "", fmt.Errorf("recipe id must be positive")
+	}
+	return q.request(role, OpLifeSkillLevel, now, recipeID)
+}
+
+func (q *Queue) RequestPartyDailyResource(role string, teamNumber uint16, now time.Time) (string, error) {
+	if teamNumber == 0 {
+		return "", fmt.Errorf("team number must be positive")
+	}
+	return q.request(role, OpPartyDailyResource, now, teamNumber)
+}
+
+func (q *Queue) RequestCraftGoodsCash(role string, shopID, goodsID, count int, now time.Time) (string, error) {
+	if shopID < 1 || shopID > 65535 {
+		return "", fmt.Errorf("shop id must be in 1..65535")
+	}
+	if goodsID < 1 {
+		return "", fmt.Errorf("goods id must be positive")
+	}
+	if count < 1 || count > 65535 {
+		return "", fmt.Errorf("goods count must be in 1..65535")
+	}
+	return q.request(role, OpCraftGoodsCash, now, shopID, goodsID, count)
+}
+
+func (q *Queue) RequestKimTe(role string, equipmentID uint32, now time.Time) (string, error) {
+	if equipmentID == 0 {
+		return "", fmt.Errorf("equipment id must be positive")
+	}
+	return q.request(role, OpRepairKimTe, now, equipmentID)
+}
+
+// RequestCrystalExchange exchanges adjacent levels and keeps the input binding
+// state on every produced crystal.
+func (q *Queue) RequestCrystalExchange(role string, fromLevel, toLevel, bind, batches int, now time.Time) (string, error) {
+	if fromLevel < 1 || fromLevel > 12 || toLevel < 1 || toLevel > 12 {
+		return "", fmt.Errorf("crystal levels must be in 1..12")
+	}
+	if fromLevel-toLevel != 1 && toLevel-fromLevel != 1 {
+		return "", fmt.Errorf("crystal exchange must use adjacent levels")
+	}
+	if bind != 0 && bind != 1 {
+		return "", fmt.Errorf("bind must be 0 or 1")
+	}
+	if batches < 1 || batches > MaxExchangeBatches {
+		return "", fmt.Errorf("exchange batches must be in 1..%d", MaxExchangeBatches)
+	}
+	return q.request(role, OpCrystalExchange, now, fromLevel, toLevel, bind, batches)
+}
+
+func (q *Queue) RequestEnhanceTransferDirect(role string, oldID, newID uint32, expectedEnhance uint8, now time.Time) (string, error) {
+	if oldID == 0 || newID == 0 || oldID == newID {
+		return "", fmt.Errorf("transfer equipment ids must be distinct and positive")
+	}
+	if expectedEnhance < 1 || expectedEnhance > 16 {
+		return "", fmt.Errorf("transfer enhancement must be in 1..16")
+	}
+	return q.request(role, OpEnhanceTransferDirect, now, oldID, newID, expectedEnhance)
+}
+
+func (q *Queue) request(role string, operation Operation, now time.Time, args ...any) (string, error) {
+	role = strings.TrimSpace(role)
+	if err := validateRole(role); err != nil {
+		return "", err
+	}
+	if _, allowed := allowedOperations[operation]; !allowed {
+		return "", fmt.Errorf("unsupported admin operation %q", operation)
+	}
+	if now.IsZero() {
+		return "", fmt.Errorf("issued time is required")
+	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.sequence++
+	requestID := fmt.Sprintf("%s-%d-%s-%d", q.bootID, now.Unix(), sanitize(role), q.sequence)
+
+	var builder strings.Builder
+	fmt.Fprintf(&builder, "v2\t%s\t%s\t%s\t%s", requestID, role, operation, q.bootID)
+	for _, arg := range args {
+		value := fmt.Sprint(arg)
+		if strings.ContainsAny(value, "\t\r\n") {
+			return "", fmt.Errorf("invalid admin operation argument")
+		}
+		builder.WriteByte('\t')
+		builder.WriteString(value)
+	}
+	fmt.Fprintf(&builder, "\t%d\n", now.Unix())
+	if err := q.appendLocked(builder.String()); err != nil {
+		return "", err
+	}
+	return requestID, nil
+}
+
+var allowedOperations = map[Operation]struct{}{
+	OpLifeSkillLevel: {}, OpPartyDailyResource: {}, OpCraftGoodsCash: {},
+	OpRepairKimTe: {}, OpCrystalExchange: {},
+	OpEnhanceTransferDirect: {},
+}
+
+func (q *Queue) Receipt(requestID string) (Receipt, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if err := q.refreshReceiptsLocked(); err != nil {
+		return Receipt{}, false
+	}
+	receipt, ok := q.receipts[requestID]
+	return receipt, ok
+}
+
+func (q *Queue) refreshReceiptsLocked() error {
+	return q.refreshReceiptsLockedForce(false)
+}
+
+func (q *Queue) refreshReceiptsLockedForce(force bool) error {
+	// All bot sessions share this queue. Avoid one filesystem stat per session
+	// tick while still making receipts visible quickly.
+	now := time.Now()
+	if !force && !q.receiptChecked.IsZero() && now.Sub(q.receiptChecked) < 250*time.Millisecond {
+		return nil
+	}
+	q.receiptChecked = now
+	path := filepath.Join(q.directory, DoneFileName)
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			q.receipts = make(map[string]Receipt)
+			q.receiptOrder = nil
+			q.receiptOffset = 0
+			q.receiptTail = ""
+			q.receiptMod = time.Time{}
+			return nil
+		}
+		return err
+	}
+	if info.Size() == q.receiptOffset && info.ModTime().Equal(q.receiptMod) {
+		return nil
+	}
+	if info.Size() < q.receiptOffset ||
+		(info.Size() == q.receiptOffset && !q.receiptMod.IsZero() && !info.ModTime().Equal(q.receiptMod)) {
+		q.receipts = make(map[string]Receipt)
+		q.receiptOrder = nil
+		q.receiptOffset = 0
+		q.receiptTail = ""
+	}
+
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if _, err := file.Seek(q.receiptOffset, io.SeekStart); err != nil {
+		return err
+	}
+	raw, err := io.ReadAll(file)
+	if err != nil {
+		return err
+	}
+	q.receiptOffset += int64(len(raw))
+	data := q.receiptTail + string(raw)
+	lastNewline := strings.LastIndexByte(data, '\n')
+	if lastNewline < 0 {
+		q.receiptTail = data
+	} else {
+		q.receiptTail = data[lastNewline+1:]
+		for _, line := range strings.Split(data[:lastNewline], "\n") {
+			receipt, ok := parseReceiptLine(line)
+			if ok {
+				q.storeReceiptLocked(receipt)
+			}
+		}
+	}
+	q.receiptMod = info.ModTime()
+	return nil
+}
+
+func (q *Queue) storeReceiptLocked(receipt Receipt) {
+	if _, exists := q.receipts[receipt.RequestID]; !exists {
+		q.receiptOrder = append(q.receiptOrder, receipt.RequestID)
+	}
+	q.receipts[receipt.RequestID] = receipt
+	if len(q.receiptOrder) <= maxReceiptCache+receiptCacheTrim {
+		return
+	}
+	drop := len(q.receiptOrder) - maxReceiptCache
+	for _, requestID := range q.receiptOrder[:drop] {
+		delete(q.receipts, requestID)
+	}
+	copy(q.receiptOrder, q.receiptOrder[drop:])
+	q.receiptOrder = q.receiptOrder[:len(q.receiptOrder)-drop]
+}
+
+func parseReceiptLine(line string) (Receipt, bool) {
+	fields := strings.Split(strings.TrimSuffix(line, "\r"), "\t")
+	if len(fields) < 6 || fields[0] == "" || fields[0] == "RequestId" {
+		return Receipt{}, false
+	}
+	unixTime, err := strconv.ParseInt(strings.TrimSpace(fields[len(fields)-1]), 10, 64)
+	if err != nil {
+		return Receipt{}, false
+	}
+	return Receipt{
+		RequestID: fields[0], RoleName: fields[1], Operation: Operation(fields[2]),
+		Status: fields[3], Detail: strings.Join(fields[4:len(fields)-1], "\t"), UnixTime: unixTime,
+	}, true
+}
+
+func (q *Queue) Completed(requestID string) bool {
+	receipt, ok := q.Receipt(requestID)
+	return ok && receipt.Status == "OK"
+}
+
+func (q *Queue) OperationStatus(requestID string) (status, detail string, found bool) {
+	receipt, ok := q.Receipt(requestID)
+	if !ok {
+		return "", "", false
+	}
+	return receipt.Status, receipt.Detail, true
+}
+
+func (q *Queue) Cleanup() error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return writeFileAtomic(filepath.Join(q.directory, RequestFileName), "")
+}
+
+const heartbeatInterval = 5 * time.Second
+
+func (q *Queue) MarkOnline(role string, now time.Time) {
+	role = strings.TrimSpace(role)
+	if validateRole(role) != nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.online[role] = now
+	if now.Sub(q.lastHeartbeat) < heartbeatInterval {
+		return
+	}
+	q.lastHeartbeat = now
+	if err := q.flushHeartbeatLocked(now); err != nil {
+		q.lastHeartbeat = time.Time{}
+	}
+}
+
+func (q *Queue) MarkOffline(role string, now time.Time) {
+	role = strings.TrimSpace(role)
+	if role == "" {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.online, role)
+	q.lastHeartbeat = now
+	if err := q.flushHeartbeatLocked(now); err != nil {
+		q.lastHeartbeat = time.Time{}
+	}
+}
+
+func (q *Queue) flushHeartbeatLocked(now time.Time) error {
+	var builder strings.Builder
+	builder.WriteString("RoleName\tUnixTime\tSessionToken\n")
+	for role, seen := range q.online {
+		if now.Sub(seen) > 2*heartbeatInterval {
+			delete(q.online, role)
+			continue
+		}
+		fmt.Fprintf(&builder, "%s\t%d\t%s\n", role, seen.Unix(), q.bootID)
+	}
+	return writeFileAtomic(filepath.Join(q.directory, OnlineFileName), builder.String())
+}
+
+func (q *Queue) appendLocked(line string) error {
+	if q.compactPending || q.sequence%128 == 0 {
+		if err := q.compactLocked(); err != nil {
+			q.compactPending = true
+			return fmt.Errorf("compact request queue: %w", err)
+		}
+		q.compactPending = false
+	}
+	file, err := os.OpenFile(filepath.Join(q.directory, RequestFileName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := file.WriteString(line); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (q *Queue) compactLocked() error {
+	if err := q.refreshReceiptsLockedForce(true); err != nil {
+		return err
+	}
+	requestRaw, err := os.ReadFile(filepath.Join(q.directory, RequestFileName))
+	if err != nil {
+		return err
+	}
+	var builder strings.Builder
+	for _, line := range strings.Split(string(requestRaw), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) < 2 {
+			continue
+		}
+		if _, completed := q.receipts[fields[1]]; completed {
+			continue
+		}
+		builder.WriteString(line)
+		builder.WriteByte('\n')
+	}
+	return writeFileAtomic(filepath.Join(q.directory, RequestFileName), builder.String())
+}
+
+func validateRole(role string) error {
+	if strings.TrimSpace(role) == "" || strings.ContainsAny(role, "\t\r\n") {
+		return fmt.Errorf("invalid role name")
+	}
+	return nil
+}
+
+func writeFileAtomic(path, content string) error {
+	file, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	temporary := file.Name()
+	defer os.Remove(temporary)
+	if _, err := file.WriteString(content); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	attempts := 1
+	if runtime.GOOS == "windows" {
+		attempts = 7
+	}
+	var renameErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		renameErr = os.Rename(temporary, path)
+		if renameErr == nil {
+			return nil
+		}
+		if attempt+1 < attempts {
+			time.Sleep((10 * time.Millisecond) << attempt)
+		}
+	}
+	return fmt.Errorf("replace %s: %w", path, renameErr)
+}
+
+func sanitize(value string) string {
+	var builder strings.Builder
+	for _, char := range value {
+		switch {
+		case char >= 'a' && char <= 'z', char >= 'A' && char <= 'Z', char >= '0' && char <= '9':
+			builder.WriteRune(char)
+		default:
+			builder.WriteByte('_')
+		}
+	}
+	return builder.String()
+}

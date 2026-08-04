@@ -93,6 +93,9 @@ type Config struct {
 	// Nó quyết định bot đứng lệch sang bên nào khi bám theo đội trưởng. 0 nghĩa
 	// là bảng không có cột Nhóm, khi đó độ lệch bốc ngẫu nhiên.
 	TeamPosition byte
+	// TeamNumber là số tổ đội ổn định trong bảng tài khoản. Nó được dùng làm
+	// khóa sổ nhận tinh lực/hoạt lực theo ngày, không dùng TeamID tạm của server.
+	TeamNumber uint16
 	// FollowRecheck là chu kỳ xem xét lại tình hình đội trưởng. Xem xét không
 	// tốn gói tin nào, chỉ khi quyết định thay đổi mới có lệnh gửi đi.
 	FollowRecheck time.Duration
@@ -241,6 +244,34 @@ type Config struct {
 	// GrantWait là thời gian chờ vật phẩm xuất hiện trong túi trước khi cho
 	// phép xin lại.
 	GrantWait time.Duration
+
+	// Các công tắc nghiệp vụ vật phẩm tách riêng để có thể dừng từng luồng mà
+	// không ảnh hưởng hành vi đăng nhập, tổ đội, di chuyển và cấp Càn Khôn Phù.
+	EnableCraft              bool
+	EnableShellCraft         bool
+	EnableShellTrade         bool
+	EnableDailyPartyResource bool
+	EnableForge              bool
+	EnableRepair             bool
+	EnableCrystalExchange    bool
+	EnableEnhanceTransfer    bool
+	// CraftCount là số món trang bị chế tự động trong một phiên khi BOT_CRAFT bật.
+	CraftCount int
+	// ShellCraftRecipeID chọn một trong năm công thức Hồn Thạch đã xác minh
+	// (1557..1561); ShellCraftCount là số Sò chế trong một phiên.
+	ShellCraftRecipeID uint16
+	ShellCraftCount    int
+
+	// Đơn vị là vạn đồng. Giá trị này bắt buộc lấy từ môi trường triển khai;
+	// zero nghĩa là chưa cấu hình và luồng chuyển cường hóa phải đứng ngoài.
+	EnhanceTransferRechargeThreshold int
+	// MaterialVendorSpots là vị trí Bất Động Tiên Sinh dùng để mở đúng shop
+	// nguyên liệu đã xác minh trước khi gửi chỉ số món mua.
+	MaterialVendorSpots  map[int32][]mapdata.Point
+	AdminRequestCooldown time.Duration
+	AdminRequestWait     time.Duration
+	ItemActionsPerSecond int
+	ItemActionBurst      int
 }
 
 // DefaultConfig trả về cấu hình mặc định, cố tình dè dặt về tải.
@@ -311,6 +342,13 @@ func DefaultConfig() Config {
 		GrantCount:      5,
 		GrantCooldown:   5 * time.Minute,
 		GrantWait:       30 * time.Second,
+
+		AdminRequestCooldown: 5 * time.Second,
+		AdminRequestWait:     30 * time.Second,
+		ItemActionsPerSecond: 5,
+		ItemActionBurst:      2,
+		CraftCount:           1,
+		ShellCraftCount:      1,
 
 		// Tắt sẵn: xem chú thích ở EnableOrganization.
 		EnableOrganization:            false,

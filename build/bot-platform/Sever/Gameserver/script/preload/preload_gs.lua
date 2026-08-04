@@ -23,3 +23,5 @@ Require("\\script\\mission\\logout_rv.lua");
 Require("\\script\\mission\\mission.lua");
 Require("\\script\\npc\\test1.lua");
 Require("\\script\\botai\\bot_item_grant.lua");
+Require("\\script\\iDoctor\\BuaCuongHoa\\RutCuongHoa.lua");
+Require("\\script\\botai\\bot_operations.lua");

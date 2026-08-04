@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/accounts"
+	"kiemthe/bot-platform/bot-runtime/adminqueue"
 	"kiemthe/bot-platform/bot-runtime/botbehavior"
 	"kiemthe/bot-platform/bot-runtime/grantqueue"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -26,6 +27,9 @@ var (
 	runtimeMapLibrary    *mapdata.Library
 	runtimeGranter       botbehavior.ItemGranter
 	runtimeCashGranter   botbehavior.CashGranter
+	runtimeAdminQueue    *adminqueue.Queue
+	runtimeItemLimiter   *botbehavior.OperationLimiter
+	runtimeCraftCatalog  *botbehavior.CraftCatalog
 
 	// runtimeCoordinator là bộ điều phối tổ chức DÙNG CHUNG cho cả tiến trình.
 	// Đúng một cái: việc chọn đội hình lập tộc cần nhìn nhiều phiên cùng lúc.
@@ -132,8 +136,11 @@ const mapDataFileName = "mapdata.db"
 // né được vật cản. Ghi log rõ ràng rồi chạy tiếp.
 func initRuntime() {
 	runtimeBehavior = behaviorConfigFromEnvironment()
+	runtimeItemLimiter = botbehavior.NewOperationLimiter(
+		runtimeBehavior.ItemActionsPerSecond, runtimeBehavior.ItemActionBurst)
 	runtimeVerboseLog = runtimeBehavior.EnableMovement && envBool("BOT_VERBOSE_LOG", false)
 	initOrganizationDriverSpots()
+	initMaterialVendorSpots()
 
 	fixed, dynamic := runtimeProtocolTable.Counts()
 	fmt.Printf("PROTOCOL_TABLE_OK entries=%d fixed=%d dynamic=%d verified_overrides=%v\n",
@@ -192,6 +199,35 @@ func initOrganizationDriverSpots() {
 		runtimeBehavior.OrganizationDriverTemplateID, strings.Join(checked, ","))
 }
 
+func initMaterialVendorSpots() {
+	if (!runtimeBehavior.EnableCraft && !runtimeBehavior.EnableShellCraft) ||
+		!runtimeBehavior.EnableMovement {
+		return
+	}
+	const vendorTemplateID uint16 = 3565
+	for _, gameServerRoot := range gameServerDirectories() {
+		settingRoot := filepath.Join(gameServerRoot, "setting")
+		if _, err := os.Stat(mapdata.MapListPath(settingRoot)); err != nil {
+			continue
+		}
+		spots, err := mapdata.LoadNpcTemplateSpots(settingRoot, vendorTemplateID)
+		if err != nil {
+			fmt.Fprintf(stderrTarget, "CRAFT_VENDOR_SETTING_ERROR path=%q error=%q\n",
+				settingRoot, clean(err))
+			continue
+		}
+		runtimeBehavior.MaterialVendorSpots = spots
+		pointCount := 0
+		for _, mapSpots := range spots {
+			pointCount += len(mapSpots)
+		}
+		fmt.Printf("CRAFT_VENDOR_SETTING_OK path=%q maps=%d points=%d\n",
+			settingRoot, len(spots), pointCount)
+		return
+	}
+	fmt.Fprintf(stderrTarget, "CRAFT_VENDOR_SETTING_MISSING template=%d\n", vendorTemplateID)
+}
+
 // initItemGrant mở hàng đợi cấp tài nguyên và công bố danh bạ nhân vật bot.
 //
 // Danh bạ là lớp bảo vệ cuối: script Lua chỉ cấp đồ cho tên có trong đó, nên
@@ -229,6 +265,73 @@ func initItemGrant(queueDirectory string, roles []string) {
 		grantqueue.CashCreateKin, grantqueue.CashCreateTong)
 }
 
+func initAdminOperations(queueDirectory string, records []accounts.Account) {
+	if runtimeBehavior.EnableEnhanceTransfer && runtimeBehavior.EnhanceTransferRechargeThreshold <= 0 {
+		fmt.Fprintf(stderrTarget, "BOT_OPERATIONS_CONFIG_ERROR error=%q\n",
+			"BOT_ENHANCE_TRANSFER_RECHARGE_THRESHOLD must be positive when transfer is enabled")
+		runtimeBehavior.EnableEnhanceTransfer = false
+	}
+	if runtimeBehavior.EnableShellCraft &&
+		(runtimeBehavior.ShellCraftRecipeID < 1557 || runtimeBehavior.ShellCraftRecipeID > 1561) {
+		fmt.Fprintf(stderrTarget, "BOT_OPERATIONS_CONFIG_ERROR error=%q\n",
+			"BOT_SHELL_CRAFT_RECIPE_ID must be in 1557..1561 when shell craft is enabled")
+		runtimeBehavior.EnableShellCraft = false
+	}
+	enabled := runtimeBehavior.EnableCraft || runtimeBehavior.EnableShellCraft ||
+		runtimeBehavior.EnableShellTrade || runtimeBehavior.EnableDailyPartyResource ||
+		runtimeBehavior.EnableForge || runtimeBehavior.EnableRepair ||
+		runtimeBehavior.EnableCrystalExchange || runtimeBehavior.EnableEnhanceTransfer
+	if !enabled {
+		fmt.Printf("BOT_OPERATIONS_DISABLED reason=config\n")
+		return
+	}
+	queue, err := adminqueue.Open(queueDirectory)
+	if err != nil {
+		fmt.Fprintf(stderrTarget, "BOT_OPERATIONS_OPEN_ERROR dir=%q error=%q\n", queueDirectory, clean(err))
+		return
+	}
+	roster := make([]adminqueue.RosterEntry, 0, len(records))
+	for _, record := range records {
+		if record.RoleName == "" || record.TeamNumber == 0 || record.TeamPosition == 0 {
+			continue
+		}
+		roster = append(roster, adminqueue.RosterEntry{
+			RoleName: record.RoleName, TeamNumber: record.TeamNumber, TeamPosition: record.TeamPosition,
+		})
+	}
+	if err := queue.PublishRoster(roster); err != nil {
+		fmt.Fprintf(stderrTarget, "BOT_OPERATIONS_ROSTER_ERROR error=%q\n", clean(err))
+		return
+	}
+	if err := queue.PublishPolicy(adminqueue.Policy{
+		EnhanceTransferRechargeThreshold: runtimeBehavior.EnhanceTransferRechargeThreshold,
+	}); err != nil {
+		fmt.Fprintf(stderrTarget, "BOT_OPERATIONS_POLICY_ERROR error=%q\n", clean(err))
+		return
+	}
+	// Preserve unfinished request rows so the GameServer can resume WAL-backed
+	// operations after the bot process restarts. Completed rows are compacted by
+	// adminqueue as new requests are appended.
+	if runtimeBehavior.EnableCraft || runtimeBehavior.EnableShellCraft {
+		catalog, catalogErr := botbehavior.LoadCraftCatalog(filepath.Dir(queueDirectory))
+		if catalogErr != nil {
+			fmt.Fprintf(stderrTarget, "CRAFT_CATALOG_ERROR error=%q\n", clean(catalogErr))
+			runtimeBehavior.EnableCraft = false
+			runtimeBehavior.EnableShellCraft = false
+		} else {
+			runtimeCraftCatalog = catalog
+			fmt.Printf("CRAFT_CATALOG_OK gameserver=%q\n", filepath.Dir(queueDirectory))
+		}
+	}
+	runtimeAdminQueue = queue
+	fmt.Printf("BOT_OPERATIONS_OK dir=%q roster=%d craft=%v shell_craft=%v shell_trade=%v daily=%v forge=%v repair=%v exchange=%v transfer=%v transfer_threshold=%d\n",
+		queueDirectory, len(roster), runtimeBehavior.EnableCraft, runtimeBehavior.EnableShellCraft,
+		runtimeBehavior.EnableShellTrade, runtimeBehavior.EnableDailyPartyResource,
+		runtimeBehavior.EnableForge, runtimeBehavior.EnableRepair,
+		runtimeBehavior.EnableCrystalExchange, runtimeBehavior.EnableEnhanceTransfer,
+		runtimeBehavior.EnhanceTransferRechargeThreshold)
+}
+
 // closeRuntime đóng file dữ liệu địa hình khi tiến trình kết thúc.
 func closeRuntime() {
 	if runtimeMapLibrary != nil {
@@ -262,6 +365,32 @@ func behaviorConfigFromEnvironment() botbehavior.Config {
 	config.EnableTeleportItem = envBool("BOT_TELEPORT_ITEM", config.EnableTeleportItem)
 	config.EnableItemGrant = envBool("BOT_ITEM_GRANT", config.EnableItemGrant)
 	config.EnableAutoEquip = envBool("BOT_AUTO_EQUIP", config.EnableAutoEquip)
+	config.EnableCraft = envBool("BOT_CRAFT", config.EnableCraft)
+	config.EnableShellCraft = envBool("BOT_SHELL_CRAFT", config.EnableShellCraft)
+	config.EnableShellTrade = envBool("BOT_SHELL_TRADE", config.EnableShellTrade)
+	config.EnableDailyPartyResource = envBool("BOT_DAILY_PARTY_RESOURCE", config.EnableDailyPartyResource)
+	config.EnableForge = envBool("BOT_FORGE", config.EnableForge)
+	config.EnableRepair = envBool("BOT_REPAIR", config.EnableRepair)
+	config.EnableCrystalExchange = envBool("BOT_CRYSTAL_EXCHANGE", config.EnableCrystalExchange)
+	config.EnableEnhanceTransfer = envBool("BOT_ENHANCE_TRANSFER", config.EnableEnhanceTransfer)
+	if value := envInt("BOT_CRAFT_COUNT", config.CraftCount); value >= 1 && value <= 16 {
+		config.CraftCount = value
+	}
+	if value := envInt("BOT_SHELL_CRAFT_RECIPE_ID", 0); value >= 1557 && value <= 1561 {
+		config.ShellCraftRecipeID = uint16(value)
+	}
+	if value := envInt("BOT_SHELL_CRAFT_COUNT", config.ShellCraftCount); value >= 1 && value <= 16 {
+		config.ShellCraftCount = value
+	}
+	if value := envInt("BOT_ENHANCE_TRANSFER_RECHARGE_THRESHOLD", 0); value > 0 {
+		config.EnhanceTransferRechargeThreshold = value
+	}
+	if value := envInt("BOT_ITEM_ACTIONS_PER_SECOND", config.ItemActionsPerSecond); value > 0 && value <= 100 {
+		config.ItemActionsPerSecond = value
+	}
+	if value := envInt("BOT_ITEM_ACTION_BURST", config.ItemActionBurst); value > 0 && value <= 20 {
+		config.ItemActionBurst = value
+	}
 	// Phần tổ chức tắt sẵn: nó gửi những lệnh không quay lại được (tạo tộc, tạo
 	// bang, bổ nhiệm chức vụ) và tiêu tiền thật của nhân vật.
 	config.EnableOrganization = envBool("BOT_ORGANIZATION", config.EnableOrganization)
@@ -356,6 +485,7 @@ func behaviorForAccount(record accounts.Account) botbehavior.Config {
 	// Chỗ đứng trong hàng khi bám theo đội trưởng, để sáu con cùng đội giãn đều
 	// thay vì bốc ngẫu nhiên rồi trùng nhau.
 	config.TeamPosition = record.TeamPosition
+	config.TeamNumber = record.TeamNumber
 	if !config.EnableOnboard {
 		return config
 	}

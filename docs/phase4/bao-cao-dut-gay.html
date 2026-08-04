@@ -1,0 +1,733 @@
+<title>Phase 4 — Ma trận đứt gãy logic ở 300 bot</title>
+<style>
+  :root {
+    --ground:#E7E9EB; --surface:#F4F6F7; --surface-2:#FFFFFF;
+    --line:#C6CDD3; --line-soft:#DBE0E4; --grid:#D3D9DE;
+    --text:#161B20; --text-2:#49545E; --text-3:#6F7C87;
+    --accent:#356F65; --accent-soft:rgba(53,111,101,.10);
+    --warn:#8E6320; --warn-bg:rgba(184,134,60,.20); --warn-line:rgba(142,99,32,.42);
+    --crit:#9E3423; --crit-bg:rgba(196,68,46,.18); --crit-line:rgba(158,52,35,.45);
+    --ok-bg:rgba(53,111,101,.09);
+    --shadow:0 1px 2px rgba(20,30,40,.06), 0 8px 24px -16px rgba(20,30,40,.30);
+    --serif:Constantia,Cambria,"Iowan Old Style",Charter,Georgia,serif;
+    --sans:"Segoe UI",-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;
+    --mono:Consolas,"Cascadia Mono","SF Mono",ui-monospace,"Roboto Mono",monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ground:#11161B; --surface:#181E25; --surface-2:#1E262E;
+      --line:#2C353E; --line-soft:#222A32; --grid:#28313A;
+      --text:#DCE2E8; --text-2:#93A1AD; --text-3:#6A7681;
+      --accent:#74B7A7; --accent-soft:rgba(116,183,167,.12);
+      --warn:#D2A055; --warn-bg:rgba(210,160,85,.16); --warn-line:rgba(210,160,85,.38);
+      --crit:#E0684F; --crit-bg:rgba(224,104,79,.16); --crit-line:rgba(224,104,79,.40);
+      --ok-bg:rgba(116,183,167,.08);
+      --shadow:0 1px 2px rgba(0,0,0,.35), 0 10px 28px -18px rgba(0,0,0,.75);
+    }
+  }
+  :root[data-theme="light"] {
+    --ground:#E7E9EB; --surface:#F4F6F7; --surface-2:#FFFFFF;
+    --line:#C6CDD3; --line-soft:#DBE0E4; --grid:#D3D9DE;
+    --text:#161B20; --text-2:#49545E; --text-3:#6F7C87;
+    --accent:#356F65; --accent-soft:rgba(53,111,101,.10);
+    --warn:#8E6320; --warn-bg:rgba(184,134,60,.20); --warn-line:rgba(142,99,32,.42);
+    --crit:#9E3423; --crit-bg:rgba(196,68,46,.18); --crit-line:rgba(158,52,35,.45);
+    --ok-bg:rgba(53,111,101,.09);
+    --shadow:0 1px 2px rgba(20,30,40,.06), 0 8px 24px -16px rgba(20,30,40,.30);
+  }
+  :root[data-theme="dark"] {
+    --ground:#11161B; --surface:#181E25; --surface-2:#1E262E;
+    --line:#2C353E; --line-soft:#222A32; --grid:#28313A;
+    --text:#DCE2E8; --text-2:#93A1AD; --text-3:#6A7681;
+    --accent:#74B7A7; --accent-soft:rgba(116,183,167,.12);
+    --warn:#D2A055; --warn-bg:rgba(210,160,85,.16); --warn-line:rgba(210,160,85,.38);
+    --crit:#E0684F; --crit-bg:rgba(224,104,79,.16); --crit-line:rgba(224,104,79,.40);
+    --ok-bg:rgba(116,183,167,.08);
+    --shadow:0 1px 2px rgba(0,0,0,.35), 0 10px 28px -18px rgba(0,0,0,.75);
+  }
+
+  * { box-sizing:border-box; }
+  body {
+    margin:0; background:var(--ground); color:var(--text);
+    font-family:var(--sans); font-size:15px; line-height:1.6;
+    -webkit-font-smoothing:antialiased;
+    background-image:linear-gradient(var(--grid) 1px, transparent 1px),
+                     linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+    background-size:512px 256px, 128px 256px;
+    background-position:-1px -1px;
+  }
+  .wrap { max-width:1180px; margin:0 auto; padding:0 24px 96px; }
+
+  /* ---------- masthead ---------- */
+  .mast { padding:56px 0 28px; border-bottom:2px solid var(--text); }
+  .eyebrow {
+    font-family:var(--mono); font-size:11.5px; letter-spacing:.16em;
+    text-transform:uppercase; color:var(--accent); margin:0 0 14px;
+  }
+  h1 {
+    font-family:var(--serif); font-weight:400; font-size:clamp(34px,5.4vw,58px);
+    line-height:1.04; letter-spacing:-.015em; margin:0; text-wrap:balance;
+  }
+  h1 em { font-style:italic; color:var(--accent); }
+  .standfirst {
+    font-family:var(--serif); font-size:clamp(16px,2vw,19px); line-height:1.55;
+    color:var(--text-2); max-width:62ch; margin:18px 0 0;
+  }
+  .meta {
+    display:flex; flex-wrap:wrap; gap:8px 26px; margin:26px 0 0;
+    font-family:var(--mono); font-size:11.5px; color:var(--text-3);
+  }
+  .meta b { color:var(--text-2); font-weight:600; }
+
+  /* ---------- verdict ---------- */
+  .verdicts {
+    display:grid; grid-template-columns:repeat(auto-fit,minmax(215px,1fr));
+    gap:1px; background:var(--line); border:1px solid var(--line);
+    margin:0 0 8px; border-top:none;
+  }
+  .v { background:var(--surface); padding:22px 20px 20px; }
+  .v .k {
+    font-family:var(--mono); font-size:10.5px; letter-spacing:.13em;
+    text-transform:uppercase; color:var(--text-3); margin:0 0 10px;
+  }
+  .v .val {
+    font-family:var(--serif); font-size:29px; line-height:1.1;
+    letter-spacing:-.01em; margin:0 0 6px;
+  }
+  .v .val.crit { color:var(--crit); }
+  .v .val.ok { color:var(--accent); }
+  .v .note { font-size:13px; color:var(--text-2); margin:0; }
+
+  /* ---------- sections ---------- */
+  section { margin:64px 0 0; scroll-margin-top:20px; }
+  .shead { display:flex; align-items:baseline; gap:16px; border-bottom:1px solid var(--text); padding-bottom:10px; margin-bottom:22px; flex-wrap:wrap; }
+  .snum { font-family:var(--mono); font-size:12px; color:var(--accent); letter-spacing:.1em; }
+  h2 { font-family:var(--serif); font-weight:400; font-size:clamp(23px,3vw,31px); letter-spacing:-.01em; margin:0; flex:1; text-wrap:balance; }
+  .sdek { font-size:14px; color:var(--text-2); max-width:74ch; margin:0 0 22px; }
+  .sdek code, p code, td code, li code { font-family:var(--mono); font-size:.88em; background:var(--accent-soft); padding:1px 5px; border-radius:2px; color:var(--text); }
+
+  /* ---------- matrix ---------- */
+  .toolbar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:0 0 16px; }
+  .chip {
+    font-family:var(--mono); font-size:11px; letter-spacing:.08em; text-transform:uppercase;
+    background:var(--surface); border:1px solid var(--line); color:var(--text-2);
+    padding:6px 12px; cursor:pointer; border-radius:2px;
+  }
+  .chip[aria-pressed="true"] { background:var(--accent); border-color:var(--accent); color:var(--ground); }
+  .chip:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+
+  .mwrap { overflow-x:auto; border:1px solid var(--line); background:var(--surface); box-shadow:var(--shadow); }
+  table.matrix { border-collapse:collapse; width:100%; min-width:880px; font-size:13.5px; }
+  table.matrix th, table.matrix td { border-bottom:1px solid var(--line-soft); text-align:left; }
+  table.matrix thead th {
+    position:sticky; top:0; background:var(--surface); z-index:2;
+    font-family:var(--mono); font-size:10.5px; letter-spacing:.1em; text-transform:uppercase;
+    color:var(--text-3); font-weight:600; padding:12px 10px; border-bottom:1px solid var(--text);
+    vertical-align:bottom;
+  }
+  table.matrix thead th.n { text-align:center; width:62px; }
+  table.matrix thead th.n span { display:block; font-size:13px; color:var(--text); letter-spacing:0; font-family:var(--serif); }
+  table.matrix tbody tr { cursor:pointer; }
+  table.matrix tbody tr:hover { background:var(--accent-soft); }
+  table.matrix tbody tr.hide { display:none; }
+  td.id { font-family:var(--mono); font-size:12px; color:var(--text-3); padding:11px 10px; width:38px; text-align:right; font-variant-numeric:tabular-nums; }
+  td.nm { padding:11px 10px; }
+  td.nm b { font-weight:600; }
+  td.nm span { display:block; font-family:var(--mono); font-size:11px; color:var(--text-3); margin-top:2px; }
+  td.cmp { padding:11px 10px; width:96px; }
+  .tag { font-family:var(--mono); font-size:10px; letter-spacing:.08em; padding:2px 7px; border:1px solid var(--line); color:var(--text-2); white-space:nowrap; }
+  td.cell { text-align:center; padding:0; width:62px; border-left:1px solid var(--line-soft); }
+  .mk { display:block; width:100%; height:44px; line-height:44px; font-family:var(--mono); font-size:12px; font-weight:700; }
+  .mk.ok   { background:var(--ok-bg);   color:var(--text-3); }
+  .mk.warn { background:var(--warn-bg); color:var(--warn); box-shadow:inset 0 0 0 1px var(--warn-line); }
+  .mk.crit { background:var(--crit-bg); color:var(--crit); box-shadow:inset 0 0 0 1px var(--crit-line); }
+  td.thr { padding:11px 10px; font-family:var(--mono); font-size:11.5px; color:var(--text-2); white-space:nowrap; border-left:1px solid var(--line-soft); }
+
+  .legend { display:flex; flex-wrap:wrap; gap:20px; margin:14px 0 0; font-size:12.5px; color:var(--text-2); }
+  .legend i { font-style:normal; display:inline-flex; align-items:center; gap:8px; }
+  .swatch { width:26px; height:16px; display:inline-block; font-family:var(--mono); font-size:11px; font-weight:700; text-align:center; line-height:16px; }
+
+  /* ---------- loop ---------- */
+  .loop { border:1px solid var(--line); background:var(--surface); padding:28px 24px 22px; box-shadow:var(--shadow); }
+  .chain { display:grid; grid-template-columns:repeat(auto-fit,minmax(158px,1fr)); gap:0; }
+  .node { position:relative; padding:16px 18px 16px 0; }
+  .node:not(:last-child)::after {
+    content:"→"; position:absolute; right:2px; top:50%; transform:translateY(-50%);
+    font-family:var(--mono); color:var(--accent); font-size:16px;
+  }
+  .node .st { font-family:var(--mono); font-size:10.5px; letter-spacing:.12em; text-transform:uppercase; color:var(--accent); margin:0 0 7px; }
+  .node p { margin:0; font-size:13.5px; line-height:1.45; color:var(--text-2); }
+  .node p b { color:var(--text); font-weight:600; }
+  .loopback {
+    margin:6px 0 0; border-top:1px dashed var(--crit-line); padding-top:12px;
+    font-family:var(--mono); font-size:11.5px; color:var(--crit); letter-spacing:.03em;
+  }
+
+  /* ---------- generic table ---------- */
+  .twrap { overflow-x:auto; border:1px solid var(--line); background:var(--surface); box-shadow:var(--shadow); }
+  table.data { border-collapse:collapse; width:100%; min-width:560px; font-size:13.5px; }
+  table.data th {
+    font-family:var(--mono); font-size:10.5px; letter-spacing:.1em; text-transform:uppercase;
+    color:var(--text-3); font-weight:600; text-align:left; padding:12px 14px;
+    border-bottom:1px solid var(--text); white-space:nowrap;
+  }
+  table.data td { padding:11px 14px; border-bottom:1px solid var(--line-soft); vertical-align:top; }
+  table.data td.num, table.data th.num { text-align:right; font-family:var(--mono); font-variant-numeric:tabular-nums; white-space:nowrap; }
+  table.data tr:last-child td { border-bottom:none; }
+  table.data tr.hl td { background:var(--crit-bg); }
+  table.data tr.hl td:first-child { box-shadow:inset 3px 0 0 var(--crit); }
+  .u-crit { color:var(--crit); font-weight:600; }
+  .u-warn { color:var(--warn); font-weight:600; }
+  .u-ok { color:var(--accent); font-weight:600; }
+
+  /* ---------- break cards ---------- */
+  .grouphead {
+    display:flex; align-items:baseline; gap:12px; margin:38px 0 16px;
+    font-family:var(--mono); font-size:11px; letter-spacing:.14em; text-transform:uppercase; color:var(--accent);
+  }
+  .grouphead::after { content:""; flex:1; height:1px; background:var(--line); }
+  .grouphead em { font-style:normal; color:var(--text-3); letter-spacing:.04em; text-transform:none; font-family:var(--sans); font-size:12.5px; }
+
+  .cards { display:grid; gap:1px; background:var(--line); border:1px solid var(--line); }
+  article.bp { background:var(--surface); padding:22px 22px 20px; scroll-margin-top:16px; }
+  article.bp:target { background:var(--accent-soft); box-shadow:inset 3px 0 0 var(--accent); }
+  .bphead { display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; margin:0 0 4px; }
+  .bpid { font-family:var(--mono); font-size:12px; color:var(--text-3); font-variant-numeric:tabular-nums; }
+  .bph { font-family:var(--serif); font-size:20px; line-height:1.25; margin:0; flex:1; min-width:240px; letter-spacing:-.005em; }
+  .sev { font-family:var(--mono); font-size:10px; letter-spacing:.1em; padding:3px 8px; text-transform:uppercase; white-space:nowrap; }
+  .sev.crit { background:var(--crit-bg); color:var(--crit); box-shadow:inset 0 0 0 1px var(--crit-line); }
+  .sev.warn { background:var(--warn-bg); color:var(--warn); box-shadow:inset 0 0 0 1px var(--warn-line); }
+  .src { font-family:var(--mono); font-size:11.5px; color:var(--text-3); margin:0 0 12px; word-break:break-word; }
+  article.bp p { margin:0 0 10px; color:var(--text-2); font-size:14px; max-width:80ch; }
+  article.bp p:last-child { margin-bottom:0; }
+  article.bp p b { color:var(--text); font-weight:600; }
+  .why { border-left:2px solid var(--accent); padding:2px 0 2px 14px; margin:12px 0 0; }
+  .why .lbl { font-family:var(--mono); font-size:10px; letter-spacing:.12em; text-transform:uppercase; color:var(--accent); display:block; margin-bottom:3px; }
+  pre {
+    font-family:var(--mono); font-size:12.5px; line-height:1.55; margin:12px 0;
+    background:var(--surface-2); border:1px solid var(--line-soft); padding:13px 15px;
+    overflow-x:auto; color:var(--text);
+  }
+  pre .cm { color:var(--text-3); }
+  pre .bad { color:var(--crit); }
+  pre .good { color:var(--accent); }
+
+  .kv { display:flex; flex-wrap:wrap; gap:6px 22px; margin:12px 0 0; font-family:var(--mono); font-size:11.5px; color:var(--text-3); }
+  .kv b { color:var(--text-2); font-weight:600; }
+
+  footer { margin:72px 0 0; border-top:2px solid var(--text); padding:22px 0 0; font-size:12.5px; color:var(--text-3); }
+  footer p { margin:0 0 8px; max-width:80ch; }
+  footer code { font-family:var(--mono); }
+  a { color:var(--accent); }
+  @media (prefers-reduced-motion: no-preference) { html { scroll-behavior:smooth; } }
+  @media (max-width:640px) {
+    body { background-image:none; }
+    .wrap { padding:0 16px 64px; }
+    .mast { padding:36px 0 22px; }
+  }
+</style>
+
+<div class="wrap">
+
+  <header class="mast">
+    <p class="eyebrow">Phase 4 · Kiếm Thế src-bot · Phân tích chịu tải</p>
+    <h1>Ma trận đứt gãy logic<br>khi gọi <em>300 bot</em></h1>
+    <p class="standfirst">17 điểm mà code chạy đúng ở 20 bot và sai ở 300. Ngưỡng thật của từng điểm, cơ chế hỏng, và nguồn đối chiếu trong <code>old_src</code>. Băng thông không phải nút thắt — nút thắt là số lần <code>SendData</code> mỗi khung hình, số region bị đánh thức, và công việc Lua trên luồng chính.</p>
+    <div class="meta">
+      <span><b>Nhánh</b> main · 3288710</span>
+      <span><b>Ngày</b> 2026-08-04</span>
+      <span><b>go build</b> sạch</span>
+      <span><b>go vet</b> sạch</span>
+      <span><b>23 832</b> dòng Go</span>
+      <span><b>Tài khoản</b> ~300 trong catalog</span>
+    </div>
+  </header>
+
+  <div class="verdicts">
+    <div class="v">
+      <p class="k">GameServer ở 300 bot</p>
+      <p class="val crit">Quá tải</p>
+      <p class="note">~1 100 lần <code>SendData</code> mỗi khung hình, trong ngân sách 55,5 ms của vòng lặp 18 FPS.</p>
+    </div>
+    <div class="v">
+      <p class="k">GameCenter ở 300 bot</p>
+      <p class="val ok">Không</p>
+      <p class="note">Trừ khi bật <code>BOT_ORGANIZATION=1</code> — khi đó đợt hảo hữu sinh 100 giao dịch/giây trong ~6 phút.</p>
+    </div>
+    <div class="v">
+      <p class="k">Ngưỡng an toàn hiện tại</p>
+      <p class="val">60–80 bot</p>
+      <p class="note">Trên mức đó, vòng lặp kẹt giả bắt đầu tự khuếch đại và gói tự hỏi vượt lưu lượng làm việc thật.</p>
+    </div>
+    <div class="v">
+      <p class="k">Nguyên nhân gốc</p>
+      <p class="val">Giới hạn per-bot</p>
+      <p class="note">Không chỗ nào trong hệ thống biết cả đàn đang gửi bao nhiêu gói mỗi giây.</p>
+    </div>
+  </div>
+
+  <!-- ================= MA TRẬN ================= -->
+  <section id="matrix">
+    <div class="shead">
+      <span class="snum">01</span>
+      <h2>Ma trận logic — điểm đứt gãy × quy mô đàn</h2>
+    </div>
+    <p class="sdek">Mỗi ô trả lời một câu: <b>ở quy mô này, điểm đứt gãy đó đã kích hoạt chưa?</b> Ô trống nghĩa là còn nằm trong tầm. Đọc theo cột để biết cái gì gãy trước; đọc theo hàng để biết cái gì gãy ở mọi quy mô. Bấm vào một hàng để nhảy tới phần mô tả chi tiết.</p>
+
+    <div class="toolbar">
+      <button class="chip" data-f="all" aria-pressed="true">Tất cả · 17</button>
+      <button class="chip" data-f="gs" aria-pressed="false">GameServer · 8</button>
+      <button class="chip" data-f="gc" aria-pressed="false">GameCenter · 1</button>
+      <button class="chip" data-f="bot" aria-pressed="false">Tiến trình bot · 6</button>
+      <button class="chip" data-f="ops" aria-pressed="false">Vận hành · 2</button>
+    </div>
+
+    <div class="mwrap">
+      <table class="matrix">
+        <thead>
+          <tr>
+            <th></th>
+            <th>Điểm đứt gãy</th>
+            <th>Ảnh hưởng</th>
+            <th class="n"><span>20</span>bot</th>
+            <th class="n"><span>60</span>bot</th>
+            <th class="n"><span>100</span>bot</th>
+            <th class="n"><span>200</span>bot</th>
+            <th class="n"><span>300</span>bot</th>
+            <th>Ngưỡng thật</th>
+          </tr>
+        </thead>
+        <tbody id="mbody">
+          <tr data-c="gs" data-go="bp1"><td class="id">01</td><td class="nm"><b>Ngân sách region tự tắt</b><span>mover.go:641 · visitedRegions không hết hạn</span></td><td class="cmp"><span class="tag">GS</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">~5 phút chạy</td></tr>
+          <tr data-c="gs" data-go="bp2"><td class="id">02</td><td class="nm"><b>Khoá region không mang map id</b><span>coord.go:51 · RegionIndex{X,Y}</span></td><td class="cmp"><span class="tag">GS</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">bot thứ 2 đổi map</td></tr>
+          <tr data-c="gs" data-go="bp3"><td class="id">03</td><td class="nm"><b>Phát hiện kẹt giả vì đói gói đồng bộ</b><span>mover.go:519 · StuckSamples theo đồng hồ tường</span></td><td class="cmp"><span class="tag">GS</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">N ≈ 36 / region</td></tr>
+          <tr data-c="bot" data-go="bp4"><td class="id">04</td><td class="nm"><b>Không đọc s2c_npcrun / s2c_npcwalk</b><span>gsworld/tracker.go:99 · thiếu 83/84/87</span></td><td class="cmp"><span class="tag">BOT</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">cùng #03</td></tr>
+          <tr data-c="gs" data-go="bp5"><td class="id">05</td><td class="nm"><b>c2s_requestnpc không có ngân sách đàn</b><span>bot.go:165 · 20 in-flight, retry 5 s</span></td><td class="cmp"><span class="tag">GS</span></td><td class="cell"><span class="mk ok">·</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">~80 bot</td></tr>
+          <tr data-c="gs" data-go="bp6"><td class="id">06</td><td class="nm"><b>fullSynced bị xoá theo npcremove</b><span>gsworld/tracker.go:331</span></td><td class="cmp"><span class="tag">GS</span></td><td class="cell"><span class="mk ok">·</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">đông người 1 map</td></tr>
+          <tr data-c="gs" data-go="bp7"><td class="id">07</td><td class="nm"><b>APPLY_INFO lặp vô hạn</b><span>follow.go:622 · không có trần số lần</span></td><td class="cmp"><span class="tag">GS</span></td><td class="cell"><span class="mk ok">·</span></td><td class="cell"><span class="mk ok">·</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">~100 bot trong PT</td></tr>
+          <tr data-c="bot" data-go="bp8"><td class="id">08</td><td class="nm"><b>Spreader bỏ cuộc vĩnh viễn</b><span>spread.go:83 · armed=false, không thử lại</span></td><td class="cmp"><span class="tag">BOT</span></td><td class="cell"><span class="mk ok">·</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">~50 bot cùng điểm hồi sinh</td></tr>
+          <tr data-c="gs" data-go="bp9"><td class="id">09</td><td class="nm"><b>grants.tsv / grants_done.tsv không bao giờ cắt</b><span>grantqueue.go:237 · Cleanup chỉ chạy lúc khởi động</span></td><td class="cmp"><span class="tag">GS</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">bot × giờ, không trần</td></tr>
+          <tr data-c="bot" data-go="bp10"><td class="id">10</td><td class="nm"><b>Bộ lọc console qua os.Pipe treo toàn đàn</b><span>consolefilter.go:32 · scanner.Err() không kiểm</span></td><td class="cmp"><span class="tag">BOT</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">mọi quy mô</td></tr>
+          <tr data-c="bot" data-go="bp11"><td class="id">11</td><td class="nm"><b>MarkOnline gọi mỗi Tick, fsync dưới khoá</b><span>bot.go:283 · grantqueue.go:336</span></td><td class="cmp"><span class="tag">BOT</span></td><td class="cell"><span class="mk ok">·</span></td><td class="cell"><span class="mk ok">·</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">~100 bot</td></tr>
+          <tr data-c="bot" data-go="bp12"><td class="id">12</td><td class="nm"><b>Coordinator.Plan dưới một khoá toàn cục</b><span>organizer.go:365 · gọi mỗi Tick, 2 lần</span></td><td class="cmp"><span class="tag">BOT</span></td><td class="cell"><span class="mk ok">·</span></td><td class="cell"><span class="mk ok">·</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">~100 bot · chỉ khi bật tổ chức</td></tr>
+          <tr data-c="bot" data-go="bp13"><td class="id">13</td><td class="nm"><b>mapdata.Library một mutex qua cả IO</b><span>library.go:128 · cache 8 &lt; 15 map đang dùng</span></td><td class="cmp"><span class="tag">BOT</span></td><td class="cell"><span class="mk ok">·</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">~50 bot trên &gt;8 map</td></tr>
+          <tr data-c="bot" data-go="bp14"><td class="id">14</td><td class="nm"><b>A* chạy inline, không trần đồng thời</b><span>route.go:211 · 60 000 ô, 120 000 khi hỏng</span></td><td class="cmp"><span class="tag">BOT</span></td><td class="cell"><span class="mk ok">·</span></td><td class="cell"><span class="mk ok">·</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">~100 bot cùng bám đội trưởng</td></tr>
+          <tr data-c="gc" data-go="bp15"><td class="id">15</td><td class="nm"><b>Reconnect xoá sạch ngân sách hảo hữu</b><span>friendship.go:170 · reset cả tộc</span></td><td class="cmp"><span class="tag">GC</span></td><td class="cell"><span class="mk ok">·</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">bot flapping + bật tổ chức</td></tr>
+          <tr data-c="ops" data-go="bp16"><td class="id">16</td><td class="nm"><b>Đăng ký tài khoản tuần tự, all-or-nothing</b><span>application.go:229 · 300 round trip MySQL</span></td><td class="cmp"><span class="tag">OPS</span></td><td class="cell"><span class="mk ok">·</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">300 tài khoản · 8 s timeout mỗi cái</td></tr>
+          <tr data-c="ops" data-go="bp17"><td class="id">17</td><td class="nm"><b>Không có lệnh dừng đàn bot</b><span>controlqueue/command.go:13 · chỉ có LOGIN*</span></td><td class="cmp"><span class="tag">OPS</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk warn">▲</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="cell"><span class="mk crit">■</span></td><td class="thr">mọi quy mô</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="legend">
+      <i><span class="swatch mk ok" style="height:16px;line-height:16px">·</span> Trong tầm</i>
+      <i><span class="swatch mk warn" style="height:16px;line-height:16px">▲</span> Bắt đầu lệch, còn chạy được</i>
+      <i><span class="swatch mk crit" style="height:16px;line-height:16px">■</span> Đã hỏng, tự khuếch đại hoặc không hồi phục</i>
+      <i style="color:var(--text-3)">N = số đối tượng trong một region</i>
+    </div>
+  </section>
+
+  <!-- ================= VÒNG LẶP ================= -->
+  <section id="loop">
+    <div class="shead">
+      <span class="snum">02</span>
+      <h2>Vòng lặp tự khuếch đại — cái làm 300 khác hẳn 20</h2>
+    </div>
+    <p class="sdek">Bốn điểm đứt gãy đầu tiên (<b>#01–#04</b>) không phải bốn lỗi. Chúng là <b>một lỗi nhìn từ bốn phía</b>: bot giả định vị trí do server báo về là tương đối tươi, còn server thì không hứa như vậy. Ở 20 bot giả định đó đúng. Ở 300 bot nó sai, và cái sai đó tự nuôi chính nó.</p>
+
+    <div class="loop">
+      <div class="chain">
+        <div class="node">
+          <p class="st">Bước 1</p>
+          <p>Bot dồn về một thành thị. <b>N vượt 36</b> đối tượng trong một region.</p>
+        </div>
+        <div class="node">
+          <p class="st">Bước 2</p>
+          <p>Chu kỳ đồng bộ vị trí giãn ra <b>2N/18 giây</b> — server chỉ phát 1 gói mỗi 2 khung hình cho mỗi region.</p>
+        </div>
+        <div class="node">
+          <p class="st">Bước 3</p>
+          <p>Bot lấy mẫu vị trí <b>theo đồng hồ tường</b>, thấy toạ độ đứng yên 4 lần liên tiếp, kết luận <b>kẹt</b>.</p>
+        </div>
+        <div class="node">
+          <p class="st">Bước 4</p>
+          <p><code>rest()</code> rồi hết <code>IdleMin</code> là đi lại. Một lần <b>A*</b> mới, một loạt <code>c2s_npcrun</code> mới.</p>
+        </div>
+        <div class="node">
+          <p class="st">Bước 5</p>
+          <p>Region càng bận. Số lệnh di chuyển của cả đàn tăng <b>gấp 4</b> so với nhịp thiết kế.</p>
+        </div>
+      </div>
+      <p class="loopback">↺ quay lại bước 1 — mỗi vòng làm N hiệu dụng cao hơn, chu kỳ đồng bộ dài hơn, và tỉ lệ kẹt giả cao hơn. Không có cơ chế nào cắt vòng này.</p>
+    </div>
+
+    <div class="twrap" style="margin-top:22px">
+      <table class="data">
+        <thead>
+          <tr>
+            <th>N — đối tượng trong region</th>
+            <th class="num">Chu kỳ vị trí (2N/18)</th>
+            <th>Cửa sổ phát hiện kẹt của bot</th>
+            <th>Kết quả</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>20</td><td class="num">2,2 s</td><td class="num" style="text-align:left">4,0 s</td><td class="u-ok">Bình thường</td></tr>
+          <tr class="hl"><td>36 — <b>ngưỡng</b></td><td class="num">4,0 s</td><td class="num" style="text-align:left">4,0 s</td><td class="u-crit">Bắt đầu kẹt giả</td></tr>
+          <tr><td>100</td><td class="num">11,1 s</td><td class="num" style="text-align:left">4,0 s</td><td class="u-crit">Kẹt giả mọi chặng</td></tr>
+          <tr><td>320 — 300 bot cùng điểm hồi sinh</td><td class="num">35,6 s</td><td class="num" style="text-align:left">4,0 s</td><td class="u-crit">Kẹt giả + Spreader chết (timeout 20 s)</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="loop" style="margin-top:22px">
+      <p class="st" style="font-family:var(--mono);font-size:10.5px;letter-spacing:.12em;text-transform:uppercase;color:var(--accent);margin:0 0 10px">Điều ngược đời phải nắm</p>
+      <p style="margin:0 0 12px;color:var(--text-2);font-size:14px;max-width:82ch">Vì server tự giới hạn ở 1 gói / 2 khung hình / region <b>bất kể region đó có bao nhiêu đối tượng</b>, tổng lưu lượng NormalSync <b>không</b> tăng theo N². Nó tăng theo <b>số region active</b>. Nghĩa là không có cách bố trí nào tốt cả hai mặt:</p>
+      <div class="twrap">
+        <table class="data">
+          <thead><tr><th>Bố trí đàn bot</th><th class="num">Tổng gói NormalSync</th><th>Độ trễ vị trí của một bot</th></tr></thead>
+          <tbody>
+            <tr><td>Dồn 300 bot vào 1 region</td><td class="num u-ok">~2 700 gói/s</td><td class="u-crit">~36 s — bot mù</td></tr>
+            <tr><td>Rải 300 bot trên 30 region</td><td class="num u-crit">~10 800 gói/s</td><td class="u-ok">~4,7 s — chấp nhận được</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p style="margin:12px 0 0;color:var(--text-2);font-size:14px;max-width:82ch">Đây là ràng buộc kiến trúc, không phải bug. Nó nói rằng con số cần điều khiển là <b>mật độ</b>, không phải tổng số bot — và bot có thể tự đo mật độ đó, vì chu kỳ đồng bộ <em>chính là</em> 2N/18.</p>
+    </div>
+  </section>
+
+  <!-- ================= CHI PHÍ ================= -->
+  <section id="cost">
+    <div class="shead">
+      <span class="snum">03</span>
+      <h2>Mô hình chi phí — cái gì thật sự đắt</h2>
+    </div>
+    <p class="sdek">Băng thông ở 300 bot là khoảng <b>600 KB/s</b> — không đáng kể. Chi phí thật là CPU trên một luồng: GameServer chạy vòng lặp <b>18 FPS</b>, tức ngân sách <b>55,5 ms mỗi khung hình</b>.</p>
+
+    <div class="twrap">
+      <table class="data">
+        <thead><tr><th>Khoản chi phí</th><th>Tỉ lệ với</th><th>Trần của server</th><th>Nguồn trong old_src</th></tr></thead>
+        <tbody>
+          <tr><td><b>Đánh thức region</b> — mọi NPC/obj/missile trong region active tick mỗi khung hình</td><td>số region <b>active</b>, không phải số bot</td><td>không có</td><td><code>kregion.cpp:1384</code> AddNearbyPlayer cộng vào region hiện tại <b>và 8 region kề</b></td></tr>
+          <tr><td><b>Broadcast di chuyển</b> — mỗi c2s_npcrun phát ra 9 region</td><td>(lệnh di chuyển) × (người xung quanh)</td><td class="u-warn">100 người nhận</td><td><code>knpcdef.h:18</code> MAX_BROADCAST_COUNT · dùng ở <code>knpc.cpp:3238</code></td></tr>
+          <tr class="hl"><td><b>NormalSync định kỳ</b></td><td>(region active) × (mật độ trong 9 region)</td><td class="u-crit">không có trần</td><td><code>kregion.cpp:517</code> 1 gói / 2 khung hình / region · <code>knpc.cpp:5556</code> truyền MAX_PLAYER</td></tr>
+          <tr class="hl"><td><b>Timer Lua bot_item_grant</b></td><td>(số bot) × (thời gian chạy)</td><td class="u-crit">không có trần</td><td><code>bot_item_grant.lua:84,171</code> quét mỗi 3 s trên luồng chính</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="grouphead">Lưu lượng c2s của cả đàn <em>ước lượng theo cấu hình mặc định</em></div>
+    <div class="twrap">
+      <table class="data">
+        <thead><tr><th>Nguồn</th><th class="num">Mỗi bot</th><th class="num">300 bot</th><th>Ghi chú</th></tr></thead>
+        <tbody>
+          <tr><td><code>c2s_npcrun</code> (76)</td><td class="num">0,08/s</td><td class="num">25/s</td><td>~5 chặng/hành trình, ~1 hành trình/60 s</td></tr>
+          <tr><td><code>c2s_npcrun</code> khi <b>#03</b> kích hoạt</td><td class="num">0,3/s</td><td class="num u-warn">~100/s</td><td>kẹt giả → nghỉ 15 s → đi lại sớm gấp 4</td></tr>
+          <tr><td><code>c2s_itemride</code> (119)</td><td class="num">0,03/s</td><td class="num">10/s</td><td>lên/xuống ngựa mỗi hành trình</td></tr>
+          <tr><td><code>c2s_switchitem</code></td><td class="num">0,017/s</td><td class="num">5/s</td><td>AutoEquipInterval 60 s, mỗi lần 1 món</td></tr>
+          <tr><td><code>c2s_team</code> APPLY_INFO</td><td class="num">≤ 0,2/s</td><td class="num u-warn">≤ 60/s</td><td>điểm đứt gãy #07</td></tr>
+          <tr class="hl"><td><code>c2s_requestnpc</code> (73)</td><td class="num">≤ 4/s</td><td class="num u-crit">≤ 1 200/s</td><td>điểm đứt gãy #05 — <b>đắt gấp ~12 lần toàn bộ phần còn lại cộng lại</b></td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="grouphead">Timer Lua trên luồng chính GameServer <em>công việc dồn vào đúng một khung hình mỗi 3 giây</em></div>
+    <div class="twrap">
+      <table class="data">
+        <thead><tr><th>Thời gian chạy</th><th class="num">Dòng mỗi file</th><th class="num">Dòng parse mỗi phút</th><th class="num">Dòng trong MỘT khung hình</th></tr></thead>
+        <tbody>
+          <tr><td>1 giờ</td><td class="num">3 600</td><td class="num">144 000</td><td class="num">~10 800</td></tr>
+          <tr><td>4 giờ</td><td class="num">14 400</td><td class="num">576 000</td><td class="num u-warn">~30 000</td></tr>
+          <tr class="hl"><td>8 giờ</td><td class="num">28 800</td><td class="num">1 152 000</td><td class="num u-crit">~58 000</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="sdek" style="margin-top:14px">Sau 8 giờ, một khung hình đơn lẻ phải đọc và parse ~58 000 dòng trong ngân sách 55,5 ms — cứ 3 giây một lần. Đó là cú giật thấy được bằng mắt cho <b>mọi người chơi thật</b> trên server, và là ứng viên số một cho triệu chứng “GameServer tự thoát rồi khởi động lại” đã ghi trong <code>controller.go:414-426</code>.</p>
+  </section>
+
+  <!-- ================= CHI TIẾT ================= -->
+  <section id="detail">
+    <div class="shead">
+      <span class="snum">04</span>
+      <h2>Chi tiết 17 điểm đứt gãy</h2>
+    </div>
+    <p class="sdek">Nhóm theo cơ chế, không theo mức nghiêm trọng. “Vì sao chỉ lộ ra ở 300” là phần quan trọng nhất của mỗi mục — nó giải thích tại sao lần chạy 20 bot không phát hiện được.</p>
+
+    <div class="grouphead">Nhóm A <em>mô hình vị trí — một lỗi nhìn từ bốn phía</em></div>
+    <div class="cards">
+
+      <article class="bp" id="bp1">
+        <div class="bphead"><span class="bpid">01</span><h3 class="bph">Ngân sách region tự tắt sau vài phút</h3><span class="sev crit">Nghiêm trọng</span></div>
+        <p class="src">bot-runtime/botbehavior/mover.go:641-653 · regionBudgetAvailable ở :629</p>
+        <pre><span class="cm">// noteRegion — thoát TRƯỚC khi cộng vào ngân sách</span>
+index := mapdata.PointToRegion(target)
+<span class="bad">if m.visitedRegions[index] { return }</span>   <span class="cm">// đã thăm rồi thì không tính nữa</span>
+m.visitedRegions[index] = true
+m.regionsThisWindow++</pre>
+        <p><code>visitedRegions</code> <b>không bao giờ hết hạn</b> và không bị xoá kể cả khi đổi map — <code>Reset()</code> ở <code>mover.go:596</code> không chạm tới nó. Một region chỉ tính vào ngân sách đúng một lần trong cả phiên. Sau vài phút đi lang thang quanh một thành thị, mọi region lân cận đều “đã thăm”, <code>regionsThisWindow</code> đứng yên ở 0, và <code>regionBudgetAvailable</code> luôn trả <code>true</code>.</p>
+        <div class="why"><span class="lbl">Vì sao nghiêm trọng</span><p style="margin:0"><code>MaxNewRegionsPerMinute</code> là <b>cơ chế chống quá tải GameServer duy nhất được tài liệu hoá</b> trong toàn bộ hệ thống. Nó tự tắt sau vài phút, ở mọi quy mô.</p></div>
+        <div class="why" style="border-color:var(--crit)"><span class="lbl" style="color:var(--crit)">Sai ngay ở mô hình</span><p style="margin:0"><code>KRegion::AddNearbyPlayer</code> chạy <b>mỗi lần</b> bot bước vào một region, kể cả region đã từng vào. Chi phí là của <b>lần chuyển</b>, không phải của tính mới. Ngân sách phải đếm lần đổi region, không đếm region mới.</p></div>
+      </article>
+
+      <article class="bp" id="bp2">
+        <div class="bphead"><span class="bpid">02</span><h3 class="bph">Khoá region không mang map id</h3><span class="sev crit">Nghiêm trọng</span></div>
+        <p class="src">bot-runtime/mapdata/coord.go:51 · dùng ở mover.go:642</p>
+        <pre>func PointToRegion(p Point) RegionIndex {
+    return RegionIndex{X: floorDiv(p.X, 512), Y: floorDiv(p.Y, 1024)}
+}   <span class="bad">// ← không có map id</span></pre>
+        <p>Toạ độ MPS của mọi map thành thị đều nằm trong cùng một dải (X 45 000–62 000, Y 95 000–131 000 theo <code>hangout.go</code>), tức region X 88–122, Y 92–128 ở <b>mọi map</b>. Region (110, 110) của Phượng Tường và region (110, 110) của Biện Kinh là <b>cùng một khoá</b>.</p>
+        <div class="why"><span class="lbl">Hệ quả</span><p style="margin:0">Bot đi Phượng Tường rồi sang Biện Kinh sẽ coi nửa Biện Kinh là “đã thăm”. Cộng với #01, ngân sách hỏng nhanh gấp đôi.</p></div>
+      </article>
+
+      <article class="bp" id="bp3">
+        <div class="bphead"><span class="bpid">03</span><h3 class="bph">Phát hiện kẹt giả vì đói gói đồng bộ</h3><span class="sev crit">Nghiêm trọng</span></div>
+        <p class="src">bot-runtime/botbehavior/mover.go:519-537 · StuckSamples=4 ở config.go:257</p>
+        <pre><span class="bad">if now.Sub(m.lastSample) &gt;= time.Second {</span>   <span class="cm">// ← đồng hồ TƯỜNG</span>
+    m.lastSample = now
+    if self.Position == m.lastSeen { m.sameCount++ }
+    else { m.sameCount = 0; m.lastSeen = self.Position }
+}
+if m.sameCount &gt;= 4 || now.Sub(m.legSentAt) &gt; 25*time.Second {
+    m.rest(now, "stuck")
+}</pre>
+        <p>Giả định ngầm: vị trí của chính bot được làm mới ít nhất ~1 lần/giây. Server không hứa như vậy — chu kỳ thật là <b>2N/18 giây</b>. Khi 2N/18 ≥ 4, tức <b>N ≥ 36</b>, bot <b>luôn</b> thấy vị trí của mình đứng yên đủ 4 lần lấy mẫu và <b>luôn</b> kết luận là kẹt, kể cả khi nó đang chạy bình thường.</p>
+        <div class="why"><span class="lbl">Vì sao chỉ lộ ra ở quy mô lớn</span><p style="margin:0">Một thành thị đạt N = 36 với khoảng 20–25 bot cộng NPC sẵn có. Dưới mức đó, giả định 1 Hz đúng và không có triệu chứng nào.</p></div>
+        <div class="kv"><span><b>Dấu hiệu trong log</b> MOVE_STUCK đều đặn trong khi legs_sent vẫn tăng</span><span><b>Chỉ số</b> stuck / legs_sent → gần 1,0</span></div>
+      </article>
+
+      <article class="bp" id="bp4">
+        <div class="bphead"><span class="bpid">04</span><h3 class="bph">Không đọc s2c_npcrun / s2c_npcwalk — mất nguồn vị trí nhanh duy nhất</h3><span class="sev crit">Nghiêm trọng</span></div>
+        <p class="src">gsworld/tracker.go:99-121 chỉ nhận 68, 73, 78, 79, 80, 82, 193 · gsmove/command.go:20-23 khai báo 83/84/87 nhưng không ai dùng</p>
+        <p><code>MoveSync</code> ở <code>gsmove/command.go:31</code> là struct chết, không chỗ nào dựng. Đây là mất mát thật, vì <code>s2c_npcrun</code> là gói <b>tức thời</b> — server phát nó ngay trong <code>KNpc::Goto</code>, tức ngay khi lệnh di chuyển được chấp nhận, không đi qua nhịp NormalSync.</p>
+        <pre><span class="cm">// NPC_RUN_SYNC — 13 byte — kprotocol.h:280-289</span>
+[0]     ProtocolType = 84
+[1..4]  ID
+[5..8]  <span class="bad">nMpsY</span>      <span class="cm">// ← Y ĐỨNG TRƯỚC X, đúng cái bẫy của NPC_POS_SYNC</span>
+[9..12] <span class="bad">nMpsX</span></pre>
+        <p>Đọc nó cho bot hai thứ hiện không có: <b>(1)</b> xác nhận server đã nhận lệnh chạy — đủ để phân biệt “server chưa cho đi” với “chưa có gói vị trí mới”, tức là chữa gốc rễ cho #03; <b>(2)</b> đích của đội trưởng ngay khi họ bắt đầu chạy, thay vì chờ tới lượt NormalSync của họ.</p>
+        <div class="why"><span class="lbl">Giới hạn phải ghi rõ</span><p style="margin:0">Gói này <b>không</b> có nhánh gửi thẳng cho đồng đội (khác NormalSync) và bị trần <code>MAX_BROADCAST_COUNT = 100</code>. Với &gt;100 người trong vùng 9 region, phần lớn bot không nhận được gói này của người khác. Nó <b>chỉ đáng tin cho chính mình</b>.</p></div>
+      </article>
+    </div>
+
+    <div class="grouphead">Nhóm B <em>gói tin bot tự sinh ra cho server</em></div>
+    <div class="cards">
+
+      <article class="bp" id="bp5">
+        <div class="bphead"><span class="bpid">05</span><h3 class="bph">c2s_requestnpc không có ngân sách toàn đàn</h3><span class="sev crit">Nghiêm trọng</span></div>
+        <p class="src">bot-runtime/botbehavior/bot.go:53-54, 165-211</p>
+        <p>Trần hiện tại: <code>maxNpcRequestsInFlight = 20</code>, <code>npcRequestRetry = 5s</code> ⇒ <b>tối đa 4 gói/giây/bot</b>. Ở 300 bot là <b class="u-crit">1 200 gói/giây</b>, mỗi gói buộc GameServer dựng và gửi một <code>NPC_SYNC</code> đầy đủ (≥46 byte). Để so sánh, lưu lượng lệnh di chuyển của cả 300 bot chỉ khoảng <b>25 gói/giây</b>.</p>
+        <div class="why" style="border-color:var(--crit)"><span class="lbl" style="color:var(--crit)">Vi phạm nguyên tắc do chính package đặt ra</span><p style="margin:0"><code>gsworld/tracker.go:1-7</code>: “Package này <b>TUYỆT ĐỐI không được sinh ra gói hỏi thông tin</b> (c2s_requestnpc / c2s_requestplayer / c2s_requestworld): những gói đó đẩy thêm việc cho GameServer trong khi dữ liệu đã có sẵn trên luồng.” Quy tắc được giữ trong <code>gsworld</code> nhưng bị phá ở <code>botbehavior/bot.go</code> — cùng một luồng dữ liệu, chỉ khác package.</p></div>
+        <div class="kv"><span><b>Điều bot thật sự cần</b> đúng một liên kết: npc id của đội trưởng</span><span><b>Điều bot đang xin</b> mọi npc id lạ thấy trong syncnpcmin</span></div>
+      </article>
+
+      <article class="bp" id="bp6">
+        <div class="bphead"><span class="bpid">06</span><h3 class="bph">fullSynced bị xoá theo s2c_npcremove — vòng xin lại không hội tụ</h3><span class="sev crit">Nghiêm trọng</span></div>
+        <p class="src">bot-runtime/gsworld/tracker.go:322-332</p>
+        <pre>func (w *World) removeEntity(id uint32) {
+    if id != w.selfID { delete(w.entities, id) }
+    <span class="bad">delete(w.fullSynced, id)</span>   <span class="cm">// ← ở đây</span>
+}</pre>
+        <p>Comment ngay bên trên giải thích rất kỹ vì sao liên kết <code>players</code>/<code>owners</code> phải được <b>giữ</b> khi đối tượng ra khỏi region. Lập luận đó đúng — nhưng <code>fullSynced</code> lại bị xoá, mà đó chính là thứ <code>handleNpcDiscovery</code> dùng để quyết định có xin lại hay không.</p>
+        <p>Mỗi lần một đồng đội ra khỏi region rồi gói <code>s2c_syncnpcmin</code> của họ lại tới — mà nó <b>luôn</b> tới, vì SyncMin gửi thẳng cho đồng đội cùng SubWorld bất kể khoảng cách — bot lại xin một <code>c2s_requestnpc</code> nữa.</p>
+        <div class="why"><span class="lbl">Vì sao đây là mục quan trọng</span><p style="margin:0">Nó biến #05 từ “một đợt lúc mới vào map” thành <b>tải nền vĩnh viễn</b>. Trong thành thị đông người, ra/vào region xảy ra liên tục.</p></div>
+      </article>
+
+      <article class="bp" id="bp7">
+        <div class="bphead"><span class="bpid">07</span><h3 class="bph">c2s_team APPLY_INFO lặp vô hạn, không có trần số lần</h3><span class="sev warn">Trung bình</span></div>
+        <p class="src">bot-runtime/botbehavior/follow.go:622-640 · gọi từ 5 chỗ trong Tick/followSameMap</p>
+        <p>Giãn cách 5 giây/bot, <b>không có trần số lần</b>, <b>không có điều kiện bỏ cuộc</b>. Cả 5 chỗ gọi đều là trạng thái “chưa thấy đội trưởng” — mà đó chính là trạng thái <b>bình thường</b> khi region đông và gói đồng bộ bị đói (#03).</p>
+        <p>300 bot trong PT mà không thấy đội trưởng ⇒ <b>60 gói/giây</b>, mỗi gói buộc server dựng lại <code>SELF_INFO</code> cho cả đội. Vĩnh viễn, kể cả khi đội trưởng đã offline.</p>
+      </article>
+    </div>
+
+    <div class="grouphead">Nhóm C <em>hành vi hỏng khi đông</em></div>
+    <div class="cards">
+
+      <article class="bp" id="bp8">
+        <div class="bphead"><span class="bpid">08</span><h3 class="bph">Spreader bỏ cuộc vĩnh viễn — đúng lúc cần nhất</h3><span class="sev crit">Nghiêm trọng</span></div>
+        <p class="src">bot-runtime/botbehavior/spread.go:83-96 · SpreadReadyTimeout = 20 s</p>
+        <pre>self, ok := s.world.Self()
+if !ok {
+    if now.Sub(s.since) &lt; s.config.SpreadReadyTimeout { return true }
+    <span class="bad">s.armed = false</span>   <span class="cm">// ← KHÔNG BAO GIỜ thử lại cho lần vào map này</span>
+    return false
+}</pre>
+        <p>Biết vị trí của chính mình đòi hỏi một gói đồng bộ cho chính bot — mà chu kỳ đó là 2N/18 giây.</p>
+        <pre>300 bot cùng hồi sinh ở MỘT toạ độ (playerevent.lua: me.NewWorld(24, 1767, 3540))
+  → N ≈ 320 trong một region  →  chu kỳ sync ≈ 36 giây
+  → quá SpreadReadyTimeout 20 giây  →  Spreader tắt vĩnh viễn
+  → bot đứng chồng nhau  →  N vẫn ≈ 320  →  <span class="bad">không bao giờ tự thoát ra</span></pre>
+        <div class="why" style="border-color:var(--crit)"><span class="lbl" style="color:var(--crit)">Failure mode tự củng cố</span><p style="margin:0">Cơ chế duy nhất có thể phá thế chen chúc lại bị <b>chính thế chen chúc</b> vô hiệu hoá. Ở 20 bot nó chạy tốt và không lộ ra.</p></div>
+      </article>
+
+      <article class="bp" id="bp15">
+        <div class="bphead"><span class="bpid">15</span><h3 class="bph">Reconnect xoá sạch ngân sách hảo hữu — bão quan hệ lặp lại</h3><span class="sev warn">Trung bình</span></div>
+        <p class="src">bot-runtime/organization/friendship.go:170-190 · gọi từ coordinator.go:141</p>
+        <p>Lập luận trong comment đúng ở quy mô nhỏ (dữ liệu quan hệ nạp theo phiên). Nhưng ở 300 bot, reconnect là chuyện <b>thường xuyên</b>, và mỗi lần một bot nối lại thì <b>cả tộc</b> (tối đa 42 người) bị xoá <code>friendDone</code> và phải gửi lại toàn bộ lịch <code>AddRelation_C2S</code>.</p>
+        <p>Một bot flapping — rớt/nối lại mỗi 5 giây do backoff — giữ cả tộc trong trạng thái gửi quan hệ <b>vô thời hạn</b>.</p>
+        <div class="kv"><span><b>Chỉ áp dụng khi</b> BOT_ORGANIZATION=1</span><span><b>Tải GC</b> 100 giao dịch/giây, ~6 phút mỗi đợt</span></div>
+      </article>
+    </div>
+
+    <div class="grouphead">Nhóm D <em>tài nguyên phía tiến trình bot — không để lại dấu vết nào phía server</em></div>
+    <div class="cards">
+
+      <article class="bp" id="bp9">
+        <div class="bphead"><span class="bpid">09</span><h3 class="bph">grants.tsv và grants_done.tsv không bao giờ bị cắt lúc chạy</h3><span class="sev crit">Nghiêm trọng nhất phía GS</span></div>
+        <p class="src">grantqueue.go:190-205, 237-241 · runtime.go:216 · bot_item_grant.lua:171-188, 369-377</p>
+        <div class="twrap" style="margin:12px 0">
+          <table class="data">
+            <thead><tr><th>Sự thật</th><th>Nguồn</th></tr></thead>
+            <tbody>
+              <tr><td>Go <b>chỉ append</b> vào grants.tsv</td><td><code>grantqueue.go:190</code> appendLocked</td></tr>
+              <tr><td>Go <b>chỉ cắt file lúc khởi động</b></td><td><code>grantqueue.go:237</code> Cleanup — gọi duy nhất ở <code>runtime.go:216</code></td></tr>
+              <tr><td>Lua <b>chỉ đọc</b> grants.tsv, <b>chỉ append</b> grants_done.tsv</td><td><code>bot_item_grant.lua:182, 369</code></td></tr>
+              <tr class="hl"><td><code>Queue.Completed()</code> — hàm viết ra chính để dọn file — <b>không được gọi ở đâu cả</b></td><td><code>grantqueue.go:221</code> · code chết</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <pre><span class="cm">-- OnTimer, mỗi 3 giây, trên LUỒNG CHÍNH GameServer</span>
+self:LoadOnline();     <span class="cm">-- parse TOÀN BỘ bot_online.tsv   (300 dòng)</span>
+self:LoadProcessed();  <span class="bad">-- parse TOÀN BỘ grants_done.tsv  (tăng mãi)</span>
+local tbFile = KLib.LoadTabFile(self.szRequestFile);
+                       <span class="bad">-- parse TOÀN BỘ grants.tsv       (tăng mãi)</span>
+for nRow = 1, #tbFile do self:ProcessRow(tbFile[nRow], nNow); end</pre>
+        <p>Bảng <code>tbProcessed</code> trong RAM của Lua cũng phình theo, không bao giờ được dọn. Đây là tải <b>O(số bot × thời gian chạy)</b> trên vòng lặp game 18 FPS, không có trần.</p>
+      </article>
+
+      <article class="bp" id="bp10">
+        <div class="bphead"><span class="bpid">10</span><h3 class="bph">Bộ lọc console qua os.Pipe có thể treo toàn đàn</h3><span class="sev crit">Nghiêm trọng</span></div>
+        <p class="src">tools/loginprobe/consolefilter.go:23-42 · botlog/botlog.go:77-79</p>
+        <pre><span class="cm">// consolefilter.go</span>
+os.Stdout = writer                <span class="cm">// MỌI thứ ghi stdout giờ đi qua pipe</span>
+scanner.Buffer(make([]byte, 64*1024), 1&lt;&lt;20)
+for scanner.Scan() { ... }
+<span class="bad">// scanner.Err() KHÔNG được kiểm; goroutine kết thúc im lặng</span>
+
+<span class="cm">// botlog.go — khoá DÙNG CHUNG cho cả 300 bot</span>
+l.mu.Lock()
+defer l.mu.Unlock()
+<span class="bad">fmt.Fprint(target, ...)</span>           <span class="cm">// syscall ghi, TRONG KHI ĐANG GIỮ KHOÁ</span></pre>
+        <pre>scanner dừng (dòng &gt; 1 MiB, hoặc bất kỳ lỗi đọc nào)
+  → goroutine thoát, không ai báo  →  không ai rút pipe nữa
+  → buffer pipe (~64 KiB) đầy
+  → bot đầu tiên ghi log bị chặn trong write(), <span class="bad">TRONG KHI ĐANG GIỮ sharedMutex</span>
+  → 299 bot còn lại chặn ở Lock()
+  → <span class="bad">TOÀN ĐÀN ĐỨNG IM, không có dòng lỗi nào giải thích</span></pre>
+        <p>Kể cả khi goroutine không chết: một mutex + một syscall cho mọi dòng log của mọi bot là trần thông lượng chung; không có gì rút pipe lúc tắt nên dòng đang trong buffer bị mất; và <code>BOT_VERBOSE_LOG=1</code> ở 300 bot là treo chắc chắn.</p>
+      </article>
+
+      <article class="bp" id="bp11">
+        <div class="bphead"><span class="bpid">11</span><h3 class="bph">MarkOnline gọi mỗi Tick, flush fsync dưới khoá</h3><span class="sev warn">Trung bình</span></div>
+        <p class="src">bot-runtime/botbehavior/bot.go:283-285 — dòng ĐẦU TIÊN của Bot.Tick · grantqueue.go:303-347</p>
+        <p><code>Bot.Tick</code> chạy <b>mỗi lần có gói tới</b>, không theo nhịp cố định. Ở chỗ đông người, một bot có thể Tick vài chục lần/giây ⇒ cả đàn hàng nghìn lần/giây trên một mutex.</p>
+        <p>Tệ hơn: mỗi 5 giây, chủ nhân khoá đó thực hiện <code>writeFileAtomic</code> → <code>WriteString</code> + <b><code>file.Sync()</code></b> + <code>os.Rename</code> cho 300 dòng, <b>toàn bộ trong khi đang giữ khoá</b>. Mỗi lần như vậy, cả 300 bot dừng chờ đúng thời gian một lần fsync.</p>
+        <div class="why"><span class="lbl">Nghịch lý</span><p style="margin:0">Nhịp tim chỉ cần đúng ở độ phân giải 5 giây, và Lua chấp nhận tới 20 giây. Không có lý do gì để nó nằm trên đường nóng nhất của cả hệ thống.</p></div>
+      </article>
+
+      <article class="bp" id="bp12">
+        <div class="bphead"><span class="bpid">12</span><h3 class="bph">Coordinator.Plan dưới một khoá toàn cục, gọi mỗi Tick</h3><span class="sev warn">Trung bình</span></div>
+        <p class="src">bot-runtime/botbehavior/organizer.go:361-366 · organization/coordinator.go:178-267</p>
+        <pre>plan := o.coordinator.Plan(o.role, o.snapshot(), now)   <span class="bad">// c.mu.Lock() toàn cục</span>
+o.drainEvents()                                          <span class="bad">// c.mu.Lock() lần nữa</span></pre>
+        <p><code>Plan</code> giữ <code>c.mu</code> qua <b>toàn bộ FSM</b>: finishTeamDismissals, replyPendingInvite, planAdminTeamDismiss, planRitualTeamRelease, leaveUnexpectedCaptaincy, planForRole → stepTong/stepKin/planConfiguredTeam/appendFriendship. Mỗi bước quét catalog và roster.</p>
+        <p>Cộng thêm <code>teamstatus.go:38</code> gọi TeamSummaries + KinSummaries mỗi 5 giây, cả hai duyệt toàn bộ 300 phần tử <code>c.roles</code> dưới cùng khoá đó. Và <code>Organizer.Tick</code> <b>không có nhịp tiết chế</b> — khác <code>Equipper</code> vốn có <code>nextScan</code>.</p>
+      </article>
+
+      <article class="bp" id="bp13">
+        <div class="bphead"><span class="bpid">13</span><h3 class="bph">mapdata.Library một mutex toàn cục qua cả IO và giải nén</h3><span class="sev crit">Nghiêm trọng</span></div>
+        <p class="src">bot-runtime/mapdata/library.go:122-196 · BOT_MAP_CACHE mặc định 8</p>
+        <p><code>prepare()</code> được gọi từ <b>mọi</b> lối vào — Route, Terrain, Walkable, NearestWalkable, RandomWalkable — và <code>l.mu.Lock()</code> ngay đầu, giữ tới hết hàm.</p>
+        <pre><span class="cm">// touch() — chạy cả ở đường TRÚNG cache</span>
+l.order = append(append(<span class="bad">l.order[:index:index]</span>, l.order[index+1:]...), resource)
+<span class="cm">// chặn capacity ⇒ cấp phát một slice MỚI mỗi lần gọi, dưới khoá toàn cục</span></pre>
+        <p>Trường hợp trượt cache tệ hơn nhiều: <code>LoadNativePath</code> (truy vấn SQLite + giải nén zlib + parse lưới vài MB) và LoadObstacles + LoadTraps chạy <b>trong khi vẫn giữ khoá</b> ⇒ <b>cả 300 bot đứng chờ</b>.</p>
+        <div class="why" style="border-color:var(--crit)"><span class="lbl" style="color:var(--crit)">Thrash đảm bảo</span><p style="margin:0"><code>maxLoaded</code> mặc định là <b>8</b>, trong khi riêng bảng <code>hangoutMaps</code> đã có <b>15 map</b> thành thị/thôn, chưa kể map đi ngang khi dùng Xa Phu. Đàn bot rải trên &gt;8 tài nguyên ⇒ evict liên tục ⇒ nạp–xoá–nạp lại nhiều MB, mỗi lần khoá cả đàn.</p></div>
+      </article>
+
+      <article class="bp" id="bp14">
+        <div class="bphead"><span class="bpid">14</span><h3 class="bph">A* chạy inline, ngân sách 60 000 ô, không giới hạn đồng thời</h3><span class="sev warn">Trung bình</span></div>
+        <p class="src">bot-runtime/mapdata/route.go:211-291 · FollowRepathInterval = 3 s</p>
+        <p>Mỗi lần tìm đường cấp phát ba map Go (cost, parent, closed) và mở tới 60 000 ô. Chạy <b>trên goroutine của phiên</b> — tức là <b>khoá vòng đọc packet của chính bot đó</b> suốt thời gian tính.</p>
+        <p>Nguồn gọi dày nhất là bám đội trưởng: tối đa <b>100 lần tìm đường/giây</b> ở 300 bot. Không có hàng đợi, không có trần đồng thời, không có cache kết quả.</p>
+        <div class="why"><span class="lbl">Trường hợp xấu nhất</span><p style="margin:0">Thất bại: <code>search</code> đốt hết 60 000 ô rồi mới trả ErrNoRoute, và <code>Route</code> còn <b>thử lại lần hai</b> khi một trạm trung gian không tới được (<code>route.go:139</code>) — tức <b>120 000 ô</b> cho một lần gọi hỏng.</p></div>
+      </article>
+    </div>
+
+    <div class="grouphead">Nhóm E <em>vận hành</em></div>
+    <div class="cards">
+
+      <article class="bp" id="bp16">
+        <div class="bphead"><span class="bpid">16</span><h3 class="bph">Đăng ký 300 tài khoản tuần tự, hỏng một là không khởi động được</h3><span class="sev warn">Trung bình</span></div>
+        <p class="src">tools/loginprobe/application.go:229-250</p>
+        <p>300 round trip MySQL <b>tuần tự</b>, mỗi cái timeout 8 giây. Lần chạy đầu (fingerprint chưa khớp) mất từ vài giây tới <b>40 phút</b> nếu DB chậm. Và <b>một</b> tài khoản hỏng là <code>STARTUP_ERROR</code>, exit 2 — 299 tài khoản còn lại không chạy được.</p>
+        <div class="why"><span class="lbl">Khi nào gặp</span><p style="margin:0">Chỉ khi fingerprint đổi — tức đúng lúc vừa sửa <code>data.txt</code>, tức lúc hay chạy nhất.</p></div>
+      </article>
+
+      <article class="bp" id="bp17">
+        <div class="bphead"><span class="bpid">17</span><h3 class="bph">Không có lệnh dừng đàn bot</h3><span class="sev warn">Trung bình</span></div>
+        <p class="src">bot-runtime/controlqueue/command.go:13-35 · controller.go:338, 352</p>
+        <p>5 action tồn tại: LOGIN, LOGIN_ACCOUNT, LOGIN_ROLE, LOGIN_BATCH, TEAM_DISMISS. <b>Không có LOGOUT, không có STOP_BATCH, không có STOP_ALL.</b> Cách duy nhất để dừng 300 bot là <b>giết tiến trình</b> — mà làm vậy thì mất luôn <code>queue-state.bin</code> đang ghi dở và toàn bộ trạng thái tổ chức trong RAM.</p>
+        <p><code>LOGIN_BATCH</code> chỉ nhận <code>10 / 20 / 100 / 200 / ALL</code>. Muốn 300 bot thì phải dùng <code>ALL</code>, mà <code>StartAll</code> không có xác nhận, không có trần, không có nút huỷ giữa chừng.</p>
+        <div class="why"><span class="lbl">Vì sao tính là đứt gãy</span><p style="margin:0">“Gọi lên 300, thấy server lag, hạ xuống 100” là thao tác vận hành cơ bản ở quy mô này. Hiện nay nó không tồn tại.</p></div>
+      </article>
+    </div>
+  </section>
+
+  <!-- ================= NGUỒN ================= -->
+  <section id="src">
+    <div class="shead">
+      <span class="snum">05</span>
+      <h2>Nguồn đối chiếu</h2>
+    </div>
+    <p class="sdek">Mọi con số về phía server đọc trực tiếp từ <code>old_src</code> và script Lua đang triển khai. Không mở Ghidra: phần này nói về <b>tần suất và số lượng</b>, không phải bố cục byte, nên <code>old_src</code> là nguồn đủ.</p>
+    <div class="twrap">
+      <table class="data">
+        <thead><tr><th>Khẳng định</th><th>File · dòng</th></tr></thead>
+        <tbody>
+          <tr><td>Nhịp NormalSync theo region — 1 gói / 2 khung hình</td><td><code>gameworld/coregroup/framework/kregion.cpp:517-536</code></td></tr>
+          <tr><td>18 khung hình/giây</td><td><code>gameworld/coregroup/extension/antibot/antibotsigncode.cpp:26</code></td></tr>
+          <tr><td>Region 512 × 1024 MPS</td><td><code>gameworld/coregroup/include/kregion.h:16-17</code> + ô 32 MPS</td></tr>
+          <tr><td>Trần 100 người nhận cho broadcast di chuyển</td><td><code>knpcdef.h:18</code> · dùng ở <code>knpc.cpp:3238</code></td></tr>
+          <tr><td>NormalSync KHÔNG bị trần đó</td><td><code>knpc.cpp:5556-5558</code> truyền MAX_PLAYER</td></tr>
+          <tr><td>NormalSync gửi thẳng cho đồng đội cùng SubWorld bất kể khoảng cách</td><td><code>knpc.cpp:5518-5555</code></td></tr>
+          <tr><td>s2c_npcrun không có nhánh gửi cho đồng đội</td><td><code>knpc.cpp:3232-3238</code></td></tr>
+          <tr><td>Bố cục NPC_RUN_SYNC — Y trước X</td><td><code>gameworld/include/protocol/kprotocol.h:280-289</code></td></tr>
+          <tr><td>Đánh thức region hiện tại và 8 region kề</td><td><code>kregion.cpp:1384-1457</code></td></tr>
+          <tr><td>Lua quét file mỗi 3 giây trên luồng chính</td><td><code>Sever/Gameserver/script/botai/bot_item_grant.lua:44, 84, 171-188</code></td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <p><b>Phase 4 · src-bot</b> — tài liệu đầy đủ ở <code>docs/phase4/</code>: 01 kiểm tra dự án · 02 điểm đứt gãy · 03 tải 300 bot · 04 phương án khắc phục · 05 phương án refactor · 06 đo lường và kiểm thử.</p>
+    <p>Trang này là bản tóm tắt để nhìn. Thứ tự sửa, chỗ sửa cụ thể và ngưỡng nghiệm thu nằm ở tài liệu 04 và 06.</p>
+  </footer>
+</div>
+
+<script>
+  (function () {
+    var chips = document.querySelectorAll('.chip');
+    var rows = document.querySelectorAll('#mbody tr');
+    chips.forEach(function (chip) {
+      chip.addEventListener('click', function () {
+        var f = chip.getAttribute('data-f');
+        chips.forEach(function (c) { c.setAttribute('aria-pressed', String(c === chip)); });
+        rows.forEach(function (r) {
+          r.classList.toggle('hide', f !== 'all' && r.getAttribute('data-c') !== f);
+        });
+      });
+    });
+    rows.forEach(function (r) {
+      r.addEventListener('click', function () {
+        var id = r.getAttribute('data-go');
+        if (!id) return;
+        var el = document.getElementById(id);
+        if (!el) return;
+        history.replaceState(null, '', '#' + id);
+        el.scrollIntoView({ block: 'start' });
+      });
+    });
+  })();
+</script>

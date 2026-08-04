@@ -283,7 +283,8 @@ func rosterHasOutsider(roster, configured []string) bool {
 }
 
 // planRitualTeamRelease gives Kin/Tong founding teams priority over persistent
-// teams. Members leave an unrelated team; its captain dismisses it completely.
+// teams. A Kin member may leave, but every Tong participant is a Kin captain
+// and must dismiss the old party so the server cannot transfer its captaincy.
 func (c *Coordinator) planRitualTeamRelease(state *roleState, now time.Time) (Plan, bool) {
 	leaderName, party, ok := c.ritualPartyFor(state.info.RoleName)
 	if !ok || state.snapshot.TeamID == 0 {
@@ -300,7 +301,11 @@ func (c *Coordinator) planRitualTeamRelease(state *roleState, now time.Time) (Pl
 	}
 	packet := gsteam.BuildLeave()
 	action := "ritual_leave_team"
-	if state.snapshot.TeamLeaderID != 0 && state.snapshot.TeamLeaderID == state.snapshot.PlayerID {
+	// Tong rosters contain only the three Kin captains. Their TeamLeaderID can
+	// lag behind the actual server party, so do not use it to decide between
+	// leave and dismiss while releasing their persistent parties.
+	if c.activeTongIntentFor(state.info.RoleName) != nil ||
+		(state.snapshot.TeamLeaderID != 0 && state.snapshot.TeamLeaderID == state.snapshot.PlayerID) {
 		packet = gsteam.BuildDismiss()
 		action = "ritual_dismiss_team"
 	}
