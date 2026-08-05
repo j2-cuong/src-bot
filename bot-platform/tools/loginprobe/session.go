@@ -12,7 +12,12 @@ import (
 
 	"kiemthe/bot-platform/bot-runtime/botbehavior"
 	"kiemthe/bot-platform/bot-runtime/botlog"
+	"kiemthe/bot-platform/bot-runtime/gsfriend"
+	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+	"kiemthe/bot-platform/bot-runtime/gsscript"
+	"kiemthe/bot-platform/bot-runtime/gsteam"
+	"kiemthe/bot-platform/bot-runtime/gstrade"
 )
 
 // Id các protocol phiên phải tự trả lời để giữ kết nối. Những cái này không
@@ -34,6 +39,8 @@ const (
 const playerExchangePacketSize = 23
 
 const gameLoginTimeout = 30 * time.Second
+
+const minBrainInterval = 150 * time.Millisecond
 
 // gameServerExchange là tín hiệu điều khiển transport, không phải lỗi phiên.
 // Server gửi GUID mới cùng cổng GS đích; client phải nối thẳng sang GS đó thay
@@ -66,9 +73,10 @@ func parseGameServerExchange(payload []byte) (*gameServerExchange, error) {
 // secureSender bọc luồng đã mã hoá thành interface gửi gói cho botbehavior,
 // đồng thời khoá ghi để nhiều goroutine không xen kẽ gói vào nhau.
 type secureSender struct {
-	mu     sync.Mutex
-	stream *securityStream
-	conn   net.Conn
+	mu          sync.Mutex
+	stream      *securityStream
+	conn        net.Conn
+	sentPackets uint64
 }
 
 // Send gửi một gói đã dựng sẵn ra GameServer.
@@ -77,7 +85,17 @@ func (s *secureSender) Send(packet []byte) error {
 	defer s.mu.Unlock()
 	_ = s.conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
 	defer s.conn.SetWriteDeadline(time.Time{})
-	return s.stream.send(packet)
+	if err := s.stream.send(packet); err != nil {
+		return err
+	}
+	s.sentPackets++
+	return nil
+}
+
+func (s *secureSender) SentPackets() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sentPackets
 }
 
 // gameSession là một phiên đã vào game: đọc luồng packet, tự trả lời các gói
@@ -142,6 +160,7 @@ func (s *gameSession) run() error {
 
 	defer s.bot.Close(time.Now())
 
+	lastBrain := time.Time{}
 	for {
 		_ = s.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		payload, err := s.stream.recv()
@@ -154,6 +173,7 @@ func (s *gameSession) run() error {
 				// Hết thời gian chờ đọc là bình thường: server chỉ gửi khi có
 				// việc. Dùng nhịp này để chạy các quyết định theo thời gian.
 				s.bot.Tick(now)
+				lastBrain = now
 				continue
 			}
 			return err
@@ -163,12 +183,33 @@ func (s *gameSession) run() error {
 		for _, unknown := range unknowns {
 			s.reportUnknown(unknown, now)
 		}
+		urgent := false
 		for _, packet := range packets {
 			if err := s.dispatch(packet, now); err != nil {
 				return err
 			}
+			urgent = urgent || urgentBrainPacket(packet)
 		}
-		s.bot.Tick(now)
+		if urgent || lastBrain.IsZero() || now.Sub(lastBrain) >= minBrainInterval {
+			s.bot.Tick(now)
+			lastBrain = now
+		}
+	}
+}
+
+func urgentBrainPacket(packet gsprotocol.Packet) bool {
+	switch packet.Protocol {
+	case protocolPlayerLoginEnd,
+		gsitem.ProtocolUIScript,
+		gsscript.ProtocolS2C,
+		gstrade.ProtocolS2C,
+		gsfriend.ProtocolApplyS2C:
+		return true
+	case gsteam.ProtocolS2C:
+		subMessage, ok := gsteam.SubMessage(packet.Payload)
+		return ok && (subMessage == gsteam.SyncInviteAdd || subMessage == gsteam.SyncGetApply)
+	default:
+		return false
 	}
 }
 

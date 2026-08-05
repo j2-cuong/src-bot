@@ -337,12 +337,16 @@ type snapshotObservation struct {
 // ServerSnapshotBuilder preserves revisions across captures without mixing
 // task runtime state into the server snapshot.
 type ServerSnapshotBuilder struct {
-	mu           sync.Mutex
-	observations map[string]snapshotObservation
+	mu                sync.Mutex
+	observations      map[string]snapshotObservation
+	enhancementMatrix []EnhancementMatrixRowSnapshot
 }
 
 func NewServerSnapshotBuilder() *ServerSnapshotBuilder {
-	return &ServerSnapshotBuilder{observations: make(map[string]snapshotObservation)}
+	return &ServerSnapshotBuilder{
+		observations:      make(map[string]snapshotObservation),
+		enhancementMatrix: computeEnhancementMatrixSnapshot(),
+	}
 }
 
 func (builder *ServerSnapshotBuilder) Capture(bot *Bot, now time.Time, generation uint64) ServerSnapshot {
@@ -355,6 +359,9 @@ func (builder *ServerSnapshotBuilder) Capture(bot *Bot, now time.Time, generatio
 
 	builder.mu.Lock()
 	defer builder.mu.Unlock()
+	if builder.enhancementMatrix == nil {
+		builder.enhancementMatrix = computeEnhancementMatrixSnapshot()
+	}
 
 	snapshot := ServerSnapshot{CapturedAt: now, Generation: generation}
 	loginReady := bot != nil && bot.loginReady
@@ -380,7 +387,8 @@ func (builder *ServerSnapshotBuilder) Capture(bot *Bot, now time.Time, generatio
 	snapshot.Resources.Meta = builder.observe("resources", snapshot.Resources.Meta.Known,
 		generation, withoutResourcesMeta(snapshot.Resources), now)
 
-	snapshot.Crafting = buildCraftingSnapshot(bot, items, snapshotSettled)
+	snapshot.Crafting = buildCraftingSnapshot(bot, items, snapshotSettled,
+		builder.enhancementMatrix)
 	snapshot.Crafting.Meta = builder.observe("crafting", snapshot.Crafting.Meta.Known,
 		generation, withoutCraftingMeta(snapshot.Crafting), now)
 
@@ -407,10 +415,12 @@ func (builder *ServerSnapshotBuilder) Capture(bot *Bot, now time.Time, generatio
 		snapshot.Organization.Meta.Known, generation,
 		withoutOrganizationMeta(snapshot.Organization), now)
 
-	// No current protocol source provides server time or event windows. Keep the
-	// group unknown so conflict-sensitive tasks wait instead of treating silence
-	// as proof that no priority event is active.
-	snapshot.Event = EventSnapshot{}
+	// Compatibility fallback until an authoritative event provider exists.
+	// Server time remains unknown, but an unknown window would permanently block
+	// every maintenance task configured to park only during an active event.
+	snapshot.Event = EventSnapshot{WindowKnown: true}
+	// The broader event group stays unknown because server time, period and
+	// purpose are still unavailable; only EventWindowState uses the fallback.
 	snapshot.Event.Meta = builder.observe("event", false, generation,
 		withoutEventMeta(snapshot.Event), now)
 	return snapshot
@@ -736,12 +746,13 @@ func buildResourcesSnapshot(bot *Bot, now time.Time, loginReady bool) ResourcesS
 	return snapshot
 }
 
-func buildCraftingSnapshot(bot *Bot, items []gsitem.Item, loginReady bool) CraftingSnapshot {
+func buildCraftingSnapshot(bot *Bot, items []gsitem.Item, loginReady bool,
+	enhancementMatrix []EnhancementMatrixRowSnapshot) CraftingSnapshot {
 	snapshot := CraftingSnapshot{
 		Meta:                   SnapshotMeta{Known: loginReady},
 		WearableEquipmentLevel: 0,
 		EnhancementMatrixKnown: true,
-		EnhancementMatrix:      enhancementMatrixSnapshot(),
+		EnhancementMatrix:      enhancementMatrix,
 	}
 	if bot == nil {
 		return snapshot
@@ -1073,7 +1084,7 @@ func (snapshot ServerSnapshot) EventWindowState() (active, known bool) {
 	return snapshot.Event.Active, snapshot.Event.WindowKnown
 }
 
-func enhancementMatrixSnapshot() []EnhancementMatrixRowSnapshot {
+func computeEnhancementMatrixSnapshot() []EnhancementMatrixRowSnapshot {
 	classes := []gsenhance.EquipmentClass{
 		gsenhance.ClassWeapon, gsenhance.ClassArmor, gsenhance.ClassAccessory,
 	}

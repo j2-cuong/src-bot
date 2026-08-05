@@ -14,6 +14,7 @@ func (b *Bot) registerTaskAdapters() {
 	if b == nil || b.scheduler == nil {
 		return
 	}
+	var registrationErr error
 	for _, catalogDefinition := range CurrentTaskDefinitions {
 		definition := cloneTaskDefinition(catalogDefinition)
 		id := definition.TaskID
@@ -27,8 +28,17 @@ func (b *Bot) registerTaskAdapters() {
 			},
 		})
 		if err != nil {
+			if registrationErr == nil {
+				registrationErr = err
+			}
 			b.log.Error("TASK_REGISTER_FAIL", "task_id", id, "error", err)
 		}
+	}
+	if err := b.scheduler.ValidateGraph(); err != nil {
+		b.log.Error("TASK_GRAPH_INVALID", "error", err)
+	}
+	if registrationErr != nil {
+		b.scheduler.graphErr = fmt.Errorf("task registration failed: %w", registrationErr)
 	}
 }
 
@@ -1634,7 +1644,7 @@ func taskWaitingReceipt(context TaskContext, operation string) TaskEvaluation {
 func taskWaitingReceiptWithLeases(context TaskContext, operation string, leases []LeaseKind) TaskEvaluation {
 	next := context.State.NextEligibleAt
 	if next.IsZero() {
-		next = context.Now
+		next = context.Now.Add(taskPollInterval)
 	}
 	pendingOperation := context.State.PendingOperation
 	if pendingOperation == "" {

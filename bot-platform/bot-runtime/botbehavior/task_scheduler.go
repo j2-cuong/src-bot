@@ -2,13 +2,15 @@ package botbehavior
 
 import (
 	"fmt"
+	"hash/fnv"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 const (
-	defaultTaskRetryBase = time.Second
+	defaultTaskRetryBase = 5 * time.Second
 	defaultTaskRetryCap  = 30 * time.Minute
 )
 
@@ -25,7 +27,9 @@ type TaskScheduler struct {
 	registrations map[TaskID]TaskRegistration
 	states        map[TaskID]TaskRuntimeState
 	order         []TaskID
+	stepCounts    map[TaskID]*atomic.Uint64
 	leases        SchedulerState
+	graphErr      error
 }
 
 // Scheduler is the short public name used by runtime wiring.
@@ -37,6 +41,8 @@ func NewTaskScheduler(character string, log TaskTransitionLogger) *TaskScheduler
 		log:           log,
 		registrations: make(map[TaskID]TaskRegistration),
 		states:        make(map[TaskID]TaskRuntimeState),
+		stepCounts:    make(map[TaskID]*atomic.Uint64),
+		graphErr:      fmt.Errorf("task graph not validated"),
 	}
 }
 
@@ -73,20 +79,84 @@ func (scheduler *TaskScheduler) Register(registration TaskRegistration) error {
 	registration.Definition = definition
 	scheduler.registrations[definition.TaskID] = registration
 	scheduler.order = append(scheduler.order, definition.TaskID)
+	scheduler.stepCounts[definition.TaskID] = new(atomic.Uint64)
 	scheduler.states[definition.TaskID] = TaskRuntimeState{
 		TaskID:              definition.TaskID,
 		TaskGroup:           definition.TaskGroup,
 		Priority:            definition.Priority,
 		Status:              TaskStatusWaitingData,
 		TriggerReason:       "registered",
-		RequiredSnapshots:   cloneSnapshotKinds(definition.RequiredSnapshots),
-		Dependencies:        cloneTaskIDs(definition.Dependencies),
-		RequiredLeases:      cloneLeaseKinds(definition.RequiredLeases),
+		RequiredSnapshots:   definition.RequiredSnapshots,
+		Dependencies:        definition.Dependencies,
+		RequiredLeases:      definition.RequiredLeases,
 		TeamPurpose:         definition.TeamPurpose,
 		SafeZoneRequired:    definition.SafeZoneRequired,
 		EventConflictPolicy: definition.EventConflictPolicy,
 		BlockReason:         "snapshot_not_reconciled",
 	}
+	scheduler.graphErr = fmt.Errorf("task graph not validated")
+	return nil
+}
+
+// ValidateGraph rejects missing dependencies and dependency cycles after all
+// registrations have been added. RunOne fails closed while this error is set.
+func (scheduler *TaskScheduler) ValidateGraph() error {
+	if scheduler == nil {
+		return fmt.Errorf("task scheduler is nil")
+	}
+	const (
+		graphVisiting uint8 = iota + 1
+		graphVisited
+	)
+	marks := make(map[TaskID]uint8, len(scheduler.order))
+	path := make([]TaskID, 0, len(scheduler.order))
+	var visit func(TaskID) error
+	visit = func(id TaskID) error {
+		switch marks[id] {
+		case graphVisited:
+			return nil
+		case graphVisiting:
+			start := 0
+			for index, current := range path {
+				if current == id {
+					start = index
+					break
+				}
+			}
+			cycle := append(append([]TaskID(nil), path[start:]...), id)
+			parts := make([]string, len(cycle))
+			for index, taskID := range cycle {
+				parts[index] = string(taskID)
+			}
+			return fmt.Errorf("dependency cycle: %s", strings.Join(parts, " -> "))
+		}
+
+		registration, exists := scheduler.registrations[id]
+		if !exists {
+			return fmt.Errorf("task %s is not registered", id)
+		}
+		marks[id] = graphVisiting
+		path = append(path, id)
+		for _, dependency := range registration.Definition.Dependencies {
+			if _, exists := scheduler.registrations[dependency]; !exists {
+				return fmt.Errorf("task %s depends on unregistered task %s", id, dependency)
+			}
+			if err := visit(dependency); err != nil {
+				return err
+			}
+		}
+		path = path[:len(path)-1]
+		marks[id] = graphVisited
+		return nil
+	}
+
+	for _, id := range scheduler.order {
+		if err := visit(id); err != nil {
+			scheduler.graphErr = err
+			return err
+		}
+	}
+	scheduler.graphErr = nil
 	return nil
 }
 
@@ -116,9 +186,9 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 		state.TaskID = registration.Definition.TaskID
 		state.TaskGroup = registration.Definition.TaskGroup
 		state.Priority = registration.Definition.Priority
-		state.RequiredSnapshots = cloneSnapshotKinds(registration.Definition.RequiredSnapshots)
-		state.Dependencies = cloneTaskIDs(registration.Definition.Dependencies)
-		state.RequiredLeases = cloneLeaseKinds(registration.Definition.RequiredLeases)
+		state.RequiredSnapshots = registration.Definition.RequiredSnapshots
+		state.Dependencies = registration.Definition.Dependencies
+		state.RequiredLeases = registration.Definition.RequiredLeases
 		state.TeamPurpose = registration.Definition.TeamPurpose
 		state.SafeZoneRequired = registration.Definition.SafeZoneRequired
 		state.EventConflictPolicy = registration.Definition.EventConflictPolicy
@@ -142,6 +212,8 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 			state.TriggerReason = "generation_changed"
 			state.BlockReason = "pending_operation_invalidated"
 			state.Result = "failed_safe"
+		case taskPanicFailureLatched(oldState) && oldState.Generation == state.Generation:
+			state = oldState
 		case snapshot == nil:
 			state.Status = TaskStatusWaitingData
 			state.TriggerReason = "scheduler_policy"
@@ -152,7 +224,7 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 			// relevant snapshot revision change bypasses this cache immediately.
 		default:
 			evaluation := callTaskReconcile(registration.Reconcile, TaskContext{
-				Now: now, Snapshot: snapshot, State: cloneTaskRuntimeState(state),
+				Now: now, Snapshot: snapshot, State: cloneTaskRuntimeStateForBoundary(state),
 			})
 			state = applyTaskEvaluation(state, evaluation)
 			if evaluation.NextEligibleAt.IsZero() &&
@@ -176,7 +248,8 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 	for _, id := range scheduler.order {
 		oldState := oldStates[id]
 		state := cloneTaskRuntimeState(scheduler.states[id])
-		normalizeTaskOutcome(oldState, &state, now)
+		normalizeTaskOutcome(oldState, &state, now,
+			scheduler.character+":"+string(state.TaskID))
 		if state.Status != TaskStatusFailedSafe {
 			if status, reason, blocked := scheduler.blockedBySchedulerPolicy(state, snapshot, now); blocked {
 				state.Status = status
@@ -206,7 +279,7 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 // RunOne reconciles the latest snapshot, selects the highest-priority READY
 // task whose leases can be acquired, and executes exactly one finite step.
 func (scheduler *TaskScheduler) RunOne(snapshot TaskSnapshotView, now time.Time) (TaskID, bool) {
-	if scheduler == nil {
+	if scheduler == nil || scheduler.graphErr != nil {
 		return "", false
 	}
 	if now.IsZero() {
@@ -234,9 +307,10 @@ func (scheduler *TaskScheduler) RunOne(snapshot TaskSnapshotView, now time.Time)
 		scheduler.logTransition(oldState, state, now)
 
 		registration := scheduler.registrations[id]
+		scheduler.stepCounts[id].Add(1)
 		result := callTaskStep(registration.Step, TaskStepContext{
 			TaskContext: TaskContext{
-				Now: now, Snapshot: snapshot, State: cloneTaskRuntimeState(state),
+				Now: now, Snapshot: snapshot, State: cloneTaskRuntimeStateForBoundary(state),
 			},
 			Leases: scheduler.leases,
 		})
@@ -250,7 +324,8 @@ func (scheduler *TaskScheduler) RunOne(snapshot TaskSnapshotView, now time.Time)
 			}
 		}
 		applyTaskRecheckCadence(registration.Definition, &state, now)
-		normalizeTaskOutcome(oldState, &state, now)
+		normalizeTaskOutcome(oldState, &state, now,
+			scheduler.character+":"+string(state.TaskID))
 
 		retain := result.RetainLeases
 		if state.Status != TaskStatusWaitingReceipt {
@@ -265,13 +340,54 @@ func (scheduler *TaskScheduler) RunOne(snapshot TaskSnapshotView, now time.Time)
 	return "", false
 }
 
+// TakeStepStats returns the completed window and resets every task bucket.
+func (scheduler *TaskScheduler) TakeStepStats() (uint64, string) {
+	if scheduler == nil {
+		return 0, ""
+	}
+	type taskCount struct {
+		id    TaskID
+		count uint64
+	}
+	counts := make([]taskCount, 0, len(scheduler.order))
+	var total uint64
+	for _, id := range scheduler.order {
+		counter := scheduler.stepCounts[id]
+		if counter == nil {
+			continue
+		}
+		count := counter.Swap(0)
+		total += count
+		if count > 0 {
+			counts = append(counts, taskCount{id: id, count: count})
+		}
+	}
+	sort.Slice(counts, func(left, right int) bool {
+		if counts[left].count != counts[right].count {
+			return counts[left].count > counts[right].count
+		}
+		return counts[left].id < counts[right].id
+	})
+	if len(counts) > 3 {
+		counts = counts[:3]
+	}
+	var top strings.Builder
+	for index, count := range counts {
+		if index > 0 {
+			top.WriteByte(',')
+		}
+		fmt.Fprintf(&top, "%s:%d", count.id, count.count)
+	}
+	return total, top.String()
+}
+
 func (scheduler *TaskScheduler) States() []TaskRuntimeState {
 	if scheduler == nil {
 		return nil
 	}
 	states := make([]TaskRuntimeState, 0, len(scheduler.order))
 	for _, id := range scheduler.order {
-		states = append(states, cloneTaskRuntimeState(scheduler.states[id]))
+		states = append(states, cloneTaskRuntimeStateForBoundary(scheduler.states[id]))
 	}
 	return states
 }
@@ -281,7 +397,7 @@ func (scheduler *TaskScheduler) State(id TaskID) (TaskRuntimeState, bool) {
 		return TaskRuntimeState{}, false
 	}
 	state, exists := scheduler.states[id]
-	return cloneTaskRuntimeState(state), exists
+	return cloneTaskRuntimeStateForBoundary(state), exists
 }
 
 func (scheduler *TaskScheduler) Leases() SchedulerState {
@@ -688,7 +804,8 @@ func applyTaskRecheckCadence(definition TaskDefinition, state *TaskRuntimeState,
 	}
 }
 
-func normalizeTaskOutcome(oldState TaskRuntimeState, state *TaskRuntimeState, now time.Time) {
+func normalizeTaskOutcome(oldState TaskRuntimeState, state *TaskRuntimeState, now time.Time,
+	retrySeed string) {
 	if state == nil {
 		return
 	}
@@ -709,7 +826,7 @@ func normalizeTaskOutcome(oldState TaskRuntimeState, state *TaskRuntimeState, no
 			state.NextEligibleAt = oldState.NextEligibleAt
 		}
 		if state.NextEligibleAt.IsZero() || !state.NextEligibleAt.After(now) {
-			state.NextEligibleAt = now.Add(defaultTaskRetryDelay(state.RetryCount))
+			state.NextEligibleAt = now.Add(defaultTaskRetryDelay(state.RetryCount, retrySeed))
 		}
 	}
 	if state.Status == TaskStatusDoneForPeriod && oldState.Status != TaskStatusDoneForPeriod {
@@ -728,7 +845,12 @@ func taskDependencySatisfied(status TaskStatus) bool {
 	return status == TaskStatusDoneForPeriod || status == TaskStatusNotApplicable
 }
 
-func defaultTaskRetryDelay(attempt int) time.Duration {
+func taskPanicFailureLatched(state TaskRuntimeState) bool {
+	return state.Status == TaskStatusFailedSafe &&
+		(state.TriggerReason == "reconcile_panic" || state.TriggerReason == "step_panic")
+}
+
+func defaultTaskRetryDelay(attempt int, seed string) time.Duration {
 	if attempt < 1 {
 		attempt = 1
 	}
@@ -738,6 +860,14 @@ func defaultTaskRetryDelay(attempt int) time.Duration {
 			return defaultTaskRetryCap
 		}
 		delay *= 2
+	}
+	if delay >= defaultTaskRetryCap {
+		return defaultTaskRetryCap
+	}
+	hash := fnv.New32a()
+	_, _ = fmt.Fprintf(hash, "%s:%d", strings.ToLower(seed), attempt)
+	if spread := delay / 4; spread > 0 {
+		delay += time.Duration(uint64(hash.Sum32()) % uint64(spread+1))
 	}
 	if delay > defaultTaskRetryCap {
 		return defaultTaskRetryCap

@@ -62,6 +62,7 @@ type Bot struct {
 	movementLease   TaskLease
 
 	lastStats               time.Time
+	lastSentPackets         uint64
 	lastMapID               int32
 	lastSubWorldID          int32
 	seenMapID               bool
@@ -459,6 +460,10 @@ func organizationDialogOwner(owner TaskID) bool {
 
 // Tick chạy một nhịp quyết định. Gọi định kỳ từ vòng lặp đọc packet.
 func (b *Bot) Tick(now time.Time) {
+	if b.lastStats.IsZero() {
+		b.lastStats = now
+		b.lastSentPackets = b.sentPackets()
+	}
 	if b.granter != nil && b.role != "" {
 		b.granter.MarkOnline(b.role, now)
 	}
@@ -483,6 +488,10 @@ func (b *Bot) Tick(now time.Time) {
 
 	if now.Sub(b.lastStats) >= time.Minute {
 		b.lastStats = now
+		stepsTotal, stepsTop := b.scheduler.TakeStepStats()
+		sentPackets := b.sentPackets()
+		packetsSent := sentPackets - b.lastSentPackets
+		b.lastSentPackets = sentPackets
 		legs, stuck, paths, failures, direct, regions := b.mover.Stats()
 		teleports, repaths, recalls, phase := b.follower.Stats()
 		equipped, equipRejected := b.equipper.Stats()
@@ -522,8 +531,19 @@ func (b *Bot) Tick(now time.Time) {
 			"repaths", repaths,
 			"teleports", teleports,
 			"recalls", recalls,
-			"regions_visited", regions)
+			"regions_visited", regions,
+			"steps_total", stepsTotal,
+			"steps_top", stepsTop,
+			"packets_sent", packetsSent)
 	}
+}
+
+func (b *Bot) sentPackets() uint64 {
+	counter, ok := b.send.(SendCounter)
+	if !ok {
+		return 0
+	}
+	return counter.SentPackets()
 }
 
 func (b *Bot) markSnapshotActivity(now time.Time) {

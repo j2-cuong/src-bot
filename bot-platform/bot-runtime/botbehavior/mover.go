@@ -16,6 +16,12 @@ type Sender interface {
 	Send(packet []byte) error
 }
 
+// SendCounter is an optional extension for senders that expose a cumulative
+// count of packets successfully handed to the socket.
+type SendCounter interface {
+	SentPackets() uint64
+}
+
 // Router cấp đường đi trên dữ liệu địa hình gốc của game.
 //
 // Tách thành interface để phần hành vi không dính vào chuyện dữ liệu nằm ở

@@ -56,6 +56,10 @@ type Organizer struct {
 	kinRosterRevision uint64
 	tongBaseRevision  uint64
 	lastStepError     error
+	pendingMemoAt     time.Time
+	pendingMemoOK     bool
+	pendingMemoReason string
+	pendingMemoValid  bool
 
 	// Keep organization packets in the session as well as the shared
 	// coordinator. snapshot() is rebuilt every Tick, so omitting these fields
@@ -169,6 +173,7 @@ func (o *Organizer) MembershipKnown() bool {
 func (o *Organizer) MarkLoginReady() {
 	if o != nil {
 		o.friendsKnown = true
+		o.invalidateTaskPendingMemo()
 	}
 }
 
@@ -197,9 +202,12 @@ func (o *Organizer) TaskPending(now time.Time) (bool, string) {
 	if !o.Active() {
 		return false, ""
 	}
+	if o.pendingMemoValid && o.pendingMemoAt.Equal(now) {
+		return o.pendingMemoOK, o.pendingMemoReason
+	}
 	o.refreshMembershipFromViews()
 	if len(o.pendingFriends) != 0 {
-		return true, "friend_reply"
+		return o.cacheTaskPending(now, true, "friend_reply")
 	}
 	pending, reason := o.coordinator.RoleTaskPending(o.role, now)
 	if pending {
@@ -211,7 +219,21 @@ func (o *Organizer) TaskPending(now time.Time) (bool, string) {
 			o.team.SetPurpose(TeamPurposeNone)
 		}
 	}
+	return o.cacheTaskPending(now, pending, reason)
+}
+
+func (o *Organizer) cacheTaskPending(now time.Time, pending bool, reason string) (bool, string) {
+	o.pendingMemoAt = now
+	o.pendingMemoOK = pending
+	o.pendingMemoReason = reason
+	o.pendingMemoValid = true
 	return pending, reason
+}
+
+func (o *Organizer) invalidateTaskPendingMemo() {
+	if o != nil {
+		o.pendingMemoValid = false
+	}
 }
 
 func (o *Organizer) Holding() bool {
@@ -244,6 +266,7 @@ func (o *Organizer) Close() {
 	o.registered = false
 	o.pendingPlan = nil
 	o.holding = false
+	o.invalidateTaskPendingMemo()
 }
 
 // Handle nạp các gói tộc/bang/script cho coordinator. Trả về true khi gói thuộc
@@ -252,6 +275,7 @@ func (o *Organizer) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	if o == nil || !o.registered {
 		return false
 	}
+	o.invalidateTaskPendingMemo()
 	switch packet.Protocol {
 	case gsfriend.ProtocolApplyS2C:
 		o.stateRevision++
@@ -649,6 +673,7 @@ func (o *Organizer) TickForTask(taskID TaskID, now time.Time) bool {
 	if !o.Active() {
 		return false
 	}
+	defer o.invalidateTaskPendingMemo()
 	o.lastStepError = nil
 	o.refreshMembershipFromViews()
 	if o.pendingPlan != nil && !o.pendingPlan.validFor(o, taskID) {

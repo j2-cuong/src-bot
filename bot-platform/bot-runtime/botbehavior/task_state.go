@@ -514,10 +514,17 @@ func cloneTaskDefinition(definition TaskDefinition) TaskDefinition {
 }
 
 func cloneTaskRuntimeState(state TaskRuntimeState) TaskRuntimeState {
+	// Definition-backed slices are immutable inside the scheduler. HeldLeases
+	// remains task-local because syncTaskLeases reuses its backing array.
+	state.HeldLeases = cloneLeaseKinds(state.HeldLeases)
+	return state
+}
+
+func cloneTaskRuntimeStateForBoundary(state TaskRuntimeState) TaskRuntimeState {
+	state = cloneTaskRuntimeState(state)
 	state.RequiredSnapshots = cloneSnapshotKinds(state.RequiredSnapshots)
 	state.Dependencies = cloneTaskIDs(state.Dependencies)
 	state.RequiredLeases = cloneLeaseKinds(state.RequiredLeases)
-	state.HeldLeases = cloneLeaseKinds(state.HeldLeases)
 	return state
 }
 
