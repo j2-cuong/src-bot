@@ -47,15 +47,22 @@ type Organizer struct {
 	lastCashRequest time.Time
 	cashRequestID   string
 	lastState       string
+	pendingFriends  []pendingFriendRequest
 
 	// Keep organization packets in the session as well as the shared
 	// coordinator. snapshot() is rebuilt every Tick, so omitting these fields
 	// would overwrite the coordinator's freshly observed Kin/Tong state with
 	// zero values before the FSM can act on it.
-	kinState  gskin.State
-	kinRoster *gskin.BaseInfo
-	tongBase  *gstong.BaseInfo
-	tongKins  *gstong.AllKinInfo
+	kinState    gskin.State
+	hasKinState bool
+	kinRoster   *gskin.BaseInfo
+	tongBase    *gstong.BaseInfo
+	tongKins    *gstong.AllKinInfo
+}
+
+type pendingFriendRequest struct {
+	name        string
+	playerIndex uint32
 }
 
 // NewOrganizer tạo phần tổ chức cho một phiên. coordinator có thể nil, khi đó
@@ -100,12 +107,37 @@ func (o *Organizer) Active() bool {
 	return o != nil && o.registered && o.config.EnableOrganization
 }
 
+// RitualActive is deliberately narrower than Active: it is true only while
+// the coordinator has frozen this role into a Kin/Tong founding party.
+func (o *Organizer) RitualActive() bool {
+	return o.Active() && o.coordinator.RoleInRitual(o.role)
+}
+
+// MembershipKnown prevents the login-time zero value from being mistaken for
+// an authoritative "no Kin" state. Bot orchestration waits for KINSTATE before
+// allowing the organization FSM to create or rebuild any party.
+func (o *Organizer) MembershipKnown() bool {
+	return !o.Active() || o.hasKinState
+}
+
 // State trả về tên trạng thái gần nhất coordinator báo về, dùng cho log định kỳ.
 func (o *Organizer) State() string {
 	if o == nil {
 		return ""
 	}
 	return o.lastState
+}
+
+// TaskPending keeps organization/login work ahead of item workflows even on
+// ticks where the coordinator is waiting for another synchronized role.
+func (o *Organizer) TaskPending(now time.Time) (bool, string) {
+	if !o.Active() {
+		return false, ""
+	}
+	if len(o.pendingFriends) != 0 {
+		return true, "friend_reply"
+	}
+	return o.coordinator.RoleTaskPending(o.role, now)
 }
 
 // Close gỡ phiên khỏi bộ điều phối.
@@ -156,11 +188,15 @@ func (o *Organizer) handleFriendRequest(payload []byte) {
 			"reason", "not_configured_peer")
 		return
 	}
-	if err := o.send.Send(gsfriend.BuildAccept(request.SourcePlayerIndex)); err != nil {
-		o.log.Error("ORG_FRIEND_REQUEST_ACCEPT_FAIL", "from", request.SourceName, "error", err)
-		return
+	for _, pending := range o.pendingFriends {
+		if pending.playerIndex == request.SourcePlayerIndex {
+			return
+		}
 	}
-	o.log.Event("ORG_FRIEND_REQUEST_ACCEPTED", "from", request.SourceName,
+	o.pendingFriends = append(o.pendingFriends, pendingFriendRequest{
+		name: request.SourceName, playerIndex: request.SourcePlayerIndex,
+	})
+	o.log.Event("ORG_FRIEND_REQUEST_QUEUED", "from", request.SourceName,
 		"source_player_index", request.SourcePlayerIndex)
 }
 
@@ -189,6 +225,7 @@ func (o *Organizer) handleKin(payload []byte, now time.Time) {
 			return
 		}
 		o.kinState = state
+		o.hasKinState = true
 		o.coordinator.ObserveKinState(o.role, state)
 		o.log.Event("ORG_KIN_SYNC",
 			"kin_id", uint32(state.KinID), "member_id", uint32(state.MemberID),
@@ -356,14 +393,17 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 	}
 }
 
-// Tick chạy một nhịp của phần tổ chức. Trả về true khi phần này đang GIỮ quyền
-// điều khiển di chuyển, để nơi gọi không bật bám theo hay đi lang thang đè lên.
+// Tick chạy một nhịp của phần tổ chức. Trả về true khi coordinator đã giao việc
+// để task ưu tiên thấp hơn không khởi động trong cùng nhịp.
 func (o *Organizer) Tick(now time.Time) bool {
 	if !o.Active() {
 		return false
 	}
 	plan := o.coordinator.Plan(o.role, o.snapshot(), now)
 	o.drainEvents()
+	if plan.Empty() && o.tickPendingFriendRequest() {
+		return true
+	}
 
 	if plan.State != "" && plan.State != o.lastState {
 		o.lastState = plan.State
@@ -389,14 +429,30 @@ func (o *Organizer) Tick(now time.Time) bool {
 
 	switch {
 	case plan.Travel:
-		return o.traveler.Tick(now)
+		o.traveler.Tick(now)
+		return true
 	case plan.Hold:
 		if o.mover.Busy() {
 			o.mover.Stop(now, "organization_hold")
 		}
 		return true
 	}
-	return false
+	return len(plan.Packets) > 0 || plan.CashTarget > 0
+}
+
+func (o *Organizer) tickPendingFriendRequest() bool {
+	if o == nil || len(o.pendingFriends) == 0 {
+		return false
+	}
+	pending := o.pendingFriends[0]
+	if err := o.send.Send(gsfriend.BuildAccept(pending.playerIndex)); err != nil {
+		o.log.Error("ORG_FRIEND_REQUEST_ACCEPT_FAIL", "from", pending.name, "error", err)
+		return true
+	}
+	o.pendingFriends = o.pendingFriends[1:]
+	o.log.Event("ORG_FRIEND_REQUEST_ACCEPTED", "from", pending.name,
+		"source_player_index", pending.playerIndex)
+	return true
 }
 
 // requestCash xin cấp bạc, có tiết chế để một lỗi không biến thành vòng lặp.
@@ -441,6 +497,7 @@ func (o *Organizer) snapshot() organization.Snapshot {
 		TeamID:        o.team.TeamID(),
 		TeamLeaderID:  gsscript.PlayerID(o.team.LeaderID()),
 		TeamMembers:   o.team.MemberNames(),
+		TeamKnown:     o.team.SnapshotKnown(),
 		Kin:           o.kinState,
 		KinRoster:     o.kinRoster,
 		TongBase:      o.tongBase,

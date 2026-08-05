@@ -5,6 +5,7 @@
 *.log
 *.log.*
 generated/
+docs/
 old_src/
 bot-platform/tools/loginprobe/loginprobe.credentials
 build/bot-platform/loginprobe.credentials

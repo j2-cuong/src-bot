@@ -9,6 +9,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/botlog"
 	"kiemthe/bot-platform/bot-runtime/gschar"
 	"kiemthe/bot-platform/bot-runtime/gsequip"
+	"kiemthe/bot-platform/bot-runtime/gsfaction"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gslifeskill"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -34,24 +35,84 @@ var soulStoneTemplate = gsitem.Template{Genre: 18, Detail: 1, Particular: 205, L
 
 // CraftCatalog is immutable after construction and shared by every bot session.
 type CraftCatalog struct {
-	recipes   map[uint16]CraftRecipe
-	producers map[gsitem.Template][]CraftRecipe
-	shopItems map[gsitem.Template]CraftShopItem
+	recipes                   map[uint16]CraftRecipe
+	producers                 map[gsitem.Template][]CraftRecipe
+	shopItems                 map[gsitem.Template]CraftShopItem
+	craftedProducts           map[craftProductKey]struct{}
+	orangeFourPercentProducts map[craftProductKey]struct{}
+}
+
+type craftProductKey struct {
+	Template gsitem.Template
+	Series   uint8
 }
 
 func NewCraftCatalog(recipes []CraftRecipe) *CraftCatalog {
 	catalog := &CraftCatalog{
-		recipes:   make(map[uint16]CraftRecipe, len(recipes)),
-		producers: make(map[gsitem.Template][]CraftRecipe),
-		shopItems: make(map[gsitem.Template]CraftShopItem),
+		recipes:                   make(map[uint16]CraftRecipe, len(recipes)),
+		producers:                 make(map[gsitem.Template][]CraftRecipe),
+		shopItems:                 make(map[gsitem.Template]CraftShopItem),
+		craftedProducts:           make(map[craftProductKey]struct{}),
+		orangeFourPercentProducts: make(map[craftProductKey]struct{}),
 	}
 	for _, recipe := range recipes {
+		recipe = normalizeCraftRecipeProducts(recipe)
 		if recipe.ID != 0 {
 			catalog.recipes[recipe.ID] = recipe
 			catalog.producers[recipe.Product] = append(catalog.producers[recipe.Product], recipe)
+			for _, product := range recipeProducts(recipe) {
+				if !gsitem.IsEquipGenre(product.Template.Genre) {
+					continue
+				}
+				key := craftProductKey{Template: product.Template, Series: product.Series}
+				catalog.craftedProducts[key] = struct{}{}
+				if product.Rate == 4 {
+					catalog.orangeFourPercentProducts[key] = struct{}{}
+				}
+			}
 		}
 	}
 	return catalog
+}
+
+// GameServer ưu tiên hệ gốc của template trang bị thay cho ProduceNSeries khi
+// tạo vật phẩm. Chuẩn hóa catalog giống server để chọn công thức và đối chiếu
+// inventory không sai với các dòng recipe có Series lệch dữ liệu.
+func normalizeCraftRecipeProducts(recipe CraftRecipe) CraftRecipe {
+	products := recipeProducts(recipe)
+	normalized := make([]CraftProduct, len(products))
+	for index, product := range products {
+		if gsitem.IsEquipGenre(product.Template.Genre) {
+			if requirement, known := gsequip.Lookup(product.Template.Genre, product.Template.Detail,
+				product.Template.Particular, product.Template.Level); known && requirement.BaseSeries != 0 {
+				product.Series = requirement.BaseSeries
+			}
+		}
+		normalized[index] = product
+	}
+	if len(normalized) > 0 {
+		recipe.Products = normalized
+		recipe.Product = normalized[0].Template
+		recipe.ProductBound = normalized[0].Bound
+		recipe.Series = normalized[0].Series
+	}
+	return recipe
+}
+
+func (c *CraftCatalog) IsCraftProduct(template gsitem.Template, series uint8) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := c.craftedProducts[craftProductKey{Template: template, Series: series}]
+	return ok
+}
+
+func (c *CraftCatalog) IsOrangeFourPercentProduct(template gsitem.Template, series uint8) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := c.orangeFourPercentProducts[craftProductKey{Template: template, Series: series}]
+	return ok
 }
 
 // CraftShopItem is one exact goods-table entry and its zero-based position in
@@ -75,6 +136,16 @@ type CraftMaterial struct {
 	RequireUnbound bool
 }
 
+// CraftProduct is one weighted ProduceN branch of an F8 recipe.
+type CraftProduct struct {
+	Template gsitem.Template
+	Lucky    uint8
+	Series   uint8
+	Bind     uint8
+	Bound    bool
+	Rate     uint8
+}
+
 // CraftRecipe is the runtime subset of setting/lifeskill/recipe.txt and the
 // corresponding item settings needed to make a safe decision.
 type CraftRecipe struct {
@@ -85,9 +156,11 @@ type CraftRecipe struct {
 	MakeCost           uint32
 	Product            gsitem.Template
 	ProductBound       bool
+	Products           []CraftProduct
 	RequiredLevel      uint8
 	Faction            uint8
 	Series             uint8
+	WeaponCategory     uint8
 	Materials          []CraftMaterial
 	SoulStoneCount     int
 }
@@ -103,6 +176,7 @@ type craftGoal struct {
 	kind      craftGoalKind
 	recipeID  uint16
 	remaining int
+	attempts  int
 }
 
 type craftWait uint8
@@ -175,6 +249,8 @@ type CraftController struct {
 	waitFinal      bool
 	waitMaterial   CraftMaterial
 	waitItemTarget int
+	waitProducts   []CraftProduct
+	waitBaselines  []int
 	waitRequestID  string
 	waitConfirmed  time.Time
 	waitPollAt     time.Time
@@ -184,10 +260,19 @@ type CraftController struct {
 
 	blockedReason string
 	blockedAt     time.Time
+	nextActionAt  time.Time
+	actionRetry   time.Duration
 
 	autoEquipmentCount int
 	autoShellCount     int
 	autoShellRecipeID  uint16
+}
+
+type craftReadiness struct {
+	ready      bool
+	needsDaily bool
+	reason     string
+	recipe     CraftRecipe
 }
 
 func NewCraftController(log *botlog.Logger, send Sender, character *gschar.Tracker,
@@ -212,7 +297,16 @@ func NewCraftController(log *botlog.Logger, send Sender, character *gschar.Track
 		recipes:      recipes,
 		skillLevels:  make(map[int]int),
 		knownRecipes: make(map[uint16]bool),
+		actionRetry:  craftActionRetryDelay(role),
 	}
+}
+
+func craftActionRetryDelay(role string) time.Duration {
+	var spread uint32
+	for index := range role {
+		spread = spread*33 + uint32(role[index])
+	}
+	return 200*time.Millisecond + time.Duration(spread%800)*time.Millisecond
 }
 
 // QueueEquipment selects the strongest known recipe compatible with the
@@ -293,8 +387,82 @@ func (c *CraftController) Active() bool {
 	return c != nil && c.busy() && c.waiting != craftWaitBackoff
 }
 
+// InFlight remains true only while an already-issued craft-side request must
+// be reconciled. It lets the bot finish a transaction if the map changes,
+// without starting the next recipe outside a city or newbie village.
+func (c *CraftController) InFlight() bool {
+	return c != nil && c.waiting != craftWaitNone && c.waiting != craftWaitBackoff
+}
+
 func (c *CraftController) busy() bool {
 	return c != nil && (c.goal != nil || c.autoEquipmentCount > 0 || c.autoShellCount > 0)
+}
+
+func (c *CraftController) Busy() bool { return c.busy() }
+
+func (c *CraftController) equipmentReadiness(dailyBonus uint32) craftReadiness {
+	if c == nil || c.character == nil || c.inventory == nil || len(c.recipes) == 0 {
+		return craftReadiness{reason: "craft_unavailable"}
+	}
+	state := c.character.State()
+	if !state.HasLevel || state.Faction == 0 || state.Route == 0 {
+		return craftReadiness{reason: "character_requirements_unknown"}
+	}
+	if !state.HasGatherPoint || !state.HasMakePoint {
+		return craftReadiness{reason: "life_points_unknown"}
+	}
+	recipe, ok := c.bestEquipmentRecipe(state)
+	if !ok {
+		return craftReadiness{reason: "no_matching_equipment_recipe"}
+	}
+	if !c.knownRecipes[recipe.ID] {
+		return craftReadiness{reason: "recipe_not_known", recipe: recipe}
+	}
+	if recipe.RequiredSkillLevel > 0 && c.skillLevels[recipe.SkillID] < recipe.RequiredSkillLevel &&
+		c.operations == nil {
+		return craftReadiness{reason: "life_skill_admin_unavailable", recipe: recipe}
+	}
+	if _, _, err := c.nextMaterialAction(recipe); err != nil {
+		return craftReadiness{reason: err.Error(), recipe: recipe}
+	}
+	if state.GatherPoint >= recipe.GatherCost && state.MakePoint >= recipe.MakeCost {
+		return craftReadiness{ready: true, recipe: recipe}
+	}
+	projectedGather := uint64(state.GatherPoint) + uint64(dailyBonus)
+	projectedMake := uint64(state.MakePoint) + uint64(dailyBonus)
+	if dailyBonus > 0 && projectedGather >= uint64(recipe.GatherCost) &&
+		projectedMake >= uint64(recipe.MakeCost) {
+		return craftReadiness{needsDaily: true, reason: "daily_resource_required", recipe: recipe}
+	}
+	return craftReadiness{reason: "life_points_insufficient", recipe: recipe}
+}
+
+func (c *CraftController) shellReadiness(recipeID uint16) craftReadiness {
+	if c == nil || c.character == nil || c.inventory == nil {
+		return craftReadiness{reason: "craft_unavailable"}
+	}
+	recipe, ok := c.recipes[recipeID]
+	if !ok || !isSoulStoneShellRecipe(recipeID) {
+		return craftReadiness{reason: "shell_recipe_data_missing"}
+	}
+	state := c.character.State()
+	if !state.HasGatherPoint || !state.HasMakePoint {
+		return craftReadiness{reason: "life_points_unknown", recipe: recipe}
+	}
+	if !c.knownRecipes[recipe.ID] {
+		return craftReadiness{reason: "recipe_not_known", recipe: recipe}
+	}
+	if recipe.RequiredSkillLevel > 0 && c.skillLevels[recipe.SkillID] < recipe.RequiredSkillLevel &&
+		c.operations == nil {
+		return craftReadiness{reason: "life_skill_admin_unavailable", recipe: recipe}
+	}
+	if reason, available := c.materialsAvailable(recipe); !available {
+		return craftReadiness{reason: reason, recipe: recipe}
+	}
+	if state.GatherPoint < recipe.GatherCost || state.MakePoint < recipe.MakeCost {
+		return craftReadiness{reason: "life_points_insufficient", recipe: recipe}
+	}
+	return craftReadiness{ready: true, recipe: recipe}
 }
 
 // Handle records life-skill state and consumes the product result belonging to
@@ -342,9 +510,9 @@ func (c *CraftController) Handle(packet gsprotocol.Packet, now time.Time) bool {
 			c.waitSince = now
 			c.waitLogged = false
 			c.event("CRAFT_RESULT_OK", "recipe", event.RecipeID,
-				"target", c.waitItemTarget, "material_step", !c.waitFinal)
-			if countCraftMaterial(c.inventory.Snapshot(), c.waitMaterial) >= c.waitItemTarget {
-				c.completeRecipe(false)
+				"outputs", len(c.waitProducts), "material_step", !c.waitFinal)
+			if product, ready := c.completedRecipeProduct(c.inventory.Snapshot()); ready {
+				c.completeRecipe(product, false)
 			}
 		} else {
 			c.event("CRAFT_REJECTED", "recipe", event.RecipeID, "result", event.Result)
@@ -366,6 +534,9 @@ func (c *CraftController) Tick(now time.Time) bool {
 		if !c.queueNextAutomatic() {
 			return false
 		}
+	}
+	if !c.nextActionAt.IsZero() && now.Before(c.nextActionAt) {
+		return false
 	}
 	if !c.acquire(now) {
 		return false
@@ -408,7 +579,7 @@ func (c *CraftController) ensureRecipeReady(recipe CraftRecipe, now time.Time) b
 				c.block(now, "life_skill_admin_unavailable")
 				return false
 			}
-			if !allowItemAction(c.limiter, now) {
+			if !c.allowAction(now) {
 				return false
 			}
 			requestID, err := c.operations.RequestLifeSkillRecipe(c.role, recipe.ID, now)
@@ -438,6 +609,10 @@ func (c *CraftController) ensureRecipeReady(recipe CraftRecipe, now time.Time) b
 		return false
 	}
 	if state.GatherPoint < recipe.GatherCost || state.MakePoint < recipe.MakeCost {
+		if c.goal != nil && c.goal.attempts > 0 {
+			c.abort("life_points_exhausted")
+			return false
+		}
 		c.block(now, "life_points_insufficient")
 		return false
 	}
@@ -445,16 +620,20 @@ func (c *CraftController) ensureRecipeReady(recipe CraftRecipe, now time.Time) b
 }
 
 func (c *CraftController) executeRecipe(recipe CraftRecipe, final bool, now time.Time) {
-	material := productMaterial(recipe)
-	baseline := countCraftMaterial(c.inventory.Snapshot(), material)
-	if baseline < 0 {
-		c.block(now, "craft_product_sync_incomplete")
+	if !c.allowAction(now) {
 		return
 	}
-	if !allowItemAction(c.limiter, now) {
-		return
+	products := recipeProducts(recipe)
+	baselines := make([]int, len(products))
+	snapshot := c.inventory.Snapshot()
+	for index, product := range products {
+		baseline := countCraftMaterial(snapshot, craftProductMaterial(product))
+		if baseline < 0 {
+			c.block(now, "craft_product_sync_incomplete")
+			return
+		}
+		baselines[index] = baseline
 	}
-	target := baseline + 1
 	if err := c.send.Send(gslifeskill.BuildDoRecipe(recipe.ID)); err != nil {
 		c.error("CRAFT_SEND_FAIL", err, "recipe", recipe.ID)
 		c.abort("recipe_send_failed")
@@ -464,10 +643,14 @@ func (c *CraftController) executeRecipe(recipe CraftRecipe, final bool, now time
 	c.waitSince = now
 	c.waitRecipeID = recipe.ID
 	c.waitFinal = final
-	c.waitMaterial = material
-	c.waitItemTarget = target
+	c.waitProducts = append(c.waitProducts[:0], products...)
+	c.waitBaselines = append(c.waitBaselines[:0], baselines...)
+	expectedRate := 0
+	if final && c.goal != nil && c.goal.kind == craftGoalEquipment {
+		expectedRate = 4
+	}
 	c.event("CRAFT_SENT", "recipe", recipe.ID, "remaining", c.goal.remaining,
-		"material_step", !final)
+		"material_step", !final, "equip_required_rate", expectedRate)
 }
 
 func (c *CraftController) queueNextAutomatic() bool {
@@ -502,18 +685,45 @@ func (c *CraftController) selectRecipe(now time.Time) bool {
 		return true
 	}
 	state := c.character.State()
-	if !state.HasLevel || state.Faction == 0 {
+	if !state.HasLevel || state.Faction == 0 || state.Route == 0 {
 		c.block(now, "character_requirements_unknown")
 		return false
+	}
+	selected, found := c.bestEquipmentRecipe(state)
+	if !found {
+		c.block(now, "no_matching_equipment_recipe")
+		return false
+	}
+	c.selected = selected
+	c.hasSelected = true
+	c.event("CRAFT_PLANNED", "recipe", c.selected.ID, "required_level", c.selected.RequiredLevel,
+		"faction", c.selected.Faction, "route", state.Route, "series", c.selected.Series,
+		"detail", c.selected.Product.Detail, "particular", c.selected.Product.Particular,
+		"weapon_category", c.selected.WeaponCategory, "quality_rate", 4)
+	return true
+}
+
+func (c *CraftController) bestEquipmentRecipe(state gschar.State) (CraftRecipe, bool) {
+	factionInfo, ok := gsfaction.Get(state.Faction)
+	if !ok {
+		return CraftRecipe{}, false
+	}
+	routeInfo, ok := factionInfo.Route(state.Route)
+	if !ok || routeInfo.WeaponCategory == 0 {
+		return CraftRecipe{}, false
 	}
 	who := characterFor(state)
 	var selected CraftRecipe
 	found := false
 	for _, recipe := range c.recipes {
-		if !gsitem.IsEquipGenre(recipe.Product.Genre) {
+		orangeProduct, hasOrangeFourPercent := orangeFourPercentEquipmentProduct(recipe)
+		if !hasOrangeFourPercent {
 			continue
 		}
-		level, faction, series, ok := craftRequirement(recipe, who)
+		recipe.Product = orangeProduct.Template
+		recipe.ProductBound = orangeProduct.Bound
+		recipe.Series = orangeProduct.Series
+		level, faction, series, category, ok := craftRequirement(recipe, who)
 		if !ok || level == 0 || level > state.Level || series == 0 || series != who.Series {
 			continue
 		}
@@ -523,20 +733,16 @@ func (c *CraftController) selectRecipe(now time.Time) bool {
 		recipe.RequiredLevel = level
 		recipe.Faction = faction
 		recipe.Series = series
+		recipe.WeaponCategory = category
+		if gsitem.IsWeaponDetail(recipe.Product.Detail) && category != routeInfo.WeaponCategory {
+			continue
+		}
 		if !found || strongerCraftRecipe(recipe, selected) {
 			selected = recipe
 			found = true
 		}
 	}
-	if !found {
-		c.block(now, "no_matching_equipment_recipe")
-		return false
-	}
-	c.selected = selected
-	c.hasSelected = true
-	c.event("CRAFT_PLANNED", "recipe", c.selected.ID, "required_level", c.selected.RequiredLevel,
-		"faction", c.selected.Faction, "series", c.selected.Series)
-	return true
+	return selected, found
 }
 
 func strongerCraftRecipe(candidate, current CraftRecipe) bool {
@@ -549,13 +755,17 @@ func strongerCraftRecipe(candidate, current CraftRecipe) bool {
 	return candidate.ID < current.ID
 }
 
-func craftRequirement(recipe CraftRecipe, who gsequip.Character) (level, faction, series uint8, ok bool) {
+func craftRequirement(recipe CraftRecipe, who gsequip.Character) (level, faction, series, category uint8, ok bool) {
 	level, faction, series = recipe.RequiredLevel, recipe.Faction, recipe.Series
 	requirement, known := gsequip.Lookup(recipe.Product.Genre, recipe.Product.Detail,
 		recipe.Product.Particular, recipe.Product.Level)
+	if gsitem.IsWeaponDetail(recipe.Product.Detail) &&
+		(!known || requirement.WeaponCategory == 0 || who.WeaponCategory == 0) {
+		return 0, 0, 0, 0, false
+	}
 	if known {
 		if !requirement.Allows(who) {
-			return 0, 0, 0, false
+			return 0, 0, 0, 0, false
 		}
 		if level == 0 {
 			level = requirement.Level
@@ -566,8 +776,9 @@ func craftRequirement(recipe CraftRecipe, who gsequip.Character) (level, faction
 		if series == 0 {
 			series = requirement.Series
 		}
+		category = requirement.WeaponCategory
 	}
-	return level, faction, series, true
+	return level, faction, series, category, true
 }
 
 func (c *CraftController) nextMaterialAction(recipe CraftRecipe) (craftAction, bool, error) {
@@ -685,13 +896,34 @@ func recipeProducesMaterial(recipe CraftRecipe, material CraftMaterial) bool {
 	return true
 }
 
-func productMaterial(recipe CraftRecipe) CraftMaterial {
+func recipeProducts(recipe CraftRecipe) []CraftProduct {
+	if len(recipe.Products) > 0 {
+		return recipe.Products
+	}
+	return []CraftProduct{{
+		Template: recipe.Product,
+		Series:   recipe.Series,
+		Bound:    recipe.ProductBound,
+		Rate:     100,
+	}}
+}
+
+func orangeFourPercentEquipmentProduct(recipe CraftRecipe) (CraftProduct, bool) {
+	for _, product := range recipeProducts(recipe) {
+		if product.Rate == 4 && gsitem.IsEquipGenre(product.Template.Genre) {
+			return product, true
+		}
+	}
+	return CraftProduct{}, false
+}
+
+func craftProductMaterial(product CraftProduct) CraftMaterial {
 	return CraftMaterial{
-		Template:       recipe.Product,
-		Series:         recipe.Series,
+		Template:       product.Template,
+		Series:         product.Series,
 		Count:          1,
-		RequireBound:   recipe.ProductBound,
-		RequireUnbound: !recipe.ProductBound,
+		RequireBound:   product.Bind == 1,
+		RequireUnbound: product.Bind == 2,
 	}
 }
 
@@ -727,7 +959,7 @@ func (c *CraftController) executeMaterialBuy(action craftAction, now time.Time) 
 		return
 	}
 	if packet != nil {
-		if !allowItemAction(c.limiter, now) {
+		if !c.allowAction(now) {
 			return
 		}
 		if err := c.send.Send(packet); err != nil {
@@ -759,7 +991,7 @@ func (c *CraftController) executeMaterialBuy(action craftAction, now time.Time) 
 			c.block(now, "craft_cash_admin_unavailable")
 			return
 		}
-		if !allowItemAction(c.limiter, now) {
+		if !c.allowAction(now) {
 			return
 		}
 		requestID, err := c.operations.RequestCraftGoodsCash(c.role,
@@ -791,7 +1023,7 @@ func (c *CraftController) executeMaterialBuy(action craftAction, now time.Time) 
 		c.block(now, "craft_material_sync_incomplete")
 		return
 	}
-	if !allowItemAction(c.limiter, now) {
+	if !c.allowAction(now) {
 		return
 	}
 	if err := c.send.Send(packet); err != nil {
@@ -890,13 +1122,12 @@ func (c *CraftController) reconcileWait(now time.Time) bool {
 	case craftWaitCash:
 		return c.reconcileAdminReceipt(now)
 	case craftWaitResult:
-		if countCraftMaterial(c.inventory.Snapshot(), c.waitMaterial) >= c.waitItemTarget {
-			c.completeRecipe(true)
+		if product, ready := c.completedRecipeProduct(c.inventory.Snapshot()); ready {
+			c.completeRecipe(product, true)
 			return false
 		}
 		if now.Sub(c.waitSince) >= craftResultTimeout {
-			c.event("CRAFT_RESULT_TIMEOUT", "recipe", c.waitRecipeID,
-				"target", c.waitItemTarget)
+			c.event("CRAFT_RESULT_TIMEOUT", "recipe", c.waitRecipeID)
 			c.abort("recipe_result_timeout")
 			return false
 		}
@@ -912,13 +1143,12 @@ func (c *CraftController) reconcileWait(now time.Time) bool {
 			return false
 		}
 	case craftWaitInventory:
-		if countCraftMaterial(c.inventory.Snapshot(), c.waitMaterial) >= c.waitItemTarget {
-			c.completeRecipe(false)
+		if product, ready := c.completedRecipeProduct(c.inventory.Snapshot()); ready {
+			c.completeRecipe(product, false)
 			return false
 		}
 		if now.Sub(c.waitSince) >= craftInventoryTimeout {
-			c.event("CRAFT_INVENTORY_TIMEOUT", "recipe", c.waitRecipeID,
-				"target", c.waitItemTarget)
+			c.event("CRAFT_INVENTORY_TIMEOUT", "recipe", c.waitRecipeID)
 			c.abort("crafted_item_sync_timeout")
 			return false
 		}
@@ -1023,7 +1253,7 @@ func (c *CraftController) reconcileShopWait(now time.Time) bool {
 	if packet == nil || !c.acquire(now) {
 		return false
 	}
-	if !allowItemAction(c.limiter, now) {
+	if !c.allowAction(now) {
 		return false
 	}
 	if err := c.send.Send(packet); err != nil {
@@ -1035,25 +1265,50 @@ func (c *CraftController) reconcileShopWait(now time.Time) bool {
 	return true
 }
 
-func (c *CraftController) completeRecipe(inferred bool) {
+func (c *CraftController) completedRecipeProduct(snapshot []gsitem.Item) (CraftProduct, bool) {
+	if len(c.waitProducts) == 0 || len(c.waitProducts) != len(c.waitBaselines) {
+		return CraftProduct{}, false
+	}
+	for index, product := range c.waitProducts {
+		count := countCraftMaterial(snapshot, craftProductMaterial(product))
+		if count >= 0 && count > c.waitBaselines[index] {
+			return product, true
+		}
+	}
+	return CraftProduct{}, false
+}
+
+func (c *CraftController) completeRecipe(product CraftProduct, inferred bool) {
 	recipeID := c.waitRecipeID
 	final := c.waitFinal
-	target := c.waitItemTarget
 	c.clearWait()
 	if final {
 		if c.goal == nil || c.goal.remaining <= 0 {
 			c.abort("craft_goal_state_invalid")
 			return
 		}
+		c.goal.attempts++
+		if c.goal.kind == craftGoalEquipment && product.Rate != 4 {
+			c.event("CRAFT_QUALITY_SKIPPED", "recipe", recipeID,
+				"quality_rate", product.Rate, "genre", product.Template.Genre,
+				"detail", product.Template.Detail, "particular", product.Template.Particular,
+				"level", product.Template.Level, "remaining", c.goal.remaining,
+				"inventory_inferred", inferred)
+			return
+		}
 		c.goal.remaining--
-		c.event("CRAFT_OK", "recipe", recipeID, "remaining", c.goal.remaining,
-			"inventory_inferred", inferred)
+		c.event("CRAFT_OK", "recipe", recipeID, "quality_rate", product.Rate,
+			"genre", product.Template.Genre, "detail", product.Template.Detail,
+			"particular", product.Template.Particular, "level", product.Template.Level,
+			"remaining", c.goal.remaining, "inventory_inferred", inferred)
 		if c.goal.remaining <= 0 {
 			c.finish()
 		}
 		return
 	}
-	c.event("CRAFT_MATERIAL_OK", "recipe", recipeID, "target", target,
+	c.event("CRAFT_MATERIAL_OK", "recipe", recipeID, "quality_rate", product.Rate,
+		"genre", product.Template.Genre, "detail", product.Template.Detail,
+		"particular", product.Template.Particular, "level", product.Template.Level,
 		"inventory_inferred", inferred)
 }
 
@@ -1067,11 +1322,29 @@ func (c *CraftController) clearWait() {
 	c.waitFinal = false
 	c.waitMaterial = CraftMaterial{}
 	c.waitItemTarget = 0
+	c.waitProducts = c.waitProducts[:0]
+	c.waitBaselines = c.waitBaselines[:0]
 	c.waitRequestID = ""
 	c.waitConfirmed = time.Time{}
 	c.waitPollAt = time.Time{}
 	c.waitShopID = 0
 	c.waitLogged = false
+}
+
+func (c *CraftController) allowAction(now time.Time) bool {
+	if !c.nextActionAt.IsZero() && now.Before(c.nextActionAt) {
+		return false
+	}
+	if allowItemAction(c.limiter, now) {
+		c.nextActionAt = time.Time{}
+		return true
+	}
+	delay := c.actionRetry
+	if delay <= 0 {
+		delay = 500 * time.Millisecond
+	}
+	c.nextActionAt = now.Add(delay)
+	return false
 }
 
 func (c *CraftController) acquire(now time.Time) bool {

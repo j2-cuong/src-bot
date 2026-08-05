@@ -7,7 +7,11 @@ import (
 	"kiemthe/bot-platform/bot-runtime/botlog"
 	"kiemthe/bot-platform/bot-runtime/gschar"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
+	"kiemthe/bot-platform/bot-runtime/gskin"
+	"kiemthe/bot-platform/bot-runtime/gslifeskill"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+	"kiemthe/bot-platform/bot-runtime/gsteam"
+	"kiemthe/bot-platform/bot-runtime/gstong"
 	"kiemthe/bot-platform/bot-runtime/gsworld"
 	"kiemthe/bot-platform/bot-runtime/organization"
 )
@@ -39,6 +43,7 @@ type Bot struct {
 	repairer  *RepairController
 	forge     *ForgeController
 	arbiter   *ItemOperationArbiter
+	items     *itemWorkflowScheduler
 	random    *rand.Rand
 
 	role       string
@@ -46,19 +51,22 @@ type Bot struct {
 	operations AdminOperations
 	limiter    *OperationLimiter
 
-	lastStats      time.Time
-	lastMapID      int32
-	lastSubWorldID int32
-	seenMapID      bool
-	lastDialog     time.Time
-	npcRequests    map[uint32]time.Time
-	itemStationary bool
+	lastStats               time.Time
+	lastMapID               int32
+	lastSubWorldID          int32
+	seenMapID               bool
+	lastDialog              time.Time
+	npcRequests             map[uint32]time.Time
+	itemStationary          bool
+	teamSnapshotRequestedAt time.Time
 }
 
 const (
 	protocolRequestNpc     uint8 = 73
 	protocolNpcRequestFail uint8 = 138
+	protocolPlayerLoginEnd uint8 = 165
 	npcRequestRetry              = 5 * time.Second
+	teamSnapshotRetry            = 5 * time.Second
 	maxNpcRequestsInFlight       = 20
 )
 
@@ -117,25 +125,15 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 		equipper:    NewControlledEquipper(config, log, send, character, inventory, arbiter, limiter),
 		traveler:    traveler,
 		arbiter:     arbiter,
+		items:       newItemWorkflowScheduler(config.ItemWorkflowInterval, config.LoginSnapshotSettle),
 		random:      random,
 		npcRequests: make(map[uint32]time.Time),
 	}
+	bot.equipper.SetCraftCatalog(craftCatalog)
 	if config.EnableCraft || config.EnableShellCraft {
 		shopTrigger := NewNPCShopTrigger(log, world, mover, config.MaterialVendorSpots)
 		bot.crafter = NewCraftController(log, send, character, inventory, operations, role,
 			craftCatalog, arbiter, limiter, shopTrigger)
-		equipmentCount := 0
-		shellCount := 0
-		if config.EnableCraft {
-			equipmentCount = config.CraftCount
-		}
-		if config.EnableShellCraft {
-			shellCount = config.ShellCraftCount
-		}
-		if err := bot.crafter.QueueAutomatic(equipmentCount, config.ShellCraftRecipeID, shellCount); err != nil {
-			log.Error("CRAFT_QUEUE_ERROR", "error", err)
-			bot.crafter = nil
-		}
 	}
 	if config.EnableShellTrade {
 		bot.trader = NewShellTradeController(log, send, world, team, inventory, arbiter, limiter)
@@ -155,11 +153,17 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 			ActionTimeout:         config.AdminRequestWait,
 			RetryDelay:            config.AdminRequestCooldown,
 		}, log, send, character, inventory, operations, arbiter, limiter)
+		bot.forge.SetCraftCatalog(craftCatalog)
 	}
 	if config.EnableOrganization && organization.Coordinator != nil {
 		bot.organizer = NewOrganizer(config, log, send, world, character, team, mover, traveler,
 			organization.Coordinator, organization.Cash, role, organization.Generation)
 	}
+	// Team replies share the outbound action lane: onboarding and a committed
+	// item transaction must finish before normal PT mutations can be sent.
+	team.SetWorkflowGate(func() bool {
+		return !bot.onboarder.Active() && !bot.itemWorkflowClaimsLane()
+	})
 	return bot
 }
 
@@ -183,7 +187,16 @@ type OrganizationHooks struct {
 // và 78 với gsworld, nên dừng ở thành phần đầu tiên nhận packet sẽ làm hỏng
 // theo dõi vị trí.
 func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
+	if packet.Protocol == protocolPlayerLoginEnd {
+		b.items.markLoginReady(now)
+	} else if isTaskSnapshotProtocol(packet.Protocol) {
+		b.items.markSnapshotActivity(now)
+	}
+	characterBefore := b.character.State()
 	b.character.Apply(packet)
+	if characterTaskKnowledgeAdvanced(characterBefore, b.character.State()) {
+		b.items.replan(now)
+	}
 	b.handleNpcDiscovery(packet, now)
 
 	if b.world.Apply(packet) {
@@ -199,10 +212,18 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 		b.equipper.OnInventoryChanged(now)
 		return
 	}
+	teamKnownBefore := b.team.SnapshotKnown()
 	if b.team.Handle(packet, now) {
+		if !teamKnownBefore && b.team.SnapshotKnown() {
+			b.items.replan(now)
+		}
 		return
 	}
+	organizationKnownBefore := b.organizer.MembershipKnown()
 	if b.organizer.Handle(packet, now) {
+		if !organizationKnownBefore && b.organizer.MembershipKnown() {
+			b.items.replan(now)
+		}
 		return
 	}
 	if b.mover.Handle(packet.Protocol, packet.Payload) {
@@ -229,6 +250,27 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 	if packet.Protocol == gsitem.ProtocolUseResult {
 		b.log.Debug("USE_ITEM_RESULT", "bytes", len(packet.Payload))
 	}
+}
+
+func isTaskSnapshotProtocol(protocol uint8) bool {
+	switch protocol {
+	case gschar.ProtocolCurPlayer, gschar.ProtocolFactionData, gschar.ProtocolSyncNpc,
+		gschar.ProtocolSyncMoney, gschar.ProtocolSyncGatherPoint, gschar.ProtocolSyncMakePoint,
+		gschar.ProtocolSyncGatherPointEx, gschar.ProtocolSyncMakePointEx,
+		gsitem.ProtocolSyncItem, gsitem.ProtocolRemoveItem, gsitem.ProtocolItemCountSync,
+		gslifeskill.ProtocolExtend, gsteam.ProtocolS2C, gskin.ProtocolS2C, gstong.ProtocolS2C:
+		return true
+	default:
+		return false
+	}
+}
+
+func characterTaskKnowledgeAdvanced(before, after gschar.State) bool {
+	return !before.HasCurPlayer && after.HasCurPlayer ||
+		!before.HasLevel && after.HasLevel ||
+		!before.HasCash && after.HasCash ||
+		!before.HasGatherPoint && after.HasGatherPoint ||
+		!before.HasMakePoint && after.HasMakePoint
 }
 
 func (b *Bot) handleItemPacket(packet gsprotocol.Packet, now time.Time) bool {
@@ -322,6 +364,10 @@ func (b *Bot) onWorldSync(now time.Time) {
 		"map_id", mapID,
 		"sub_world", subWorldID,
 		"map", b.world.MapName())
+	b.log.Event("ITEM_WORKFLOW_ZONE",
+		"map_id", mapID,
+		"map", b.world.MapName(),
+		"safe", b.itemWorkflowSafeMap())
 	b.mover.Reset(now, "map_changed")
 	b.follower.OnMapChanged(now)
 	b.organizer.OnMapChanged(now)
@@ -373,6 +419,10 @@ func (b *Bot) Tick(now time.Time) {
 		watchdogThreshold = 90 * time.Second
 	}
 	b.arbiter.WarnIfOverdue(b.log, now, watchdogThreshold)
+	b.ensureTeamSnapshot(now)
+	if b.items.shouldLogSnapshot(now) {
+		b.logLoginTaskSnapshot(now)
+	}
 
 	b.team.Tick(now)
 	// Khởi tạo nhân vật chạy trước và giành quyền tuyệt đối: hộp thoại script
@@ -383,29 +433,30 @@ func (b *Bot) Tick(now time.Time) {
 		b.mover.Tick(now)
 		return
 	}
-	// Nghi thức lập tộc/bang đứng trên bám theo và đi lang thang. Chỉ NGƯỜI CHỦ
-	// TRÌ mới bị giữ quyền di chuyển ở đây; những người tham gia còn lại vẫn đi
-	// qua Follower để dùng Càn Khôn Phù bám theo đội trưởng như thường lệ.
-	if b.organizer.Tick(now) {
+	// A committed item/admin request must be reconciled even if the character
+	// was moved after it started.
+	if b.tickActiveItemWorkflow(now) || b.tickUnplannedItemFlight(now) {
 		b.mover.Tick(now)
 		return
 	}
-	// Khi đang tham gia nghi thức nhưng không phải người chủ trì, vẫn cho
-	// Follower đưa nhân vật tới đội trưởng; tạm hoãn mọi workflow vật phẩm để
-	// không tranh trạng thái với bước giải tán/lập lại PT của Tộc/Bang.
-	organizationActive := b.organizer.Active()
-	if !organizationActive {
-		if b.daily != nil {
-			b.daily.Tick(now)
-		}
-		if b.tickItemWorkflows(now) {
+	b.itemStationary = false
+
+	// Organization work is evaluated first, including wait states that do not
+	// emit a packet in this exact tick. This keeps team/Kin/Tong/friend login
+	// tasks from being starved by a longer item transaction.
+	if b.organizer.MembershipKnown() {
+		if b.organizer.Tick(now) {
 			b.mover.Tick(now)
 			return
 		}
-		b.itemStationary = false
-		// Equipper phải đứng sau ForgeController để món mới yếu cường hóa không
-		// được mặc thẳng, bỏ qua luồng chuyển trực tiếp đã khóa theo old/new ID.
-		b.equipper.Tick(now)
+		taskSnapshot := b.captureTaskSnapshot(now)
+		if !taskSnapshot.Organization.Pending {
+			if b.tryStartPendingShellTrade(taskSnapshot, now) ||
+				b.tickItemWorkflowCycle(taskSnapshot, now) {
+				b.mover.Tick(now)
+				return
+			}
+		}
 	}
 
 	// Không bám theo ai thì việc đầu tiên là đứng vào chỗ của mình, rồi mới tới
@@ -424,6 +475,7 @@ func (b *Bot) Tick(now time.Time) {
 		teleports, repaths, recalls, phase := b.follower.Stats()
 		equipped, equipRejected := b.equipper.Stats()
 		character := b.character.State()
+		organizationPending, organizationReason := b.organizer.TaskPending(now)
 		b.log.Event("BOT_STATS",
 			"map_id", b.world.MapTemplateID(),
 			"map", b.world.MapName(),
@@ -438,8 +490,13 @@ func (b *Bot) Tick(now time.Time) {
 			"onboard_phase", b.onboarder.Phase(),
 			"spread_moves", b.spreader.Moves(),
 			"follow_phase", phase,
-			"org_active", b.organizer.Active(),
+			"org_enabled", b.organizer.Active(),
+			"org_ritual", b.organizer.RitualActive(),
 			"org_state", b.organizer.State(),
+			"org_pending", organizationPending,
+			"org_pending_reason", organizationReason,
+			"item_safe_map", b.itemWorkflowSafeMap(),
+			"item_owner", b.itemWorkflowOwner(),
 			"travel_phase", b.traveler.Phase(),
 			"mounted", b.mover.Mounted(),
 			"legs_sent", legs,
@@ -454,51 +511,492 @@ func (b *Bot) Tick(now time.Time) {
 	}
 }
 
+func (b *Bot) ensureTeamSnapshot(now time.Time) {
+	if b == nil || b.team == nil || b.send == nil || b.items == nil || !b.items.loginReady ||
+		b.team.SnapshotKnown() ||
+		(!b.config.EnableOrganization && !b.config.EnableShellTrade &&
+			!b.config.EnableDailyPartyResource) {
+		return
+	}
+	if !b.teamSnapshotRequestedAt.IsZero() &&
+		now.Sub(b.teamSnapshotRequestedAt) < teamSnapshotRetry {
+		return
+	}
+	if b.organizer.Active() {
+		pending, reason := b.organizer.TaskPending(now)
+		if pending && reason != "team_snapshot_pending" {
+			return
+		}
+	}
+	npcID := b.character.State().NpcID
+	if npcID == 0 {
+		return
+	}
+	if err := b.send.Send(gsteam.BuildApplyInfo(npcID)); err != nil {
+		b.log.Error("TEAM_SNAPSHOT_REQUEST_FAIL", "npc_id", npcID, "error", err)
+		return
+	}
+	b.teamSnapshotRequestedAt = now
+	b.log.Event("TEAM_SNAPSHOT_REQUESTED", "npc_id", npcID, "at", now.Unix())
+}
+
+func (b *Bot) tryStartPendingShellTrade(snapshot botTaskSnapshot, now time.Time) bool {
+	if b == nil || b.trader == nil || !b.trader.PendingRequest() || !snapshot.World.SafeMap ||
+		!snapshot.Team.Known || b.items.active != itemWorkflowNone {
+		return false
+	}
+	if !b.trader.StartPendingRequest(now) {
+		return false
+	}
+	b.activateItemWorkflow(itemWorkflowShellTrade, now, "direction", "incoming")
+	return true
+}
+
 // tickItemWorkflows chạy tối đa một workflow giữ túi đồ. Forge được hỏi trước
 // auto-equip để bảo toàn cường hóa; các luồng còn lại dừng đường đi cũ trong
 // lúc chờ GeneralProcess/kết quả vật phẩm.
-func (b *Bot) tickItemWorkflows(now time.Time) bool {
-	if b.forge != nil && b.forge.Active() {
-		b.holdStillForItems(now, "forge")
-		b.forge.Tick(now)
-		return true
-	}
-	if b.repairer != nil && b.repairer.Active() {
-		b.holdStillForItems(now, "repair")
-		b.repairer.Tick(now)
-		return true
-	}
-	if b.crafter != nil && b.crafter.Active() {
-		b.holdStillForItems(now, "craft")
-		b.crafter.Tick(now)
-		return true
-	}
-	if b.trader != nil && b.trader.Active() {
-		b.holdStillForItems(now, "shell_trade")
-		b.trader.Tick(now)
-		return true
-	}
+const dailyResourceProjection uint32 = 22500
 
-	if b.forge != nil {
-		b.forge.Tick(now)
-		if b.forge.Active() {
-			b.holdStillForItems(now, "forge")
+type taskDefinition struct {
+	kind         itemWorkflowKind
+	capabilities []taskCapability
+	tryStart     func(*Bot, botTaskSnapshot, time.Time) (taskDisposition, string)
+}
+
+type taskDisposition uint8
+
+const (
+	taskDefer taskDisposition = iota
+	taskSkip
+	taskStart
+)
+
+func (task taskDefinition) enabled(config Config) bool {
+	for _, capability := range task.capabilities {
+		if config.allowsTask(capability) {
 			return true
 		}
 	}
-	if b.repairer != nil && b.repairer.Tick(now) {
-		b.holdStillForItems(now, "repair")
-		return true
-	}
-	if b.crafter != nil && b.crafter.Tick(now) {
-		b.holdStillForItems(now, "craft")
-		return true
-	}
-	if b.trader != nil && b.trader.Tick(now) {
-		b.holdStillForItems(now, "shell_trade")
-		return true
-	}
 	return false
+}
+
+// periodicTaskPriority is the registration point for snapshot-derived work on
+// the three-hour safe-zone cadence. Environment flags only admit a task to this
+// list; the shared snapshot and the task-specific readiness check decide work.
+var periodicTaskPriority = []taskDefinition{
+	{itemWorkflowCraftEquipment, []taskCapability{taskCapabilityCraftEquipment}, (*Bot).tryStartCraftEquipment},
+	{itemWorkflowForge, []taskCapability{
+		taskCapabilityForge, taskCapabilityCrystalExchange, taskCapabilityEnhanceTransfer,
+	}, (*Bot).tryStartForge},
+	{itemWorkflowEquip, []taskCapability{taskCapabilityAutoEquip}, (*Bot).tryStartEquip},
+	{itemWorkflowCraftShell, []taskCapability{taskCapabilityCraftShell}, (*Bot).tryStartCraftShell},
+	{itemWorkflowShellTrade, []taskCapability{taskCapabilityShellTrade}, (*Bot).tryStartShellTrade},
+	{itemWorkflowDailyResource, []taskCapability{taskCapabilityDailyResource}, (*Bot).tryStartDailyResource},
+	{itemWorkflowRepair, []taskCapability{taskCapabilityRepair}, (*Bot).tryStartRepair},
+}
+
+func (b *Bot) tickItemWorkflowCycle(snapshot botTaskSnapshot, now time.Time) bool {
+	if b == nil || b.items == nil {
+		return false
+	}
+	wasActive := b.items.cycle
+	if !b.items.ensureCycle(now, snapshot.World.SafeMap) {
+		return false
+	}
+	if !wasActive {
+		b.log.Event("ITEM_WORKFLOW_CYCLE_STARTED",
+			"level", snapshot.Character.Level,
+			"gather_point", snapshot.Character.GatherPoint,
+			"make_point", snapshot.Character.MakePoint,
+			"inventory_items", len(snapshot.Items),
+			"team_members", len(snapshot.Team.MemberNames),
+			"kin_members", len(snapshot.Organization.KinMembers),
+			"tong_kins", len(snapshot.Organization.TongKins),
+			"capabilities", snapshot.TaskCapabilities)
+	}
+	if b.items.active != itemWorkflowNone {
+		return b.tickActiveItemWorkflow(now)
+	}
+
+	deferred := false
+	for _, task := range periodicTaskPriority {
+		if b.items.wasAttempted(task.kind) {
+			continue
+		}
+		if !task.enabled(b.config) {
+			b.skipItemWorkflow(task.kind, "disabled_by_capability")
+			continue
+		}
+		disposition, reason := task.tryStart(b, snapshot, now)
+		switch disposition {
+		case taskStart:
+			return true
+		case taskDefer:
+			// Unknown data postpones only this task. Lower-priority work may
+			// still be fully decidable from the same login snapshot.
+			if !deferred && b.items.deferTask(task.kind, reason) {
+				b.log.Event("ITEM_WORKFLOW_DEFERRED", "workflow", task.kind.String(), "reason", reason)
+			}
+			deferred = true
+			continue
+		default:
+			b.skipItemWorkflow(task.kind, reason)
+		}
+	}
+	if deferred {
+		// Keep the cycle open so deferred tasks are reconsidered as soon as
+		// their missing snapshot arrives; do not apply the three-hour delay.
+		return false
+	}
+
+	b.items.finishCycle(now)
+	b.log.Event("ITEM_WORKFLOW_CYCLE_FINISHED",
+		"next_seconds", int(b.config.ItemWorkflowInterval.Seconds()))
+	return false
+}
+
+func (b *Bot) tryStartCraftEquipment(snapshot botTaskSnapshot, now time.Time) (taskDisposition, string) {
+	if !snapshot.Inventory.Known {
+		return taskDefer, "inventory_snapshot_unknown"
+	}
+	if !snapshot.LifeSkill.Known {
+		return taskDefer, "life_skill_snapshot_unknown"
+	}
+	if !snapshot.Character.HasCurPlayer || !snapshot.Character.HasLevel {
+		return taskDefer, "character_requirements_unknown"
+	}
+	if !snapshot.Character.HasGatherPoint || !snapshot.Character.HasMakePoint {
+		return taskDefer, "life_points_unknown"
+	}
+	if snapshot.Character.Faction == 0 || snapshot.Character.Route == 0 {
+		return taskSkip, "faction_or_route_missing"
+	}
+	bonus := uint32(0)
+	if !b.items.wasAttempted(itemWorkflowDailyResource) && b.daily != nil && b.daily.CanReceive() {
+		bonus = dailyResourceProjection
+	}
+	readiness := b.crafter.equipmentReadiness(bonus)
+	if readiness.needsDaily && !b.items.wasAttempted(itemWorkflowDailyResource) &&
+		b.daily != nil && b.daily.CanReceive() {
+		b.items.setResourceTarget(itemWorkflowCraftEquipment)
+		b.activateItemWorkflow(itemWorkflowCraftResource, now,
+			"recipe", readiness.recipe.ID, "reason", readiness.reason)
+		b.daily.Tick(now)
+		return taskStart, ""
+	}
+	if !readiness.ready {
+		if craftReadinessUnknown(readiness.reason) {
+			return taskDefer, readiness.reason
+		}
+		return taskSkip, readiness.reason
+	}
+	if err := b.crafter.QueueEquipment(b.config.CraftCount); err != nil {
+		b.log.Error("ITEM_WORKFLOW_QUEUE_FAILED", "workflow", "craft_equipment", "error", err)
+		return taskSkip, "queue_failed"
+	}
+	b.activateItemWorkflow(itemWorkflowCraftEquipment, now,
+		"recipe", readiness.recipe.ID, "count", b.config.CraftCount)
+	return taskStart, ""
+}
+
+func (b *Bot) tryStartForge(snapshot botTaskSnapshot, now time.Time) (taskDisposition, string) {
+	if !snapshot.Inventory.Known {
+		return taskDefer, "inventory_snapshot_unknown"
+	}
+	if b.forge == nil || !b.forge.CanStart(now) {
+		if !snapshot.Character.HasLevel &&
+			(b.config.EnableForge || b.config.EnableEnhanceTransfer) {
+			return taskDefer, "character_level_unknown"
+		}
+		return taskSkip, "no_replacement_or_matrix_action"
+	}
+	b.activateItemWorkflow(itemWorkflowForge, now)
+	b.forge.Tick(now)
+	return taskStart, ""
+}
+
+func (b *Bot) tryStartEquip(snapshot botTaskSnapshot, now time.Time) (taskDisposition, string) {
+	if !snapshot.Inventory.Known {
+		return taskDefer, "inventory_snapshot_unknown"
+	}
+	if !snapshot.Character.HasLevel {
+		return taskDefer, "character_level_unknown"
+	}
+	if b.equipper == nil {
+		return taskSkip, "controller_unavailable"
+	}
+	b.equipper.Tick(now)
+	if !b.equipper.Active() && !b.equipper.Queued() {
+		return taskSkip, "no_wearable_upgrade"
+	}
+	b.activateItemWorkflow(itemWorkflowEquip, now)
+	return taskStart, ""
+}
+
+func (b *Bot) tryStartCraftShell(snapshot botTaskSnapshot, now time.Time) (taskDisposition, string) {
+	if !snapshot.Inventory.Known {
+		return taskDefer, "inventory_snapshot_unknown"
+	}
+	if !snapshot.LifeSkill.Known {
+		return taskDefer, "life_skill_snapshot_unknown"
+	}
+	if !snapshot.Character.HasGatherPoint || !snapshot.Character.HasMakePoint {
+		return taskDefer, "life_points_unknown"
+	}
+	if snapshot.Inventory.UnboundSoulStones == 0 {
+		return taskSkip, "no_unbound_soul_stones"
+	}
+	readiness := b.crafter.shellReadiness(b.config.ShellCraftRecipeID)
+	if readiness.reason == "life_points_insufficient" &&
+		!b.items.wasAttempted(itemWorkflowDailyResource) && b.daily != nil && b.daily.CanReceive() &&
+		hasProjectedLifePoints(snapshot.Character, readiness.recipe, dailyResourceProjection) {
+		b.items.setResourceTarget(itemWorkflowCraftShell)
+		b.activateItemWorkflow(itemWorkflowCraftResource, now,
+			"recipe", readiness.recipe.ID, "reason", "daily_resource_required_for_shell")
+		b.daily.Tick(now)
+		return taskStart, ""
+	}
+	if !readiness.ready {
+		if craftReadinessUnknown(readiness.reason) {
+			return taskDefer, readiness.reason
+		}
+		return taskSkip, readiness.reason
+	}
+	if err := b.crafter.QueueShell(b.config.ShellCraftRecipeID, b.config.ShellCraftCount); err != nil {
+		b.log.Error("ITEM_WORKFLOW_QUEUE_FAILED", "workflow", "craft_shell", "error", err)
+		return taskSkip, "queue_failed"
+	}
+	b.activateItemWorkflow(itemWorkflowCraftShell, now,
+		"recipe", b.config.ShellCraftRecipeID, "count", b.config.ShellCraftCount)
+	return taskStart, ""
+}
+
+func (b *Bot) tryStartShellTrade(snapshot botTaskSnapshot, now time.Time) (taskDisposition, string) {
+	if !snapshot.Inventory.Known {
+		return taskDefer, "inventory_snapshot_unknown"
+	}
+	if !snapshot.Team.Known {
+		return taskDefer, "team_snapshot_unknown"
+	}
+	if snapshot.Inventory.UnboundShells == 0 {
+		return taskSkip, "no_unbound_shell_transfer"
+	}
+	if b.trader == nil || !b.trader.CanStartMemberTransfer() {
+		return taskSkip, "shell_transfer_unavailable"
+	}
+	b.activateItemWorkflow(itemWorkflowShellTrade, now)
+	b.trader.Tick(now)
+	return taskStart, ""
+}
+
+func (b *Bot) tryStartDailyResource(snapshot botTaskSnapshot, now time.Time) (taskDisposition, string) {
+	if !snapshot.Team.Known {
+		return taskDefer, "team_snapshot_unknown"
+	}
+	if b.daily == nil || !b.daily.CanRequest() {
+		return taskSkip, "daily_not_required_or_unavailable"
+	}
+	b.activateItemWorkflow(itemWorkflowDailyResource, now)
+	b.daily.Tick(now)
+	return taskStart, ""
+}
+
+func (b *Bot) tryStartRepair(snapshot botTaskSnapshot, now time.Time) (taskDisposition, string) {
+	if !snapshot.Inventory.Known {
+		return taskDefer, "inventory_snapshot_unknown"
+	}
+	if snapshot.Inventory.DamagedWornItems == 0 {
+		return taskSkip, "no_damaged_equipment"
+	}
+	if b.repairer == nil || !b.repairer.HasDamagedEquipment() {
+		return taskSkip, "repair_unavailable"
+	}
+	b.activateItemWorkflow(itemWorkflowRepair, now)
+	b.repairer.Tick(now)
+	return taskStart, ""
+}
+
+func craftReadinessUnknown(reason string) bool {
+	return reason == "character_requirements_unknown" || reason == "life_points_unknown"
+}
+
+func hasProjectedLifePoints(state gschar.State, recipe CraftRecipe, bonus uint32) bool {
+	return uint64(state.GatherPoint)+uint64(bonus) >= uint64(recipe.GatherCost) &&
+		uint64(state.MakePoint)+uint64(bonus) >= uint64(recipe.MakeCost)
+}
+
+func (b *Bot) tickActiveItemWorkflow(now time.Time) bool {
+	if b == nil || b.items == nil || b.items.active == itemWorkflowNone {
+		return false
+	}
+	kind := b.items.active
+	b.holdStillForItems(now, kind.String())
+	complete := false
+	switch kind {
+	case itemWorkflowCraftResource:
+		if b.daily == nil {
+			complete = true
+		} else {
+			b.daily.Tick(now)
+			// Receipt/ledger confirmation can arrive before the character-point
+			// sync packet. Keep the prerequisite lane until its actual consumer is
+			// ready, or until the bounded sync window expires.
+			complete = b.resourcePrerequisiteReady(b.items.resourceTarget) ||
+				!b.daily.Active() && now.Sub(b.items.activeSince) >= b.config.AdminRequestWait
+		}
+	case itemWorkflowCraftEquipment, itemWorkflowCraftShell:
+		if b.crafter == nil {
+			complete = true
+		} else {
+			b.crafter.Tick(now)
+			complete = !b.crafter.Busy()
+		}
+	case itemWorkflowForge:
+		if b.forge == nil {
+			complete = true
+		} else {
+			b.forge.Tick(now)
+			complete = !b.forge.Active() && !b.forge.CanStart(now)
+		}
+	case itemWorkflowEquip:
+		if b.equipper == nil {
+			complete = true
+		} else {
+			b.equipper.Tick(now)
+			complete = !b.equipper.Active() && !b.equipper.Queued()
+		}
+	case itemWorkflowShellTrade:
+		if b.trader == nil {
+			complete = true
+		} else {
+			b.trader.Tick(now)
+			complete = !b.trader.Active() && !b.trader.CanStartMemberTransfer()
+		}
+	case itemWorkflowDailyResource:
+		if b.daily == nil {
+			complete = true
+		} else {
+			b.daily.Tick(now)
+			complete = b.daily.Done() || !b.daily.Active() && !b.daily.CanRequest()
+		}
+	case itemWorkflowRepair:
+		if b.repairer == nil {
+			complete = true
+		} else {
+			b.repairer.Tick(now)
+			complete = !b.repairer.Active() && !b.repairer.HasDamagedEquipment()
+		}
+	}
+	if complete {
+		finished := b.items.completeActive()
+		b.log.Event("ITEM_WORKFLOW_FINISHED", "workflow", finished.String())
+	}
+	return true
+}
+
+func (b *Bot) resourcePrerequisiteReady(target itemWorkflowKind) bool {
+	if b == nil || b.crafter == nil {
+		return false
+	}
+	switch target {
+	case itemWorkflowCraftShell:
+		return b.crafter.shellReadiness(b.config.ShellCraftRecipeID).ready
+	case itemWorkflowCraftEquipment, itemWorkflowNone:
+		return b.crafter.equipmentReadiness(0).ready
+	default:
+		return false
+	}
+}
+
+func (b *Bot) tickUnplannedItemFlight(now time.Time) bool {
+	if b == nil || !b.itemWorkflowInFlight() {
+		return false
+	}
+	switch {
+	case b.forge != nil && b.forge.Active():
+		b.holdStillForItems(now, "forge")
+		b.forge.Tick(now)
+	case b.repairer != nil && b.repairer.Active():
+		b.holdStillForItems(now, "repair")
+		b.repairer.Tick(now)
+	case b.crafter != nil && b.crafter.InFlight():
+		b.holdStillForItems(now, "craft")
+		b.crafter.Tick(now)
+	case b.trader != nil && b.trader.Active():
+		b.holdStillForItems(now, "shell_trade")
+		b.trader.Tick(now)
+	case b.equipper != nil && b.equipper.Active():
+		b.holdStillForItems(now, "equip")
+		b.equipper.Tick(now)
+	case b.daily != nil && b.daily.Active():
+		b.holdStillForItems(now, "daily_resource")
+		b.daily.Tick(now)
+	default:
+		return false
+	}
+	return true
+}
+
+func (b *Bot) activateItemWorkflow(kind itemWorkflowKind, now time.Time, fields ...any) {
+	b.items.activate(kind, now)
+	fields = append([]any{"workflow", kind.String()}, fields...)
+	b.log.Event("ITEM_WORKFLOW_ACTIVATED", fields...)
+	b.holdStillForItems(now, kind.String())
+}
+
+func (b *Bot) skipItemWorkflow(kind itemWorkflowKind, reason string) {
+	b.items.skip(kind)
+	b.log.Event("ITEM_WORKFLOW_SKIPPED", "workflow", kind.String(), "reason", reason)
+}
+
+func (b *Bot) itemWorkflowSafeMap() bool {
+	return b != nil && len(hangoutSpotsFor(b.world.MapTemplateID())) != 0
+}
+
+func (b *Bot) itemWorkflowInFlight() bool {
+	if b == nil {
+		return false
+	}
+	arbiterBusy := b.arbiter != nil && b.arbiter.Busy() && b.arbiter.Owner() != "equipper"
+	return arbiterBusy ||
+		b.forge != nil && b.forge.Active() ||
+		b.repairer != nil && b.repairer.Active() ||
+		b.crafter != nil && b.crafter.InFlight() ||
+		b.trader != nil && b.trader.Active() ||
+		b.equipper != nil && b.equipper.Active() ||
+		b.daily != nil && b.daily.Active()
+}
+
+func (b *Bot) itemWorkflowClaimsLane() bool {
+	return b != nil && (b.items != nil && b.items.claimsLane() || b.itemWorkflowInFlight())
+}
+
+func (b *Bot) itemWorkflowOwner() string {
+	if b == nil {
+		return ""
+	}
+	if b.arbiter != nil && b.arbiter.Owner() != "" {
+		return b.arbiter.Owner()
+	}
+	if b.items != nil && b.items.active != itemWorkflowNone {
+		return b.items.active.String()
+	}
+	switch {
+	case b.forge != nil && b.forge.Active():
+		return "forge"
+	case b.repairer != nil && b.repairer.Active():
+		return "repair"
+	case b.crafter != nil && (b.crafter.InFlight() || b.crafter.Active()):
+		return "craft"
+	case b.trader != nil && b.trader.Active():
+		return "shell_trade"
+	case b.equipper != nil && b.equipper.Active():
+		return "equip"
+	case b.daily != nil && b.daily.Active():
+		return "daily_resource"
+	default:
+		return ""
+	}
 }
 
 func (b *Bot) holdStillForItems(now time.Time, owner string) {

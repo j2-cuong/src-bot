@@ -193,8 +193,9 @@ type Config struct {
 	// huỷ — bốn con trong danh sách chỉ khác nhau ở tạo hình.
 	OnboardHorseName string
 
-	// EnableAutoEquip bật việc tự mặc trang bị tốt nhất mà cấp hiện tại cho phép,
-	// chạy suốt phiên chứ không chỉ lúc tạo nhân vật.
+	// EnableAutoEquip cho phép planner cân nhắc mặc trang bị tốt nhất mà cấp hiện
+	// tại sử dụng được. Cờ này không tự mặc: task vẫn chờ login-end, snapshot túi
+	// đồ, thứ tự ưu tiên và khu an toàn như các workflow vật phẩm khác.
 	EnableAutoEquip bool
 	// AutoEquipInterval là chu kỳ rà lại túi đồ. Không cần dày: túi chỉ đổi khi
 	// nhặt được đồ, mà việc rà không sinh gói tin nào.
@@ -245,8 +246,9 @@ type Config struct {
 	// phép xin lại.
 	GrantWait time.Duration
 
-	// Các công tắc nghiệp vụ vật phẩm tách riêng để có thể dừng từng luồng mà
-	// không ảnh hưởng hành vi đăng nhập, tổ đội, di chuyển và cấp Càn Khôn Phù.
+	// Các công tắc nghiệp vụ vật phẩm là capability gates, không phải trigger.
+	// Planner dùng snapshot chung (nhân vật, túi, PT, Tộc/Bang và map), thứ tự ưu
+	// tiên và readiness riêng của từng task để quyết định có chạy hay không.
 	EnableCraft              bool
 	EnableShellCraft         bool
 	EnableShellTrade         bool
@@ -255,12 +257,20 @@ type Config struct {
 	EnableRepair             bool
 	EnableCrystalExchange    bool
 	EnableEnhanceTransfer    bool
-	// CraftCount là số món trang bị chế tự động trong một phiên khi BOT_CRAFT bật.
+	// CraftCount là số trang bị thuộc đúng dòng 4% màu cam của F8 cần chế được trong một phiên.
 	CraftCount int
 	// ShellCraftRecipeID chọn một trong năm công thức Hồn Thạch đã xác minh
 	// (1557..1561); ShellCraftCount là số Sò chế trong một phiên.
 	ShellCraftRecipeID uint16
 	ShellCraftCount    int
+	// ItemWorkflowInterval is the delay between two complete login-state
+	// evaluations. Item workflows still finish an in-flight transaction after a
+	// map change, but a new transaction starts only in a safe city/village.
+	ItemWorkflowInterval time.Duration
+	// LoginSnapshotSettle gives late login packets (especially PT/Tộc/Bang and
+	// life-skill state) a short window before the first periodic evaluation.
+	// Unknown task data is still deferred after this window, never skipped.
+	LoginSnapshotSettle time.Duration
 
 	// Đơn vị là vạn đồng. Giá trị này bắt buộc lấy từ môi trường triển khai;
 	// zero nghĩa là chưa cấu hình và luồng chuyển cường hóa phải đứng ngoài.
@@ -349,6 +359,8 @@ func DefaultConfig() Config {
 		ItemActionBurst:      2,
 		CraftCount:           1,
 		ShellCraftCount:      1,
+		ItemWorkflowInterval: 3 * time.Hour,
+		LoginSnapshotSettle:  0,
 
 		// Tắt sẵn: xem chú thích ở EnableOrganization.
 		EnableOrganization:            false,

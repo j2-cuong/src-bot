@@ -140,6 +140,8 @@ func (c *Coordinator) Register(role string, generation uint64) bool {
 	state := c.roles[key]
 	if state != nil && state.snapshot.Generation != generation {
 		c.resetFriendshipGeneration(key)
+		c.resetCompletedKinForRole(role, "leader_generation_changed")
+		c.resetCompletedTongForRole(role, "leader_generation_changed")
 	}
 	if state == nil {
 		state = &roleState{info: info}
@@ -353,7 +355,6 @@ func (c *Coordinator) planForRole(state *roleState, now time.Time) Plan {
 		}
 		return Plan{State: "team_cooldown", Reason: reason}
 	}
-
 	// Bang chủ chạy FSM bang TRƯỚC FSM tộc: bang chủ luôn đồng thời là một tộc
 	// trưởng, và bang chỉ lập được sau khi tộc đã xong, nên đặt bang trước không
 	// làm chậm tộc mà lại giúp bang không bị FSM tộc chiếm mất lượt khi tộc đã
@@ -580,7 +581,7 @@ func (c *Coordinator) OnKinCreateResult(role, kinName string, result, attempt in
 func (c *Coordinator) AllowTeamInvite(role, inviter string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.config.Enabled {
+	if !c.config.Enabled || !c.config.TeamEnabled && !c.config.CreateEnabled {
 		return true
 	}
 	state := c.roles[strings.ToLower(role)]
@@ -606,7 +607,7 @@ func (c *Coordinator) AllowTeamInvite(role, inviter string) bool {
 func (c *Coordinator) AllowTeamJoin(captain, applicant string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.config.Enabled {
+	if !c.config.Enabled || !c.config.TeamEnabled && !c.config.CreateEnabled {
 		return true
 	}
 	state := c.roles[strings.ToLower(strings.TrimSpace(captain))]
@@ -622,12 +623,35 @@ func (c *Coordinator) AllowTeamJoin(captain, applicant string) bool {
 	return true
 }
 
+// RoleInRitual reports whether a Kin/Tong founding party currently owns this
+// role. Merely enabling organization or registering a configured role is not
+// enough: existing Kin/Tong members must remain available to normal bot work.
+func (c *Coordinator) RoleInRitual(role string) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.config.Enabled || c.roles[strings.ToLower(strings.TrimSpace(role))] == nil {
+		return false
+	}
+	return c.activeKinIntentFor(role) != nil || c.activeTongIntentFor(role) != nil
+}
+
 // ObserveKinState nạp KINSTATE mới nhất của một nhân vật.
 func (c *Coordinator) ObserveKinState(role string, state gskin.State) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if entry := c.roles[strings.ToLower(role)]; entry != nil {
-		entry.snapshot.Kin = state
+	entry := c.roles[strings.ToLower(role)]
+	if entry == nil {
+		return
+	}
+	entry.snapshot.Kin = state
+	if state.KinID == 0 {
+		c.resetCompletedKinForRole(role, "server_kin_missing")
+	}
+	if state.TongID == 0 {
+		c.resetCompletedTongForRole(role, "server_tong_missing")
 	}
 }
 

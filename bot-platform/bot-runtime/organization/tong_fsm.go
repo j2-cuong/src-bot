@@ -81,6 +81,23 @@ func (c *Coordinator) tongForKey(role string) *tongRuntime {
 	return tong
 }
 
+// resetCompletedTongForRole makes a completed FSM validate the new session's
+// KINSTATE instead of treating completion from an older session as permanent.
+func (c *Coordinator) resetCompletedTongForRole(role, reason string) {
+	tong := c.tongForKey(role)
+	if tong == nil || tong.state != tongDone {
+		return
+	}
+	tong.party = nil
+	clear(tong.invited)
+	tong.lastRefresh = time.Time{}
+	tong.lastAppoint = time.Time{}
+	tong.lastCreate = time.Time{}
+	tong.tongFull = false
+	tong.blockedReason = ""
+	c.setTongState(tong, tongWaitKins, time.Time{}, reason)
+}
+
 // isTongKey cho biết nhân vật có phải bang chủ cấu hình của bang này không.
 func (c *Coordinator) isTongKey(tong *tongRuntime, role string) bool {
 	masterKin, ok := c.catalog.Kin(tong.spec.MasterKin)
@@ -143,6 +160,9 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 			c.setTongState(tong, tongInviteKins, now, "tong_already_exists")
 		}
 		return c.stepTongPostCreate(tong, master, now)
+	}
+	if !c.config.CreateEnabled {
+		return Plan{State: tong.state.String(), Reason: "create_capability_disabled"}
 	}
 
 	switch tong.state {

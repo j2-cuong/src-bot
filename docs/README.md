@@ -11,6 +11,8 @@
 | [phase2/](phase2/README.md) | Kế hoạch: gia nhập môn phái, nhận đồ hỗ trợ từ Túi Tân Thủ, mặc lên |
 | [phase3/](phase3/README.md) | **Tự lập tộc và bang hội**: PT nghi thức, mời thành viên, chuyển chính thức, bổ nhiệm chức vụ |
 | [phase4/](phase4/README.md) | **Chịu tải 300 bot**: điểm đứt gãy logic, phân tích quá tải GC/GS, khắc phục và refactor |
+| [phase5/](phase5/README.md) | **Chế tạo, giao dịch, vòng đời trang bị**: craft, trade, cường hoá, sửa đồ |
+| [phase6/](phase6/README.md) | **Cộng điểm kỹ năng và thi triển chiêu thức**: tẩy tủy, mật tịch, trận pháp, chọn mục tiêu, quản lý tầm đánh, buff sau khi chết |
 
 **Bot đang là**: tiến trình quản lý tài khoản + đăng nhập tự động, giữ nhân vật online, tự nhận PT, đi lại trong map và bám theo đội trưởng.
 **Chưa là**: bot chiến đấu. Không đánh quái, không nhặt đồ, không làm nhiệm vụ, không chat.

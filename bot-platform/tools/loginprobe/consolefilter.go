@@ -43,13 +43,9 @@ func installConsoleFilter() {
 
 // consoleLineAllowed cho biết một dòng log có được phép lên màn hình không.
 //
-// Phiên làm việc này chỉ cần thấy: log phase 3 (tiền tố "ORG_"/"ORGANIZATION"),
-// mục Thao tác Team vừa bổ sung ("BOT_TEAM_DISMISS_*"), và thông báo tài khoản
-// login thành công ("LOGIN_OK"/"GAME_ENTER_OK"). Toàn bộ log khác (di chuyển,
-// xin Càn Khôn Phù, mặc đồ, khởi tạo nhân vật, thống kê định kỳ...) đều bị bỏ —
-// chúng không mất, chỉ không còn lên MÀN HÌNH; đổi hướng ra file
-// (`loginprobe.exe > phase3.log`) vẫn thấy đủ vì bộ lọc này chỉ áp cho stdout
-// của tiến trình, không xoá logic ghi log.
+// Giữ log tổ chức, đăng nhập và toàn bộ luồng vật phẩm cần quan sát. Bộ lọc nằm
+// ngay trước stdout thật, nên cả màn hình lẫn file redirect đều nhận cùng tập
+// dòng đã lọc; các prefix tần suất cao như di chuyển vẫn bị bỏ.
 //
 // Mọi dòng trong codebase đều theo khuôn "TÊN_SỰ_KIỆN khoá=giá_trị ...", nên so
 // khớp đúng TỪ ĐẦU TIÊN là đủ, không cần phân tích cả dòng.
@@ -67,11 +63,22 @@ func consoleLineAllowed(line string) bool {
 	switch {
 	case strings.HasPrefix(name, "ORG_"),
 		strings.HasPrefix(name, "ORGANIZATION"),
-		strings.HasPrefix(name, "BOT_TEAM_DISMISS"):
+		strings.HasPrefix(name, "BOT_TEAM_DISMISS"),
+		strings.HasPrefix(name, "BOT_OPERATIONS"),
+		strings.HasPrefix(name, "CRAFT_"),
+		strings.HasPrefix(name, "DAILY_RESOURCE_"),
+		strings.HasPrefix(name, "SHELL_TRADE_"),
+		strings.HasPrefix(name, "FORGE_"),
+		strings.HasPrefix(name, "REPAIR_"),
+		strings.HasPrefix(name, "ITEM_"),
+		strings.HasPrefix(name, "EQUIP_"),
+		strings.HasPrefix(name, "TEAM_INVITE_"),
+		strings.HasPrefix(name, "TEAM_JOIN_REQUEST"):
 		return true
 	}
 	switch name {
-	case "LOGIN_OK", "GAME_ENTER_OK", "ADMIN_API_OK", "BOT_COMMAND_QUEUE_OK", "BOT_COMMAND_OK":
+	case "LOGIN_OK", "GAME_ENTER_OK", "ADMIN_API_OK", "BOT_COMMAND_QUEUE_OK", "BOT_COMMAND_OK",
+		"CRAFT_CATALOG_OK", "CRAFT_VENDOR_SETTING_OK":
 		return true
 	// Vòng đời kết nối của một phiên: cần để thấy một tài khoản có đang
 	// RỚT MẠNG RỒI NỐI LẠI LIÊN TỤC hay không — nếu không thấy dòng nào ở đây

@@ -164,6 +164,9 @@ func (c *Coordinator) teamHasActiveRitual(team *teamRuntime) bool {
 }
 
 func (c *Coordinator) planConfiguredTeam(state *roleState, now time.Time) Plan {
+	if !c.config.TeamEnabled || c.config.RequireTeamSnapshot && !state.snapshot.TeamKnown {
+		return Plan{}
+	}
 	team := c.configuredTeamFor(state)
 	if team == nil {
 		return Plan{}

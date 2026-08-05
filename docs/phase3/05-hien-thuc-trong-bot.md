@@ -111,23 +111,24 @@ Giải tán ở đây nghĩa là **mọi thành viên đang có phiên bot sốn
 
 ## 6. Cấu hình
 
-Bật bằng biến môi trường; **mặc định tắt** vì phần này gửi lệnh không quay lại được và tiêu tiền thật.
+`BOT_ORGANIZATION` chỉ dựng observer/planner. Mọi capability có thể phát lệnh đều phải bật riêng; thiếu key nghĩa là tắt.
 
 | Biến | Mặc định | Ý nghĩa |
 |---|---|---|
-| `BOT_ORGANIZATION` | `false` | Công tắc tổng |
-| `BOT_ORG_CREATE` | `true` | Cho phép `CreateKin` / `CreateTong` |
-| `BOT_ORG_INVITE` | `true` | Mời + tự chấp nhận |
-| `BOT_ORG_PROMOTE` | `true` | Chuyển chính thức |
-| `BOT_ORG_OFFICE` | `true` | Bổ nhiệm tộc phó / phó bang chủ |
-| `BOT_ORG_TRAVEL` | `true` | Tự đi Dương Châu |
-| `BOT_ORG_CASH_GRANT` | `true` | Xin cấp bạc |
-| `BOT_ORG_FRIENDSHIP` | `true` | Mọi thành viên cùng tộc tự kết bạn (hảo hữu) với nhau — [03 §8](03-luong-lap-toc.md#8-hảo-hữu-giữa-thành-viên-cùng-tộc) |
+| `BOT_ORGANIZATION` | `false` | Dựng observer/planner tổ chức; không tự bật mutation |
+| `BOT_ORG_TEAM` | `false` | Dựng và duy trì PT theo catalog |
+| `BOT_ORG_CREATE` | `false` | Cho phép `CreateKin` / `CreateTong` |
+| `BOT_ORG_INVITE` | `false` | Mời + tự chấp nhận |
+| `BOT_ORG_PROMOTE` | `false` | Chuyển chính thức |
+| `BOT_ORG_OFFICE` | `false` | Bổ nhiệm tộc phó / phó bang chủ |
+| `BOT_ORG_TRAVEL` | `false` | Tự đi Dương Châu |
+| `BOT_ORG_CASH_GRANT` | `false` | Xin cấp bạc |
+| `BOT_ORG_FRIENDSHIP` | `false` | Mọi thành viên cùng tộc tự kết bạn (hảo hữu) với nhau — [03 §8](03-luong-lap-toc.md#8-hảo-hữu-giữa-thành-viên-cùng-tộc) |
 | `BOT_ORG_REPLACE_OFFICE` | `false` | Cho phép thay người đang giữ chức vụ |
 | `BOT_ORG_REQUIRE_YANGZHOU` | `true` | Bắt buộc đứng ở Dương Châu trước khi tạo |
-| `BOT_ORG_KIN_PARTY_SIZE` | `4` | Số người PT lập tộc (3..6) |
+| `BOT_ORG_KIN_PARTY_SIZE` | `1` | Số người tối thiểu trong PT lập tộc (1..6) |
 | `BOT_ORG_TONG_PARTY_SIZE` | `3` | Số tộc trưởng PT lập bang (3..6) |
-| `BOT_ORG_SERVER_KIN_CAP` | `40` | `MEMBER_LIMITED` của server |
+| `BOT_ORG_SERVER_KIN_CAP` | `42` | `MEMBER_LIMITED` của server |
 | `BOT_ORG_KIN_MIN_LEVEL` | `50` | Cấp tối thiểu lập tộc |
 
 **Không** cấu hình được: server figure, tên hàm RPC, mốc bạc. Server không kiểm khoảng hợp lệ của chúng nên một giá trị sai lọt từ file cấu hình sẽ gán chức vụ bừa hoặc cấp tiền sai.
@@ -135,8 +136,7 @@ Bật bằng biến môi trường; **mặc định tắt** vì phần này gử
 Lúc khởi động in một dòng kiểm toán, không chứa tài khoản hay mật khẩu:
 
 ```text
-ORGANIZATION_OK roles=300 kins=8 tongs=2 assistants=8 largest_kin=42 kin_party=4 tong_party=3 server_kin_cap=40 create=true invite=true promote=true office=true travel=true
-ORGANIZATION_CAP_MISMATCH largest_kin=42 server_cap=40 hint="..."
+ORGANIZATION_OK roles=300 kins=8 tongs=2 assistants=8 largest_kin=42 kin_party=1 tong_party=3 server_kin_cap=42 team=true create=true invite=true promote=true office=true travel=true cash=true friendship=true
 ```
 
 ## 7. Log

@@ -22,6 +22,12 @@ type Config struct {
 	// Enabled là công tắc tổng. Tắt thì coordinator không cấp việc gì, nhưng vẫn
 	// đọc và ghi log trạng thái tộc/bang quan sát được.
 	Enabled bool
+	// TeamEnabled cho phép dựng và duy trì PT ổn định theo catalog tài khoản.
+	// PT nghi thức lập Tộc/Bang vẫn do CreateEnabled điều khiển.
+	TeamEnabled bool
+	// RequireTeamSnapshot makes TeamID=0 actionable only after SELF_INFO proves
+	// that the character is not in a team. Runtime enables this login safeguard.
+	RequireTeamSnapshot bool
 	// CreateEnabled cho phép gửi CreateKin / CreateTong.
 	CreateEnabled bool
 	// InviteEnabled cho phép mời vào tộc / mời tộc vào bang và tự chấp nhận.
@@ -101,6 +107,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		Enabled:           false,
+		TeamEnabled:       true,
 		CreateEnabled:     true,
 		InviteEnabled:     true,
 		PromotionEnabled:  true,

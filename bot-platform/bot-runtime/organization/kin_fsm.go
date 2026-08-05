@@ -118,6 +118,30 @@ func (c *Coordinator) kinForLeader(role string) *kinRuntime {
 	return kin
 }
 
+// resetCompletedKinForRole makes a completed FSM re-read authoritative state
+// after the leader reconnects or KINSTATE reports that the configured Kin is gone.
+func (c *Coordinator) resetCompletedKinForRole(role, reason string) {
+	kin := c.kinForLeader(role)
+	if kin == nil || kin.state != kinDone {
+		return
+	}
+	kin.party = nil
+	clear(kin.invited)
+	clear(kin.asked)
+	kin.lastRefresh = time.Time{}
+	kin.lastAssistant = time.Time{}
+	kin.lastPromote = time.Time{}
+	kin.assistantAsked = time.Time{}
+	kin.assistantMemberID = 0
+	kin.lastCreate = time.Time{}
+	kin.kinFullLogged = false
+	kin.blockedReason = ""
+	kin.inviteWaitReason = ""
+	kin.inviteWaitGeneration = 0
+	clear(kin.inviteSkipReasons)
+	c.setKinState(kin, kinWaitSelf, time.Time{}, reason)
+}
+
 // activeKinIntentFor trả về tộc đang giữ nhân vật này trong PT nghi thức.
 func (c *Coordinator) activeKinIntentFor(role string) *kinRuntime {
 	for _, kin := range c.kins {
@@ -197,6 +221,9 @@ func (c *Coordinator) stepKin(kin *kinRuntime, leader *roleState, now time.Time)
 			kin.party = nil
 		}
 		return c.stepKinPostCreate(kin, leader, now)
+	}
+	if !c.config.CreateEnabled {
+		return Plan{State: kin.state.String(), Reason: "create_capability_disabled"}
 	}
 	if kin.state == kinBlocked || kin.state == kinDone {
 		return Plan{State: kin.state.String(), Reason: kin.blockedReason}

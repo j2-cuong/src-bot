@@ -23,6 +23,7 @@ const (
 	RosterFileName  = "bot_ops_roster.tsv"
 	PolicyFileName  = "bot_ops_policy.tsv"
 	OnlineFileName  = "bot_ops_online.tsv"
+	DailyFileName   = "bot_ops_daily.tsv"
 
 	DailyResourceAmount = 22500
 	// One batch performs four item mutations (3->1 or 1->3). Eight batches
@@ -103,6 +104,33 @@ func Open(directory string) (*Queue, error) {
 
 func (q *Queue) Directory() string { return q.directory }
 
+// DailyResourceGranted reads the GameServer-owned durable daily ledger. It is
+// intentionally read-only and lets every party member avoid projecting a
+// second grant after reconnecting later on the same day.
+func (q *Queue) DailyResourceGranted(team uint16, role string, now time.Time) bool {
+	if q == nil || team == 0 || strings.TrimSpace(role) == "" || now.IsZero() {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(q.directory, DailyFileName))
+	if err != nil {
+		return false
+	}
+	day := now.Format("20060102")
+	lines := strings.Split(string(data), "\n")
+	for index := len(lines) - 1; index >= 0; index-- {
+		fields := strings.Split(strings.TrimSpace(lines[index]), "\t")
+		if len(fields) < 4 || fields[0] != "MEMBER_DONE" || fields[1] != day ||
+			!strings.EqualFold(fields[3], role) {
+			continue
+		}
+		value, err := strconv.ParseUint(fields[2], 10, 16)
+		if err == nil && uint16(value) == team {
+			return true
+		}
+	}
+	return false
+}
+
 func (q *Queue) PublishRoster(entries []RosterEntry) error {
 	var builder strings.Builder
 	builder.WriteString("RoleName\tTeamNumber\tTeamPosition\tSessionToken\n")
@@ -168,6 +196,21 @@ func (q *Queue) RequestKimTe(role string, equipmentID uint32, now time.Time) (st
 // RequestCrystalExchange exchanges adjacent levels and keeps the input binding
 // state on every produced crystal.
 func (q *Queue) RequestCrystalExchange(role string, fromLevel, toLevel, bind, batches int, now time.Time) (string, error) {
+	return q.requestCrystalExchange(role, fromLevel, toLevel, bind, batches, 0, now)
+}
+
+// RequestCrystalExchangeFrom targets one exact stack. It is used only to
+// normalize stacked crystals into singleton runtime IDs before enhancement.
+func (q *Queue) RequestCrystalExchangeFrom(role string, fromLevel, toLevel, bind, batches int,
+	sourceID uint32, now time.Time) (string, error) {
+	if sourceID == 0 {
+		return "", fmt.Errorf("source crystal id must be positive")
+	}
+	return q.requestCrystalExchange(role, fromLevel, toLevel, bind, batches, sourceID, now)
+}
+
+func (q *Queue) requestCrystalExchange(role string, fromLevel, toLevel, bind, batches int,
+	sourceID uint32, now time.Time) (string, error) {
 	if fromLevel < 1 || fromLevel > 12 || toLevel < 1 || toLevel > 12 {
 		return "", fmt.Errorf("crystal levels must be in 1..12")
 	}
@@ -179,6 +222,9 @@ func (q *Queue) RequestCrystalExchange(role string, fromLevel, toLevel, bind, ba
 	}
 	if batches < 1 || batches > MaxExchangeBatches {
 		return "", fmt.Errorf("exchange batches must be in 1..%d", MaxExchangeBatches)
+	}
+	if sourceID != 0 {
+		return q.request(role, OpCrystalExchange, now, fromLevel, toLevel, bind, batches, sourceID)
 	}
 	return q.request(role, OpCrystalExchange, now, fromLevel, toLevel, bind, batches)
 }

@@ -20,10 +20,11 @@ type TeamState struct {
 	send   Sender
 	random *rand.Rand
 
-	teamID   uint32
-	leaderID uint32
-	members  []gsteam.Member
-	selfName string
+	teamID        uint32
+	leaderID      uint32
+	members       []gsteam.Member
+	selfName      string
+	snapshotKnown bool
 	// selfCreatedTeam distinguishes a create acknowledgement waiting for world
 	// identity from an incomplete SELF_INFO for a team led by somebody else.
 	selfCreatedTeam bool
@@ -49,6 +50,9 @@ type TeamState struct {
 	// và nhận lời mời từ người khác nghĩa là mất người đúng lúc cần họ.
 	inviteGate func(inviter string) bool
 	joinGate   func(applicant string) bool
+	// workflowGate is independent from organization policy. It closes only
+	// while an item operation owns the bot and opens automatically afterwards.
+	workflowGate func() bool
 }
 
 // SetInviteGate cài thêm một điều kiện nhận lời mời vào đội. nil để gỡ bỏ.
@@ -59,6 +63,12 @@ func (t *TeamState) SetInviteGate(gate func(inviter string) bool) {
 // SetJoinGate restricts applications received while this bot is captain.
 func (t *TeamState) SetJoinGate(gate func(applicant string) bool) {
 	t.joinGate = gate
+}
+
+// SetWorkflowGate installs a transient runtime gate. It is intentionally not
+// configuration: crafting and item work decide it from their live state.
+func (t *TeamState) SetWorkflowGate(gate func() bool) {
+	t.workflowGate = gate
 }
 
 // SetSelfPlayerID nạp PlayerID của chính bot sau khi world tracker đã nhận
@@ -149,6 +159,7 @@ func (t *TeamState) onCreateOK(payload []byte) {
 	}
 	previous := t.teamID
 	t.teamID = result.TeamID
+	t.snapshotKnown = true
 	t.leaderID = t.selfPlayerID
 	t.selfCreatedTeam = true
 	t.members = nil
@@ -187,6 +198,10 @@ func (t *TeamState) onInvite(payload []byte, now time.Time) {
 		t.log.Event("TEAM_INVITE_SKIP", "reason", "not_in_whitelist", "leader", invite.Name)
 		return
 	}
+	if t.workflowGate != nil && !t.workflowGate() {
+		t.log.Event("TEAM_INVITE_SKIP", "reason", "item_workflow", "leader", invite.Name)
+		return
+	}
 	if t.inviteGate != nil && !t.inviteGate(invite.Name) {
 		t.log.Event("TEAM_INVITE_SKIP", "reason", "organization_gate", "leader", invite.Name)
 		return
@@ -215,6 +230,10 @@ func (t *TeamState) onJoinRequest(payload []byte) {
 		t.log.Event("TEAM_JOIN_REQUEST_SKIP", "player", request.Name)
 		return
 	}
+	if t.workflowGate != nil && !t.workflowGate() {
+		t.log.Event("TEAM_JOIN_REQUEST_SKIP", "player", request.Name, "reason", "item_workflow")
+		return
+	}
 	if t.joinGate != nil && !t.joinGate(request.Name) {
 		t.log.Event("TEAM_JOIN_REQUEST_SKIP", "player", request.Name, "reason", "organization_gate")
 		return
@@ -235,6 +254,7 @@ func (t *TeamState) onSelfInfo(payload []byte) {
 		return
 	}
 	previous := t.teamID
+	t.snapshotKnown = true
 	t.teamID = info.TeamID
 	t.selfCreatedTeam = false
 	t.members = info.Members
@@ -416,6 +436,11 @@ func (t *TeamState) Tick(now time.Time) {
 		t.log.Event("TEAM_INVITE_DROP", "reason", "joined_meanwhile", "leader", invite.Name)
 		return
 	}
+	if t.workflowGate != nil && !t.workflowGate() {
+		t.pendingInvite = gsteam.Invite{}
+		t.log.Event("TEAM_INVITE_DROP", "reason", "item_workflow_started", "leader", invite.Name)
+		return
+	}
 	if t.inviteGate != nil && !t.inviteGate(invite.Name) {
 		t.pendingInvite = gsteam.Invite{}
 		t.log.Event("TEAM_INVITE_DROP", "reason", "organization_gate_changed", "leader", invite.Name)
@@ -458,6 +483,12 @@ func (t *TeamState) LeaderID() uint32 {
 // TeamID trả về id đội hiện tại, 0 khi không ở trong đội.
 func (t *TeamState) TeamID() uint32 {
 	return t.teamID
+}
+
+// SnapshotKnown distinguishes an authoritative no-team snapshot from the zero
+// value before the server has sent SELF_INFO (or acknowledged a local create).
+func (t *TeamState) SnapshotKnown() bool {
+	return t != nil && (t.snapshotKnown || t.teamID != 0)
 }
 
 // MemberNames trả về tên mọi thành viên đang trong đội.

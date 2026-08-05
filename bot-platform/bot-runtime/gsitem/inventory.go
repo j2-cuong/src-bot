@@ -6,6 +6,7 @@ package gsitem
 
 import (
 	"sort"
+	"strings"
 	"sync"
 
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -42,6 +43,7 @@ const (
 	SyncRandomMagic
 	SyncEnhance
 	SyncPacked
+	SyncCustom
 )
 
 const (
@@ -59,6 +61,8 @@ var (
 	QianKunFu100 = Template{Genre: 18, Detail: 1, Particular: 91, Level: 1}
 )
 
+const CustomTypeMaker uint8 = 1
+
 // Item là một vật phẩm đang nằm trong túi, kèm vị trí ô để dùng nó.
 type Item struct {
 	ID            uint32
@@ -75,6 +79,8 @@ type Item struct {
 	Bound         bool
 	MaxDurability uint16
 	Durability    uint16
+	CustomType    uint8
+	Custom        string
 	Synced        SyncFields
 }
 
@@ -116,7 +122,8 @@ func (i *Inventory) Apply(packet gsprotocol.Packet) bool {
 // [6..9] nItemPrice, [10..13] nGameIndex, [14..17] dwID, [18] byGenre,
 // [19..20] wDetail, [21..22] wParticular, [23] byLevel, [24] byLucky,
 // [25..72] anGenInfo[12], [73] byVersion, [74..77] dwRandomSeed, [78..79] wCount,
-// [80..85] byRandomMa[6], [86] byEnhance, [87..90] packed series/bind/durability.
+// [80..85] byRandomMa[6], [86] byEnhance, [87..90] packed series/bind/durability,
+// [91..94] timeout, [95] custom type, [96..] custom string (maker for F8 items).
 //
 // Chú ý: trong source gốc thứ tự khai báo là byRoom, byY, byX (comment trong
 // header bị chú thích ngược). Bot ghi log cả ba giá trị để đối chiếu lại khi
@@ -171,6 +178,11 @@ func (i *Inventory) applySync(payload []byte) {
 		item.MaxDurability = uint16(gsprotocol.Bits(packed, 4, 10))
 		item.Durability = uint16(gsprotocol.Bits(packed, 14, 10))
 		item.Synced |= SyncPacked
+	}
+	if len(payload) >= 96 {
+		item.CustomType = gsprotocol.U8(payload, 95)
+		item.Custom = strings.TrimRight(string(payload[96:]), "\x00")
+		item.Synced |= SyncCustom
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()

@@ -26,13 +26,14 @@ import (
 // phân mốc trang bị, và nó có sẵn dữ liệu chính xác — trong khi so chỉ số thì
 // phải cộng cả cường hoá, ngọc và bộ, sai một chỗ là bot tự cởi đồ tốt ra.
 type Equipper struct {
-	config    Config
-	log       *botlog.Logger
-	send      Sender
-	character *gschar.Tracker
-	inventory *gsitem.Inventory
-	arbiter   *ItemOperationArbiter
-	limiter   *OperationLimiter
+	config       Config
+	log          *botlog.Logger
+	send         Sender
+	character    *gschar.Tracker
+	inventory    *gsitem.Inventory
+	arbiter      *ItemOperationArbiter
+	limiter      *OperationLimiter
+	craftCatalog *CraftCatalog
 
 	nextScan  time.Time
 	lastLevel byte
@@ -55,9 +56,10 @@ type Equipper struct {
 	// retryAt chặn tạm từng món sau lỗi hoặc sau khi server đã báo thành công mà
 	// s2c_syncitem chưa kịp phản ánh vị trí mới. Không được gửi lại trên ảnh túi
 	// cũ: ô nguồn lúc đó có thể đã chứa món bị thay ra và lệnh lặp sẽ mặc ngược.
-	retryAt     map[uint32]time.Time
-	failures    map[uint32]int
-	pendingSlot map[uint8]pendingEquipSync
+	retryAt         map[uint32]time.Time
+	failures        map[uint32]int
+	pendingSlot     map[uint8]pendingEquipSync
+	qualityRejected map[uint32]struct{}
 
 	equipped int
 	rejected int
@@ -114,16 +116,23 @@ func NewControlledEquipper(config Config, log *botlog.Logger, send Sender,
 	limiter *OperationLimiter) *Equipper {
 
 	return &Equipper{
-		config:      config,
-		log:         log,
-		send:        send,
-		character:   character,
-		inventory:   inventory,
-		arbiter:     arbiter,
-		limiter:     limiter,
-		retryAt:     make(map[uint32]time.Time),
-		failures:    make(map[uint32]int),
-		pendingSlot: make(map[uint8]pendingEquipSync),
+		config:          config,
+		log:             log,
+		send:            send,
+		character:       character,
+		inventory:       inventory,
+		arbiter:         arbiter,
+		limiter:         limiter,
+		retryAt:         make(map[uint32]time.Time),
+		failures:        make(map[uint32]int),
+		pendingSlot:     make(map[uint8]pendingEquipSync),
+		qualityRejected: make(map[uint32]struct{}),
+	}
+}
+
+func (e *Equipper) SetCraftCatalog(catalog *CraftCatalog) {
+	if e != nil {
+		e.craftCatalog = catalog
 	}
 }
 
@@ -158,6 +167,16 @@ func (e *Equipper) Handle(packet gsprotocol.Packet, now time.Time) bool {
 		return true
 	}
 	return false
+}
+
+// Active reports an equip request already sent to the server. A dirty
+// inventory alone is only queued work and must not interrupt PK/activity maps.
+func (e *Equipper) Active() bool {
+	return e != nil && e.waiting
+}
+
+func (e *Equipper) Queued() bool {
+	return e != nil && e.config.EnableAutoEquip && e.inventoryDirty
 }
 
 // Tick rà lại túi đồ theo chu kỳ và mặc món tốt hơn nếu có.
@@ -251,6 +270,20 @@ func (e *Equipper) scan(now time.Time, state gschar.State) {
 			// không suy lại từ DetailType.
 			worn[item.X] = scoreCandidate(item, who)
 		case gsitem.IsBagRoom(item.Room):
+			if !exactWeaponAllowed(item, who) {
+				continue
+			}
+			if allowed, reason := craftedEquipmentAllowed(item, e.craftCatalog); !allowed {
+				if _, logged := e.qualityRejected[item.ID]; !logged {
+					e.qualityRejected[item.ID] = struct{}{}
+					e.log.Event("EQUIP_CRAFTED_SKIPPED", "item_id", item.ID,
+						"reason", reason, "genre", item.Template.Genre,
+						"detail", item.Template.Detail,
+						"particular", item.Template.Particular,
+						"level", item.Template.Level)
+				}
+				continue
+			}
 			if _, pending := e.pendingSlot[slot]; pending {
 				continue
 			}
@@ -316,8 +349,38 @@ func characterFor(state gschar.State) gsequip.Character {
 	}
 	if faction, ok := gsfaction.Get(state.Faction); ok {
 		who.Series = faction.Series
+		if route, found := faction.Route(state.Route); found {
+			who.WeaponCategory = route.WeaponCategory
+		}
 	}
 	return who
+}
+
+func craftedEquipmentAllowed(item gsitem.Item, catalog *CraftCatalog) (bool, string) {
+	if catalog != nil && catalog.IsCraftProduct(item.Template, item.Series) &&
+		!item.HasSyncFields(gsitem.SyncCustom) {
+		return false, "maker_sync_incomplete"
+	}
+	if item.CustomType != gsitem.CustomTypeMaker {
+		return true, ""
+	}
+	if catalog == nil || !catalog.IsOrangeFourPercentProduct(item.Template, item.Series) {
+		return false, "not_f8_orange_4_percent"
+	}
+	if !gsitem.IsWeaponDetail(item.Template.Detail) {
+		return true, ""
+	}
+	return true, ""
+}
+
+func exactWeaponAllowed(item gsitem.Item, who gsequip.Character) bool {
+	if !gsitem.IsWeaponDetail(item.Template.Detail) {
+		return true
+	}
+	requirement, known := gsequip.Lookup(item.Template.Genre, item.Template.Detail,
+		item.Template.Particular, item.Template.Level)
+	return known && requirement.WeaponCategory != 0 && who.WeaponCategory != 0 &&
+		requirement.WeaponCategory == who.WeaponCategory
 }
 
 // scoreCandidate chấm điểm một món: yêu cầu cấp trước, rồi tới độ quý, rồi tới

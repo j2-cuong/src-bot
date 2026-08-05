@@ -1,5 +1,6 @@
 -- Typed bot-only server operations. This bridge is intentionally separate
 -- from bot_item_grant.lua so existing grants and cooldowns do not change.
+Require("\\script\\item\\function\\repairequip.lua");
 Require("\\script\\iDoctor\\BuaCuongHoa\\RutCuongHoa.lua");
 
 Item.tbBotOperations = Item.tbBotOperations or {};
@@ -33,7 +34,8 @@ tb.nMaxItemCount = 16;
 tb.nMaxExchangeBatches = 8;
 tb.nMaxMoneyTarget = 2147483647;
 tb.nEarnReason = 102;
-tb.tbKimTeCapacity = { [1] = 100, [2] = 1000, [3] = 10000, [4] = 100000 };
+tb.nKimTeLevel = 3;
+tb.nKimTeCapacity = 10000;
 tb.EFFECT_PHASE_AUTHORIZED = 0;
 tb.EFFECT_PHASE_MUTATION_INTENT = 10;
 tb.EFFECT_PHASE_INPUT_APPLIED = 20;
@@ -51,12 +53,18 @@ tb.tbDailyTeamDone = tb.tbDailyTeamDone or {};
 tb.tbEffects = tb.tbEffects or {};
 tb.tbPendingEffects = tb.tbPendingEffects or {};
 tb.tbRoleInFlight = tb.tbRoleInFlight or {};
+tb.tbRuntimeFailed = tb.tbRuntimeFailed or {};
+tb.nRuntimeRevision = 3;
 tb.nRosterLoaded = 0;
 tb.nLedgerLoaded = 0;
 
 function tb:Start()
-	if (self.nTimerId) then
+	if (self.nTimerId and self.nStartedRevision == self.nRuntimeRevision) then
 		return 1;
+	end
+	if (self.nTimerId) then
+		Timer:Close(self.nTimerId);
+		self.nTimerId = nil;
 	end
 	self:LoadRoster();
 	self:LoadPolicy();
@@ -68,6 +76,7 @@ function tb:Start()
 	end
 	self.nLedgerLoaded = GetTime();
 	self.nTimerId = Timer:Register(self.nPollSeconds * Env.GAME_FPS, self.OnTimer, self);
+	self.nStartedRevision = self.nRuntimeRevision;
 	print("[BotOperations] enabled, poll="..self.nPollSeconds.."s");
 	return 1;
 end
@@ -540,13 +549,19 @@ function tb:BuildPendingEffectRow(szRequestId, tbEffect, nNow)
 		return { "v1", szRequestId, tbEffect.szRole, tbEffect.szOperation,
 			tbMeta.nOldId, tbMeta.nNewId, tbMeta.nExpectedEnhance, nNow };
 	elseif (tbEffect.szOperation == "CRYSTAL_EXCHANGE") then
-		local nFrom, nTo, nBind, nBatches = string.match(tbEffect.szSignature or "",
-			"^exchange:(%d+):(%d+):(%d+):(%d+)$");
+		local nFrom, nTo, nBind, nBatches, nSourceId = string.match(tbEffect.szSignature or "",
+			"^exchange:(%d+):(%d+):(%d+):(%d+):(%d+)$");
+		if (not nFrom) then
+			nFrom, nTo, nBind, nBatches = string.match(tbEffect.szSignature or "",
+				"^exchange:(%d+):(%d+):(%d+):(%d+)$");
+			nSourceId = 0;
+		end
 		if (not nFrom) then
 			return nil;
 		end
 		return { "v1", szRequestId, tbEffect.szRole, tbEffect.szOperation,
-			tonumber(nFrom), tonumber(nTo), tonumber(nBind), tonumber(nBatches), nNow };
+			tonumber(nFrom), tonumber(nTo), tonumber(nBind), tonumber(nBatches),
+			tonumber(nSourceId) or 0, nNow };
 	end
 	return nil;
 end
@@ -562,7 +577,7 @@ function tb:ProcessPendingEffects(nNow)
 		local tbEffect = self.tbPendingEffects[szRequestId];
 		local tbRow = tbEffect and self:BuildPendingEffectRow(szRequestId, tbEffect, nNow);
 		if (tbRow) then
-			local bAttempted, nRowWork = self:ProcessRow(tbRow, nNow);
+			local bAttempted, nRowWork = self:ProcessRowProtected(tbRow, nNow);
 			if (bAttempted == 1) then
 				nHandled = nHandled + 1;
 				nWork = nWork + math.max(1, tonumber(nRowWork) or 1);
@@ -576,6 +591,19 @@ function tb:ProcessPendingEffects(nNow)
 end
 
 function tb:OnTimer()
+	local nGlobalDepth = Setting.tbGolbalObjStack and #Setting.tbGolbalObjStack or 0;
+	local bCall, nResult = Lib:CallBack({ self.OnTimerUnsafe, self });
+	if (bCall) then
+		return nResult or 1;
+	end
+	while (Setting.tbGolbalObjStack and #Setting.tbGolbalObjStack > nGlobalDepth) do
+		Setting:RestoreGlobalObj();
+	end
+	print(string.format("[BotOperations] timer_runtime_error error=%s", tostring(nResult or "unknown")));
+	return 1;
+end
+
+function tb:OnTimerUnsafe()
 	local nNow = GetTime();
 	if (nNow - self.nRosterLoaded >= self.nRosterReload) then
 		self:LoadRoster();
@@ -598,7 +626,7 @@ function tb:OnTimer()
 		return 1;
 	end
 	for nRow = 1, #tbFile do
-		local bAttempted, nRowWork = self:ProcessRow(tbFile[nRow], nNow);
+		local bAttempted, nRowWork = self:ProcessRowProtected(tbFile[nRow], nNow);
 		if (bAttempted == 1) then
 			nHandled = nHandled + 1;
 			nWork = nWork + math.max(1, tonumber(nRowWork) or 1);
@@ -608,6 +636,32 @@ function tb:OnTimer()
 		end
 	end
 	return 1;
+end
+
+function tb:ProcessRowProtected(tbRow, nNow)
+	local szRequestId = tbRow and tbRow[2];
+	if (szRequestId and self.tbRuntimeFailed[szRequestId]) then
+		return 0;
+	end
+	local nGlobalDepth = Setting.tbGolbalObjStack and #Setting.tbGolbalObjStack or 0;
+	local bCall, bAttempted, nRowWork = Lib:CallBack({ self.ProcessRow, self, tbRow, nNow });
+	if (bCall) then
+		return bAttempted, nRowWork;
+	end
+	while (Setting.tbGolbalObjStack and #Setting.tbGolbalObjStack > nGlobalDepth) do
+		Setting:RestoreGlobalObj();
+	end
+	local szRole = tbRow and tbRow[3] or "";
+	local szOperation = tbRow and tbRow[4] or "";
+	print(string.format("[BotOperations] runtime_error request=%s role=%s op=%s error=%s",
+		tostring(szRequestId or ""), tostring(szRole), tostring(szOperation), tostring(bAttempted or "unknown")));
+	if (szRequestId and szRequestId ~= "" and szRole ~= "" and szOperation ~= "" and
+		not self.tbProcessed[szRequestId] and not self.tbEffects[szRequestId]) then
+		self:Finish(szRequestId, szRole, szOperation, "REJECTED", "runtime_error");
+	else
+		self.tbRuntimeFailed[szRequestId or ""] = 1;
+	end
+	return 1, 1;
 end
 
 function tb:ProcessRow(tbRow, nNow)
@@ -773,6 +827,9 @@ function tb:ProcessDailyResource(pPlayer, tbRow, nNow)
 	if (pPlayer.nTeamId <= 0 or pPlayer.IsCaptain() ~= 1) then
 		return 0, "not_current_party_captain";
 	end
+	-- Do not rely on the periodic reload when a reconnect sends a request near
+	-- another GameServer's completed write.
+	self:LoadDaily();
 	local szDay = GetLocalDate("%Y%m%d");
 	local szTeamKey = self:DailyTeamKey(szDay, nTeam);
 	if (self.tbDailyTeamDone[szTeamKey]) then
@@ -906,11 +963,21 @@ function tb:AddItemsToTargetResumable(pPlayer, nGenre, nDetail, nParticular, nLe
 	if (nNeed <= 0) then
 		return 1, 0;
 	end
-	if (self:CanAdd(pPlayer, nGenre, nDetail, nParticular, nLevel, nAddBind, nNeed) ~= 1) then
+	if (self:CanAdd(pPlayer, nGenre, nDetail, nParticular, nLevel, nAddBind, nNeed) ~= 1 or
+		pPlayer.CountFreeBagCell() < nNeed) then
 		return 0, 0, "item_target_bag_full";
 	end
-	pPlayer.AddStackItem(nGenre, nDetail, nParticular, nLevel,
-		{ bForceBind = nAddBind, bMsg = 0 }, nNeed);
+	local nCreated = 0;
+	for nIndex = 1, nNeed do
+		-- AddItemEx forwards bForceBind into KItem.AddPlayerItem, so binding is
+		-- part of the native create operation and survives effect resumption.
+		local pItem = pPlayer.AddItemEx(nGenre, nDetail, nParticular, nLevel,
+			{ bForceBind = nAddBind, bMsg = 0 });
+		if (not pItem) then
+			return 0, nCreated, "item_add_pending";
+		end
+		nCreated = nCreated + 1;
+	end
 	local nAfter = pPlayer.GetItemCountInBags(
 		nGenre, nDetail, nParticular, nLevel, -1, nCountBind);
 	local nAdded = math.max(0, nAfter - nCurrent);
@@ -943,6 +1010,19 @@ function tb:FindPlayerEquipmentById(pPlayer, nEquipmentId)
 		for _, nIndex in ipairs(tbIndexes) do
 			local pItem = KItem.GetItemObj(nIndex);
 			if (pItem and pItem.dwId == nEquipmentId and pItem.IsEquip() == 1) then
+				return pItem, nRoom;
+			end
+		end
+	end
+	return nil;
+end
+
+function tb:FindPlayerBagItemById(pPlayer, nItemId)
+	for _, nRoom in ipairs(Item.BAG_ROOM or {}) do
+		local tbIndexes = pPlayer.FindAllItem(nRoom) or {};
+		for _, nIndex in ipairs(tbIndexes) do
+			local pItem = KItem.GetItemObj(nIndex);
+			if (pItem and pItem.dwId == nItemId) then
 				return pItem, nRoom;
 			end
 		end
@@ -1014,7 +1094,6 @@ end
 
 function tb:QuoteKimTeRepair(pPlayer, pEquip)
 	local nQuote, nAddDur, nResidualId, nResidualPoints;
-	Setting:SetGlobalObj(pPlayer);
 	nQuote, nAddDur = Item:CalcItemRepairPrice(pEquip);
 	if (nQuote and nQuote > 0 and nAddDur and nAddDur > 0) then
 		for _, nRoom in ipairs(Item.BAG_ROOM or {}) do
@@ -1040,17 +1119,7 @@ function tb:QuoteKimTeRepair(pPlayer, pEquip)
 			end
 		end
 	end
-	Setting:RestoreGlobalObj();
 	return nQuote, nAddDur, nResidualId, nResidualPoints;
-end
-
-function tb:KimTeLevelForPoints(nPoints)
-	for nLevel = 1, 4 do
-		if (nPoints <= self.tbKimTeCapacity[nLevel]) then
-			return nLevel;
-		end
-	end
-	return 4;
 end
 
 function tb:UpdateRepairEffect(szRequestId, tbEffect, nProvisionState)
@@ -1121,7 +1190,10 @@ function tb:ProcessKimTe(pPlayer, tbRow, szRequestId)
 		return 0, string.format("kimte_residual_usable:%.0f:%d",
 			nResidualId, nResidualPoints or 0);
 	end
-	local nLevel = self:KimTeLevelForPoints(nQuote);
+	local nLevel = self.nKimTeLevel;
+	if (nQuote > self.nKimTeCapacity) then
+		return 0, "kimte_quote_exceeds_level3_capacity";
+	end
 	if (self:CanAdd(pPlayer, 18, 1, 2, nLevel, 1, 1) ~= 1) then
 		return 0, "kimte_bag_full";
 	end
@@ -1328,11 +1400,16 @@ function tb:ProcessCrystalExchange(pPlayer, tbRow, szRequestId)
 	local nTo = tonumber(tbRow[6]);
 	local nBind = tonumber(tbRow[7]);
 	local nBatches = tonumber(tbRow[8]);
+	local nSourceId = 0;
+	if (#tbRow >= 10) then
+		nSourceId = tonumber(tbRow[9]);
+	end
 	if (not nFrom or not nTo or nFrom < 1 or nFrom > 12 or nTo < 1 or nTo > 12 or
 		math.abs(nFrom - nTo) ~= 1 or (nBind ~= 0 and nBind ~= 1) or not nBatches or
 		nFrom ~= math.floor(nFrom) or nTo ~= math.floor(nTo) or
 		nBatches ~= math.floor(nBatches) or nBatches < 1 or
-		nBatches > self.nMaxExchangeBatches) then
+		nBatches > self.nMaxExchangeBatches or not nSourceId or nSourceId < 0 or
+		nSourceId ~= math.floor(nSourceId)) then
 		return 0, "invalid_exchange_request";
 	end
 	local nInput = nBatches;
@@ -1342,11 +1419,23 @@ function tb:ProcessCrystalExchange(pPlayer, tbRow, szRequestId)
 		nOutput = nBatches;
 	end
 	local szSignature = string.format("exchange:%d:%d:%d:%d", nFrom, nTo, nBind, nBatches);
+	if (nSourceId > 0) then
+		szSignature = string.format("exchange:%d:%d:%d:%d:%.0f",
+			nFrom, nTo, nBind, nBatches, nSourceId);
+	end
 	local tbEffect = self.tbEffects[szRequestId];
 	if (not tbEffect) then
 		local nHaveFrom = pPlayer.GetItemCountInBags(18, 1, 114, nFrom, -1, nBind);
 		if (nHaveFrom < nInput) then
 			return 0, string.format("exchange_input_missing:%d:%d", nHaveFrom, nInput);
+		end
+		if (nSourceId > 0) then
+			local pSource = self:FindPlayerBagItemById(pPlayer, nSourceId);
+			if (not pSource or pSource.nGenre ~= 18 or pSource.nDetail ~= 1 or
+				pSource.nParticular ~= 114 or pSource.nLevel ~= nFrom or
+				pSource.IsBind() ~= nBind or (tonumber(pSource.nCount) or 1) < nInput) then
+				return 0, "exchange_source_invalid";
+			end
 		end
 		local nHaveTo = pPlayer.GetItemCountInBags(18, 1, 114, nTo, -1, nBind);
 		tbEffect = self:EnsureEffect(szRequestId, pPlayer.szName, "CRYSTAL_EXCHANGE",
@@ -1393,7 +1482,24 @@ function tb:ProcessCrystalExchange(pPlayer, tbRow, szRequestId)
 			return 0, "exchange_consume_intent_write_failed", 1, 1;
 		end
 		local nRemainingInput = nCurrentFrom - tbEffect.nTargetA;
-		pPlayer.ConsumeItemInBags2(nRemainingInput, 18, 1, 114, nFrom, -1, nBind);
+		if (nSourceId > 0) then
+			local pSource = self:FindPlayerBagItemById(pPlayer, nSourceId);
+			local nSourceCount = pSource and (tonumber(pSource.nCount) or 1) or 0;
+			if (not pSource or pSource.nGenre ~= 18 or pSource.nDetail ~= 1 or
+				pSource.nParticular ~= 114 or pSource.nLevel ~= nFrom or
+				pSource.IsBind() ~= nBind or nSourceCount < nRemainingInput) then
+				return 0, "exchange_source_state_conflict", math.max(1, nWork), 1;
+			end
+			if (nSourceCount == nRemainingInput) then
+				if (pPlayer.DelItem(pSource) ~= 1) then
+					return 0, "exchange_source_consume_failed", math.max(1, nWork), 1;
+				end
+			elseif (pSource.SetCount(nSourceCount - nRemainingInput) ~= 1) then
+				return 0, "exchange_source_count_failed", math.max(1, nWork), 1;
+			end
+		else
+			pPlayer.ConsumeItemInBags2(nRemainingInput, 18, 1, 114, nFrom, -1, nBind);
+		end
 		local nAfterConsume = pPlayer.GetItemCountInBags(18, 1, 114, nFrom, -1, nBind);
 		nWork = nWork + math.max(0, nCurrentFrom - nAfterConsume);
 		if (nAfterConsume < tbEffect.nTargetA) then
@@ -1431,8 +1537,11 @@ function tb:ProcessCrystalExchange(pPlayer, tbRow, szRequestId)
 	if (self:UpdateEffectPhase(szRequestId, tbEffect, self.EFFECT_PHASE_DONE) ~= 1) then
 		return 0, "exchange_done_receipt_pending", math.max(1, nWork), 1;
 	end
-	return 1, string.format("from=%d to=%d bind=%d input=%d output=%d", nFrom, nTo,
-		nBind, nInput, nOutput), math.max(1, nWork);
+	return 1, string.format("from=%d to=%d bind=%d input=%d output=%d source=%.0f", nFrom, nTo,
+		nBind, nInput, nOutput, nSourceId), math.max(1, nWork);
 end
 
+if (tb.nTimerId) then
+	tb:Start();
+end
 ServerEvent:RegisterServerStartFunc(tb.Start, tb);

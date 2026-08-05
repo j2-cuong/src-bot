@@ -38,6 +38,8 @@ type Snapshot struct {
 	TeamID       uint32
 	TeamLeaderID gsscript.PlayerID
 	TeamMembers  []string
+	// TeamKnown distinguishes authoritative TeamID=0 from login-time zero state.
+	TeamKnown bool
 
 	// Kin là KINSTATE của chính bot; KinID = 0 nghĩa là chưa có tộc.
 	Kin gskin.State

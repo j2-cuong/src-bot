@@ -63,20 +63,21 @@ type ShellTradeController struct {
 	deadline    time.Time
 	nextAttempt time.Time
 
-	initiator    bool
-	leaderSide   bool
-	peerNPCID    uint32
-	peerPlayerID uint32
-	batch        []gsitem.Item
-	batchIDs     []uint32
-	ownLockSent  time.Time
-	confirmAt    time.Time
-	confirmCode  uint32
-	requestSent  bool
-	trading      bool
-	deferredLock *gstrade.Event
-	outbox       []pendingShellTradeSend
-	flushing     bool
+	initiator       bool
+	leaderSide      bool
+	peerNPCID       uint32
+	peerPlayerID    uint32
+	batch           []gsitem.Item
+	batchIDs        []uint32
+	ownLockSent     time.Time
+	confirmAt       time.Time
+	confirmCode     uint32
+	requestSent     bool
+	trading         bool
+	deferredLock    *gstrade.Event
+	pendingRequests []gstrade.Event
+	outbox          []pendingShellTradeSend
+	flushing        bool
 }
 
 func NewShellTradeController(log *botlog.Logger, send Sender, world *gsworld.World,
@@ -99,6 +100,23 @@ func (controller *ShellTradeController) Active() bool {
 	return controller != nil && (controller.state != shellTradeIdle || len(controller.outbox) != 0)
 }
 
+func (controller *ShellTradeController) CanStartMemberTransfer() bool {
+	if controller == nil || controller.world == nil || controller.team == nil ||
+		controller.inventory == nil {
+		return false
+	}
+	self, known := controller.world.Self()
+	if !known || self.PlayerID == 0 || controller.team.TeamID() == 0 {
+		return false
+	}
+	leaderPlayerID := controller.team.LeaderID()
+	if leaderPlayerID == 0 || leaderPlayerID == self.PlayerID {
+		return false
+	}
+	leader, visible := controller.world.EntityByPlayerID(leaderPlayerID)
+	return visible && leader.ID != 0 && len(controller.shellBatch()) > 0
+}
+
 // Handle processes the S2C player-trade family. It returns true for every
 // player-trade packet, including rejected or malformed requests.
 func (controller *ShellTradeController) Handle(packet gsprotocol.Packet, now time.Time) bool {
@@ -116,7 +134,11 @@ func (controller *ShellTradeController) Handle(packet gsprotocol.Packet, now tim
 
 	switch event.Subprotocol {
 	case gstrade.S2CRequest:
-		controller.handleRequest(event, now)
+		if event.Cancel {
+			controller.handleRequest(event, now)
+		} else {
+			controller.enqueueRequest(event)
+		}
 	case gstrade.S2CResponse:
 		controller.handleResponse(event, now)
 	case gstrade.S2CTrading:
@@ -129,6 +151,45 @@ func (controller *ShellTradeController) Handle(packet gsprotocol.Packet, now tim
 		controller.handleEnd(event.Success, now)
 	}
 	return true
+}
+
+// PendingRequest reports an inbound leader-side trade intent. Packet handling
+// only records it; Bot starts it after higher-priority organization work yields.
+func (controller *ShellTradeController) PendingRequest() bool {
+	return controller != nil && len(controller.pendingRequests) != 0
+}
+
+func (controller *ShellTradeController) StartPendingRequest(now time.Time) bool {
+	if controller == nil || len(controller.pendingRequests) == 0 || controller.Active() {
+		return false
+	}
+	event := controller.pendingRequests[0]
+	if !controller.handleRequest(event, now) {
+		return false
+	}
+	controller.pendingRequests[0] = gstrade.Event{}
+	controller.pendingRequests = controller.pendingRequests[1:]
+	controller.Tick(now)
+	return controller.Active()
+}
+
+func (controller *ShellTradeController) enqueueRequest(event gstrade.Event) {
+	if event.NPCID == 0 {
+		return
+	}
+	if controller.Active() && controller.peerNPCID == event.NPCID {
+		controller.logDebug("SHELL_TRADE_REQUEST_DUPLICATE", "peer_npc_id", event.NPCID)
+		return
+	}
+	for _, pending := range controller.pendingRequests {
+		if pending.NPCID == event.NPCID {
+			controller.logDebug("SHELL_TRADE_REQUEST_DUPLICATE", "peer_npc_id", event.NPCID)
+			return
+		}
+	}
+	controller.pendingRequests = append(controller.pendingRequests, event)
+	controller.logEvent("SHELL_TRADE_REQUEST_QUEUED", "peer_npc_id", event.NPCID,
+		"queue_depth", len(controller.pendingRequests))
 }
 
 // Tick starts member transfers and advances timeout/confirmation timers.
@@ -220,26 +281,45 @@ func (controller *ShellTradeController) startMemberTransfer(now time.Time) {
 		})
 }
 
-func (controller *ShellTradeController) handleRequest(event gstrade.Event, now time.Time) {
+// handleRequest returns false only when the head request must remain queued
+// until the server has supplied authoritative Team/World identity data.
+func (controller *ShellTradeController) handleRequest(event gstrade.Event, now time.Time) bool {
 	if event.NPCID == 0 {
-		return
+		return true
 	}
 	if event.Cancel {
+		controller.removePendingRequests(event.NPCID)
 		if controller.Active() && controller.peerNPCID == event.NPCID {
 			controller.abort(now, "peer_cancelled", false)
 		}
-		return
+		return true
+	}
+	if controller.Active() || !controller.team.SnapshotKnown() {
+		return false
+	}
+	self, selfKnown := controller.world.Self()
+	if !selfKnown || self.PlayerID == 0 {
+		return false
+	}
+	if controller.team.TeamID() != 0 && controller.team.LeaderID() == 0 {
+		return false
 	}
 
 	requester, known := controller.world.Entity(event.NPCID)
-	allowed := !controller.Active() && known && requester.PlayerID != 0 &&
-		controller.isLeader() && controller.currentTeamMember(requester.PlayerID) && controller.acquire(now)
+	if !known || requester.PlayerID == 0 {
+		return false
+	}
+	allowed := len(hangoutSpotsFor(controller.world.MapTemplateID())) != 0 &&
+		self.PlayerID == controller.team.LeaderID() && controller.currentTeamMember(requester.PlayerID)
+	if allowed && !controller.acquire(now) {
+		return false
+	}
 	response, err := gstrade.BuildResponse(event.NPCID, allowed)
 	if err != nil {
 		if allowed {
 			controller.finish(now, true)
 		}
-		return
+		return true
 	}
 	if !allowed {
 		controller.queueTradeSend(now, response,
@@ -250,7 +330,7 @@ func (controller *ShellTradeController) handleRequest(event gstrade.Event, now t
 				controller.logError("SHELL_TRADE_RESPONSE_SEND_FAIL", "error", err,
 					"peer_npc_id", event.NPCID)
 			})
-		return
+		return true
 	}
 
 	controller.state = shellTradeWaiting
@@ -270,6 +350,26 @@ func (controller *ShellTradeController) handleRequest(event gstrade.Event, now t
 				"peer_npc_id", event.NPCID)
 			controller.finish(failedAt, true)
 		})
+	return true
+}
+
+func (controller *ShellTradeController) removePendingRequests(npcID uint32) {
+	if npcID == 0 || len(controller.pendingRequests) == 0 {
+		return
+	}
+	kept := controller.pendingRequests[:0]
+	for _, pending := range controller.pendingRequests {
+		if pending.NPCID != npcID {
+			kept = append(kept, pending)
+		}
+	}
+	removed := len(controller.pendingRequests) - len(kept)
+	clear(controller.pendingRequests[len(kept):])
+	controller.pendingRequests = kept
+	if removed != 0 {
+		controller.logEvent("SHELL_TRADE_PENDING_CANCELLED", "peer_npc_id", npcID,
+			"removed", removed, "queue_depth", len(controller.pendingRequests))
+	}
 }
 
 func (controller *ShellTradeController) handleResponse(event gstrade.Event, now time.Time) {

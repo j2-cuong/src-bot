@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -452,6 +453,13 @@ func (controller *botController) startCredential(credential accountvault.Credent
 			controller.mu.Lock()
 			delete(controller.active, usernameKey)
 			controller.mu.Unlock()
+		}()
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				fmt.Fprintf(os.Stderr,
+					"BOT_WORKER_PANIC account=%s role=%s mode=%s panic=%q\n%s",
+					record.Username, record.RoleName, mode, recovered, debug.Stack())
+			}
 		}()
 		if startDelay > 0 {
 			timer := time.NewTimer(startDelay)

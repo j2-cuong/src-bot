@@ -39,6 +39,12 @@ type CrystalExchangeRequest struct {
 	ToLevel   uint8
 	Bind      bool
 	Batches   int
+	SourceID  uint32
+}
+
+type targetedCrystalExchangeOperations interface {
+	RequestCrystalExchangeFrom(role string, fromLevel, toLevel, bind, batches int,
+		sourceID uint32, now time.Time) (string, error)
 }
 
 type crystalExchangeFlight struct {
@@ -55,6 +61,9 @@ type forgeState uint8
 
 const (
 	forgeIdle forgeState = iota
+	forgeSubmitEnhance
+	forgeWaitEnhanceResult
+	forgeWaitEnhanceSync
 	forgeSwitchNew
 	forgeWaitSwitch
 	forgeSubmitTransfer
@@ -64,18 +73,19 @@ const (
 	forgeWaitRollback
 )
 
-// ForgeController serializes equipment replacement and standalone crystal
-// exchange. Replacement always equips the candidate first, then asks the
-// internal GameServer bridge to transfer the old enhancement directly.
+// ForgeController serializes matrix enhancement, equipment replacement, and
+// standalone crystal exchange. Replacement equips the candidate first, then
+// asks the internal GameServer bridge to transfer the old enhancement.
 type ForgeController struct {
-	config     ForgeControllerConfig
-	log        *botlog.Logger
-	send       Sender
-	character  *gschar.Tracker
-	inventory  *gsitem.Inventory
-	operations AdminOperations
-	arbiter    *ItemOperationArbiter
-	limiter    *OperationLimiter
+	config       ForgeControllerConfig
+	log          *botlog.Logger
+	send         Sender
+	character    *gschar.Tracker
+	inventory    *gsitem.Inventory
+	operations   AdminOperations
+	arbiter      *ItemOperationArbiter
+	limiter      *OperationLimiter
+	craftCatalog *CraftCatalog
 
 	state      forgeState
 	stateSince time.Time
@@ -96,7 +106,19 @@ type ForgeController struct {
 	exchangeFlight  *crystalExchangeFlight
 	exchangeRetryAt time.Time
 	skippedUntil    map[uint32]time.Time
+	qualityRejected map[uint32]struct{}
 	blockedUntil    time.Time
+
+	enhancePlan       equipmentEnhancePlan
+	enhanceResult     gsenhance.Result
+	enhanceResultSeen bool
+	enhanceRetryAt    time.Time
+}
+
+func (c *ForgeController) SetCraftCatalog(catalog *CraftCatalog) {
+	if c != nil {
+		c.craftCatalog = catalog
+	}
 }
 
 func NewForgeController(config ForgeControllerConfig, log *botlog.Logger, send Sender,
@@ -110,15 +132,16 @@ func NewForgeController(config ForgeControllerConfig, log *botlog.Logger, send S
 		config.RetryDelay = 5 * time.Minute
 	}
 	return &ForgeController{
-		config:       config,
-		log:          log,
-		send:         send,
-		character:    character,
-		inventory:    inventory,
-		operations:   operations,
-		arbiter:      arbiter,
-		limiter:      limiter,
-		skippedUntil: make(map[uint32]time.Time),
+		config:          config,
+		log:             log,
+		send:            send,
+		character:       character,
+		inventory:       inventory,
+		operations:      operations,
+		arbiter:         arbiter,
+		limiter:         limiter,
+		skippedUntil:    make(map[uint32]time.Time),
+		qualityRejected: make(map[uint32]struct{}),
 	}
 }
 
@@ -169,10 +192,23 @@ func (c *ForgeController) QueueCrystalExchange(request CrystalExchangeRequest) e
 	return nil
 }
 
-// Handle records the authoritative equipment-switch acknowledgement. Direct
-// transfer completion is observed through the private queue receipt and item sync.
+// Handle records authoritative enhancement and equipment-switch results.
+// Inventory sync remains the final commit signal for both workflows.
 func (c *ForgeController) Handle(packet gsprotocol.Packet, _ time.Time) bool {
-	if c == nil || packet.Protocol != gsitem.ProtocolSwitchResult ||
+	if c == nil {
+		return false
+	}
+	if packet.Protocol == gsenhance.ProtocolEnhanceResult &&
+		(c.state == forgeWaitEnhanceResult || c.state == forgeWaitEnhanceSync) {
+		result, err := gsenhance.ParseResult(packet.Payload)
+		if err != nil || result.Mode != gsenhance.ModeEnhance {
+			return false
+		}
+		c.enhanceResult = result
+		c.enhanceResultSeen = true
+		return true
+	}
+	if packet.Protocol != gsitem.ProtocolSwitchResult ||
 		(c.state != forgeWaitSwitch && c.state != forgeWaitRollback) {
 		return false
 	}
@@ -207,10 +243,14 @@ func (c *ForgeController) Tick(now time.Time) {
 			c.tickActive(now)
 			return
 		}
+		if c.startEnhance(now) {
+			c.tickActive(now)
+			return
+		}
 		if c.config.EnableCrystalExchange && c.operations != nil && !now.Before(c.exchangeRetryAt) {
-			if request, ok := c.nextAutomaticUpgrade(c.inventory.Snapshot()); ok {
+			if request, ok := PlanNextCrystalExchange(c.inventory.Snapshot()); ok {
 				c.pendingExchange = &request
-				c.pendingOrigin = "auto_upgrade"
+				c.pendingOrigin = "enhance_matrix"
 				c.tickExchange(now)
 			}
 		}
@@ -219,8 +259,36 @@ func (c *ForgeController) Tick(now time.Time) {
 	c.tickActive(now)
 }
 
+func (c *ForgeController) CanStart(now time.Time) bool {
+	if c == nil || c.inventory == nil || c.character == nil || c.Active() {
+		return c != nil && c.Active()
+	}
+	state := c.character.State()
+	if state.HasLevel && (c.config.EnableForge || c.config.EnableEnhanceTransfer) {
+		if _, _, _, ok := c.findReplacement(now, state); ok {
+			return true
+		}
+	}
+	if c.config.EnableForge && !now.Before(c.enhanceRetryAt) {
+		if _, ok := planNextEquipmentEnhance(c.inventory.Snapshot()); ok {
+			return true
+		}
+	}
+	if c.config.EnableCrystalExchange && c.operations != nil && !now.Before(c.exchangeRetryAt) {
+		_, ok := PlanNextCrystalExchange(c.inventory.Snapshot())
+		return ok
+	}
+	return false
+}
+
 func (c *ForgeController) tickActive(now time.Time) {
 	switch c.state {
+	case forgeSubmitEnhance:
+		c.submitEnhance(now)
+	case forgeWaitEnhanceResult:
+		c.waitEnhanceResult(now)
+	case forgeWaitEnhanceSync:
+		c.waitEnhanceSync(now)
 	case forgeSwitchNew:
 		c.sendSwitchNew(now)
 	case forgeWaitSwitch:
@@ -271,8 +339,21 @@ func (c *ForgeController) submitExchange(request CrystalExchangeRequest, origin 
 	if request.Bind {
 		bind = 1
 	}
-	requestID, err := c.operations.RequestCrystalExchange(c.config.Role,
-		int(request.FromLevel), int(request.ToLevel), bind, request.Batches, now)
+	var requestID string
+	var err error
+	if request.SourceID != 0 {
+		targeted, ok := c.operations.(targetedCrystalExchangeOperations)
+		if !ok {
+			c.failExchange(now, "targeted_crystal_exchange_unavailable")
+			return
+		}
+		requestID, err = targeted.RequestCrystalExchangeFrom(c.config.Role,
+			int(request.FromLevel), int(request.ToLevel), bind, request.Batches,
+			request.SourceID, now)
+	} else {
+		requestID, err = c.operations.RequestCrystalExchange(c.config.Role,
+			int(request.FromLevel), int(request.ToLevel), bind, request.Batches, now)
+	}
 	if err != nil {
 		c.logError("FORGE_EXCHANGE_FAIL", "error", err)
 		c.pendingExchange = nil
@@ -283,7 +364,7 @@ func (c *ForgeController) submitExchange(request CrystalExchangeRequest, origin 
 	}
 	c.logEvent("FORGE_EXCHANGE_REQUESTED", "request_id", requestID,
 		"from", request.FromLevel, "to", request.ToLevel, "bind", bind,
-		"batches", request.Batches, "origin", origin)
+		"batches", request.Batches, "source_id", request.SourceID, "origin", origin)
 	c.exchangeFlight = &crystalExchangeFlight{
 		request: request, requestID: requestID, origin: origin,
 		inputBefore: inputBefore, outputBefore: outputBefore,
@@ -406,6 +487,19 @@ func (c *ForgeController) findReplacement(now time.Time, state gschar.State) (gs
 		slot, ok := gsitem.EquipSlot(item.Template.Detail)
 		if !ok {
 			continue
+		}
+		if gsitem.IsBagRoom(item.Room) {
+			if !exactWeaponAllowed(item, who) {
+				continue
+			}
+			if allowed, reason := craftedEquipmentAllowed(item, c.craftCatalog); !allowed {
+				if _, logged := c.qualityRejected[item.ID]; !logged {
+					c.qualityRejected[item.ID] = struct{}{}
+					c.logEvent("FORGE_REPLACEMENT_SKIPPED", "item_id", item.ID,
+						"reason", reason)
+				}
+				continue
+			}
 		}
 		entry := scoreCandidate(item, who)
 		if item.Room == gsitem.RoomEquip {
@@ -636,6 +730,9 @@ func (c *ForgeController) reset() {
 	c.pendingExchange = nil
 	c.pendingOrigin = ""
 	c.exchangeFlight = nil
+	c.enhancePlan = equipmentEnhancePlan{}
+	c.enhanceResult = gsenhance.Result{}
+	c.enhanceResultSeen = false
 }
 
 func (c *ForgeController) setState(state forgeState, now time.Time) {
@@ -684,27 +781,6 @@ func crystalBoundCount(items []gsitem.Item, level uint8, bound bool) int {
 		}
 	}
 	return total
-}
-
-func (c *ForgeController) nextAutomaticUpgrade(items []gsitem.Item) (CrystalExchangeRequest, bool) {
-	for level := uint8(minAutomaticCrystalExchangeLevel); level < gsenhance.MaxCrystalLevel; level++ {
-		for _, bound := range []bool{false, true} {
-			batches := crystalBoundCount(items, level, bound) / 3
-			if batches == 0 {
-				continue
-			}
-			if batches > maxCrystalExchangeBatches {
-				batches = maxCrystalExchangeBatches
-			}
-			return CrystalExchangeRequest{
-				FromLevel: level,
-				ToLevel:   level + 1,
-				Bind:      bound,
-				Batches:   batches,
-			}, true
-		}
-	}
-	return CrystalExchangeRequest{}, false
 }
 
 func exchangeBatchCounts(request CrystalExchangeRequest) (input, output int) {

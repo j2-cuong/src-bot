@@ -46,7 +46,15 @@ func LoadCraftCatalog(gameServerDir string) (*CraftCatalog, error) {
 		return nil, fmt.Errorf("read craft recipe header: %w", scanner.Err())
 	}
 	header := tabHeader(scanner.Text())
-	required := []string{"ID", "Belong", "SkillLevel", "Cost", "Produce1Genre", "Produce1Detail", "Produce1Parti", "Produce1Level", "Produce1Series"}
+	required := []string{
+		"ID", "Belong", "SkillLevel", "Cost",
+		"Produce1Genre", "Produce1Detail", "Produce1Parti", "Produce1Level",
+		"Produce1Luck", "Produce1Series", "Produce1Bind", "Produce1Rate",
+		"Produce2Genre", "Produce2Detail", "Produce2Parti", "Produce2Level",
+		"Produce2Luck", "Produce2Series", "Produce2Bind", "Produce2Rate",
+		"Produce3Genre", "Produce3Detail", "Produce3Parti", "Produce3Level",
+		"Produce3Luck", "Produce3Series", "Produce3Bind", "Produce3Rate",
+	}
 	for _, name := range required {
 		if _, ok := header[name]; !ok {
 			return nil, fmt.Errorf("craft recipe table is missing column %q", name)
@@ -161,29 +169,26 @@ func parseCraftRecipe(cells []string, header map[string]int, genes map[int]int) 
 	if err != nil {
 		return CraftRecipe{}, err
 	}
-	product, err := tabTemplate(cells, header, "Produce1")
-	if err != nil {
-		return CraftRecipe{}, err
-	}
-	series, err := tabUint(cells, header, "Produce1Series", 8)
-	if err != nil {
-		return CraftRecipe{}, err
-	}
 	recipe := CraftRecipe{
 		ID:                 uint16(id),
 		SkillID:            int(skillID),
 		RequiredSkillLevel: int(skillLevel),
-		Product:            product,
-		Series:             uint8(series),
 	}
-	productBind, err := tabUintOptional(cells, header, "Produce1Bind", 8)
-	if err != nil || productBind > 1 {
-		if err == nil {
-			err = fmt.Errorf("Produce1Bind must be 0 or 1")
+	for index := 1; index <= 3; index++ {
+		product, exists, err := parseCraftProduct(cells, header, index)
+		if err != nil {
+			return CraftRecipe{}, err
 		}
-		return CraftRecipe{}, err
+		if exists {
+			recipe.Products = append(recipe.Products, product)
+		}
 	}
-	recipe.ProductBound = productBind == 1
+	if len(recipe.Products) == 0 {
+		return CraftRecipe{}, fmt.Errorf("recipe has no product")
+	}
+	recipe.Product = recipe.Products[0].Template
+	recipe.ProductBound = recipe.Products[0].Bound
+	recipe.Series = recipe.Products[0].Series
 	if gene == 0 {
 		recipe.MakeCost = uint32(cost)
 	} else {
@@ -226,6 +231,51 @@ func parseCraftRecipe(cells []string, header map[string]int, genes map[int]int) 
 		}
 	}
 	return recipe, nil
+}
+
+func parseCraftProduct(cells []string, header map[string]int, index int) (CraftProduct, bool, error) {
+	prefix := fmt.Sprintf("Produce%d", index)
+	genre, err := tabUintOptional(cells, header, prefix+"Genre", 8)
+	if err != nil {
+		return CraftProduct{}, false, err
+	}
+	if genre == 0 {
+		return CraftProduct{}, false, nil
+	}
+	template, err := tabTemplate(cells, header, prefix)
+	if err != nil {
+		return CraftProduct{}, false, err
+	}
+	lucky, err := tabUintOptional(cells, header, prefix+"Luck", 8)
+	if err != nil {
+		return CraftProduct{}, false, err
+	}
+	series, err := tabUintOptional(cells, header, prefix+"Series", 8)
+	if err != nil {
+		return CraftProduct{}, false, err
+	}
+	bind, err := tabUintOptional(cells, header, prefix+"Bind", 8)
+	if err != nil || bind > 2 {
+		if err == nil {
+			err = fmt.Errorf("%sBind must be 0, 1, or 2", prefix)
+		}
+		return CraftProduct{}, false, err
+	}
+	rate, err := tabUintOptional(cells, header, prefix+"Rate", 8)
+	if err != nil || rate > 100 {
+		if err == nil {
+			err = fmt.Errorf("%sRate must be in 0..100", prefix)
+		}
+		return CraftProduct{}, false, err
+	}
+	return CraftProduct{
+		Template: template,
+		Lucky:    uint8(lucky),
+		Series:   uint8(series),
+		Bind:     uint8(bind),
+		Bound:    bind == 1,
+		Rate:     uint8(rate),
+	}, true, nil
 }
 
 func loadCraftShopItems(gameServerDir string) (map[gsitem.Template]CraftShopItem, error) {

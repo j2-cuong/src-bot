@@ -21,7 +21,7 @@ import (
 )
 
 // recordSize phải khớp với tools/equipgen.
-const recordSize = 13
+const recordSize = 15
 
 // sexAny đánh dấu món đồ không kén giới tính.
 const sexAny = 0xFF
@@ -30,11 +30,13 @@ const sexAny = 0xFF
 //
 // Giá trị 0 ở Faction/Series/Route nghĩa là không đòi hỏi. Sex dùng SexAny.
 type Requirement struct {
-	Level   byte
-	Sex     byte
-	Faction byte
-	Series  byte
-	Route   byte
+	Level          byte
+	Sex            byte
+	Faction        byte
+	Series         byte
+	Route          byte
+	WeaponCategory byte
+	BaseSeries     byte
 }
 
 // SexAny là giá trị Sex khi món đồ không kén giới tính.
@@ -42,11 +44,12 @@ const SexAny = sexAny
 
 // Character là những gì cần biết về nhân vật để đối chiếu điều kiện mặc.
 type Character struct {
-	Level   byte
-	Sex     byte
-	Faction byte
-	Series  byte
-	Route   byte
+	Level          byte
+	Sex            byte
+	Faction        byte
+	Series         byte
+	Route          byte
+	WeaponCategory byte
 }
 
 // Allows cho biết nhân vật có thoả điều kiện của món đồ không.
@@ -70,6 +73,10 @@ func (r Requirement) Allows(character Character) bool {
 	if r.Route != 0 && character.Route != 0 && r.Route != character.Route {
 		return false
 	}
+	if r.WeaponCategory != 0 && character.WeaponCategory != 0 &&
+		r.WeaponCategory != character.WeaponCategory {
+		return false
+	}
 	return true
 }
 
@@ -85,7 +92,7 @@ func init() {
 	table = decodeTable(encodedTable)
 }
 
-// decodeTable giải mã bảng đã đóng gói. Bố cục một bản ghi 13 byte:
+// decodeTable giải mã bảng đã đóng gói. Bố cục một bản ghi 15 byte:
 //
 //	[0..7]  khoá big-endian: genre<<48 | detail<<32 | particular<<16 | level
 //	[8]     cấp yêu cầu
@@ -93,6 +100,8 @@ func init() {
 //	[10]    môn phái, 0 = không đòi
 //	[11]    ngũ hành, 0 = không đòi
 //	[12]    hệ phái, 0 = không đòi
+//	[13]    loại vũ khí, 0 = không phải vũ khí/không biết
+//	[14]    ngũ hành gốc của template, 0 = không có/không biết
 func decodeTable(encoded string) []entry {
 	blob, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil || len(blob) < recordSize {
@@ -103,11 +112,13 @@ func decodeTable(encoded string) []entry {
 		result = append(result, entry{
 			key: binary.BigEndian.Uint64(blob[offset : offset+8]),
 			requirement: Requirement{
-				Level:   blob[offset+8],
-				Sex:     blob[offset+9],
-				Faction: blob[offset+10],
-				Series:  blob[offset+11],
-				Route:   blob[offset+12],
+				Level:          blob[offset+8],
+				Sex:            blob[offset+9],
+				Faction:        blob[offset+10],
+				Series:         blob[offset+11],
+				Route:          blob[offset+12],
+				WeaponCategory: blob[offset+13],
+				BaseSeries:     blob[offset+14],
 			},
 		})
 	}

@@ -101,6 +101,11 @@ func IsEquipGenre(genre uint8) bool {
 	return genre >= GenreEquipGeneral && genre <= GenreEquipGreen
 }
 
+// IsWeaponDetail matches KD_ISWEAPON from the native item definitions.
+func IsWeaponDetail(detail uint16) bool {
+	return detail == 1 || detail == 2
+}
+
 // ExtBagBarSlots là số ô của thanh gắn túi mở rộng: KD_ROOM_EXTBAGBAR_WIDTH =
 // emEXTBAGPOS_NUM = 3, cao 1 ô ($OLDSRC gamedatadef.h:179-180).
 const ExtBagBarSlots uint8 = 3

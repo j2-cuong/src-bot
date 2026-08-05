@@ -46,18 +46,20 @@ const (
 
 // recordSize là kích thước một bản ghi đã đóng gói. Xem gsequip.decodeTable cho
 // ý nghĩa từng byte; hai nơi phải khớp nhau.
-const recordSize = 13
+const recordSize = 15
 
 // sexAny đánh dấu món đồ không kén giới tính.
 const sexAny = 0xFF
 
 type record struct {
-	key     uint64
-	level   byte
-	sex     byte
-	faction byte
-	series  byte
-	route   byte
+	key        uint64
+	level      byte
+	sex        byte
+	faction    byte
+	series     byte
+	route      byte
+	category   byte
+	baseSeries byte
 }
 
 func main() {
@@ -155,6 +157,14 @@ func readSettingFile(path string, into map[uint64]record) (bool, error) {
 			key: packKey(genre, detail, particular, level),
 			sex: sexAny,
 		}
+		if series, ok := cellInt(cells, columns, "Series"); ok {
+			entry.baseSeries = clampByte(series)
+		}
+		if detail == 1 || detail == 2 {
+			if category, ok := cellInt(cells, columns, "Category"); ok {
+				entry.category = clampByte(category)
+			}
+		}
 		for slot := 1; slot <= 6; slot++ {
 			kind, ok := cellInt(cells, columns, fmt.Sprintf("ReqProp%dType", slot))
 			if !ok || kind == 0 {
@@ -212,7 +222,7 @@ func packKey(genre, detail, particular, level int) uint64 {
 
 // render đóng gói bảng thành base64 rồi bọc vào một file Go.
 //
-// Base64 chứ không phải mảng byte viết tay: 8700 món × 13 byte thành một literal
+// Base64 chứ không phải mảng byte viết tay: 8700 món × 15 byte thành một literal
 // []byte{...} là hơn nửa megabyte source, đọc diff không nổi mà build cũng chậm.
 func render(records []record) ([]byte, error) {
 	blob := make([]byte, 0, len(records)*recordSize)
@@ -224,6 +234,8 @@ func render(records []record) ([]byte, error) {
 		buffer[10] = entry.faction
 		buffer[11] = entry.series
 		buffer[12] = entry.route
+		buffer[13] = entry.category
+		buffer[14] = entry.baseSeries
 		blob = append(blob, buffer...)
 	}
 	encoded := base64.StdEncoding.EncodeToString(blob)

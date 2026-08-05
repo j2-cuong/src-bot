@@ -39,6 +39,8 @@ type Route struct {
 	// FirstSkillID là skill đầu tiên của hệ. Cộng một điểm vào nó là chốt hệ
 	// phái. Cả 24 hệ đều có ReqLevel = 10, MaxLevel = 20.
 	FirstSkillID int32
+	// WeaponCategory lấy từ WeaponLimit của FirstSkillID trong skill.txt.
+	WeaponCategory byte
 }
 
 // Faction là một môn phái.
@@ -79,85 +81,85 @@ var factions = [13]Faction{
 	1: {
 		ID: 1, Name: "Thiếu Lâm", MenuName: "Thiếu Lâm", Series: 1, SexLimit: int8(SexMale),
 		Routes: [2]Route{
-			{ID: 1, Name: "Đao Thiếu", MenuName: "Thiếu Lâm Đao", FirstSkillID: 21},
-			{ID: 2, Name: "Côn Thiếu", MenuName: "Thiếu Lâm Bỗng", FirstSkillID: 29},
+			{ID: 1, Name: "Đao Thiếu", MenuName: "Thiếu Lâm Đao", FirstSkillID: 21, WeaponCategory: 13},
+			{ID: 2, Name: "Côn Thiếu", MenuName: "Thiếu Lâm Bỗng", FirstSkillID: 29, WeaponCategory: 14},
 		},
 	},
 	2: {
 		ID: 2, Name: "Thiên Vương", MenuName: "Thiên Vương", Series: 1, SexLimit: SexAny,
 		Routes: [2]Route{
-			{ID: 1, Name: "Thương Thiên", MenuName: "Thiên Vương Thương", FirstSkillID: 38},
-			{ID: 2, Name: "Chùy Thiên", MenuName: "Thiên vương Chùy", FirstSkillID: 50},
+			{ID: 1, Name: "Thương Thiên", MenuName: "Thiên Vương Thương", FirstSkillID: 38, WeaponCategory: 15},
+			{ID: 2, Name: "Chùy Thiên", MenuName: "Thiên vương Chùy", FirstSkillID: 50, WeaponCategory: 16},
 		},
 	},
 	3: {
 		ID: 3, Name: "Đường Môn", MenuName: "Đường Môn", Series: 2, SexLimit: SexAny,
 		Routes: [2]Route{
-			{ID: 1, Name: "Hãm Tĩnh", MenuName: "Đường Môn Hạm Tĩnh", FirstSkillID: 69},
-			{ID: 2, Name: "Tụ Tiễn", MenuName: "Đường Môn Tụ Tiễn", FirstSkillID: 59},
+			{ID: 1, Name: "Hãm Tĩnh", MenuName: "Đường Môn Hạm Tĩnh", FirstSkillID: 69, WeaponCategory: 22},
+			{ID: 2, Name: "Tụ Tiễn", MenuName: "Đường Môn Tụ Tiễn", FirstSkillID: 59, WeaponCategory: 23},
 		},
 	},
 	4: {
 		ID: 4, Name: "Ngũ Độc", MenuName: "Ngũ Độc", Series: 2, SexLimit: SexAny,
 		Routes: [2]Route{
-			{ID: 1, Name: "Đao Độc", MenuName: "Ngũ Độc Đao", FirstSkillID: 76},
-			{ID: 2, Name: "Chưởng Độc", MenuName: "Ngũ Độc Chưởng", FirstSkillID: 86},
+			{ID: 1, Name: "Đao Độc", MenuName: "Ngũ Độc Đao", FirstSkillID: 76, WeaponCategory: 13},
+			{ID: 2, Name: "Chưởng Độc", MenuName: "Ngũ Độc Chưởng", FirstSkillID: 86, WeaponCategory: 11},
 		},
 	},
 	5: {
 		ID: 5, Name: "Nga My", MenuName: "Nga My", Series: 3, SexLimit: int8(SexFemale),
 		Routes: [2]Route{
-			{ID: 1, Name: "Chưởng Nga", MenuName: "Nga My Chưởng", FirstSkillID: 96},
-			{ID: 2, Name: "Phụ Trợ", MenuName: "Nga My Kiếm", FirstSkillID: 107},
+			{ID: 1, Name: "Chưởng Nga", MenuName: "Nga My Chưởng", FirstSkillID: 96, WeaponCategory: 11},
+			{ID: 2, Name: "Phụ Trợ", MenuName: "Nga My Kiếm", FirstSkillID: 107, WeaponCategory: 12},
 		},
 	},
 	6: {
 		ID: 6, Name: "Thúy Yên", MenuName: "Thúy Yên", Series: 3, SexLimit: SexAny,
 		Routes: [2]Route{
-			{ID: 1, Name: "Kiếm Thúy", MenuName: "Thúy Yên Kiếm", FirstSkillID: 111},
-			{ID: 2, Name: "Đao Thúy", MenuName: "Thúy Yên Đao", FirstSkillID: 120},
+			{ID: 1, Name: "Kiếm Thúy", MenuName: "Thúy Yên Kiếm", FirstSkillID: 111, WeaponCategory: 12},
+			{ID: 2, Name: "Đao Thúy", MenuName: "Thúy Yên Đao", FirstSkillID: 120, WeaponCategory: 13},
 		},
 	},
 	7: {
 		ID: 7, Name: "Cái Bang", MenuName: "Cái Bang", Series: 4, SexLimit: SexAny,
 		Routes: [2]Route{
-			{ID: 1, Name: "Chưởng Cái", MenuName: "Cái Bang Rồng", FirstSkillID: 128},
-			{ID: 2, Name: "Côn Cái", MenuName: "Cái Bang Bỗng", FirstSkillID: 137},
+			{ID: 1, Name: "Chưởng Cái", MenuName: "Cái Bang Rồng", FirstSkillID: 128, WeaponCategory: 11},
+			{ID: 2, Name: "Côn Cái", MenuName: "Cái Bang Bỗng", FirstSkillID: 137, WeaponCategory: 14},
 		},
 	},
 	8: {
 		ID: 8, Name: "Thiên Nhẫn", MenuName: "Thiên Nhẫn", Series: 4, SexLimit: SexAny,
 		Routes: [2]Route{
-			{ID: 1, Name: "Chiến Nhẫn", MenuName: "Chiến Nhẫn", FirstSkillID: 143},
-			{ID: 2, Name: "Ma Nhẫn", MenuName: "Ma Nhẫn", FirstSkillID: 151},
+			{ID: 1, Name: "Chiến Nhẫn", MenuName: "Chiến Nhẫn", FirstSkillID: 143, WeaponCategory: 15},
+			{ID: 2, Name: "Ma Nhẫn", MenuName: "Ma Nhẫn", FirstSkillID: 151, WeaponCategory: 13},
 		},
 	},
 	9: {
 		ID: 9, Name: "Võ Đang", MenuName: "Võ Đang", Series: 5, SexLimit: SexAny,
 		Routes: [2]Route{
-			{ID: 1, Name: "Khí Võ", MenuName: "Võ Đang Khí", FirstSkillID: 159},
-			{ID: 2, Name: "Kiếm Võ", MenuName: "Võ Đang Kiếm", FirstSkillID: 167},
+			{ID: 1, Name: "Khí Võ", MenuName: "Võ Đang Khí", FirstSkillID: 159, WeaponCategory: 12},
+			{ID: 2, Name: "Kiếm Võ", MenuName: "Võ Đang Kiếm", FirstSkillID: 167, WeaponCategory: 12},
 		},
 	},
 	10: {
 		ID: 10, Name: "Côn Lôn", MenuName: "Côn Lôn", Series: 5, SexLimit: SexAny,
 		Routes: [2]Route{
-			{ID: 1, Name: "Đao Côn", MenuName: "Côn Lôn Đao", FirstSkillID: 175},
-			{ID: 2, Name: "Kiếm Côn", MenuName: "Côn Lôn Kiếm", FirstSkillID: 188},
+			{ID: 1, Name: "Đao Côn", MenuName: "Côn Lôn Đao", FirstSkillID: 175, WeaponCategory: 13},
+			{ID: 2, Name: "Kiếm Côn", MenuName: "Côn Lôn Kiếm", FirstSkillID: 188, WeaponCategory: 12},
 		},
 	},
 	11: {
 		ID: 11, Name: "Minh Giáo", MenuName: "Minh Giáo", Series: 2, SexLimit: SexAny,
 		Routes: [2]Route{
-			{ID: 1, Name: "Chùy Minh", MenuName: "Minh Giáo Chùy", FirstSkillID: 194},
-			{ID: 2, Name: "Kiếm Minh", MenuName: "Minh Giáo Kiếm", FirstSkillID: 205},
+			{ID: 1, Name: "Chùy Minh", MenuName: "Minh Giáo Chùy", FirstSkillID: 194, WeaponCategory: 16},
+			{ID: 2, Name: "Kiếm Minh", MenuName: "Minh Giáo Kiếm", FirstSkillID: 205, WeaponCategory: 12},
 		},
 	},
 	12: {
 		ID: 12, Name: "Đoàn Thị", MenuName: "Đoàn Thị", Series: 3, SexLimit: SexAny,
 		Routes: [2]Route{
-			{ID: 1, Name: "Chỉ Đoàn", MenuName: "Đoàn Thị Chỉ", FirstSkillID: 213},
-			{ID: 2, Name: "Khí Đoàn", MenuName: "Đoàn Thị Kiếm", FirstSkillID: 226},
+			{ID: 1, Name: "Chỉ Đoàn", MenuName: "Đoàn Thị Chỉ", FirstSkillID: 213, WeaponCategory: 11},
+			{ID: 2, Name: "Khí Đoàn", MenuName: "Đoàn Thị Kiếm", FirstSkillID: 226, WeaponCategory: 12},
 		},
 	},
 }

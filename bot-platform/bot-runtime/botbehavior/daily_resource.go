@@ -23,29 +23,31 @@ type DailyResourceController struct {
 	retries   int
 	done      bool
 	day       string
+	clock     func() time.Time
+	ledgerAt  time.Time
 }
 
 const (
-	dailyRetryBase = 30 * time.Second
-	dailyRetryCap  = 30 * time.Minute
+	dailyRetryBase  = 30 * time.Second
+	dailyRetryCap   = 30 * time.Minute
+	dailyLedgerPoll = 2 * time.Second
 )
+
+type dailyResourceLedger interface {
+	DailyResourceGranted(team uint16, role string, now time.Time) bool
+}
 
 func NewDailyResourceController(config Config, log *botlog.Logger, operations AdminOperations,
 	limiter *OperationLimiter, team *TeamState, role string) *DailyResourceController {
 	return &DailyResourceController{
 		config: config, log: log, operations: operations, limiter: limiter, team: team, role: role,
+		clock: time.Now,
 	}
 }
 
 func (controller *DailyResourceController) Tick(now time.Time) {
-	day := now.Format("20060102")
-	if controller.day != day {
-		controller.day = day
-		controller.pendingID = ""
-		controller.nextTry = time.Time{}
-		controller.retries = 0
-		controller.done = false
-	}
+	controller.refreshDay(now)
+	controller.refreshLedger(now)
 	if !controller.config.EnableDailyPartyResource || controller.operations == nil ||
 		controller.config.TeamNumber == 0 || controller.config.TeamPosition != 1 || controller.done {
 		return
@@ -94,6 +96,78 @@ func (controller *DailyResourceController) Tick(now time.Time) {
 }
 
 func (controller *DailyResourceController) Done() bool { return controller.done }
+
+func (controller *DailyResourceController) Active() bool {
+	return controller != nil && controller.pendingID != ""
+}
+
+func (controller *DailyResourceController) CanRequest() bool {
+	if controller == nil {
+		return false
+	}
+	now := controller.currentTime()
+	controller.refreshDay(now)
+	controller.refreshLedger(now)
+	return controller.operations != nil && controller.config.TeamPosition == 1 && controller.canReceive()
+}
+
+func (controller *DailyResourceController) CanReceive() bool {
+	if controller == nil {
+		return false
+	}
+	now := controller.currentTime()
+	controller.refreshDay(now)
+	controller.refreshLedger(now)
+	return controller.canReceive()
+}
+
+func (controller *DailyResourceController) canReceive() bool {
+	return controller.config.EnableDailyPartyResource &&
+		controller.config.TeamNumber != 0 && controller.config.TeamPosition >= 1 &&
+		controller.config.TeamPosition <= 6 && !controller.done && controller.team != nil &&
+		controller.team.InTeam() && len(controller.team.MemberNames()) >= 2
+}
+
+func (controller *DailyResourceController) currentTime() time.Time {
+	if controller.clock != nil {
+		return controller.clock()
+	}
+	return time.Now()
+}
+
+func (controller *DailyResourceController) refreshDay(now time.Time) {
+	day := now.Format("20060102")
+	if controller.day == day {
+		return
+	}
+	controller.day = day
+	controller.pendingID = ""
+	controller.nextTry = time.Time{}
+	controller.retries = 0
+	controller.done = false
+	controller.ledgerAt = time.Time{}
+}
+
+func (controller *DailyResourceController) refreshLedger(now time.Time) {
+	if controller == nil || controller.done || controller.operations == nil ||
+		controller.config.TeamNumber == 0 || controller.role == "" ||
+		!controller.ledgerAt.IsZero() && now.Sub(controller.ledgerAt) < dailyLedgerPoll {
+		return
+	}
+	controller.ledgerAt = now
+	ledger, ok := controller.operations.(dailyResourceLedger)
+	if !ok || !ledger.DailyResourceGranted(controller.config.TeamNumber, controller.role, now) {
+		return
+	}
+	controller.pendingID = ""
+	controller.nextTry = time.Time{}
+	controller.retries = 0
+	controller.done = true
+	if controller.log != nil {
+		controller.log.Event("DAILY_RESOURCE_LEDGER_CONFIRMED", "day", controller.day,
+			"team_number", controller.config.TeamNumber)
+	}
+}
 
 func (controller *DailyResourceController) scheduleRetry(now time.Time, detail string) {
 	controller.retries++
