@@ -256,6 +256,9 @@ func (r *RepairController) Tick(now time.Time) bool {
 		return true
 	}
 	if err := r.send.Send(gsrepair.BuildUseItem(useItem.Room, useItem.X, useItem.Y)); err != nil {
+		if SendThrottled(err) {
+			return true
+		}
 		r.error("REPAIR_USE_SEND_FAIL", err, "kimte", useItem.ID)
 		r.skipCurrent("kimte_use_send_failed", equipment.Durability, equipment.MaxDurability)
 		return true
@@ -425,6 +428,9 @@ func (r *RepairController) reconcileWait(snapshot []gsitem.Item, now time.Time) 
 			return
 		}
 		if err := r.send.Send(gsrepair.BuildRepairItem(r.equipmentID, r.useItemID)); err != nil {
+			if SendThrottled(err) {
+				return
+			}
 			r.error("REPAIR_SEND_FAIL", err, "equipment", r.equipmentID)
 			r.skipCurrent("repair_send_failed", 0, 0)
 			return

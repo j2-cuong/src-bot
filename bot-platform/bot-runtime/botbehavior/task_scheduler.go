@@ -18,18 +18,23 @@ type TaskTransitionLogger interface {
 	Event(event string, keyValues ...any)
 }
 
+type taskScopeLogger interface {
+	BeginTaskScope(taskID string, generation uint64) func()
+}
+
 // TaskScheduler reconciles independently registered task states and executes
 // at most one bounded step per RunOne call.
 type TaskScheduler struct {
 	character string
 	log       TaskTransitionLogger
 
-	registrations map[TaskID]TaskRegistration
-	states        map[TaskID]TaskRuntimeState
-	order         []TaskID
-	stepCounts    map[TaskID]*atomic.Uint64
-	leases        SchedulerState
-	graphErr      error
+	registrations    map[TaskID]TaskRegistration
+	states           map[TaskID]TaskRuntimeState
+	order            []TaskID
+	stepCounts       map[TaskID]*atomic.Uint64
+	leases           SchedulerState
+	graphErr         error
+	lifecycleBlocked bool
 }
 
 // Scheduler is the short public name used by runtime wiring.
@@ -158,6 +163,34 @@ func (scheduler *TaskScheduler) ValidateGraph() error {
 	}
 	scheduler.graphErr = nil
 	return nil
+}
+
+// GraphOK reports whether the complete registered task graph passed validation.
+func (scheduler *TaskScheduler) GraphOK() bool {
+	return scheduler != nil && scheduler.graphErr == nil
+}
+
+// SetLifecycleBlocked closes action and movement lanes immediately on death or
+// revive while preserving item/dialog receipts that may already be committed.
+func (scheduler *TaskScheduler) SetLifecycleBlocked(blocked bool) {
+	if scheduler == nil || scheduler.lifecycleBlocked == blocked {
+		return
+	}
+	scheduler.lifecycleBlocked = blocked
+	if !blocked {
+		return
+	}
+	scheduler.setLease(LeaseAction, TaskLease{})
+	scheduler.setLease(LeaseMovement, TaskLease{})
+	for _, id := range scheduler.order {
+		state := cloneTaskRuntimeState(scheduler.states[id])
+		scheduler.syncTaskLeases(&state)
+		scheduler.states[id] = state
+	}
+}
+
+func (scheduler *TaskScheduler) LifecycleBlocked() bool {
+	return scheduler != nil && scheduler.lifecycleBlocked
 }
 
 // Reconcile updates every task from the same authoritative snapshot. Callbacks
@@ -304,6 +337,11 @@ func (scheduler *TaskScheduler) RunOne(snapshot TaskSnapshotView, now time.Time)
 		state.LastAttemptAt = now
 		scheduler.syncTaskLeases(&state)
 		scheduler.states[id] = cloneTaskRuntimeState(state)
+		finishLogScope := func() {}
+		if scopedLog, ok := scheduler.log.(taskScopeLogger); ok {
+			finishLogScope = scopedLog.BeginTaskScope(string(id), state.Generation)
+		}
+		defer finishLogScope()
 		scheduler.logTransition(oldState, state, now)
 
 		registration := scheduler.registrations[id]
@@ -429,6 +467,9 @@ func (scheduler *TaskScheduler) blockedBySchedulerPolicy(state TaskRuntimeState,
 			return TaskStatusWaitingData, "snapshot_unknown:" + string(kind), true
 		}
 	}
+	if scheduler.lifecycleBlocked && state.Status == TaskStatusReady && hasLifecycleGatedLease(state.RequiredLeases) {
+		return TaskStatusParked, "lifecycle_action_gate", true
+	}
 	if state.Status == TaskStatusFailedRetryable {
 		if !state.NextEligibleAt.IsZero() && now.Before(state.NextEligibleAt) {
 			return TaskStatusCooldown, "next_eligible_at", true
@@ -508,6 +549,9 @@ func (scheduler *TaskScheduler) readyTasks(now time.Time) []TaskID {
 	for index, id := range scheduler.order {
 		orderIndex[id] = index
 		state := scheduler.states[id]
+		if scheduler.lifecycleBlocked && hasLifecycleGatedLease(state.RequiredLeases) {
+			continue
+		}
 		if (state.Status == TaskStatusReady || state.Status == TaskStatusWaitingReceipt) &&
 			(state.NextEligibleAt.IsZero() || !now.Before(state.NextEligibleAt)) {
 			ready = append(ready, id)
@@ -529,6 +573,9 @@ func (scheduler *TaskScheduler) readyTasks(now time.Time) []TaskID {
 
 func (scheduler *TaskScheduler) acquireLeases(owner TaskID, generation uint64,
 	kinds []LeaseKind, now time.Time) (bool, TaskID) {
+	if scheduler.lifecycleBlocked && hasLifecycleGatedLease(kinds) {
+		return false, ""
+	}
 
 	uniqueKinds := uniqueLeaseKinds(kinds)
 	preemptOwners := make(map[TaskID]struct{})
@@ -562,6 +609,15 @@ func (scheduler *TaskScheduler) acquireLeases(owner TaskID, generation uint64,
 		})
 	}
 	return true, ""
+}
+
+func hasLifecycleGatedLease(kinds []LeaseKind) bool {
+	for _, kind := range kinds {
+		if kind == LeaseAction || kind == LeaseMovement {
+			return true
+		}
+	}
+	return false
 }
 
 func (scheduler *TaskScheduler) canPreempt(candidate, holder TaskID) bool {
@@ -681,7 +737,6 @@ func (scheduler *TaskScheduler) logTransition(oldState, newState TaskRuntimeStat
 		return
 	}
 	scheduler.log.Event("TASK_STATE_CHANGE",
-		"character", scheduler.character,
 		"task_id", newState.TaskID,
 		"task_group", newState.TaskGroup,
 		"old_status", oldState.Status,

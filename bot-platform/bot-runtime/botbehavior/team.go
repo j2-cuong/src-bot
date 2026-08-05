@@ -486,6 +486,10 @@ func (t *TeamState) Tick(now time.Time) bool {
 		return false
 	}
 	if err := t.send.Send(gsteam.BuildReplyInvite(invite.LeaderID, true)); err != nil {
+		if SendThrottled(err) {
+			t.pendingReplyAt = now.Add(teamSendRetry)
+			return true
+		}
 		t.log.Error("TEAM_REPLY_SEND_FAIL", "leader", invite.Name, "error", err)
 		t.lastStepError = err
 		t.pendingReplyAt = now.Add(teamSendRetry)
@@ -514,6 +518,11 @@ func (t *TeamState) tickJoinRequest(now time.Time) bool {
 			continue
 		}
 		if err := t.send.Send(gsteam.BuildAcceptMember(pending.request.PlayerID, true)); err != nil {
+			if SendThrottled(err) {
+				pending.retryAt = now.Add(teamSendRetry)
+				t.pendingJoins = append([]pendingTeamJoin{pending}, t.pendingJoins...)
+				return true
+			}
 			t.log.Error("TEAM_ACCEPT_MEMBER_SEND_FAIL", "player", pending.request.Name, "error", err)
 			t.lastStepError = err
 			pending.retryAt = now.Add(teamSendRetry)

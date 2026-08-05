@@ -97,6 +97,7 @@ type State struct {
 	CurrentLife uint32
 	HasLife     bool
 	Reviving    bool
+	ReviveType  uint8
 }
 
 // Joined cho biết nhân vật đã gia nhập môn phái chưa. Chưa có gói 68 thì trả
@@ -113,7 +114,10 @@ func (s State) RouteChosen() (chosen, known bool) {
 // pendingNpcLimit chặn bản đồ chờ phình ra nếu vì lý do gì đó gói 68 không bao
 // giờ tới. Một region đông người vẫn chỉ vài chục thực thể, nên con số này rộng
 // gấp nhiều lần mức cần thiết mà vẫn có trần.
-const pendingNpcLimit = 1024
+const (
+	pendingNpcLimit        = 1024
+	npcSyncFixedPrefixSize = 54
+)
 
 // npcVitals là phần KNPC_SYNC mà package này quan tâm.
 type npcVitals struct {
@@ -347,7 +351,7 @@ func (t *Tracker) applyCurPlayer(payload []byte) bool {
 // đúng `m_Camp` đó, nên hai bên nhìn cùng một giá trị. Gói 124 chỉ được gửi khi
 // ĐỔI môn phái/hệ phái nên không bao giờ tới ở một phiên đăng nhập bình thường.
 func (t *Tracker) applyNpcSync(payload []byte) bool {
-	if len(payload) < 18 {
+	if !validNpcSyncPayload(payload) {
 		return false
 	}
 	id := gsprotocol.U32(payload, 3)
@@ -375,6 +379,16 @@ func (t *Tracker) applyNpcSync(payload []byte) bool {
 	return true
 }
 
+// validNpcSyncPayload accepts the fixed KNPC_SYNC prefix and verifies that the
+// dynamic packet framing agrees with the payload delivered by gsprotocol.
+func validNpcSyncPayload(payload []byte) bool {
+	if len(payload) < npcSyncFixedPrefixSize {
+		return false
+	}
+	declared := 1 + int(gsprotocol.U16(payload, 1))
+	return declared >= npcSyncFixedPrefixSize && declared == len(payload)
+}
+
 func (t *Tracker) applyNpcDeath(payload []byte) bool {
 	if len(payload) < 5 {
 		return false
@@ -388,6 +402,7 @@ func (t *Tracker) applyNpcDeath(payload []byte) bool {
 	t.state.CurrentLife = 0
 	t.state.HasLife = true
 	t.state.Reviving = false
+	t.state.ReviveType = 0
 	return true
 }
 
@@ -401,9 +416,11 @@ func (t *Tracker) applyPlayerRevive(payload []byte) bool {
 	if id == 0 || id != t.state.NpcID {
 		return false
 	}
-	t.state.CurrentLife = 0
-	t.state.HasLife = true
+	// NPC_REVIVE_SYNC carries no HP. Keep the previous value opaque until a
+	// later authoritative vitals packet supplies life again.
+	t.state.HasLife = false
 	t.state.Reviving = true
+	t.state.ReviveType = payload[5]
 	return true
 }
 
@@ -429,7 +446,9 @@ func (t *Tracker) applyOwnVitals(vitals npcVitals) {
 	t.state.HasLevel = true
 	t.state.CurrentLife = vitals.life
 	t.state.HasLife = true
-	t.state.Reviving = false
+	if vitals.life > 0 {
+		t.state.Reviving = false
+	}
 	if vitals.camp != 0 {
 		t.state.Camp = vitals.camp
 	}

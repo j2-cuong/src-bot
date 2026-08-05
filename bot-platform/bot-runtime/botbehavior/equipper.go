@@ -453,6 +453,10 @@ func (e *Equipper) equip(now time.Time, entry, current candidate, occupied bool,
 		if e.arbiter != nil {
 			e.arbiter.Release("equipper")
 		}
+		if SendThrottled(err) {
+			e.nextScan = now.Add(taskPollInterval)
+			return
+		}
 		e.log.Error("EQUIP_SEND_FAIL", "slot", gsitem.SlotName(slot), "error", err)
 		e.nextScan = now.Add(e.config.AutoEquipDelay)
 		return

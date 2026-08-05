@@ -731,6 +731,11 @@ func (controller *ShellTradeController) flushTradeSend(now time.Time) bool {
 		err = controller.send.Send(pending.packet)
 	}
 	if err != nil {
+		if SendThrottled(err) {
+			controller.outbox = append([]pendingShellTradeSend{pending}, controller.outbox...)
+			controller.flushing = false
+			return false
+		}
 		if pending.onError != nil {
 			pending.onError(now, err)
 		}

@@ -7,11 +7,13 @@ import (
 
 	"kiemthe/bot-platform/bot-runtime/botlog"
 	"kiemthe/bot-platform/bot-runtime/gschar"
+	"kiemthe/bot-platform/bot-runtime/gscombat"
 	"kiemthe/bot-platform/bot-runtime/gsfriend"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gskin"
 	"kiemthe/bot-platform/bot-runtime/gslifeskill"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+	"kiemthe/bot-platform/bot-runtime/gsskill"
 	"kiemthe/bot-platform/bot-runtime/gsteam"
 	"kiemthe/bot-platform/bot-runtime/gstong"
 	"kiemthe/bot-platform/bot-runtime/gsworld"
@@ -30,6 +32,8 @@ type Bot struct {
 	send      Sender
 	world     *gsworld.World
 	character *gschar.Tracker
+	combat    *gscombat.Tracker
+	skills    *gsskill.Tracker
 	inventory *gsitem.Inventory
 	team      *TeamState
 	mover     *Mover
@@ -61,15 +65,35 @@ type Bot struct {
 	snapshotLogged  bool
 	movementLease   TaskLease
 
-	lastStats               time.Time
-	lastSentPackets         uint64
-	lastMapID               int32
-	lastSubWorldID          int32
-	seenMapID               bool
-	lastDialog              time.Time
-	npcRequests             map[uint32]time.Time
-	itemStationary          bool // Used only by inert compatibility helpers.
-	teamSnapshotRequestedAt time.Time
+	lastStats                     time.Time
+	lastSentPackets               uint64
+	lastMapID                     int32
+	lastSubWorldID                int32
+	seenMapID                     bool
+	lastDialog                    time.Time
+	npcRequests                   map[uint32]time.Time
+	itemStationary                bool // Used only by inert compatibility helpers.
+	teamSnapshotRequestedAt       time.Time
+	lastCombatParseLog            time.Time
+	lastSkillParseLog             time.Time
+	lastSkillUnknownLog           time.Time
+	lastShadowLifeState           CharacterLifeState
+	lifecycleBlocked              bool
+	postRevivePending             bool
+	postReviveStableAt            time.Time
+	postReviveStableKey           phase6PostReviveStableKey
+	deathShadowGeneration         uint64
+	reviveShadowGeneration        uint64
+	postReviveShadowGeneration    uint64
+	phase6PartyMember             gscombat.PartyMemberRef
+	phase6PartyTeamNumber         uint16
+	phase6PartyStateKey           phase6PartyStateKey
+	phase6PartyStateRevision      uint64
+	phase6PartyObservedAt         time.Time
+	phase6TargetCombatGeneration  uint64
+	phase6TargetPlanWorldRevision uint64
+	phase6CastFSM                 *gscombat.CastFSM
+	phase6CastNextAt              time.Time
 }
 
 const (
@@ -118,30 +142,33 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	traveler := NewTraveler(config, log, send, world, mover)
 	arbiter := &ItemOperationArbiter{}
 	bot := &Bot{
-		config:      config,
-		log:         log,
-		send:        send,
-		role:        role,
-		granter:     granter,
-		operations:  operations,
-		limiter:     limiter,
-		world:       world,
-		character:   character,
-		inventory:   inventory,
-		team:        team,
-		mover:       mover,
-		follower:    NewFollower(config, log, send, world, team, inventory, mover, granter, role, random),
-		spreader:    NewSpreader(config, log, world, mover, random),
-		onboarder:   NewOnboarder(config, log, send, character, inventory, team, roleCreated),
-		equipper:    NewControlledEquipper(config, log, send, character, inventory, arbiter, limiter),
-		traveler:    traveler,
-		arbiter:     arbiter,
-		items:       newItemWorkflowScheduler(config.ItemWorkflowInterval, config.LoginSnapshotSettle),
-		scheduler:   NewTaskScheduler(role, log),
-		snapshots:   NewServerSnapshotBuilder(),
-		generation:  organization.Generation,
-		random:      random,
-		npcRequests: make(map[uint32]time.Time),
+		config:        config,
+		log:           log,
+		send:          send,
+		role:          role,
+		granter:       granter,
+		operations:    operations,
+		limiter:       limiter,
+		world:         world,
+		character:     character,
+		combat:        gscombat.NewTracker(),
+		skills:        gsskill.NewTracker(),
+		inventory:     inventory,
+		team:          team,
+		mover:         mover,
+		follower:      NewFollower(config, log, send, world, team, inventory, mover, granter, role, random),
+		spreader:      NewSpreader(config, log, world, mover, random),
+		onboarder:     NewOnboarder(config, log, send, character, inventory, team, roleCreated),
+		equipper:      NewControlledEquipper(config, log, send, character, inventory, arbiter, limiter),
+		traveler:      traveler,
+		arbiter:       arbiter,
+		items:         newItemWorkflowScheduler(config.ItemWorkflowInterval, config.LoginSnapshotSettle),
+		scheduler:     NewTaskScheduler(role, log),
+		snapshots:     NewServerSnapshotBuilder(),
+		generation:    organization.Generation,
+		random:        random,
+		npcRequests:   make(map[uint32]time.Time),
+		phase6CastFSM: gscombat.NewCastFSM(config.CombatCastQuarantine),
 	}
 	bot.equipper.SetCraftCatalog(craftCatalog)
 	shopTrigger := NewNPCShopTrigger(log, world, mover, config.MaterialVendorSpots)
@@ -203,7 +230,10 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 	_ = characterTaskKnowledgeAdvanced(characterBefore, b.character.State())
 	b.handleNpcDiscovery(packet, now)
 
-	if b.world.Apply(packet) {
+	worldHandled := b.world.ApplyAt(packet, now)
+	b.observePhase6Packet(packet, now)
+	b.observePhase6Lifecycle(now)
+	if worldHandled {
 		if self, known := b.world.Self(); known && self.PlayerID != 0 {
 			b.team.SetSelfPlayerID(self.PlayerID)
 		}
@@ -254,6 +284,57 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 	if packet.Protocol == gsitem.ProtocolUseResult {
 		b.log.Debug("USE_ITEM_RESULT", "bytes", len(packet.Payload))
 	}
+}
+
+func (b *Bot) observePhase6Packet(packet gsprotocol.Packet, now time.Time) {
+	if b == nil {
+		return
+	}
+	sessionGeneration := b.sessionObserverGeneration()
+	if b.combat != nil {
+		b.combat.SetGeneration(b.combatObserverGeneration(sessionGeneration), now)
+		if _, err := b.combat.ApplyAt(packet, now); err != nil &&
+			(b.lastCombatParseLog.IsZero() || now.Sub(b.lastCombatParseLog) >= time.Minute) {
+			b.lastCombatParseLog = now
+			b.log.Error("COMBAT_PACKET_REJECTED", "protocol", packet.Protocol, "bytes", len(packet.Payload), "error", err)
+		}
+	}
+	if b.phase6CastFSM != nil {
+		b.phase6CastFSM.ObservePacket(packet, now)
+	}
+	if b.skills != nil {
+		// Learned skills, points, and forbid flags survive map and life epochs.
+		b.skills.SetGeneration(sessionGeneration, now)
+		result, err := b.skills.ApplyAt(packet, now)
+		if err != nil && (b.lastSkillParseLog.IsZero() || now.Sub(b.lastSkillParseLog) >= time.Minute) {
+			b.lastSkillParseLog = now
+			b.log.Error("SKILL_PACKET_REJECTED", "protocol", packet.Protocol, "bytes", len(packet.Payload), "error", err)
+		}
+		if result.UnknownSubprotocol != 0 &&
+			(b.lastSkillUnknownLog.IsZero() || now.Sub(b.lastSkillUnknownLog) >= time.Minute) {
+			b.lastSkillUnknownLog = now
+			b.log.Event("SKILL_SUB_UNKNOWN", "protocol", packet.Protocol, "sub", result.UnknownSubprotocol, "bytes", len(packet.Payload))
+		}
+		if packet.Protocol == protocolPlayerLoginEnd {
+			b.skills.CompleteInitialSync(now)
+		}
+	}
+}
+
+func (b *Bot) sessionObserverGeneration() uint64 {
+	sessionGeneration := b.generation
+	if sessionGeneration == 0 {
+		sessionGeneration = 1
+	}
+	return sessionGeneration
+}
+
+func (b *Bot) combatObserverGeneration(sessionGeneration uint64) uint64 {
+	worldGeneration := uint64(0)
+	if b.world != nil {
+		worldGeneration = b.world.CombatGeneration()
+	}
+	return sessionGeneration<<32 | uint64(uint32(worldGeneration))
 }
 
 func isTaskSnapshotProtocol(protocol uint8) bool {
@@ -364,6 +445,9 @@ func (b *Bot) sendNPCSnapshotRequest(id uint32, now time.Time) error {
 		return errors.New("npc snapshot request prerequisites unavailable")
 	}
 	if err := b.send.Send(buildRequestNpc(id)); err != nil {
+		if SendThrottled(err) {
+			return err
+		}
 		b.log.Error("NPC_FULL_SYNC_REQUEST_FAIL", "npc_id", id, "error", err)
 		return err
 	}
@@ -406,6 +490,7 @@ func (b *Bot) onWorldSync(now time.Time) {
 		"map_id", mapID,
 		"map", b.world.MapName(),
 		"safe", b.itemWorkflowSafeMap())
+	b.abortPhase6Cast(now, "map_changed")
 	b.mover.Reset(now, "map_changed")
 	b.follower.OnMapChanged(now)
 	b.organizer.OnMapChanged(now)
@@ -460,6 +545,7 @@ func organizationDialogOwner(owner TaskID) bool {
 
 // Tick chạy một nhịp quyết định. Gọi định kỳ từ vòng lặp đọc packet.
 func (b *Bot) Tick(now time.Time) {
+	b.observePhase6Lifecycle(now)
 	if b.lastStats.IsZero() {
 		b.lastStats = now
 		b.lastSentPackets = b.sentPackets()
@@ -487,6 +573,7 @@ func (b *Bot) Tick(now time.Time) {
 	b.syncMovementLease(now)
 
 	if now.Sub(b.lastStats) >= time.Minute {
+		statsWindow := now.Sub(b.lastStats)
 		b.lastStats = now
 		stepsTotal, stepsTop := b.scheduler.TakeStepStats()
 		sentPackets := b.sentPackets()
@@ -499,6 +586,8 @@ func (b *Bot) Tick(now time.Time) {
 		organizationPending, organizationReason := b.organizer.TaskPending(now)
 		leases := b.scheduler.Leases()
 		b.log.Event("BOT_STATS",
+			"stats_window_ms", statsWindow.Milliseconds(),
+			"graph_ok", b.scheduler.GraphOK(),
 			"map_id", b.world.MapTemplateID(),
 			"map", b.world.MapName(),
 			"entities", b.world.EntityCount(),
@@ -584,6 +673,9 @@ func (b *Bot) requestTeamSnapshot(now time.Time) (bool, error) {
 		return false, nil
 	}
 	if err := b.send.Send(gsteam.BuildApplyInfo(npcID)); err != nil {
+		if SendThrottled(err) {
+			return false, err
+		}
 		b.log.Error("TEAM_SNAPSHOT_REQUEST_FAIL", "npc_id", npcID, "error", err)
 		return false, err
 	}
@@ -1066,6 +1158,7 @@ func (b *Bot) holdStillForItems(now time.Time, owner string) {
 // Close tắt nhịp tim khi phiên game kết thúc, thu hẹp khoảng thời gian mà một
 // yêu cầu cũ còn có thể được GameServer chấp nhận.
 func (b *Bot) Close(now time.Time) {
+	b.unregisterPhase6Party(now)
 	if b.granter != nil && b.role != "" {
 		b.granter.MarkOffline(b.role, now)
 	}
@@ -1078,6 +1171,43 @@ func (b *Bot) Close(now time.Time) {
 // World cho phép nơi gọi đọc trạng thái thế giới, phục vụ log và chẩn đoán.
 func (b *Bot) World() *gsworld.World {
 	return b.world
+}
+
+// CombatSnapshot returns the passive combat reducer independently from the
+// maintenance ServerSnapshot graph.
+func (b *Bot) CombatSnapshot() gscombat.Snapshot {
+	if b == nil || b.combat == nil {
+		return gscombat.Snapshot{}
+	}
+	return b.combat.Snapshot()
+}
+
+// SkillSnapshot returns authoritative S2C 217 observations without treating a
+// sent add-point request as a local level change.
+func (b *Bot) SkillSnapshot() gsskill.Snapshot {
+	if b == nil || b.skills == nil {
+		return gsskill.Snapshot{}
+	}
+	return b.skills.Snapshot()
+}
+
+// CharacterLifeState returns the authoritative self lifecycle reduced by
+// gschar. Revive packets know the transition even though they carry no HP.
+func (b *Bot) CharacterLifeState() CharacterLifeState {
+	if b == nil || b.character == nil {
+		return CharacterLifeUnknown
+	}
+	state := b.character.State()
+	if state.Reviving {
+		return CharacterLifeReviving
+	}
+	if !state.HasLife {
+		return CharacterLifeUnknown
+	}
+	if state.CurrentLife == 0 {
+		return CharacterLifeDead
+	}
+	return CharacterLifeAlive
 }
 
 // dialogText trả về dòng văn bản đại diện của hộp thoại, hoặc chuỗi rỗng.

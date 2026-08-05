@@ -526,6 +526,9 @@ func (c *ForgeController) sendSwitchNew(now time.Time) {
 		return
 	}
 	if err := c.send.Send(gsitem.BuildEquip(item.Room, item.X, item.Y, c.slot)); err != nil {
+		if SendThrottled(err) {
+			return
+		}
 		c.block(now, "switch_send_failed: "+err.Error())
 		return
 	}
@@ -644,6 +647,9 @@ func (c *ForgeController) sendRollbackOld(now time.Time) {
 		return
 	}
 	if err := c.send.Send(gsitem.BuildEquip(oldItem.Room, oldItem.X, oldItem.Y, c.slot)); err != nil {
+		if SendThrottled(err) {
+			return
+		}
 		c.block(now, c.rollbackReason+": rollback_send_failed: "+err.Error())
 		return
 	}

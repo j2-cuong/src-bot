@@ -98,9 +98,13 @@ type Follower struct {
 	teamRefreshRequested bool
 	teamRefreshReason    string
 
-	dialogLeader string
-	lastTeleport time.Time
-	lastRepath   time.Time
+	dialogLeader           string
+	dialogSelectPacket     []byte
+	dialogSelectOption     int
+	dialogSelectDeadline   time.Time
+	dialogSelectThrottleAt time.Time
+	lastTeleport           time.Time
+	lastRepath             time.Time
 
 	// jumpsAtUse là số lần bot bị server dời chỗ, đọc ngay trước khi dùng phù.
 	// Con số này nhích lên là bằng chứng cú dịch chuyển đã tới nơi trong trường
@@ -418,6 +422,9 @@ func (f *Follower) advanceTeleport(now time.Time) bool {
 		return true
 
 	case phaseUsedItem:
+		if f.flushTeleportDialogSelect(now) {
+			return true
+		}
 		if now.Sub(f.phaseSince) > f.config.TeleportDialogTimeout {
 			f.teleportFail++
 			f.log.Event("TELEPORT_DIALOG_TIMEOUT",
@@ -519,6 +526,9 @@ func (f *Follower) recall(now time.Time, leaderName, reason string, fields ...an
 	if !has {
 		return f.requestTeleportItem(now, true)
 	}
+	if !f.useTeleport(now, item, leaderName) {
+		return false
+	}
 	f.recalls++
 	f.log.Event("FOLLOW_RECALL", append([]any{
 		"leader", leaderName,
@@ -526,7 +536,6 @@ func (f *Follower) recall(now time.Time, leaderName, reason string, fields ...an
 		"self_map", f.world.MapIndex(),
 		"self_map_template", f.world.MapTemplateID(),
 	}, fields...)...)
-	f.useTeleport(now, item, leaderName)
 	return true
 }
 
@@ -537,14 +546,18 @@ func (f *Follower) teleportItem() (gsitem.Item, bool) {
 
 // useTeleport dùng Càn Khôn Phù. Script phía server sẽ mở hộp thoại chọn đồng
 // đội, nên bước này chưa xong việc: còn phải trả lời hộp thoại đó.
-func (f *Follower) useTeleport(now time.Time, item gsitem.Item, leaderName string) {
+func (f *Follower) useTeleport(now time.Time, item gsitem.Item, leaderName string) bool {
 	// Chốt số lần bị dời chỗ TRƯỚC khi gửi gói: đây là mốc so sánh để biết cú
 	// dịch chuyển trong cùng map đã tới nơi.
-	f.jumpsAtUse = f.world.SelfJumps()
+	jumpsAtUse := f.world.SelfJumps()
 	if err := f.send.Send(gsitem.BuildUseItem(item.Room, item.X, item.Y)); err != nil {
+		if SendThrottled(err) {
+			return false
+		}
 		f.log.Error("TELEPORT_SEND_FAIL", "error", err)
-		return
+		return false
 	}
+	f.jumpsAtUse = jumpsAtUse
 	f.teleports++
 	f.lastTeleport = now
 	f.dialogLeader = leaderName
@@ -553,6 +566,7 @@ func (f *Follower) useTeleport(now time.Time, item gsitem.Item, leaderName strin
 		"leader", leaderName,
 		"item_id", item.ID, "room", item.Room, "x", item.X, "y", item.Y,
 		"particular", item.Template.Particular)
+	return true
 }
 
 // HandleDialog trả lời hộp thoại chọn đồng đội mà Càn Khôn Phù mở ra.
@@ -573,12 +587,10 @@ func (f *Follower) HandleDialog(script gsitem.UIScript, now time.Time) bool {
 		if !strings.EqualFold(dialogMemberName(option), strings.TrimSpace(f.dialogLeader)) {
 			continue
 		}
-		if err := f.send.Send(gsitem.BuildSelectUI(int32(index), 0, 0, 0)); err != nil {
-			f.log.Error("TELEPORT_TARGET_SELECT_FAIL", "leader", f.dialogLeader, "error", err)
-			return true
-		}
-		f.log.Event("TELEPORT_TARGET_SELECTED", "leader", f.dialogLeader, "option", index)
-		f.setPhase(now, phaseDialogAnswered, "dialog_answered")
+		f.dialogSelectPacket = gsitem.BuildSelectUI(int32(index), 0, 0, 0)
+		f.dialogSelectOption = index
+		f.dialogSelectDeadline = f.phaseSince.Add(f.config.TeleportDialogTimeout)
+		f.flushTeleportDialogSelect(now)
 		return true
 	}
 	f.log.Event("TELEPORT_TARGET_NOT_FOUND",
@@ -586,6 +598,45 @@ func (f *Follower) HandleDialog(script gsitem.UIScript, now time.Time) bool {
 		"options", len(script.Options),
 		"text", strings.Join(script.Options, "|"))
 	return true
+}
+
+func (f *Follower) flushTeleportDialogSelect(now time.Time) bool {
+	if len(f.dialogSelectPacket) == 0 {
+		return false
+	}
+	if !f.dialogSelectThrottleAt.IsZero() {
+		throttledFor := now.Sub(f.dialogSelectThrottleAt)
+		if throttledFor > 0 {
+			f.dialogSelectDeadline = f.dialogSelectDeadline.Add(throttledFor)
+			f.phaseSince = f.phaseSince.Add(throttledFor)
+		}
+		f.dialogSelectThrottleAt = now
+	}
+	if !f.dialogSelectDeadline.IsZero() && now.After(f.dialogSelectDeadline) {
+		f.clearTeleportDialogSelect()
+		return false
+	}
+	if err := f.send.Send(f.dialogSelectPacket); err != nil {
+		if SendThrottled(err) {
+			f.dialogSelectThrottleAt = now
+			return true
+		}
+		f.log.Error("TELEPORT_TARGET_SELECT_FAIL", "leader", f.dialogLeader, "error", err)
+		f.clearTeleportDialogSelect()
+		return false
+	}
+	option := f.dialogSelectOption
+	f.clearTeleportDialogSelect()
+	f.log.Event("TELEPORT_TARGET_SELECTED", "leader", f.dialogLeader, "option", option)
+	f.setPhase(now, phaseDialogAnswered, "dialog_answered")
+	return true
+}
+
+func (f *Follower) clearTeleportDialogSelect() {
+	f.dialogSelectPacket = nil
+	f.dialogSelectOption = 0
+	f.dialogSelectDeadline = time.Time{}
+	f.dialogSelectThrottleAt = time.Time{}
 }
 
 func dialogMemberName(option string) string {
@@ -753,6 +804,9 @@ func (f *Follower) requestTeleportItem(now time.Time, blocking bool) bool {
 
 // setPhase đổi bước và ghi lại thời điểm, để mọi thời gian chờ đều đo từ một chỗ.
 func (f *Follower) setPhase(now time.Time, phase followPhase, reason string) {
+	if phase != phaseUsedItem || f.phase != phaseUsedItem {
+		f.clearTeleportDialogSelect()
+	}
 	if f.phase == phase {
 		f.phaseSince = now
 		return

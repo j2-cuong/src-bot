@@ -12,6 +12,8 @@ import (
 
 	"kiemthe/bot-platform/bot-runtime/botbehavior"
 	"kiemthe/bot-platform/bot-runtime/botlog"
+	"kiemthe/bot-platform/bot-runtime/gscapture"
+	"kiemthe/bot-platform/bot-runtime/gschar"
 	"kiemthe/bot-platform/bot-runtime/gsfriend"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -76,26 +78,60 @@ type secureSender struct {
 	mu          sync.Mutex
 	stream      *securityStream
 	conn        net.Conn
+	limiter     *botbehavior.PacketLimiter
 	sentPackets uint64
+	capture     *gscapture.Recorder
+	captureErr  func(error)
+	throttled   func(uint8)
 }
 
 // Send gửi một gói đã dựng sẵn ra GameServer.
 func (s *secureSender) Send(packet []byte) error {
+	if len(packet) == 0 {
+		return errors.New("cannot send an empty packet")
+	}
+	if !packetLimiterExempt(packet[0]) && !s.limiter.Allow(time.Now()) {
+		if s.throttled != nil {
+			s.throttled(packet[0])
+		}
+		return botbehavior.ErrSendThrottled
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	_ = s.conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-	defer s.conn.SetWriteDeadline(time.Time{})
-	if err := s.stream.send(packet); err != nil {
+	err := s.stream.send(packet)
+	_ = s.conn.SetWriteDeadline(time.Time{})
+	if err == nil {
+		s.sentPackets++
+	}
+	s.mu.Unlock()
+	if err != nil {
 		return err
 	}
-	s.sentPackets++
+	if s.capture != nil {
+		if err := s.capture.Record(gscapture.DirectionC2S, packet, time.Now()); err != nil && s.captureErr != nil {
+			s.captureErr(err)
+		}
+	}
 	return nil
+}
+
+func packetLimiterExempt(protocol uint8) bool {
+	switch protocol {
+	case replyLockCode, replyPing, replyGameCode, protocolSyncPlayerEnd:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *secureSender) SentPackets() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.sentPackets
+}
+
+func (s *secureSender) PacketBudgetEnabled() bool {
+	return s != nil && s.limiter != nil
 }
 
 // gameSession là một phiên đã vào game: đọc luồng packet, tự trả lời các gói
@@ -117,6 +153,12 @@ type gameSession struct {
 	syncAckSent      bool
 	loginCompletedAt time.Time
 	lastUnknownLog   time.Time
+	capture          *gscapture.Recorder
+	lastCaptureError time.Time
+	throttleMu       sync.Mutex
+	lastThrottleLog  time.Time
+	lastLifeState    botbehavior.CharacterLifeState
+	sawReviving      bool
 }
 
 // newGameSession dựng một phiên trên kết nối GameServer đã bắt tay xong.
@@ -129,11 +171,15 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 	config botbehavior.Config, log *botlog.Logger, roleCreated bool,
 	organization botbehavior.OrganizationHooks, onLoggedIn func()) *gameSession {
 
-	sender := &secureSender{stream: stream, conn: conn}
+	capture := gscapture.New(log.BotID())
+	if capture != nil {
+		log.SetStateObserver(capture.ObserveState)
+	}
+	sender := &secureSender{stream: stream, conn: conn, limiter: runtimePacketLimiter, capture: capture}
 	// Mỗi tài khoản một seed riêng để đàn bot không đồng pha: nếu tất cả cùng
 	// chọn đích và cùng đổi region một lúc thì tải dồn vào GameServer theo đợt.
 	seed := int64(binary.LittleEndian.Uint32(md5Sum(strings.ToLower(account))[:4]))
-	return &gameSession{
+	session := &gameSession{
 		account: account,
 		role:    role,
 		conn:    conn,
@@ -141,6 +187,7 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 		table:   table,
 		packets: gsprotocol.NewStream(table),
 		sender:  sender,
+		capture: capture,
 		bot: botbehavior.NewWithOperations(config, log, sender, router, granter, runtimeAdminQueue,
 			runtimeItemLimiter, runtimeCraftCatalog,
 			role, seed, roleCreated,
@@ -149,11 +196,21 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 		started:    time.Now(),
 		onLoggedIn: onLoggedIn,
 	}
+	sender.captureErr = session.reportCaptureError
+	sender.throttled = session.reportSendThrottled
+	return session
 }
 
 // run chạy vòng lặp đọc cho tới khi mất kết nối hoặc gặp lỗi không phục hồi được.
 func (s *gameSession) run() error {
+	defer s.log.Close()
+	defer func() {
+		if s.capture != nil {
+			s.reportCaptureError(s.capture.Close())
+		}
+	}()
 	fixed, dynamic := s.table.Counts()
+	s.log.ObserveState("LIFECYCLE:LOGIN_SYNC", "LOGIN_SYNC")
 	s.log.Event("GS_SESSION_START",
 		"protocol_table", s.table.Len(), "fixed", fixed, "dynamic", dynamic,
 		"verified_overrides", fmt.Sprint(s.table.VerifiedIDs()))
@@ -188,6 +245,10 @@ func (s *gameSession) run() error {
 			if err := s.dispatch(packet, now); err != nil {
 				return err
 			}
+			s.observeLifecycleState()
+			if s.capture != nil {
+				s.reportCaptureError(s.capture.Record(gscapture.DirectionS2C, packet.Payload, now))
+			}
 			urgent = urgent || urgentBrainPacket(packet)
 		}
 		if urgent || lastBrain.IsZero() || now.Sub(lastBrain) >= minBrainInterval {
@@ -197,9 +258,62 @@ func (s *gameSession) run() error {
 	}
 }
 
+func (s *gameSession) observeLifecycleState() {
+	if s == nil || s.bot == nil || s.log == nil {
+		return
+	}
+	state := s.bot.CharacterLifeState()
+	if state == s.lastLifeState {
+		return
+	}
+	previous := s.lastLifeState
+	s.lastLifeState = state
+	switch state {
+	case botbehavior.CharacterLifeDead:
+		s.log.ObserveState("LIFECYCLE:DEAD", "DEAD")
+	case botbehavior.CharacterLifeReviving:
+		s.sawReviving = true
+		s.log.ObserveState("LIFECYCLE:REVIVING", "REVIVING")
+	case botbehavior.CharacterLifeAlive:
+		if s.sawReviving || previous == botbehavior.CharacterLifeReviving {
+			s.sawReviving = false
+			s.log.ObserveState("LIFECYCLE:POST_REVIVE", "POST_REVIVE", "LIFECYCLE:ALIVE", "ALIVE")
+			return
+		}
+		s.log.ObserveState("LIFECYCLE:ALIVE", "ALIVE")
+	}
+}
+
+func (s *gameSession) reportCaptureError(err error) {
+	if err == nil {
+		return
+	}
+	now := time.Now()
+	if !s.lastCaptureError.IsZero() && now.Sub(s.lastCaptureError) < time.Minute {
+		return
+	}
+	s.lastCaptureError = now
+	s.log.Error("PHASE6_CAPTURE_ERROR", "error", err)
+}
+
+func (s *gameSession) reportSendThrottled(protocol uint8) {
+	now := time.Now()
+	s.throttleMu.Lock()
+	if !s.lastThrottleLog.IsZero() && now.Sub(s.lastThrottleLog) < time.Second {
+		s.throttleMu.Unlock()
+		return
+	}
+	s.lastThrottleLog = now
+	s.throttleMu.Unlock()
+	s.log.Error("PACKET_CIRCUIT_BREAKER_OPEN", "protocol", protocol,
+		"sent", false, "retry", true)
+}
+
 func urgentBrainPacket(packet gsprotocol.Packet) bool {
 	switch packet.Protocol {
 	case protocolPlayerLoginEnd,
+		gschar.ProtocolNpcDeath,
+		gschar.ProtocolPlayerRevive,
 		gsitem.ProtocolUIScript,
 		gsscript.ProtocolS2C,
 		gstrade.ProtocolS2C,
@@ -323,6 +437,7 @@ func (s *gameSession) markLoggedIn(now time.Time, evidence string) {
 		return
 	}
 	s.loginCompletedAt = now
+	s.log.ObserveState("LIFECYCLE:ONLINE", "ONLINE")
 	if s.onLoggedIn != nil {
 		s.onLoggedIn()
 	}

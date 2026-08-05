@@ -149,6 +149,9 @@ func (c *ForgeController) submitEnhance(now time.Time) {
 		return
 	}
 	if err := c.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return
+		}
 		c.failEnhance(now, "enhance_send_failed: "+err.Error())
 		return
 	}

@@ -1,8 +1,4 @@
-// Package botlog ghi log dạng "SỰ_KIỆN khoá=giá_trị" cho toàn bộ hành vi bot.
-//
-// Chưa có file test nào cho phần hành vi, nên log CHÍNH LÀ công cụ kiểm chứng:
-// mỗi quyết định và mỗi gói gửi đi đều phải để lại dấu vết đủ để dựng lại
-// chuyện gì đã xảy ra khi chạy thật trên server.
+// Package botlog writes greppable key=value bot runtime logs.
 package botlog
 
 import (
@@ -10,71 +6,326 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
-// Logger gắn sẵn tên tài khoản và nhân vật vào mọi dòng log, để chạy nhiều bot
-// cùng lúc vẫn tách được ai làm gì.
+type taskScope struct {
+	taskID     string
+	generation uint64
+}
+
+type loggerIdentity struct {
+	sessionID     uint64
+	botID         string
+	scope         atomic.Pointer[taskScope]
+	sampled       atomic.Bool
+	closed        atomic.Bool
+	sampleMu      sync.Mutex
+	observerMu    sync.RWMutex
+	stateObserver func([]string)
+}
+
+// Logger attaches a stable, non-reversible bot ID to each line.
 type Logger struct {
-	account string
-	role    string
-	mu      *sync.Mutex
-	// verbose bật thêm các log tần suất cao (từng gói, từng bước di chuyển).
-	verbose bool
+	identity *loggerIdentity
+	verbose  bool
 }
 
-// sharedMutex bảo đảm các dòng log từ nhiều bot không xen kẽ vào nhau.
-var sharedMutex = &sync.Mutex{}
+var consoleMutex sync.Mutex
+var loggerSequence atomic.Uint64
 
-// New tạo logger cho một phiên bot.
-func New(account, role string, verbose bool) *Logger {
-	return &Logger{account: account, role: role, mu: sharedMutex, verbose: verbose}
+// New creates a logger for one live bot session. Sampling is claimed only when
+// this session reaches a configured runtime state.
+func New(verbose bool) *Logger {
+	sessionID := loggerSequence.Add(1)
+	return &Logger{
+		identity: &loggerIdentity{
+			sessionID: sessionID,
+			botID:     fmt.Sprintf("p%d-s%06d", os.Getpid(), sessionID),
+		},
+		verbose: verbose,
+	}
 }
 
-// WithRole trả về logger mới đã biết tên nhân vật, dùng sau khi chọn nhân vật xong.
-func (l *Logger) WithRole(role string) *Logger {
-	return &Logger{account: l.account, role: role, mu: l.mu, verbose: l.verbose}
+// BotID returns the runtime session identifier used for log/capture filtering.
+func (l *Logger) BotID() string {
+	if l == nil || l.identity == nil {
+		return ""
+	}
+	return l.identity.botID
 }
 
-// Verbose cho biết log chi tiết có đang bật hay không, để nơi gọi khỏi phải
-// dựng chuỗi tốn kém khi không cần.
-func (l *Logger) Verbose() bool {
-	return l.verbose
-}
-
-// Event ghi một sự kiện bình thường ra stdout.
-func (l *Logger) Event(event string, keyValues ...any) {
-	l.write(os.Stdout, event, keyValues...)
-}
-
-// Debug ghi một sự kiện chi tiết, chỉ khi bật chế độ verbose.
-func (l *Logger) Debug(event string, keyValues ...any) {
-	if !l.verbose {
+// SetStateObserver connects runtime state transitions to optional diagnostics
+// such as packet capture. The observer receives state names, never account data.
+func (l *Logger) SetStateObserver(observer func([]string)) {
+	if l == nil || l.identity == nil {
 		return
 	}
-	l.write(os.Stdout, event, keyValues...)
+	l.identity.observerMu.Lock()
+	l.identity.stateObserver = observer
+	l.identity.observerMu.Unlock()
 }
 
-// Error ghi một sự kiện lỗi ra stderr.
+// ObserveState publishes one authoritative task or lifecycle transition.
+func (l *Logger) ObserveState(states ...string) {
+	if l == nil || l.identity == nil || len(states) == 0 {
+		return
+	}
+	normalized := make([]string, 0, len(states))
+	for _, state := range states {
+		state = strings.ToUpper(strings.TrimSpace(state))
+		if state != "" {
+			normalized = append(normalized, state)
+		}
+	}
+	if len(normalized) == 0 {
+		return
+	}
+	l.identity.observerMu.RLock()
+	observer := l.identity.stateObserver
+	l.identity.observerMu.RUnlock()
+	if observer != nil {
+		observer(normalized)
+	}
+	l.claimForStates(normalized...)
+}
+
+// Verbose reports whether this bot can emit any detailed group. Callers use it
+// to avoid constructing expensive debug fields when detail is disabled.
+func (l *Logger) Verbose() bool {
+	if l == nil || l.identity == nil || !l.sampled() {
+		return false
+	}
+	if l.verbose {
+		return true
+	}
+	return activeConfig().hasDetailLevel()
+}
+
+// BeginTaskScope attaches task identity to all lines emitted until the returned
+// function is called. A logger is scoped once around the scheduler's bounded step.
+func (l *Logger) BeginTaskScope(taskID string, generation uint64) func() {
+	if l == nil || l.identity == nil {
+		return func() {}
+	}
+	current := &taskScope{taskID: taskID, generation: generation}
+	previous := l.identity.scope.Swap(current)
+	l.ObserveState(
+		"TASK:"+taskID+":RUNNING",
+		taskID+":RUNNING",
+		"TASK:RUNNING",
+		"RUNNING",
+	)
+	return func() {
+		l.identity.scope.CompareAndSwap(current, previous)
+	}
+}
+
+// Event writes a normal event when its group level permits it.
+func (l *Logger) Event(event string, keyValues ...any) {
+	l.observeSamplingState(event, keyValues)
+	group := groupForEvent(event)
+	required := levelSummary
+	level := "summary"
+	if detailedEvent(group, event) {
+		required = levelDetail
+		level = "detail"
+	}
+	if !l.enabled(group, required) {
+		return
+	}
+	l.write(os.Stdout, level, group, event, keyValues...)
+}
+
+// Debug writes a detailed event only for bots selected by sampling.
+func (l *Logger) Debug(event string, keyValues ...any) {
+	group := groupForEvent(event)
+	if !l.enabled(group, levelDetail) {
+		return
+	}
+	l.write(os.Stdout, "detail", group, event, keyValues...)
+}
+
+// Error always writes an error, even when its group is disabled.
 func (l *Logger) Error(event string, keyValues ...any) {
-	l.write(os.Stderr, event, keyValues...)
+	l.write(os.Stderr, "error", groupForEvent(event), event, keyValues...)
 }
 
-// write dựng dòng log và ghi ra đích đã cho.
-func (l *Logger) write(target *os.File, event string, keyValues ...any) {
+// Flush asks the operating system to persist all log lines written so far.
+func (l *Logger) Flush() {
+	if sink := activeSink(); sink != nil {
+		if err := sink.sync(); err != nil {
+			reportSinkError(err)
+		}
+	}
+}
+
+// Close flushes this session and releases its detail-sampling slot so another
+// live bot can be promoted automatically after a disconnect.
+func (l *Logger) Close() {
+	if l == nil || l.identity == nil {
+		return
+	}
+	l.identity.sampleMu.Lock()
+	if !l.identity.closed.CompareAndSwap(false, true) {
+		l.identity.sampleMu.Unlock()
+		return
+	}
+	if l.identity.sampled.Load() {
+		activeSampler().release(l.identity.sessionID)
+	}
+	l.identity.sampleMu.Unlock()
+	l.Flush()
+}
+
+func (l *Logger) enabled(group logGroup, required logLevel) bool {
+	if l == nil || l.identity == nil {
+		return false
+	}
+	configured := activeConfig().level(group)
+	if l.verbose && configured < levelDetail {
+		configured = levelDetail
+	}
+	if configured < required {
+		return false
+	}
+	return required != levelDetail || l.sampled()
+}
+
+func (l *Logger) sampled() bool {
+	return l != nil && l.identity != nil && !l.identity.closed.Load() && l.identity.sampled.Load()
+}
+
+func (l *Logger) observeSamplingState(event string, keyValues []any) {
+	if l == nil || l.identity == nil {
+		return
+	}
+	if event == "TASK_STATE_CHANGE" {
+		taskID := ""
+		status := ""
+		for index := 0; index+1 < len(keyValues); index += 2 {
+			switch fmt.Sprint(keyValues[index]) {
+			case "task_id":
+				taskID = fmt.Sprint(keyValues[index+1])
+			case "new_status":
+				status = fmt.Sprint(keyValues[index+1])
+			}
+		}
+		if status != "" {
+			l.ObserveState(
+				"TASK:"+taskID+":"+status,
+				taskID+":"+status,
+				"TASK:"+status,
+				status,
+			)
+		}
+		return
+	}
+
+	upper := strings.ToUpper(strings.TrimSpace(event))
+	switch {
+	case upper == "GS_SESSION_START":
+		l.ObserveState("LIFECYCLE:LOGIN_SYNC", "LOGIN_SYNC")
+	case upper == "GAME_ENTER_OK" || upper == "LOGIN_OK":
+		l.ObserveState("LIFECYCLE:ONLINE", "ONLINE")
+	}
+}
+
+func (l *Logger) claimForStates(states ...string) {
+	if l == nil || l.identity == nil {
+		return
+	}
+	l.identity.sampleMu.Lock()
+	defer l.identity.sampleMu.Unlock()
+	if l.identity.sampled.Load() || l.identity.closed.Load() {
+		return
+	}
+	config := activeConfig()
+	if _, any := config.sampleStates["ANY"]; !any {
+		matched := false
+		for _, state := range states {
+			state = strings.ToUpper(strings.TrimSpace(state))
+			if _, allowed := config.sampleStates[state]; allowed {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return
+		}
+	}
+	if activeSampler().claim(l.identity.sessionID) {
+		l.identity.sampled.Store(true)
+	}
+}
+
+func (l *Logger) write(target *os.File, level string, group logGroup, event string, keyValues ...any) {
+	if l == nil || l.identity == nil {
+		return
+	}
+	now := time.Now()
 	var builder strings.Builder
+	builder.Grow(160)
+	builder.WriteString("ts=")
+	builder.WriteString(now.UTC().Format("2006-01-02T15:04:05.000Z"))
+	builder.WriteByte(' ')
 	builder.WriteString(event)
-	builder.WriteString(" account=")
-	builder.WriteString(l.account)
-	if l.role != "" {
-		builder.WriteString(" role=")
-		builder.WriteString(l.role)
+	builder.WriteString(" bot_id=")
+	builder.WriteString(l.identity.botID)
+	builder.WriteString(" group=")
+	builder.WriteString(string(group))
+	builder.WriteString(" level=")
+	builder.WriteString(level)
+
+	if scope := l.identity.scope.Load(); scope != nil {
+		if scope.taskID != "" && !hasLogKey(keyValues, "task_id") {
+			builder.WriteString(" task_id=")
+			builder.WriteString(scope.taskID)
+		}
+		if scope.generation != 0 && !hasLogKey(keyValues, "generation") {
+			fmt.Fprintf(&builder, " generation=%d", scope.generation)
+		}
+		if !hasLogKey(keyValues, "task_state") {
+			builder.WriteString(" task_state=RUNNING")
+		}
 	}
 	for index := 0; index+1 < len(keyValues); index += 2 {
-		fmt.Fprintf(&builder, " %v=%v", keyValues[index], keyValues[index+1])
+		key := fmt.Sprint(keyValues[index])
+		fmt.Fprintf(&builder, " %s=%v", key, redactedLogValue(key, keyValues[index+1]))
 	}
 	builder.WriteByte('\n')
+	line := builder.String()
 
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	fmt.Fprint(target, builder.String())
+	if sink := activeSink(); sink != nil {
+		if err := sink.write(now, line); err != nil {
+			reportSinkError(err)
+		}
+	}
+
+	consoleMutex.Lock()
+	_, _ = fmt.Fprint(target, line)
+	consoleMutex.Unlock()
+}
+
+func redactedLogValue(key string, value any) any {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "account", "account_name", "admin_account",
+		"role", "role_name", "admin_role",
+		"character", "character_name", "name",
+		"leader", "leader_name", "member_name",
+		"player", "player_name", "target_name", "from":
+		return "redacted"
+	default:
+		return value
+	}
+}
+
+func hasLogKey(keyValues []any, key string) bool {
+	for index := 0; index+1 < len(keyValues); index += 2 {
+		if fmt.Sprint(keyValues[index]) == key {
+			return true
+		}
+	}
+	return false
 }

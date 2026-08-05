@@ -50,7 +50,7 @@ func installConsoleFilter() {
 // Mọi dòng trong codebase đều theo khuôn "TÊN_SỰ_KIỆN khoá=giá_trị ...", nên so
 // khớp đúng TỪ ĐẦU TIÊN là đủ, không cần phân tích cả dòng.
 func consoleLineAllowed(line string) bool {
-	name, _, _ := strings.Cut(strings.TrimSpace(line), " ")
+	name := consoleEventName(line)
 	if name == "ORG_CALLBACK_UNSTRUCTURED" {
 		return false
 	}
@@ -90,4 +90,15 @@ func consoleLineAllowed(line string) bool {
 		return true
 	}
 	return false
+}
+
+func consoleEventName(line string) string {
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) == 0 {
+		return ""
+	}
+	if strings.HasPrefix(fields[0], "ts=") && len(fields) > 1 {
+		return fields[1]
+	}
+	return fields[0]
 }

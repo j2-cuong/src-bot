@@ -1,0 +1,645 @@
+package botbehavior
+
+import (
+	"fmt"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/gscombat"
+	"kiemthe/bot-platform/bot-runtime/gsworld"
+)
+
+const (
+	phase6PartyObservationInterval = 500 * time.Millisecond
+	phase6HardLeashRadius          = uint32(1800)
+	phase6SafeCastMax              = uint32(520)
+	phase6HPTieBand                = uint16(5)
+	phase6MantleTieBand            = uint16(0)
+	phase6ApproachTieBand          = uint32(64)
+)
+
+type phase6PartyStateKey struct {
+	member              gscombat.PartyMemberRef
+	teamID              uint32
+	leaderID            uint32
+	teamRevision        uint64
+	combatGeneration    uint64
+	lifecycleGeneration uint64
+	lifeState           CharacterLifeState
+	inTeam              bool
+	lifecycleBlocked    bool
+}
+
+type phase6PostReviveStableKey struct {
+	characterRevision        uint64
+	skillGeneration          uint64
+	skillObservationRevision uint64
+	skillContentRevision     uint64
+	combatGeneration         uint64
+	lifecycleGeneration      uint64
+	currentLife              uint32
+	lifeKnown                bool
+	mapID                    int32
+	subWorldID               int32
+	regionID                 int32
+	position                 gsworld.Position
+	positionKnown            bool
+	doing                    uint8
+	doingKnown               bool
+}
+
+var phase6LifecycleShadowTasks = []TaskID{
+	TaskIDFutureDeathDetect,
+	TaskIDFutureReviveRecovery,
+	TaskIDFuturePostReviveReconcile,
+	TaskIDFutureCombatTargetSelect,
+}
+
+func (b *Bot) registerPhase6ShadowTasks() error {
+	if b == nil || b.scheduler == nil || !b.config.CombatShadow {
+		return nil
+	}
+	for _, id := range phase6LifecycleShadowTasks {
+		definition, ok := FutureTaskDefinition(id)
+		if !ok {
+			return fmt.Errorf("phase6 shadow definition missing: %s", id)
+		}
+		// Shadow lifecycle tasks observe and gate locally. They do not acquire
+		// action/movement leases or depend on outbound combat tasks.
+		definition.Dependencies = []TaskID{}
+		definition.RequiredLeases = []LeaseKind{}
+		definition.ConflictsWithItemWorkflow = false
+		switch id {
+		case TaskIDFutureDeathDetect:
+			definition.RequiredSnapshots = []SnapshotKind{SnapshotCharacter}
+		case TaskIDFutureReviveRecovery, TaskIDFuturePostReviveReconcile:
+			definition.RequiredSnapshots = []SnapshotKind{SnapshotCharacter, SnapshotWorld, SnapshotSkills}
+		case TaskIDFutureCombatTargetSelect:
+			definition.RequiredSnapshots = []SnapshotKind{SnapshotCharacter, SnapshotWorld, SnapshotTeam}
+		}
+		taskID := id
+		if err := b.scheduler.Register(TaskRegistration{
+			Definition: definition,
+			Reconcile: func(context TaskContext) TaskEvaluation {
+				return b.reconcilePhase6LifecycleShadow(taskID, context)
+			},
+			Step: func(context TaskStepContext) TaskStepResult {
+				return b.stepPhase6LifecycleShadow(taskID, context)
+			},
+		}); err != nil {
+			return err
+		}
+	}
+	return b.registerPhase6CastTask()
+}
+
+func (b *Bot) reconcilePhase6LifecycleShadow(id TaskID, context TaskContext) TaskEvaluation {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return taskWaitingData("server_snapshot_unavailable")
+	}
+	generation := snapshot.Character.LifecycleGeneration
+	period := fmt.Sprintf("life:%d", generation)
+	switch id {
+	case TaskIDFutureCombatTargetSelect:
+		return b.reconcilePhase6TargetShadow(context, snapshot)
+	case TaskIDFutureDeathDetect:
+		if !snapshot.Character.LifeStateKnown {
+			return taskWaitingData("self_life_unknown")
+		}
+		if snapshot.Character.LifeState != CharacterLifeDead {
+			return taskNotApplicable("self_not_dead")
+		}
+		if generation != 0 && b.deathShadowGeneration == generation {
+			return taskDone(period, "death_gate_confirmed")
+		}
+		return taskReady("authoritative_self_death")
+	case TaskIDFutureReviveRecovery:
+		if !snapshot.Character.LifeStateKnown {
+			return taskWaitingData("self_life_unknown")
+		}
+		if snapshot.Character.LifeState == CharacterLifeDead {
+			return taskWaitingExternal("waiting_authoritative_revive")
+		}
+		if snapshot.Character.LifeState == CharacterLifeReviving {
+			return taskWaitingData("revive_hp_position_pending")
+		}
+		if !b.postRevivePending {
+			return taskNotApplicable("no_post_revive_recovery")
+		}
+		if !b.postReviveStable(context.Now, snapshot) {
+			return taskWaitingData("post_revive_snapshot_not_stable")
+		}
+		if generation != 0 && b.reviveShadowGeneration == generation {
+			return taskDone(period, "revive_snapshot_stable")
+		}
+		return taskReady("post_revive_snapshot_stable")
+	case TaskIDFuturePostReviveReconcile:
+		if !b.postRevivePending {
+			return taskNotApplicable("no_post_revive_reconcile")
+		}
+		if generation == 0 || b.reviveShadowGeneration != generation {
+			return taskWaitingData("revive_recovery_not_confirmed")
+		}
+		if b.postReviveShadowGeneration == generation {
+			return taskDone(period, "post_revive_gate_open")
+		}
+		return taskReady("post_revive_reconcile_shadow")
+	default:
+		return TaskEvaluation{Status: TaskStatusFailedSafe, TriggerReason: "phase6_shadow_unknown",
+			BlockReason: string(id), Result: "failed_safe"}
+	}
+}
+
+func (b *Bot) stepPhase6LifecycleShadow(id TaskID, context TaskStepContext) TaskStepResult {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "snapshot_pending",
+			BlockReason: "server_snapshot_unavailable"}
+	}
+	generation := snapshot.Character.LifecycleGeneration
+	period := fmt.Sprintf("life:%d", generation)
+	switch id {
+	case TaskIDFutureCombatTargetSelect:
+		return b.stepPhase6TargetShadow(context, snapshot)
+	case TaskIDFutureDeathDetect:
+		if snapshot.Character.LifeState != CharacterLifeDead {
+			return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "life_changed",
+				BlockReason: "self_not_dead"}
+		}
+		b.deathShadowGeneration = generation
+		b.log.Event("COMBAT_SHADOW_DEATH_GATE", "lifecycle_generation", generation)
+		return TaskStepResult{Status: TaskStatusDoneForPeriod, TriggerReason: "death_gate_confirmed",
+			PeriodKey: period, Result: "shadow_only"}
+	case TaskIDFutureReviveRecovery:
+		if !b.postReviveStable(context.Now, snapshot) {
+			return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "snapshot_pending",
+				BlockReason: "post_revive_snapshot_not_stable"}
+		}
+		b.reviveShadowGeneration = generation
+		b.log.Event("COMBAT_SHADOW_REVIVE_STABLE", "lifecycle_generation", generation)
+		return TaskStepResult{Status: TaskStatusDoneForPeriod, TriggerReason: "revive_snapshot_stable",
+			PeriodKey: period, Result: "shadow_only"}
+	case TaskIDFuturePostReviveReconcile:
+		if generation == 0 || b.reviveShadowGeneration != generation {
+			return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "snapshot_pending",
+				BlockReason: "revive_recovery_not_confirmed"}
+		}
+		b.postReviveShadowGeneration = generation
+		b.postRevivePending = false
+		b.scheduler.SetLifecycleBlocked(false)
+		b.lifecycleBlocked = false
+		b.log.Event("COMBAT_SHADOW_POST_REVIVE", "lifecycle_generation", generation,
+			"action_gate", "open", "outbound", false)
+		return TaskStepResult{Status: TaskStatusDoneForPeriod, TriggerReason: "post_revive_gate_open",
+			PeriodKey: period, Result: "shadow_only"}
+	default:
+		return TaskStepResult{Status: TaskStatusFailedSafe, TriggerReason: "phase6_shadow_unknown",
+			BlockReason: string(id), Result: "failed_safe"}
+	}
+}
+
+func (b *Bot) observePhase6Lifecycle(now time.Time) {
+	if b == nil || b.scheduler == nil || !b.config.CombatShadow {
+		return
+	}
+	state := b.CharacterLifeState()
+	previous := b.lastShadowLifeState
+	if state == previous {
+		return
+	}
+	b.lastShadowLifeState = state
+	switch state {
+	case CharacterLifeDead:
+		b.abortPhase6Cast(now, "self_dead")
+		b.postRevivePending = false
+		b.resetPostReviveStability()
+		b.closePhase6ActionGate(now, "dead")
+	case CharacterLifeReviving:
+		b.abortPhase6Cast(now, "self_reviving")
+		b.postRevivePending = true
+		b.resetPostReviveStability()
+		b.closePhase6ActionGate(now, "reviving")
+	case CharacterLifeAlive:
+		if previous == CharacterLifeDead || previous == CharacterLifeReviving || b.lifecycleBlocked {
+			b.postRevivePending = true
+			b.resetPostReviveStability()
+			b.closePhase6ActionGate(now, "post_revive_pending")
+		}
+	}
+}
+
+func (b *Bot) closePhase6ActionGate(now time.Time, reason string) {
+	if b.lifecycleBlocked {
+		return
+	}
+	b.lifecycleBlocked = true
+	b.scheduler.SetLifecycleBlocked(true)
+	b.syncMovementLease(now)
+	b.log.Event("COMBAT_SHADOW_ACTION_GATE", "state", "closed", "reason", reason, "outbound", false)
+}
+
+func (b *Bot) postReviveStable(now time.Time, snapshot ServerSnapshot) bool {
+	character := snapshot.Character
+	if character.LifeState != CharacterLifeAlive || !character.LifeKnown || character.CurrentLife == 0 ||
+		!character.PositionKnown || !character.DoingKnown || !snapshot.Skills.Known ||
+		character.Meta.Revision == 0 || character.CombatGeneration == 0 || character.LifecycleGeneration == 0 {
+		b.resetPostReviveStability()
+		return false
+	}
+	key := phase6PostReviveStableKey{
+		characterRevision:        character.Meta.Revision,
+		skillGeneration:          snapshot.Skills.Generation,
+		skillObservationRevision: snapshot.Skills.ObservationRevision,
+		skillContentRevision:     snapshot.Skills.ContentRevision,
+		combatGeneration:         character.CombatGeneration,
+		lifecycleGeneration:      character.LifecycleGeneration,
+		currentLife:              character.CurrentLife,
+		lifeKnown:                character.LifeKnown,
+		mapID:                    character.MapID,
+		subWorldID:               character.SubWorldID,
+		regionID:                 character.RegionID,
+		position:                 character.Position,
+		positionKnown:            character.PositionKnown,
+		doing:                    character.Doing,
+		doingKnown:               character.DoingKnown,
+	}
+	if b.postReviveStableAt.IsZero() || key != b.postReviveStableKey {
+		b.postReviveStableKey = key
+		b.postReviveStableAt = now
+		return false
+	}
+	settle := b.config.CombatReviveSettle
+	if settle <= 0 {
+		settle = 1500 * time.Millisecond
+	}
+	return !now.Before(b.postReviveStableAt.Add(settle))
+}
+
+func (b *Bot) resetPostReviveStability() {
+	b.postReviveStableAt = time.Time{}
+	b.postReviveStableKey = phase6PostReviveStableKey{}
+}
+
+func (b *Bot) reconcilePhase6TargetShadow(context TaskContext, snapshot ServerSnapshot) TaskEvaluation {
+	registrySnapshot, member, ok := b.observePhase6Party(snapshot, context.Now)
+	if !ok {
+		if b.config.TeamNumber == 0 {
+			return taskNotApplicable("party_namespace_unconfigured")
+		}
+		return taskWaitingData("party_runtime_identity_unknown")
+	}
+
+	currentGeneration := snapshot.Character.CombatGeneration
+	if b.phase6TargetCombatGeneration != 0 && currentGeneration != b.phase6TargetCombatGeneration {
+		gscombat.ProcessPartyCombatRegistry.InvalidateTarget(
+			b.config.TeamNumber, member, 0, context.Now,
+		)
+		registrySnapshot, _ = gscombat.ProcessPartyCombatRegistry.Snapshot(b.config.TeamNumber, context.Now)
+	}
+	b.phase6TargetCombatGeneration = currentGeneration
+	gscombat.ProcessPartyCombatRegistry.ExpireTarget(b.config.TeamNumber, context.Now)
+	registrySnapshot, _ = gscombat.ProcessPartyCombatRegistry.Snapshot(b.config.TeamNumber, context.Now)
+
+	if !snapshot.Character.LifeStateKnown || currentGeneration == 0 {
+		return taskWaitingData("combat_lifecycle_unknown")
+	}
+	if snapshot.Character.LifeState != CharacterLifeAlive || b.lifecycleBlocked {
+		return taskWaitingExternal("combat_lifecycle_blocked")
+	}
+	team := snapshot.Organization.Team
+	if !team.Meta.Known {
+		return taskWaitingData("party_snapshot_unknown")
+	}
+	if !team.InTeam || team.TeamID == 0 || team.LeaderID == 0 {
+		return taskNotApplicable("not_in_authoritative_party")
+	}
+	if !registrySnapshot.HasOwner {
+		return taskWaitingExternal("party_scan_owner_unavailable")
+	}
+	if registrySnapshot.HasTarget {
+		if registrySnapshot.IsScanOwner(member) &&
+			!b.phase6TargetLeaseValid(snapshot, registrySnapshot.Target, context.Now) {
+			gscombat.ProcessPartyCombatRegistry.InvalidateTarget(
+				b.config.TeamNumber, member, registrySnapshot.Target.TargetNpcID, context.Now,
+			)
+			return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "shared_target_invalidated",
+				NextEligibleAt: context.Now}
+		}
+		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "shared_target_lease_valid",
+			BlockReason: "target_lease_active", NextEligibleAt: registrySnapshot.Target.ExpiresAt,
+			PeriodKey: fmt.Sprintf("party:%d:target:%d", registrySnapshot.PartyEpoch, registrySnapshot.Target.Revision),
+			Result:    "shadow_only"}
+	}
+	if !registrySnapshot.IsScanOwner(member) {
+		return taskNotApplicable("party_scan_owned_by_leader")
+	}
+	if context.State.NextEligibleAt.After(context.Now) {
+		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "target_shadow_budget",
+			BlockReason: "next_eligible_at", NextEligibleAt: context.State.NextEligibleAt}
+	}
+	if b.phase6TargetPlanWorldRevision != 0 && b.phase6TargetPlanWorldRevision == b.world.Revision() {
+		return taskNotApplicable("target_world_unchanged")
+	}
+	return taskReady("party_target_shadow_due")
+}
+
+func (b *Bot) stepPhase6TargetShadow(context TaskStepContext, snapshot ServerSnapshot) TaskStepResult {
+	registrySnapshot, member, ok := b.observePhase6Party(snapshot, context.Now)
+	if !ok || !registrySnapshot.IsScanOwner(member) {
+		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "party_scan_owner_changed",
+			BlockReason: "authoritative_owner_unavailable"}
+	}
+	if registrySnapshot.HasTarget && registrySnapshot.Target.ValidAt(context.Now) {
+		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "shared_target_lease_valid",
+			NextEligibleAt: registrySnapshot.Target.ExpiresAt, Result: "shadow_only"}
+	}
+
+	input, ok := b.phase6TargetSelectionInput(snapshot, context.Now, 0, nil)
+	b.phase6TargetPlanWorldRevision = b.world.Revision()
+	ttl := b.config.CombatProposalTTL
+	if ttl <= 0 {
+		ttl = 2 * time.Second
+	}
+	next := context.Now.Add(ttl)
+	if !ok {
+		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "target_snapshot_incomplete",
+			BlockReason: "leader_or_world_state_unknown", NextEligibleAt: next}
+	}
+	selection, selected := gscombat.SelectTarget(input)
+	if !selected {
+		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "no_eligible_shadow_target",
+			NextEligibleAt: next, Result: "shadow_only"}
+	}
+	proposal := gscombat.TargetProposal{
+		TeamNumber: b.config.TeamNumber, TeamID: registrySnapshot.TeamID,
+		Owner: registrySnapshot.Owner.Member, PartyEpoch: registrySnapshot.PartyEpoch,
+		RosterRevision: registrySnapshot.RosterRevision, SnapshotRevision: selection.SnapshotRevision,
+		TargetNpcID: selection.Candidate.NpcID, SelectedAt: context.Now, ExpiresAt: next,
+		Reason: selection.Reason,
+	}
+	lease, published := gscombat.ProcessPartyCombatRegistry.PublishTargetProposal(proposal)
+	if !published {
+		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "target_proposal_fenced",
+			BlockReason: "party_state_changed", NextEligibleAt: context.Now.Add(taskPollInterval),
+			Result: "shadow_only"}
+	}
+	b.log.Event("COMBAT_SHADOW_TARGET_PROPOSAL",
+		"team_number", proposal.TeamNumber,
+		"team_id", proposal.TeamID,
+		"owner_player_id", proposal.Owner.PlayerID,
+		"owner_generation", proposal.Owner.Generation,
+		"party_epoch", proposal.PartyEpoch,
+		"roster_revision", proposal.RosterRevision,
+		"snapshot_revision", proposal.SnapshotRevision,
+		"target_npc_id", proposal.TargetNpcID,
+		"target_revision", lease.Revision,
+		"reason", proposal.Reason,
+		"examined", selection.Examined,
+		"eligible", selection.Eligible,
+		"ranked", selection.Ranked,
+		"capped", selection.Capped,
+		"outbound", false)
+	return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "target_proposal_published",
+		NextEligibleAt: lease.ExpiresAt,
+		PeriodKey:      fmt.Sprintf("party:%d:target:%d", lease.PartyEpoch, lease.Revision),
+		Result:         "shadow_only"}
+}
+
+func (b *Bot) observePhase6Party(snapshot ServerSnapshot, now time.Time) (gscombat.PartyRegistrySnapshot, gscombat.PartyMemberRef, bool) {
+	if b == nil || b.world == nil || b.config.TeamNumber == 0 || !snapshot.Character.RoleIDKnown ||
+		snapshot.Character.RoleID == 0 {
+		return gscombat.PartyRegistrySnapshot{}, gscombat.PartyMemberRef{}, false
+	}
+	self, worldKnown := b.world.Self()
+	npcID := snapshot.Character.NpcID
+	if npcID == 0 {
+		return gscombat.PartyRegistrySnapshot{}, gscombat.PartyMemberRef{}, false
+	}
+	member := gscombat.PartyMemberRef{
+		PlayerID:   snapshot.Character.RoleID,
+		NpcID:      npcID,
+		Generation: b.sessionObserverGeneration(),
+	}
+	if b.phase6PartyMember.PlayerID != 0 &&
+		(b.phase6PartyTeamNumber != b.config.TeamNumber ||
+			b.phase6PartyMember.PlayerID != member.PlayerID ||
+			b.phase6PartyMember.Generation != member.Generation) {
+		gscombat.ProcessPartyCombatRegistry.UnregisterParticipant(
+			b.phase6PartyTeamNumber, b.phase6PartyMember, now,
+		)
+		b.phase6PartyObservedAt = time.Time{}
+		b.phase6PartyStateKey = phase6PartyStateKey{}
+	}
+	team := snapshot.Organization.Team
+	key := phase6PartyStateKey{
+		member: member, teamID: team.TeamID, leaderID: team.LeaderID,
+		teamRevision: team.Meta.Revision, combatGeneration: snapshot.Character.CombatGeneration,
+		lifecycleGeneration: snapshot.Character.LifecycleGeneration,
+		lifeState:           snapshot.Character.LifeState, inTeam: team.InTeam,
+		lifecycleBlocked: b.lifecycleBlocked,
+	}
+	if key == b.phase6PartyStateKey && !b.phase6PartyObservedAt.IsZero() &&
+		now.Sub(b.phase6PartyObservedAt) < phase6PartyObservationInterval {
+		registrySnapshot, exists := gscombat.ProcessPartyCombatRegistry.Snapshot(b.config.TeamNumber, now)
+		return registrySnapshot, member, exists
+	}
+	if key != b.phase6PartyStateKey || b.phase6PartyStateRevision == 0 {
+		b.phase6PartyStateRevision++
+		if b.phase6PartyStateRevision == 0 {
+			b.phase6PartyStateRevision = 1
+		}
+	}
+	rosterObservedAt := team.Meta.UpdatedAt
+	if rosterObservedAt.IsZero() {
+		rosterObservedAt = now
+	}
+	roster := gscombat.PartyRosterObservation{
+		Known: team.Meta.Known, TeamID: team.TeamID, LeaderPlayerID: team.LeaderID,
+		Revision: team.Meta.Revision, ObservedAt: rosterObservedAt,
+		Members: make([]gscombat.PartyRosterMember, 0, len(team.Members)),
+	}
+	for _, teamMember := range team.Members {
+		if teamMember.PlayerID == 0 {
+			continue
+		}
+		roster.Members = append(roster.Members, gscombat.PartyRosterMember{
+			PlayerID: teamMember.PlayerID, Online: teamMember.Online, MapID: teamMember.MapID,
+		})
+	}
+	scanReady := snapshot.Character.LifeStateKnown && snapshot.Character.LifeState == CharacterLifeAlive &&
+		!b.lifecycleBlocked && snapshot.Character.PositionKnown && snapshot.Character.CombatGeneration != 0 &&
+		team.Meta.Known && team.InTeam && team.TeamID != 0 && team.LeaderID != 0 &&
+		worldKnown && self.ID != 0 && self.ID == member.NpcID && self.ID == snapshot.Character.NpcID &&
+		self.PlayerID != 0 && self.PlayerID == snapshot.Character.RoleID &&
+		self.Generation == snapshot.Character.CombatGeneration && self.HasCurrentCamp
+	observation := gscombat.PartyParticipantObservation{
+		TeamNumber: b.config.TeamNumber, Member: member,
+		Online: snapshot.Character.LoginCompleted, ScanReady: scanReady,
+		StateRevision: b.phase6PartyStateRevision, ObservedAt: now, Roster: roster,
+	}
+	registrySnapshot, accepted := gscombat.ProcessPartyCombatRegistry.ObserveParticipant(observation)
+	b.phase6PartyMember = member
+	b.phase6PartyTeamNumber = b.config.TeamNumber
+	b.phase6PartyStateKey = key
+	b.phase6PartyObservedAt = now
+	if !accepted {
+		registrySnapshot, _ = gscombat.ProcessPartyCombatRegistry.Snapshot(b.config.TeamNumber, now)
+	}
+	return registrySnapshot, member, true
+}
+
+func (b *Bot) unregisterPhase6Party(now time.Time) {
+	if b == nil || b.phase6PartyTeamNumber == 0 || b.phase6PartyMember.PlayerID == 0 ||
+		b.phase6PartyMember.Generation == 0 {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	gscombat.ProcessPartyCombatRegistry.UnregisterParticipant(
+		b.phase6PartyTeamNumber, b.phase6PartyMember, now,
+	)
+	b.phase6PartyMember = gscombat.PartyMemberRef{}
+	b.phase6PartyTeamNumber = 0
+}
+
+func (b *Bot) phase6TargetLeaseValid(snapshot ServerSnapshot, lease gscombat.TargetLease, now time.Time) bool {
+	if !lease.ValidAt(now) || b == nil || b.world == nil {
+		return false
+	}
+	entity, exists := b.world.Entity(lease.TargetNpcID)
+	if !exists {
+		return false
+	}
+	input, ok := b.phase6TargetSelectionInput(snapshot, now, lease.TargetNpcID, []gsworld.Entity{entity})
+	if !ok {
+		return false
+	}
+	selection, selected := gscombat.SelectTarget(input)
+	return selected && selection.Candidate.NpcID == lease.TargetNpcID
+}
+
+func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time, lockedNpcID uint32,
+	entities []gsworld.Entity) (gscombat.TargetSelectionInput, bool) {
+	if b == nil || b.world == nil || snapshot.Character.CombatGeneration == 0 ||
+		!snapshot.Character.PositionKnown || snapshot.Character.MapID == 0 || snapshot.Character.SubWorldID == 0 {
+		return gscombat.TargetSelectionInput{}, false
+	}
+	leader, known := b.world.Self()
+	if !known || leader.ID == 0 || leader.Generation != snapshot.Character.CombatGeneration ||
+		!leader.HasCurrentCamp || leader.PositionRevision == 0 || leader.PositionObservedAt.IsZero() ||
+		leader.CurrentCampRevision == 0 || leader.CurrentCampObservedAt.IsZero() {
+		return gscombat.TargetSelectionInput{}, false
+	}
+	worldRevision := b.world.Revision()
+	if worldRevision == 0 {
+		return gscombat.TargetSelectionInput{}, false
+	}
+	memberNpcIDs := make([]uint32, 0, len(snapshot.Organization.Team.Members)+1)
+	memberNpcIDs = append(memberNpcIDs, leader.ID)
+	for _, member := range snapshot.Organization.Team.Members {
+		if entity, visible := b.world.EntityByPlayerID(member.PlayerID); visible && entity.ID != 0 {
+			memberNpcIDs = append(memberNpcIDs, entity.ID)
+		}
+	}
+	generation := snapshot.Character.CombatGeneration
+	input := gscombat.TargetSelectionInput{
+		Generation: generation, SnapshotRevision: worldRevision, BuiltAt: now,
+		MapID: snapshot.Character.MapID, SubWorldID: snapshot.Character.SubWorldID,
+		LeaderNpcID: leader.ID, MemberNpcIDs: memberNpcIDs,
+		LeaderPosition: gscombat.PositionObservation{
+			X: leader.Position.X, Y: leader.Position.Y,
+			Meta: phase6ObservationMeta(true, leader.PositionRevision, generation, leader.PositionObservedAt),
+		},
+		LeaderCurrentCamp: gscombat.Uint8Observation{
+			Value: leader.CurrentCamp,
+			Meta: phase6ObservationMeta(leader.HasCurrentCamp, leader.CurrentCampRevision,
+				generation, leader.CurrentCampObservedAt),
+		},
+		AnchorX: leader.Position.X, AnchorY: leader.Position.Y,
+		HardLeashRadius: phase6HardLeashRadius, SafeCastMax: phase6SafeCastMax,
+		LeaderLockNpcID: lockedNpcID, CandidateCap: b.config.CombatCandidateCap,
+		HPTieBand: phase6HPTieBand, MantleTieBand: phase6MantleTieBand,
+		ApproachTieBand: phase6ApproachTieBand,
+		Freshness:       gscombat.DefaultTargetFreshnessPolicy(), ResolveHostility: phase6CurrentCampHostility,
+	}
+	if entities == nil {
+		candidateLimit := input.CandidateCap
+		if candidateLimit <= 0 {
+			candidateLimit = gscombat.DefaultTargetCandidateCap
+		}
+		entities = b.world.NearbyEntities(gsworld.NearbyEntityQuery{
+			Anchor: gsworld.Position{X: input.AnchorX, Y: input.AnchorY}, Radius: input.HardLeashRadius,
+			Limit: candidateLimit, Generation: generation, RequireFullSync: true,
+			MatchKind: true, Kind: 0, ExcludeIDs: memberNpcIDs,
+		})
+	}
+	input.Candidates = make([]gscombat.TargetCandidate, 0, len(entities))
+	for _, entity := range entities {
+		input.Candidates = append(input.Candidates,
+			b.phase6TargetCandidate(snapshot, entity))
+	}
+	return input, true
+}
+
+func (b *Bot) phase6TargetCandidate(snapshot ServerSnapshot, entity gsworld.Entity) gscombat.TargetCandidate {
+	generation := snapshot.Character.CombatGeneration
+	fullIdentity := b.world.HasFullNpc(entity.ID)
+	fullMeta := phase6ObservationMeta(fullIdentity, entity.FullSyncRevision, entity.Generation, entity.LastFullSyncAt)
+	vitalsMeta := phase6ObservationMeta(entity.HasVitals, entity.VitalsRevision, entity.Generation, entity.VitalsObservedAt)
+	attackable := fullIdentity && entity.Kind == 0 && entity.HasVitals && entity.MaxLife > 0
+	return gscombat.TargetCandidate{
+		NpcID: entity.ID, PlayerID: entity.PlayerID, Kind: entity.Kind,
+		MapID: snapshot.Character.MapID, SubWorldID: snapshot.Character.SubWorldID,
+		KindAllowed: fullIdentity && entity.Kind == 0,
+		Position: gscombat.PositionObservation{
+			X: entity.Position.X, Y: entity.Position.Y,
+			Meta: phase6ObservationMeta(entity.PositionRevision != 0, entity.PositionRevision,
+				entity.Generation, entity.PositionObservedAt),
+		},
+		CurrentCamp: gscombat.Uint8Observation{Value: entity.CurrentCamp,
+			Meta: phase6ObservationMeta(entity.HasCurrentCamp, entity.CurrentCampRevision,
+				entity.Generation, entity.CurrentCampObservedAt)},
+		Dead:      gscombat.BoolObservation{Value: entity.Dead, Meta: vitalsMeta},
+		Protected: gscombat.BoolObservation{Value: entity.Protected, Meta: fullMeta},
+		Attackable: gscombat.BoolObservation{
+			Value: attackable,
+			Meta: phase6ObservationMeta(attackable, entity.VitalsRevision,
+				entity.Generation, entity.VitalsObservedAt),
+		},
+		Vitals: gscombat.VitalsObservation{
+			LifePermille: entity.LifePermille, CurrentLife: entity.CurrentLife, MaxLife: entity.MaxLife,
+			AbsoluteLifeKnown: entity.HasVitals && entity.MaxLife > 0, Meta: vitalsMeta,
+		},
+		MantleRank:  gscombat.Uint16Observation{Meta: phase6ObservationMeta(false, 0, generation, time.Time{})},
+		MatchupRank: gscombat.Uint8Observation{Meta: phase6ObservationMeta(false, 0, generation, time.Time{})},
+	}
+}
+
+func phase6ObservationMeta(known bool, revision, generation uint64, observedAt time.Time) gscombat.ObservationMeta {
+	return gscombat.ObservationMeta{
+		Known: known, Revision: revision, Generation: generation, ObservedAt: observedAt,
+	}
+}
+
+func phase6CurrentCampHostility(leaderCurrentCamp, targetCurrentCamp uint8) (bool, bool) {
+	const (
+		campBegin   = uint8(0)
+		campAnimal  = uint8(5)
+		campEvent   = uint8(6)
+		campMaximum = campEvent
+	)
+	if leaderCurrentCamp > campMaximum || targetCurrentCamp > campMaximum {
+		return false, false
+	}
+	if leaderCurrentCamp == campEvent || targetCurrentCamp == campEvent {
+		return false, true
+	}
+	if leaderCurrentCamp == targetCurrentCamp {
+		return false, true
+	}
+	if leaderCurrentCamp == campBegin || targetCurrentCamp == campBegin {
+		return leaderCurrentCamp == campAnimal || targetCurrentCamp == campAnimal, true
+	}
+	return true, true
+}

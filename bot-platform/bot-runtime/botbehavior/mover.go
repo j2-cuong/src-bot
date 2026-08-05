@@ -89,6 +89,9 @@ type Mover struct {
 	// mountRequestedAt là lần gần nhất đã gửi lệnh lên ngựa. Server chỉ trả lời
 	// một lần, nên gửi lại khi chưa hết thời gian chờ chỉ tốn gói.
 	mountRequestedAt time.Time
+	// mountSendPending means the ride packet was throttled before it reached the
+	// socket. It uses a short retry without triggering mount fallback/backoff.
+	mountSendPending bool
 	// mountRetryAt là lúc được phép thử lại sau một lần server không xác nhận.
 	// Không khóa vĩnh viễn: Equipper có thể vừa mặc ngựa xong sau lần thử hụt.
 	mountRetryAt time.Time
@@ -165,6 +168,12 @@ func (m *Mover) Handle(protocol uint8, payload []byte) bool {
 		}
 	}
 	m.waitingMountAck = false
+	// A negative state sync cannot acknowledge a ride packet that never left the
+	// process. Keep a throttled request pending unless authoritative state says
+	// the bot is mounted.
+	if mounted || wasWaitingMount {
+		m.mountSendPending = false
+	}
 	return true
 }
 
@@ -384,6 +393,11 @@ func (m *Mover) beginJourney(now time.Time) {
 		return
 	}
 	if now.Before(m.mountRetryAt) {
+		if m.mountSendPending {
+			m.state = stateMounting
+			m.nextAction = m.mountRetryAt
+			return
+		}
 		if m.requireMounted {
 			m.state = stateMounting
 			m.nextAction = m.mountRetryAt
@@ -395,6 +409,9 @@ func (m *Mover) beginJourney(now time.Time) {
 	}
 	m.state = stateMounting
 	if !m.requestMount(now, "journey") {
+		if m.mountSendPending {
+			return
+		}
 		if m.requireMounted {
 			m.nextAction = now.Add(m.mountRetryDelay())
 			m.mountRetryAt = m.nextAction
@@ -440,6 +457,14 @@ func (m *Mover) continueAfterMount(now time.Time) {
 	}
 	// Hết giãn cách của hành trình bắt buộc: thử lại và tiếp tục chờ ACK.
 	if !m.requestMount(now, "required_retry") {
+		if m.mountSendPending {
+			return
+		}
+		if !m.requireMounted {
+			m.state = stateMoving
+			m.deferredLeg = true
+			return
+		}
 		m.mountRetryAt = now.Add(m.mountRetryDelay())
 		m.nextAction = m.mountRetryAt
 	}
@@ -467,16 +492,28 @@ func (m *Mover) EnsureMounted(now time.Time) {
 		return
 	}
 	if !m.requestMount(now, "prepare_follow") {
+		if m.mountSendPending {
+			return
+		}
 		m.mountRetryAt = now.Add(m.mountRetryDelay())
 	}
 }
 
 func (m *Mover) requestMount(now time.Time, reason string) bool {
 	if err := m.send.Send(gsmove.BuildRide(true)); err != nil {
+		if SendThrottled(err) {
+			m.mountSendPending = true
+			m.mountRetryAt = now.Add(taskPollInterval)
+			m.nextAction = m.mountRetryAt
+			return false
+		}
+		m.mountSendPending = false
 		m.log.Error("MOUNT_SEND_FAIL", "error", err)
 		m.lastSendError = err
 		return false
 	}
+	m.mountSendPending = false
+	m.mountRetryAt = time.Time{}
 	m.mountRequestedAt = now
 	m.waitingMountAck = true
 	m.nextAction = now.Add(m.config.MountWait)
@@ -511,11 +548,16 @@ func (m *Mover) sendLeg(now time.Time) {
 		}
 	}
 	if err := m.send.Send(gsmove.BuildRun(originX, originY, target.X, target.Y)); err != nil {
+		if SendThrottled(err) {
+			m.deferredLeg = true
+			return
+		}
 		m.log.Error("MOVE_SEND_FAIL", "error", err)
 		m.lastSendError = err
 		m.rest(now, "send_fail")
 		return
 	}
+	m.deferredLeg = false
 	m.legsSent++
 	m.legSentAt = now
 	m.lastSample = now
@@ -584,6 +626,9 @@ func (m *Mover) Dismount(now time.Time, reason string) {
 		return
 	}
 	if err := m.send.Send(gsmove.BuildRide(false)); err != nil {
+		if SendThrottled(err) {
+			return
+		}
 		m.log.Error("MOUNT_SEND_FAIL", "ride", false, "error", err)
 		m.lastSendError = err
 		return
@@ -631,6 +676,7 @@ func (m *Mover) Reset(now time.Time, reason string) {
 	m.mountedKnown = false
 	m.mountRequestedAt = time.Time{}
 	m.mountRetryAt = time.Time{}
+	m.mountSendPending = false
 	m.waitingMountAck = false
 	m.dismountRequestedAt = time.Time{}
 	m.nextAction = now

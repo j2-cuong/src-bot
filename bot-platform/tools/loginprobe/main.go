@@ -404,7 +404,7 @@ func runGameServerTarget(record accounts.Account, roleName string, target gameSe
 	_ = gsConn.SetWriteDeadline(time.Time{})
 	session := newGameSession(record.Username, roleName, gsConn, gsSecure, runtimeProtocolTable,
 		runtimeRouter, runtimeGranter, behaviorForAccount(record),
-		botlog.New(record.Username, roleName, runtimeVerboseLog), roleCreated,
+		botlog.New(runtimeVerboseLog), roleCreated,
 		organizationHooks(), onLoggedIn)
 	err = session.run()
 	if err == nil {

@@ -9,9 +9,11 @@ import (
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/adminqueue"
+	"kiemthe/bot-platform/bot-runtime/gscombat"
 	"kiemthe/bot-platform/bot-runtime/gsenhance"
 	"kiemthe/bot-platform/bot-runtime/gsequip"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
+	"kiemthe/bot-platform/bot-runtime/gsskill"
 	"kiemthe/bot-platform/bot-runtime/gsworld"
 )
 
@@ -34,6 +36,8 @@ type ServerSnapshot struct {
 	Crafting     CraftingSnapshot
 	Organization OrganizationSnapshot
 	Event        EventSnapshot
+	Combat       gscombat.Snapshot
+	Skills       gsskill.Snapshot
 }
 
 type CharacterLifeState string
@@ -73,12 +77,18 @@ type CharacterSnapshot struct {
 	SafeZone      bool
 	SafeZoneKnown bool
 
-	LifeState      CharacterLifeState
-	LifeStateKnown bool
-	Moving         bool
-	MovingKnown    bool
-	Mounted        bool
-	MountedKnown   bool
+	LifeState           CharacterLifeState
+	LifeStateKnown      bool
+	CurrentLife         uint32
+	LifeKnown           bool
+	Doing               uint8
+	DoingKnown          bool
+	Moving              bool
+	MovingKnown         bool
+	Mounted             bool
+	MountedKnown        bool
+	CombatGeneration    uint64
+	LifecycleGeneration uint64
 }
 
 type EquipmentItemSnapshot struct {
@@ -364,6 +374,10 @@ func (builder *ServerSnapshotBuilder) Capture(bot *Bot, now time.Time, generatio
 	}
 
 	snapshot := ServerSnapshot{CapturedAt: now, Generation: generation}
+	if bot != nil {
+		snapshot.Combat = bot.CombatSnapshot()
+		snapshot.Skills = bot.SkillSnapshot()
+	}
 	loginReady := bot != nil && bot.loginReady
 	snapshotSettled := loginReady && bot.snapshotLogged
 	items := []gsitem.Item(nil)
@@ -468,11 +482,14 @@ func buildCharacterSnapshot(bot *Bot, loginReady bool) CharacterSnapshot {
 		snapshot.Sex = state.Sex
 		snapshot.Camp = state.Camp
 		snapshot.IdentityKnown = state.HasCurPlayer
-		if state.HasLife {
+		snapshot.CurrentLife = state.CurrentLife
+		snapshot.LifeKnown = state.HasLife
+		if state.Reviving {
 			snapshot.LifeStateKnown = true
-			if state.Reviving {
-				snapshot.LifeState = CharacterLifeReviving
-			} else if state.CurrentLife == 0 {
+			snapshot.LifeState = CharacterLifeReviving
+		} else if state.HasLife {
+			snapshot.LifeStateKnown = true
+			if state.CurrentLife == 0 {
 				snapshot.LifeState = CharacterLifeDead
 			} else {
 				snapshot.LifeState = CharacterLifeAlive
@@ -495,8 +512,12 @@ func buildCharacterSnapshot(bot *Bot, loginReady bool) CharacterSnapshot {
 			}
 			snapshot.Position = self.Position
 			snapshot.PositionKnown = true
+			snapshot.Doing = self.Doing
+			snapshot.DoingKnown = !self.LastFullSyncAt.IsZero() || !self.LastMiniSyncAt.IsZero()
 			snapshot.Moving = self.Moving()
 			snapshot.MovingKnown = true
+			snapshot.CombatGeneration = self.Generation
+			snapshot.LifecycleGeneration = self.LifecycleGeneration
 		}
 	}
 	if bot.mover != nil {
@@ -978,6 +999,10 @@ func (snapshot ServerSnapshot) Known(kind SnapshotKind) bool {
 		return snapshot.Character.Meta.Known
 	case SnapshotWorld:
 		return snapshot.Character.PositionKnown && snapshot.Character.SafeZoneKnown
+	case SnapshotCombat:
+		return snapshot.Combat.Known
+	case SnapshotSkills:
+		return snapshot.Skills.Known
 	case SnapshotEquipment:
 		return snapshot.Equipment.Meta.Known
 	case SnapshotInventory:
@@ -1005,6 +1030,10 @@ func (snapshot ServerSnapshot) Revision(kind SnapshotKind) uint64 {
 	switch kind {
 	case SnapshotLogin, SnapshotCharacter, SnapshotWorld:
 		return snapshot.Character.Meta.Revision
+	case SnapshotCombat:
+		return snapshot.Combat.ContentRevision
+	case SnapshotSkills:
+		return snapshot.Skills.ContentRevision
 	case SnapshotEquipment:
 		return snapshot.Equipment.Meta.Revision
 	case SnapshotInventory:
@@ -1037,6 +1066,8 @@ func (snapshot ServerSnapshot) MaxRevision() uint64 {
 		snapshot.Organization.Meta.Revision,
 		snapshot.Organization.Friends.Meta.Revision,
 		snapshot.Event.Meta.Revision,
+		snapshot.Combat.ContentRevision,
+		snapshot.Skills.ContentRevision,
 	} {
 		if revision > maximum {
 			maximum = revision
@@ -1056,6 +1087,8 @@ func (snapshot ServerSnapshot) RevisionKey() string {
 		snapshot.Organization.Meta.Revision,
 		snapshot.Organization.Friends.Meta.Revision,
 		snapshot.Event.Meta.Revision,
+		snapshot.Combat.ContentRevision,
+		snapshot.Skills.ContentRevision,
 	}
 	parts := make([]string, len(values))
 	for index, value := range values {

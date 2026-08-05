@@ -34,6 +34,12 @@ func (b *Bot) registerTaskAdapters() {
 			b.log.Error("TASK_REGISTER_FAIL", "task_id", id, "error", err)
 		}
 	}
+	if err := b.registerPhase6ShadowTasks(); err != nil {
+		if registrationErr == nil {
+			registrationErr = err
+		}
+		b.log.Error("TASK_REGISTER_FAIL", "task_group", TaskGroupFuturePhase6, "error", err)
+	}
 	if err := b.scheduler.ValidateGraph(); err != nil {
 		b.log.Error("TASK_GRAPH_INVALID", "error", err)
 	}
@@ -112,6 +118,12 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.mover.waitingMountAck && context.Now.Before(b.mover.nextAction) {
 			return taskWaitingReceiptWithLeases(context, "mount_ack_pending",
 				[]LeaseKind{LeaseMovement})
+		}
+		if b.mover.mountSendPending && context.Now.Before(b.mover.mountRetryAt) {
+			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "mount_send_throttled", BlockReason: "packet_circuit_breaker",
+				NextEligibleAt: b.mover.mountRetryAt, PendingOperation: "mount_send_retry",
+				RequiredLeases: []LeaseKind{LeaseMovement}}
 		}
 		if context.Now.Before(b.mover.mountRetryAt) {
 			return TaskEvaluation{Status: TaskStatusCooldown,
@@ -414,6 +426,11 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				TriggerReason: "npc_snapshot_request_changed"}
 		}
 		if err := b.sendNPCSnapshotRequest(requestID, context.Now); err != nil {
+			if SendThrottled(err) {
+				return TaskStepResult{Status: TaskStatusCooldown,
+					TriggerReason: "npc_snapshot_send_throttled", BlockReason: "packet_circuit_breaker",
+					NextEligibleAt: context.Now.Add(taskPollInterval), Result: "not_sent_retry"}
+			}
 			return TaskStepResult{Status: TaskStatusFailedRetryable,
 				TriggerReason: "npc_snapshot_request_failed", BlockReason: err.Error()}
 		}
@@ -423,6 +440,11 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 	case TaskIDRefreshTeamSnapshot:
 		sent, err := b.requestTeamSnapshot(context.Now)
 		if err != nil {
+			if SendThrottled(err) {
+				return TaskStepResult{Status: TaskStatusCooldown,
+					TriggerReason: "team_snapshot_send_throttled", BlockReason: "packet_circuit_breaker",
+					NextEligibleAt: context.Now.Add(taskPollInterval), Result: "not_sent_retry"}
+			}
 			return TaskStepResult{Status: TaskStatusFailedRetryable,
 				TriggerReason: "team_snapshot_request_failed", BlockReason: err.Error()}
 		}
@@ -465,6 +487,12 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "mount_requested",
 				NextEligibleAt: b.mover.nextAction, PendingOperation: "mount_ack",
 				RetainLeases: []LeaseKind{LeaseMovement}}
+		}
+		if b.mover.mountSendPending && context.Now.Before(b.mover.mountRetryAt) {
+			return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "mount_send_throttled",
+				BlockReason: "packet_circuit_breaker", NextEligibleAt: b.mover.mountRetryAt,
+				PendingOperation: "mount_send_retry", RetainLeases: []LeaseKind{LeaseMovement},
+				Result: "not_sent_retry"}
 		}
 		if context.Now.Before(b.mover.mountRetryAt) {
 			status := TaskStatusFailedRetryable

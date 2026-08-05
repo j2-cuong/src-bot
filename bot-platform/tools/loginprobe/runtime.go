@@ -12,6 +12,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/adminqueue"
 	"kiemthe/bot-platform/bot-runtime/botbehavior"
 	"kiemthe/bot-platform/bot-runtime/grantqueue"
+	"kiemthe/bot-platform/bot-runtime/gsfightplan"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 	"kiemthe/bot-platform/bot-runtime/organization"
@@ -29,9 +30,11 @@ var (
 	runtimeCashGranter   botbehavior.CashGranter
 	// Giữ dưới dạng interface để giá trị zero thực sự là nil khi các nghiệp vụ
 	// server chưa bật; con trỏ *adminqueue.Queue nil đặt trong interface vẫn khác nil.
-	runtimeAdminQueue   botbehavior.AdminOperations
-	runtimeItemLimiter  *botbehavior.OperationLimiter
-	runtimeCraftCatalog *botbehavior.CraftCatalog
+	runtimeAdminQueue    botbehavior.AdminOperations
+	runtimeItemLimiter   *botbehavior.OperationLimiter
+	runtimePacketLimiter *botbehavior.PacketLimiter
+	runtimeCraftCatalog  *botbehavior.CraftCatalog
+	runtimeFightPlan     *gsfightplan.Data
 
 	// runtimeCoordinator là bộ điều phối tổ chức DÙNG CHUNG cho cả tiến trình.
 	// Đúng một cái: việc chọn đội hình lập tộc cần nhìn nhiều phiên cùng lúc.
@@ -109,7 +112,17 @@ func initRuntime() {
 	runtimeBehavior = behaviorConfigFromEnvironment()
 	runtimeItemLimiter = botbehavior.NewOperationLimiter(
 		runtimeBehavior.ItemActionsPerSecond, runtimeBehavior.ItemActionBurst)
+	runtimePacketLimiter = botbehavior.NewPacketLimiter(
+		runtimeBehavior.PacketsPerSecond, runtimeBehavior.PacketBurst)
 	runtimeVerboseLog = envBool("BOT_VERBOSE_LOG", false)
+	plan := gsfightplan.Canonical()
+	if err := gsfightplan.Validate(*plan); err != nil {
+		fmt.Fprintf(stderrTarget, "FIGHTPLAN_INVALID error=%q\n", clean(err))
+	} else {
+		runtimeFightPlan = plan
+		fmt.Printf("FIGHTPLAN_OK schema=%s source_sha256=%s profiles=%d catalog_rows=%d unsupported_rows=%d\n",
+			plan.SchemaVersion, plan.SourceSHA256, len(plan.Profiles), len(plan.Catalog), len(plan.UnsupportedCatalog))
+	}
 	initOrganizationDriverSpots()
 	initMaterialVendorSpots()
 
@@ -283,6 +296,40 @@ func mapDataPath() (string, error) {
 // build lại, để siết về gần 0 ngay khi thấy server có dấu hiệu quá tải.
 func behaviorConfigFromEnvironment() botbehavior.Config {
 	config := botbehavior.DefaultConfig()
+	config.CombatShadow = envBool("BOT_COMBAT_SHADOW", config.CombatShadow)
+	config.CombatCast = envBool("BOT_COMBAT_CAST", config.CombatCast)
+	config.CombatBuff = envBool("BOT_COMBAT_BUFF", config.CombatBuff)
+	config.CombatAllocate = envBool("BOT_COMBAT_ALLOCATE", config.CombatAllocate)
+	config.CombatBook = envBool("BOT_COMBAT_BOOK", config.CombatBook)
+	config.CombatFormation = envBool("BOT_COMBAT_FORMATION", config.CombatFormation)
+	config.CombatViewEquip = envBool("BOT_COMBAT_VIEWEQUIP", config.CombatViewEquip)
+	if value := envInt("BOT_COMBAT_CANDIDATE_CAP", config.CombatCandidateCap); value >= 8 && value <= 64 {
+		config.CombatCandidateCap = value
+	}
+	if value := envInt("BOT_COMBAT_PROPOSAL_TTL_MS", int(config.CombatProposalTTL/time.Millisecond)); value >= 250 && value <= 10000 {
+		config.CombatProposalTTL = time.Duration(value) * time.Millisecond
+	}
+	if value := envInt("BOT_COMBAT_REVIVE_SETTLE_MS", int(config.CombatReviveSettle/time.Millisecond)); value >= 250 && value <= 30000 {
+		config.CombatReviveSettle = time.Duration(value) * time.Millisecond
+	}
+	if value := envInt("BOT_COMBAT_CAST_TIMEOUT_MS", int(config.CombatCastTimeout/time.Millisecond)); value >= 500 && value <= 10000 {
+		config.CombatCastTimeout = time.Duration(value) * time.Millisecond
+	}
+	if value := envInt("BOT_COMBAT_CAST_QUARANTINE_MS", int(config.CombatCastQuarantine/time.Millisecond)); value >= 1000 && value <= 30000 {
+		config.CombatCastQuarantine = time.Duration(value) * time.Millisecond
+	}
+	if value := envInt("BOT_COMBAT_CAST_FLOOR_MS", int(config.CombatCastFloor/time.Millisecond)); value >= 1000 && value <= 10000 {
+		config.CombatCastFloor = time.Duration(value) * time.Millisecond
+	}
+	if value := envInt("BOT_COMBAT_CANARY_PARTY_MAX", config.CombatCanaryPartyMax); value >= 2 && value <= 3 {
+		config.CombatCanaryPartyMax = value
+	}
+	if value := envInt("BOT_PACKETS_PER_SECOND", config.PacketsPerSecond); value >= 0 && value <= 100000 {
+		config.PacketsPerSecond = value
+	}
+	if value := envInt("BOT_PACKET_BURST", config.PacketBurst); value >= 0 && value <= 100000 {
+		config.PacketBurst = value
+	}
 	if value := envInt("BOT_ITEM_ACTIONS_PER_SECOND", config.ItemActionsPerSecond); value > 0 && value <= 100 {
 		config.ItemActionsPerSecond = value
 	}

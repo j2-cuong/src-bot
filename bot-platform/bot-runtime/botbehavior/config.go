@@ -20,6 +20,28 @@ import (
 // Config gom mọi tham số điều chỉnh hành vi. Tất cả đều sửa được ở một chỗ,
 // không rải hằng số trong thân hàm, để siết tải về gần 0 mà không phải sửa code.
 type Config struct {
+	// CombatShadow enables Phase 6 observation and planning only. The remaining
+	// combat switches permit specific outbound behavior and stay off by default.
+	CombatShadow    bool
+	CombatCast      bool
+	CombatBuff      bool
+	CombatAllocate  bool
+	CombatBook      bool
+	CombatFormation bool
+	CombatViewEquip bool
+	// Shadow budgets bound passive target planning and post-revive stabilization.
+	CombatCandidateCap   int
+	CombatProposalTTL    time.Duration
+	CombatReviveSettle   time.Duration
+	CombatCastTimeout    time.Duration
+	CombatCastQuarantine time.Duration
+	CombatCastFloor      time.Duration
+	CombatCanaryPartyMax int
+	// PacketsPerSecond and PacketBurst configure the process-wide circuit
+	// breaker. Zero keeps it disabled until fleet peak rates are measured.
+	PacketsPerSecond int
+	PacketBurst      int
+
 	// TeamWhitelist giới hạn chỉ nhận lời mời từ những tên này. Rỗng nghĩa là
 	// nhận của tất cả.
 	TeamWhitelist []string
@@ -221,6 +243,23 @@ type Config struct {
 // DefaultConfig trả về cấu hình mặc định, cố tình dè dặt về tải.
 func DefaultConfig() Config {
 	return Config{
+		CombatShadow:         false,
+		CombatCast:           false,
+		CombatBuff:           false,
+		CombatAllocate:       false,
+		CombatBook:           false,
+		CombatFormation:      false,
+		CombatViewEquip:      false,
+		CombatCandidateCap:   64,
+		CombatProposalTTL:    2 * time.Second,
+		CombatReviveSettle:   1500 * time.Millisecond,
+		CombatCastTimeout:    2500 * time.Millisecond,
+		CombatCastQuarantine: 4 * time.Second,
+		CombatCastFloor:      time.Second,
+		CombatCanaryPartyMax: 3,
+		PacketsPerSecond:     0,
+		PacketBurst:          0,
+
 		TeamReplyDelayMin: 500 * time.Millisecond,
 		TeamReplyDelayMax: 2 * time.Second,
 

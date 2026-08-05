@@ -53,11 +53,16 @@ type Traveler struct {
 	world  *gsworld.World
 	mover  *Mover
 
-	phase         travelPhase
-	phaseSince    time.Time
-	driverID      uint32
-	attempts      int
-	lastSendError error
+	phase                   travelPhase
+	phaseSince              time.Time
+	driverID                uint32
+	attempts                int
+	lastSendError           error
+	pendingSelectPacket     []byte
+	pendingSelectOption     int
+	pendingSelectText       string
+	pendingSelectDeadline   time.Time
+	pendingSelectThrottleAt time.Time
 	// Missing driver syncs used to produce one line per behavior tick. Keep the
 	// diagnostic useful without flooding the console while the bot walks there.
 	lastDriverMissingLog time.Time
@@ -88,6 +93,7 @@ func (t *Traveler) TakeSendError() error {
 // Reset đưa chuyến đi về trạng thái chưa bắt đầu.
 func (t *Traveler) Reset(now time.Time, reason string) {
 	t.lastSendError = nil
+	t.clearPendingDestinationSelect()
 	if t.phase == travelIdle {
 		return
 	}
@@ -102,6 +108,9 @@ func (t *Traveler) Reset(now time.Time, reason string) {
 // Tick chạy một nhịp của chuyến đi. Trả về true khi Traveler đang giữ quyền
 // điều khiển di chuyển.
 func (t *Traveler) Tick(now time.Time) bool {
+	if t.flushPendingDestinationSelect(now) {
+		return true
+	}
 	self, known := t.world.Self()
 	if !known {
 		return true // giữ quyền, chờ biết mình đang ở đâu
@@ -157,6 +166,9 @@ func (t *Traveler) Tick(now time.Time) bool {
 		t.mover.Stop(now, "at_driver")
 	}
 	if err := t.send.Send(gsdialog.BuildOpen(driver.ID)); err != nil {
+		if SendThrottled(err) {
+			return true
+		}
 		t.log.Error("ORG_TRAVEL_OPEN_FAIL", "driver_id", driver.ID, "error", err)
 		t.lastSendError = err
 		return true
@@ -294,15 +306,55 @@ func (t *Traveler) HandleDialog(script gsitem.UIScript, now time.Time) bool {
 		t.setPhase(now, travelIdle, "destination_missing")
 		return true
 	}
-	if err := t.send.Send(gsitem.BuildSelectUI(int32(index), 0, 0, 0)); err != nil {
-		t.log.Error("ORG_TRAVEL_SELECT_FAIL", "option", index, "error", err)
-		t.lastSendError = err
-		return true
+	t.pendingSelectPacket = gsitem.BuildSelectUI(int32(index), 0, 0, 0)
+	t.pendingSelectOption = index
+	t.pendingSelectText = script.Options[index]
+	t.pendingSelectDeadline = t.phaseSince.Add(t.config.OrganizationTravelStepTimeout)
+	t.flushPendingDestinationSelect(now)
+	return true
+}
+
+func (t *Traveler) flushPendingDestinationSelect(now time.Time) bool {
+	if len(t.pendingSelectPacket) == 0 {
+		return false
 	}
+	if !t.pendingSelectThrottleAt.IsZero() {
+		throttledFor := now.Sub(t.pendingSelectThrottleAt)
+		if throttledFor > 0 {
+			t.pendingSelectDeadline = t.pendingSelectDeadline.Add(throttledFor)
+			t.phaseSince = t.phaseSince.Add(throttledFor)
+		}
+		t.pendingSelectThrottleAt = now
+	}
+	if !t.pendingSelectDeadline.IsZero() && now.After(t.pendingSelectDeadline) {
+		t.clearPendingDestinationSelect()
+		return false
+	}
+	if err := t.send.Send(t.pendingSelectPacket); err != nil {
+		if SendThrottled(err) {
+			t.pendingSelectThrottleAt = now
+			return true
+		}
+		t.log.Error("ORG_TRAVEL_SELECT_FAIL", "option", t.pendingSelectOption, "error", err)
+		t.lastSendError = err
+		t.clearPendingDestinationSelect()
+		return false
+	}
+	option := t.pendingSelectOption
+	text := t.pendingSelectText
+	t.clearPendingDestinationSelect()
 	t.setPhase(now, travelWaitMap, "destination_selected")
 	t.log.Event("ORG_TRAVEL_DESTINATION_SELECTED",
-		"option", index, "text", script.Options[index], "want", t.config.OrganizationMapName)
+		"option", option, "text", text, "want", t.config.OrganizationMapName)
 	return true
+}
+
+func (t *Traveler) clearPendingDestinationSelect() {
+	t.pendingSelectPacket = nil
+	t.pendingSelectOption = 0
+	t.pendingSelectText = ""
+	t.pendingSelectDeadline = time.Time{}
+	t.pendingSelectThrottleAt = time.Time{}
 }
 
 // OnMapChanged xử lý thời điểm server vừa chuyển bot sang map khác.
@@ -319,6 +371,9 @@ func (t *Traveler) OnMapChanged(now time.Time) {
 }
 
 func (t *Traveler) setPhase(now time.Time, phase travelPhase, reason string) {
+	if phase != travelOpenDriver || t.phase != travelOpenDriver {
+		t.clearPendingDestinationSelect()
+	}
 	if t.phase == phase {
 		t.phaseSince = now
 		return

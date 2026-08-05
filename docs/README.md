@@ -13,6 +13,8 @@
 | [phase4/](phase4/README.md) | **Chịu tải 300 bot**: điểm đứt gãy logic, phân tích quá tải GC/GS, khắc phục và refactor |
 | [phase5/](phase5/README.md) | **Chế tạo, giao dịch, vòng đời trang bị**: craft, trade, cường hoá, sửa đồ |
 | [phase6/](phase6/README.md) | **Cộng điểm kỹ năng và thi triển chiêu thức**: tẩy tủy, mật tịch, trận pháp, chọn mục tiêu, quản lý tầm đánh, buff sau khi chết |
+| [phase7_Claude/](phase7_Claude/README.md) | **Hoạt động theo lịch và sinh tồn khi PK**: đồng hồ server, Activity Director, Tài Phú/Phi Phong, săn boss, Tống Kim, Tần Thủy Hoàng, Bạch Hổ Đường |
+| [phase7_GPT/](phase7_GPT/README.md) | **Handoff production Phase 7 đã cross-audit**: activity gate kế thừa Phase 6, state theo từng actor, consumable/Phi Phong, Boss/Tống Kim/Tần/Bạch Hổ, source catalog và rollout |
 
 **Bot đang là**: tiến trình quản lý tài khoản + đăng nhập tự động, giữ nhân vật online, tự nhận PT, đi lại trong map và bám theo đội trưởng.
 **Chưa là**: bot chiến đấu. Không đánh quái, không nhặt đồ, không làm nhiệm vụ, không chat.

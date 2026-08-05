@@ -700,6 +700,9 @@ func (o *Organizer) TickForTask(taskID TaskID, now time.Time) bool {
 	if len(plan.Packets) > 0 {
 		packet := plan.Packets[0]
 		if err := o.send.Send(packet); err != nil {
+			if SendThrottled(err) {
+				return true
+			}
 			o.log.Error("ORG_SEND_FAIL", "state", plan.State, "error", err)
 			o.lastStepError = err
 			o.pendingPlan = nil
@@ -805,6 +808,9 @@ func (o *Organizer) tickPendingFriendRequest(now time.Time) bool {
 		return false
 	}
 	if err := o.send.Send(gsfriend.BuildAccept(pending.playerIndex)); err != nil {
+		if SendThrottled(err) {
+			return true
+		}
 		o.log.Error("ORG_FRIEND_REQUEST_ACCEPT_FAIL", "from", pending.name, "error", err)
 		o.lastStepError = err
 		return true

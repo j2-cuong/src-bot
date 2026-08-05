@@ -244,6 +244,7 @@ type CraftController struct {
 	hasSelected    bool
 	waiting        craftWait
 	waitSince      time.Time
+	shopThrottleAt time.Time
 	waitSkillID    int
 	waitSkillLevel int
 	waitCashKey    craftGoodsCashKey
@@ -774,6 +775,9 @@ func (c *CraftController) executeRecipe(recipe CraftRecipe, final bool, now time
 		baselines[index] = baseline
 	}
 	if err := c.send.Send(gslifeskill.BuildDoRecipe(recipe.ID)); err != nil {
+		if SendThrottled(err) {
+			return
+		}
 		c.error("CRAFT_SEND_FAIL", err, "recipe", recipe.ID)
 		c.abort("recipe_send_failed")
 		return
@@ -1300,6 +1304,9 @@ func (c *CraftController) executeMaterialBuy(action craftAction, now time.Time) 
 			return
 		}
 		if err := c.send.Send(packet); err != nil {
+			if SendThrottled(err) {
+				return
+			}
 			c.error("CRAFT_SHOP_SEND_FAIL", err, "shop", action.shop.ShopID)
 			c.abort("material_shop_send_failed")
 			return
@@ -1307,12 +1314,14 @@ func (c *CraftController) executeMaterialBuy(action craftAction, now time.Time) 
 		c.shopTrigger.MarkPacketSent(now)
 		c.waiting = craftWaitShop
 		c.waitSince = now
+		c.shopThrottleAt = time.Time{}
 		c.waitShopID = action.shop.ShopID
 		return
 	}
 	if !ready {
 		c.waiting = craftWaitShop
 		c.waitSince = now
+		c.shopThrottleAt = time.Time{}
 		c.waitShopID = action.shop.ShopID
 		return
 	}
@@ -1349,6 +1358,9 @@ func (c *CraftController) executeMaterialBuy(action craftAction, now time.Time) 
 		return
 	}
 	if err := c.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return
+		}
 		c.error("CRAFT_BUY_SEND_FAIL", err, "shop", action.shop.ShopID,
 			"goods", action.shop.GoodsID, "index", action.shop.BuyIndex)
 		c.abort("material_purchase_send_failed")
@@ -1561,6 +1573,13 @@ func (c *CraftController) reconcileShopWait(now time.Time) bool {
 		c.abort("material_shop_tracking_unavailable")
 		return false
 	}
+	if !c.shopThrottleAt.IsZero() {
+		throttledFor := now.Sub(c.shopThrottleAt)
+		if throttledFor > 0 {
+			c.waitSince = c.waitSince.Add(throttledFor)
+		}
+		c.shopThrottleAt = now
+	}
 	if now.Sub(c.waitSince) >= craftShopTimeout {
 		c.event("CRAFT_SHOP_TIMEOUT", "shop", c.waitShopID)
 		c.abort("material_shop_timeout")
@@ -1582,10 +1601,16 @@ func (c *CraftController) reconcileShopWait(now time.Time) bool {
 		return false
 	}
 	if err := c.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			c.shopThrottleAt = now
+			return false
+		}
+		c.shopThrottleAt = time.Time{}
 		c.error("CRAFT_SHOP_SEND_FAIL", err, "shop", c.waitShopID)
 		c.abort("material_shop_send_failed")
 		return false
 	}
+	c.shopThrottleAt = time.Time{}
 	c.shopTrigger.MarkPacketSent(now)
 	return true
 }
@@ -1644,6 +1669,7 @@ func (c *CraftController) completeRecipe(product CraftProduct, inferred bool) {
 func (c *CraftController) clearWait() {
 	c.waiting = craftWaitNone
 	c.waitSince = time.Time{}
+	c.shopThrottleAt = time.Time{}
 	c.waitSkillID = 0
 	c.waitSkillLevel = 0
 	c.waitCashKey = craftGoodsCashKey{}

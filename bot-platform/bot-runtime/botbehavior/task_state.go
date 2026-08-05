@@ -154,6 +154,8 @@ const (
 	SnapshotOrganization SnapshotKind = "ORGANIZATION"
 	SnapshotFriends      SnapshotKind = "FRIENDS"
 	SnapshotWorld        SnapshotKind = "WORLD"
+	SnapshotCombat       SnapshotKind = "COMBAT"
+	SnapshotSkills       SnapshotKind = "SKILLS"
 	SnapshotServerTime   SnapshotKind = "SERVER_TIME"
 	SnapshotEvent        SnapshotKind = "EVENT"
 )

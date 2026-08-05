@@ -140,6 +140,80 @@ func (s onboardState) active() bool {
 	return s != onboardIdle && s != onboardDone && s != onboardFailed
 }
 
+type pendingUIKind uint8
+
+const (
+	pendingUINone pendingUIKind = iota
+	pendingUISelect
+	pendingUIHorseSelect
+	pendingUIHorseConfirm
+	pendingUIClose
+)
+
+func (k pendingUIKind) name() string {
+	switch k {
+	case pendingUISelect:
+		return "select"
+	case pendingUIHorseSelect:
+		return "horse_select"
+	case pendingUIHorseConfirm:
+		return "horse_confirm"
+	case pendingUIClose:
+		return "close"
+	default:
+		return "none"
+	}
+}
+
+type pendingUICloseAction uint8
+
+const (
+	pendingUICloseNone pendingUICloseAction = iota
+	pendingUICloseJoinVerify
+	pendingUICloseJoinOptionAbsent
+	pendingUICloseFail
+	pendingUICloseSkipHorse
+	pendingUICloseRetryBag
+)
+
+func (a pendingUICloseAction) name() string {
+	switch a {
+	case pendingUICloseJoinVerify:
+		return "join_verify"
+	case pendingUICloseJoinOptionAbsent:
+		return "join_option_absent"
+	case pendingUICloseFail:
+		return "fail"
+	case pendingUICloseSkipHorse:
+		return "skip_horse"
+	case pendingUICloseRetryBag:
+		return "retry_bag"
+	default:
+		return "none"
+	}
+}
+
+type pendingUIOperation struct {
+	kind        pendingUIKind
+	packet      []byte
+	sourceState onboardState
+	nextState   onboardState
+	reportAt    time.Time
+
+	stage  string
+	option int
+	want   string
+	text   string
+
+	closeAction pendingUICloseAction
+	reason      string
+	keyValues   []any
+}
+
+func (p pendingUIOperation) active() bool {
+	return p.kind != pendingUINone
+}
+
 // Onboarder lo phần khởi tạo nhân vật, chạy MỘT LẦN ở lần đăng nhập đầu tiên,
 // đúng thứ tự thao tác của người chơi:
 //
@@ -186,6 +260,8 @@ type Onboarder struct {
 	stateSince time.Time
 	// lastAction là lúc gửi gói gần nhất, dùng để giãn nhịp cho giống người thật.
 	lastAction time.Time
+	// pendingUI retains a one-shot reply only for the FSM state that observed it.
+	pendingUI pendingUIOperation
 	// bagRetries đếm số lần mở lại túi khi hộp thoại không tới. Mở túi là thao
 	// tác vô hại (chỉ sinh hộp thoại) nên thử lại được, khác với bấm chọn.
 	bagRetries     int
@@ -217,7 +293,8 @@ type Onboarder struct {
 
 	// routeTries đếm số lần đã gửi lệnh cộng điểm kỹ năng. Mỗi lần server chấp
 	// nhận là tiêu một điểm thật, nên con số này bị chặn cứng.
-	routeTries int
+	routeTries   int
+	routeRetryAt time.Time
 
 	// horsesBefore là số ngựa trong túi lúc bấm dùng dây cương. Script đổi ngựa
 	// xoá dây cương rồi mới AddItem, và cả hai việc đó về bằng gói riêng — đếm
@@ -329,6 +406,10 @@ func (o *Onboarder) Tick(now time.Time) bool {
 	}
 	if o.stateSince.IsZero() {
 		o.stateSince = now
+	}
+	if o.pendingUI.active() {
+		o.retryPendingUI(now)
+		return o.state.active()
 	}
 	if o.retryBagTarget != onboardIdle {
 		target := o.retryBagTarget
@@ -451,6 +532,9 @@ func (o *Onboarder) tickExtBags(character gschar.State, now time.Time) {
 		return
 	}
 	if err := o.send.Send(gsitem.BuildAttachExtBag(item.Room, item.X, item.Y, slot)); err != nil {
+		if SendThrottled(err) {
+			return
+		}
 		o.fail(now, "extbag_send_failed", "error", err.Error())
 		return
 	}
@@ -554,8 +638,13 @@ func (o *Onboarder) tickRouteVerify(character gschar.State, now time.Time) {
 		o.fail(now, "no_skill_points", "level", character.Level)
 		return
 	}
-	if o.routeTries < maxRouteTries && now.Sub(o.lastAction) >= o.config.OnboardRetryDelay {
+	if o.routeTries < maxRouteTries &&
+		!now.Before(o.routeRetryAt) &&
+		now.Sub(o.lastAction) >= o.config.OnboardRetryDelay {
 		o.sendAddSkillPoint(now)
+	}
+	if o.routeTries == 0 {
+		return
 	}
 	o.failAfter(now, o.config.OnboardStepTimeout, "route_not_confirmed")
 }
@@ -595,6 +684,9 @@ func (o *Onboarder) startHorse(now time.Time) {
 		return
 	}
 	if err := o.send.Send(gsitem.BuildUseItem(reins.Room, reins.X, reins.Y)); err != nil {
+		if SendThrottled(err) {
+			return
+		}
 		o.abandonHorse(now, false, "reins_use_failed", "error", err.Error())
 		return
 	}
@@ -618,13 +710,21 @@ func (o *Onboarder) chooseHorse(script gsitem.UIScript, now time.Time) bool {
 			"options", strings.Join(script.Options, " | "))
 		return true
 	}
-	if err := o.send.Send(gsitem.BuildSelectUI(int32(index), 0, 0, 0)); err != nil {
-		o.abandonHorse(now, false, "horse_select_failed", "error", err.Error())
+	op := pendingUIOperation{
+		kind:      pendingUIHorseSelect,
+		packet:    gsitem.BuildSelectUI(int32(index), 0, 0, 0),
+		nextState: onboardHorseConfirm,
+		option:    index,
+		text:      script.Options[index],
+	}
+	if err := o.sendUI(now, &op); err != nil {
+		if SendThrottled(err) {
+			return true
+		}
+		o.handleUIError(now, op, err)
 		return true
 	}
-	o.log.Event("ONBOARD_HORSE_PICKED", "option", index, "name", script.Options[index])
-	o.lastAction = now
-	o.advance(now, onboardHorseConfirm)
+	o.completeUI(now, op)
 	return true
 }
 
@@ -661,13 +761,21 @@ func (o *Onboarder) confirmHorse(script gsitem.UIScript, now time.Time) bool {
 			"options", strings.Join(script.Options, " | "))
 		return true
 	}
-	if err := o.send.Send(gsitem.BuildSelectUI(int32(index), 0, 0, 0)); err != nil {
-		o.abandonHorse(now, false, "horse_confirm_failed", "error", err.Error())
+	op := pendingUIOperation{
+		kind:      pendingUIHorseConfirm,
+		packet:    gsitem.BuildSelectUI(int32(index), 0, 0, 0),
+		nextState: onboardHorseWait,
+		option:    index,
+		text:      script.Options[index],
+	}
+	if err := o.sendUI(now, &op); err != nil {
+		if SendThrottled(err) {
+			return true
+		}
+		o.handleUIError(now, op, err)
 		return true
 	}
-	o.log.Event("ONBOARD_HORSE_CONFIRMED", "option", index, "text", script.Options[index])
-	o.lastAction = now
-	o.advance(now, onboardHorseWait)
+	o.completeUI(now, op)
 	return true
 }
 
@@ -693,9 +801,15 @@ func (o *Onboarder) tickHorseWait(now time.Time) {
 // của bước nào khác. Bỏ dở bộ trang bị vì một con ngựa là đánh đổi sai.
 func (o *Onboarder) abandonHorse(now time.Time, closeDialog bool, reason string, keyValues ...any) {
 	if closeDialog {
-		o.closeDialog()
+		o.closeDialog(now, pendingUICloseSkipHorse, reason, keyValues...)
+		return
 	}
-	o.log.Event("ONBOARD_HORSE_SKIPPED", append([]any{"reason", reason}, keyValues...)...)
+	o.finishAbandonHorse(now, reason, keyValues...)
+}
+
+func (o *Onboarder) finishAbandonHorse(now time.Time, reason string, keyValues ...any) {
+	fields := append([]any{"state", o.state.name(), "reason", reason}, keyValues...)
+	o.log.Event("ONBOARD_HORSE_SKIPPED", fields...)
 	o.startEquip(now)
 }
 
@@ -776,6 +890,9 @@ func (o *Onboarder) tickEquip(now time.Time) {
 	}
 	packet := gsitem.BuildEquip(current.Room, current.X, current.Y, slot)
 	if err := o.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return
+		}
 		o.fail(now, "equip_send_failed", "error", err.Error())
 		return
 	}
@@ -873,6 +990,10 @@ func (o *Onboarder) HandleDialog(script gsitem.UIScript, now time.Time) bool {
 	if script.UIID != gsitem.UISelectDialog {
 		return false
 	}
+	if o.pendingUI.active() {
+		// Tick owns the retained reply until this FSM state resolves it.
+		return true
+	}
 
 	switch o.state {
 	case onboardJoinRoot:
@@ -885,8 +1006,7 @@ func (o *Onboarder) HandleDialog(script gsitem.UIScript, now time.Time) bool {
 		// Hộp thoại cuối chỉ có một dòng. Bấm để đóng rồi chờ gói 124 xác nhận.
 		if !o.choose(script, now, optionJoinAck, onboardJoinVerify, "join_ack") {
 			// Một số nhánh không hiện dòng này; đóng hộp thoại và đi tiếp.
-			o.closeDialog()
-			o.advance(now, onboardJoinVerify)
+			o.closeDialog(now, pendingUICloseJoinVerify, "")
 		}
 		return true
 	case onboardGearRoot:
@@ -930,13 +1050,11 @@ func (o *Onboarder) chooseRootMenu(script gsitem.UIScript, now time.Time,
 	// Không thấy dòng cần bấm. Với bước nhập môn, khả năng cao là nhân vật đã
 	// có phái từ trước — để bước xác nhận đọc gói 124 quyết định.
 	if o.state == onboardJoinRoot {
-		o.closeDialog()
-		o.log.Event("ONBOARD_JOIN_OPTION_ABSENT", "reason", "có thể đã nhập môn từ trước")
-		o.advance(now, onboardJoinVerify)
+		o.closeDialog(now, pendingUICloseJoinOptionAbsent, "")
 		return true
 	}
-	o.closeDialog()
-	o.fail(now, "root_option_missing", "want", want, "options", strings.Join(script.Options, " | "))
+	o.closeDialog(now, pendingUICloseFail, "root_option_missing",
+		"want", want, "options", strings.Join(script.Options, " | "))
 	return true
 }
 
@@ -951,14 +1069,23 @@ func (o *Onboarder) choose(script gsitem.UIScript, now time.Time,
 	if !ok {
 		return false
 	}
-	if err := o.send.Send(gsitem.BuildSelectUI(int32(index), 0, 0, 0)); err != nil {
-		o.fail(now, "select_send_failed", "stage", stage, "error", err.Error())
+	op := pendingUIOperation{
+		kind:      pendingUISelect,
+		packet:    gsitem.BuildSelectUI(int32(index), 0, 0, 0),
+		nextState: next,
+		stage:     stage,
+		option:    index,
+		want:      want,
+		text:      script.Options[index],
+	}
+	if err := o.sendUI(now, &op); err != nil {
+		if SendThrottled(err) {
+			return true
+		}
+		o.handleUIError(now, op, err)
 		return true
 	}
-	o.log.Event("ONBOARD_SELECT",
-		"stage", stage, "option", index, "want", want, "text", script.Options[index])
-	o.lastAction = now
-	o.advance(now, next)
+	o.completeUI(now, op)
 	return true
 }
 
@@ -966,9 +1093,152 @@ func (o *Onboarder) choose(script gsitem.UIScript, now time.Time,
 //
 // ProcessPlayerSelectFromUI đặt m_nAvailableAnswerNum = 0 khi nSelectIndex < 0
 // ($OLDSRC kplayer.cpp:3697), tức là huỷ sạch chứ không chọn bừa một dòng.
-func (o *Onboarder) closeDialog() {
-	if err := o.send.Send(gsitem.BuildSelectUI(-1, 0, 0, 0)); err != nil {
-		o.log.Error("ONBOARD_DIALOG_CLOSE_FAIL", "error", err.Error())
+func (o *Onboarder) closeDialog(now time.Time, action pendingUICloseAction,
+	reason string, keyValues ...any) {
+
+	op := pendingUIOperation{
+		kind:        pendingUIClose,
+		packet:      gsitem.BuildSelectUI(-1, 0, 0, 0),
+		closeAction: action,
+		reason:      reason,
+		keyValues:   append([]any(nil), keyValues...),
+	}
+	if err := o.sendUI(now, &op); err != nil {
+		if SendThrottled(err) {
+			return
+		}
+		o.handleUIError(now, op, err)
+		return
+	}
+	o.completeUI(now, op)
+}
+
+func (o *Onboarder) sendUI(now time.Time, op *pendingUIOperation) error {
+	op.sourceState = o.state
+	err := o.send.Send(op.packet)
+	if !SendThrottled(err) {
+		return err
+	}
+
+	pending := *op
+	pending.packet = append([]byte(nil), op.packet...)
+	pending.keyValues = append([]any(nil), op.keyValues...)
+	pending.reportAt = now.Add(o.config.OnboardStepTimeout)
+	o.pendingUI = pending
+
+	fields := []any{
+		"state", pending.sourceState.name(),
+		"action", pending.kind.name(),
+		"report_at", pending.reportAt.Format(time.RFC3339Nano),
+	}
+	if pending.kind == pendingUIClose {
+		fields = append(fields, "close_action", pending.closeAction.name())
+	}
+	o.log.Debug("ONBOARD_UI_DEFERRED", fields...)
+	return err
+}
+
+func (o *Onboarder) retryPendingUI(now time.Time) {
+	op := o.pendingUI
+	if op.sourceState != o.state {
+		o.pendingUI = pendingUIOperation{}
+		o.log.Debug("ONBOARD_UI_DROPPED",
+			"state", o.state.name(),
+			"pending_state", op.sourceState.name(),
+			"action", op.kind.name())
+		return
+	}
+
+	err := o.send.Send(op.packet)
+	if SendThrottled(err) {
+		if !now.Before(op.reportAt) {
+			op.reportAt = now.Add(o.config.OnboardStepTimeout)
+			o.pendingUI = op
+			fields := []any{
+				"state", op.sourceState.name(),
+				"action", op.kind.name(),
+				"next_report_at", op.reportAt.Format(time.RFC3339Nano),
+			}
+			if op.kind == pendingUIClose {
+				fields = append(fields, "close_action", op.closeAction.name())
+			}
+			o.log.Event("ONBOARD_UI_STILL_PENDING", fields...)
+		}
+		return
+	}
+	o.pendingUI = pendingUIOperation{}
+	if err != nil {
+		o.handleUIError(now, op, err)
+		return
+	}
+	o.completeUI(now, op)
+}
+
+func (o *Onboarder) handleUIError(now time.Time, op pendingUIOperation, err error) {
+	switch op.kind {
+	case pendingUISelect:
+		o.fail(now, "select_send_failed", "stage", op.stage, "error", err.Error())
+	case pendingUIHorseSelect:
+		o.abandonHorse(now, false, "horse_select_failed", "error", err.Error())
+	case pendingUIHorseConfirm:
+		o.abandonHorse(now, false, "horse_confirm_failed", "error", err.Error())
+	case pendingUIClose:
+		o.log.Error("ONBOARD_DIALOG_CLOSE_FAIL",
+			"state", op.sourceState.name(),
+			"action", op.closeAction.name(),
+			"error", err.Error())
+		// A real send error keeps the old best-effort close behavior. Throttling
+		// is handled separately and never completes the follow-up transition.
+		o.completeUI(now, op)
+	default:
+		o.fail(now, "ui_send_failed", "action", op.kind.name(), "error", err.Error())
+	}
+}
+
+func (o *Onboarder) completeUI(now time.Time, op pendingUIOperation) {
+	switch op.kind {
+	case pendingUISelect:
+		o.log.Event("ONBOARD_SELECT",
+			"state", op.sourceState.name(),
+			"stage", op.stage, "option", op.option, "want", op.want, "text", op.text)
+		o.lastAction = now
+		o.advance(now, op.nextState)
+	case pendingUIHorseSelect:
+		o.log.Event("ONBOARD_HORSE_PICKED",
+			"state", op.sourceState.name(), "option", op.option, "name", op.text)
+		o.lastAction = now
+		o.advance(now, op.nextState)
+	case pendingUIHorseConfirm:
+		o.log.Event("ONBOARD_HORSE_CONFIRMED",
+			"state", op.sourceState.name(), "option", op.option, "text", op.text)
+		o.lastAction = now
+		o.advance(now, op.nextState)
+	case pendingUIClose:
+		o.completeDialogClose(now, op)
+	}
+}
+
+func (o *Onboarder) completeDialogClose(now time.Time, op pendingUIOperation) {
+	switch op.closeAction {
+	case pendingUICloseJoinVerify:
+		o.advance(now, onboardJoinVerify)
+	case pendingUICloseJoinOptionAbsent:
+		o.log.Event("ONBOARD_JOIN_OPTION_ABSENT",
+			"state", op.sourceState.name(),
+			"reason", "có thể đã nhập môn từ trước")
+		o.advance(now, onboardJoinVerify)
+	case pendingUICloseFail:
+		o.fail(now, op.reason, op.keyValues...)
+	case pendingUICloseSkipHorse:
+		o.finishAbandonHorse(now, op.reason, op.keyValues...)
+	case pendingUICloseRetryBag:
+		o.bagRetries++
+		o.log.Event("ONBOARD_BAG_RETRY",
+			"state", op.sourceState.name(), "attempt", o.bagRetries)
+		o.retryBagTarget = op.sourceState
+		o.stateSince = now
+	default:
+		o.fail(now, "dialog_close_action_missing")
 	}
 }
 
@@ -984,6 +1254,9 @@ func (o *Onboarder) openBag(now time.Time, next onboardState) {
 		return
 	}
 	if err := o.send.Send(gsitem.BuildUseItem(bag.Room, bag.X, bag.Y)); err != nil {
+		if SendThrottled(err) {
+			return
+		}
 		o.fail(now, "use_item_failed", "error", err.Error())
 		return
 	}
@@ -1000,11 +1273,25 @@ func (o *Onboarder) openBag(now time.Time, next onboardState) {
 func (o *Onboarder) sendAddSkillPoint(now time.Time) {
 	packet := gsskill.BuildAddSkillPoint(int32(o.route.ID), o.route.FirstSkillID)
 	if err := o.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			o.routeRetryAt = now.Add(o.config.OnboardRetryDelay)
+			o.log.Debug("ONBOARD_ROUTE_SEND_DEFERRED",
+				"state", o.state.name(),
+				"action", "add_skill_point",
+				"retry_at", o.routeRetryAt.Format(time.RFC3339Nano))
+			return
+		}
 		o.fail(now, "skill_point_send_failed", "error", err.Error())
 		return
 	}
+	if o.routeTries == 0 {
+		// Confirmation timeout starts only after the first packet was actually sent.
+		o.stateSince = now
+	}
 	o.routeTries++
+	o.routeRetryAt = now.Add(o.config.OnboardRetryDelay)
 	o.log.Event("ONBOARD_ROUTE_REQUESTED",
+		"state", o.state.name(), "action", "add_skill_point",
 		"route_id", o.route.ID, "route", o.route.Name,
 		"skill_id", o.route.FirstSkillID, "try", o.routeTries)
 	o.lastAction = now
@@ -1060,6 +1347,7 @@ func (o *Onboarder) advance(now time.Time, next onboardState) {
 	if o.state == next {
 		return
 	}
+	o.pendingUI = pendingUIOperation{}
 	o.log.Debug("ONBOARD_STATE", "from", o.state.name(), "to", next.name())
 	o.state = next
 	o.stateSince = now
@@ -1101,11 +1389,7 @@ func (o *Onboarder) tickDialogTimeout(now time.Time) {
 		o.fail(now, "dialog_timeout", "retries", o.bagRetries)
 		return
 	}
-	o.bagRetries++
-	o.log.Event("ONBOARD_BAG_RETRY", "state", o.state.name(), "attempt", o.bagRetries)
-	o.retryBagTarget = o.state
-	o.closeDialog()
-	o.stateSince = now
+	o.closeDialog(now, pendingUICloseRetryBag, "")
 }
 
 // stripDialogTags bóc tag định dạng khỏi một dòng hộp thoại.
