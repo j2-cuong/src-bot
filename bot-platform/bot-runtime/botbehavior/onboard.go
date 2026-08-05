@@ -62,17 +62,20 @@ const (
 	onboardIdle         onboardState = iota // chưa bắt đầu hoặc đã dừng hẳn
 	onboardWaitReady                        // chờ biết trạng thái nhân vật và tìm ra túi
 	onboardExtBags                          // gắn 3 túi mở rộng lên thanh gắn túi
+	onboardJoinOpen                         // chờ task nhập môn mở túi tân thủ
 	onboardJoinRoot                         // đã dùng túi, chờ menu gốc
 	onboardJoinPick                         // chờ menu 12 môn phái
 	onboardJoinConfirm                      // chờ hộp thoại bái sư
 	onboardJoinAck                          // chờ hộp thoại xác nhận đã nhập môn
 	onboardJoinVerify                       // chờ gói 124 báo nFaction đã đổi
 	onboardRouteVerify                      // đã gửi cộng điểm, chờ nRouteId đổi
+	onboardGearOpen                         // chờ task cấp đồ mở lại túi tân thủ
 	onboardGearRoot                         // đã dùng túi lần hai, chờ menu gốc
 	onboardGearSupport                      // chờ menu "Hỗ Trợ Tân Thủ"
 	onboardGearFaction                      // chờ menu chọn phái của bộ đồ
 	onboardGearRoute                        // chờ menu chọn hệ phái của bộ đồ
 	onboardGearWait                         // chờ trang bị vào túi
+	onboardHorseStart                       // chờ task ngựa bắt đầu đổi dây cương
 	onboardHorsePick                        // đã dùng dây cương, chờ menu 4 con ngựa
 	onboardHorseConfirm                     // chờ hộp thoại xác nhận đổi ngựa
 	onboardHorseWait                        // chờ ngựa vào túi
@@ -88,6 +91,8 @@ func (s onboardState) name() string {
 		return "wait_ready"
 	case onboardExtBags:
 		return "ext_bags"
+	case onboardJoinOpen:
+		return "join_open"
 	case onboardJoinRoot:
 		return "join_root"
 	case onboardJoinPick:
@@ -100,6 +105,8 @@ func (s onboardState) name() string {
 		return "join_verify"
 	case onboardRouteVerify:
 		return "route_verify"
+	case onboardGearOpen:
+		return "gear_open"
 	case onboardGearRoot:
 		return "gear_root"
 	case onboardGearSupport:
@@ -110,6 +117,8 @@ func (s onboardState) name() string {
 		return "gear_route"
 	case onboardGearWait:
 		return "gear_wait"
+	case onboardHorseStart:
+		return "horse_start"
 	case onboardHorsePick:
 		return "horse_pick"
 	case onboardHorseConfirm:
@@ -179,7 +188,8 @@ type Onboarder struct {
 	lastAction time.Time
 	// bagRetries đếm số lần mở lại túi khi hộp thoại không tới. Mở túi là thao
 	// tác vô hại (chỉ sinh hộp thoại) nên thử lại được, khác với bấm chọn.
-	bagRetries int
+	bagRetries     int
+	retryBagTarget onboardState
 
 	// equipQueue là danh sách món còn phải mặc, dựng một lần khi vào bước mặc.
 	equipQueue []gsitem.Item
@@ -243,9 +253,6 @@ func NewOnboarder(config Config, log *botlog.Logger, send Sender, character *gsc
 		roleCreated: roleCreated,
 		state:       onboardIdle,
 		extBagFails: make(map[uint32]bool),
-	}
-	if !config.EnableOnboard {
-		return onboarder
 	}
 	faction, ok := gsfaction.Get(config.OnboardFaction)
 	if !ok {
@@ -323,6 +330,12 @@ func (o *Onboarder) Tick(now time.Time) bool {
 	if o.stateSince.IsZero() {
 		o.stateSince = now
 	}
+	if o.retryBagTarget != onboardIdle {
+		target := o.retryBagTarget
+		o.retryBagTarget = onboardIdle
+		o.openBag(now, target)
+		return o.state.active()
+	}
 
 	character := o.character.State()
 	switch o.state {
@@ -330,12 +343,18 @@ func (o *Onboarder) Tick(now time.Time) bool {
 		o.tickWaitReady(character, now)
 	case onboardExtBags:
 		o.tickExtBags(character, now)
+	case onboardJoinOpen:
+		o.openBag(now, onboardJoinRoot)
 	case onboardJoinVerify:
 		o.tickJoinVerify(character, now)
 	case onboardRouteVerify:
 		o.tickRouteVerify(character, now)
+	case onboardGearOpen:
+		o.openBag(now, onboardGearRoot)
 	case onboardGearWait:
 		o.tickGearWait(now)
+	case onboardHorseStart:
+		o.startHorse(now)
 	case onboardHorseWait:
 		o.tickHorseWait(now)
 	case onboardEquip:
@@ -366,9 +385,8 @@ func (o *Onboarder) tickWaitReady(character gschar.State, now time.Time) {
 	// mới là false; nếu không bot sẽ mắc kẹt vĩnh viễn ở đúng trạng thái này.
 	//
 	// Chỉ tự phục hồi khi phái hiện tại khớp cấu hình và hệ vẫn bằng 0. Nhân vật
-	// đã chốt hệ tiếp tục dùng hàng rào OnboardExistingRole như trước, tránh mở
-	// lại chuỗi nhận/mặc đồ trên một nhân vật cũ.
-	if character.Faction != 0 && !o.roleCreated && !o.config.OnboardExistingRole {
+	// đã chốt hệ không mở lại chuỗi nhận/mặc đồ.
+	if character.Faction != 0 && !o.roleCreated {
 		if character.Faction == o.faction.ID && character.Route == 0 {
 			o.log.Event("ONBOARD_RECOVERING",
 				"reason", "route_missing_after_join",
@@ -377,8 +395,7 @@ func (o *Onboarder) tickWaitReady(character gschar.State, now time.Time) {
 			o.log.Event("ONBOARD_SKIPPED",
 				"reason", "already_joined",
 				"faction", character.Faction,
-				"route", character.Route,
-				"hint", "đặt BOT_ONBOARD_EXISTING_ROLE=1 nếu vẫn muốn nhận đồ và mặc lại")
+				"route", character.Route)
 			o.advance(now, onboardIdle)
 			return
 		}
@@ -498,10 +515,9 @@ func (o *Onboarder) startJoin(character gschar.State, now time.Time) {
 		}
 		o.log.Event("ONBOARD_JOIN_SKIP", "reason", "already_joined", "faction", o.faction.Name)
 		o.advance(now, onboardRouteVerify)
-		o.sendAddSkillPoint(now)
 		return
 	}
-	o.openBag(now, onboardJoinRoot)
+	o.advance(now, onboardJoinOpen)
 }
 
 // tickJoinVerify chờ server xác nhận đã nhập môn.
@@ -509,7 +525,6 @@ func (o *Onboarder) tickJoinVerify(character gschar.State, now time.Time) {
 	if character.Faction == o.faction.ID {
 		o.log.Event("ONBOARD_JOINED", "faction_id", o.faction.ID, "faction", o.faction.Name)
 		o.advance(now, onboardRouteVerify)
-		o.sendAddSkillPoint(now)
 		return
 	}
 	if character.Faction != 0 {
@@ -528,7 +543,7 @@ func (o *Onboarder) tickJoinVerify(character gschar.State, now time.Time) {
 func (o *Onboarder) tickRouteVerify(character gschar.State, now time.Time) {
 	if character.Route == o.route.ID {
 		o.log.Event("ONBOARD_ROUTE_SET", "route_id", o.route.ID, "route", o.route.Name)
-		o.openBag(now, onboardGearRoot)
+		o.advance(now, onboardGearOpen)
 		return
 	}
 	if character.Route != 0 {
@@ -561,7 +576,7 @@ func (o *Onboarder) tickGearWait(now time.Time) {
 		return
 	}
 	o.log.Event("ONBOARD_GEAR_RECEIVED", "items", len(queue))
-	o.startHorse(now)
+	o.advance(now, onboardHorseStart)
 }
 
 // startHorse dùng Dây Cương Thần Bí để đổi lấy một con ngựa.
@@ -573,10 +588,6 @@ func (o *Onboarder) tickGearWait(now time.Time) {
 // Không có dây cương KHÔNG phải lỗi: nó không nằm trong bộ quà tân thủ mặc định
 // mà tới từ nguồn khác, và nhân vật mới đã có sẵn một con ngựa cấp 50.
 func (o *Onboarder) startHorse(now time.Time) {
-	if !o.config.OnboardHorse {
-		o.startEquip(now)
-		return
-	}
 	reins, ok := o.inventory.Find(MysticReins...)
 	if !ok || !gsitem.IsBagRoom(reins.Room) {
 		o.log.Event("ONBOARD_HORSE_SKIP", "reason", "no_reins")
@@ -584,7 +595,7 @@ func (o *Onboarder) startHorse(now time.Time) {
 		return
 	}
 	if err := o.send.Send(gsitem.BuildUseItem(reins.Room, reins.X, reins.Y)); err != nil {
-		o.abandonHorse(now, "reins_use_failed", "error", err.Error())
+		o.abandonHorse(now, false, "reins_use_failed", "error", err.Error())
 		return
 	}
 	o.horsesBefore = o.bagHorseCount()
@@ -603,12 +614,12 @@ func (o *Onboarder) startHorse(now time.Time) {
 func (o *Onboarder) chooseHorse(script gsitem.UIScript, now time.Time) bool {
 	index, ok := o.pickHorseOption(script.Options)
 	if !ok {
-		o.abandonHorse(now, "horse_option_missing",
+		o.abandonHorse(now, true, "horse_option_missing",
 			"options", strings.Join(script.Options, " | "))
 		return true
 	}
 	if err := o.send.Send(gsitem.BuildSelectUI(int32(index), 0, 0, 0)); err != nil {
-		o.abandonHorse(now, "horse_select_failed", "error", err.Error())
+		o.abandonHorse(now, false, "horse_select_failed", "error", err.Error())
 		return true
 	}
 	o.log.Event("ONBOARD_HORSE_PICKED", "option", index, "name", script.Options[index])
@@ -646,12 +657,12 @@ func (o *Onboarder) confirmHorse(script gsitem.UIScript, now time.Time) bool {
 		index, ok = firstActionableOption(script.Options)
 	}
 	if !ok {
-		o.abandonHorse(now, "horse_confirm_missing",
+		o.abandonHorse(now, true, "horse_confirm_missing",
 			"options", strings.Join(script.Options, " | "))
 		return true
 	}
 	if err := o.send.Send(gsitem.BuildSelectUI(int32(index), 0, 0, 0)); err != nil {
-		o.abandonHorse(now, "horse_confirm_failed", "error", err.Error())
+		o.abandonHorse(now, false, "horse_confirm_failed", "error", err.Error())
 		return true
 	}
 	o.log.Event("ONBOARD_HORSE_CONFIRMED", "option", index, "text", script.Options[index])
@@ -672,7 +683,7 @@ func (o *Onboarder) tickHorseWait(now time.Time) {
 		return
 	}
 	if now.Sub(o.stateSince) >= o.config.OnboardStepTimeout {
-		o.abandonHorse(now, "horse_not_received")
+		o.abandonHorse(now, false, "horse_not_received")
 	}
 }
 
@@ -680,8 +691,8 @@ func (o *Onboarder) tickHorseWait(now time.Time) {
 //
 // Đây KHÔNG phải fail: đổi ngựa không phải cửa một chiều và không phải điều kiện
 // của bước nào khác. Bỏ dở bộ trang bị vì một con ngựa là đánh đổi sai.
-func (o *Onboarder) abandonHorse(now time.Time, reason string, keyValues ...any) {
-	if o.state == onboardHorsePick || o.state == onboardHorseConfirm {
+func (o *Onboarder) abandonHorse(now time.Time, closeDialog bool, reason string, keyValues ...any) {
+	if closeDialog {
 		o.closeDialog()
 	}
 	o.log.Event("ONBOARD_HORSE_SKIPPED", append([]any{"reason", reason}, keyValues...)...)
@@ -702,16 +713,14 @@ func (o *Onboarder) bagHorseCount() int {
 	return total
 }
 
-// startEquip dựng hàng đợi mặc đồ và vào việc ngay trong cùng nhịp: chờ thêm một
-// vòng Tick chỉ để gửi gói đầu tiên là lãng phí, mà nhịp Tick lại phụ thuộc vào
-// lúc server im lặng.
+// startEquip chỉ dựng hàng đợi. Task AutoEquip gửi món đầu tiên ở bước scheduler
+// kế tiếp để không phát action dưới lease của task ngựa hoặc task cấp đồ.
 func (o *Onboarder) startEquip(now time.Time) {
 	o.equipQueue = o.pendingEquipment()
 	o.equipIndex = 0
 	o.equipWait = false
 	o.log.Event("ONBOARD_EQUIP_QUEUED", "items", len(o.equipQueue))
 	o.advance(now, onboardEquip)
-	o.tickEquip(now)
 }
 
 // firstActionableOption trả về dòng đầu tiên không phải dòng huỷ.
@@ -1084,7 +1093,7 @@ func (o *Onboarder) tickDialogTimeout(now time.Time) {
 	}
 	// Hộp thoại dây cương không tới thì bỏ con ngựa, không bỏ bộ đồ.
 	if o.state == onboardHorsePick || o.state == onboardHorseConfirm {
-		o.abandonHorse(now, "dialog_timeout")
+		o.abandonHorse(now, true, "dialog_timeout")
 		return
 	}
 	retryable := o.state == onboardJoinRoot || o.state == onboardGearRoot
@@ -1094,10 +1103,9 @@ func (o *Onboarder) tickDialogTimeout(now time.Time) {
 	}
 	o.bagRetries++
 	o.log.Event("ONBOARD_BAG_RETRY", "state", o.state.name(), "attempt", o.bagRetries)
+	o.retryBagTarget = o.state
 	o.closeDialog()
-	target := o.state
 	o.stateSince = now
-	o.openBag(now, target)
 }
 
 // stripDialogTags bóc tag định dạng khỏi một dòng hộp thoại.

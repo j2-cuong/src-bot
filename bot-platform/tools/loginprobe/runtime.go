@@ -59,10 +59,6 @@ func organizationHooks() botbehavior.OrganizationHooks {
 // mất phần lập tộc/bang. Nhưng phải ghi rõ lý do, vì im lặng bỏ qua một tính
 // năng đã bật là cách chắc chắn nhất để mất cả buổi đi tìm xem nó chạy chưa.
 func initOrganization(records []accounts.Account) bool {
-	if !runtimeBehavior.EnableOrganization {
-		fmt.Printf("ORGANIZATION_DISABLED reason=config\n")
-		return false
-	}
 	config := organizationConfigFromEnvironment()
 	if err := config.Validate(); err != nil {
 		fmt.Fprintf(stderrTarget, "ORGANIZATION_CONFIG_ERROR error=%q\n", clean(err))
@@ -77,11 +73,9 @@ func initOrganization(records []accounts.Account) bool {
 
 	roles, kins, tongs, assistants, largestKin := catalog.Summary()
 	fmt.Printf("ORGANIZATION_OK roles=%d kins=%d tongs=%d assistants=%d largest_kin=%d "+
-		"kin_party=%d tong_party=%d server_kin_cap=%d team=%v create=%v invite=%v promote=%v office=%v travel=%v cash=%v friendship=%v\n",
+		"kin_party=%d tong_party=%d server_kin_cap=%d\n",
 		roles, kins, tongs, assistants, largestKin,
-		config.KinPartySize, config.TongPartySize, config.ServerKinCap,
-		config.TeamEnabled, config.CreateEnabled, config.InviteEnabled, config.PromotionEnabled,
-		config.OfficeEnabled, config.TravelEnabled, config.CashGrantEnabled, config.FriendshipEnabled)
+		config.KinPartySize, config.TongPartySize, config.ServerKinCap)
 	// Tộc đông hơn cap của server là lệch DỮ LIỆU, không phải lỗi kỹ thuật: các
 	// tộc còn lại vẫn chạy đúng. Cảnh báo một lần rồi đi tiếp thay vì từ chối
 	// khởi động.
@@ -91,43 +85,14 @@ func initOrganization(records []accounts.Account) bool {
 			largestKin, config.ServerKinCap,
 			"nâng MEMBER_LIMITED ở cả Gameserver và Gamecenter, hoặc chuyển bớt nhân vật sang tộc khác")
 	}
-	return config.CreateEnabled
+	return true
 }
 
-// organizationConfigFromEnvironment dựng cấu hình tổ chức từ biến môi trường.
-//
-// Chỉ những thứ VẬN HÀNH mới ở đây. Server figure, tên hàm RPC và mốc bạc là
-// hằng số compile-time trong gsscript/grantqueue: server không kiểm khoảng hợp
-// lệ của chúng, nên một giá trị sai lọt từ file cấu hình sẽ gán chức vụ bừa.
+// organizationConfigFromEnvironment dựng policy tổ chức từ mặc định đã kiểm
+// chứng. Snapshot server và task state quyết định nghiệp vụ nào thực sự chạy.
 func organizationConfigFromEnvironment() organization.Config {
 	config := organization.DefaultConfig()
-	config.Enabled = true
 	config.RequireTeamSnapshot = true
-	// The master flag only creates the observer/planner. Every mutation
-	// capability must be explicitly enabled by the deployment environment.
-	config.TeamEnabled = envBool("BOT_ORG_TEAM", false)
-	config.CreateEnabled = envBool("BOT_ORG_CREATE", false)
-	config.InviteEnabled = envBool("BOT_ORG_INVITE", false)
-	config.PromotionEnabled = envBool("BOT_ORG_PROMOTE", false)
-	config.OfficeEnabled = envBool("BOT_ORG_OFFICE", false)
-	config.TravelEnabled = envBool("BOT_ORG_TRAVEL", false)
-	config.CashGrantEnabled = envBool("BOT_ORG_CASH_GRANT", false)
-	config.FriendshipEnabled = envBool("BOT_ORG_FRIENDSHIP", false)
-	config.ReplaceOffice = envBool("BOT_ORG_REPLACE_OFFICE", config.ReplaceOffice)
-	config.RequireYangzhou = envBool("BOT_ORG_REQUIRE_YANGZHOU", config.RequireYangzhou)
-
-	if value := envInt("BOT_ORG_KIN_PARTY_SIZE", config.KinPartySize); value > 0 {
-		config.KinPartySize = value
-	}
-	if value := envInt("BOT_ORG_TONG_PARTY_SIZE", config.TongPartySize); value > 0 {
-		config.TongPartySize = value
-	}
-	if value := envInt("BOT_ORG_SERVER_KIN_CAP", config.ServerKinCap); value > 0 {
-		config.ServerKinCap = value
-	}
-	if value := envInt("BOT_ORG_KIN_MIN_LEVEL", int(config.KinCreateMinLevel)); value > 0 && value < 256 {
-		config.KinCreateMinLevel = byte(value)
-	}
 	return config
 }
 
@@ -144,7 +109,7 @@ func initRuntime() {
 	runtimeBehavior = behaviorConfigFromEnvironment()
 	runtimeItemLimiter = botbehavior.NewOperationLimiter(
 		runtimeBehavior.ItemActionsPerSecond, runtimeBehavior.ItemActionBurst)
-	runtimeVerboseLog = runtimeBehavior.EnableMovement && envBool("BOT_VERBOSE_LOG", false)
+	runtimeVerboseLog = envBool("BOT_VERBOSE_LOG", false)
 	initOrganizationDriverSpots()
 	initMaterialVendorSpots()
 
@@ -174,9 +139,6 @@ func initRuntime() {
 }
 
 func initOrganizationDriverSpots() {
-	if !runtimeBehavior.EnableOrganization || !runtimeBehavior.EnableMovement {
-		return
-	}
 	checked := make([]string, 0, 8)
 	for _, gameServerRoot := range gameServerDirectories() {
 		settingRoot := filepath.Join(gameServerRoot, "setting")
@@ -206,10 +168,6 @@ func initOrganizationDriverSpots() {
 }
 
 func initMaterialVendorSpots() {
-	if (!runtimeBehavior.EnableCraft && !runtimeBehavior.EnableShellCraft) ||
-		!runtimeBehavior.EnableMovement {
-		return
-	}
 	const vendorTemplateID uint16 = 3565
 	for _, gameServerRoot := range gameServerDirectories() {
 		settingRoot := filepath.Join(gameServerRoot, "setting")
@@ -240,12 +198,6 @@ func initMaterialVendorSpots() {
 // dù một dòng yêu cầu bị sai hay còn sót lại từ lần chạy trước, nó cũng không
 // thể cấp đồ cho người chơi thật.
 func initItemGrant(queueDirectory string, roles []string) {
-	itemEnabled := runtimeBehavior.EnableItemGrant
-	cashEnabled := runtimeBehavior.EnableOrganization && runtimeBehavior.EnableOrganizationCashGrant
-	if !itemEnabled && !cashEnabled {
-		fmt.Printf("GRANT_QUEUE_DISABLED reason=config\n")
-		return
-	}
 	queue, err := grantqueue.Open(queueDirectory)
 	if err != nil {
 		fmt.Fprintf(stderrTarget, "ITEM_GRANT_OPEN_ERROR dir=%q error=%q\n", queueDirectory, clean(err))
@@ -258,45 +210,20 @@ func initItemGrant(queueDirectory string, roles []string) {
 	if err := queue.Cleanup(); err != nil {
 		fmt.Fprintf(stderrTarget, "ITEM_GRANT_CLEANUP_ERROR error=%q\n", clean(err))
 	}
-	// Cùng một hàng đợi phục vụ cả vật phẩm lẫn bạc, nhưng hai quyền được bật
-	// độc lập. Tắt cấp item không được vô tình cắt luôn bạc lập tộc/bang.
-	if itemEnabled {
-		runtimeGranter = queue
-	}
-	if cashEnabled {
-		runtimeCashGranter = queue
-	}
-	fmt.Printf("GRANT_QUEUE_OK dir=%q roster=%d items=%v cash=%v max_per_request=%d cash_targets=%d/%d\n",
-		queueDirectory, len(roles), itemEnabled, cashEnabled, grantqueue.MaxCountPerRequest,
+	runtimeGranter = queue
+	runtimeCashGranter = queue
+	fmt.Printf("GRANT_QUEUE_OK dir=%q roster=%d max_per_request=%d cash_targets=%d/%d\n",
+		queueDirectory, len(roles), grantqueue.MaxCountPerRequest,
 		grantqueue.CashCreateKin, grantqueue.CashCreateTong)
 }
 
 func initAdminOperations(queueDirectory string, records []accounts.Account) {
-	if runtimeBehavior.EnableEnhanceTransfer && runtimeBehavior.EnhanceTransferRechargeThreshold <= 0 {
-		fmt.Fprintf(stderrTarget, "BOT_OPERATIONS_CONFIG_ERROR error=%q\n",
-			"BOT_ENHANCE_TRANSFER_RECHARGE_THRESHOLD must be positive when transfer is enabled")
-		runtimeBehavior.EnableEnhanceTransfer = false
-	}
-	if runtimeBehavior.EnableShellCraft &&
-		(runtimeBehavior.ShellCraftRecipeID < 1557 || runtimeBehavior.ShellCraftRecipeID > 1561) {
-		fmt.Fprintf(stderrTarget, "BOT_OPERATIONS_CONFIG_ERROR error=%q\n",
-			"BOT_SHELL_CRAFT_RECIPE_ID must be in 1557..1561 when shell craft is enabled")
-		runtimeBehavior.EnableShellCraft = false
-	}
-	if craftCatalogRequired(runtimeBehavior) {
-		catalog, catalogErr := botbehavior.LoadCraftCatalog(filepath.Dir(queueDirectory))
-		if catalogErr != nil {
-			fmt.Fprintf(stderrTarget, "CRAFT_CATALOG_ERROR error=%q\n", clean(catalogErr))
-			runtimeBehavior.EnableCraft = false
-			runtimeBehavior.EnableShellCraft = false
-		} else {
-			runtimeCraftCatalog = catalog
-			fmt.Printf("CRAFT_CATALOG_OK gameserver=%q\n", filepath.Dir(queueDirectory))
-		}
-	}
-	if !adminOperationsRequired(runtimeBehavior) {
-		fmt.Printf("BOT_OPERATIONS_DISABLED reason=config\n")
-		return
+	catalog, catalogErr := botbehavior.LoadCraftCatalog(filepath.Dir(queueDirectory))
+	if catalogErr != nil {
+		fmt.Fprintf(stderrTarget, "CRAFT_CATALOG_ERROR error=%q\n", clean(catalogErr))
+	} else {
+		runtimeCraftCatalog = catalog
+		fmt.Printf("CRAFT_CATALOG_OK gameserver=%q\n", filepath.Dir(queueDirectory))
 	}
 	queue, err := adminqueue.Open(queueDirectory)
 	if err != nil {
@@ -326,23 +253,9 @@ func initAdminOperations(queueDirectory string, records []accounts.Account) {
 	// operations after the bot process restarts. Completed rows are compacted by
 	// adminqueue as new requests are appended.
 	runtimeAdminQueue = queue
-	fmt.Printf("BOT_OPERATIONS_OK dir=%q roster=%d craft=%v shell_craft=%v shell_trade=%v daily=%v forge=%v repair=%v exchange=%v transfer=%v transfer_threshold=%d\n",
-		queueDirectory, len(roster), runtimeBehavior.EnableCraft, runtimeBehavior.EnableShellCraft,
-		runtimeBehavior.EnableShellTrade, runtimeBehavior.EnableDailyPartyResource,
-		runtimeBehavior.EnableForge, runtimeBehavior.EnableRepair,
-		runtimeBehavior.EnableCrystalExchange, runtimeBehavior.EnableEnhanceTransfer,
+	fmt.Printf("BOT_OPERATIONS_OK dir=%q roster=%d catalog=%v transfer_threshold=%d\n",
+		queueDirectory, len(roster), runtimeCraftCatalog != nil,
 		runtimeBehavior.EnhanceTransferRechargeThreshold)
-}
-
-func adminOperationsRequired(config botbehavior.Config) bool {
-	return config.EnableCraft || config.EnableShellCraft || config.EnableShellTrade ||
-		config.EnableDailyPartyResource || config.EnableForge || config.EnableRepair ||
-		config.EnableCrystalExchange || config.EnableEnhanceTransfer
-}
-
-func craftCatalogRequired(config botbehavior.Config) bool {
-	return config.EnableCraft || config.EnableShellCraft || config.EnableAutoEquip ||
-		config.EnableForge || config.EnableEnhanceTransfer
 }
 
 // closeRuntime đóng file dữ liệu địa hình khi tiến trình kết thúc.
@@ -370,62 +283,16 @@ func mapDataPath() (string, error) {
 // build lại, để siết về gần 0 ngay khi thấy server có dấu hiệu quá tải.
 func behaviorConfigFromEnvironment() botbehavior.Config {
 	config := botbehavior.DefaultConfig()
-	config.EnableTeam = envBool("BOT_TEAM_AUTO_ACCEPT", false)
-	config.EnableMovement = envBool("BOT_MOVEMENT", false)
-	config.EnableMount = envBool("BOT_MOUNT", false)
-	config.EnableSpread = envBool("BOT_SPREAD", false)
-	config.EnableFollowLeader = envBool("BOT_FOLLOW_LEADER", false)
-	config.EnableTeleportItem = envBool("BOT_TELEPORT_ITEM", false)
-	config.EnableItemGrant = envBool("BOT_ITEM_GRANT", false)
-	config.EnableAutoEquip = envBool("BOT_AUTO_EQUIP", false)
-	config.EnableCraft = envBool("BOT_CRAFT", false)
-	config.EnableShellCraft = envBool("BOT_SHELL_CRAFT", false)
-	config.EnableShellTrade = envBool("BOT_SHELL_TRADE", false)
-	config.EnableDailyPartyResource = envBool("BOT_DAILY_PARTY_RESOURCE", false)
-	config.EnableForge = envBool("BOT_FORGE", false)
-	config.EnableRepair = envBool("BOT_REPAIR", false)
-	config.EnableCrystalExchange = envBool("BOT_CRYSTAL_EXCHANGE", false)
-	config.EnableEnhanceTransfer = envBool("BOT_ENHANCE_TRANSFER", false)
-	if value := envInt("BOT_CRAFT_COUNT", config.CraftCount); value >= 1 && value <= 16 {
-		config.CraftCount = value
-	}
-	if value := envInt("BOT_SHELL_CRAFT_RECIPE_ID", 0); value >= 1557 && value <= 1561 {
-		config.ShellCraftRecipeID = uint16(value)
-	}
-	if value := envInt("BOT_SHELL_CRAFT_COUNT", config.ShellCraftCount); value >= 1 && value <= 16 {
-		config.ShellCraftCount = value
-	}
-	if value := envInt("BOT_ENHANCE_TRANSFER_RECHARGE_THRESHOLD", 0); value > 0 {
-		config.EnhanceTransferRechargeThreshold = value
-	}
 	if value := envInt("BOT_ITEM_ACTIONS_PER_SECOND", config.ItemActionsPerSecond); value > 0 && value <= 100 {
 		config.ItemActionsPerSecond = value
 	}
 	if value := envInt("BOT_ITEM_ACTION_BURST", config.ItemActionBurst); value > 0 && value <= 20 {
 		config.ItemActionBurst = value
 	}
-	if seconds := envInt("BOT_ITEM_WORKFLOW_INTERVAL_SECONDS",
-		int(config.ItemWorkflowInterval.Seconds())); seconds >= 60 {
-		config.ItemWorkflowInterval = durationSeconds(seconds)
-	}
 	if seconds := envInt("BOT_LOGIN_SNAPSHOT_SETTLE_SECONDS",
 		int(config.LoginSnapshotSettle.Seconds())); seconds >= 0 && seconds <= 60 {
 		config.LoginSnapshotSettle = durationSeconds(seconds)
 	}
-	// Phần tổ chức tắt sẵn: nó gửi những lệnh không quay lại được (tạo tộc, tạo
-	// bang, bổ nhiệm chức vụ) và tiêu tiền thật của nhân vật.
-	config.EnableOrganization = envBool("BOT_ORGANIZATION", config.EnableOrganization)
-	config.EnableOrganizationCashGrant = envBool("BOT_ORG_CASH_GRANT", false)
-	// Công tắc dừng khẩn cho phần khởi tạo nhân vật. Môn phái và hệ phái KHÔNG
-	// đặt qua biến môi trường: chúng là thuộc tính của từng nhân vật, nằm ở
-	// bảng tạo nhân vật, không phải cấu hình tiến trình.
-	config.EnableOnboard = envBool("BOT_ONBOARD", false)
-	config.OnboardExistingRole = envBool("BOT_ONBOARD_EXISTING_ROLE", config.OnboardExistingRole)
-	config.OnboardHorse = envBool("BOT_ONBOARD_HORSE", false)
-	// Tên ngựa là sở thích chứ không phải ràng buộc: bốn con trong dây cương chỉ
-	// khác tạo hình, nên nó ở biến môi trường chứ không ở bảng tạo nhân vật.
-	config.OnboardHorseName = strings.TrimSpace(os.Getenv("BOT_ONBOARD_HORSE_NAME"))
-
 	if value := envInt("BOT_GRANT_COUNT", config.GrantCount); value >= 1 && value <= grantqueue.MaxCountPerRequest {
 		config.GrantCount = value
 	}
@@ -506,9 +373,6 @@ func behaviorForAccount(record accounts.Account) botbehavior.Config {
 	// thay vì bốc ngẫu nhiên rồi trùng nhau.
 	config.TeamPosition = record.TeamPosition
 	config.TeamNumber = record.TeamNumber
-	if !config.EnableOnboard {
-		return config
-	}
 	if record.Faction == 0 {
 		fmt.Printf("ONBOARD_NOT_CONFIGURED account=%s role=%s hint=%q\n",
 			record.Username, record.RoleName,

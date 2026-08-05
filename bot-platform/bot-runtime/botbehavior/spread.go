@@ -50,7 +50,7 @@ func NewSpreader(config Config, log *botlog.Logger, world *gsworld.World,
 		world:  world,
 		mover:  mover,
 		random: random,
-		armed:  config.EnableSpread,
+		armed:  true,
 	}
 }
 
@@ -59,7 +59,7 @@ func NewSpreader(config Config, log *botlog.Logger, world *gsworld.World,
 // Đổi map là lúc dễ chồng nhau nhất sau lúc đăng nhập: cả đội cùng dịch chuyển
 // thì server thả tất cả xuống đúng một toạ độ.
 func (s *Spreader) OnMapChanged(now time.Time) {
-	if s == nil || !s.config.EnableSpread {
+	if s == nil {
 		return
 	}
 	s.armed = true
@@ -69,7 +69,7 @@ func (s *Spreader) OnMapChanged(now time.Time) {
 // Tick gửi bot tới ô của nó trong đội hình. Trả về true khi còn đang lo việc
 // này, để nơi gọi đừng cho bot đi lang thang cùng lúc.
 func (s *Spreader) Tick(now time.Time) bool {
-	if s == nil || !s.armed || !s.config.EnableSpread {
+	if s == nil || !s.armed {
 		return false
 	}
 	if s.since.IsZero() {

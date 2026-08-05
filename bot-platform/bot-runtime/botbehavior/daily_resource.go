@@ -4,7 +4,9 @@ import (
 	"strings"
 	"time"
 
+	"kiemthe/bot-platform/bot-runtime/adminqueue"
 	"kiemthe/bot-platform/bot-runtime/botlog"
+	"kiemthe/bot-platform/bot-runtime/gschar"
 )
 
 // DailyResourceController lets only the configured leader request the daily
@@ -16,15 +18,23 @@ type DailyResourceController struct {
 	operations AdminOperations
 	limiter    *OperationLimiter
 	team       *TeamState
+	character  *gschar.Tracker
 	role       string
 
-	pendingID string
-	nextTry   time.Time
-	retries   int
-	done      bool
-	day       string
-	clock     func() time.Time
-	ledgerAt  time.Time
+	pendingID                  string
+	pendingSince               time.Time
+	nextTry                    time.Time
+	retries                    int
+	done                       bool
+	confirmed                  bool
+	day                        string
+	clock                      func() time.Time
+	ledgerAt                   time.Time
+	receiptOK                  bool
+	receiptID                  string
+	gatherBaseline             uint64
+	makeBaseline               uint64
+	requireNewResourceRevision bool
 }
 
 const (
@@ -38,30 +48,58 @@ type dailyResourceLedger interface {
 }
 
 func NewDailyResourceController(config Config, log *botlog.Logger, operations AdminOperations,
-	limiter *OperationLimiter, team *TeamState, role string) *DailyResourceController {
+	limiter *OperationLimiter, team *TeamState, role string, character ...*gschar.Tracker) *DailyResourceController {
+	var tracker *gschar.Tracker
+	if len(character) != 0 {
+		tracker = character[0]
+	}
 	return &DailyResourceController{
 		config: config, log: log, operations: operations, limiter: limiter, team: team, role: role,
-		clock: time.Now,
+		character: tracker, clock: time.Now,
 	}
 }
 
 func (controller *DailyResourceController) Tick(now time.Time) {
-	controller.refreshDay(now)
-	controller.refreshLedger(now)
-	if !controller.config.EnableDailyPartyResource || controller.operations == nil ||
+	if controller.Reconcile(now) {
+		return
+	}
+	// A successful receipt or durable ledger entry must be reconciled against
+	// the resource snapshot before another request can be considered.
+	if controller.receiptOK {
+		return
+	}
+	if controller.operations == nil ||
 		controller.config.TeamNumber == 0 || controller.config.TeamPosition != 1 || controller.done {
 		return
 	}
 	if controller.pendingID != "" {
 		status, detail, found := controller.operations.OperationStatus(controller.pendingID)
 		if !found {
+			if controller.config.AdminRequestWait > 0 &&
+				now.Sub(controller.pendingSince) >= controller.config.AdminRequestWait {
+				requestID := controller.pendingID
+				controller.pendingID = ""
+				controller.pendingSince = time.Time{}
+				controller.log.Event("DAILY_RESOURCE_RECEIPT_TIMEOUT", "request_id", requestID)
+				controller.scheduleRetry(now, "receipt_timeout")
+			}
 			return
 		}
-		controller.log.Event("DAILY_RESOURCE_RESULT", "request_id", controller.pendingID,
+		requestID := controller.pendingID
+		controller.log.Event("DAILY_RESOURCE_RESULT", "request_id", requestID,
 			"status", status, "detail", detail)
 		controller.pendingID = ""
+		controller.pendingSince = time.Time{}
 		if status == "OK" {
-			controller.done = true
+			controller.receiptOK = true
+			controller.receiptID = requestID
+			// The authoritative ledger may already contain today's grant when a
+			// reconnect races another GameServer's completed request. That result
+			// performs no new resource mutation, so no post-request revision can
+			// arrive; the settled current snapshot is the state to confirm.
+			if detail == "already_granted_today" {
+				controller.requireNewResourceRevision = false
+			}
 			controller.retries = 0
 			return
 		}
@@ -77,7 +115,7 @@ func (controller *DailyResourceController) Tick(now time.Time) {
 	if !controller.nextTry.IsZero() && now.Before(controller.nextTry) {
 		return
 	}
-	if !controller.team.InTeam() || len(controller.team.MemberNames()) < 2 {
+	if controller.team == nil || !controller.team.InTeam() || len(controller.team.MemberNames()) < 2 {
 		return
 	}
 	if !allowItemAction(controller.limiter, now) {
@@ -91,14 +129,31 @@ func (controller *DailyResourceController) Tick(now time.Time) {
 		return
 	}
 	controller.pendingID = requestID
+	controller.pendingSince = now
+	if controller.character != nil && !controller.requireNewResourceRevision {
+		controller.gatherBaseline, controller.makeBaseline = controller.character.ResourceRevisions()
+		controller.requireNewResourceRevision = true
+	}
 	controller.log.Event("DAILY_RESOURCE_REQUESTED", "request_id", requestID,
 		"team_number", controller.config.TeamNumber)
 }
 
-func (controller *DailyResourceController) Done() bool { return controller.done }
+// Reconcile observes durable ledger and character snapshots without issuing a
+// new operation. Bot.Tick calls it before ServerSnapshotBuilder.Capture so the
+// snapshot builder remains a pure read of controller state.
+func (controller *DailyResourceController) Reconcile(now time.Time) bool {
+	if controller == nil {
+		return false
+	}
+	controller.refreshDay(now)
+	controller.refreshLedger(now)
+	return controller.confirmResourceSnapshot()
+}
+
+func (controller *DailyResourceController) Done() bool { return controller.confirmed }
 
 func (controller *DailyResourceController) Active() bool {
-	return controller != nil && controller.pendingID != ""
+	return controller != nil && (controller.pendingID != "" || controller.receiptOK)
 }
 
 func (controller *DailyResourceController) CanRequest() bool {
@@ -106,25 +161,49 @@ func (controller *DailyResourceController) CanRequest() bool {
 		return false
 	}
 	now := controller.currentTime()
-	controller.refreshDay(now)
-	controller.refreshLedger(now)
-	return controller.operations != nil && controller.config.TeamPosition == 1 && controller.canReceive()
+	return controller.operations != nil && controller.config.TeamPosition == 1 && controller.canReceive() &&
+		(controller.nextTry.IsZero() || !now.Before(controller.nextTry))
+}
+
+func (controller *DailyResourceController) NextEligibleAt(now time.Time) (time.Time, bool) {
+	if controller == nil {
+		return time.Time{}, false
+	}
+	if controller.nextTry.IsZero() || !now.Before(controller.nextTry) {
+		return time.Time{}, false
+	}
+	return controller.nextTry, true
 }
 
 func (controller *DailyResourceController) CanReceive() bool {
 	if controller == nil {
 		return false
 	}
-	now := controller.currentTime()
-	controller.refreshDay(now)
-	controller.refreshLedger(now)
 	return controller.canReceive()
 }
 
+// ClaimableAmount returns the daily resource amount that may be used for a
+// dependency projection. It deliberately does not require a ready party:
+// an offline leader/member is an external wait, not proof that the grant is
+// unavailable.
+func (controller *DailyResourceController) ClaimableAmount(now time.Time) uint32 {
+	if controller == nil {
+		return 0
+	}
+	if now.IsZero() {
+		now = controller.currentTime()
+	}
+	if controller.done || controller.receiptOK || controller.operations == nil || controller.config.TeamNumber == 0 ||
+		controller.config.TeamPosition < 1 || controller.config.TeamPosition > 6 {
+		return 0
+	}
+	return adminqueue.DailyResourceAmount
+}
+
 func (controller *DailyResourceController) canReceive() bool {
-	return controller.config.EnableDailyPartyResource &&
-		controller.config.TeamNumber != 0 && controller.config.TeamPosition >= 1 &&
-		controller.config.TeamPosition <= 6 && !controller.done && controller.team != nil &&
+	return controller.config.TeamNumber != 0 && controller.config.TeamPosition >= 1 &&
+		controller.config.TeamPosition <= 6 && !controller.done && !controller.receiptOK &&
+		controller.team != nil &&
 		controller.team.InTeam() && len(controller.team.MemberNames()) >= 2
 }
 
@@ -140,17 +219,28 @@ func (controller *DailyResourceController) refreshDay(now time.Time) {
 	if controller.day == day {
 		return
 	}
+	if controller.day != "" && (controller.pendingID != "" || controller.receiptOK) {
+		return
+	}
 	controller.day = day
 	controller.pendingID = ""
+	controller.pendingSince = time.Time{}
 	controller.nextTry = time.Time{}
 	controller.retries = 0
 	controller.done = false
+	controller.confirmed = false
 	controller.ledgerAt = time.Time{}
+	controller.receiptOK = false
+	controller.receiptID = ""
+	controller.gatherBaseline = 0
+	controller.makeBaseline = 0
+	controller.requireNewResourceRevision = false
 }
 
 func (controller *DailyResourceController) refreshLedger(now time.Time) {
 	if controller == nil || controller.done || controller.operations == nil ||
 		controller.config.TeamNumber == 0 || controller.role == "" ||
+		controller.pendingID != "" ||
 		!controller.ledgerAt.IsZero() && now.Sub(controller.ledgerAt) < dailyLedgerPoll {
 		return
 	}
@@ -160,13 +250,44 @@ func (controller *DailyResourceController) refreshLedger(now time.Time) {
 		return
 	}
 	controller.pendingID = ""
+	controller.pendingSince = time.Time{}
 	controller.nextTry = time.Time{}
 	controller.retries = 0
-	controller.done = true
+	controller.receiptOK = true
+	controller.receiptID = "ledger"
+	// A durable ledger entry may predate this session or come from an
+	// already-granted race, neither of which produces a post-request point
+	// revision. Confirm it against the settled authoritative snapshot at hand.
+	controller.requireNewResourceRevision = false
 	if controller.log != nil {
 		controller.log.Event("DAILY_RESOURCE_LEDGER_CONFIRMED", "day", controller.day,
 			"team_number", controller.config.TeamNumber)
 	}
+}
+
+func (controller *DailyResourceController) confirmResourceSnapshot() bool {
+	if controller == nil || controller.done || !controller.receiptOK || controller.character == nil {
+		return false
+	}
+	state := controller.character.State()
+	if !state.HasGatherPoint || !state.HasMakePoint {
+		return false
+	}
+	if controller.requireNewResourceRevision {
+		gatherRevision, makeRevision := controller.character.ResourceRevisions()
+		if gatherRevision <= controller.gatherBaseline || makeRevision <= controller.makeBaseline {
+			return false
+		}
+	}
+	controller.done = true
+	controller.confirmed = true
+	controller.receiptOK = false
+	if controller.log != nil {
+		controller.log.Event("DAILY_RESOURCE_SNAPSHOT_CONFIRMED", "request_id", controller.receiptID,
+			"gather_point", state.GatherPoint, "make_point", state.MakePoint,
+			"resource_revision", controller.character.ResourceRevision())
+	}
+	return true
 }
 
 func (controller *DailyResourceController) scheduleRetry(now time.Time, detail string) {

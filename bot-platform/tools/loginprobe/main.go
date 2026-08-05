@@ -23,11 +23,7 @@ import (
 // của bộ lọc là chặn file này đụng tới biến môi trường của hệ thống (PATH, TEMP)
 // — tiền tố làm đúng việc đó mà không thể lạc hậu so với cấu hình.
 //
-// Trước đây chỗ này là một danh sách trắng viết tay, và nó thiếu TOÀN BỘ nhóm
-// `BOT_ORG*` cùng `BOT_ONBOARD*`, `BOT_SPREAD*`, `BOT_AUTO_EQUIP`. Hậu quả: làm
-// đúng từng chữ theo tài liệu vẫn không bật được phần tổ chức, và không có dấu
-// hiệu nào báo là dòng cấu hình đã bị bỏ. Một danh sách phải sửa mỗi lần thêm
-// tham số là một danh sách sẽ quên.
+// Danh sách trắng viết tay rất dễ bỏ sót tham số vận hành mới.
 func loadLocalEnvironment() {
 	executable, err := os.Executable()
 	if err != nil {

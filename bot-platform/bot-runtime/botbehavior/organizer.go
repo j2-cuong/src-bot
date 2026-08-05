@@ -44,10 +44,18 @@ type Organizer struct {
 	generation uint64
 	registered bool
 
-	lastCashRequest time.Time
-	cashRequestID   string
-	lastState       string
-	pendingFriends  []pendingFriendRequest
+	lastCashRequest   time.Time
+	cashRequestID     string
+	lastState         string
+	pendingFriends    []pendingFriendRequest
+	friends           map[uint32]gsfriend.State
+	friendsKnown      bool
+	pendingPlan       *pendingOrganizationPlan
+	holding           bool
+	stateRevision     uint64
+	kinRosterRevision uint64
+	tongBaseRevision  uint64
+	lastStepError     error
 
 	// Keep organization packets in the session as well as the shared
 	// coordinator. snapshot() is rebuilt every Tick, so omitting these fields
@@ -61,9 +69,24 @@ type Organizer struct {
 }
 
 type pendingFriendRequest struct {
-	name        string
-	playerIndex uint32
+	name          string
+	playerIndex   uint32
+	receivedAt    time.Time
+	generation    uint64
+	mapGeneration uint64
 }
+
+type pendingOrganizationPlan struct {
+	plan          organization.Plan
+	taskID        TaskID
+	generation    uint64
+	mapGeneration uint64
+	teamRevision  uint64
+	cashRevision  uint64
+	stateRevision uint64
+}
+
+const friendRequestTTL = 5 * time.Minute
 
 // NewOrganizer tạo phần tổ chức cho một phiên. coordinator có thể nil, khi đó
 // toàn bộ phần này im lặng đứng ngoài.
@@ -84,6 +107,7 @@ func NewOrganizer(config Config, log *botlog.Logger, send Sender, world *gsworld
 		cash:        cash,
 		role:        role,
 		generation:  generation,
+		friends:     make(map[uint32]gsfriend.State),
 	}
 	if coordinator != nil && role != "" {
 		organizer.registered = coordinator.Register(role, generation)
@@ -92,10 +116,18 @@ func NewOrganizer(config Config, log *botlog.Logger, send Sender, world *gsworld
 			// này là tài nguyên tạm của nghi thức, nhận lời mời lạ giữa chừng là
 			// mất người đúng lúc cần họ.
 			team.SetInviteGate(func(inviter string) bool {
-				return coordinator.AllowTeamInvite(role, inviter)
+				allowed := coordinator.AllowTeamInvite(role, inviter)
+				if allowed {
+					organizer.syncRitualTeamPurpose()
+				}
+				return allowed
 			})
 			team.SetJoinGate(func(applicant string) bool {
-				return coordinator.AllowTeamJoin(role, applicant)
+				allowed := coordinator.AllowTeamJoin(role, applicant)
+				if allowed {
+					organizer.syncRitualTeamPurpose()
+				}
+				return allowed
 			})
 		}
 	}
@@ -104,7 +136,7 @@ func NewOrganizer(config Config, log *botlog.Logger, send Sender, world *gsworld
 
 // Active cho biết nhân vật này có tham gia phần tổ chức không.
 func (o *Organizer) Active() bool {
-	return o != nil && o.registered && o.config.EnableOrganization
+	return o != nil && o.registered
 }
 
 // RitualActive is deliberately narrower than Active: it is true only while
@@ -113,11 +145,42 @@ func (o *Organizer) RitualActive() bool {
 	return o.Active() && o.coordinator.RoleInRitual(o.role)
 }
 
+func (o *Organizer) syncRitualTeamPurpose() {
+	if o == nil || o.team == nil || !o.RitualActive() {
+		return
+	}
+	purpose := TeamPurposeCreateClan
+	if o.hasKinState && o.kinState.KinID != 0 {
+		purpose = TeamPurposeCreateGuild
+	}
+	o.team.SetPurpose(purpose)
+}
+
 // MembershipKnown prevents the login-time zero value from being mistaken for
 // an authoritative "no Kin" state. Bot orchestration waits for KINSTATE before
 // allowing the organization FSM to create or rebuild any party.
 func (o *Organizer) MembershipKnown() bool {
+	if o != nil && o.Active() {
+		o.refreshMembershipFromViews()
+	}
 	return !o.Active() || o.hasKinState
+}
+
+func (o *Organizer) MarkLoginReady() {
+	if o != nil {
+		o.friendsKnown = true
+	}
+}
+
+func (o *Organizer) FriendSnapshot() ([]gsfriend.State, bool) {
+	if o == nil || !o.friendsKnown {
+		return nil, false
+	}
+	friends := make([]gsfriend.State, 0, len(o.friends))
+	for _, friend := range o.friends {
+		friends = append(friends, friend)
+	}
+	return friends, true
 }
 
 // State trả về tên trạng thái gần nhất coordinator báo về, dùng cho log định kỳ.
@@ -134,10 +197,42 @@ func (o *Organizer) TaskPending(now time.Time) (bool, string) {
 	if !o.Active() {
 		return false, ""
 	}
+	o.refreshMembershipFromViews()
 	if len(o.pendingFriends) != 0 {
 		return true, "friend_reply"
 	}
-	return o.coordinator.RoleTaskPending(o.role, now)
+	pending, reason := o.coordinator.RoleTaskPending(o.role, now)
+	if pending {
+		o.syncRitualTeamPurpose()
+	} else {
+		o.holding = false
+		if o.team != nil &&
+			(o.team.purpose == TeamPurposeCreateClan || o.team.purpose == TeamPurposeCreateGuild) {
+			o.team.SetPurpose(TeamPurposeNone)
+		}
+	}
+	return pending, reason
+}
+
+func (o *Organizer) Holding() bool {
+	return o != nil && o.holding
+}
+
+func (o *Organizer) CashAvailable() bool {
+	return o != nil && o.cash != nil
+}
+
+func (o *Organizer) NeedsCash() bool {
+	return o != nil && o.coordinator != nil && o.coordinator.RoleNeedsCash(o.role)
+}
+
+func (o *Organizer) TakeStepError() (string, bool) {
+	if o == nil || o.lastStepError == nil {
+		return "", false
+	}
+	detail := o.lastStepError.Error()
+	o.lastStepError = nil
+	return detail, true
 }
 
 // Close gỡ phiên khỏi bộ điều phối.
@@ -147,6 +242,8 @@ func (o *Organizer) Close() {
 	}
 	o.coordinator.Unregister(o.role, o.generation)
 	o.registered = false
+	o.pendingPlan = nil
+	o.holding = false
 }
 
 // Handle nạp các gói tộc/bang/script cho coordinator. Trả về true khi gói thuộc
@@ -157,15 +254,43 @@ func (o *Organizer) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	}
 	switch packet.Protocol {
 	case gsfriend.ProtocolApplyS2C:
-		o.handleFriendRequest(packet.Payload)
+		o.stateRevision++
+		o.handleFriendRequest(packet.Payload, now)
 		return true
 	case gsfriend.ProtocolAddedS2C:
+		o.stateRevision++
 		o.handleFriendAdded(packet.Payload)
 		return true
+	case gsfriend.ProtocolLoginNoNameS2C:
+		o.stateRevision++
+		o.handleFriendLoginNoName(packet.Payload)
+		return true
+	case gsfriend.ProtocolLoginNameS2C:
+		o.stateRevision++
+		o.handleFriendLoginName(packet.Payload)
+		return true
+	case gsfriend.ProtocolOneDataS2C:
+		o.stateRevision++
+		o.handleFriendOneData(packet.Payload)
+		return true
+	case gsfriend.ProtocolOnlineS2C:
+		o.stateRevision++
+		o.handleFriendOnline(packet.Payload)
+		return true
+	case gsfriend.ProtocolDeleteS2C:
+		o.stateRevision++
+		o.handleFriendDelete(packet.Payload)
+		return true
+	case gsfriend.ProtocolOfflineS2C:
+		o.stateRevision++
+		o.handleFriendOffline(packet.Payload)
+		return true
 	case gskin.ProtocolS2C:
+		o.stateRevision++
 		o.handleKin(packet.Payload, now)
 		return true
 	case gstong.ProtocolS2C:
+		o.stateRevision++
 		o.handleTong(packet.Payload)
 		return true
 	case gsscript.ProtocolS2C:
@@ -175,7 +300,7 @@ func (o *Organizer) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	return false
 }
 
-func (o *Organizer) handleFriendRequest(payload []byte) {
+func (o *Organizer) handleFriendRequest(payload []byte, now time.Time) {
 	request, ok := gsfriend.ParseRequest(payload)
 	if !ok {
 		o.log.Error("ORG_FRIEND_REQUEST_PARSE_FAIL", "bytes", len(payload))
@@ -188,14 +313,22 @@ func (o *Organizer) handleFriendRequest(payload []byte) {
 			"reason", "not_configured_peer")
 		return
 	}
-	for _, pending := range o.pendingFriends {
-		if pending.playerIndex == request.SourcePlayerIndex {
+	mapGeneration := uint64(0)
+	if o.world != nil {
+		mapGeneration = o.world.MapGeneration()
+	}
+	current := pendingFriendRequest{
+		name: request.SourceName, playerIndex: request.SourcePlayerIndex,
+		receivedAt: now, generation: o.generation, mapGeneration: mapGeneration,
+	}
+	for index, pending := range o.pendingFriends {
+		if strings.EqualFold(pending.name, request.SourceName) ||
+			pending.playerIndex == request.SourcePlayerIndex {
+			o.pendingFriends[index] = current
 			return
 		}
 	}
-	o.pendingFriends = append(o.pendingFriends, pendingFriendRequest{
-		name: request.SourceName, playerIndex: request.SourcePlayerIndex,
-	})
+	o.pendingFriends = append(o.pendingFriends, current)
 	o.log.Event("ORG_FRIEND_REQUEST_QUEUED", "from", request.SourceName,
 		"source_player_index", request.SourcePlayerIndex)
 }
@@ -206,9 +339,94 @@ func (o *Organizer) handleFriendAdded(payload []byte) {
 		o.log.Error("ORG_FRIEND_ADDED_PARSE_FAIL", "bytes", len(payload))
 		return
 	}
-	o.coordinator.ConfirmFriendship(o.role, added.Name)
+	o.coordinator.ConfirmFriendship(o.role, o.generation, added.Name)
+	o.friends[added.PlayerID] = gsfriend.State{
+		PlayerID: added.PlayerID, PlayerIndex: added.PlayerIndex,
+		Name: added.Name, Online: added.PlayerIndex != 0,
+	}
 	o.log.Event("ORG_FRIEND_ADDED", "friend", added.Name,
 		"player_id", added.PlayerID, "player_index", added.PlayerIndex)
+}
+
+func (o *Organizer) handleFriendLoginNoName(payload []byte) {
+	friend, ok := gsfriend.ParseLoginNoName(payload)
+	if !ok {
+		o.log.Error("ORG_FRIEND_LOGIN_PARSE_FAIL", "protocol", gsfriend.ProtocolLoginNoNameS2C,
+			"bytes", len(payload))
+		return
+	}
+	if current, exists := o.friends[friend.PlayerID]; exists && friend.Name == "" {
+		friend.Name = current.Name
+	}
+	o.recordFriendState(friend)
+}
+
+func (o *Organizer) handleFriendLoginName(payload []byte) {
+	friend, ok := gsfriend.ParseLoginName(payload)
+	if !ok {
+		o.log.Error("ORG_FRIEND_LOGIN_PARSE_FAIL", "protocol", gsfriend.ProtocolLoginNameS2C,
+			"bytes", len(payload))
+		return
+	}
+	o.recordFriendState(friend)
+}
+
+func (o *Organizer) handleFriendOneData(payload []byte) {
+	friend, ok := gsfriend.ParseOneData(payload)
+	if !ok {
+		o.log.Error("ORG_FRIEND_DATA_PARSE_FAIL", "bytes", len(payload))
+		return
+	}
+	o.recordFriendState(friend)
+}
+
+func (o *Organizer) handleFriendOnline(payload []byte) {
+	playerID, playerIndex, ok := gsfriend.ParsePresence(payload)
+	if !ok {
+		o.log.Error("ORG_FRIEND_ONLINE_PARSE_FAIL", "bytes", len(payload))
+		return
+	}
+	friend := o.friends[playerID]
+	friend.PlayerID = playerID
+	friend.PlayerIndex = playerIndex
+	friend.Online = playerIndex != 0
+	o.recordFriendState(friend)
+}
+
+func (o *Organizer) handleFriendDelete(payload []byte) {
+	playerID, ok := gsfriend.ParsePlayerID(payload)
+	if !ok {
+		o.log.Error("ORG_FRIEND_DELETE_PARSE_FAIL", "bytes", len(payload))
+		return
+	}
+	friend := o.friends[playerID]
+	delete(o.friends, playerID)
+	if friend.Name != "" {
+		o.coordinator.ForgetFriendship(o.role, o.generation, friend.Name)
+	}
+}
+
+func (o *Organizer) handleFriendOffline(payload []byte) {
+	playerID, ok := gsfriend.ParsePlayerID(payload)
+	if !ok {
+		o.log.Error("ORG_FRIEND_OFFLINE_PARSE_FAIL", "bytes", len(payload))
+		return
+	}
+	friend := o.friends[playerID]
+	friend.PlayerID = playerID
+	friend.PlayerIndex = 0
+	friend.Online = false
+	o.recordFriendState(friend)
+}
+
+func (o *Organizer) recordFriendState(friend gsfriend.State) {
+	if o == nil || friend.PlayerID == 0 {
+		return
+	}
+	o.friends[friend.PlayerID] = friend
+	if friend.Name != "" && o.coordinator != nil {
+		o.coordinator.ConfirmFriendship(o.role, o.generation, friend.Name)
+	}
 }
 
 func (o *Organizer) handleKin(payload []byte, now time.Time) {
@@ -226,7 +444,15 @@ func (o *Organizer) handleKin(payload []byte, now time.Time) {
 		}
 		o.kinState = state
 		o.hasKinState = true
-		o.coordinator.ObserveKinState(o.role, state)
+		if state.KinID == 0 {
+			o.kinRoster = nil
+			o.tongBase = nil
+			o.tongKins = nil
+		} else if state.TongID == 0 {
+			o.tongBase = nil
+			o.tongKins = nil
+		}
+		o.coordinator.ObserveKinState(o.role, o.generation, state)
 		o.log.Event("ORG_KIN_SYNC",
 			"kin_id", uint32(state.KinID), "member_id", uint32(state.MemberID),
 			"tong_id", uint32(state.TongID), "figure", state.Figure.Name())
@@ -239,7 +465,9 @@ func (o *Organizer) handleKin(payload []byte, now time.Time) {
 		}
 		copied := info
 		o.kinRoster = &copied
-		o.coordinator.ObserveKinRoster(o.role, info)
+		o.kinRosterRevision++
+		o.refreshMembershipFromViews()
+		o.coordinator.ObserveKinRoster(o.role, o.generation, info)
 		o.log.Event("ORG_KIN_ROSTER",
 			"kin_id", uint32(info.KinID), "kin", info.Name,
 			"declared", info.MemberCount, "parsed", len(info.Members),
@@ -272,7 +500,9 @@ func (o *Organizer) handleTong(payload []byte) {
 		}
 		copied := info
 		o.tongBase = &copied
-		o.coordinator.ObserveTongBase(o.role, info)
+		o.tongBaseRevision++
+		o.refreshMembershipFromViews()
+		o.coordinator.ObserveTongBase(o.role, o.generation, info)
 		o.log.Event("ORG_TONG_SYNC",
 			"tong_id", uint32(info.TongID), "tong", info.Name,
 			"master_kin_id", uint32(info.MasterKinID))
@@ -285,7 +515,7 @@ func (o *Organizer) handleTong(payload []byte) {
 		}
 		copied := info
 		o.tongKins = &copied
-		o.coordinator.ObserveTongKins(o.role, info)
+		o.coordinator.ObserveTongKins(o.role, o.generation, info)
 		for _, entry := range info.Kins {
 			o.log.Debug("ORG_TONG_KIN",
 				"kin_id", uint32(entry.KinID), "kin", entry.Name,
@@ -320,7 +550,10 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 	}
 	// Chỉ ghi mức Event cho callback của tộc/bang. `CallClientScript` là đường
 	// chung của rất nhiều thứ trong game, ghi hết ở mức Event là log ngập.
-	if strings.HasPrefix(callback.Name, "Kin:") || strings.HasPrefix(callback.Name, "Tong:") {
+	organizationCallback := strings.HasPrefix(callback.Name, "Kin:") ||
+		strings.HasPrefix(callback.Name, "Tong:")
+	if organizationCallback {
+		o.stateRevision++
 		o.log.Event("ORG_CALLBACK", "source", source, "name", callback.Name, "args", value.String())
 	} else {
 		o.log.Debug("ORG_CALLBACK", "source", source, "name", callback.Name, "args", value.String())
@@ -337,7 +570,23 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", callback.Name, "args", value.String())
 			return
 		}
-		o.coordinator.OnKinCreateResult(o.role, kinName, result, attempt, reason, now)
+		o.coordinator.OnKinCreateResult(o.role, o.generation, kinName, result, attempt, reason, now)
+
+	case "Kin:CreateKin_C2":
+		kinName, ok := callback.String(0)
+		if !ok || strings.TrimSpace(kinName) == "" {
+			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", callback.Name, "args", value.String())
+			return
+		}
+		o.coordinator.OnKinCreated(o.role, o.generation, kinName, now)
+
+	case "Tong:CreateTong_C2":
+		tongName, ok := callback.String(0)
+		if !ok || strings.TrimSpace(tongName) == "" {
+			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", callback.Name, "args", value.String())
+			return
+		}
+		o.coordinator.OnTongCreated(o.role, o.generation, tongName, now)
 
 	case "Kin:InviteAdd_C2":
 		// Kin:InviteAdd_C2(nKinId, nExcutorId, szKinName, szInviterName)
@@ -349,7 +598,7 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", callback.Name, "args", value.String())
 			return
 		}
-		o.coordinator.OnKinInvite(o.role,
+		o.coordinator.OnKinInvite(o.role, o.generation,
 			gsscript.KinID(kinID), gsscript.KinMemberID(inviter), kinName, inviterName, now)
 
 	case "Kin:MemberAdd_C2":
@@ -359,7 +608,7 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 			return
 		}
 		o.kinRoster = nil
-		o.coordinator.OnKinMemberAdded(o.role)
+		o.coordinator.OnKinMemberAdded(o.role, o.generation)
 
 	case "Kin:Member2Regular_C2":
 		// Kin:Member2Regular_C2(nMemberId, szPlayerName)
@@ -369,7 +618,7 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 			return
 		}
 		o.kinRoster = nil
-		o.coordinator.OnKinMemberPromoted(o.role, gsscript.KinMemberID(memberID))
+		o.coordinator.OnKinMemberPromoted(o.role, o.generation, gsscript.KinMemberID(memberID))
 
 	case "Kin:SetAssistant_C2":
 		// SetAssistant_C2 is a post-mutation callback; it has no result field.
@@ -378,7 +627,7 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 			return
 		}
 		o.kinRoster = nil
-		o.coordinator.OnKinAssistantSet(o.role, now)
+		o.coordinator.OnKinAssistantSet(o.role, o.generation, now)
 
 	case "Tong:InviteAdd_C2":
 		// Tong:InviteAdd_C2(nInviterPlayerId, szTongName, szInviterName)
@@ -389,64 +638,150 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", callback.Name, "args", value.String())
 			return
 		}
-		o.coordinator.OnTongInvite(o.role, gsscript.PlayerID(inviterID), tongName, inviterName, now)
+		o.coordinator.OnTongInvite(o.role, o.generation,
+			gsscript.PlayerID(inviterID), tongName, inviterName, now)
 	}
 }
 
 // Tick chạy một nhịp của phần tổ chức. Trả về true khi coordinator đã giao việc
 // để task ưu tiên thấp hơn không khởi động trong cùng nhịp.
-func (o *Organizer) Tick(now time.Time) bool {
+func (o *Organizer) TickForTask(taskID TaskID, now time.Time) bool {
 	if !o.Active() {
 		return false
 	}
-	plan := o.coordinator.Plan(o.role, o.snapshot(), now)
-	o.drainEvents()
-	if plan.Empty() && o.tickPendingFriendRequest() {
-		return true
+	o.lastStepError = nil
+	o.refreshMembershipFromViews()
+	if o.pendingPlan != nil && !o.pendingPlan.validFor(o, taskID) {
+		o.log.Event("ORG_PLAN_INVALIDATED", "task_id", taskID,
+			"plan_task_id", o.pendingPlan.taskID, "state", o.pendingPlan.plan.State)
+		o.pendingPlan = nil
 	}
+	if o.pendingPlan == nil {
+		plan := o.coordinator.Plan(o.role, o.snapshot(), now)
+		o.drainEvents()
+		if plan.Empty() && o.tickPendingFriendRequest(now) {
+			o.holding = false
+			return true
+		}
+		o.holding = plan.Hold
+		o.pendingPlan = newPendingOrganizationPlan(o, taskID, plan)
+	}
+	plan := &o.pendingPlan.plan
 
 	if plan.State != "" && plan.State != o.lastState {
 		o.lastState = plan.State
 		o.log.Event("ORG_STATE", "state", plan.State, "reason", plan.Reason)
 	}
-	sentAll := true
-	for _, packet := range plan.Packets {
+	if len(plan.Packets) > 0 {
+		packet := plan.Packets[0]
 		if err := o.send.Send(packet); err != nil {
 			o.log.Error("ORG_SEND_FAIL", "state", plan.State, "error", err)
-			sentAll = false
-			break
+			o.lastStepError = err
+			o.pendingPlan = nil
+			return true
 		}
 		o.log.Debug("ORG_PACKET_SENT",
 			"state", plan.State, "protocol", packet[0], "bytes", len(packet),
 			"hex", hexPreview(packet, 64))
-	}
-	if sentAll && len(plan.Packets) > 0 {
-		o.coordinator.ConfirmPlanSent(o.role, plan, now)
+		plan.Packets = plan.Packets[1:]
+		if len(plan.Packets) == 0 {
+			o.coordinator.ConfirmPlanSent(o.role, o.generation, *plan, now)
+		}
+		return true
 	}
 	if plan.CashTarget > 0 {
-		o.requestCash(plan.CashTarget, now)
+		if err := o.requestCash(plan.CashTarget, now); err != nil {
+			o.lastStepError = err
+			o.pendingPlan = nil
+			return true
+		}
+		plan.CashTarget = 0
+		return true
 	}
 
 	switch {
 	case plan.Travel:
-		o.traveler.Tick(now)
+		if o.mover.Busy() {
+			o.mover.Tick(now)
+		} else {
+			o.traveler.Tick(now)
+		}
+		if err := o.traveler.TakeSendError(); err != nil {
+			o.lastStepError = err
+		}
+		if err := o.mover.TakeSendError(); err != nil {
+			o.lastStepError = err
+		}
+		o.pendingPlan = nil
 		return true
 	case plan.Hold:
 		if o.mover.Busy() {
 			o.mover.Stop(now, "organization_hold")
 		}
+		o.pendingPlan = nil
 		return true
 	}
-	return len(plan.Packets) > 0 || plan.CashTarget > 0
+	o.pendingPlan = nil
+	o.holding = false
+	return false
 }
 
-func (o *Organizer) tickPendingFriendRequest() bool {
+func newPendingOrganizationPlan(o *Organizer, taskID TaskID,
+	plan organization.Plan) *pendingOrganizationPlan {
+
+	pending := &pendingOrganizationPlan{plan: plan, taskID: taskID}
+	if o == nil {
+		return pending
+	}
+	pending.generation = o.generation
+	pending.stateRevision = o.stateRevision
+	if o.world != nil {
+		pending.mapGeneration = o.world.MapGeneration()
+	}
+	if o.team != nil {
+		pending.teamRevision = o.team.Revision()
+	}
+	if o.character != nil {
+		pending.cashRevision = o.character.CashRevision()
+	}
+	return pending
+}
+
+func (pending *pendingOrganizationPlan) validFor(o *Organizer, taskID TaskID) bool {
+	if pending == nil || o == nil || pending.taskID != taskID ||
+		pending.generation != o.generation || pending.stateRevision != o.stateRevision {
+		return false
+	}
+	if o.world != nil && pending.mapGeneration != o.world.MapGeneration() {
+		return false
+	}
+	if o.team != nil && pending.teamRevision != o.team.Revision() {
+		return false
+	}
+	return o.character == nil || pending.cashRevision == o.character.CashRevision()
+}
+
+func (o *Organizer) tickPendingFriendRequest(now time.Time) bool {
 	if o == nil || len(o.pendingFriends) == 0 {
 		return false
 	}
 	pending := o.pendingFriends[0]
+	mapGeneration := uint64(0)
+	if o.world != nil {
+		mapGeneration = o.world.MapGeneration()
+	}
+	if pending.generation != o.generation || pending.mapGeneration != mapGeneration ||
+		now.Sub(pending.receivedAt) > friendRequestTTL ||
+		pending.playerIndex == 0 || !o.coordinator.AllowFriendship(o.role, pending.name) {
+		o.pendingFriends[0] = pendingFriendRequest{}
+		o.pendingFriends = o.pendingFriends[1:]
+		o.log.Event("ORG_FRIEND_REQUEST_EXPIRED", "from", pending.name,
+			"source_player_index", pending.playerIndex, "generation", pending.generation)
+		return false
+	}
 	if err := o.send.Send(gsfriend.BuildAccept(pending.playerIndex)); err != nil {
 		o.log.Error("ORG_FRIEND_REQUEST_ACCEPT_FAIL", "from", pending.name, "error", err)
+		o.lastStepError = err
 		return true
 	}
 	o.pendingFriends = o.pendingFriends[1:]
@@ -456,27 +791,33 @@ func (o *Organizer) tickPendingFriendRequest() bool {
 }
 
 // requestCash xin cấp bạc, có tiết chế để một lỗi không biến thành vòng lặp.
-func (o *Organizer) requestCash(target uint64, now time.Time) {
-	if !o.config.EnableOrganizationCashGrant || o.cash == nil {
-		return
+func (o *Organizer) requestCash(target uint64, now time.Time) error {
+	if o.cash == nil {
+		return nil
 	}
 	if !o.lastCashRequest.IsZero() && now.Sub(o.lastCashRequest) < o.config.OrganizationCashInterval {
-		return
+		return nil
 	}
 	requestID, err := o.cash.RequestCash(o.role, target, now)
 	if err != nil {
 		o.log.Error("ORG_CASH_REQUEST_FAIL", "target", target, "error", err)
-		return
+		return err
 	}
 	o.lastCashRequest = now
 	o.cashRequestID = requestID
 	o.log.Event("ORG_CASH_REQUESTED", "target", target, "request", requestID,
 		"current", o.character.State().Cash)
+	return nil
 }
 
 // OnMapChanged chuyển tiếp việc đổi map cho phần đi lại.
 func (o *Organizer) OnMapChanged(now time.Time) {
-	if o == nil || o.traveler == nil {
+	if o == nil {
+		return
+	}
+	o.pendingPlan = nil
+	o.holding = false
+	if o.traveler == nil {
 		return
 	}
 	o.traveler.OnMapChanged(now)
@@ -484,25 +825,28 @@ func (o *Organizer) OnMapChanged(now time.Time) {
 
 // snapshot gom trạng thái hiện tại của phiên để gửi cho coordinator.
 func (o *Organizer) snapshot() organization.Snapshot {
+	o.refreshMembershipFromViews()
 	character := o.character.State()
 	snapshot := organization.Snapshot{
-		Generation:    o.generation,
-		SelfNpcID:     o.world.SelfID(),
-		MapTemplateID: o.world.MapTemplateID(),
-		SubWorldID:    o.world.MapIndex(),
-		Level:         character.Level,
-		Camp:          gsscript.Camp(character.Camp),
-		Cash:          character.Cash,
-		HasCash:       character.HasCash,
-		TeamID:        o.team.TeamID(),
-		TeamLeaderID:  gsscript.PlayerID(o.team.LeaderID()),
-		TeamMembers:   o.team.MemberNames(),
-		TeamKnown:     o.team.SnapshotKnown(),
-		Kin:           o.kinState,
-		KinRoster:     o.kinRoster,
-		TongBase:      o.tongBase,
-		TongKins:      o.tongKins,
-		MoverBusy:     o.mover.Busy(),
+		Generation:        o.generation,
+		SelfNpcID:         o.world.SelfID(),
+		MapTemplateID:     o.world.MapTemplateID(),
+		SubWorldID:        o.world.MapIndex(),
+		Level:             character.Level,
+		Camp:              gsscript.Camp(character.Camp),
+		Cash:              character.Cash,
+		HasCash:           character.HasCash,
+		TeamID:            o.team.TeamID(),
+		TeamLeaderID:      gsscript.PlayerID(o.team.LeaderID()),
+		TeamMembers:       o.team.MemberNames(),
+		TeamKnown:         o.team.SnapshotKnown(),
+		Kin:               o.kinState,
+		KinRoster:         o.kinRoster,
+		KinRosterRevision: o.kinRosterRevision,
+		TongBase:          o.tongBase,
+		TongBaseRevision:  o.tongBaseRevision,
+		TongKins:          o.tongKins,
+		MoverBusy:         o.mover.Busy(),
 	}
 	if self, known := o.world.Self(); known {
 		snapshot.PlayerID = gsscript.PlayerID(self.PlayerID)
@@ -511,6 +855,33 @@ func (o *Organizer) snapshot() organization.Snapshot {
 		snapshot.HasPosition = true
 	}
 	return snapshot
+}
+
+func (o *Organizer) refreshMembershipFromViews() {
+	if o == nil || !o.registered {
+		return
+	}
+	state := o.kinState
+	if o.kinRoster != nil && o.world != nil {
+		if self, known := o.world.Self(); known && self.PlayerID != 0 {
+			if member, found := o.kinRoster.FindPlayer(gsscript.PlayerID(self.PlayerID)); found {
+				state.KinID = o.kinRoster.KinID
+				state.MemberID = member.MemberID
+				state.Figure = member.Figure
+			}
+		}
+	}
+	if o.tongBase != nil && state.KinID != 0 &&
+		o.tongBase.MasterKinID == state.KinID && o.tongBase.TongID != 0 {
+		state.TongID = o.tongBase.TongID
+	}
+	if state == o.kinState {
+		return
+	}
+	o.kinState = state
+	o.hasKinState = true
+	o.stateRevision++
+	o.coordinator.ObserveKinState(o.role, o.generation, state)
 }
 
 // drainEvents ghi các sự kiện coordinator sinh ra vào log của phiên này.

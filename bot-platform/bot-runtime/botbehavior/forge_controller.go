@@ -24,10 +24,6 @@ const (
 type ForgeControllerConfig struct {
 	Role string
 
-	EnableForge           bool
-	EnableCrystalExchange bool
-	EnableEnhanceTransfer bool
-
 	ActionTimeout time.Duration
 	RetryDelay    time.Duration
 }
@@ -169,9 +165,6 @@ func (c *ForgeController) QueueCrystalExchange(request CrystalExchangeRequest) e
 	if c.state != forgeIdle || c.pendingExchange != nil || c.exchangeFlight != nil {
 		return errors.New("forge controller is already active")
 	}
-	if !c.config.EnableCrystalExchange {
-		return errors.New("crystal exchange is disabled")
-	}
 	if request.Batches < 1 || request.Batches > maxCrystalExchangeBatches {
 		return fmt.Errorf("crystal exchange batches must be in 1..%d", maxCrystalExchangeBatches)
 	}
@@ -239,7 +232,7 @@ func (c *ForgeController) Tick(now time.Time) {
 			c.tickExchange(now)
 			return
 		}
-		if (c.config.EnableForge || c.config.EnableEnhanceTransfer) && c.startReplacement(now) {
+		if c.startReplacement(now) {
 			c.tickActive(now)
 			return
 		}
@@ -247,7 +240,7 @@ func (c *ForgeController) Tick(now time.Time) {
 			c.tickActive(now)
 			return
 		}
-		if c.config.EnableCrystalExchange && c.operations != nil && !now.Before(c.exchangeRetryAt) {
+		if c.operations != nil && !now.Before(c.exchangeRetryAt) {
 			if request, ok := PlanNextCrystalExchange(c.inventory.Snapshot()); ok {
 				c.pendingExchange = &request
 				c.pendingOrigin = "enhance_matrix"
@@ -264,17 +257,17 @@ func (c *ForgeController) CanStart(now time.Time) bool {
 		return c != nil && c.Active()
 	}
 	state := c.character.State()
-	if state.HasLevel && (c.config.EnableForge || c.config.EnableEnhanceTransfer) {
+	if state.HasLevel {
 		if _, _, _, ok := c.findReplacement(now, state); ok {
 			return true
 		}
 	}
-	if c.config.EnableForge && !now.Before(c.enhanceRetryAt) {
+	if !now.Before(c.enhanceRetryAt) {
 		if _, ok := planNextEquipmentEnhance(c.inventory.Snapshot()); ok {
 			return true
 		}
 	}
-	if c.config.EnableCrystalExchange && c.operations != nil && !now.Before(c.exchangeRetryAt) {
+	if c.operations != nil && !now.Before(c.exchangeRetryAt) {
 		_, ok := PlanNextCrystalExchange(c.inventory.Snapshot())
 		return ok
 	}
@@ -447,20 +440,12 @@ func (c *ForgeController) startReplacement(now time.Time) bool {
 			c.skip(newItem.ID, now, "enhance_transfer_level_unsupported")
 			return false
 		}
-		if oldItem.Enhance < gsenhance.MaxEnhanceTarget {
-			if !c.config.EnableForge {
-				return false
-			}
-		} else if !c.config.EnableEnhanceTransfer {
-			c.skip(newItem.ID, now, "enhance_transfer_disabled")
-			return false
-		}
+		// Both matrix enhancement and direct transfer are always registered;
+		// availability is decided by the live inventory/receipt path below.
 		if c.operations == nil {
 			c.skip(newItem.ID, now, "forge_admin_unavailable")
 			return false
 		}
-	} else if !c.config.EnableForge {
-		return false
 	}
 	if !c.arbiter.Acquire(forgeOwner, now) {
 		return false

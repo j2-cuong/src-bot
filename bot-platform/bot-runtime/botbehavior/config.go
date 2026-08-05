@@ -20,8 +20,6 @@ import (
 // Config gom mọi tham số điều chỉnh hành vi. Tất cả đều sửa được ở một chỗ,
 // không rải hằng số trong thân hàm, để siết tải về gần 0 mà không phải sửa code.
 type Config struct {
-	// EnableTeam bật tính năng tự động chấp nhận tổ đội.
-	EnableTeam bool
 	// TeamWhitelist giới hạn chỉ nhận lời mời từ những tên này. Rỗng nghĩa là
 	// nhận của tất cả.
 	TeamWhitelist []string
@@ -30,8 +28,6 @@ type Config struct {
 	TeamReplyDelayMin time.Duration
 	TeamReplyDelayMax time.Duration
 
-	// EnableMovement bật tính năng đi lại.
-	EnableMovement bool
 	// IdleMin/IdleMax là thời gian nghỉ ngẫu nhiên giữa hai hành trình khi đi
 	// lang thang.
 	IdleMin time.Duration
@@ -48,13 +44,12 @@ type Config struct {
 	// ArriveRadius là bán kính MPS coi như đã tới nơi.
 	ArriveRadius float64
 
-	// EnableSpread bật việc tản ra khỏi điểm hồi sinh ngay sau khi vào game.
+	// SpreadSpacing điều khiển việc tản ra khỏi điểm hồi sinh ngay sau khi vào game.
 	//
 	// Mọi nhân vật mới đều xuất hiện ở đúng một toạ độ (playerevent.lua:172 gọi
 	// me.NewWorld(24, 1767, 3540)), nên gọi 20 bot lên là 20 nhân vật chồng khít
 	// lên nhau. Không có bước này thì chúng đứng nguyên như vậy cho tới lần đi
 	// lang thang đầu tiên, mà lần đó còn phải chờ hết IdleMin.
-	EnableSpread bool
 	// SpreadSpacing là khoảng cách MPS giữa hai bot cạnh nhau trong đội hình tản.
 	SpreadSpacing float64
 	// SpreadSlot là chỗ của bot này trong đội hình, lấy từ STT của nhân vật trong
@@ -77,13 +72,9 @@ type Config struct {
 	// riêng vì khoảng sân trước một NPC hẹp hơn hẳn khoảng tản lúc mới hồi sinh.
 	HangoutSpacing float64
 
-	// EnableMount bật việc lên ngựa khi di chuyển.
-	EnableMount bool
 	// MountWait là thời gian chờ server xác nhận lên ngựa trước khi xuất phát.
 	MountWait time.Duration
 
-	// EnableFollowLeader bật chế độ bám theo đội trưởng khi đang trong đội.
-	EnableFollowLeader bool
 	// FollowDistance là khoảng cách MPS bot cố giữ phía sau đội trưởng.
 	FollowDistance float64
 	// FollowSpacing là độ lệch ngang tối đa giữa các thành viên, để nhiều bot
@@ -119,9 +110,6 @@ type Config struct {
 	// mạnh hơn: nhìn thấy đội trưởng trong World là cấm dùng phù ở mọi khoảng cách.
 	FollowRecallMinGap float64
 
-	// EnableTeleportItem cho phép dùng Càn Khôn Phù khi đội trưởng ở SubWorld khác.
-	// Cùng SubWorld luôn chạy bộ, không tiêu vật phẩm.
-	EnableTeleportItem bool
 	// TeleportCooldown là nhịp tối thiểu giữa hai lần dùng phù THÀNH CÔNG. Chỉ
 	// để tránh dùng dồn dập, không phải hàng rào của server.
 	TeleportCooldown time.Duration
@@ -140,26 +128,6 @@ type Config struct {
 	// server sắp chuyển nó đi.
 	TeleportTimeout time.Duration
 
-	// EnableOnboard bật phần khởi tạo nhân vật: gắn túi mở rộng, gia nhập môn
-	// phái, chốt hệ phái, mở Túi Tân Thủ nhận đồ hỗ trợ, đổi ngựa ở Dây Cương
-	// Thần Bí rồi mặc tất cả lên người.
-	//
-	// Điều kiện chạy đọc từ SERVER: nhân vật CHƯA CÓ MÔN PHÁI thì chạy, vì đó
-	// đúng là nhân vật vừa tạo và chưa nhập môn. Xem NewOnboarder và
-	// OnboardExistingRole.
-	EnableOnboard bool
-	// OnboardExistingRole cho phép chạy phần khởi tạo cả với nhân vật ĐÃ CÓ MÔN
-	// PHÁI từ trước.
-	//
-	// Mặc định tắt. Nhân vật đã có phái nghĩa là chuỗi khởi tạo đã chạy xong ở
-	// một phiên trước, và mọi bước còn lại đều bị server chặn sẵn (task 3022 cho
-	// bộ đồ, hệ phái khoá tới cấp 60) — chạy lại chỉ tốn gói tin.
-	//
-	// Bật khi cần chữa một nhân vật nhập môn xong nhưng chưa kịp nhận đồ. Vẫn an
-	// toàn ở mức chấp nhận được vì mọi bước tự kiểm bằng gói server chứ không suy
-	// từ cấu hình: đã có phái thì bỏ qua bước nhập môn, đã chốt hệ thì bỏ qua
-	// bước cộng điểm, và số lần cộng điểm bị chặn cứng.
-	OnboardExistingRole bool
 	// OnboardFaction là môn phái muốn gia nhập (1..12), 0 nghĩa là không cấu
 	// hình và bỏ qua toàn bộ phần này. Giá trị lấy từ bảng tạo nhân vật.
 	OnboardFaction byte
@@ -182,21 +150,11 @@ type Config struct {
 	// OnboardBagRetries là số lần mở lại Túi Tân Thủ khi hộp thoại không tới.
 	// Chỉ áp dụng cho thao tác mở túi; bấm chọn thì không bao giờ thử lại.
 	OnboardBagRetries int
-	// OnboardHorse bật bước dùng Dây Cương Thần Bí để đổi lấy một con ngựa.
-	//
-	// Bước này là PHỤ: không có dây cương trong túi, hoặc hộp thoại không tới,
-	// thì bot ghi log rồi đi thẳng tới bước mặc đồ. Mất một con ngựa không đáng
-	// để bỏ dở cả bộ trang bị.
-	OnboardHorse bool
 	// OnboardHorseName là tên con ngựa muốn chọn trong hộp thoại dây cương, ví
 	// dụ "Hãn Huyết Bảo Mã". Để trống thì bot lấy dòng đầu tiên không phải dòng
 	// huỷ — bốn con trong danh sách chỉ khác nhau ở tạo hình.
 	OnboardHorseName string
 
-	// EnableAutoEquip cho phép planner cân nhắc mặc trang bị tốt nhất mà cấp hiện
-	// tại sử dụng được. Cờ này không tự mặc: task vẫn chờ login-end, snapshot túi
-	// đồ, thứ tự ưu tiên và khu an toàn như các workflow vật phẩm khác.
-	EnableAutoEquip bool
 	// AutoEquipInterval là chu kỳ rà lại túi đồ. Không cần dày: túi chỉ đổi khi
 	// nhặt được đồ, mà việc rà không sinh gói tin nào.
 	AutoEquipInterval time.Duration
@@ -206,14 +164,6 @@ type Config struct {
 	// AutoEquipTimeout là thời gian chờ server trả kết quả một lệnh mặc.
 	AutoEquipTimeout time.Duration
 
-	// EnableOrganization bật phần tự lập tộc và bang hội.
-	//
-	// Mặc định TẮT. Nó gửi những lệnh KHÔNG quay lại được (tạo tộc, tạo bang,
-	// bổ nhiệm chức vụ) và tiêu tiền thật của nhân vật, nên phải là một quyết
-	// định có ý thức chứ không phải hành vi mặc định.
-	EnableOrganization bool
-	// EnableOrganizationCashGrant cho phép xin GameServer cấp bạc để lập tộc/bang.
-	EnableOrganizationCashGrant bool
 	// OrganizationCashInterval là giãn cách tối thiểu giữa hai lần xin bạc.
 	OrganizationCashInterval time.Duration
 	// OrganizationMapID / OrganizationMapName là map tập kết: Dương Châu Phủ.
@@ -233,10 +183,6 @@ type Config struct {
 	// chuyến đi: hộp thoại Xa Phu hiện ra, hoặc server đổi map.
 	OrganizationTravelStepTimeout time.Duration
 
-	// EnableItemGrant cho phép xin GameServer cấp Càn Khôn Phù khi túi hết.
-	// Yêu cầu đi qua file trong bot-control, không qua giao thức game, nên
-	// người chơi thật không kích hoạt được.
-	EnableItemGrant bool
 	// GrantCount là số phù xin mỗi lần.
 	GrantCount int
 	// GrantCooldown là khoảng cách tối thiểu giữa hai lần xin, để một lỗi ở
@@ -246,23 +192,11 @@ type Config struct {
 	// phép xin lại.
 	GrantWait time.Duration
 
-	// Các công tắc nghiệp vụ vật phẩm là capability gates, không phải trigger.
-	// Planner dùng snapshot chung (nhân vật, túi, PT, Tộc/Bang và map), thứ tự ưu
-	// tiên và readiness riêng của từng task để quyết định có chạy hay không.
-	EnableCraft              bool
-	EnableShellCraft         bool
-	EnableShellTrade         bool
-	EnableDailyPartyResource bool
-	EnableForge              bool
-	EnableRepair             bool
-	EnableCrystalExchange    bool
-	EnableEnhanceTransfer    bool
 	// CraftCount là số trang bị thuộc đúng dòng 4% màu cam của F8 cần chế được trong một phiên.
 	CraftCount int
-	// ShellCraftRecipeID chọn một trong năm công thức Hồn Thạch đã xác minh
-	// (1557..1561); ShellCraftCount là số Sò chế trong một phiên.
-	ShellCraftRecipeID uint16
-	ShellCraftCount    int
+	// ShellCraftCount là số Sò chế trong một phiên. Công thức được chọn từ
+	// catalog và recipe/life-skill state thật của nhân vật.
+	ShellCraftCount int
 	// ItemWorkflowInterval is the delay between two complete login-state
 	// evaluations. Item workflows still finish an in-flight transaction after a
 	// map change, but a new transaction starts only in a safe city/village.
@@ -287,11 +221,9 @@ type Config struct {
 // DefaultConfig trả về cấu hình mặc định, cố tình dè dặt về tải.
 func DefaultConfig() Config {
 	return Config{
-		EnableTeam:        true,
 		TeamReplyDelayMin: 500 * time.Millisecond,
 		TeamReplyDelayMax: 2 * time.Second,
 
-		EnableMovement:         true,
 		IdleMin:                15 * time.Second,
 		IdleMax:                60 * time.Second,
 		LegTimeout:             25 * time.Second,
@@ -302,15 +234,12 @@ func DefaultConfig() Config {
 
 		// Cùng bậc với FollowSpacing: đủ để nhìn ra từng nhân vật riêng biệt mà
 		// vẫn là một cụm, không phải một đám rải khắp map.
-		EnableSpread:       true,
 		SpreadSpacing:      150,
 		SpreadReadyTimeout: 20 * time.Second,
 		HangoutSpacing:     60,
 
-		EnableMount: true,
-		MountWait:   time.Second,
+		MountWait: time.Second,
 
-		EnableFollowLeader:   true,
 		FollowDistance:       90,
 		FollowSpacing:        50,
 		FollowRecheck:        time.Second,
@@ -323,8 +252,7 @@ func DefaultConfig() Config {
 		// đội trưởng, và mọi chỗ trong bán kính này đều thừa gần để chạy bộ.
 		FollowRecallMinGap: 600,
 
-		EnableTeleportItem: true,
-		TeleportCooldown:   3 * time.Second,
+		TeleportCooldown: 3 * time.Second,
 		// Trượt thì chờ lâu, thành công thì đi tiếp gần như ngay: hai tình huống
 		// này khác hẳn nhau nên không dùng chung một con số.
 		TeleportRetryCooldown: 20 * time.Second,
@@ -332,26 +260,20 @@ func DefaultConfig() Config {
 		// 10 giây niệm của script khi ở trạng thái chiến đấu, cộng biên an toàn.
 		TeleportTimeout: 16 * time.Second,
 
-		// Khởi tạo nhân vật bật sẵn, nhưng vẫn cần hai điều kiện nữa mới chạy:
-		// bảng tài khoản phải ghi môn phái, và nhân vật phải chưa có phái.
-		EnableOnboard:       true,
 		OnboardReadyTimeout: 30 * time.Second,
 		OnboardStepTimeout:  15 * time.Second,
 		OnboardRetryDelay:   3 * time.Second,
 		OnboardEquipDelay:   400 * time.Millisecond,
 		OnboardGearSettle:   2 * time.Second,
 		OnboardBagRetries:   2,
-		OnboardHorse:        true,
 
-		EnableAutoEquip:   true,
 		AutoEquipInterval: 60 * time.Second,
 		AutoEquipDelay:    600 * time.Millisecond,
 		AutoEquipTimeout:  10 * time.Second,
 
-		EnableItemGrant: true,
-		GrantCount:      5,
-		GrantCooldown:   5 * time.Minute,
-		GrantWait:       30 * time.Second,
+		GrantCount:    5,
+		GrantCooldown: 5 * time.Minute,
+		GrantWait:     30 * time.Second,
 
 		AdminRequestCooldown: 5 * time.Second,
 		AdminRequestWait:     30 * time.Second,
@@ -362,9 +284,6 @@ func DefaultConfig() Config {
 		ItemWorkflowInterval: 3 * time.Hour,
 		LoginSnapshotSettle:  0,
 
-		// Tắt sẵn: xem chú thích ở EnableOrganization.
-		EnableOrganization:            false,
-		EnableOrganizationCashGrant:   true,
 		OrganizationCashInterval:      30 * time.Second,
 		OrganizationMapID:             26,
 		OrganizationMapName:           "Dương Châu Phủ",

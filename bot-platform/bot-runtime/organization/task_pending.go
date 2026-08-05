@@ -18,24 +18,14 @@ func (c *Coordinator) RoleTaskPending(role string, now time.Time) (bool, string)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.config.Enabled {
-		return false, ""
-	}
-
 	state := c.roleSnapshot(role)
 	if state == nil || !state.online {
 		return false, ""
 	}
+	c.finalizeReleasedRitualParties()
 	if state.pendingKinInvite != nil || state.pendingTongInvite != nil ||
 		state.pendingLeaveTeam || state.pendingTeamDismissID != 0 {
 		return true, "pending_reply"
-	}
-	if c.activeKinIntentFor(role) != nil || c.activeTongIntentFor(role) != nil {
-		return true, "founding_ritual"
-	}
-
-	if pending, reason := c.configuredTeamTaskPending(state, now); pending {
-		return true, reason
 	}
 	if pending, reason := c.kinTaskPending(state, now); pending {
 		return true, reason
@@ -43,24 +33,63 @@ func (c *Coordinator) RoleTaskPending(role string, now time.Time) (bool, string)
 	if pending, reason := c.tongTaskPending(state, now); pending {
 		return true, reason
 	}
-	if c.config.FriendshipEnabled {
-		roleKey := friendshipKey(role)
-		if team := c.configuredTeamFor(state); team != nil &&
-			c.friendshipTaskPending(team.spec.MemberNames, team.friendDone, roleKey, state, now) {
-			return true, "team_friendship"
+	// Non-leaders do not own a Kin/Tong FSM, but must still release the
+	// temporary founding party before normal team automation resumes.
+	if kin := c.activeKinIntentFor(role); kin != nil {
+		leader := c.roleSnapshot(kin.spec.LeaderName)
+		if kin.state == kinBlocked || leader != nil && leader.snapshot.Kin.KinID != 0 {
+			if state.snapshot.TeamID != 0 {
+				return true, "kin_release"
+			}
+		} else {
+			return true, "kin_founding_ritual"
 		}
-		if kin := c.kins[strings.ToLower(state.info.KinName)]; kin != nil &&
-			c.friendshipTaskPending(kin.spec.MemberNames, kin.friendDone, roleKey, state, now) {
-			return true, "kin_friendship"
+	}
+	if tong := c.activeTongIntentFor(role); tong != nil {
+		leader := c.roleSnapshot(tong.party[0])
+		if tong.state == tongBlocked || leader != nil && leader.snapshot.Kin.TongID != 0 {
+			if state.snapshot.TeamID != 0 {
+				return true, "tong_release"
+			}
+		} else {
+			return true, "tong_founding_ritual"
 		}
+	}
+	if pending, reason := c.configuredTeamTaskPending(state, now); pending {
+		return true, reason
+	}
+	roleKey := friendshipKey(role)
+	if team := c.configuredTeamFor(state); team != nil &&
+		c.friendshipTaskPending(team.spec.MemberNames, team.friendDone, roleKey, state, now) {
+		return true, "team_friendship"
+	}
+	if kin := c.kins[strings.ToLower(state.info.KinName)]; kin != nil &&
+		c.friendshipTaskPending(kin.spec.MemberNames, kin.friendDone, roleKey, state, now) {
+		return true, "kin_friendship"
 	}
 	return false, ""
 }
 
-func (c *Coordinator) configuredTeamTaskPending(state *roleState, now time.Time) (bool, string) {
-	if !c.config.TeamEnabled {
-		return false, ""
+func (c *Coordinator) RoleNeedsCash(role string) bool {
+	if c == nil {
+		return false
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.roleSnapshot(role)
+	if state == nil || !state.online {
+		return false
+	}
+	if kin := c.kinForLeader(role); kin != nil && kin.state == kinEnsureCash {
+		return true
+	}
+	if tong := c.tongForKey(role); tong != nil && tong.state == tongEnsureCash {
+		return true
+	}
+	return false
+}
+
+func (c *Coordinator) configuredTeamTaskPending(state *roleState, now time.Time) (bool, string) {
 	if c.config.RequireTeamSnapshot && !state.snapshot.TeamKnown {
 		if state.seenAt.IsZero() || now.Sub(state.seenAt) < c.config.SyncTimeout {
 			return true, "team_snapshot_pending"
@@ -134,22 +163,27 @@ func (c *Coordinator) configuredTeamTaskPending(state *roleState, now time.Time)
 
 func (c *Coordinator) kinTaskPending(state *roleState, now time.Time) (bool, string) {
 	kin := c.kins[strings.ToLower(state.info.KinName)]
-	if kin == nil || kin.state == kinDone || kin.state == kinBlocked ||
-		!strings.EqualFold(state.info.RoleName, kin.spec.LeaderName) {
+	if kin == nil || !strings.EqualFold(state.info.RoleName, kin.spec.LeaderName) {
 		return false, ""
 	}
 
 	snapshot := state.snapshot
 	if snapshot.Kin.KinID != 0 {
-		if c.kinPostCreateTaskPending(kin, state, now) {
+		if kin.state == kinDone {
+			return false, ""
+		}
+		if len(kin.party) != 0 && !c.ritualPartyReleased(kin.party) {
+			return true, "kin_release"
+		}
+		if kin.state < kinInviteMembers || kin.state == kinBlocked ||
+			c.kinPostCreateTaskPending(kin, state, now) {
 			return true, "kin_" + kin.state.String()
 		}
 		return false, ""
 	}
-	if !c.config.CreateEnabled {
+	if kin.state == kinDone || kin.state == kinBlocked {
 		return false, ""
 	}
-
 	switch kin.state {
 	case kinWaitSelf, kinWaitParty:
 		// The leader's own PlayerID and camp arrive during login. Keep this
@@ -166,7 +200,7 @@ func (c *Coordinator) kinTaskPending(state *roleState, now time.Time) (bool, str
 			return false, ""
 		}
 		return true, "kin_" + kin.state.String()
-	case kinBuildParty, kinTravel, kinEnsureCash, kinCreate, kinWaitSync:
+	case kinBuildParty, kinTravel, kinEnsureCash, kinCreate, kinWaitSync, kinCreateReconcile:
 		return true, "kin_" + kin.state.String()
 	default:
 		return false, ""
@@ -178,10 +212,10 @@ func (c *Coordinator) kinPostCreateTaskPending(kin *kinRuntime, leader *roleStat
 	roster := snapshot.KinRoster
 	if roster == nil || roster.KinID != snapshot.Kin.KinID ||
 		!strings.EqualFold(roster.Name, kin.spec.Name) {
-		return false
+		return true
 	}
 
-	if c.config.InviteEnabled && roster.Occupancy() < c.config.ServerKinCap {
+	if roster.Occupancy() < c.config.ServerKinCap {
 		for _, name := range kin.spec.MemberNames {
 			if strings.EqualFold(name, kin.spec.LeaderName) {
 				continue
@@ -196,24 +230,30 @@ func (c *Coordinator) kinPostCreateTaskPending(kin *kinRuntime, leader *roleStat
 		}
 	}
 
-	if c.config.PromotionEnabled {
-		for _, member := range roster.Members {
-			if member.Figure != gskin.FigureSigned {
-				continue
-			}
-			if asked := kin.asked[member.MemberID]; !asked.IsZero() &&
-				now.Sub(asked) < c.config.SyncTimeout {
-				return true
-			}
-			return kin.lastPromote.IsZero() || now.Sub(kin.lastPromote) >= c.config.PromoteInterval
+	for _, member := range roster.Members {
+		if member.Figure != gskin.FigureSigned {
+			continue
 		}
+		if asked := kin.asked[member.MemberID]; !asked.IsZero() &&
+			now.Sub(asked) < c.config.SyncTimeout {
+			return true
+		}
+		return kin.lastPromote.IsZero() || now.Sub(kin.lastPromote) >= c.config.PromoteInterval
 	}
 
-	if !c.config.OfficeEnabled || kin.spec.AssistantName == "" {
-		return false
+	postconditionsMet := len(c.missingKinMembers(kin, roster)) == 0 ||
+		roster.Occupancy() >= c.config.ServerKinCap
+	if kin.spec.AssistantName == "" {
+		return postconditionsMet
 	}
 	desired, inKin := roster.FindName(kin.spec.AssistantName)
-	if !inKin || desired.Figure != gskin.FigureRegular {
+	if !inKin {
+		return false
+	}
+	if desired.Figure == gskin.FigureAssistant {
+		return postconditionsMet
+	}
+	if desired.Figure != gskin.FigureRegular {
 		return false
 	}
 	if current, exists := roster.Assistant(); exists && current.MemberID != desired.MemberID &&
@@ -229,7 +269,7 @@ func (c *Coordinator) kinPostCreateTaskPending(kin *kinRuntime, leader *roleStat
 
 func (c *Coordinator) tongTaskPending(state *roleState, now time.Time) (bool, string) {
 	tong := c.tongs[strings.ToLower(state.info.TongName)]
-	if tong == nil || tong.state == tongDone || tong.state == tongBlocked {
+	if tong == nil {
 		return false, ""
 	}
 	masterKin := c.kins[strings.ToLower(tong.spec.MasterKin)]
@@ -240,22 +280,28 @@ func (c *Coordinator) tongTaskPending(state *roleState, now time.Time) (bool, st
 		return false, ""
 	}
 	if state.snapshot.Kin.TongID != 0 {
-		if c.tongPostCreateTaskPending(tong, state) {
+		if tong.state == tongDone {
+			return false, ""
+		}
+		if len(tong.party) != 0 && !c.ritualPartyReleased(tong.party) {
+			return true, "tong_release"
+		}
+		if tong.state < tongInviteKins || tong.state == tongBlocked ||
+			c.tongPostCreateTaskPending(tong, state) {
 			return true, fmt.Sprintf("tong_%s", tong.state.String())
 		}
 		return false, ""
 	}
-	if !c.config.CreateEnabled {
+	if tong.state == tongDone || tong.state == tongBlocked {
 		return false, ""
 	}
-
 	switch tong.state {
 	case tongWaitKins:
 		if party, ok := c.selectTongParty(tong, state); ok && len(party) == c.config.TongPartySize {
 			return true, fmt.Sprintf("tong_%s", tong.state.String())
 		}
 		return false, ""
-	case tongBuildParty, tongTravel, tongEnsureCash, tongCreate, tongWaitSync:
+	case tongBuildParty, tongTravel, tongEnsureCash, tongCreate, tongWaitSync, tongCreateReconcile:
 		return true, fmt.Sprintf("tong_%s", tong.state.String())
 	default:
 		return false, ""
@@ -267,10 +313,10 @@ func (c *Coordinator) tongPostCreateTaskPending(tong *tongRuntime, master *roleS
 	kins := snapshot.TongKins
 	if kins == nil || snapshot.TongBase != nil &&
 		!strings.EqualFold(snapshot.TongBase.Name, tong.spec.Name) {
-		return false
+		return true
 	}
 
-	if c.config.InviteEnabled && kins.Count() < c.config.TongKinCap {
+	if kins.Count() < c.config.TongKinCap {
 		for _, kinName := range tong.spec.KinNames {
 			if _, joined := kins.FindName(kinName); joined {
 				continue
@@ -288,9 +334,6 @@ func (c *Coordinator) tongPostCreateTaskPending(tong *tongRuntime, master *roleS
 		}
 	}
 
-	if !c.config.OfficeEnabled {
-		return false
-	}
 	masterKin, joined := kins.FindName(tong.spec.MasterKin)
 	if !joined || masterKin.TongFigure != gstong.FigureMaster {
 		return false
@@ -301,11 +344,19 @@ func (c *Coordinator) tongPostCreateTaskPending(tong *tongRuntime, master *roleS
 			return false
 		}
 	}
+	postconditionsMet := allConfiguredKinsJoined(tong, kins) ||
+		kins.Count() >= c.config.TongKinCap
 	if tong.spec.ViceKin == "" {
-		return false
+		return postconditionsMet
 	}
 	vice, joined := kins.FindName(tong.spec.ViceKin)
-	if !joined || vice.TongFigure != gstong.FigureElder {
+	if !joined {
+		return false
+	}
+	if vice.TongFigure == gstong.FigureViceMaster {
+		return postconditionsMet
+	}
+	if vice.TongFigure != gstong.FigureElder {
 		return false
 	}
 	for _, entry := range kins.Kins {
@@ -315,7 +366,22 @@ func (c *Coordinator) tongPostCreateTaskPending(tong *tongRuntime, master *roleS
 		}
 	}
 	_, hasCaptain := vice.Captain()
-	return hasCaptain
+	if !hasCaptain {
+		return false
+	}
+	return true
+}
+
+func allConfiguredKinsJoined(tong *tongRuntime, kins *gstong.AllKinInfo) bool {
+	if tong == nil || kins == nil {
+		return false
+	}
+	for _, name := range tong.spec.KinNames {
+		if _, joined := kins.FindName(name); !joined {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Coordinator) friendshipTaskPending(members []string, done map[string]bool, roleKey string,

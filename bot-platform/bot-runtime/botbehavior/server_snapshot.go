@@ -1,0 +1,1218 @@
+package botbehavior
+
+import (
+	"reflect"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/adminqueue"
+	"kiemthe/bot-platform/bot-runtime/gsenhance"
+	"kiemthe/bot-platform/bot-runtime/gsequip"
+	"kiemthe/bot-platform/bot-runtime/gsitem"
+	"kiemthe/bot-platform/bot-runtime/gsworld"
+)
+
+// SnapshotMeta describes the freshness of one independently observed group.
+type SnapshotMeta struct {
+	Known      bool
+	Revision   uint64
+	UpdatedAt  time.Time
+	Generation uint64
+}
+
+// ServerSnapshot is the read-only, server-derived input shared by task planners.
+type ServerSnapshot struct {
+	CapturedAt   time.Time
+	Generation   uint64
+	Character    CharacterSnapshot
+	Equipment    EquipmentSnapshot
+	Inventory    InventorySnapshot
+	Resources    ResourcesSnapshot
+	Crafting     CraftingSnapshot
+	Organization OrganizationSnapshot
+	Event        EventSnapshot
+}
+
+type CharacterLifeState string
+
+const (
+	CharacterLifeUnknown  CharacterLifeState = "UNKNOWN"
+	CharacterLifeAlive    CharacterLifeState = "ALIVE"
+	CharacterLifeDead     CharacterLifeState = "DEAD"
+	CharacterLifeReviving CharacterLifeState = "REVIVING"
+)
+
+type CharacterSnapshot struct {
+	Meta SnapshotMeta
+
+	LoginCompleted   bool
+	RoleName         string
+	RoleID           uint32
+	RoleIDKnown      bool
+	PlayerIndex      uint32
+	PlayerIndexKnown bool
+	NpcID            uint32
+
+	Level         uint8
+	LevelKnown    bool
+	Faction       uint8
+	Route         uint8
+	Sex           uint8
+	Camp          uint8
+	IdentityKnown bool
+
+	MapID         int32
+	SubWorldID    int32
+	RegionID      int32
+	MapName       string
+	Position      gsworld.Position
+	PositionKnown bool
+	SafeZone      bool
+	SafeZoneKnown bool
+
+	LifeState      CharacterLifeState
+	LifeStateKnown bool
+	Moving         bool
+	MovingKnown    bool
+	Mounted        bool
+	MountedKnown   bool
+}
+
+type EquipmentItemSnapshot struct {
+	Item             gsitem.Item
+	Slot             uint8
+	SlotName         string
+	RequiredLevel    uint8
+	RequirementKnown bool
+	Damaged          bool
+	Broken           bool
+}
+
+type EquipmentUpgradeSnapshot struct {
+	Slot                   uint8
+	CurrentItemID          uint32
+	CandidateItemID        uint32
+	CandidateRequiredLevel uint8
+	TransferRequired       bool
+	TransferAvailable      bool
+}
+
+type EquipmentSnapshot struct {
+	Meta SnapshotMeta
+
+	Worn               []EquipmentItemSnapshot
+	FieldsKnown        bool
+	DamagedCount       int
+	MinEnhance         uint8
+	MaxEnhance         uint8
+	RequiredLevel      uint8
+	Upgrades           []EquipmentUpgradeSnapshot
+	CanReplace         bool
+	CanTransferEnhance bool
+}
+
+type CrystalInventorySnapshot struct {
+	Bound   [gsenhance.MaxCrystalLevel + 1]uint64
+	Unbound [gsenhance.MaxCrystalLevel + 1]uint64
+}
+
+type InventorySnapshot struct {
+	Meta SnapshotMeta
+
+	Items             []gsitem.Item
+	BagEquipment      []gsitem.Item
+	HorseItems        []gsitem.Item
+	Reins             []gsitem.Item
+	CapacityKnown     bool
+	CapacitySlots     int
+	OccupiedSlots     int
+	EmptySlots        int
+	CraftFieldsKnown  bool
+	Crystals          CrystalInventorySnapshot
+	BoundSoulStones   int
+	UnboundSoulStones int
+	BoundShells       int
+	UnboundShells     int
+}
+
+type ResourcesSnapshot struct {
+	Meta SnapshotMeta
+
+	GatherPoint         uint32
+	GatherPointKnown    bool
+	GatherPointMax      uint32
+	GatherPointMaxKnown bool
+	MakePoint           uint32
+	MakePointKnown      bool
+	MakePointMax        uint32
+	MakePointMaxKnown   bool
+	Cash                uint32
+	SaveMoney           uint32
+	CashKnown           bool
+
+	CanRequestCash             bool
+	CanRequestOrganizationCash bool
+	CanRequestCraftCash        bool
+
+	PeriodKey            string
+	DailyGrantAmount     uint32
+	DailyGrantDone       bool
+	DailyGrantCanRequest bool
+	DailyGrantCanReceive bool
+	DailyGrantTeamReady  bool
+	ProjectedGatherPoint uint64
+	ProjectedMakePoint   uint64
+}
+
+type LifeSkillSnapshot struct {
+	SkillID int
+	Level   int
+}
+
+type EnhancementMatrixRowSnapshot struct {
+	Class         gsenhance.EquipmentClass
+	Target        uint8
+	Crystals      []gsenhance.CrystalStack
+	MaterialValue uint64
+	RequiredValue uint64
+	Percent       uint32
+}
+
+type EnhancementPlanSnapshot struct {
+	EquipmentID   uint32
+	FromEnhance   uint8
+	TargetEnhance uint8
+	CrystalIDs    []uint32
+	CrystalLevels []uint8
+	Probability   uint8
+}
+
+type CraftingSnapshot struct {
+	Meta SnapshotMeta
+
+	RecipeStateKnown               bool
+	LifeSkills                     []LifeSkillSnapshot
+	LearnedRecipes                 []uint16
+	MissingRecipes                 []uint16
+	CatalogRecipeCount             int
+	WearableEquipmentLevel         uint8
+	CurrentLevelMissingSlots       []uint8
+	PreparedFutureEquipment        []gsitem.Item
+	WearableBagEquipment           []gsitem.Item
+	EnhancementMatrixKnown         bool
+	EnhancementMatrix              []EnhancementMatrixRowSnapshot
+	CrystalUpgradeAvailable        bool
+	CrystalDowngradeAvailable      bool
+	SelectedEquipmentRecipe        *CraftRecipe
+	SelectedRecipeLearned          bool
+	SelectedRecipeReady            bool
+	SelectedRecipeBlockReason      string
+	SelectedShellRecipe            *CraftRecipe
+	SelectedShellRecipeLearned     bool
+	SelectedShellRecipeReady       bool
+	SelectedShellRecipeBlockReason string
+	ReservedGatherPoint            uint32
+	ReservedMakePoint              uint32
+	RemainingGatherPoint           uint32
+	RemainingMakePoint             uint32
+	NextEnhancement                *EnhancementPlanSnapshot
+	NextCrystalExchange            *CrystalExchangeRequest
+}
+
+type TeamMemberSnapshot struct {
+	PlayerID      uint32
+	Name          string
+	Level         uint8
+	Online        bool
+	MapID         uint32
+	Position      gsworld.Position
+	PositionKnown bool
+}
+
+type TeamSnapshot struct {
+	Meta SnapshotMeta
+
+	TeamID       uint32
+	InTeam       bool
+	LeaderID     uint32
+	Members      []TeamMemberSnapshot
+	Purpose      TeamPurpose
+	PurposeKnown bool
+}
+
+type KinMemberSnapshot struct {
+	MemberID uint32
+	PlayerID uint32
+	Name     string
+	Level    uint8
+	Online   bool
+	Office   string
+}
+
+type KinSnapshot struct {
+	Meta       SnapshotMeta
+	RosterMeta SnapshotMeta
+
+	HasKin   bool
+	KinID    uint32
+	Name     string
+	MemberID uint32
+	Office   string
+	Members  []KinMemberSnapshot
+}
+
+type TongKinSnapshot struct {
+	KinID       uint32
+	Name        string
+	Office      string
+	MemberCount int
+	Members     []KinMemberSnapshot
+}
+
+type TongSnapshot struct {
+	Meta       SnapshotMeta
+	RosterMeta SnapshotMeta
+
+	HasTong bool
+	TongID  uint32
+	Name    string
+	Office  string
+	Kins    []TongKinSnapshot
+}
+
+type FriendSnapshot struct {
+	PlayerID    uint32
+	PlayerIndex uint32
+	Name        string
+	Online      bool
+}
+
+type FriendListSnapshot struct {
+	Meta    SnapshotMeta
+	Friends []FriendSnapshot
+}
+
+type OrganizationSnapshot struct {
+	Meta SnapshotMeta
+
+	Team    TeamSnapshot
+	Kin     KinSnapshot
+	Tong    TongSnapshot
+	Friends FriendListSnapshot
+}
+
+type EventWindowSnapshot struct {
+	ID          string
+	Active      bool
+	StartsAt    time.Time
+	EndsAt      time.Time
+	TeamPurpose TeamPurpose
+}
+
+type EventSnapshot struct {
+	Meta SnapshotMeta
+
+	ServerTime      time.Time
+	ServerTimeKnown bool
+	PeriodKey       string
+	PeriodKeyKnown  bool
+	Active          bool
+	Window          EventWindowSnapshot
+	WindowKnown     bool
+	TeamPurpose     TeamPurpose
+	PurposeKnown    bool
+}
+
+type snapshotObservation struct {
+	known      bool
+	generation uint64
+	revision   uint64
+	updatedAt  time.Time
+	value      any
+}
+
+// ServerSnapshotBuilder preserves revisions across captures without mixing
+// task runtime state into the server snapshot.
+type ServerSnapshotBuilder struct {
+	mu           sync.Mutex
+	observations map[string]snapshotObservation
+}
+
+func NewServerSnapshotBuilder() *ServerSnapshotBuilder {
+	return &ServerSnapshotBuilder{observations: make(map[string]snapshotObservation)}
+}
+
+func (builder *ServerSnapshotBuilder) Capture(bot *Bot, now time.Time, generation uint64) ServerSnapshot {
+	if builder == nil {
+		builder = NewServerSnapshotBuilder()
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	builder.mu.Lock()
+	defer builder.mu.Unlock()
+
+	snapshot := ServerSnapshot{CapturedAt: now, Generation: generation}
+	loginReady := bot != nil && bot.loginReady
+	snapshotSettled := loginReady && bot.snapshotLogged
+	items := []gsitem.Item(nil)
+	if bot != nil && bot.inventory != nil {
+		items = bot.inventory.Snapshot()
+	}
+
+	snapshot.Character = buildCharacterSnapshot(bot, loginReady)
+	snapshot.Character.Meta = builder.observe("character", snapshot.Character.Meta.Known,
+		generation, withoutCharacterMeta(snapshot.Character), now)
+
+	snapshot.Inventory = buildInventorySnapshot(items, snapshotSettled)
+	snapshot.Inventory.Meta = builder.observe("inventory", snapshot.Inventory.Meta.Known,
+		generation, withoutInventoryMeta(snapshot.Inventory), now)
+
+	snapshot.Equipment = buildEquipmentSnapshot(bot, items, snapshotSettled)
+	snapshot.Equipment.Meta = builder.observe("equipment", snapshot.Equipment.Meta.Known,
+		generation, withoutEquipmentMeta(snapshot.Equipment), now)
+
+	snapshot.Resources = buildResourcesSnapshot(bot, now, loginReady)
+	snapshot.Resources.Meta = builder.observe("resources", snapshot.Resources.Meta.Known,
+		generation, withoutResourcesMeta(snapshot.Resources), now)
+
+	snapshot.Crafting = buildCraftingSnapshot(bot, items, snapshotSettled)
+	snapshot.Crafting.Meta = builder.observe("crafting", snapshot.Crafting.Meta.Known,
+		generation, withoutCraftingMeta(snapshot.Crafting), now)
+
+	snapshot.Organization = buildOrganizationSnapshot(bot)
+	snapshot.Organization.Team.Meta = builder.observe("organization.team",
+		snapshot.Organization.Team.Meta.Known, generation,
+		withoutTeamMeta(snapshot.Organization.Team), now)
+	snapshot.Organization.Kin.RosterMeta = builder.observe("organization.kin.roster",
+		snapshot.Organization.Kin.RosterMeta.Known, generation,
+		withoutKinMeta(snapshot.Organization.Kin), now)
+	snapshot.Organization.Kin.Meta = builder.observe("organization.kin",
+		snapshot.Organization.Kin.Meta.Known, generation,
+		withoutKinAllMeta(snapshot.Organization.Kin), now)
+	snapshot.Organization.Tong.RosterMeta = builder.observe("organization.tong.roster",
+		snapshot.Organization.Tong.RosterMeta.Known, generation,
+		withoutTongMeta(snapshot.Organization.Tong), now)
+	snapshot.Organization.Tong.Meta = builder.observe("organization.tong",
+		snapshot.Organization.Tong.Meta.Known, generation,
+		withoutTongAllMeta(snapshot.Organization.Tong), now)
+	snapshot.Organization.Friends.Meta = builder.observe("organization.friends",
+		snapshot.Organization.Friends.Meta.Known, generation,
+		snapshot.Organization.Friends.Friends, now)
+	snapshot.Organization.Meta = builder.observe("organization",
+		snapshot.Organization.Meta.Known, generation,
+		withoutOrganizationMeta(snapshot.Organization), now)
+
+	// No current protocol source provides server time or event windows. Keep the
+	// group unknown so conflict-sensitive tasks wait instead of treating silence
+	// as proof that no priority event is active.
+	snapshot.Event = EventSnapshot{}
+	snapshot.Event.Meta = builder.observe("event", false, generation,
+		withoutEventMeta(snapshot.Event), now)
+	return snapshot
+}
+
+func (builder *ServerSnapshotBuilder) observe(key string, known bool, generation uint64,
+	value any, now time.Time) SnapshotMeta {
+	if builder.observations == nil {
+		builder.observations = make(map[string]snapshotObservation)
+	}
+	previous, exists := builder.observations[key]
+	changed := !exists || previous.generation != generation || previous.known != known ||
+		!reflect.DeepEqual(previous.value, value)
+	if !changed {
+		return SnapshotMeta{Known: known, Revision: previous.revision,
+			UpdatedAt: previous.updatedAt, Generation: generation}
+	}
+	revision := previous.revision + 1
+	if !exists || previous.generation != generation {
+		revision = 1
+	}
+	builder.observations[key] = snapshotObservation{
+		known: known, generation: generation, revision: revision, updatedAt: now, value: value,
+	}
+	return SnapshotMeta{Known: known, Revision: revision, UpdatedAt: now, Generation: generation}
+}
+
+func buildCharacterSnapshot(bot *Bot, loginReady bool) CharacterSnapshot {
+	snapshot := CharacterSnapshot{
+		Meta:           SnapshotMeta{Known: false},
+		LoginCompleted: loginReady,
+		LifeState:      CharacterLifeUnknown,
+	}
+	if bot == nil {
+		return snapshot
+	}
+	snapshot.RoleName = bot.role
+	if bot.character != nil {
+		state := bot.character.State()
+		snapshot.NpcID = state.NpcID
+		snapshot.Level = state.Level
+		snapshot.LevelKnown = state.HasLevel
+		snapshot.Faction = state.Faction
+		snapshot.Route = state.Route
+		snapshot.Sex = state.Sex
+		snapshot.Camp = state.Camp
+		snapshot.IdentityKnown = state.HasCurPlayer
+		if state.HasLife {
+			snapshot.LifeStateKnown = true
+			if state.Reviving {
+				snapshot.LifeState = CharacterLifeReviving
+			} else if state.CurrentLife == 0 {
+				snapshot.LifeState = CharacterLifeDead
+			} else {
+				snapshot.LifeState = CharacterLifeAlive
+			}
+		}
+	}
+	if bot.team != nil && bot.team.selfPlayerID != 0 {
+		snapshot.RoleID = bot.team.selfPlayerID
+		snapshot.RoleIDKnown = true
+	}
+	if bot.world != nil {
+		snapshot.MapID = bot.world.MapTemplateID()
+		snapshot.SubWorldID = bot.world.MapIndex()
+		snapshot.RegionID = bot.world.RegionID()
+		snapshot.MapName = bot.world.MapName()
+		if self, known := bot.world.Self(); known {
+			if self.PlayerID != 0 {
+				snapshot.RoleID = self.PlayerID
+				snapshot.RoleIDKnown = true
+			}
+			snapshot.Position = self.Position
+			snapshot.PositionKnown = true
+			snapshot.Moving = self.Moving()
+			snapshot.MovingKnown = true
+		}
+	}
+	if bot.mover != nil {
+		snapshot.Mounted = bot.mover.Mounted()
+		snapshot.MountedKnown = bot.mover.MountedKnown()
+	}
+	if bot.world != nil {
+		snapshot.SafeZone = bot.itemWorkflowSafeMap()
+		snapshot.SafeZoneKnown = bot.seenMapID
+	}
+	snapshot.Meta.Known = loginReady && snapshot.IdentityKnown && snapshot.LevelKnown &&
+		snapshot.SafeZoneKnown && snapshot.PositionKnown
+	return snapshot
+}
+
+func buildInventorySnapshot(items []gsitem.Item, loginReady bool) InventorySnapshot {
+	snapshot := InventorySnapshot{
+		Meta:             SnapshotMeta{Known: loginReady},
+		Items:            append([]gsitem.Item(nil), items...),
+		CapacityKnown:    loginReady,
+		CapacitySlots:    40,
+		CraftFieldsKnown: loginReady,
+	}
+	for _, item := range items {
+		if item.Room == gsitem.RoomExtBagBar && gsitem.IsExtBag(item.Template.Genre) {
+			if capacity, ok := extBagCapacity(item.Template.Detail); ok {
+				snapshot.CapacitySlots += capacity
+			} else {
+				snapshot.CapacityKnown = false
+			}
+		}
+		if !gsitem.IsBagRoom(item.Room) {
+			continue
+		}
+		snapshot.OccupiedSlots++
+		if gsitem.IsEquipGenre(item.Template.Genre) {
+			snapshot.BagEquipment = append(snapshot.BagEquipment, item)
+			if slot, ok := gsitem.EquipSlot(item.Template.Detail); ok && slot == gsitem.SlotHorse {
+				snapshot.HorseItems = append(snapshot.HorseItems, item)
+			}
+		}
+		if matchesAnyTemplate(item.Template, MysticReins) {
+			snapshot.Reins = append(snapshot.Reins, item)
+		}
+		if !item.HasSyncFields(gsitem.SyncCraftFields) {
+			snapshot.CraftFieldsKnown = false
+			continue
+		}
+		count := itemStackCount(item)
+		switch {
+		case item.Template.Genre == gsenhance.CrystalGenre &&
+			item.Template.Detail == gsenhance.CrystalDetail &&
+			item.Template.Particular == gsenhance.CrystalParticular &&
+			item.Template.Level >= gsenhance.MinCrystalLevel &&
+			item.Template.Level <= gsenhance.MaxCrystalLevel:
+			if item.Bound {
+				snapshot.Crystals.Bound[item.Template.Level] += uint64(count)
+			} else {
+				snapshot.Crystals.Unbound[item.Template.Level] += uint64(count)
+			}
+		case item.Template == soulStoneTemplate:
+			if item.Bound {
+				snapshot.BoundSoulStones += count
+			} else {
+				snapshot.UnboundSoulStones += count
+			}
+		case isShellTemplate(item.Template):
+			if item.Bound {
+				snapshot.BoundShells += count
+			} else {
+				snapshot.UnboundShells += count
+			}
+		}
+	}
+	if snapshot.CapacityKnown {
+		snapshot.EmptySlots = snapshot.CapacitySlots - snapshot.OccupiedSlots
+		if snapshot.EmptySlots < 0 {
+			snapshot.CapacityKnown = false
+			snapshot.EmptySlots = 0
+		}
+	}
+	snapshot.Meta.Known = loginReady && snapshot.CapacityKnown && snapshot.CraftFieldsKnown
+	return snapshot
+}
+
+func buildEquipmentSnapshot(bot *Bot, items []gsitem.Item, loginReady bool) EquipmentSnapshot {
+	snapshot := EquipmentSnapshot{Meta: SnapshotMeta{Known: loginReady}, FieldsKnown: loginReady}
+	hasEnhance := false
+	for _, item := range items {
+		if item.Room != gsitem.RoomEquip || !gsitem.IsEquipGenre(item.Template.Genre) {
+			continue
+		}
+		requirement, requirementKnown := gsequip.Lookup(item.Template.Genre, item.Template.Detail,
+			item.Template.Particular, item.Template.Level)
+		damaged := false
+		if item.HasSyncFields(gsitem.SyncEquipmentFields) {
+			damaged = isRepairEquipment(item) &&
+				(item.Durability < item.MaxDurability || item.MaxDurability < repairDurabilityMax)
+		} else {
+			snapshot.FieldsKnown = false
+		}
+		entry := EquipmentItemSnapshot{
+			Item: item, Slot: item.X, SlotName: gsitem.SlotName(item.X),
+			RequirementKnown: requirementKnown, Damaged: damaged,
+			Broken: item.HasSyncFields(gsitem.SyncEquipmentFields) &&
+				isRepairEquipment(item) && item.Durability == 0,
+		}
+		if requirementKnown {
+			entry.RequiredLevel = requirement.Level
+			if requirement.Level > snapshot.RequiredLevel {
+				snapshot.RequiredLevel = requirement.Level
+			}
+		}
+		if damaged {
+			snapshot.DamagedCount++
+		}
+		if !hasEnhance || item.Enhance < snapshot.MinEnhance {
+			snapshot.MinEnhance = item.Enhance
+		}
+		if item.Enhance > snapshot.MaxEnhance {
+			snapshot.MaxEnhance = item.Enhance
+		}
+		hasEnhance = true
+		snapshot.Worn = append(snapshot.Worn, entry)
+	}
+	snapshot.Upgrades = equipmentUpgradeSnapshots(bot, items)
+	for _, upgrade := range snapshot.Upgrades {
+		snapshot.CanReplace = true
+		if upgrade.TransferRequired && upgrade.TransferAvailable {
+			snapshot.CanTransferEnhance = true
+		}
+	}
+	snapshot.Meta.Known = loginReady && snapshot.FieldsKnown
+	return snapshot
+}
+
+func equipmentUpgradeSnapshots(bot *Bot, items []gsitem.Item) []EquipmentUpgradeSnapshot {
+	if bot == nil || bot.character == nil {
+		return nil
+	}
+	var catalog *CraftCatalog
+	if bot.equipper != nil {
+		catalog = bot.equipper.craftCatalog
+	} else if bot.crafter != nil {
+		catalog = bot.crafter.catalog
+	}
+	who := characterFor(bot.character.State())
+	worn := make(map[uint8]candidate)
+	best := make(map[uint8]candidate)
+	for _, item := range items {
+		if !gsitem.IsEquipGenre(item.Template.Genre) {
+			continue
+		}
+		slot, ok := gsitem.EquipSlot(item.Template.Detail)
+		if !ok {
+			continue
+		}
+		entry := scoreCandidate(item, who)
+		if item.Room == gsitem.RoomEquip {
+			worn[item.X] = entry
+			continue
+		}
+		if !gsitem.IsBagRoom(item.Room) || !entry.known || !entry.usable() ||
+			!exactWeaponAllowed(item, who) {
+			continue
+		}
+		if allowed, _ := craftedEquipmentAllowed(item, catalog); !allowed {
+			continue
+		}
+		if previous, exists := best[slot]; !exists || entry.better(previous) {
+			best[slot] = entry
+		}
+	}
+	result := make([]EquipmentUpgradeSnapshot, 0, len(best))
+	for _, slot := range slotOrder {
+		entry, exists := best[slot]
+		if !exists {
+			continue
+		}
+		current, occupied := worn[slot]
+		if occupied && (!current.known || !entry.better(current)) {
+			continue
+		}
+		requirement, _ := gsequip.Lookup(entry.item.Template.Genre, entry.item.Template.Detail,
+			entry.item.Template.Particular, entry.item.Template.Level)
+		upgrade := EquipmentUpgradeSnapshot{
+			Slot: slot, CandidateItemID: entry.item.ID,
+			CandidateRequiredLevel: requirement.Level,
+		}
+		if occupied {
+			upgrade.CurrentItemID = current.item.ID
+			upgrade.TransferRequired = entry.item.Enhance < current.item.Enhance
+			upgrade.TransferAvailable = upgrade.TransferRequired && bot.operations != nil
+		}
+		result = append(result, upgrade)
+	}
+	return result
+}
+
+func buildResourcesSnapshot(bot *Bot, now time.Time, loginReady bool) ResourcesSnapshot {
+	snapshot := ResourcesSnapshot{
+		Meta:             SnapshotMeta{Known: false},
+		PeriodKey:        now.Format("20060102"),
+		DailyGrantAmount: adminqueue.DailyResourceAmount,
+	}
+	if bot == nil {
+		return snapshot
+	}
+	if bot.character != nil {
+		state := bot.character.State()
+		snapshot.GatherPoint = state.GatherPoint
+		snapshot.GatherPointKnown = state.HasGatherPoint
+		snapshot.GatherPointMax = state.GatherPointMax
+		snapshot.GatherPointMaxKnown = state.HasGatherPointMax
+		snapshot.MakePoint = state.MakePoint
+		snapshot.MakePointKnown = state.HasMakePoint
+		snapshot.MakePointMax = state.MakePointMax
+		snapshot.MakePointMaxKnown = state.HasMakePointMax
+		snapshot.Cash = state.Cash
+		snapshot.SaveMoney = state.SaveMoney
+		snapshot.CashKnown = state.HasCash
+	}
+	snapshot.CanRequestCraftCash = bot.operations != nil
+	snapshot.CanRequestOrganizationCash = bot.organizer != nil && bot.organizer.cash != nil
+	snapshot.CanRequestCash = snapshot.CanRequestCraftCash || snapshot.CanRequestOrganizationCash
+	if bot.daily != nil {
+		if bot.daily.day != "" {
+			snapshot.PeriodKey = bot.daily.day
+		}
+		snapshot.DailyGrantDone = bot.daily.Done()
+		snapshot.DailyGrantTeamReady = bot.team != nil && bot.team.InTeam() &&
+			len(bot.team.MemberNames()) >= 2
+		positionValid := bot.config.TeamPosition >= 1 && bot.config.TeamPosition <= 6
+		snapshot.DailyGrantCanReceive = bot.operations != nil && bot.config.TeamNumber != 0 && positionValid &&
+			!bot.daily.done && !bot.daily.receiptOK
+		snapshot.DailyGrantCanRequest = snapshot.DailyGrantCanReceive &&
+			bot.config.TeamPosition == 1 && bot.operations != nil && snapshot.DailyGrantTeamReady
+	}
+	snapshot.ProjectedGatherPoint = uint64(snapshot.GatherPoint)
+	snapshot.ProjectedMakePoint = uint64(snapshot.MakePoint)
+	if snapshot.DailyGrantCanReceive {
+		snapshot.ProjectedGatherPoint += uint64(snapshot.DailyGrantAmount)
+		snapshot.ProjectedMakePoint += uint64(snapshot.DailyGrantAmount)
+	}
+	snapshot.Meta.Known = loginReady && snapshot.GatherPointKnown &&
+		snapshot.MakePointKnown && snapshot.CashKnown
+	return snapshot
+}
+
+func buildCraftingSnapshot(bot *Bot, items []gsitem.Item, loginReady bool) CraftingSnapshot {
+	snapshot := CraftingSnapshot{
+		Meta:                   SnapshotMeta{Known: loginReady},
+		WearableEquipmentLevel: 0,
+		EnhancementMatrixKnown: true,
+		EnhancementMatrix:      enhancementMatrixSnapshot(),
+	}
+	if bot == nil {
+		return snapshot
+	}
+	var characterLevel uint8
+	if bot.character != nil {
+		characterLevel = bot.character.State().Level
+		snapshot.WearableEquipmentLevel = characterLevel
+	}
+	for _, item := range items {
+		if !gsitem.IsBagRoom(item.Room) || !gsitem.IsEquipGenre(item.Template.Genre) {
+			continue
+		}
+		requirement, known := gsequip.Lookup(item.Template.Genre, item.Template.Detail,
+			item.Template.Particular, item.Template.Level)
+		if !known {
+			continue
+		}
+		if requirement.Level > characterLevel {
+			snapshot.PreparedFutureEquipment = append(snapshot.PreparedFutureEquipment, item)
+		} else {
+			snapshot.WearableBagEquipment = append(snapshot.WearableBagEquipment, item)
+		}
+	}
+	var catalog *CraftCatalog
+	if bot.equipper != nil {
+		catalog = bot.equipper.craftCatalog
+	} else if bot.crafter != nil {
+		catalog = bot.crafter.catalog
+	}
+	if catalog != nil {
+		snapshot.CatalogRecipeCount = len(catalog.recipes)
+	}
+	if bot.crafter != nil {
+		if bot.character != nil {
+			for _, plan := range bot.crafter.currentLevelMissingEquipment(bot.character.State()) {
+				snapshot.CurrentLevelMissingSlots = append(snapshot.CurrentLevelMissingSlots, plan.slot)
+				snapshot.ReservedGatherPoint = addSaturatingUint32(snapshot.ReservedGatherPoint,
+					plan.recipe.GatherCost)
+				snapshot.ReservedMakePoint = addSaturatingUint32(snapshot.ReservedMakePoint,
+					plan.recipe.MakeCost)
+			}
+		}
+		snapshot.RecipeStateKnown = loginReady
+		for skillID, level := range bot.crafter.skillLevels {
+			snapshot.LifeSkills = append(snapshot.LifeSkills, LifeSkillSnapshot{SkillID: skillID, Level: level})
+		}
+		sort.Slice(snapshot.LifeSkills, func(i, j int) bool {
+			return snapshot.LifeSkills[i].SkillID < snapshot.LifeSkills[j].SkillID
+		})
+		for recipeID := range bot.crafter.knownRecipes {
+			snapshot.LearnedRecipes = append(snapshot.LearnedRecipes, recipeID)
+		}
+		sort.Slice(snapshot.LearnedRecipes, func(i, j int) bool {
+			return snapshot.LearnedRecipes[i] < snapshot.LearnedRecipes[j]
+		})
+		if catalog != nil {
+			for recipeID := range catalog.recipes {
+				if !bot.crafter.knownRecipes[recipeID] {
+					snapshot.MissingRecipes = append(snapshot.MissingRecipes, recipeID)
+				}
+			}
+			sort.Slice(snapshot.MissingRecipes, func(i, j int) bool {
+				return snapshot.MissingRecipes[i] < snapshot.MissingRecipes[j]
+			})
+		}
+		if bot.character != nil {
+			state := bot.character.State()
+			if recipe, ok := bot.crafter.bestEquipmentRecipe(state); ok {
+				copy := recipe
+				snapshot.SelectedEquipmentRecipe = &copy
+				snapshot.SelectedRecipeLearned = bot.crafter.knownRecipes[recipe.ID]
+				readiness := bot.crafter.equipmentReadiness(0)
+				snapshot.SelectedRecipeReady = readiness.ready
+				snapshot.SelectedRecipeBlockReason = readiness.reason
+			}
+		}
+		if recipe, ok := bot.crafter.preferredShellRecipe(); ok {
+			copy := recipe
+			snapshot.SelectedShellRecipe = &copy
+			snapshot.SelectedShellRecipeLearned = bot.crafter.knownRecipes[recipe.ID]
+			readiness := bot.crafter.shellReadiness(recipe.ID)
+			snapshot.SelectedShellRecipeReady = readiness.ready
+			snapshot.SelectedShellRecipeBlockReason = readiness.reason
+		}
+	}
+	if bot.character != nil {
+		state := bot.character.State()
+		snapshot.RemainingGatherPoint = subtractFloor(state.GatherPoint, snapshot.ReservedGatherPoint)
+		snapshot.RemainingMakePoint = subtractFloor(state.MakePoint, snapshot.ReservedMakePoint)
+	}
+	snapshot.CrystalUpgradeAvailable = bot.operations != nil
+	snapshot.CrystalDowngradeAvailable = snapshot.CrystalUpgradeAvailable
+	if plan, ok := planNextEquipmentEnhance(items); ok {
+		snapshot.NextEnhancement = &EnhancementPlanSnapshot{
+			EquipmentID: plan.equipmentID, FromEnhance: plan.fromEnhance,
+			TargetEnhance: plan.targetEnhance,
+			CrystalIDs:    append([]uint32(nil), plan.crystalIDs...),
+			CrystalLevels: append([]uint8(nil), plan.crystalLevels...),
+			Probability:   plan.probability,
+		}
+	}
+	if request, ok := PlanNextCrystalExchange(items); ok {
+		copy := request
+		snapshot.NextCrystalExchange = &copy
+	}
+	snapshot.Meta.Known = loginReady && snapshot.RecipeStateKnown &&
+		snapshot.EnhancementMatrixKnown
+	return snapshot
+}
+
+func buildOrganizationSnapshot(bot *Bot) OrganizationSnapshot {
+	snapshot := OrganizationSnapshot{}
+	if bot == nil {
+		return snapshot
+	}
+	teamKnown := bot.team != nil && bot.team.SnapshotKnown()
+	snapshot.Team.Meta.Known = teamKnown
+	if bot.team != nil {
+		snapshot.Team.TeamID = bot.team.teamID
+		snapshot.Team.InTeam = bot.team.InTeam()
+		snapshot.Team.LeaderID = bot.team.leaderID
+		snapshot.Team.Purpose = bot.team.Purpose()
+		snapshot.Team.PurposeKnown = teamKnown
+		for _, member := range bot.team.members {
+			entry := TeamMemberSnapshot{
+				PlayerID: member.PlayerID, Name: member.Name, Level: member.Level,
+				Online: member.Online, MapID: member.MapID,
+			}
+			if bot.world != nil {
+				if entity, known := bot.world.EntityByPlayerID(member.PlayerID); known {
+					entry.Position = entity.Position
+					entry.PositionKnown = true
+				}
+			}
+			snapshot.Team.Members = append(snapshot.Team.Members, entry)
+		}
+	}
+
+	membershipKnown := bot.organizer == nil || bot.organizer.MembershipKnown()
+	snapshot.Kin.Meta.Known = membershipKnown
+	snapshot.Tong.Meta.Known = membershipKnown
+	if bot.organizer != nil {
+		organizer := bot.organizer
+		if organizer.hasKinState {
+			snapshot.Kin.KinID = uint32(organizer.kinState.KinID)
+			snapshot.Kin.HasKin = organizer.kinState.KinID != 0
+			snapshot.Kin.MemberID = uint32(organizer.kinState.MemberID)
+			snapshot.Kin.Office = organizer.kinState.Figure.Name()
+			snapshot.Tong.TongID = uint32(organizer.kinState.TongID)
+			snapshot.Tong.HasTong = organizer.kinState.TongID != 0
+		}
+		snapshot.Kin.RosterMeta.Known = membershipKnown &&
+			(!snapshot.Kin.HasKin || organizer.kinRoster != nil)
+		if organizer.kinRoster != nil {
+			snapshot.Kin.Name = organizer.kinRoster.Name
+			for _, member := range organizer.kinRoster.Members {
+				snapshot.Kin.Members = append(snapshot.Kin.Members, KinMemberSnapshot{
+					MemberID: uint32(member.MemberID), PlayerID: uint32(member.PlayerID),
+					Name: member.Name, Level: member.Level, Online: member.Online,
+					Office: member.Figure.Name(),
+				})
+			}
+		}
+		snapshot.Tong.Meta.Known = membershipKnown &&
+			(!snapshot.Tong.HasTong || organizer.tongBase != nil)
+		snapshot.Tong.RosterMeta.Known = membershipKnown &&
+			(!snapshot.Tong.HasTong || organizer.tongKins != nil)
+		if organizer.tongBase != nil {
+			snapshot.Tong.Name = organizer.tongBase.Name
+		}
+		if organizer.tongKins != nil {
+			for _, kin := range organizer.tongKins.Kins {
+				if kin.Deleted {
+					continue
+				}
+				entry := TongKinSnapshot{
+					KinID: uint32(kin.KinID), Name: kin.Name,
+					Office: kin.TongFigure.Name(), MemberCount: kin.MemberCount,
+				}
+				if uint32(kin.KinID) == snapshot.Kin.KinID {
+					snapshot.Tong.Office = kin.TongFigure.Name()
+				}
+				for _, member := range kin.Members {
+					entry.Members = append(entry.Members, KinMemberSnapshot{
+						MemberID: uint32(member.MemberID), Name: member.Name,
+						Online: member.Online, Office: kinMemberFigureName(member.Figure),
+					})
+				}
+				snapshot.Tong.Kins = append(snapshot.Tong.Kins, entry)
+			}
+		}
+	} else {
+		snapshot.Kin.RosterMeta.Known = true
+		snapshot.Tong.RosterMeta.Known = true
+	}
+	if bot.organizer == nil {
+		snapshot.Friends.Meta.Known = true
+	} else if friends, known := bot.organizer.FriendSnapshot(); known {
+		snapshot.Friends.Meta.Known = true
+		for _, friend := range friends {
+			snapshot.Friends.Friends = append(snapshot.Friends.Friends, FriendSnapshot{
+				PlayerID: friend.PlayerID, PlayerIndex: friend.PlayerIndex,
+				Name: friend.Name, Online: friend.Online,
+			})
+		}
+		sort.Slice(snapshot.Friends.Friends, func(i, j int) bool {
+			if snapshot.Friends.Friends[i].PlayerID != snapshot.Friends.Friends[j].PlayerID {
+				return snapshot.Friends.Friends[i].PlayerID < snapshot.Friends.Friends[j].PlayerID
+			}
+			return snapshot.Friends.Friends[i].Name < snapshot.Friends.Friends[j].Name
+		})
+	}
+	snapshot.Meta.Known = teamKnown && snapshot.Kin.Meta.Known && snapshot.Tong.Meta.Known
+	return snapshot
+}
+
+func (snapshot ServerSnapshot) Known(kind SnapshotKind) bool {
+	switch kind {
+	case SnapshotLogin:
+		return snapshot.Character.LoginCompleted
+	case SnapshotCharacter:
+		return snapshot.Character.Meta.Known
+	case SnapshotWorld:
+		return snapshot.Character.PositionKnown && snapshot.Character.SafeZoneKnown
+	case SnapshotEquipment:
+		return snapshot.Equipment.Meta.Known
+	case SnapshotInventory:
+		return snapshot.Inventory.Meta.Known
+	case SnapshotResources:
+		return snapshot.Resources.Meta.Known
+	case SnapshotCrafting:
+		return snapshot.Crafting.Meta.Known
+	case SnapshotTeam:
+		return snapshot.Organization.Team.Meta.Known
+	case SnapshotOrganization:
+		return snapshot.Organization.Meta.Known
+	case SnapshotFriends:
+		return snapshot.Organization.Friends.Meta.Known
+	case SnapshotServerTime:
+		return snapshot.Event.ServerTimeKnown
+	case SnapshotEvent:
+		return snapshot.Event.Meta.Known
+	default:
+		return false
+	}
+}
+
+func (snapshot ServerSnapshot) Revision(kind SnapshotKind) uint64 {
+	switch kind {
+	case SnapshotLogin, SnapshotCharacter, SnapshotWorld:
+		return snapshot.Character.Meta.Revision
+	case SnapshotEquipment:
+		return snapshot.Equipment.Meta.Revision
+	case SnapshotInventory:
+		return snapshot.Inventory.Meta.Revision
+	case SnapshotResources:
+		return snapshot.Resources.Meta.Revision
+	case SnapshotCrafting:
+		return snapshot.Crafting.Meta.Revision
+	case SnapshotTeam:
+		return snapshot.Organization.Team.Meta.Revision
+	case SnapshotOrganization:
+		return snapshot.Organization.Meta.Revision
+	case SnapshotFriends:
+		return snapshot.Organization.Friends.Meta.Revision
+	case SnapshotServerTime, SnapshotEvent:
+		return snapshot.Event.Meta.Revision
+	default:
+		return 0
+	}
+}
+
+func (snapshot ServerSnapshot) MaxRevision() uint64 {
+	maximum := uint64(0)
+	for _, revision := range []uint64{
+		snapshot.Character.Meta.Revision,
+		snapshot.Equipment.Meta.Revision,
+		snapshot.Inventory.Meta.Revision,
+		snapshot.Resources.Meta.Revision,
+		snapshot.Crafting.Meta.Revision,
+		snapshot.Organization.Meta.Revision,
+		snapshot.Organization.Friends.Meta.Revision,
+		snapshot.Event.Meta.Revision,
+	} {
+		if revision > maximum {
+			maximum = revision
+		}
+	}
+	return maximum
+}
+
+func (snapshot ServerSnapshot) RevisionKey() string {
+	values := []uint64{
+		snapshot.Generation,
+		snapshot.Character.Meta.Revision,
+		snapshot.Equipment.Meta.Revision,
+		snapshot.Inventory.Meta.Revision,
+		snapshot.Resources.Meta.Revision,
+		snapshot.Crafting.Meta.Revision,
+		snapshot.Organization.Meta.Revision,
+		snapshot.Organization.Friends.Meta.Revision,
+		snapshot.Event.Meta.Revision,
+	}
+	parts := make([]string, len(values))
+	for index, value := range values {
+		parts[index] = strconv.FormatUint(value, 10)
+	}
+	return strings.Join(parts, ":")
+}
+
+func (snapshot ServerSnapshot) SnapshotKnown(kind SnapshotKind) bool {
+	return snapshot.Known(kind)
+}
+
+func (snapshot ServerSnapshot) SnapshotRevision(kind SnapshotKind) uint64 {
+	return snapshot.Revision(kind)
+}
+
+func (snapshot ServerSnapshot) SnapshotGeneration() uint64 {
+	return snapshot.Generation
+}
+
+func (snapshot ServerSnapshot) SafeZoneState() (safe, known bool) {
+	return snapshot.Character.SafeZone, snapshot.Character.SafeZoneKnown
+}
+
+func (snapshot ServerSnapshot) EventWindowState() (active, known bool) {
+	return snapshot.Event.Active, snapshot.Event.WindowKnown
+}
+
+func enhancementMatrixSnapshot() []EnhancementMatrixRowSnapshot {
+	classes := []gsenhance.EquipmentClass{
+		gsenhance.ClassWeapon, gsenhance.ClassArmor, gsenhance.ClassAccessory,
+	}
+	rows := make([]EnhancementMatrixRowSnapshot, 0,
+		len(classes)*int(gsenhance.MaxEnhanceTarget))
+	for _, class := range classes {
+		for target := gsenhance.MinEnhanceTarget; target <= gsenhance.MaxEnhanceTarget; target++ {
+			crystals, err := gsenhance.Plan(class, target)
+			if err != nil {
+				continue
+			}
+			coverage, err := gsenhance.Coverage(class, target, crystals)
+			if err != nil {
+				continue
+			}
+			rows = append(rows, EnhancementMatrixRowSnapshot{
+				Class: class, Target: target, Crystals: crystals,
+				MaterialValue: coverage.MaterialValue, RequiredValue: coverage.RequiredValue,
+				Percent: coverage.Percent,
+			})
+		}
+	}
+	return rows
+}
+
+func extBagCapacity(detail uint16) (int, bool) {
+	capacities := [...]int{0, 4, 6, 8, 10, 12, 15, 18, 20, 24}
+	if int(detail) <= 0 || int(detail) >= len(capacities) {
+		return 0, false
+	}
+	return capacities[detail], true
+}
+
+func itemStackCount(item gsitem.Item) int {
+	if item.Count == 0 {
+		return 1
+	}
+	return int(item.Count)
+}
+
+func matchesAnyTemplate(template gsitem.Template, candidates []gsitem.Template) bool {
+	for _, candidate := range candidates {
+		if template == candidate {
+			return true
+		}
+	}
+	return false
+}
+
+func subtractFloor(value, cost uint32) uint32 {
+	if cost >= value {
+		return 0
+	}
+	return value - cost
+}
+
+func addSaturatingUint32(value, increment uint32) uint32 {
+	const maxUint32 = ^uint32(0)
+	if increment > maxUint32-value {
+		return maxUint32
+	}
+	return value + increment
+}
+
+func kinMemberFigureName(figure uint8) string {
+	switch figure {
+	case 1:
+		return "toc_truong"
+	case 2:
+		return "toc_pho"
+	case 3:
+		return "chinh_thuc"
+	case 4:
+		return "ky_danh"
+	case 5:
+		return "danh_du"
+	default:
+		return "khong"
+	}
+}
+
+func withoutCharacterMeta(value CharacterSnapshot) CharacterSnapshot {
+	value.Meta = SnapshotMeta{}
+	return value
+}
+
+func withoutEquipmentMeta(value EquipmentSnapshot) EquipmentSnapshot {
+	value.Meta = SnapshotMeta{}
+	return value
+}
+
+func withoutInventoryMeta(value InventorySnapshot) InventorySnapshot {
+	value.Meta = SnapshotMeta{}
+	return value
+}
+
+func withoutResourcesMeta(value ResourcesSnapshot) ResourcesSnapshot {
+	value.Meta = SnapshotMeta{}
+	return value
+}
+
+func withoutCraftingMeta(value CraftingSnapshot) CraftingSnapshot {
+	value.Meta = SnapshotMeta{}
+	return value
+}
+
+func withoutTeamMeta(value TeamSnapshot) TeamSnapshot {
+	value.Meta = SnapshotMeta{}
+	return value
+}
+
+func withoutKinMeta(value KinSnapshot) KinSnapshot {
+	value.Meta = SnapshotMeta{}
+	value.RosterMeta = SnapshotMeta{}
+	return value
+}
+
+func withoutKinAllMeta(value KinSnapshot) KinSnapshot {
+	value.Meta = SnapshotMeta{}
+	return value
+}
+
+func withoutTongMeta(value TongSnapshot) TongSnapshot {
+	value.Meta = SnapshotMeta{}
+	value.RosterMeta = SnapshotMeta{}
+	return value
+}
+
+func withoutTongAllMeta(value TongSnapshot) TongSnapshot {
+	value.Meta = SnapshotMeta{}
+	return value
+}
+
+func withoutOrganizationMeta(value OrganizationSnapshot) OrganizationSnapshot {
+	value.Meta = SnapshotMeta{}
+	return value
+}
+
+func withoutEventMeta(value EventSnapshot) EventSnapshot {
+	value.Meta = SnapshotMeta{}
+	return value
+}

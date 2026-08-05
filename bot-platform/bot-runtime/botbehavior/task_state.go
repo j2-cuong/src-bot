@@ -1,0 +1,534 @@
+package botbehavior
+
+import "time"
+
+const maintenanceTaskRecheckInterval = 3 * time.Hour
+
+// TaskID is a stable scheduler identity. It must not encode transient progress.
+type TaskID string
+
+// TaskGroup groups related tasks for policy, logging, and future expansion.
+type TaskGroup string
+
+const (
+	TaskGroupOnboarding  TaskGroup = "ONBOARDING"
+	TaskGroupSnapshot    TaskGroup = "SNAPSHOT"
+	TaskGroupClan        TaskGroup = "CLAN"
+	TaskGroupGuild       TaskGroup = "GUILD"
+	TaskGroupMaintenance TaskGroup = "MAINTENANCE"
+	TaskGroupNormal      TaskGroup = "NORMAL"
+
+	TaskGroupFutureBoss         TaskGroup = "FUTURE_BOSS"
+	TaskGroupFutureBachHoDuong  TaskGroup = "FUTURE_BACH_HO_DUONG"
+	TaskGroupFutureTongKim      TaskGroup = "FUTURE_TONG_KIM"
+	TaskGroupFutureTanThuyHoang TaskGroup = "FUTURE_TAN_THUY_HOANG"
+	TaskGroupFutureTerritory    TaskGroup = "FUTURE_TERRITORY"
+	TaskGroupFutureSiege        TaskGroup = "FUTURE_SIEGE"
+	TaskGroupFutureTrain        TaskGroup = "FUTURE_TRAIN"
+	TaskGroupFuturePhase6       TaskGroup = "FUTURE_PHASE6"
+)
+
+// Current task IDs are deliberately finer grained than the legacy controller
+// FSMs. Adapters may keep using those controllers while exposing one runtime
+// state per business capability.
+const (
+	TaskIDRefreshNPCSnapshot  TaskID = "REFRESH_NPC_SNAPSHOT"
+	TaskIDRefreshTeamSnapshot TaskID = "REFRESH_TEAM_SNAPSHOT"
+
+	TaskIDOnboardGrantItems          TaskID = "ONBOARD_GRANT_ITEMS"
+	TaskIDOnboardInitializeCharacter TaskID = "ONBOARD_INITIALIZE_CHARACTER"
+	TaskIDOnboardHorse               TaskID = "ONBOARD_HORSE"
+	TaskIDAutoEquip                  TaskID = "AUTO_EQUIP"
+	TaskIDEnsureMounted              TaskID = "ENSURE_MOUNTED"
+
+	TaskIDClanCreateTeam        TaskID = "CLAN_CREATE_TEAM"
+	TaskIDClanJoinCreateTeam    TaskID = "CLAN_JOIN_CREATE_TEAM"
+	TaskIDClanCreate            TaskID = "CLAN_CREATE"
+	TaskIDClanReleaseCreateTeam TaskID = "CLAN_RELEASE_CREATE_TEAM"
+	TaskIDClanInviteMembers     TaskID = "CLAN_INVITE_MEMBERS"
+	TaskIDClanAppointOfficers   TaskID = "CLAN_APPOINT_OFFICERS"
+	TaskIDClanFriendship        TaskID = "CLAN_FRIENDSHIP"
+
+	TaskIDGuildCreateTeam        TaskID = "GUILD_CREATE_TEAM"
+	TaskIDGuildJoinCreateTeam    TaskID = "GUILD_JOIN_CREATE_TEAM"
+	TaskIDGuildCreate            TaskID = "GUILD_CREATE"
+	TaskIDGuildReleaseCreateTeam TaskID = "GUILD_RELEASE_CREATE_TEAM"
+	TaskIDGuildAppointOfficers   TaskID = "GUILD_APPOINT_OFFICERS"
+
+	TaskIDRepairEquipment       TaskID = "REPAIR_EQUIPMENT"
+	TaskIDClaimDailyEnergy      TaskID = "CLAIM_DAILY_ENERGY"
+	TaskIDClaimCash             TaskID = "CLAIM_CASH"
+	TaskIDClaimCraftRecipe      TaskID = "CLAIM_CRAFT_RECIPE"
+	TaskIDCraftCurrentEquipment TaskID = "CRAFT_CURRENT_LEVEL_EQUIPMENT"
+	TaskIDCraftFutureEquipment  TaskID = "CRAFT_FUTURE_LEVEL_EQUIPMENT"
+	TaskIDEquipNewEquipment     TaskID = "EQUIP_NEW_EQUIPMENT"
+	TaskIDTransferEnhancement   TaskID = "TRANSFER_ENHANCEMENT"
+	TaskIDEnhanceEquipment      TaskID = "ENHANCE_EQUIPMENT"
+	TaskIDConvertCrystals       TaskID = "CONVERT_CRYSTALS"
+	TaskIDCraftShell            TaskID = "CRAFT_SHELL"
+
+	TaskIDAutoAcceptNormalTeam TaskID = "AUTO_ACCEPT_NORMAL_TEAM"
+	TaskIDMove                 TaskID = "MOVE"
+	TaskIDFormation            TaskID = "FORMATION"
+	TaskIDFollowLeader         TaskID = "FOLLOW_LEADER"
+	TaskIDUseQianKunTalisman   TaskID = "USE_QIANKUN_TALISMAN"
+	TaskIDFriendship           TaskID = "FRIENDSHIP"
+	TaskIDTradeShell           TaskID = "TRADE_SHELL"
+)
+
+// Priorities are ordered from highest to lowest inside each requested group.
+// Large gaps leave room for deployment policy without changing task identity.
+const (
+	TaskPriorityRefreshNPCSnapshot  = 1600
+	TaskPriorityRefreshTeamSnapshot = 1590
+
+	TaskPriorityOnboardGrantItems          = 1500
+	TaskPriorityOnboardInitializeCharacter = 1490
+	TaskPriorityOnboardHorse               = 1480
+	TaskPriorityAutoEquip                  = 1470
+	TaskPriorityEnsureMounted              = 1460
+
+	TaskPriorityClanCreateTeam        = 1300
+	TaskPriorityClanJoinCreateTeam    = 1290
+	TaskPriorityClanCreate            = 1280
+	TaskPriorityClanReleaseCreateTeam = 1270
+	TaskPriorityClanInviteMembers     = 1260
+	TaskPriorityClanAppointOfficers   = 1250
+	TaskPriorityClanFriendship        = 1240
+
+	TaskPriorityGuildCreateTeam        = 1200
+	TaskPriorityGuildJoinCreateTeam    = 1190
+	TaskPriorityGuildCreate            = 1180
+	TaskPriorityGuildReleaseCreateTeam = 1170
+	TaskPriorityGuildAppointOfficers   = 1160
+
+	TaskPriorityRepairEquipment       = 1000
+	TaskPriorityClaimDailyEnergy      = 990
+	TaskPriorityClaimCash             = 980
+	TaskPriorityClaimCraftRecipe      = 970
+	TaskPriorityCraftCurrentEquipment = 960
+	TaskPriorityCraftFutureEquipment  = 950
+	TaskPriorityEquipNewEquipment     = 940
+	TaskPriorityTransferEnhancement   = 930
+	TaskPriorityEnhanceEquipment      = 920
+	TaskPriorityConvertCrystals       = 910
+	TaskPriorityCraftShell            = 900
+
+	TaskPriorityAutoAcceptNormalTeam = 500
+	TaskPriorityMove                 = 490
+	TaskPriorityFormation            = 480
+	TaskPriorityFollowLeader         = 470
+	TaskPriorityUseQianKunTalisman   = 460
+	TaskPriorityFriendship           = 450
+	TaskPriorityTradeShell           = 440
+)
+
+// TaskStatus describes whether a task has an immediate finite step to run.
+type TaskStatus string
+
+const (
+	TaskStatusReady           TaskStatus = "READY"
+	TaskStatusRunning         TaskStatus = "RUNNING"
+	TaskStatusWaitingData     TaskStatus = "WAITING_DATA"
+	TaskStatusWaitingReceipt  TaskStatus = "WAITING_RECEIPT"
+	TaskStatusWaitingExternal TaskStatus = "WAITING_EXTERNAL"
+	TaskStatusParked          TaskStatus = "PARKED"
+	TaskStatusCooldown        TaskStatus = "COOLDOWN"
+	TaskStatusDoneForPeriod   TaskStatus = "DONE_FOR_PERIOD"
+	TaskStatusNotApplicable   TaskStatus = "NOT_APPLICABLE"
+	TaskStatusFailedRetryable TaskStatus = "FAILED_RETRYABLE"
+	TaskStatusFailedSafe      TaskStatus = "FAILED_SAFE"
+)
+
+// SnapshotKind identifies one independently known and revisioned server view.
+type SnapshotKind string
+
+const (
+	SnapshotLogin        SnapshotKind = "LOGIN"
+	SnapshotCharacter    SnapshotKind = "CHARACTER"
+	SnapshotEquipment    SnapshotKind = "EQUIPMENT"
+	SnapshotInventory    SnapshotKind = "INVENTORY"
+	SnapshotResources    SnapshotKind = "RESOURCES"
+	SnapshotCrafting     SnapshotKind = "CRAFTING"
+	SnapshotTeam         SnapshotKind = "TEAM"
+	SnapshotOrganization SnapshotKind = "ORGANIZATION"
+	SnapshotFriends      SnapshotKind = "FRIENDS"
+	SnapshotWorld        SnapshotKind = "WORLD"
+	SnapshotServerTime   SnapshotKind = "SERVER_TIME"
+	SnapshotEvent        SnapshotKind = "EVENT"
+)
+
+// TeamPurpose prevents normal, organization, and event parties from taking
+// over one another merely because they share the same server team protocol.
+type TeamPurpose string
+
+const (
+	TeamPurposeNone        TeamPurpose = ""
+	TeamPurposeCreateClan  TeamPurpose = "CREATE_CLAN"
+	TeamPurposeCreateGuild TeamPurpose = "CREATE_GUILD"
+	TeamPurposeNormalGroup TeamPurpose = "NORMAL_GROUP"
+	TeamPurposeEvent       TeamPurpose = "EVENT"
+	TeamPurposeBoss        TeamPurpose = "BOSS"
+	TeamPurposeTrain       TeamPurpose = "TRAIN"
+)
+
+// EventConflictPolicy tells the scheduler how an active event window affects a task.
+type EventConflictPolicy string
+
+const (
+	EventConflictAllow          EventConflictPolicy = "ALLOW"
+	EventConflictParkWhenActive EventConflictPolicy = "PARK_WHEN_ACTIVE"
+	EventConflictRequireActive  EventConflictPolicy = "REQUIRE_ACTIVE"
+)
+
+// LeaseKind identifies an exclusive action resource.
+type LeaseKind string
+
+const (
+	LeaseAction   LeaseKind = "ACTION"
+	LeaseMovement LeaseKind = "MOVEMENT"
+	LeaseItem     LeaseKind = "ITEM"
+	LeaseDialog   LeaseKind = "DIALOG"
+)
+
+// TaskLease is generation-scoped. Epoch prevents a released token from being
+// accepted after the same task reacquires the same lease.
+type TaskLease struct {
+	Kind       LeaseKind
+	Owner      TaskID
+	AcquiredAt time.Time
+	Generation uint64
+	Epoch      uint64
+}
+
+func (lease TaskLease) Held() bool {
+	return lease.Kind != "" && lease.Owner != ""
+}
+
+// SchedulerState owns only exclusivity state; it does not contain server or
+// task progress state.
+type SchedulerState struct {
+	ActionLease   TaskLease
+	MovementLease TaskLease
+	ItemLease     TaskLease
+	DialogLease   TaskLease
+	Epoch         uint64
+}
+
+func (state SchedulerState) Lease(kind LeaseKind) TaskLease {
+	switch kind {
+	case LeaseAction:
+		return state.ActionLease
+	case LeaseMovement:
+		return state.MovementLease
+	case LeaseItem:
+		return state.ItemLease
+	case LeaseDialog:
+		return state.DialogLease
+	default:
+		return TaskLease{}
+	}
+}
+
+// TaskDefinition is immutable registration metadata. Future placeholders use
+// the same shape but are intentionally never registered with a runner.
+type TaskDefinition struct {
+	TaskID            TaskID
+	TaskGroup         TaskGroup
+	Priority          int
+	RequiredSnapshots []SnapshotKind
+	// Recheck policy caches only terminal no-work decisions; receipt and data
+	// waits still reconcile on every scheduler pass.
+	RecheckInterval           time.Duration
+	RecheckSnapshots          []SnapshotKind
+	Dependencies              []TaskID
+	TeamPurpose               TeamPurpose
+	SafeZoneRequired          bool
+	EventConflictPolicy       EventConflictPolicy
+	RequiredLeases            []LeaseKind
+	ConflictsWithItemWorkflow bool
+	Description               string
+}
+
+// TaskRuntimeState is the mutable progress record for exactly one task.
+type TaskRuntimeState struct {
+	TaskID              TaskID
+	TaskGroup           TaskGroup
+	Priority            int
+	Status              TaskStatus
+	TriggerReason       string
+	RequiredSnapshots   []SnapshotKind
+	Dependencies        []TaskID
+	RequiredLeases      []LeaseKind
+	TeamPurpose         TeamPurpose
+	SafeZoneRequired    bool
+	EventConflictPolicy EventConflictPolicy
+	LastAttemptAt       time.Time
+	LastSuccessAt       time.Time
+	NextEligibleAt      time.Time
+	PeriodKey           string
+	SnapshotRevision    uint64
+	Generation          uint64
+	RetryCount          int
+	BlockReason         string
+	PendingOperation    string
+	Receipt             string
+	ActionLease         TaskLease
+	HeldLeases          []LeaseKind
+	Result              string
+}
+
+// TaskEvaluation is the complete desired state after reconciling authoritative
+// data. Scalar zero values clear prior progress; nil slice fields keep the
+// current runtime value, while a non-nil empty slice clears it.
+type TaskEvaluation struct {
+	Status            TaskStatus
+	Priority          int
+	TriggerReason     string
+	BlockReason       string
+	RequiredSnapshots []SnapshotKind
+	Dependencies      []TaskID
+	RequiredLeases    []LeaseKind
+	NextEligibleAt    time.Time
+	PeriodKey         string
+	PendingOperation  string
+	Receipt           string
+	Result            string
+}
+
+// TaskStepResult is returned after one bounded task step. Its scalar fields
+// replace prior progress. RetainLeases is explicit so a receipt wait can keep
+// an atomic item/dialog lease without accidentally retaining movement ownership.
+type TaskStepResult struct {
+	Status           TaskStatus
+	TriggerReason    string
+	BlockReason      string
+	NextEligibleAt   time.Time
+	PeriodKey        string
+	PendingOperation string
+	Receipt          string
+	Result           string
+	RetainLeases     []LeaseKind
+}
+
+// TaskSnapshotView exposes only scheduler metadata. Task adapters may type
+// assert the concrete snapshot when they need feature-specific data.
+type TaskSnapshotView interface {
+	SnapshotKnown(kind SnapshotKind) bool
+	SnapshotRevision(kind SnapshotKind) uint64
+	SnapshotGeneration() uint64
+	SafeZoneState() (safe bool, known bool)
+	EventWindowState() (active bool, known bool)
+}
+
+type TaskContext struct {
+	Now      time.Time
+	Snapshot TaskSnapshotView
+	State    TaskRuntimeState
+}
+
+type TaskStepContext struct {
+	TaskContext
+	Leases SchedulerState
+}
+
+type TaskReconcileFunc func(TaskContext) TaskEvaluation
+type TaskStepFunc func(TaskStepContext) TaskStepResult
+
+type TaskRegistration struct {
+	Definition TaskDefinition
+	Reconcile  TaskReconcileFunc
+	Step       TaskStepFunc
+}
+
+// CurrentTaskDefinitions is a catalog, not an active registry. Wiring code
+// registers adapters explicitly so no definition can emit actions by itself.
+var CurrentTaskDefinitions = []TaskDefinition{
+	currentTask(TaskIDRefreshNPCSnapshot, TaskGroupSnapshot, TaskPriorityRefreshNPCSnapshot,
+		[]SnapshotKind{SnapshotLogin}, nil, TeamPurposeNone, false, EventConflictAllow,
+		[]LeaseKind{LeaseAction}, "Request full NPC snapshots discovered through mini sync"),
+	currentTask(TaskIDRefreshTeamSnapshot, TaskGroupSnapshot, TaskPriorityRefreshTeamSnapshot,
+		[]SnapshotKind{SnapshotLogin}, nil, TeamPurposeNone, false, EventConflictAllow,
+		[]LeaseKind{LeaseAction}, "Request the authoritative team snapshot"),
+
+	currentTask(TaskIDOnboardGrantItems, TaskGroupOnboarding, TaskPriorityOnboardGrantItems,
+		[]SnapshotKind{SnapshotLogin, SnapshotInventory}, nil, TeamPurposeNone, false,
+		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog}, "Grant onboarding items"),
+	currentTask(TaskIDOnboardInitializeCharacter, TaskGroupOnboarding, TaskPriorityOnboardInitializeCharacter,
+		[]SnapshotKind{SnapshotCharacter, SnapshotInventory}, []TaskID{TaskIDOnboardGrantItems}, TeamPurposeNone,
+		false, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog}, "Initialize faction and route"),
+	currentTask(TaskIDOnboardHorse, TaskGroupOnboarding, TaskPriorityOnboardHorse,
+		[]SnapshotKind{SnapshotCharacter, SnapshotInventory, SnapshotEquipment},
+		[]TaskID{TaskIDOnboardInitializeCharacter}, TeamPurposeNone, false, EventConflictAllow,
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog}, "Receive and equip onboarding horse"),
+	currentTask(TaskIDAutoEquip, TaskGroupOnboarding, TaskPriorityAutoEquip,
+		[]SnapshotKind{SnapshotCharacter, SnapshotInventory, SnapshotEquipment}, nil, TeamPurposeNone,
+		true, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, "Equip onboarding equipment"),
+	currentTask(TaskIDEnsureMounted, TaskGroupOnboarding, TaskPriorityEnsureMounted,
+		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotWorld}, []TaskID{TaskIDOnboardHorse},
+		TeamPurposeNone, false, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Ensure mounted state"),
+
+	currentTask(TaskIDClanCreateTeam, TaskGroupClan, TaskPriorityClanCreateTeam,
+		[]SnapshotKind{SnapshotCharacter, SnapshotTeam, SnapshotOrganization}, nil, TeamPurposeCreateClan,
+		false, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Create the clan founding party"),
+	currentTask(TaskIDClanJoinCreateTeam, TaskGroupClan, TaskPriorityClanJoinCreateTeam,
+		[]SnapshotKind{SnapshotTeam, SnapshotOrganization}, nil, TeamPurposeCreateClan, false,
+		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Join the clan founding party"),
+	currentTask(TaskIDClanCreate, TaskGroupClan, TaskPriorityClanCreate,
+		[]SnapshotKind{SnapshotCharacter, SnapshotTeam, SnapshotOrganization, SnapshotWorld},
+		[]TaskID{TaskIDClanCreateTeam, TaskIDClanJoinCreateTeam}, TeamPurposeCreateClan, false,
+		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement, LeaseDialog}, "Create the clan"),
+	currentTask(TaskIDClanReleaseCreateTeam, TaskGroupClan, TaskPriorityClanReleaseCreateTeam,
+		[]SnapshotKind{SnapshotTeam, SnapshotOrganization}, []TaskID{TaskIDClanCreate}, TeamPurposeCreateClan,
+		false, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Release the clan founding party"),
+	currentTask(TaskIDClanInviteMembers, TaskGroupClan, TaskPriorityClanInviteMembers,
+		[]SnapshotKind{SnapshotOrganization}, []TaskID{TaskIDClanCreate}, TeamPurposeNone, false,
+		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Invite configured clan members"),
+	currentTask(TaskIDClanAppointOfficers, TaskGroupClan, TaskPriorityClanAppointOfficers,
+		[]SnapshotKind{SnapshotOrganization}, []TaskID{TaskIDClanCreate}, TeamPurposeNone, false,
+		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Appoint clan officers"),
+	currentTask(TaskIDClanFriendship, TaskGroupClan, TaskPriorityClanFriendship,
+		[]SnapshotKind{SnapshotOrganization, SnapshotFriends, SnapshotWorld}, []TaskID{TaskIDClanCreate}, TeamPurposeNone, false,
+		EventConflictAllow, []LeaseKind{LeaseAction}, "Add configured clan friends"),
+
+	currentTask(TaskIDGuildCreateTeam, TaskGroupGuild, TaskPriorityGuildCreateTeam,
+		[]SnapshotKind{SnapshotCharacter, SnapshotTeam, SnapshotOrganization}, []TaskID{TaskIDClanCreate},
+		TeamPurposeCreateGuild, false, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Create the guild founding party"),
+	currentTask(TaskIDGuildJoinCreateTeam, TaskGroupGuild, TaskPriorityGuildJoinCreateTeam,
+		[]SnapshotKind{SnapshotTeam, SnapshotOrganization}, []TaskID{TaskIDClanCreate}, TeamPurposeCreateGuild,
+		false, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Join the guild founding party"),
+	currentTask(TaskIDGuildCreate, TaskGroupGuild, TaskPriorityGuildCreate,
+		[]SnapshotKind{SnapshotCharacter, SnapshotTeam, SnapshotOrganization, SnapshotWorld},
+		[]TaskID{TaskIDGuildCreateTeam, TaskIDGuildJoinCreateTeam}, TeamPurposeCreateGuild, false,
+		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement, LeaseDialog}, "Create the guild"),
+	currentTask(TaskIDGuildReleaseCreateTeam, TaskGroupGuild, TaskPriorityGuildReleaseCreateTeam,
+		[]SnapshotKind{SnapshotTeam, SnapshotOrganization}, []TaskID{TaskIDGuildCreate}, TeamPurposeCreateGuild,
+		false, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Release the guild founding party"),
+	currentTask(TaskIDGuildAppointOfficers, TaskGroupGuild, TaskPriorityGuildAppointOfficers,
+		[]SnapshotKind{SnapshotOrganization}, []TaskID{TaskIDGuildCreate}, TeamPurposeNone, false,
+		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Invite guild clans and appoint offices"),
+
+	periodicMaintenanceTask(TaskIDRepairEquipment, TaskPriorityRepairEquipment,
+		[]SnapshotKind{SnapshotEquipment, SnapshotInventory}, nil,
+		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotInventory},
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, "Repair worn equipment"),
+	maintenanceTask(TaskIDClaimDailyEnergy, TaskPriorityClaimDailyEnergy,
+		[]SnapshotKind{SnapshotResources, SnapshotTeam}, nil,
+		[]LeaseKind{LeaseAction}, "Claim daily gather and make points"),
+	maintenanceTask(TaskIDClaimCash, TaskPriorityClaimCash,
+		[]SnapshotKind{SnapshotCharacter, SnapshotResources}, nil,
+		[]LeaseKind{LeaseAction}, "Claim cash required by a valid downstream plan"),
+	maintenanceTask(TaskIDClaimCraftRecipe, TaskPriorityClaimCraftRecipe,
+		[]SnapshotKind{SnapshotCrafting, SnapshotResources}, nil,
+		[]LeaseKind{LeaseAction}, "Claim a missing required recipe"),
+	maintenanceTask(TaskIDCraftCurrentEquipment, TaskPriorityCraftCurrentEquipment,
+		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotInventory, SnapshotResources, SnapshotCrafting},
+		[]TaskID{TaskIDClaimCash, TaskIDClaimCraftRecipe}, []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog},
+		"Craft current-level equipment"),
+	periodicMaintenanceTask(TaskIDCraftFutureEquipment, TaskPriorityCraftFutureEquipment,
+		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotInventory, SnapshotResources, SnapshotCrafting},
+		[]TaskID{TaskIDClaimCash, TaskIDClaimCraftRecipe, TaskIDCraftCurrentEquipment},
+		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotInventory, SnapshotResources, SnapshotCrafting},
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog},
+		"Craft equipment for a future level"),
+	periodicMaintenanceTask(TaskIDEquipNewEquipment, TaskPriorityEquipNewEquipment,
+		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotInventory}, nil,
+		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotInventory},
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, "Equip a confirmed upgrade"),
+	periodicMaintenanceTask(TaskIDTransferEnhancement, TaskPriorityTransferEnhancement,
+		[]SnapshotKind{SnapshotEquipment, SnapshotInventory, SnapshotResources}, nil,
+		[]SnapshotKind{SnapshotEquipment, SnapshotInventory, SnapshotResources},
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, "Transfer enhancement to replacement equipment"),
+	periodicMaintenanceTask(TaskIDEnhanceEquipment, TaskPriorityEnhanceEquipment,
+		[]SnapshotKind{SnapshotEquipment, SnapshotInventory, SnapshotResources, SnapshotCrafting}, nil,
+		[]SnapshotKind{SnapshotEquipment, SnapshotInventory, SnapshotResources, SnapshotCrafting},
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, "Enhance equipment from a complete matrix plan"),
+	periodicMaintenanceTask(TaskIDConvertCrystals, TaskPriorityConvertCrystals,
+		[]SnapshotKind{SnapshotInventory, SnapshotCrafting}, nil,
+		[]SnapshotKind{SnapshotInventory, SnapshotCrafting},
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, "Convert crystals required by another valid plan"),
+	periodicMaintenanceTask(TaskIDCraftShell, TaskPriorityCraftShell,
+		[]SnapshotKind{SnapshotCharacter, SnapshotInventory, SnapshotResources, SnapshotCrafting},
+		[]TaskID{TaskIDClaimCash, TaskIDClaimCraftRecipe, TaskIDCraftCurrentEquipment},
+		[]SnapshotKind{SnapshotCharacter, SnapshotInventory, SnapshotResources, SnapshotCrafting},
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog},
+		"Craft shells from surplus resources"),
+
+	currentTask(TaskIDAutoAcceptNormalTeam, TaskGroupNormal, TaskPriorityAutoAcceptNormalTeam,
+		[]SnapshotKind{SnapshotTeam}, nil, TeamPurposeNormalGroup, false, EventConflictAllow,
+		[]LeaseKind{LeaseAction, LeaseMovement}, "Accept a normal party invite"),
+	currentTask(TaskIDMove, TaskGroupNormal, TaskPriorityMove,
+		[]SnapshotKind{SnapshotCharacter, SnapshotWorld}, nil, TeamPurposeNone, false, EventConflictAllow,
+		[]LeaseKind{LeaseAction, LeaseMovement}, "Execute requested movement"),
+	currentTask(TaskIDFormation, TaskGroupNormal, TaskPriorityFormation,
+		[]SnapshotKind{SnapshotWorld, SnapshotTeam}, nil, TeamPurposeNormalGroup, false, EventConflictAllow,
+		[]LeaseKind{LeaseAction, LeaseMovement}, "Move to the assigned formation slot"),
+	currentTask(TaskIDFollowLeader, TaskGroupNormal, TaskPriorityFollowLeader,
+		[]SnapshotKind{SnapshotWorld, SnapshotTeam}, nil, TeamPurposeNormalGroup, false, EventConflictAllow,
+		[]LeaseKind{LeaseAction, LeaseMovement}, "Follow the current party leader"),
+	currentTask(TaskIDUseQianKunTalisman, TaskGroupNormal, TaskPriorityUseQianKunTalisman,
+		[]SnapshotKind{SnapshotWorld, SnapshotTeam, SnapshotInventory}, nil, TeamPurposeNormalGroup, false,
+		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog}, "Use a Qian Kun talisman"),
+	currentTask(TaskIDFriendship, TaskGroupNormal, TaskPriorityFriendship,
+		[]SnapshotKind{SnapshotWorld, SnapshotTeam, SnapshotOrganization, SnapshotFriends}, nil, TeamPurposeNone, false,
+		EventConflictAllow, []LeaseKind{LeaseAction}, "Add a validated friend"),
+	currentTask(TaskIDTradeShell, TaskGroupNormal, TaskPriorityTradeShell,
+		[]SnapshotKind{SnapshotWorld, SnapshotTeam, SnapshotInventory}, nil,
+		TeamPurposeNormalGroup, true, EventConflictParkWhenActive,
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog}, "Trade confirmed shell inventory"),
+}
+
+func currentTask(id TaskID, group TaskGroup, priority int, snapshots []SnapshotKind,
+	dependencies []TaskID, purpose TeamPurpose, safeZone bool, eventPolicy EventConflictPolicy,
+	leases []LeaseKind, description string) TaskDefinition {
+	return TaskDefinition{
+		TaskID: id, TaskGroup: group, Priority: priority,
+		RequiredSnapshots: cloneSnapshotKinds(snapshots), Dependencies: cloneTaskIDs(dependencies),
+		TeamPurpose: purpose, SafeZoneRequired: safeZone, EventConflictPolicy: eventPolicy,
+		RequiredLeases: cloneLeaseKinds(leases), Description: description,
+	}
+}
+
+func maintenanceTask(id TaskID, priority int, snapshots []SnapshotKind, dependencies []TaskID,
+	leases []LeaseKind, description string) TaskDefinition {
+	definition := currentTask(id, TaskGroupMaintenance, priority, snapshots, dependencies, TeamPurposeNone,
+		true, EventConflictParkWhenActive, leases, description)
+	definition.ConflictsWithItemWorkflow = true
+	return definition
+}
+
+func periodicMaintenanceTask(id TaskID, priority int, snapshots []SnapshotKind, dependencies []TaskID,
+	recheckSnapshots []SnapshotKind, leases []LeaseKind, description string) TaskDefinition {
+	definition := maintenanceTask(id, priority, snapshots, dependencies, leases, description)
+	definition.RecheckInterval = maintenanceTaskRecheckInterval
+	definition.RecheckSnapshots = cloneSnapshotKinds(recheckSnapshots)
+	return definition
+}
+
+func cloneTaskDefinition(definition TaskDefinition) TaskDefinition {
+	definition.RequiredSnapshots = cloneSnapshotKinds(definition.RequiredSnapshots)
+	definition.RecheckSnapshots = cloneSnapshotKinds(definition.RecheckSnapshots)
+	definition.Dependencies = cloneTaskIDs(definition.Dependencies)
+	definition.RequiredLeases = cloneLeaseKinds(definition.RequiredLeases)
+	return definition
+}
+
+func cloneTaskRuntimeState(state TaskRuntimeState) TaskRuntimeState {
+	state.RequiredSnapshots = cloneSnapshotKinds(state.RequiredSnapshots)
+	state.Dependencies = cloneTaskIDs(state.Dependencies)
+	state.RequiredLeases = cloneLeaseKinds(state.RequiredLeases)
+	state.HeldLeases = cloneLeaseKinds(state.HeldLeases)
+	return state
+}
+
+func cloneSnapshotKinds(values []SnapshotKind) []SnapshotKind {
+	return append([]SnapshotKind(nil), values...)
+}
+
+func cloneTaskIDs(values []TaskID) []TaskID {
+	return append([]TaskID(nil), values...)
+}
+
+func cloneLeaseKinds(values []LeaseKind) []LeaseKind {
+	return append([]LeaseKind(nil), values...)
+}

@@ -87,9 +87,7 @@ func (b *Bot) captureTaskSnapshot(now time.Time) botTaskSnapshot {
 	if b == nil {
 		return snapshot
 	}
-	if b.items != nil {
-		snapshot.LoginReady = b.items.loginReady
-	}
+	snapshot.LoginReady = b.loginReady
 	// GameServer emits PLAYER_LOGIN_END only after loading items, life skills,
 	// and recipes. This marker also makes an empty inventory authoritative.
 	snapshot.Inventory.Known = snapshot.LoginReady
@@ -190,33 +188,7 @@ func (b *Bot) captureOrganizationTaskSnapshot(now time.Time) taskOrganizationSna
 	snapshot.MembershipKnown = b.organizer.MembershipKnown()
 	snapshot.Pending, snapshot.PendingReason = b.organizer.TaskPending(now)
 	if b.organizer.coordinator != nil {
-		config := b.organizer.coordinator.Config()
-		capabilities := make([]string, 0, 8)
-		if config.TeamEnabled {
-			capabilities = append(capabilities, "team")
-		}
-		if config.CreateEnabled {
-			capabilities = append(capabilities, "create")
-		}
-		if config.InviteEnabled {
-			capabilities = append(capabilities, "invite")
-		}
-		if config.PromotionEnabled {
-			capabilities = append(capabilities, "promote")
-		}
-		if config.OfficeEnabled {
-			capabilities = append(capabilities, "office")
-		}
-		if config.TravelEnabled {
-			capabilities = append(capabilities, "travel")
-		}
-		if config.CashGrantEnabled {
-			capabilities = append(capabilities, "cash_grant")
-		}
-		if config.FriendshipEnabled {
-			capabilities = append(capabilities, "friendship")
-		}
-		snapshot.Capabilities = strings.Join(capabilities, ",")
+		snapshot.Capabilities = "team,create,invite,promote,office,travel,cash_grant,friendship"
 	}
 	if b.organizer.hasKinState {
 		snapshot.KinID = uint32(b.organizer.kinState.KinID)

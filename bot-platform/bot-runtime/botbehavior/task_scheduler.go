@@ -1,0 +1,800 @@
+package botbehavior
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	defaultTaskRetryBase = time.Second
+	defaultTaskRetryCap  = 30 * time.Minute
+)
+
+type TaskTransitionLogger interface {
+	Event(event string, keyValues ...any)
+}
+
+// TaskScheduler reconciles independently registered task states and executes
+// at most one bounded step per RunOne call.
+type TaskScheduler struct {
+	character string
+	log       TaskTransitionLogger
+
+	registrations map[TaskID]TaskRegistration
+	states        map[TaskID]TaskRuntimeState
+	order         []TaskID
+	leases        SchedulerState
+}
+
+// Scheduler is the short public name used by runtime wiring.
+type Scheduler = TaskScheduler
+
+func NewTaskScheduler(character string, log TaskTransitionLogger) *TaskScheduler {
+	return &TaskScheduler{
+		character:     character,
+		log:           log,
+		registrations: make(map[TaskID]TaskRegistration),
+		states:        make(map[TaskID]TaskRuntimeState),
+	}
+}
+
+func NewScheduler(character string, log TaskTransitionLogger) *TaskScheduler {
+	return NewTaskScheduler(character, log)
+}
+
+func (scheduler *TaskScheduler) Register(registration TaskRegistration) error {
+	if scheduler == nil {
+		return fmt.Errorf("task scheduler is nil")
+	}
+	definition := cloneTaskDefinition(registration.Definition)
+	if definition.TaskID == "" {
+		return fmt.Errorf("task ID is required")
+	}
+	if definition.TaskGroup == "" {
+		return fmt.Errorf("task %s has no group", definition.TaskID)
+	}
+	if registration.Reconcile == nil {
+		return fmt.Errorf("task %s has no reconcile callback", definition.TaskID)
+	}
+	if registration.Step == nil {
+		return fmt.Errorf("task %s has no step callback", definition.TaskID)
+	}
+	for _, kind := range definition.RequiredLeases {
+		if !knownLeaseKind(kind) {
+			return fmt.Errorf("task %s has invalid lease kind %q", definition.TaskID, kind)
+		}
+	}
+	if _, exists := scheduler.registrations[definition.TaskID]; exists {
+		return fmt.Errorf("task %s is already registered", definition.TaskID)
+	}
+
+	registration.Definition = definition
+	scheduler.registrations[definition.TaskID] = registration
+	scheduler.order = append(scheduler.order, definition.TaskID)
+	scheduler.states[definition.TaskID] = TaskRuntimeState{
+		TaskID:              definition.TaskID,
+		TaskGroup:           definition.TaskGroup,
+		Priority:            definition.Priority,
+		Status:              TaskStatusWaitingData,
+		TriggerReason:       "registered",
+		RequiredSnapshots:   cloneSnapshotKinds(definition.RequiredSnapshots),
+		Dependencies:        cloneTaskIDs(definition.Dependencies),
+		RequiredLeases:      cloneLeaseKinds(definition.RequiredLeases),
+		TeamPurpose:         definition.TeamPurpose,
+		SafeZoneRequired:    definition.SafeZoneRequired,
+		EventConflictPolicy: definition.EventConflictPolicy,
+		BlockReason:         "snapshot_not_reconciled",
+	}
+	return nil
+}
+
+// Reconcile updates every task from the same authoritative snapshot. Callbacks
+// must be observational; packet emission belongs only in Step.
+func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Time) {
+	if scheduler == nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	generation := uint64(0)
+	if snapshot != nil {
+		generation = snapshot.SnapshotGeneration()
+	}
+	scheduler.releaseStaleGeneration(generation)
+	generationKnown := snapshot != nil && generation != 0
+
+	oldStates := make(map[TaskID]TaskRuntimeState, len(scheduler.order))
+	for _, id := range scheduler.order {
+		registration := scheduler.registrations[id]
+		oldState := cloneTaskRuntimeState(scheduler.states[id])
+		oldStates[id] = oldState
+		state := cloneTaskRuntimeState(oldState)
+		state.TaskID = registration.Definition.TaskID
+		state.TaskGroup = registration.Definition.TaskGroup
+		state.Priority = registration.Definition.Priority
+		state.RequiredSnapshots = cloneSnapshotKinds(registration.Definition.RequiredSnapshots)
+		state.Dependencies = cloneTaskIDs(registration.Definition.Dependencies)
+		state.RequiredLeases = cloneLeaseKinds(registration.Definition.RequiredLeases)
+		state.TeamPurpose = registration.Definition.TeamPurpose
+		state.SafeZoneRequired = registration.Definition.SafeZoneRequired
+		state.EventConflictPolicy = registration.Definition.EventConflictPolicy
+
+		generationInvalidated := generationKnown && generation != state.Generation && state.Generation != 0
+		if generationKnown && generation != state.Generation {
+			if generationInvalidated {
+				scheduler.releaseOwner(id)
+				state.PendingOperation = ""
+				state.Receipt = ""
+				state.NextEligibleAt = time.Time{}
+				state.SnapshotRevision = 0
+				state.RetryCount = 0
+			}
+			state.Generation = generation
+		}
+
+		switch {
+		case generationInvalidated:
+			state.Status = TaskStatusFailedSafe
+			state.TriggerReason = "generation_changed"
+			state.BlockReason = "pending_operation_invalidated"
+			state.Result = "failed_safe"
+		case snapshot == nil:
+			state.Status = TaskStatusWaitingData
+			state.TriggerReason = "scheduler_policy"
+			state.BlockReason = "snapshot_unavailable"
+			state.SnapshotRevision = 0
+		case reuseCadencedTaskState(registration.Definition, state, snapshot, now):
+			// Keep the last authoritative decision until its cadence expires. A
+			// relevant snapshot revision change bypasses this cache immediately.
+		default:
+			evaluation := callTaskReconcile(registration.Reconcile, TaskContext{
+				Now: now, Snapshot: snapshot, State: cloneTaskRuntimeState(state),
+			})
+			state = applyTaskEvaluation(state, evaluation)
+			if evaluation.NextEligibleAt.IsZero() &&
+				(oldState.Status == TaskStatusCooldown || oldState.Status == TaskStatusFailedRetryable) &&
+				oldState.NextEligibleAt.After(now) {
+				state.NextEligibleAt = oldState.NextEligibleAt
+			}
+			if state.Status == "" {
+				state.Status = TaskStatusParked
+				state.BlockReason = "reconcile_returned_empty_status"
+				state.TriggerReason = "scheduler_validation"
+			}
+			state.SnapshotRevision = taskRecheckRevision(snapshot, registration.Definition)
+			applyTaskRecheckCadence(registration.Definition, &state, now)
+		}
+		scheduler.states[id] = cloneTaskRuntimeState(state)
+	}
+
+	// Finalize snapshot, event, safe-zone, and cooldown gates for every task
+	// before evaluating cross-task dependencies.
+	for _, id := range scheduler.order {
+		oldState := oldStates[id]
+		state := cloneTaskRuntimeState(scheduler.states[id])
+		normalizeTaskOutcome(oldState, &state, now)
+		if state.Status != TaskStatusFailedSafe {
+			if status, reason, blocked := scheduler.blockedBySchedulerPolicy(state, snapshot, now); blocked {
+				state.Status = status
+				state.BlockReason = reason
+				state.TriggerReason = "scheduler_policy"
+			}
+		}
+		scheduler.states[id] = cloneTaskRuntimeState(state)
+	}
+
+	// All dependency states are now final for this snapshot, so registration
+	// order cannot affect whether a READY task is eligible.
+	for _, id := range scheduler.order {
+		oldState := oldStates[id]
+		state := cloneTaskRuntimeState(scheduler.states[id])
+		if state.Status == TaskStatusReady {
+			if reason, blocked := scheduler.blockedByDependencies(state); blocked {
+				state.Status = TaskStatusParked
+				state.BlockReason = reason
+				state.TriggerReason = "scheduler_policy"
+			}
+		}
+		scheduler.finishReconcile(oldState, state, now)
+	}
+}
+
+// RunOne reconciles the latest snapshot, selects the highest-priority READY
+// task whose leases can be acquired, and executes exactly one finite step.
+func (scheduler *TaskScheduler) RunOne(snapshot TaskSnapshotView, now time.Time) (TaskID, bool) {
+	if scheduler == nil {
+		return "", false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	scheduler.Reconcile(snapshot, now)
+
+	candidates := scheduler.readyTasks(now)
+	for _, id := range candidates {
+		state := cloneTaskRuntimeState(scheduler.states[id])
+		acquired, _ := scheduler.acquireLeases(
+			id, state.Generation, state.RequiredLeases, now,
+		)
+		if !acquired {
+			continue
+		}
+
+		oldState := cloneTaskRuntimeState(state)
+		state.Status = TaskStatusRunning
+		state.TriggerReason = "selected"
+		state.BlockReason = ""
+		state.LastAttemptAt = now
+		scheduler.syncTaskLeases(&state)
+		scheduler.states[id] = cloneTaskRuntimeState(state)
+		scheduler.logTransition(oldState, state, now)
+
+		registration := scheduler.registrations[id]
+		result := callTaskStep(registration.Step, TaskStepContext{
+			TaskContext: TaskContext{
+				Now: now, Snapshot: snapshot, State: cloneTaskRuntimeState(state),
+			},
+			Leases: scheduler.leases,
+		})
+
+		oldState = cloneTaskRuntimeState(state)
+		state = applyTaskStepResult(state, result)
+		if state.Status == "" || state.Status == TaskStatusRunning {
+			state.Status = TaskStatusReady
+			if state.TriggerReason == "" {
+				state.TriggerReason = "bounded_step_complete"
+			}
+		}
+		applyTaskRecheckCadence(registration.Definition, &state, now)
+		normalizeTaskOutcome(oldState, &state, now)
+
+		retain := result.RetainLeases
+		if state.Status != TaskStatusWaitingReceipt {
+			retain = nil
+		}
+		scheduler.releaseExcept(id, retain)
+		scheduler.syncTaskLeases(&state)
+		scheduler.states[id] = cloneTaskRuntimeState(state)
+		scheduler.logTransition(oldState, state, now)
+		return id, true
+	}
+	return "", false
+}
+
+func (scheduler *TaskScheduler) States() []TaskRuntimeState {
+	if scheduler == nil {
+		return nil
+	}
+	states := make([]TaskRuntimeState, 0, len(scheduler.order))
+	for _, id := range scheduler.order {
+		states = append(states, cloneTaskRuntimeState(scheduler.states[id]))
+	}
+	return states
+}
+
+func (scheduler *TaskScheduler) State(id TaskID) (TaskRuntimeState, bool) {
+	if scheduler == nil {
+		return TaskRuntimeState{}, false
+	}
+	state, exists := scheduler.states[id]
+	return cloneTaskRuntimeState(state), exists
+}
+
+func (scheduler *TaskScheduler) Leases() SchedulerState {
+	if scheduler == nil {
+		return SchedulerState{}
+	}
+	return scheduler.leases
+}
+
+func (scheduler *TaskScheduler) finishReconcile(oldState, state TaskRuntimeState, now time.Time) {
+	if state.Status == TaskStatusWaitingReceipt {
+		scheduler.releaseExcept(state.TaskID, state.RequiredLeases)
+	} else if !taskStatusMayHoldLeases(state.Status) {
+		scheduler.releaseOwner(state.TaskID)
+	}
+	scheduler.syncTaskLeases(&state)
+	scheduler.states[state.TaskID] = cloneTaskRuntimeState(state)
+	scheduler.logTransition(oldState, state, now)
+}
+
+func (scheduler *TaskScheduler) blockedBySchedulerPolicy(state TaskRuntimeState,
+	snapshot TaskSnapshotView, now time.Time) (TaskStatus, string, bool) {
+
+	if snapshot == nil {
+		return TaskStatusWaitingData, "snapshot_unavailable", true
+	}
+	for _, kind := range state.RequiredSnapshots {
+		if !snapshot.SnapshotKnown(kind) {
+			return TaskStatusWaitingData, "snapshot_unknown:" + string(kind), true
+		}
+	}
+	if state.Status == TaskStatusFailedRetryable {
+		if !state.NextEligibleAt.IsZero() && now.Before(state.NextEligibleAt) {
+			return TaskStatusCooldown, "next_eligible_at", true
+		}
+		return "", "", false
+	}
+	if state.Status != TaskStatusReady {
+		return "", "", false
+	}
+	if registration, exists := scheduler.registrations[state.TaskID]; exists &&
+		registration.Definition.ConflictsWithItemWorkflow {
+		itemLease := scheduler.leases.ItemLease
+		if itemLease.Held() && itemLease.Owner != state.TaskID {
+			return TaskStatusParked, "item_workflow_owned_by:" + string(itemLease.Owner), true
+		}
+	}
+	for _, kind := range state.RequiredLeases {
+		if !knownLeaseKind(kind) {
+			return TaskStatusFailedSafe, "invalid_lease_kind:" + string(kind), true
+		}
+	}
+	if state.SafeZoneRequired {
+		safe, known := snapshot.SafeZoneState()
+		if !known {
+			return TaskStatusWaitingData, "safe_zone_unknown", true
+		}
+		if !safe {
+			return TaskStatusParked, "safe_zone_required", true
+		}
+	}
+	if state.EventConflictPolicy != EventConflictAllow && state.EventConflictPolicy != "" {
+		active, known := snapshot.EventWindowState()
+		switch state.EventConflictPolicy {
+		case EventConflictParkWhenActive:
+			if !known {
+				return TaskStatusWaitingData, "event_window_unknown", true
+			}
+			if active {
+				return TaskStatusParked, "event_window_active", true
+			}
+		case EventConflictRequireActive:
+			if !known {
+				return TaskStatusWaitingData, "event_window_unknown", true
+			}
+			if !active {
+				return TaskStatusParked, "event_window_inactive", true
+			}
+		}
+	}
+	// Receipt waits keep their semantic state (and any explicitly retained
+	// leases) between polls. readyTasks already suppresses the next Step until
+	// NextEligibleAt; converting the wait to COOLDOWN here would release its
+	// leases and can cancel an in-flight movement before the next poll.
+	if state.Status != TaskStatusWaitingReceipt &&
+		!state.NextEligibleAt.IsZero() && now.Before(state.NextEligibleAt) {
+		return TaskStatusCooldown, "next_eligible_at", true
+	}
+	return "", "", false
+}
+
+func (scheduler *TaskScheduler) blockedByDependencies(state TaskRuntimeState) (string, bool) {
+	for _, dependency := range state.Dependencies {
+		dependencyState, exists := scheduler.states[dependency]
+		if !exists {
+			return "dependency_unregistered:" + string(dependency), true
+		}
+		if !taskDependencySatisfied(dependencyState.Status) {
+			return "dependency_pending:" + string(dependency), true
+		}
+	}
+	return "", false
+}
+
+func (scheduler *TaskScheduler) readyTasks(now time.Time) []TaskID {
+	ready := make([]TaskID, 0, len(scheduler.order))
+	orderIndex := make(map[TaskID]int, len(scheduler.order))
+	for index, id := range scheduler.order {
+		orderIndex[id] = index
+		state := scheduler.states[id]
+		if (state.Status == TaskStatusReady || state.Status == TaskStatusWaitingReceipt) &&
+			(state.NextEligibleAt.IsZero() || !now.Before(state.NextEligibleAt)) {
+			ready = append(ready, id)
+		}
+	}
+	sort.SliceStable(ready, func(left, right int) bool {
+		leftState := scheduler.states[ready[left]]
+		rightState := scheduler.states[ready[right]]
+		if leftState.Priority != rightState.Priority {
+			return leftState.Priority > rightState.Priority
+		}
+		if leftState.Status != rightState.Status {
+			return leftState.Status == TaskStatusReady
+		}
+		return orderIndex[ready[left]] < orderIndex[ready[right]]
+	})
+	return ready
+}
+
+func (scheduler *TaskScheduler) acquireLeases(owner TaskID, generation uint64,
+	kinds []LeaseKind, now time.Time) (bool, TaskID) {
+
+	uniqueKinds := uniqueLeaseKinds(kinds)
+	preemptOwners := make(map[TaskID]struct{})
+	for _, kind := range uniqueKinds {
+		lease := scheduler.leases.Lease(kind)
+		if !lease.Held() || lease.Owner == owner {
+			continue
+		}
+		if scheduler.canPreempt(owner, lease.Owner) {
+			preemptOwners[lease.Owner] = struct{}{}
+			continue
+		}
+		return false, lease.Owner
+	}
+
+	// Do not preempt any holder until every requested lease is known to be
+	// acquirable; otherwise a failed multi-lease request would partially mutate
+	// scheduler ownership.
+	for preemptOwner := range preemptOwners {
+		scheduler.preemptOwner(preemptOwner, owner, now)
+	}
+	for _, kind := range uniqueKinds {
+		lease := scheduler.leases.Lease(kind)
+		if lease.Held() && lease.Owner == owner && lease.Generation == generation {
+			continue
+		}
+		scheduler.leases.Epoch++
+		scheduler.setLease(kind, TaskLease{
+			Kind: kind, Owner: owner, AcquiredAt: now,
+			Generation: generation, Epoch: scheduler.leases.Epoch,
+		})
+	}
+	return true, ""
+}
+
+func (scheduler *TaskScheduler) canPreempt(candidate, holder TaskID) bool {
+	candidateState, candidateExists := scheduler.states[candidate]
+	holderState, holderExists := scheduler.states[holder]
+	if !candidateExists || !holderExists || candidateState.Priority <= holderState.Priority {
+		return false
+	}
+	if holderState.Status == TaskStatusRunning || holderState.Status == TaskStatusFailedSafe {
+		return false
+	}
+	if holderState.Status == TaskStatusWaitingReceipt {
+		// Item and dialog receipts are atomic. Pure movement/action waits are
+		// interruptible so event or organization work can take ownership.
+		return scheduler.leases.ItemLease.Owner != holder &&
+			scheduler.leases.DialogLease.Owner != holder
+	}
+	return true
+}
+
+func (scheduler *TaskScheduler) releaseOwner(owner TaskID) {
+	if scheduler == nil || owner == "" {
+		return
+	}
+	released := false
+	for _, kind := range []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog} {
+		lease := scheduler.leases.Lease(kind)
+		if lease.Owner == owner {
+			scheduler.setLease(kind, TaskLease{})
+			released = true
+		}
+	}
+	if released {
+		if state, exists := scheduler.states[owner]; exists {
+			scheduler.syncTaskLeases(&state)
+			scheduler.states[owner] = cloneTaskRuntimeState(state)
+		}
+	}
+}
+
+func (scheduler *TaskScheduler) preemptOwner(holder, candidate TaskID, now time.Time) {
+	oldState, exists := scheduler.states[holder]
+	oldState = cloneTaskRuntimeState(oldState)
+	scheduler.releaseOwner(holder)
+	if !exists {
+		return
+	}
+	state := cloneTaskRuntimeState(scheduler.states[holder])
+	state.Status = TaskStatusParked
+	state.TriggerReason = "preempted"
+	state.BlockReason = "preempted_by:" + string(candidate)
+	scheduler.states[holder] = cloneTaskRuntimeState(state)
+	scheduler.logTransition(oldState, state, now)
+}
+
+func (scheduler *TaskScheduler) releaseExcept(owner TaskID, retained []LeaseKind) {
+	retain := make(map[LeaseKind]struct{}, len(retained))
+	for _, kind := range retained {
+		retain[kind] = struct{}{}
+	}
+	for _, kind := range []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog} {
+		lease := scheduler.leases.Lease(kind)
+		if lease.Owner != owner {
+			continue
+		}
+		if _, keep := retain[kind]; !keep {
+			scheduler.setLease(kind, TaskLease{})
+		}
+	}
+}
+
+func (scheduler *TaskScheduler) releaseStaleGeneration(generation uint64) {
+	if scheduler == nil || generation == 0 {
+		return
+	}
+	for _, kind := range []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog} {
+		lease := scheduler.leases.Lease(kind)
+		if lease.Held() && lease.Generation != generation {
+			scheduler.setLease(kind, TaskLease{})
+		}
+	}
+}
+
+func (scheduler *TaskScheduler) setLease(kind LeaseKind, lease TaskLease) {
+	switch kind {
+	case LeaseAction:
+		scheduler.leases.ActionLease = lease
+	case LeaseMovement:
+		scheduler.leases.MovementLease = lease
+	case LeaseItem:
+		scheduler.leases.ItemLease = lease
+	case LeaseDialog:
+		scheduler.leases.DialogLease = lease
+	}
+}
+
+func (scheduler *TaskScheduler) syncTaskLeases(state *TaskRuntimeState) {
+	if scheduler == nil || state == nil {
+		return
+	}
+	state.ActionLease = TaskLease{}
+	state.HeldLeases = state.HeldLeases[:0]
+	for _, kind := range []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog} {
+		lease := scheduler.leases.Lease(kind)
+		if lease.Owner != state.TaskID {
+			continue
+		}
+		state.HeldLeases = append(state.HeldLeases, kind)
+		if kind == LeaseAction {
+			state.ActionLease = lease
+		}
+	}
+}
+
+func (scheduler *TaskScheduler) logTransition(oldState, newState TaskRuntimeState, now time.Time) {
+	if scheduler == nil || scheduler.log == nil || !significantTaskChange(oldState, newState, now) {
+		return
+	}
+	scheduler.log.Event("TASK_STATE_CHANGE",
+		"character", scheduler.character,
+		"task_id", newState.TaskID,
+		"task_group", newState.TaskGroup,
+		"old_status", oldState.Status,
+		"new_status", newState.Status,
+		"trigger_reason", newState.TriggerReason,
+		"block_reason", newState.BlockReason,
+		"priority", newState.Priority,
+		"snapshot_revision", newState.SnapshotRevision,
+		"generation", newState.Generation,
+		"team_purpose", newState.TeamPurpose,
+		"lease_owner", taskLeaseSummary(newState),
+		"period_key", newState.PeriodKey,
+		"next_eligible_at", formatTaskTime(newState.NextEligibleAt),
+		"pending_operation", newState.PendingOperation,
+		"receipt", newState.Receipt,
+		"result", newState.Result)
+}
+
+func applyTaskEvaluation(state TaskRuntimeState, evaluation TaskEvaluation) TaskRuntimeState {
+	state.Status = evaluation.Status
+	if evaluation.Priority != 0 {
+		state.Priority = evaluation.Priority
+	}
+	state.TriggerReason = evaluation.TriggerReason
+	state.BlockReason = evaluation.BlockReason
+	if evaluation.RequiredSnapshots != nil {
+		state.RequiredSnapshots = cloneSnapshotKinds(evaluation.RequiredSnapshots)
+	}
+	if evaluation.Dependencies != nil {
+		state.Dependencies = cloneTaskIDs(evaluation.Dependencies)
+	}
+	if evaluation.RequiredLeases != nil {
+		state.RequiredLeases = cloneLeaseKinds(evaluation.RequiredLeases)
+	}
+	state.NextEligibleAt = evaluation.NextEligibleAt
+	state.PeriodKey = evaluation.PeriodKey
+	state.PendingOperation = evaluation.PendingOperation
+	state.Receipt = evaluation.Receipt
+	state.Result = evaluation.Result
+	return state
+}
+
+func applyTaskStepResult(state TaskRuntimeState, result TaskStepResult) TaskRuntimeState {
+	state.Status = result.Status
+	state.TriggerReason = result.TriggerReason
+	state.BlockReason = result.BlockReason
+	state.NextEligibleAt = result.NextEligibleAt
+	state.PeriodKey = result.PeriodKey
+	state.PendingOperation = result.PendingOperation
+	state.Receipt = result.Receipt
+	state.Result = result.Result
+	return state
+}
+
+func callTaskReconcile(callback TaskReconcileFunc, context TaskContext) (evaluation TaskEvaluation) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			evaluation = TaskEvaluation{
+				Status: TaskStatusFailedSafe, TriggerReason: "reconcile_panic",
+				BlockReason: fmt.Sprintf("panic:%v", recovered), Result: "failed_safe",
+			}
+		}
+	}()
+	return callback(context)
+}
+
+func callTaskStep(callback TaskStepFunc, context TaskStepContext) (result TaskStepResult) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			result = TaskStepResult{
+				Status: TaskStatusFailedSafe, TriggerReason: "step_panic",
+				BlockReason: fmt.Sprintf("panic:%v", recovered), Result: "failed_safe",
+			}
+		}
+	}()
+	return callback(context)
+}
+
+func requiredSnapshotRevision(snapshot TaskSnapshotView, required []SnapshotKind) uint64 {
+	if snapshot == nil {
+		return 0
+	}
+	var revision uint64
+	for _, kind := range required {
+		revision += snapshot.SnapshotRevision(kind)
+	}
+	return revision
+}
+
+func taskRecheckRevision(snapshot TaskSnapshotView, definition TaskDefinition) uint64 {
+	kinds := definition.RecheckSnapshots
+	if len(kinds) == 0 {
+		kinds = definition.RequiredSnapshots
+	}
+	return requiredSnapshotRevision(snapshot, kinds)
+}
+
+func reuseCadencedTaskState(definition TaskDefinition, state TaskRuntimeState,
+	snapshot TaskSnapshotView, now time.Time) bool {
+
+	if definition.RecheckInterval <= 0 || state.NextEligibleAt.IsZero() ||
+		!now.Before(state.NextEligibleAt) {
+		return false
+	}
+	if state.Status != TaskStatusNotApplicable && state.Status != TaskStatusDoneForPeriod {
+		return false
+	}
+	return state.SnapshotRevision == taskRecheckRevision(snapshot, definition)
+}
+
+func applyTaskRecheckCadence(definition TaskDefinition, state *TaskRuntimeState, now time.Time) {
+	if state == nil || definition.RecheckInterval <= 0 {
+		return
+	}
+	if state.Status != TaskStatusNotApplicable && state.Status != TaskStatusDoneForPeriod {
+		return
+	}
+	if state.NextEligibleAt.IsZero() || !state.NextEligibleAt.After(now) {
+		state.NextEligibleAt = now.Add(definition.RecheckInterval)
+	}
+}
+
+func normalizeTaskOutcome(oldState TaskRuntimeState, state *TaskRuntimeState, now time.Time) {
+	if state == nil {
+		return
+	}
+	if oldState.Status == TaskStatusRunning && state.Status != TaskStatusFailedRetryable &&
+		state.Status != TaskStatusFailedSafe {
+		state.RetryCount = 0
+	}
+	if state.Status == TaskStatusFailedRetryable {
+		newFailure := oldState.Status != TaskStatusFailedRetryable && oldState.Status != TaskStatusCooldown
+		retryElapsed := oldState.Status == TaskStatusCooldown && !oldState.NextEligibleAt.IsZero() &&
+			!now.Before(oldState.NextEligibleAt)
+		if newFailure || retryElapsed {
+			state.RetryCount = oldState.RetryCount + 1
+		} else if state.RetryCount < oldState.RetryCount {
+			state.RetryCount = oldState.RetryCount
+		}
+		if state.NextEligibleAt.IsZero() && oldState.NextEligibleAt.After(now) {
+			state.NextEligibleAt = oldState.NextEligibleAt
+		}
+		if state.NextEligibleAt.IsZero() || !state.NextEligibleAt.After(now) {
+			state.NextEligibleAt = now.Add(defaultTaskRetryDelay(state.RetryCount))
+		}
+	}
+	if state.Status == TaskStatusDoneForPeriod && oldState.Status != TaskStatusDoneForPeriod {
+		if oldState.Status == TaskStatusRunning || oldState.Status == TaskStatusWaitingReceipt {
+			state.LastSuccessAt = now
+		}
+		state.RetryCount = 0
+	}
+}
+
+func taskStatusMayHoldLeases(status TaskStatus) bool {
+	return status == TaskStatusRunning || status == TaskStatusWaitingReceipt
+}
+
+func taskDependencySatisfied(status TaskStatus) bool {
+	return status == TaskStatusDoneForPeriod || status == TaskStatusNotApplicable
+}
+
+func defaultTaskRetryDelay(attempt int) time.Duration {
+	if attempt < 1 {
+		attempt = 1
+	}
+	delay := defaultTaskRetryBase
+	for retry := 1; retry < attempt && delay < defaultTaskRetryCap; retry++ {
+		if delay >= defaultTaskRetryCap/2 {
+			return defaultTaskRetryCap
+		}
+		delay *= 2
+	}
+	if delay > defaultTaskRetryCap {
+		return defaultTaskRetryCap
+	}
+	return delay
+}
+
+func uniqueLeaseKinds(kinds []LeaseKind) []LeaseKind {
+	seen := make(map[LeaseKind]struct{}, len(kinds))
+	result := make([]LeaseKind, 0, len(kinds))
+	for _, kind := range kinds {
+		if kind == "" {
+			continue
+		}
+		if _, exists := seen[kind]; exists {
+			continue
+		}
+		seen[kind] = struct{}{}
+		result = append(result, kind)
+	}
+	return result
+}
+
+func knownLeaseKind(kind LeaseKind) bool {
+	switch kind {
+	case LeaseAction, LeaseMovement, LeaseItem, LeaseDialog:
+		return true
+	default:
+		return false
+	}
+}
+
+func significantTaskChange(oldState, newState TaskRuntimeState, now time.Time) bool {
+	if oldState.Status != newState.Status ||
+		oldState.BlockReason != newState.BlockReason ||
+		oldState.SnapshotRevision != newState.SnapshotRevision ||
+		oldState.Generation != newState.Generation {
+		return true
+	}
+	return !oldState.NextEligibleAt.IsZero() && !now.Before(oldState.NextEligibleAt) &&
+		oldState.NextEligibleAt != newState.NextEligibleAt
+}
+
+func taskLeaseSummary(state TaskRuntimeState) string {
+	if len(state.HeldLeases) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(state.HeldLeases))
+	for _, kind := range state.HeldLeases {
+		parts = append(parts, string(kind)+":"+string(state.TaskID))
+	}
+	return strings.Join(parts, ",")
+}
+
+func formatTaskTime(value time.Time) string {
+	if value.IsZero() {
+		return ""
+	}
+	return value.Format(time.RFC3339Nano)
+}

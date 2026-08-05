@@ -18,7 +18,7 @@ type friendRetry struct {
 // AllowFriendship limits automatic acceptance to pairs explicitly configured
 // in the same persistent PT or Kin.
 func (c *Coordinator) AllowFriendship(role, requester string) bool {
-	if c == nil || !c.config.Enabled || !c.config.FriendshipEnabled {
+	if c == nil {
 		return false
 	}
 	self, selfOK := c.catalog.Role(role)
@@ -34,12 +34,15 @@ func (c *Coordinator) AllowFriendship(role, requester string) bool {
 
 // ConfirmFriendship consumes the authoritative s2c_chataddfriend result so a
 // successful pair is not retried merely because the scheduler has no local UI.
-func (c *Coordinator) ConfirmFriendship(role, friend string) {
+func (c *Coordinator) ConfirmFriendship(role string, generation uint64, friend string) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.roleForGenerationLocked(role, generation) == nil {
+		return
+	}
 	roleKey, friendKey := friendshipKey(role), friendshipKey(friend)
 	if c.friendRetries[roleKey] == nil {
 		c.friendRetries[roleKey] = make(map[string]friendRetry)
@@ -49,6 +52,47 @@ func (c *Coordinator) ConfirmFriendship(role, friend string) {
 	retry.nextAt = time.Time{}
 	c.friendRetries[roleKey][friendKey] = retry
 	c.log("ORG_FRIEND_ADD_CONFIRMED", "role", role, "friend", friend)
+}
+
+// ForgetFriendship invalidates a relation removed by the authoritative friend
+// snapshot so both configured directions may establish it again.
+func (c *Coordinator) ForgetFriendship(role string, generation uint64, friend string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.roleForGenerationLocked(role, generation) == nil {
+		return
+	}
+	roleKey, friendKey := friendshipKey(role), friendshipKey(friend)
+	if retries := c.friendRetries[roleKey]; retries != nil {
+		delete(retries, friendKey)
+		if len(retries) == 0 {
+			delete(c.friendRetries, roleKey)
+		}
+	}
+	if retries := c.friendRetries[friendKey]; retries != nil {
+		delete(retries, roleKey)
+		if len(retries) == 0 {
+			delete(c.friendRetries, friendKey)
+		}
+	}
+	delete(c.lastFriendAction, roleKey)
+	delete(c.lastFriendAction, friendKey)
+	for _, team := range c.teams {
+		if containsFold(team.spec.MemberNames, roleKey) && containsFold(team.spec.MemberNames, friendKey) {
+			delete(team.friendDone, roleKey)
+			delete(team.friendDone, friendKey)
+		}
+	}
+	for _, kin := range c.kins {
+		if containsFold(kin.spec.MemberNames, roleKey) && containsFold(kin.spec.MemberNames, friendKey) {
+			delete(kin.friendDone, roleKey)
+			delete(kin.friendDone, friendKey)
+		}
+	}
+	c.log("ORG_FRIEND_REMOVED", "role", role, "friend", friend)
 }
 
 // stepTeamFriendship covers the configured PT roster even before a Kin exists.
@@ -69,13 +113,10 @@ func (c *Coordinator) stepKinFriendship(kin *kinRuntime, state *roleState, now t
 // primary organization plan. Founding can therefore keep Hold/Travel/Cash and
 // still make progress on PT/Kin friendships.
 func (c *Coordinator) appendFriendship(primary Plan, state *roleState, now time.Time) Plan {
-	if !c.config.FriendshipEnabled {
-		return primary
-	}
-	// Kin mutations carry send-confirmed retry bookkeeping. Keep them as a
-	// single-packet plan so a later friendship write cannot obscure whether the
-	// mutation itself reached the socket.
-	if primary.KinMutation.Kind != KinMutationNone {
+	// Keep every packet mutation as a single-packet plan. If a later friendship
+	// write failed, replaying an already-sent create/invite packet would corrupt
+	// retry bookkeeping and could duplicate the server action.
+	if len(primary.Packets) != 0 {
 		return primary
 	}
 	friend := Plan{}
@@ -92,6 +133,7 @@ func (c *Coordinator) appendFriendship(primary Plan, state *roleState, now time.
 		return primary
 	}
 	primary.Packets = append(primary.Packets, friend.Packets...)
+	primary.FriendMutation = friend.FriendMutation
 	if primary.State == "" {
 		primary.State = friend.State
 		primary.Reason = friend.Reason
@@ -139,16 +181,14 @@ func (c *Coordinator) stepFriendship(scope, scopeName string, members []string,
 				"from", state.info.RoleName, "to", name, "error", err)
 			continue
 		}
-		retry.attempts++
-		retry.nextAt = now.Add(c.friendshipRetryDelay(retry.attempts))
-		retries[targetKey] = retry
-		c.lastFriendAction[roleKey] = now
-		c.log("ORG_FRIEND_ADD_SENT", "scope", scope, "name", scopeName,
-			"from", state.info.RoleName, "to", name, "target_player_id", target.snapshot.PlayerID,
-			"attempt", retry.attempts,
-			"max_attempts", friendshipMaxAttempts, "retry_at", retry.nextAt.Format(time.RFC3339))
+		attempt := retry.attempts + 1
+		nextAt := now.Add(c.friendshipRetryDelay(attempt))
 		return Plan{Packets: [][]byte{packet}, State: "friendship",
-			Reason: scope + ":" + scopeName + ":" + name}, true
+			Reason: scope + ":" + scopeName + ":" + name,
+			FriendMutation: FriendMutation{
+				Target: name, Scope: scope, ScopeName: scopeName,
+				Attempt: attempt, NextAt: nextAt,
+			}}, true
 	}
 	if allComplete {
 		done[roleKey] = true

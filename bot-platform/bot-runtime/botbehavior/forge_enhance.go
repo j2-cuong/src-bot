@@ -118,7 +118,7 @@ func validateEquipmentEnhancePlan(items []gsitem.Item, plan equipmentEnhancePlan
 }
 
 func (c *ForgeController) startEnhance(now time.Time) bool {
-	if !c.config.EnableForge || c.send == nil || now.Before(c.enhanceRetryAt) {
+	if c.send == nil || now.Before(c.enhanceRetryAt) {
 		return false
 	}
 	plan, ok := planNextEquipmentEnhance(c.inventory.Snapshot())

@@ -28,6 +28,7 @@ type TeamState struct {
 	// selfCreatedTeam distinguishes a create acknowledgement waiting for world
 	// identity from an incomplete SELF_INFO for a team led by somebody else.
 	selfCreatedTeam bool
+	purpose         TeamPurpose
 	// selfPlayerID cho phép phân biệt "chính bot rời PT" với "một đồng
 	// đội rời PT". Server chỉ gửi một SyncLeave mang PlayerID của chính
 	// client khi giải tán, nên không thể suy ra việc rời nhóm từ số member còn lại.
@@ -36,6 +37,7 @@ type TeamState struct {
 	// không có lời mời nào.
 	pendingReplyAt time.Time
 	pendingInvite  gsteam.Invite
+	pendingJoins   []pendingTeamJoin
 	// repliedTo nhớ những lời mời đã trả lời để không gửi lại lần nữa; gửi lại
 	// vừa vô ích vừa tạo dấu hiệu bot.
 	repliedTo map[uint32]time.Time
@@ -52,8 +54,18 @@ type TeamState struct {
 	joinGate   func(applicant string) bool
 	// workflowGate is independent from organization policy. It closes only
 	// while an item operation owns the bot and opens automatically afterwards.
-	workflowGate func() bool
+	workflowGate  func() bool
+	lastStepError error
 }
+
+type pendingTeamJoin struct {
+	request    gsteam.JoinRequest
+	receivedAt time.Time
+	retryAt    time.Time
+}
+
+const teamRequestTTL = 5 * time.Minute
+const teamSendRetry = 2 * time.Second
 
 // SetInviteGate cài thêm một điều kiện nhận lời mời vào đội. nil để gỡ bỏ.
 func (t *TeamState) SetInviteGate(gate func(inviter string) bool) {
@@ -69,6 +81,22 @@ func (t *TeamState) SetJoinGate(gate func(applicant string) bool) {
 // configuration: crafting and item work decide it from their live state.
 func (t *TeamState) SetWorkflowGate(gate func() bool) {
 	t.workflowGate = gate
+}
+
+func (t *TeamState) SetPurpose(purpose TeamPurpose) {
+	if t != nil {
+		t.purpose = purpose
+	}
+}
+
+func (t *TeamState) Purpose() TeamPurpose {
+	if t == nil || t.teamID == 0 {
+		return TeamPurposeNone
+	}
+	if t.purpose == TeamPurposeNone {
+		return TeamPurposeNormalGroup
+	}
+	return t.purpose
 }
 
 // SetSelfPlayerID nạp PlayerID của chính bot sau khi world tracker đã nhận
@@ -127,7 +155,7 @@ func (t *TeamState) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	case gsteam.SyncInviteAdd:
 		t.onInvite(packet.Payload, now)
 	case gsteam.SyncGetApply:
-		t.onJoinRequest(packet.Payload)
+		t.onJoinRequest(packet.Payload, now)
 	case gsteam.SyncSelfInfo:
 		t.onSelfInfo(packet.Payload)
 	case gsteam.SyncCreateOK:
@@ -159,6 +187,9 @@ func (t *TeamState) onCreateOK(payload []byte) {
 	}
 	previous := t.teamID
 	t.teamID = result.TeamID
+	if t.purpose == TeamPurposeNone {
+		t.purpose = TeamPurposeNormalGroup
+	}
 	t.snapshotKnown = true
 	t.leaderID = t.selfPlayerID
 	t.selfCreatedTeam = true
@@ -185,10 +216,6 @@ func (t *TeamState) onInvite(payload []byte, now time.Time) {
 	}
 	t.log.Event("TEAM_INVITE_RECEIVED", "leader_id", invite.LeaderID, "leader", invite.Name)
 
-	if !t.config.EnableTeam {
-		t.log.Event("TEAM_INVITE_SKIP", "reason", "disabled")
-		return
-	}
 	if t.teamID != 0 {
 		// Server bỏ luôn gói trả lời khi bot đã ở trong đội, gửi cũng vô ích.
 		t.log.Event("TEAM_INVITE_SKIP", "reason", "already_in_team", "team_id", t.teamID)
@@ -219,14 +246,14 @@ func (t *TeamState) onInvite(payload []byte, now time.Time) {
 
 // onJoinRequest xử lý trường hợp ngược lại: người chơi xin vào đội của bot khi
 // bot đang là đội trưởng.
-func (t *TeamState) onJoinRequest(payload []byte) {
+func (t *TeamState) onJoinRequest(payload []byte, now time.Time) {
 	request, ok := gsteam.ParseJoinRequest(payload)
 	if !ok {
 		t.log.Error("TEAM_JOIN_REQUEST_PARSE_FAIL", "bytes", len(payload))
 		return
 	}
 	t.log.Event("TEAM_JOIN_REQUEST", "player_id", request.PlayerID, "player", request.Name)
-	if !t.config.EnableTeam || !t.allowed(request.Name) {
+	if !t.allowed(request.Name) {
 		t.log.Event("TEAM_JOIN_REQUEST_SKIP", "player", request.Name)
 		return
 	}
@@ -238,11 +265,13 @@ func (t *TeamState) onJoinRequest(payload []byte) {
 		t.log.Event("TEAM_JOIN_REQUEST_SKIP", "player", request.Name, "reason", "organization_gate")
 		return
 	}
-	if err := t.send.Send(gsteam.BuildAcceptMember(request.PlayerID, true)); err != nil {
-		t.log.Error("TEAM_ACCEPT_MEMBER_SEND_FAIL", "player", request.Name, "error", err)
-		return
+	for _, pending := range t.pendingJoins {
+		if pending.request.PlayerID == request.PlayerID {
+			return
+		}
 	}
-	t.log.Event("TEAM_ACCEPT_MEMBER_SENT", "player", request.Name)
+	t.pendingJoins = append(t.pendingJoins, pendingTeamJoin{request: request, receivedAt: now})
+	t.log.Event("TEAM_ACCEPT_MEMBER_QUEUED", "player", request.Name, "player_id", request.PlayerID)
 }
 
 // onSelfInfo cập nhật trạng thái đội của chính bot. Đây là bằng chứng duy nhất
@@ -256,6 +285,11 @@ func (t *TeamState) onSelfInfo(payload []byte) {
 	previous := t.teamID
 	t.snapshotKnown = true
 	t.teamID = info.TeamID
+	if t.teamID == 0 {
+		t.purpose = TeamPurposeNone
+	} else if t.purpose == TeamPurposeNone {
+		t.purpose = TeamPurposeNormalGroup
+	}
 	t.selfCreatedTeam = false
 	t.members = info.Members
 	if t.pendingInvite.LeaderID != 0 {
@@ -321,6 +355,7 @@ func (t *TeamState) onLeave(payload []byte) {
 	if t.selfPlayerID != 0 && playerID == t.selfPlayerID {
 		t.log.Event("TEAM_LEFT", "team_id", t.teamID)
 		t.teamID, t.leaderID, t.members = 0, 0, nil
+		t.purpose = TeamPurposeNone
 		t.selfCreatedTeam = false
 		t.pendingReplyAt = time.Time{}
 		t.pendingInvite = gsteam.Invite{}
@@ -425,35 +460,88 @@ func (t *TeamState) onChangeLeader(payload []byte) {
 }
 
 // Tick gửi gói trả lời lời mời khi đã tới hẹn. Gọi định kỳ từ vòng lặp chính.
-func (t *TeamState) Tick(now time.Time) {
+func (t *TeamState) Tick(now time.Time) bool {
+	t.lastStepError = nil
+	if t.tickJoinRequest(now) {
+		return true
+	}
 	if t.pendingReplyAt.IsZero() || now.Before(t.pendingReplyAt) {
-		return
+		return false
 	}
 	invite := t.pendingInvite
 	t.pendingReplyAt = time.Time{}
 
 	if t.teamID != 0 {
 		t.log.Event("TEAM_INVITE_DROP", "reason", "joined_meanwhile", "leader", invite.Name)
-		return
+		return false
 	}
 	if t.workflowGate != nil && !t.workflowGate() {
 		t.pendingInvite = gsteam.Invite{}
 		t.log.Event("TEAM_INVITE_DROP", "reason", "item_workflow_started", "leader", invite.Name)
-		return
+		return false
 	}
 	if t.inviteGate != nil && !t.inviteGate(invite.Name) {
 		t.pendingInvite = gsteam.Invite{}
 		t.log.Event("TEAM_INVITE_DROP", "reason", "organization_gate_changed", "leader", invite.Name)
-		return
+		return false
 	}
 	if err := t.send.Send(gsteam.BuildReplyInvite(invite.LeaderID, true)); err != nil {
 		t.log.Error("TEAM_REPLY_SEND_FAIL", "leader", invite.Name, "error", err)
-		return
+		t.lastStepError = err
+		t.pendingReplyAt = now.Add(teamSendRetry)
+		return true
 	}
 	t.repliedTo[invite.LeaderID] = now
 	// Server không trả lời gì khi từ chối gói này, nên im lặng sau đây là bình
 	// thường. Chỉ SELF_INFO tới mới xác nhận là đã vào đội.
 	t.log.Event("TEAM_REPLY_SENT", "leader", invite.Name, "leader_id", invite.LeaderID, "accept", true)
+	return true
+}
+
+func (t *TeamState) tickJoinRequest(now time.Time) bool {
+	for len(t.pendingJoins) != 0 {
+		pending := t.pendingJoins[0]
+		if !pending.retryAt.IsZero() && now.Before(pending.retryAt) {
+			return false
+		}
+		t.pendingJoins[0] = pendingTeamJoin{}
+		t.pendingJoins = t.pendingJoins[1:]
+		if now.Sub(pending.receivedAt) > teamRequestTTL || pending.request.PlayerID == 0 ||
+			!t.allowed(pending.request.Name) || t.workflowGate != nil && !t.workflowGate() ||
+			t.joinGate != nil && !t.joinGate(pending.request.Name) {
+			t.log.Event("TEAM_JOIN_REQUEST_DROP", "player", pending.request.Name,
+				"player_id", pending.request.PlayerID, "reason", "expired_or_policy_changed")
+			continue
+		}
+		if err := t.send.Send(gsteam.BuildAcceptMember(pending.request.PlayerID, true)); err != nil {
+			t.log.Error("TEAM_ACCEPT_MEMBER_SEND_FAIL", "player", pending.request.Name, "error", err)
+			t.lastStepError = err
+			pending.retryAt = now.Add(teamSendRetry)
+			t.pendingJoins = append([]pendingTeamJoin{pending}, t.pendingJoins...)
+			return true
+		}
+		t.log.Event("TEAM_ACCEPT_MEMBER_SENT", "player", pending.request.Name)
+		return true
+	}
+	return false
+}
+
+func (t *TeamState) ActionReady(now time.Time) bool {
+	if t == nil {
+		return false
+	}
+	joinReady := len(t.pendingJoins) != 0 &&
+		(t.pendingJoins[0].retryAt.IsZero() || !now.Before(t.pendingJoins[0].retryAt))
+	return joinReady || !t.pendingReplyAt.IsZero() && !now.Before(t.pendingReplyAt)
+}
+
+func (t *TeamState) TakeStepError() error {
+	if t == nil {
+		return nil
+	}
+	err := t.lastStepError
+	t.lastStepError = nil
+	return err
 }
 
 // allowed kiểm tra tên người mời có nằm trong whitelist không. Whitelist rỗng
@@ -504,6 +592,13 @@ func (t *TeamState) MemberNames() []string {
 		}
 	}
 	return names
+}
+
+func (t *TeamState) Members() []gsteam.Member {
+	if t == nil {
+		return nil
+	}
+	return append([]gsteam.Member(nil), t.members...)
 }
 
 // Revision trả về số lần trạng thái đội đổi theo hướng cần phản ứng ngay. Nơi

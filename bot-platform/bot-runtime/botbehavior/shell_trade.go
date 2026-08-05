@@ -2,6 +2,7 @@ package botbehavior
 
 import (
 	"errors"
+	"math"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/botlog"
@@ -17,6 +18,8 @@ const (
 	shellTradeResultTimeout = 15 * time.Second
 	shellTradeSyncTimeout   = 10 * time.Second
 	shellTradeRetryDelay    = 3 * time.Second
+	shellTradeRequestTTL    = 30 * time.Second
+	shellTradeMaxDistance   = 1200.0
 )
 
 var shellTradeTemplates = map[gsitem.Template]struct{}{
@@ -45,19 +48,28 @@ type pendingShellTradeSend struct {
 	onError func(time.Time, error)
 }
 
+type pendingShellTradeRequest struct {
+	event         gstrade.Event
+	receivedAt    time.Time
+	generation    uint64
+	mapGeneration uint64
+	mapID         int32
+}
+
 // ShellTradeController transfers complete unbound shell stacks from a party
 // member to the current party leader. A leader accepts requests only when the
 // requester's live NPC resolves to a PlayerID in the current TeamState roster.
 // The controller is deliberately not wired into Bot; callers opt in by calling
 // Handle and Tick from their own coordinator.
 type ShellTradeController struct {
-	log       *botlog.Logger
-	send      Sender
-	world     *gsworld.World
-	team      *TeamState
-	inventory *gsitem.Inventory
-	arbiter   *ItemOperationArbiter
-	limiter   *OperationLimiter
+	log        *botlog.Logger
+	send       Sender
+	world      *gsworld.World
+	team       *TeamState
+	inventory  *gsitem.Inventory
+	arbiter    *ItemOperationArbiter
+	limiter    *OperationLimiter
+	generation uint64
 
 	state       shellTradeState
 	deadline    time.Time
@@ -75,23 +87,30 @@ type ShellTradeController struct {
 	requestSent     bool
 	trading         bool
 	deferredLock    *gstrade.Event
-	pendingRequests []gstrade.Event
+	pendingRequests []pendingShellTradeRequest
 	outbox          []pendingShellTradeSend
 	flushing        bool
+	initiatedPeriod string
+	completedPeriod string
 }
 
 func NewShellTradeController(log *botlog.Logger, send Sender, world *gsworld.World,
 	team *TeamState, inventory *gsitem.Inventory, arbiter *ItemOperationArbiter,
-	limiter *OperationLimiter) *ShellTradeController {
+	limiter *OperationLimiter, generation ...uint64) *ShellTradeController {
+	currentGeneration := uint64(0)
+	if len(generation) != 0 {
+		currentGeneration = generation[0]
+	}
 
 	return &ShellTradeController{
-		log:       log,
-		send:      send,
-		world:     world,
-		team:      team,
-		inventory: inventory,
-		arbiter:   arbiter,
-		limiter:   limiter,
+		log:        log,
+		send:       send,
+		world:      world,
+		team:       team,
+		inventory:  inventory,
+		arbiter:    arbiter,
+		limiter:    limiter,
+		generation: currentGeneration,
 	}
 }
 
@@ -100,9 +119,27 @@ func (controller *ShellTradeController) Active() bool {
 	return controller != nil && (controller.state != shellTradeIdle || len(controller.outbox) != 0)
 }
 
+func (controller *ShellTradeController) CompletedForPeriod(now time.Time) bool {
+	return controller != nil && controller.completedPeriod == now.Format("20060102")
+}
+
 func (controller *ShellTradeController) CanStartMemberTransfer() bool {
+	return controller.CanStartMemberTransferAt(time.Now())
+}
+
+func (controller *ShellTradeController) BackoffUntil(now time.Time) (time.Time, bool) {
+	if controller == nil || controller.nextAttempt.IsZero() || !now.Before(controller.nextAttempt) {
+		return time.Time{}, false
+	}
+	return controller.nextAttempt, true
+}
+
+func (controller *ShellTradeController) CanStartMemberTransferAt(now time.Time) bool {
 	if controller == nil || controller.world == nil || controller.team == nil ||
 		controller.inventory == nil {
+		return false
+	}
+	if controller.initiatedPeriod == now.Format("20060102") {
 		return false
 	}
 	self, known := controller.world.Self()
@@ -114,7 +151,7 @@ func (controller *ShellTradeController) CanStartMemberTransfer() bool {
 		return false
 	}
 	leader, visible := controller.world.EntityByPlayerID(leaderPlayerID)
-	return visible && leader.ID != 0 && len(controller.shellBatch()) > 0
+	return visible && leader.ID != 0 && withinShellTradeDistance(self, leader) && len(controller.shellBatch()) > 0
 }
 
 // Handle processes the S2C player-trade family. It returns true for every
@@ -137,7 +174,7 @@ func (controller *ShellTradeController) Handle(packet gsprotocol.Packet, now tim
 		if event.Cancel {
 			controller.handleRequest(event, now)
 		} else {
-			controller.enqueueRequest(event)
+			controller.enqueueRequest(event, now)
 		}
 	case gstrade.S2CResponse:
 		controller.handleResponse(event, now)
@@ -163,17 +200,23 @@ func (controller *ShellTradeController) StartPendingRequest(now time.Time) bool 
 	if controller == nil || len(controller.pendingRequests) == 0 || controller.Active() {
 		return false
 	}
-	event := controller.pendingRequests[0]
-	if !controller.handleRequest(event, now) {
+	pending := controller.pendingRequests[0]
+	if pending.generation != controller.generation || now.Sub(pending.receivedAt) > shellTradeRequestTTL ||
+		pending.mapGeneration != controller.world.MapGeneration() || pending.mapID != controller.world.MapTemplateID() {
+		controller.pendingRequests[0] = pendingShellTradeRequest{}
+		controller.pendingRequests = controller.pendingRequests[1:]
+		controller.logEvent("SHELL_TRADE_REQUEST_EXPIRED", "peer_npc_id", pending.event.NPCID)
 		return false
 	}
-	controller.pendingRequests[0] = gstrade.Event{}
+	if !controller.handleRequest(pending.event, now) {
+		return false
+	}
+	controller.pendingRequests[0] = pendingShellTradeRequest{}
 	controller.pendingRequests = controller.pendingRequests[1:]
-	controller.Tick(now)
 	return controller.Active()
 }
 
-func (controller *ShellTradeController) enqueueRequest(event gstrade.Event) {
+func (controller *ShellTradeController) enqueueRequest(event gstrade.Event, now time.Time) {
 	if event.NPCID == 0 {
 		return
 	}
@@ -182,12 +225,15 @@ func (controller *ShellTradeController) enqueueRequest(event gstrade.Event) {
 		return
 	}
 	for _, pending := range controller.pendingRequests {
-		if pending.NPCID == event.NPCID {
+		if pending.event.NPCID == event.NPCID {
 			controller.logDebug("SHELL_TRADE_REQUEST_DUPLICATE", "peer_npc_id", event.NPCID)
 			return
 		}
 	}
-	controller.pendingRequests = append(controller.pendingRequests, event)
+	controller.pendingRequests = append(controller.pendingRequests, pendingShellTradeRequest{
+		event: event, receivedAt: now, generation: controller.generation,
+		mapGeneration: controller.world.MapGeneration(), mapID: controller.world.MapTemplateID(),
+	})
 	controller.logEvent("SHELL_TRADE_REQUEST_QUEUED", "peer_npc_id", event.NPCID,
 		"queue_depth", len(controller.pendingRequests))
 }
@@ -241,6 +287,9 @@ func (controller *ShellTradeController) Tick(now time.Time) bool {
 }
 
 func (controller *ShellTradeController) startMemberTransfer(now time.Time) {
+	if controller.initiatedPeriod == now.Format("20060102") {
+		return
+	}
 	self, known := controller.world.Self()
 	if !known || self.PlayerID == 0 || controller.team.TeamID() == 0 {
 		return
@@ -250,7 +299,7 @@ func (controller *ShellTradeController) startMemberTransfer(now time.Time) {
 		return
 	}
 	leader, visible := controller.world.EntityByPlayerID(leaderPlayerID)
-	if !visible || leader.ID == 0 {
+	if !visible || leader.ID == 0 || !withinShellTradeDistance(self, leader) {
 		return
 	}
 	batch := controller.shellBatch()
@@ -272,6 +321,7 @@ func (controller *ShellTradeController) startMemberTransfer(now time.Time) {
 	controller.queueTradeSend(now, packet,
 		func(sentAt time.Time) {
 			controller.requestSent = true
+			controller.initiatedPeriod = sentAt.Format("20060102")
 			controller.deadline = sentAt.Add(shellTradeReplyTimeout)
 			controller.logEvent("SHELL_TRADE_REQUEST_SENT", "leader_npc_id", leader.ID, "stacks", len(batch))
 		},
@@ -310,7 +360,8 @@ func (controller *ShellTradeController) handleRequest(event gstrade.Event, now t
 		return false
 	}
 	allowed := len(hangoutSpotsFor(controller.world.MapTemplateID())) != 0 &&
-		self.PlayerID == controller.team.LeaderID() && controller.currentTeamMember(requester.PlayerID)
+		self.PlayerID == controller.team.LeaderID() && controller.currentTeamMember(requester.PlayerID) &&
+		withinShellTradeDistance(self, requester)
 	if allowed && !controller.acquire(now) {
 		return false
 	}
@@ -359,7 +410,7 @@ func (controller *ShellTradeController) removePendingRequests(npcID uint32) {
 	}
 	kept := controller.pendingRequests[:0]
 	for _, pending := range controller.pendingRequests {
-		if pending.NPCID != npcID {
+		if pending.event.NPCID != npcID {
 			kept = append(kept, pending)
 		}
 	}
@@ -577,10 +628,22 @@ func (controller *ShellTradeController) currentTeamMember(playerID uint32) bool 
 }
 
 func (controller *ShellTradeController) peerStillAllowed() bool {
+	self, selfKnown := controller.world.Self()
+	peer, peerKnown := controller.world.Entity(controller.peerNPCID)
+	if !selfKnown || !peerKnown || peer.PlayerID != controller.peerPlayerID ||
+		!withinShellTradeDistance(self, peer) {
+		return false
+	}
 	if controller.leaderSide {
 		return controller.isLeader() && controller.currentTeamMember(controller.peerPlayerID)
 	}
 	return controller.team.TeamID() != 0 && controller.team.LeaderID() == controller.peerPlayerID
+}
+
+func withinShellTradeDistance(left, right gsworld.Entity) bool {
+	deltaX := float64(left.Position.X - right.Position.X)
+	deltaY := float64(left.Position.Y - right.Position.Y)
+	return math.Hypot(deltaX, deltaY) <= shellTradeMaxDistance
 }
 
 func (controller *ShellTradeController) acquire(now time.Time) bool {
@@ -613,6 +676,7 @@ func (controller *ShellTradeController) abort(now time.Time, reason string, noti
 }
 
 func (controller *ShellTradeController) finish(now time.Time, retryDelay bool) {
+	completedOutboundTransfer := controller.initiator && !controller.leaderSide
 	if controller.arbiter != nil {
 		controller.arbiter.Release(shellTradeOwner)
 	}
@@ -633,7 +697,8 @@ func (controller *ShellTradeController) finish(now time.Time, retryDelay bool) {
 	controller.outbox = nil
 	if retryDelay {
 		controller.nextAttempt = now.Add(shellTradeRetryDelay)
-	} else {
+	} else if completedOutboundTransfer {
+		controller.completedPeriod = now.Format("20060102")
 		controller.nextAttempt = time.Time{}
 	}
 }

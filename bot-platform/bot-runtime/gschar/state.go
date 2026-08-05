@@ -41,6 +41,8 @@ const (
 	// Hai gói Ex đồng bộ cả giá trị hiện tại lẫn giới hạn.
 	ProtocolSyncGatherPointEx uint8 = 198
 	ProtocolSyncMakePointEx   uint8 = 199
+	ProtocolNpcDeath          uint8 = 90
+	ProtocolPlayerRevive      uint8 = 137
 )
 
 // State là ảnh chụp trạng thái nhân vật tại một thời điểm.
@@ -90,6 +92,11 @@ type State struct {
 	HasCurPlayer bool
 	// HasLevel là true khi đã đọc được cấp độ.
 	HasLevel bool
+	// CurrentLife is the authoritative lower 28 bits from KNPC_SYNC for the
+	// character's own NPC. Zero means dead; a positive value means alive.
+	CurrentLife uint32
+	HasLife     bool
+	Reviving    bool
 }
 
 // Joined cho biết nhân vật đã gia nhập môn phái chưa. Chưa có gói 68 thì trả
@@ -112,12 +119,17 @@ const pendingNpcLimit = 1024
 type npcVitals struct {
 	level byte
 	camp  byte
+	life  uint32
 }
 
 // Tracker giữ trạng thái nhân vật. An toàn khi dùng từ nhiều goroutine.
 type Tracker struct {
-	mu    sync.RWMutex
-	state State
+	mu               sync.RWMutex
+	state            State
+	resourceRevision uint64
+	gatherRevision   uint64
+	makeRevision     uint64
+	cashRevision     uint64
 
 	// pendingNpc giữ cấp độ và phe của những gói KNPC_SYNC tới TRƯỚC khi bot biết
 	// npc id của chính mình.
@@ -173,6 +185,10 @@ func (t *Tracker) Apply(packet gsprotocol.Packet) bool {
 		return t.applyPoint(packet.Payload, false, true)
 	case ProtocolSyncMakePointEx:
 		return t.applyPoint(packet.Payload, true, true)
+	case ProtocolNpcDeath:
+		return t.applyNpcDeath(packet.Payload)
+	case ProtocolPlayerRevive:
+		return t.applyPlayerRevive(packet.Payload)
 	}
 	return false
 }
@@ -197,6 +213,8 @@ func (t *Tracker) applyPoint(payload []byte, makePoint, extended bool) bool {
 			t.state.MakePointMax = gsprotocol.U32(payload, 5)
 			t.state.HasMakePointMax = true
 		}
+		t.resourceRevision++
+		t.makeRevision++
 		return true
 	}
 	t.state.GatherPoint = current
@@ -205,6 +223,8 @@ func (t *Tracker) applyPoint(payload []byte, makePoint, extended bool) bool {
 		t.state.GatherPointMax = gsprotocol.U32(payload, 5)
 		t.state.HasGatherPointMax = true
 	}
+	t.resourceRevision++
+	t.gatherRevision++
 	return true
 }
 
@@ -220,6 +240,7 @@ func (t *Tracker) applyMoney(payload []byte) bool {
 	t.state.Cash = gsprotocol.U32(payload, 1)
 	t.state.SaveMoney = gsprotocol.U32(payload, 5)
 	t.state.HasCash = true
+	t.cashRevision++
 	return true
 }
 
@@ -282,6 +303,9 @@ func (t *Tracker) applyCurPlayer(payload []byte) bool {
 	t.state.MakePoint = gsprotocol.U32(payload, 29)
 	t.state.HasGatherPoint = true
 	t.state.HasMakePoint = true
+	t.resourceRevision++
+	t.gatherRevision++
+	t.makeRevision++
 	t.state.Sex = byte(gsprotocol.Bits(uint32(payload[34]), 0, 2))
 	t.state.Faction = byte(gsprotocol.Bits(flags, 0, 4))
 	t.state.Route = byte(gsprotocol.Bits(flags, 4, 4))
@@ -292,6 +316,7 @@ func (t *Tracker) applyCurPlayer(payload []byte) bool {
 		t.state.Cash = gsprotocol.U32(payload, 40)
 		t.state.SaveMoney = gsprotocol.U32(payload, 44)
 		t.state.HasCash = true
+		t.cashRevision++
 	}
 	// Tới đây mới biết npc id của chính mình, nên bây giờ mới nhặt được cấp độ và
 	// phe từ gói KNPC_SYNC đã tới trước đó. Xem chú thích ở Tracker.pendingNpc.
@@ -332,6 +357,7 @@ func (t *Tracker) applyNpcSync(payload []byte) bool {
 	vitals := npcVitals{
 		level: byte(gsprotocol.Bits(uint32(gsprotocol.U16(payload, 11)), 4, 8)),
 		camp:  byte(gsprotocol.Bits(gsprotocol.U32(payload, 14), 28, 4)),
+		life:  gsprotocol.Bits(gsprotocol.U32(payload, 14), 0, 28),
 	}
 
 	t.mu.Lock()
@@ -346,6 +372,38 @@ func (t *Tracker) applyNpcSync(payload []byte) bool {
 		return false
 	}
 	t.applyOwnVitals(vitals)
+	return true
+}
+
+func (t *Tracker) applyNpcDeath(payload []byte) bool {
+	if len(payload) < 5 {
+		return false
+	}
+	id := gsprotocol.U32(payload, 1)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if id == 0 || id != t.state.NpcID {
+		return false
+	}
+	t.state.CurrentLife = 0
+	t.state.HasLife = true
+	t.state.Reviving = false
+	return true
+}
+
+func (t *Tracker) applyPlayerRevive(payload []byte) bool {
+	if len(payload) < 6 {
+		return false
+	}
+	id := gsprotocol.U32(payload, 1)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if id == 0 || id != t.state.NpcID {
+		return false
+	}
+	t.state.CurrentLife = 0
+	t.state.HasLife = true
+	t.state.Reviving = true
 	return true
 }
 
@@ -369,6 +427,9 @@ func (t *Tracker) rememberNpcVitals(id uint32, vitals npcVitals) {
 func (t *Tracker) applyOwnVitals(vitals npcVitals) {
 	t.state.Level = vitals.level
 	t.state.HasLevel = true
+	t.state.CurrentLife = vitals.life
+	t.state.HasLife = true
+	t.state.Reviving = false
 	if vitals.camp != 0 {
 		t.state.Camp = vitals.camp
 	}
@@ -379,4 +440,26 @@ func (t *Tracker) State() State {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.state
+}
+
+// ResourceRevision advances whenever the server supplies a fresh gather/make
+// point snapshot, even if the value is capped and therefore unchanged.
+func (t *Tracker) ResourceRevision() uint64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.resourceRevision
+}
+
+// ResourceRevisions exposes independent authoritative refresh counters so a
+// two-field grant cannot be confirmed after only one point packet arrives.
+func (t *Tracker) ResourceRevisions() (gather, makePoint uint64) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.gatherRevision, t.makeRevision
+}
+
+func (t *Tracker) CashRevision() uint64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.cashRevision
 }

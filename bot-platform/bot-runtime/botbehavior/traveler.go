@@ -53,10 +53,11 @@ type Traveler struct {
 	world  *gsworld.World
 	mover  *Mover
 
-	phase      travelPhase
-	phaseSince time.Time
-	driverID   uint32
-	attempts   int
+	phase         travelPhase
+	phaseSince    time.Time
+	driverID      uint32
+	attempts      int
+	lastSendError error
 	// Missing driver syncs used to produce one line per behavior tick. Keep the
 	// diagnostic useful without flooding the console while the bot walks there.
 	lastDriverMissingLog time.Time
@@ -75,8 +76,18 @@ func (t *Traveler) Arrived() bool { return t.phase == travelArrived }
 // Phase trả về tên bước hiện tại, dùng cho log.
 func (t *Traveler) Phase() string { return t.phase.name() }
 
+func (t *Traveler) TakeSendError() error {
+	if t == nil {
+		return nil
+	}
+	err := t.lastSendError
+	t.lastSendError = nil
+	return err
+}
+
 // Reset đưa chuyến đi về trạng thái chưa bắt đầu.
 func (t *Traveler) Reset(now time.Time, reason string) {
+	t.lastSendError = nil
 	if t.phase == travelIdle {
 		return
 	}
@@ -147,6 +158,7 @@ func (t *Traveler) Tick(now time.Time) bool {
 	}
 	if err := t.send.Send(gsdialog.BuildOpen(driver.ID)); err != nil {
 		t.log.Error("ORG_TRAVEL_OPEN_FAIL", "driver_id", driver.ID, "error", err)
+		t.lastSendError = err
 		return true
 	}
 	t.driverID = driver.ID
@@ -284,6 +296,7 @@ func (t *Traveler) HandleDialog(script gsitem.UIScript, now time.Time) bool {
 	}
 	if err := t.send.Send(gsitem.BuildSelectUI(int32(index), 0, 0, 0)); err != nil {
 		t.log.Error("ORG_TRAVEL_SELECT_FAIL", "option", index, "error", err)
+		t.lastSendError = err
 		return true
 	}
 	t.setPhase(now, travelWaitMap, "destination_selected")
@@ -294,6 +307,7 @@ func (t *Traveler) HandleDialog(script gsitem.UIScript, now time.Time) bool {
 
 // OnMapChanged xử lý thời điểm server vừa chuyển bot sang map khác.
 func (t *Traveler) OnMapChanged(now time.Time) {
+	t.lastSendError = nil
 	if t.phase == travelWaitMap && t.world.MapTemplateID() == t.config.OrganizationMapID {
 		t.log.Event("ORG_TRAVEL_MAP_REACHED", "map_id", t.world.MapTemplateID())
 		t.setPhase(now, travelToEnvoy, "map_reached")

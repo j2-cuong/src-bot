@@ -19,32 +19,9 @@ import "time"
 // hằng số compile-time trong gsscript, vì server không kiểm khoảng hợp lệ và
 // một giá trị sai lọt từ file cấu hình sẽ gán chức vụ bừa.
 type Config struct {
-	// Enabled là công tắc tổng. Tắt thì coordinator không cấp việc gì, nhưng vẫn
-	// đọc và ghi log trạng thái tộc/bang quan sát được.
-	Enabled bool
-	// TeamEnabled cho phép dựng và duy trì PT ổn định theo catalog tài khoản.
-	// PT nghi thức lập Tộc/Bang vẫn do CreateEnabled điều khiển.
-	TeamEnabled bool
 	// RequireTeamSnapshot makes TeamID=0 actionable only after SELF_INFO proves
 	// that the character is not in a team. Runtime enables this login safeguard.
 	RequireTeamSnapshot bool
-	// CreateEnabled cho phép gửi CreateKin / CreateTong.
-	CreateEnabled bool
-	// InviteEnabled cho phép mời vào tộc / mời tộc vào bang và tự chấp nhận.
-	InviteEnabled bool
-	// PromotionEnabled cho phép chuyển thành viên ký danh lên chính thức.
-	PromotionEnabled bool
-	// OfficeEnabled cho phép bổ nhiệm tộc phó và phó bang chủ.
-	OfficeEnabled bool
-	// TravelEnabled cho phép tộc trưởng/bang chủ tự đi Dương Châu.
-	TravelEnabled bool
-	// CashGrantEnabled cho phép xin cấp bạc.
-	CashGrantEnabled bool
-	// FriendshipEnabled cho phép mọi thành viên trong cùng tộc tự kết bạn
-	// (hảo hữu) với nhau. Server không đòi điều kiện này để lập tộc/mời (kiểm
-	// tra độ thân mật đã bị comment — xem docs/phase3/01-kiem-chung.md §2.3),
-	// đây là chính sách RIÊNG của bot theo yêu cầu nghiệp vụ.
-	FriendshipEnabled bool
 
 	// ReplaceOffice cho phép thay người đang giữ chức vụ khác cấu hình.
 	//
@@ -106,16 +83,7 @@ type Config struct {
 // DefaultConfig trả về cấu hình mặc định, khớp hằng số của server đang chạy.
 func DefaultConfig() Config {
 	return Config{
-		Enabled:           false,
-		TeamEnabled:       true,
-		CreateEnabled:     true,
-		InviteEnabled:     true,
-		PromotionEnabled:  true,
-		OfficeEnabled:     true,
-		TravelEnabled:     true,
-		CashGrantEnabled:  true,
-		FriendshipEnabled: true,
-		ReplaceOffice:     false,
+		ReplaceOffice: false,
 
 		KinPartySize:      1,
 		TongPartySize:     3,

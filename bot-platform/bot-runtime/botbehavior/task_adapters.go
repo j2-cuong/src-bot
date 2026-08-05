@@ -1,0 +1,1666 @@
+package botbehavior
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/gsitem"
+)
+
+const taskPollInterval = 500 * time.Millisecond
+
+func (b *Bot) registerTaskAdapters() {
+	if b == nil || b.scheduler == nil {
+		return
+	}
+	for _, catalogDefinition := range CurrentTaskDefinitions {
+		definition := cloneTaskDefinition(catalogDefinition)
+		id := definition.TaskID
+		err := b.scheduler.Register(TaskRegistration{
+			Definition: definition,
+			Reconcile: func(context TaskContext) TaskEvaluation {
+				return b.reconcileTask(id, context)
+			},
+			Step: func(context TaskStepContext) TaskStepResult {
+				return b.stepTask(id, context)
+			},
+		})
+		if err != nil {
+			b.log.Error("TASK_REGISTER_FAIL", "task_id", id, "error", err)
+		}
+	}
+}
+
+func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return taskWaitingData("server_snapshot_unavailable")
+	}
+	switch id {
+	case TaskIDRefreshNPCSnapshot:
+		_, next, ready, pending := b.nextNPCSnapshotRequest(context.Now)
+		if ready {
+			return taskReady("npc_full_snapshot_required")
+		}
+		if pending {
+			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "npc_full_snapshot_pending", BlockReason: "full_npc_sync_pending",
+				NextEligibleAt: next, PendingOperation: "npc_full_snapshot",
+				RequiredLeases: []LeaseKind{}}
+		}
+		return taskNotApplicable("no_npc_snapshot_request")
+	case TaskIDRefreshTeamSnapshot:
+		if b.team == nil || b.send == nil || !b.loginReady {
+			return taskWaitingData("team_snapshot_prerequisite_unknown")
+		}
+		forced := b.follower != nil && b.follower.teamRefreshPending()
+		if b.team.SnapshotKnown() && !forced {
+			return taskNotApplicable("team_snapshot_known")
+		}
+		if b.character == nil || b.character.State().NpcID == 0 {
+			return taskWaitingData("self_npc_id_unknown")
+		}
+		if !b.teamSnapshotRequestedAt.IsZero() {
+			next := b.teamSnapshotRequestedAt.Add(teamSnapshotRetry)
+			if context.Now.Before(next) {
+				return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+					TriggerReason: "team_snapshot_pending", BlockReason: "team_sync_pending",
+					NextEligibleAt: next, PendingOperation: "team_snapshot",
+					RequiredLeases: []LeaseKind{}}
+			}
+		}
+		reason := "team_snapshot_required"
+		if forced {
+			reason = "team_snapshot_refresh_requested:" + b.follower.teamRefreshReason
+		}
+		return taskReady(reason)
+	case TaskIDOnboardGrantItems, TaskIDOnboardInitializeCharacter, TaskIDOnboardHorse:
+		return b.reconcileOnboarding(id, context)
+	case TaskIDAutoEquip:
+		if b.onboarder != nil && b.onboarder.Phase() == "equip" {
+			if context.State.Status == TaskStatusWaitingReceipt {
+				return taskWaitingReceiptWithLeases(context, "onboarding_equip_pending",
+					[]LeaseKind{LeaseAction, LeaseItem})
+			}
+			return taskReady("onboarding_equipment_pending")
+		}
+		return taskNotApplicable("onboarding_auto_equip_complete")
+	case TaskIDEnsureMounted:
+		if b.mover == nil {
+			return taskParked("movement_controller_unavailable")
+		}
+		if !snapshot.Character.MountedKnown {
+			return taskWaitingData("mounted_snapshot_unknown")
+		}
+		if snapshot.Character.Mounted {
+			return taskDone(snapshot.Resources.PeriodKey, "mounted")
+		}
+		if !snapshotHasHorse(snapshot) {
+			return taskNotApplicable("no_horse_equipped")
+		}
+		if b.mover.waitingMountAck && context.Now.Before(b.mover.nextAction) {
+			return taskWaitingReceiptWithLeases(context, "mount_ack_pending",
+				[]LeaseKind{LeaseMovement})
+		}
+		if context.Now.Before(b.mover.mountRetryAt) {
+			return TaskEvaluation{Status: TaskStatusCooldown,
+				TriggerReason: "mount_retry_backoff", BlockReason: "next_eligible_at",
+				NextEligibleAt: b.mover.mountRetryAt}
+		}
+		return taskReady("horse_equipped_not_mounted")
+	case TaskIDClanCreateTeam, TaskIDClanJoinCreateTeam, TaskIDClanCreate,
+		TaskIDClanReleaseCreateTeam, TaskIDClanInviteMembers, TaskIDClanAppointOfficers,
+		TaskIDClanFriendship, TaskIDGuildCreateTeam, TaskIDGuildJoinCreateTeam,
+		TaskIDGuildCreate, TaskIDGuildReleaseCreateTeam, TaskIDGuildAppointOfficers,
+		TaskIDFriendship:
+		return b.reconcileOrganizationTask(id, snapshot, context)
+	case TaskIDRepairEquipment:
+		if b.repairer != nil && b.repairer.Active() {
+			return taskWaitingReceiptWithLeases(context, "repair_receipt_pending",
+				[]LeaseKind{LeaseAction, LeaseItem})
+		}
+		if snapshot.Equipment.DamagedCount == 0 {
+			return taskNotApplicable("no_damaged_equipment")
+		}
+		if b.repairer == nil || !b.repairer.HasDamagedEquipment() {
+			return taskParked("repair_controller_unavailable")
+		}
+		return taskReady("damaged_worn_equipment")
+	case TaskIDClaimDailyEnergy:
+		if b.daily == nil {
+			return taskParked("daily_controller_unavailable")
+		}
+		if b.daily.Done() || snapshot.Resources.DailyGrantDone {
+			return taskDone(snapshot.Resources.PeriodKey, "daily_resource_confirmed")
+		}
+		if b.daily.Active() {
+			return taskWaitingReceiptWithLeases(context, "daily_resource_receipt_pending",
+				[]LeaseKind{})
+		}
+		if next, waiting := b.daily.NextEligibleAt(context.Now); waiting {
+			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "daily_resource_retry_backoff",
+				BlockReason: "next_eligible_at", NextEligibleAt: next}
+		}
+		if snapshot.Resources.DailyGrantCanReceive && b.config.TeamPosition == 1 && b.operations == nil {
+			return taskParked("daily_resource_admin_unavailable")
+		}
+		if b.daily.CanRequest() {
+			return taskReady("daily_resource_request_allowed")
+		}
+		if b.daily.CanReceive() {
+			return taskWaitingExternal("waiting_team_leader_daily_request")
+		}
+		if snapshot.Resources.DailyGrantCanReceive {
+			return taskWaitingExternal("waiting_daily_party_ready")
+		}
+		return taskNotApplicable("daily_resource_not_eligible")
+	case TaskIDClaimCash:
+		return b.reconcileCashClaim(snapshot, context)
+	case TaskIDClaimCraftRecipe:
+		return b.reconcileRecipeClaim(snapshot, context)
+	case TaskIDCraftCurrentEquipment:
+		return b.reconcileCurrentEquipmentCraft(snapshot, context)
+	case TaskIDCraftFutureEquipment:
+		return b.reconcileFutureEquipmentCraft(snapshot, context)
+	case TaskIDEquipNewEquipment:
+		if snapshotNeedsEnhancementTransfer(snapshot) {
+			return taskNotApplicable("forge_transfer_has_priority")
+		}
+		if b.equipper != nil && b.equipper.Active() {
+			return taskWaitingReceiptWithLeases(context, "equipment_switch_pending",
+				[]LeaseKind{LeaseAction, LeaseItem})
+		}
+		if len(snapshot.Equipment.Upgrades) != 0 || b.equipper != nil && b.equipper.Queued() {
+			if next, waiting := b.equipper.NextEligibleAt(context.Now); waiting {
+				return TaskEvaluation{Status: TaskStatusCooldown,
+					TriggerReason: "equipment_scan_cooldown", BlockReason: "next_eligible_at",
+					NextEligibleAt: next}
+			}
+			return taskReady("confirmed_equipment_upgrade")
+		}
+		return taskNotApplicable("no_equipment_upgrade")
+	case TaskIDTransferEnhancement:
+		if b.forge == nil {
+			return taskParked("forge_controller_unavailable")
+		}
+		if owner := b.forge.taskOwner(); owner != "" {
+			if owner == id && b.forge.Active() {
+				return taskWaitingReceiptWithLeases(context, "enhancement_transfer_pending",
+					[]LeaseKind{LeaseAction, LeaseItem})
+			}
+			if owner == id {
+				return taskReady("enhancement_transfer_queued")
+			}
+			return taskParked("forge_controller_owned_by:" + string(owner))
+		}
+		if snapshot.Equipment.CanTransferEnhance {
+			return taskReady("enhancement_transfer_plan")
+		}
+		return taskNotApplicable("no_enhancement_transfer")
+	case TaskIDEnhanceEquipment:
+		if b.forge == nil {
+			return taskParked("forge_controller_unavailable")
+		}
+		if !b.forge.enhanceRetryAt.IsZero() && context.Now.Before(b.forge.enhanceRetryAt) {
+			return TaskEvaluation{Status: TaskStatusCooldown,
+				TriggerReason: "enhancement_retry_backoff", BlockReason: "next_eligible_at",
+				NextEligibleAt: b.forge.enhanceRetryAt}
+		}
+		if b.forge.send == nil {
+			return taskParked("enhancement_sender_unavailable")
+		}
+		if owner := b.forge.taskOwner(); owner != "" {
+			if owner == id && b.forge.Active() {
+				return taskWaitingReceiptWithLeases(context, "enhancement_receipt_pending",
+					[]LeaseKind{LeaseAction, LeaseItem})
+			}
+			if owner == id {
+				return taskReady("enhancement_queued")
+			}
+			return taskParked("forge_controller_owned_by:" + string(owner))
+		}
+		if snapshot.Crafting.NextEnhancement != nil {
+			return taskReady("enhancement_matrix_plan")
+		}
+		return taskNotApplicable("no_enhancement_plan")
+	case TaskIDConvertCrystals:
+		if b.forge == nil {
+			return taskParked("forge_controller_unavailable")
+		}
+		if !b.forge.exchangeRetryAt.IsZero() && context.Now.Before(b.forge.exchangeRetryAt) {
+			return TaskEvaluation{Status: TaskStatusCooldown,
+				TriggerReason: "crystal_exchange_retry_backoff", BlockReason: "next_eligible_at",
+				NextEligibleAt: b.forge.exchangeRetryAt}
+		}
+		if b.forge.operations == nil {
+			return taskParked("crystal_exchange_admin_unavailable")
+		}
+		if owner := b.forge.taskOwner(); owner != "" {
+			if owner == id && b.forge.Active() {
+				return taskWaitingReceiptWithLeases(context, "crystal_exchange_receipt_pending",
+					[]LeaseKind{LeaseAction, LeaseItem})
+			}
+			if owner == id {
+				return taskReady("crystal_exchange_queued")
+			}
+			return taskParked("forge_controller_owned_by:" + string(owner))
+		}
+		if snapshot.Crafting.NextCrystalExchange != nil {
+			return taskReady("crystal_conversion_plan")
+		}
+		return taskNotApplicable("no_crystal_conversion")
+	case TaskIDCraftShell:
+		return b.reconcileShellCraft(snapshot, context)
+	case TaskIDAutoAcceptNormalTeam:
+		if b.organizer != nil && b.organizer.RitualActive() {
+			return taskParked("organization_team_purpose_active")
+		}
+		if b.team != nil {
+			if purpose := b.team.Purpose(); purpose != TeamPurposeNone && purpose != TeamPurposeNormalGroup {
+				return taskParked("non_normal_team_purpose")
+			}
+		}
+		if pending, reason := b.organizer.TaskPending(context.Now); pending &&
+			strings.HasPrefix(reason, "team_") && reason != "team_friendship" {
+			return taskReady("normal_team:" + reason)
+		}
+		if b.team != nil && b.team.ActionReady(context.Now) {
+			return taskReady("validated_team_request_due")
+		}
+		return taskNotApplicable("no_team_request_due")
+	case TaskIDMove:
+		if b.team != nil && b.team.InTeam() || b.spreader != nil && b.spreader.armed {
+			return taskNotApplicable("specialized_movement_has_priority")
+		}
+		leases := b.scheduler.Leases()
+		if owner := firstHeldTaskOwner(leases.ActionLease, leases.ItemLease, leases.DialogLease); owner != "" {
+			return taskNotApplicable("exclusive_workflow_active:" + string(owner))
+		}
+		if b.crafter != nil && b.crafter.Busy() {
+			return taskNotApplicable("craft_workflow_pending")
+		}
+		if b.organizer != nil && b.organizer.pendingPlan != nil {
+			return taskNotApplicable("organization_plan_pending")
+		}
+		if b.organizer != nil && b.organizer.RitualActive() {
+			return taskNotApplicable("organization_ritual_active")
+		}
+		if b.mover != nil && b.mover.Busy() {
+			if owner := b.scheduler.Leases().MovementLease.Owner; owner != "" && owner != id {
+				return taskNotApplicable("movement_owned_by:" + string(owner))
+			}
+			if context.State.Status == TaskStatusWaitingReceipt &&
+				!context.State.NextEligibleAt.IsZero() && context.Now.Before(context.State.NextEligibleAt) {
+				return taskWaitingReceiptWithLeases(context, "movement_in_progress",
+					[]LeaseKind{LeaseMovement})
+			}
+			return taskReady("movement_step_due")
+		}
+		return taskReady("idle_wander_due")
+	case TaskIDFormation:
+		if b.team != nil && b.team.InTeam() {
+			return taskNotApplicable("team_follow_owns_formation")
+		}
+		if b.spreader != nil && b.spreader.armed || b.mover != nil && b.mover.Busy() {
+			if context.State.Status == TaskStatusWaitingReceipt &&
+				!context.State.NextEligibleAt.IsZero() && context.Now.Before(context.State.NextEligibleAt) {
+				return taskWaitingReceiptWithLeases(context, "formation_spread_pending",
+					[]LeaseKind{LeaseMovement})
+			}
+			return taskReady("formation_step_due")
+		}
+		return taskNotApplicable("formation_already_reconciled")
+	case TaskIDFollowLeader:
+		if !b.shouldFollowLeader() {
+			return taskNotApplicable("no_remote_team_leader")
+		}
+		if b.follower.phase != phaseIdle || b.shouldTeleportToLeader() {
+			return taskNotApplicable("teleport_task_has_priority")
+		}
+		if b.shouldPrefetchTalisman(context.Now) {
+			return taskNotApplicable("talisman_prefetch_due")
+		}
+		if b.mover != nil && b.mover.Busy() || b.follower.phase != phaseIdle {
+			if context.State.Status == TaskStatusWaitingReceipt &&
+				!context.State.NextEligibleAt.IsZero() && context.Now.Before(context.State.NextEligibleAt) {
+				return taskWaitingReceiptWithLeases(context, "follow_movement_pending",
+					[]LeaseKind{LeaseMovement})
+			}
+			return taskReady("follow_step_due")
+		}
+		return taskReady("remote_team_leader")
+	case TaskIDUseQianKunTalisman:
+		if b.follower == nil {
+			return taskParked("follower_controller_unavailable")
+		}
+		if b.follower.phase == phaseWaitItem {
+			_, itemArrived := b.follower.teleportItem()
+			if itemArrived || b.follower.grantWaitExpired(context.Now) {
+				return taskReady("teleport_grant_reconcile_due")
+			}
+			if !b.shouldTeleportToLeader() {
+				return taskReadyWithLeases("teleport_grant_no_longer_needed", []LeaseKind{LeaseItem})
+			}
+			return taskWaitingReceiptWithLeases(context, "teleport_item_grant_pending",
+				[]LeaseKind{LeaseItem})
+		}
+		if b.follower.phase == phaseUsedItem || b.follower.phase == phaseDialogAnswered {
+			return taskWaitingReceiptWithLeases(context, "teleport_confirmation_pending",
+				[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog})
+		}
+		if b.shouldTeleportToLeader() {
+			return taskReady("team_leader_on_different_map")
+		}
+		if b.follower.backgroundGrantPending(context.Now) {
+			return TaskEvaluation{Status: TaskStatusWaitingReceipt, TriggerReason: "receipt_pending",
+				BlockReason:      "teleport_prefetch_grant_pending",
+				NextEligibleAt:   b.follower.lastGrant.Add(b.follower.config.GrantWait),
+				PendingOperation: b.follower.grantRequestID, Receipt: b.follower.grantRequestID,
+				RequiredLeases: []LeaseKind{}}
+		}
+		if b.shouldPrefetchTalisman(context.Now) {
+			return taskReadyWithLeases("teleport_prefetch_due", []LeaseKind{LeaseAction, LeaseItem})
+		}
+		return taskNotApplicable("teleport_not_required")
+	case TaskIDTradeShell:
+		if b.trader == nil {
+			return taskParked("shell_trade_controller_unavailable")
+		}
+		if b.trader.CompletedForPeriod(context.Now) {
+			return taskDone(context.Now.Format("20060102"), "shell_trade_server_confirmed")
+		}
+		if b.trader.Active() {
+			return taskWaitingReceiptWithLeases(context, "shell_trade_receipt_pending",
+				[]LeaseKind{LeaseAction, LeaseItem, LeaseDialog})
+		}
+		if b.trader.PendingRequest() {
+			return taskReady("validated_shell_trade_request")
+		}
+		if snapshot.Inventory.UnboundShells == 0 {
+			return taskNotApplicable("no_unbound_shell")
+		}
+		if next, backingOff := b.trader.BackoffUntil(context.Now); backingOff {
+			return TaskEvaluation{Status: TaskStatusCooldown,
+				TriggerReason: "shell_trade_retry_backoff", BlockReason: "next_eligible_at",
+				NextEligibleAt: next}
+		}
+		if b.trader.CanStartMemberTransferAt(context.Now) {
+			return taskReady("validated_shell_trade")
+		}
+		return taskWaitingExternal("shell_trade_peer_not_ready")
+	default:
+		return taskNotApplicable("adapter_not_required")
+	}
+}
+
+func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
+	b.claimMovementLease(id, context)
+	switch id {
+	case TaskIDRefreshNPCSnapshot:
+		requestID, _, ready, _ := b.nextNPCSnapshotRequest(context.Now)
+		if !ready || requestID == 0 {
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "npc_snapshot_request_changed"}
+		}
+		if err := b.sendNPCSnapshotRequest(requestID, context.Now); err != nil {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "npc_snapshot_request_failed", BlockReason: err.Error()}
+		}
+		return TaskStepResult{Status: TaskStatusWaitingReceipt,
+			TriggerReason: "npc_snapshot_requested", NextEligibleAt: context.Now.Add(npcRequestRetry),
+			PendingOperation: "npc_full_snapshot", Result: fmt.Sprintf("npc_id=%d", requestID)}
+	case TaskIDRefreshTeamSnapshot:
+		sent, err := b.requestTeamSnapshot(context.Now)
+		if err != nil {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "team_snapshot_request_failed", BlockReason: err.Error()}
+		}
+		if !sent {
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "team_snapshot_request_changed"}
+		}
+		return TaskStepResult{Status: TaskStatusWaitingReceipt,
+			TriggerReason: "team_snapshot_requested", NextEligibleAt: context.Now.Add(teamSnapshotRetry),
+			PendingOperation: "team_snapshot"}
+	case TaskIDOnboardGrantItems, TaskIDOnboardInitializeCharacter, TaskIDOnboardHorse:
+		b.onboarder.Tick(context.Now)
+		return b.controllerStepResult(b.onboarder.Active(), "onboarding", context.Now,
+			[]LeaseKind{LeaseAction, LeaseItem, LeaseDialog})
+	case TaskIDAutoEquip, TaskIDEquipNewEquipment:
+		if b.onboarder != nil && b.onboarder.Phase() == "equip" {
+			b.onboarder.Tick(context.Now)
+			return b.controllerStepResult(b.onboarder.Active(), "onboarding_equip", context.Now,
+				[]LeaseKind{LeaseItem})
+		}
+		b.equipper.Tick(context.Now)
+		if id == TaskIDEquipNewEquipment && !b.equipper.Active() {
+			if next, waiting := b.equipper.NextEligibleAt(context.Now); waiting {
+				return TaskStepResult{Status: TaskStatusCooldown,
+					TriggerReason: "equipment_scan_cooldown", BlockReason: "next_eligible_at",
+					NextEligibleAt: next}
+			}
+		}
+		return b.controllerStepResult(b.equipper.Active(), "equip", context.Now,
+			[]LeaseKind{LeaseItem})
+	case TaskIDEnsureMounted:
+		wasWaiting := b.mover.waitingMountAck
+		b.mover.EnsureMounted(context.Now)
+		if err := b.mover.TakeSendError(); err != nil {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "mount_send_failed", BlockReason: err.Error(),
+				NextEligibleAt: b.mover.mountRetryAt}
+		}
+		if b.mover.waitingMountAck {
+			return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "mount_requested",
+				NextEligibleAt: b.mover.nextAction, PendingOperation: "mount_ack",
+				RetainLeases: []LeaseKind{LeaseMovement}}
+		}
+		if context.Now.Before(b.mover.mountRetryAt) {
+			status := TaskStatusFailedRetryable
+			reason := "mount_request_failed"
+			if wasWaiting {
+				status = TaskStatusCooldown
+				reason = "mount_ack_timeout"
+			}
+			return TaskStepResult{Status: status, TriggerReason: reason,
+				BlockReason: "next_eligible_at", NextEligibleAt: b.mover.mountRetryAt}
+		}
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "mount_state_changed", Result: "reconcile_required"}
+	case TaskIDClanCreateTeam, TaskIDClanJoinCreateTeam, TaskIDClanCreate,
+		TaskIDClanReleaseCreateTeam, TaskIDClanInviteMembers, TaskIDClanAppointOfficers,
+		TaskIDClanFriendship, TaskIDGuildCreateTeam, TaskIDGuildJoinCreateTeam,
+		TaskIDGuildCreate, TaskIDGuildReleaseCreateTeam, TaskIDGuildAppointOfficers,
+		TaskIDFriendship:
+		if definition, exists := currentTaskDefinition(id); exists && definition.TeamPurpose != TeamPurposeNone {
+			b.team.SetPurpose(definition.TeamPurpose)
+		} else if b.organizer == nil || !b.organizer.RitualActive() {
+			b.team.SetPurpose(TeamPurposeNone)
+		}
+		if b.team.ActionReady(context.Now) {
+			sent := b.team.Tick(context.Now)
+			if err := b.team.TakeStepError(); err != nil {
+				return TaskStepResult{Status: TaskStatusFailedRetryable,
+					TriggerReason: "team_send_failed", BlockReason: err.Error()}
+			}
+			result := "team_action_observed"
+			if sent {
+				result = "team_action_sent"
+			}
+			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "organization_team_action_step",
+				NextEligibleAt: context.Now.Add(taskPollInterval), Result: result}
+		}
+		b.organizer.TickForTask(id, context.Now)
+		if detail, failed := b.organizer.TakeStepError(); failed {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "organization_step_failed", BlockReason: detail}
+		}
+		if b.organizer.Holding() {
+			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "organization_hold", NextEligibleAt: context.Now.Add(taskPollInterval),
+				PendingOperation: "organization_hold", RetainLeases: []LeaseKind{LeaseMovement}}
+		}
+		if retained, pending := b.organizationTravelWaitLeases(id); pending {
+			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "organization_travel_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
+				PendingOperation: "organization_travel", RetainLeases: retained}
+		}
+		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "organization_step_complete",
+			NextEligibleAt: context.Now.Add(taskPollInterval), Result: "observed_or_sent"}
+	case TaskIDRepairEquipment:
+		b.repairer.Tick(context.Now)
+		return b.controllerStepResult(b.repairer.Active(), "repair", context.Now, []LeaseKind{LeaseItem})
+	case TaskIDClaimDailyEnergy:
+		b.daily.Tick(context.Now)
+		if b.daily.Done() {
+			period := context.Now.Format("20060102")
+			if snapshot, ok := taskServerSnapshot(context.Snapshot); ok && snapshot.Resources.PeriodKey != "" {
+				period = snapshot.Resources.PeriodKey
+			}
+			return TaskStepResult{Status: TaskStatusDoneForPeriod, TriggerReason: "daily_resource_confirmed",
+				PeriodKey: period, Result: "confirmed"}
+		}
+		if next, waiting := b.daily.NextEligibleAt(context.Now); waiting {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason: "daily_resource_retry_backoff", BlockReason: "next_eligible_at",
+				NextEligibleAt: next}
+		}
+		return b.controllerStepResult(b.daily.Active(), "daily_resource", context.Now, nil)
+	case TaskIDClaimCash:
+		key, cost, needed := b.crafter.CashRequirement()
+		if !needed {
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "cash_dependency_absent"}
+		}
+		state := b.character.State()
+		cashFresh := state.HasCash && uint64(state.Cash) >= cost &&
+			b.character.CashRevision() > b.crafter.cashBaseline
+		if cashFresh {
+			if b.crafter.ResolveCashRequirement() {
+				return TaskStepResult{Status: TaskStatusNotApplicable,
+					TriggerReason: "cash_snapshot_confirmed", Result: "confirmed"}
+			}
+			return TaskStepResult{Status: TaskStatusFailedSafe,
+				TriggerReason: "cash_dependency_changed", BlockReason: "cash_requirement_not_resolved"}
+		}
+		if context.State.PendingOperation != "" {
+			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "cash_receipt_pending", NextEligibleAt: context.State.NextEligibleAt,
+				PendingOperation: context.State.PendingOperation, Receipt: context.State.Receipt,
+				Result: context.State.Result}
+		}
+		if b.operations == nil {
+			return TaskStepResult{Status: TaskStatusParked, TriggerReason: "cash_admin_unavailable"}
+		}
+		requestID, err := b.operations.RequestCraftGoodsCash(b.role, key.shopID, key.goodsID,
+			key.count, context.Now)
+		if err != nil {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "cash_request_failed", BlockReason: err.Error()}
+		}
+		return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "cash_requested",
+			NextEligibleAt: context.Now.Add(b.cashReceiptWait()), PendingOperation: requestID}
+	case TaskIDClaimCraftRecipe:
+		snapshot, ok := taskServerSnapshot(context.Snapshot)
+		if !ok {
+			return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "snapshot_pending"}
+		}
+		recipeID, missing := b.requiredMissingRecipe(snapshot)
+		if !missing {
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "no_required_recipe_missing"}
+		}
+		if context.State.PendingOperation != "" {
+			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "recipe_receipt_pending", NextEligibleAt: context.Now.Add(dailyLedgerPoll),
+				PendingOperation: context.State.PendingOperation, Receipt: context.State.Receipt}
+		}
+		if b.operations == nil {
+			return TaskStepResult{Status: TaskStatusParked, TriggerReason: "recipe_admin_unavailable"}
+		}
+		requestID, err := b.operations.RequestLifeSkillRecipe(b.role, recipeID, context.Now)
+		if err != nil {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "recipe_request_failed", BlockReason: err.Error()}
+		}
+		return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "recipe_requested",
+			NextEligibleAt: context.Now.Add(b.cashReceiptWait()), PendingOperation: requestID,
+			Result: fmt.Sprintf("recipe=%d", recipeID)}
+	case TaskIDCraftCurrentEquipment:
+		if reason, failed := b.crafter.TakeFailure(craftGoalEquipment); failed {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "craft_current_failed", BlockReason: reason, Result: "retry_scheduled"}
+		}
+		if !b.crafter.Busy() {
+			if err := b.crafter.QueueEquipment(b.config.CraftCount); err != nil {
+				return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "craft_queue_failed",
+					BlockReason: err.Error(), Result: "queue_failed"}
+			}
+		}
+		if err := b.tickCraftController(context.Now); err != nil {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "craft_current_movement_send_failed", BlockReason: err.Error()}
+		}
+		if reason, failed := b.crafter.TakeFailure(craftGoalEquipment); failed {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "craft_current_failed", BlockReason: reason, Result: "retry_scheduled"}
+		}
+		if b.crafter.WaitingForCash() {
+			return TaskStepResult{Status: TaskStatusParked, TriggerReason: "cash_dependency_required",
+				BlockReason: "claim_cash_pending"}
+		}
+		if next, backingOff := b.crafter.BackoffUntil(context.Now); backingOff {
+			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "craft_current_backoff",
+				BlockReason: "controller_backoff", NextEligibleAt: next}
+		}
+		return b.controllerStepResult(b.crafter.Active(), "craft_current_equipment", context.Now,
+			b.craftControllerRetainedLeases())
+	case TaskIDCraftFutureEquipment:
+		if reason, failed := b.crafter.TakeFailure(craftGoalFutureEquipment); failed {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "craft_future_failed", BlockReason: reason, Result: "retry_scheduled"}
+		}
+		if !b.crafter.Busy() {
+			if err := b.crafter.QueueFutureEquipment(b.config.CraftCount); err != nil {
+				return TaskStepResult{Status: TaskStatusFailedRetryable,
+					TriggerReason: "future_craft_queue_failed", BlockReason: err.Error(), Result: "queue_failed"}
+			}
+		}
+		if err := b.tickCraftController(context.Now); err != nil {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "craft_future_movement_send_failed", BlockReason: err.Error()}
+		}
+		if reason, failed := b.crafter.TakeFailure(craftGoalFutureEquipment); failed {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "craft_future_failed", BlockReason: reason, Result: "retry_scheduled"}
+		}
+		if b.crafter.WaitingForCash() {
+			return TaskStepResult{Status: TaskStatusParked, TriggerReason: "cash_dependency_required",
+				BlockReason: "claim_cash_pending"}
+		}
+		if next, backingOff := b.crafter.BackoffUntil(context.Now); backingOff {
+			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "craft_future_backoff",
+				BlockReason: "controller_backoff", NextEligibleAt: next}
+		}
+		return b.controllerStepResult(b.crafter.Active(), "craft_future_equipment", context.Now,
+			b.craftControllerRetainedLeases())
+	case TaskIDCraftShell:
+		period := context.Now.Format("20060102")
+		snapshot, snapshotOK := taskServerSnapshot(context.Snapshot)
+		if snapshotOK && snapshot.Resources.PeriodKey != "" {
+			period = snapshot.Resources.PeriodKey
+		}
+		recipe, recipeOK := selectedShellRecipe(snapshot)
+		if !snapshotOK || !recipeOK {
+			return TaskStepResult{Status: TaskStatusParked,
+				TriggerReason: "shell_recipe_data_missing", PeriodKey: period}
+		}
+		if reason, failed := b.crafter.TakeFailure(craftGoalShell); failed {
+			return TaskStepResult{Status: TaskStatusDoneForPeriod, TriggerReason: "shell_craft_attempt_failed",
+				BlockReason: reason, PeriodKey: period, Result: "bounded_attempt_complete"}
+		}
+		if !b.crafter.Busy() {
+			if err := b.crafter.QueueShell(recipe.ID, b.config.ShellCraftCount); err != nil {
+				return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "shell_queue_failed",
+					BlockReason: err.Error(), Result: "queue_failed"}
+			}
+		}
+		if err := b.tickCraftController(context.Now); err != nil {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "craft_shell_movement_send_failed", BlockReason: err.Error(), PeriodKey: period}
+		}
+		if reason, failed := b.crafter.TakeFailure(craftGoalShell); failed {
+			return TaskStepResult{Status: TaskStatusDoneForPeriod, TriggerReason: "shell_craft_attempt_failed",
+				BlockReason: reason, PeriodKey: period, Result: "bounded_attempt_complete"}
+		}
+		if b.crafter.WaitingForCash() {
+			return TaskStepResult{Status: TaskStatusParked, TriggerReason: "cash_dependency_required",
+				BlockReason: "claim_cash_pending", PeriodKey: period}
+		}
+		if next, backingOff := b.crafter.BackoffUntil(context.Now); backingOff {
+			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "craft_shell_backoff",
+				BlockReason: "controller_backoff", NextEligibleAt: next, PeriodKey: period}
+		}
+		if !b.crafter.Busy() {
+			return TaskStepResult{Status: TaskStatusDoneForPeriod,
+				TriggerReason: "shell_craft_attempt_completed", PeriodKey: period,
+				Result: "bounded_attempt_complete"}
+		}
+		result := b.controllerStepResult(b.crafter.Active(), "craft_shell", context.Now,
+			b.craftControllerRetainedLeases())
+		result.PeriodKey = period
+		return result
+	case TaskIDTransferEnhancement:
+		if !b.forge.Active() && !b.forge.startReplacement(context.Now) {
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "enhancement_transfer_plan_changed", Result: "reconcile_required"}
+		}
+		b.forge.Tick(context.Now)
+		return b.controllerStepResult(b.forge.Active(), "enhancement_transfer", context.Now,
+			[]LeaseKind{LeaseItem})
+	case TaskIDEnhanceEquipment:
+		if !b.forge.Active() && !b.forge.startEnhance(context.Now) {
+			if !b.forge.enhanceRetryAt.IsZero() && context.Now.Before(b.forge.enhanceRetryAt) {
+				return TaskStepResult{Status: TaskStatusCooldown,
+					TriggerReason: "enhancement_retry_backoff", BlockReason: "next_eligible_at",
+					NextEligibleAt: b.forge.enhanceRetryAt}
+			}
+			if b.forge.send == nil {
+				return TaskStepResult{Status: TaskStatusParked,
+					TriggerReason: "enhancement_sender_unavailable"}
+			}
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "enhancement_plan_changed", Result: "reconcile_required"}
+		}
+		b.forge.Tick(context.Now)
+		return b.controllerStepResult(b.forge.Active(), "equipment_enhancement", context.Now,
+			[]LeaseKind{LeaseItem})
+	case TaskIDConvertCrystals:
+		if b.forge.operations == nil {
+			return TaskStepResult{Status: TaskStatusParked,
+				TriggerReason: "crystal_exchange_admin_unavailable"}
+		}
+		if !b.forge.exchangeRetryAt.IsZero() && context.Now.Before(b.forge.exchangeRetryAt) {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason: "crystal_exchange_retry_backoff", BlockReason: "next_eligible_at",
+				NextEligibleAt: b.forge.exchangeRetryAt}
+		}
+		if !b.forge.Active() && b.forge.taskOwner() == "" {
+			if snapshot, ok := taskServerSnapshot(context.Snapshot); ok &&
+				snapshot.Crafting.NextCrystalExchange != nil {
+				if err := b.forge.QueueCrystalExchange(*snapshot.Crafting.NextCrystalExchange); err != nil {
+					return TaskStepResult{Status: TaskStatusFailedRetryable,
+						TriggerReason: "crystal_exchange_queue_failed", BlockReason: err.Error()}
+				}
+			}
+		}
+		b.forge.Tick(context.Now)
+		if !b.forge.exchangeRetryAt.IsZero() && context.Now.Before(b.forge.exchangeRetryAt) {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason: "crystal_exchange_retry_backoff", BlockReason: "next_eligible_at",
+				NextEligibleAt: b.forge.exchangeRetryAt}
+		}
+		if b.forge.isExchangeActive() && !b.forge.Active() {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason: "crystal_exchange_queued", NextEligibleAt: context.Now.Add(taskPollInterval),
+				Result: "retry_controller_step"}
+		}
+		return b.controllerStepResult(b.forge.Active(), "crystal_exchange", context.Now,
+			[]LeaseKind{LeaseItem})
+	case TaskIDAutoAcceptNormalTeam:
+		b.team.SetPurpose(TeamPurposeNormalGroup)
+		organizationAction := false
+		if b.organizer != nil && b.organizer.Active() {
+			pending, reason := b.organizer.TaskPending(context.Now)
+			organizationAction = pending && strings.HasPrefix(reason, "team_") &&
+				reason != "team_friendship"
+		}
+		if organizationAction {
+			b.organizer.TickForTask(id, context.Now)
+			if detail, failed := b.organizer.TakeStepError(); failed {
+				return TaskStepResult{Status: TaskStatusFailedRetryable,
+					TriggerReason: "organization_step_failed", BlockReason: detail}
+			}
+		} else if b.team.ActionReady(context.Now) {
+			b.team.Tick(context.Now)
+			if err := b.team.TakeStepError(); err != nil {
+				return TaskStepResult{Status: TaskStatusFailedRetryable,
+					TriggerReason: "team_send_failed", BlockReason: err.Error()}
+			}
+		}
+		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "team_reply_step_complete",
+			NextEligibleAt: context.Now.Add(taskPollInterval), Result: "observed_or_sent"}
+	case TaskIDMove:
+		if b.mover.Busy() {
+			b.mover.Tick(context.Now)
+		} else {
+			b.mover.Wander(context.Now)
+		}
+		return b.movementStepResult("wander", context.Now)
+	case TaskIDFormation:
+		if b.mover.Busy() {
+			b.mover.Tick(context.Now)
+		} else {
+			b.spreader.Tick(context.Now)
+		}
+		return b.movementStepResult("formation", context.Now)
+	case TaskIDFollowLeader:
+		if b.mover.Busy() && !b.follower.followDecisionDue(context.Now) {
+			b.mover.Tick(context.Now)
+		} else {
+			b.follower.Tick(context.Now)
+		}
+		return b.movementStepResult("follow", context.Now)
+	case TaskIDUseQianKunTalisman:
+		if b.follower.phase == phaseWaitItem && !b.shouldTeleportToLeader() {
+			b.follower.setPhase(context.Now, phaseIdle, "teleport_no_longer_required")
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "teleport_no_longer_required", Result: "grant_wait_cancelled"}
+		}
+		if b.follower.phase == phaseIdle && !b.shouldTeleportToLeader() {
+			if !b.shouldPrefetchTalisman(context.Now) {
+				return TaskStepResult{Status: TaskStatusNotApplicable,
+					TriggerReason: "teleport_not_required", Result: "no_action"}
+			}
+			if !b.follower.prefetchTeleportItem(context.Now) {
+				return TaskStepResult{Status: TaskStatusFailedRetryable,
+					TriggerReason: "teleport_prefetch_failed", BlockReason: "grant_request_not_created"}
+			}
+			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "teleport_prefetch_requested", NextEligibleAt: context.Now.Add(taskPollInterval),
+				PendingOperation: b.follower.grantRequestID, Receipt: b.follower.grantRequestID}
+		}
+		b.follower.Tick(context.Now)
+		if b.follower.phase == phaseWaitItem {
+			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "teleport_item_grant_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
+				PendingOperation: b.follower.grantRequestID, Receipt: b.follower.grantRequestID,
+				RetainLeases: []LeaseKind{LeaseItem}}
+		}
+		if b.follower.phase == phaseUsedItem || b.follower.phase == phaseDialogAnswered {
+			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "teleport_confirmation_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
+				PendingOperation: "qian_kun_teleport",
+				RetainLeases:     []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog}}
+		}
+		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "teleport_step_complete",
+			NextEligibleAt: context.Now.Add(taskPollInterval), Result: "reconcile_required"}
+	case TaskIDTradeShell:
+		if b.trader.PendingRequest() {
+			b.trader.StartPendingRequest(context.Now)
+		} else {
+			if next, backingOff := b.trader.BackoffUntil(context.Now); backingOff {
+				return TaskStepResult{Status: TaskStatusCooldown,
+					TriggerReason: "shell_trade_retry_backoff", BlockReason: "next_eligible_at",
+					NextEligibleAt: next}
+			}
+			b.trader.Tick(context.Now)
+		}
+		if !b.trader.Active() {
+			if next, backingOff := b.trader.BackoffUntil(context.Now); backingOff {
+				return TaskStepResult{Status: TaskStatusCooldown,
+					TriggerReason: "shell_trade_retry_backoff", BlockReason: "next_eligible_at",
+					NextEligibleAt: next}
+			}
+		}
+		return b.controllerStepResult(b.trader.Active(), "shell_trade", context.Now,
+			[]LeaseKind{LeaseAction, LeaseItem, LeaseDialog})
+	default:
+		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "no_action_adapter",
+			Result: "no_action"}
+	}
+}
+
+func (b *Bot) reconcileOnboarding(id TaskID, context TaskContext) TaskEvaluation {
+	if b.onboarder == nil {
+		return taskParked("onboard_controller_unavailable")
+	}
+	phase := b.onboarder.Phase()
+	if phase == "failed" {
+		return TaskEvaluation{Status: TaskStatusFailedSafe, TriggerReason: "onboarding_failed",
+			BlockReason: phase, Result: "failed_safe"}
+	}
+	if phase == "idle" {
+		return taskNotApplicable("onboarding_not_required")
+	}
+	if phase == "done" {
+		return taskDone("login", "onboarding_complete")
+	}
+	wanted := onboardingTaskForPhase(phase)
+	if wanted == id {
+		if context.State.Status == TaskStatusWaitingReceipt {
+			return taskWaitingReceiptWithLeases(context,
+				"onboarding_phase_pending", []LeaseKind{LeaseAction, LeaseItem, LeaseDialog})
+		}
+		return taskReady("onboarding_phase:" + phase)
+	}
+	return taskNotApplicable("different_onboarding_phase:" + phase)
+}
+
+func onboardingTaskForPhase(phase string) TaskID {
+	switch {
+	case phase == "equip":
+		return TaskIDAutoEquip
+	case phase == "horse_start" || phase == "horse_pick" || phase == "horse_confirm" || phase == "horse_wait":
+		return TaskIDOnboardHorse
+	case phase == "join_open" || phase == "join_root" || phase == "join_pick" || phase == "join_confirm" ||
+		phase == "join_ack" || phase == "join_verify" || phase == "route_verify":
+		return TaskIDOnboardInitializeCharacter
+	default:
+		return TaskIDOnboardGrantItems
+	}
+}
+
+func (b *Bot) reconcileOrganizationTask(id TaskID, snapshot ServerSnapshot,
+	context TaskContext) TaskEvaluation {
+	now := context.Now
+	if b.organizer == nil || !b.organizer.Active() {
+		return taskNotApplicable("organization_not_configured")
+	}
+	if context.State.Status == TaskStatusWaitingReceipt &&
+		!context.State.NextEligibleAt.IsZero() && now.Before(context.State.NextEligibleAt) {
+		if b.organizer.Holding() {
+			return taskWaitingReceiptWithLeases(context, "organization_hold", []LeaseKind{LeaseMovement})
+		}
+		if retained, waiting := b.organizationTravelWaitLeases(id); waiting {
+			return taskWaitingReceiptWithLeases(context, "organization_travel_pending", retained)
+		}
+	}
+	pending, reason := b.organizer.TaskPending(now)
+	if pending && b.organizer.NeedsCash() && !b.organizer.CashAvailable() {
+		return taskParked("organization_cash_provider_unavailable")
+	}
+	rosterUnknown := snapshot.Organization.Kin.HasKin && !snapshot.Organization.Kin.RosterMeta.Known ||
+		snapshot.Organization.Tong.HasTong && !snapshot.Organization.Tong.RosterMeta.Known
+	if !pending {
+		if snapshot.Organization.Kin.HasKin &&
+			(id == TaskIDClanCreateTeam || id == TaskIDClanJoinCreateTeam || id == TaskIDClanCreate) {
+			return taskDone("organization", "clan_state_confirmed")
+		}
+		if snapshot.Organization.Tong.HasTong &&
+			(id == TaskIDGuildCreateTeam || id == TaskIDGuildJoinCreateTeam || id == TaskIDGuildCreate) {
+			return taskDone("organization", "guild_state_confirmed")
+		}
+		if rosterUnknown {
+			return taskWaitingData("organization_roster_snapshot_unknown")
+		}
+		return taskWaitingExternal("organization_peer_or_snapshot_pending")
+	}
+	if strings.HasPrefix(reason, "team_") && reason != "team_friendship" &&
+		!b.organizer.RitualActive() {
+		return taskNotApplicable("normal_team_task:" + reason)
+	}
+	wanted := organizationTaskForReason(reason, snapshot)
+	if wanted == id {
+		if reason == "kin_founding_ritual" || reason == "tong_founding_ritual" {
+			if b.team != nil && b.team.ActionReady(now) {
+				return taskReady("organization_team_action:" + reason)
+			}
+			return taskWaitingExternal("waiting_" + reason + "_team_action")
+		}
+		if rosterUnknown {
+			return taskReady("organization_snapshot_refresh:" + reason)
+		}
+		return taskReady("organization:" + reason)
+	}
+	if snapshot.Organization.Kin.HasKin && id == TaskIDClanCreate {
+		return taskDone("organization", "clan_state_confirmed")
+	}
+	if snapshot.Organization.Tong.HasTong && id == TaskIDGuildCreate {
+		return taskDone("organization", "guild_state_confirmed")
+	}
+	return taskNotApplicable("different_organization_task:" + reason)
+}
+
+func organizationTaskForReason(reason string, snapshot ServerSnapshot) TaskID {
+	switch {
+	case reason == "kin_friendship":
+		return TaskIDClanFriendship
+	case reason == "friend_reply" || reason == "team_friendship":
+		return TaskIDFriendship
+	case strings.HasPrefix(reason, "tong_"):
+		switch {
+		case reason == "tong_founding_ritual":
+			return TaskIDGuildJoinCreateTeam
+		case strings.Contains(reason, "build_party"):
+			return TaskIDGuildCreateTeam
+		case strings.Contains(reason, "wait_party") || strings.Contains(reason, "wait_kins"):
+			return TaskIDGuildJoinCreateTeam
+		case strings.Contains(reason, "release") || strings.Contains(reason, "leave"):
+			return TaskIDGuildReleaseCreateTeam
+		case strings.Contains(reason, "invite") || strings.Contains(reason, "office"):
+			return TaskIDGuildAppointOfficers
+		default:
+			return TaskIDGuildCreate
+		}
+	case strings.HasPrefix(reason, "kin_"):
+		switch {
+		case reason == "kin_founding_ritual":
+			return TaskIDClanJoinCreateTeam
+		case strings.Contains(reason, "build_party"):
+			return TaskIDClanCreateTeam
+		case strings.Contains(reason, "wait_party") || strings.Contains(reason, "wait_self"):
+			return TaskIDClanJoinCreateTeam
+		case strings.Contains(reason, "invite"):
+			return TaskIDClanInviteMembers
+		case strings.Contains(reason, "promote") || strings.Contains(reason, "assistant"):
+			return TaskIDClanAppointOfficers
+		case strings.Contains(reason, "release") || strings.Contains(reason, "leave"):
+			return TaskIDClanReleaseCreateTeam
+		default:
+			return TaskIDClanCreate
+		}
+	case reason == "team_orphaned_dismiss" || reason == "team_dismissing":
+		if snapshot.Organization.Kin.HasKin {
+			return TaskIDGuildReleaseCreateTeam
+		}
+		return TaskIDClanReleaseCreateTeam
+	case reason == "team_create":
+		if snapshot.Organization.Kin.HasKin {
+			return TaskIDGuildCreateTeam
+		}
+		return TaskIDClanCreateTeam
+	case strings.HasPrefix(reason, "team_wait_invite"):
+		if snapshot.Organization.Kin.HasKin {
+			return TaskIDGuildJoinCreateTeam
+		}
+		return TaskIDClanJoinCreateTeam
+	case reason == "pending_reply" || reason == "founding_ritual":
+		if snapshot.Organization.Kin.HasKin {
+			return TaskIDGuildCreate
+		}
+		return TaskIDClanCreate
+	default:
+		return TaskIDClanCreate
+	}
+}
+
+func (b *Bot) reconcileRecipeClaim(snapshot ServerSnapshot, context TaskContext) TaskEvaluation {
+	_, missing := b.requiredMissingRecipe(snapshot)
+	if context.State.Receipt != "" {
+		if requestedRecipe, ok := recipeIDFromOperationDetail(context.State.Result); ok &&
+			b.crafter != nil && b.crafter.knownRecipes[requestedRecipe] {
+			if missing {
+				return taskReady("next_required_recipe_missing")
+			}
+			return taskDone(snapshot.Resources.PeriodKey, "recipe_snapshot_confirmed")
+		}
+	}
+	if !missing {
+		if context.State.PendingOperation != "" {
+			return taskDone(snapshot.Resources.PeriodKey, "recipe_snapshot_confirmed")
+		}
+		return taskNotApplicable("no_required_recipe_missing")
+	}
+	if b.operations == nil {
+		return taskParked("recipe_admin_unavailable")
+	}
+	requestID := context.State.PendingOperation
+	if requestID == "" {
+		return taskReady("required_recipe_missing")
+	}
+	deadline := context.State.NextEligibleAt
+	if context.State.Receipt == "" {
+		status, detail, found := b.operations.OperationStatus(requestID)
+		if !found {
+			if !deadline.IsZero() && !context.Now.Before(deadline) {
+				return TaskEvaluation{Status: TaskStatusFailedRetryable,
+					TriggerReason: "recipe_receipt_timeout", BlockReason: "receipt_not_found",
+					Result: "timeout"}
+			}
+			if deadline.IsZero() {
+				deadline = context.Now.Add(b.cashReceiptWait())
+			}
+			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "recipe_receipt_pending", BlockReason: "receipt_not_found",
+				NextEligibleAt: deadline, PendingOperation: requestID, Result: context.State.Result,
+				RequiredLeases: []LeaseKind{}}
+		}
+		if status != "OK" {
+			return TaskEvaluation{Status: TaskStatusFailedRetryable, TriggerReason: "recipe_request_rejected",
+				BlockReason: detail, Receipt: requestID, Result: status}
+		}
+		return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+			TriggerReason: "recipe_snapshot_pending", BlockReason: "fresh_recipe_snapshot_required",
+			NextEligibleAt: context.Now.Add(craftAdminSyncTimeout), PendingOperation: requestID,
+			Receipt: requestID, Result: detail, RequiredLeases: []LeaseKind{}}
+	}
+	if !deadline.IsZero() && !context.Now.Before(deadline) {
+		return TaskEvaluation{Status: TaskStatusWaitingData,
+			TriggerReason: "recipe_snapshot_stale", BlockReason: "fresh_recipe_snapshot_required",
+			PendingOperation: requestID, Receipt: context.State.Receipt,
+			Result: context.State.Result, RequiredLeases: []LeaseKind{}}
+	}
+	if deadline.IsZero() {
+		deadline = context.Now.Add(craftAdminSyncTimeout)
+	}
+	return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+		TriggerReason: "recipe_snapshot_pending", BlockReason: "fresh_recipe_snapshot_required",
+		NextEligibleAt: deadline, PendingOperation: requestID, Receipt: context.State.Receipt,
+		Result: context.State.Result, RequiredLeases: []LeaseKind{}}
+}
+
+func recipeIDFromOperationDetail(detail string) (uint16, bool) {
+	var recipeID uint16
+	if _, err := fmt.Sscanf(detail, "recipe=%d", &recipeID); err != nil || recipeID == 0 {
+		return 0, false
+	}
+	return recipeID, true
+}
+
+func (b *Bot) reconcileCashClaim(snapshot ServerSnapshot, context TaskContext) TaskEvaluation {
+	if b.crafter == nil || b.character == nil {
+		return taskParked("cash_dependency_controller_unavailable")
+	}
+	_, cost, needed := b.crafter.CashRequirement()
+	if !needed {
+		return taskNotApplicable("cash_dependency_absent")
+	}
+	if !snapshot.Resources.CashKnown {
+		return taskWaitingData("cash_snapshot_unknown")
+	}
+
+	cashFresh := uint64(snapshot.Resources.Cash) >= cost &&
+		b.character.CashRevision() > b.crafter.cashBaseline
+	requestID := context.State.PendingOperation
+	if requestID == "" {
+		if cashFresh {
+			return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "cash_snapshot_already_satisfied",
+				RequiredLeases: []LeaseKind{}}
+		}
+		if b.operations == nil || !snapshot.Resources.CanRequestCraftCash {
+			return taskParked("cash_admin_unavailable")
+		}
+		return taskReady("craft_cash_deficit")
+	}
+
+	deadline := context.State.NextEligibleAt
+	if context.State.Receipt == "" {
+		status, detail, found := b.operations.OperationStatus(requestID)
+		if !found {
+			if !deadline.IsZero() && !context.Now.Before(deadline) {
+				return TaskEvaluation{Status: TaskStatusFailedRetryable,
+					TriggerReason: "cash_receipt_timeout", BlockReason: "receipt_not_found",
+					Result: "timeout"}
+			}
+			if deadline.IsZero() {
+				deadline = context.Now.Add(b.cashReceiptWait())
+			}
+			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "cash_receipt_pending", BlockReason: "receipt_not_found",
+				NextEligibleAt: deadline, PendingOperation: requestID, RequiredLeases: []LeaseKind{}}
+		}
+		if status != "OK" {
+			return TaskEvaluation{Status: TaskStatusFailedRetryable,
+				TriggerReason: "cash_request_rejected", BlockReason: detail, Receipt: requestID,
+				Result: status}
+		}
+		if cashFresh {
+			return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "cash_snapshot_confirmed",
+				PendingOperation: requestID, Receipt: requestID, Result: detail,
+				RequiredLeases: []LeaseKind{}}
+		}
+		return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+			TriggerReason: "cash_snapshot_pending", BlockReason: "fresh_cash_snapshot_required",
+			NextEligibleAt: context.Now.Add(craftAdminSyncTimeout), PendingOperation: requestID,
+			Receipt: requestID, Result: detail, RequiredLeases: []LeaseKind{}}
+	}
+
+	if cashFresh {
+		return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "cash_snapshot_confirmed",
+			PendingOperation: requestID, Receipt: context.State.Receipt, Result: context.State.Result,
+			RequiredLeases: []LeaseKind{}}
+	}
+	if !deadline.IsZero() && !context.Now.Before(deadline) {
+		return TaskEvaluation{Status: TaskStatusWaitingData,
+			TriggerReason: "cash_snapshot_stale", BlockReason: "fresh_cash_snapshot_required",
+			PendingOperation: requestID, Receipt: context.State.Receipt,
+			Result: context.State.Result, RequiredLeases: []LeaseKind{}}
+	}
+	if deadline.IsZero() {
+		deadline = context.Now.Add(craftAdminSyncTimeout)
+	}
+	return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+		TriggerReason: "cash_snapshot_pending", BlockReason: "fresh_cash_snapshot_required",
+		NextEligibleAt: deadline, PendingOperation: requestID, Receipt: context.State.Receipt,
+		Result: context.State.Result, RequiredLeases: []LeaseKind{}}
+}
+
+func (b *Bot) cashReceiptWait() time.Duration {
+	if b != nil && b.config.AdminRequestWait > 0 {
+		return b.config.AdminRequestWait
+	}
+	return 30 * time.Second
+}
+
+func (b *Bot) requiredMissingRecipe(snapshot ServerSnapshot) (uint16, bool) {
+	if len(snapshot.Crafting.CurrentLevelMissingSlots) != 0 {
+		if recipe := snapshot.Crafting.SelectedEquipmentRecipe; recipe != nil &&
+			!snapshot.Crafting.SelectedRecipeLearned {
+			return recipe.ID, true
+		}
+		return 0, false
+	}
+	if b.crafter != nil {
+		readiness := b.crafter.futureEquipmentReadiness(taskDailyResourceProjection(snapshot))
+		if readiness.recipe.ID != 0 && !b.crafter.knownRecipes[readiness.recipe.ID] {
+			return readiness.recipe.ID, true
+		}
+		if readiness.ready || readiness.needsDaily {
+			return 0, false
+		}
+	}
+	if snapshot.Inventory.UnboundSoulStones > 0 && snapshot.Crafting.SelectedShellRecipe != nil &&
+		!snapshot.Crafting.SelectedShellRecipeLearned {
+		return snapshot.Crafting.SelectedShellRecipe.ID, true
+	}
+	return 0, false
+}
+
+func (b *Bot) reconcileCurrentEquipmentCraft(snapshot ServerSnapshot, context TaskContext) TaskEvaluation {
+	if b.crafter == nil {
+		return taskParked("craft_controller_unavailable")
+	}
+	if b.crafter.Busy() {
+		owner := b.crafter.taskOwner()
+		if owner != TaskIDCraftCurrentEquipment {
+			return taskParked("craft_controller_owned_by:" + string(owner))
+		}
+		if b.crafter.WaitingForCash() {
+			return taskParked("cash_dependency")
+		}
+		if next, backingOff := b.crafter.BackoffUntil(context.Now); backingOff {
+			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "craft_current_backoff",
+				BlockReason: "controller_backoff", NextEligibleAt: next}
+		}
+		leases := b.craftControllerLeases()
+		return taskWaitingReceiptWithLeases(context, "craft_receipt_pending", leases)
+	}
+	if len(snapshot.Crafting.CurrentLevelMissingSlots) == 0 {
+		return taskNotApplicable("current_level_equipment_complete")
+	}
+	readiness := b.crafter.equipmentReadiness(taskDailyResourceProjection(snapshot))
+	if readiness.needsDaily {
+		return taskParked("daily_resource_dependency")
+	}
+	if !readiness.ready {
+		if craftReadinessUnknown(readiness.reason) {
+			return taskWaitingData(readiness.reason)
+		}
+		return taskNotApplicable(readiness.reason)
+	}
+	return taskReady("current_level_craft_plan")
+}
+
+func (b *Bot) reconcileFutureEquipmentCraft(snapshot ServerSnapshot, context TaskContext) TaskEvaluation {
+	if b.crafter == nil {
+		return taskParked("craft_controller_unavailable")
+	}
+	if b.crafter.Busy() {
+		owner := b.crafter.taskOwner()
+		if owner != TaskIDCraftFutureEquipment {
+			return taskParked("craft_controller_owned_by:" + string(owner))
+		}
+		if b.crafter.WaitingForCash() {
+			return taskParked("cash_dependency")
+		}
+		if next, backingOff := b.crafter.BackoffUntil(context.Now); backingOff {
+			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "craft_future_backoff",
+				BlockReason: "controller_backoff", NextEligibleAt: next}
+		}
+		leases := b.craftControllerLeases()
+		return taskWaitingReceiptWithLeases(context, "future_craft_receipt_pending", leases)
+	}
+	if len(snapshot.Crafting.CurrentLevelMissingSlots) != 0 {
+		return taskParked("current_level_equipment_has_priority")
+	}
+	readiness := b.crafter.futureEquipmentReadiness(taskDailyResourceProjection(snapshot))
+	if readiness.needsDaily {
+		return taskParked("daily_resource_dependency")
+	}
+	if !readiness.ready {
+		if craftReadinessUnknown(readiness.reason) {
+			return taskWaitingData(readiness.reason)
+		}
+		return taskNotApplicable(readiness.reason)
+	}
+	return taskReady("future_level_craft_plan")
+}
+
+func (b *Bot) reconcileShellCraft(snapshot ServerSnapshot, context TaskContext) TaskEvaluation {
+	if b.crafter == nil {
+		return taskParked("craft_controller_unavailable")
+	}
+	if b.crafter.Busy() {
+		owner := b.crafter.taskOwner()
+		if owner != TaskIDCraftShell {
+			return taskParked("craft_controller_owned_by:" + string(owner))
+		}
+		if b.crafter.WaitingForCash() {
+			return taskParked("cash_dependency")
+		}
+		if next, backingOff := b.crafter.BackoffUntil(context.Now); backingOff {
+			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "craft_shell_backoff",
+				BlockReason: "controller_backoff", NextEligibleAt: next,
+				PeriodKey: snapshot.Resources.PeriodKey}
+		}
+		leases := b.craftControllerLeases()
+		return taskWaitingReceiptWithLeases(context, "shell_craft_receipt_pending", leases)
+	}
+	if context.State.Status == TaskStatusDoneForPeriod &&
+		context.State.PeriodKey == snapshot.Resources.PeriodKey {
+		return taskDone(context.State.PeriodKey, "shell_craft_attempt_completed")
+	}
+	if snapshot.Inventory.UnboundSoulStones == 0 {
+		return taskNotApplicable("no_unbound_soul_stones")
+	}
+	if len(snapshot.Crafting.CurrentLevelMissingSlots) != 0 {
+		return taskNotApplicable("current_level_equipment_has_priority")
+	}
+	recipe, ok := selectedShellRecipe(snapshot)
+	if !ok {
+		return taskParked("shell_recipe_data_missing")
+	}
+	dailyBonus := taskDailyResourceProjection(snapshot)
+	readiness := b.crafter.shellReadinessWithDaily(recipe.ID, dailyBonus)
+	if !readiness.ready && !readiness.needsDaily {
+		return taskNotApplicable(readiness.reason)
+	}
+	if snapshot.Crafting.RemainingGatherPoint >= readiness.recipe.GatherCost &&
+		snapshot.Crafting.RemainingMakePoint >= readiness.recipe.MakeCost {
+		return taskReady("surplus_shell_craft_plan")
+	}
+	projectedGather := projectedSurplusLifePoint(snapshot.Resources.GatherPoint, dailyBonus,
+		snapshot.Crafting.ReservedGatherPoint)
+	projectedMake := projectedSurplusLifePoint(snapshot.Resources.MakePoint, dailyBonus,
+		snapshot.Crafting.ReservedMakePoint)
+	if projectedGather >= uint64(readiness.recipe.GatherCost) &&
+		projectedMake >= uint64(readiness.recipe.MakeCost) {
+		return taskParked("daily_resource_dependency")
+	}
+	if snapshot.Crafting.ReservedGatherPoint > 0 || snapshot.Crafting.ReservedMakePoint > 0 {
+		return taskNotApplicable("life_points_reserved_for_current_equipment")
+	}
+	return taskNotApplicable("life_points_insufficient")
+}
+
+func selectedShellRecipe(snapshot ServerSnapshot) (CraftRecipe, bool) {
+	if snapshot.Crafting.SelectedShellRecipe == nil {
+		return CraftRecipe{}, false
+	}
+	return *snapshot.Crafting.SelectedShellRecipe, true
+}
+
+func taskDailyResourceProjection(snapshot ServerSnapshot) uint32 {
+	if snapshot.Resources.DailyGrantDone || !snapshot.Resources.DailyGrantCanReceive {
+		return 0
+	}
+	return dailyResourceProjection
+}
+
+func projectedLifePointsAvailable(resources ResourcesSnapshot, recipe CraftRecipe, bonus uint32) bool {
+	if !resources.GatherPointKnown || !resources.MakePointKnown {
+		return false
+	}
+	return uint64(resources.GatherPoint)+uint64(bonus) >= uint64(recipe.GatherCost) &&
+		uint64(resources.MakePoint)+uint64(bonus) >= uint64(recipe.MakeCost)
+}
+
+func projectedSurplusLifePoint(current, bonus, reserved uint32) uint64 {
+	projected := uint64(current) + uint64(bonus)
+	if projected <= uint64(reserved) {
+		return 0
+	}
+	return projected - uint64(reserved)
+}
+
+func (b *Bot) tickCraftController(now time.Time) error {
+	if b.crafter.waiting == craftWaitShop && b.mover.Busy() {
+		b.mover.Tick(now)
+	} else {
+		b.crafter.Tick(now)
+	}
+	return b.mover.TakeSendError()
+}
+
+func (b *Bot) craftControllerLeases() []LeaseKind {
+	leases := []LeaseKind{LeaseItem}
+	if b.crafter.waiting == craftWaitNone || b.crafter.waiting == craftWaitShop {
+		leases = append(leases, LeaseAction, LeaseDialog)
+		if b.crafter.waiting == craftWaitNone || b.mover.Busy() {
+			leases = append(leases, LeaseMovement)
+		}
+	}
+	return leases
+}
+
+func (b *Bot) craftControllerRetainedLeases() []LeaseKind {
+	leases := []LeaseKind{LeaseItem}
+	if b.crafter.waiting == craftWaitShop {
+		leases = append(leases, LeaseDialog)
+		if b.mover.Busy() {
+			leases = append(leases, LeaseMovement)
+		}
+	}
+	return leases
+}
+
+func (b *Bot) controllerStepResult(active bool, operation string, now time.Time,
+	retained []LeaseKind) TaskStepResult {
+	if active {
+		return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: operation + "_pending",
+			NextEligibleAt: now.Add(taskPollInterval), PendingOperation: operation,
+			RetainLeases: retained}
+	}
+	return TaskStepResult{Status: TaskStatusReady, TriggerReason: operation + "_step_complete",
+		Result: "reconcile_required"}
+}
+
+func (b *Bot) movementStepResult(operation string, now time.Time) TaskStepResult {
+	if b.mover != nil {
+		if err := b.mover.TakeSendError(); err != nil {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: operation + "_send_failed", BlockReason: err.Error()}
+		}
+	}
+	if b.mover != nil && b.mover.Busy() {
+		return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: operation + "_pending",
+			NextEligibleAt: now.Add(taskPollInterval), PendingOperation: operation,
+			RetainLeases: []LeaseKind{LeaseMovement}}
+	}
+	return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: operation + "_step_complete",
+		NextEligibleAt: now.Add(taskPollInterval), Result: "reconcile_required"}
+}
+
+func (b *Bot) shouldFollowLeader() bool {
+	if b == nil || b.team == nil || b.world == nil || !b.team.InTeam() {
+		return false
+	}
+	self, known := b.world.Self()
+	return !known || self.PlayerID == 0 || b.team.LeaderID() != self.PlayerID
+}
+
+func (b *Bot) shouldTeleportToLeader() bool {
+	if !b.shouldFollowLeader() {
+		return false
+	}
+	leaderMapID, leaderName, known := b.team.LeaderMapID()
+	if _, visible := b.world.EntityByPlayerID(b.team.LeaderID()); visible {
+		return false
+	}
+	selfMapID := uint32(b.world.MapIndex())
+	return known && leaderName != "" && leaderMapID != 0 && selfMapID != 0 && leaderMapID != selfMapID
+}
+
+func (b *Bot) shouldPrefetchTalisman(now time.Time) bool {
+	if b == nil || b.follower == nil || !b.shouldFollowLeader() ||
+		!b.follower.canPrefetchTeleportItem(now) {
+		return false
+	}
+	if _, visible := b.world.EntityByPlayerID(b.team.LeaderID()); visible {
+		return true
+	}
+	leaderMapID, _, known := b.team.LeaderMapID()
+	selfMapID := uint32(b.world.MapIndex())
+	return known && leaderMapID != 0 && selfMapID != 0 && leaderMapID == selfMapID
+}
+
+func (b *Bot) claimMovementLease(id TaskID, context TaskStepContext) {
+	if b == nil || b.mover == nil {
+		return
+	}
+	lease := context.Leases.MovementLease
+	if lease.Owner != id {
+		return
+	}
+	if movementLeaseChanged(b.movementLease, lease) && b.mover.Busy() {
+		b.mover.Stop(context.Now, "movement_lease_preempted")
+	}
+	b.movementLease = lease
+}
+
+func (b *Bot) syncMovementLease(now time.Time) {
+	if b == nil || b.mover == nil || b.scheduler == nil {
+		return
+	}
+	lease := b.scheduler.Leases().MovementLease
+	if !lease.Held() {
+		if b.movementLease.Held() && b.mover.Busy() {
+			b.mover.Stop(now, "movement_lease_released")
+		}
+		b.movementLease = TaskLease{}
+		return
+	}
+	if movementLeaseChanged(b.movementLease, lease) && b.mover.Busy() {
+		b.mover.Stop(now, "movement_lease_changed")
+	}
+	b.movementLease = lease
+}
+
+func movementLeaseChanged(previous, current TaskLease) bool {
+	return !previous.Held() || previous.Owner != current.Owner ||
+		previous.Generation != current.Generation || previous.Epoch != current.Epoch
+}
+
+func (b *Bot) organizationTravelWaitLeases(id TaskID) ([]LeaseKind, bool) {
+	if b == nil || b.traveler == nil {
+		return nil, false
+	}
+	phase := b.traveler.Phase()
+	waiting := phase != "idle" && phase != "arrived"
+	movementOwned := b.scheduler != nil && b.scheduler.Leases().MovementLease.Owner == id
+	if b.mover != nil && b.mover.Busy() && movementOwned {
+		waiting = true
+	}
+	if !waiting {
+		return nil, false
+	}
+	retained := make([]LeaseKind, 0, 3)
+	switch phase {
+	case "to_driver":
+		if b.mover != nil && b.mover.Busy() && movementOwned {
+			retained = append(retained, LeaseMovement)
+		} else {
+			retained = append(retained, LeaseAction, LeaseMovement, LeaseDialog)
+		}
+	case "open_driver":
+		retained = append(retained, LeaseAction, LeaseDialog)
+	case "to_envoy":
+		retained = append(retained, LeaseMovement)
+	default:
+		if b.mover != nil && b.mover.Busy() && movementOwned {
+			retained = append(retained, LeaseMovement)
+		}
+	}
+	return retained, true
+}
+
+func (c *CraftController) taskOwner() TaskID {
+	if c == nil {
+		return ""
+	}
+	if c.goal != nil {
+		switch c.goal.kind {
+		case craftGoalEquipment:
+			return TaskIDCraftCurrentEquipment
+		case craftGoalFutureEquipment:
+			return TaskIDCraftFutureEquipment
+		case craftGoalShell:
+			return TaskIDCraftShell
+		}
+	}
+	if c.autoEquipmentCount > 0 {
+		return TaskIDCraftCurrentEquipment
+	}
+	if c.autoShellCount > 0 {
+		return TaskIDCraftShell
+	}
+	return ""
+}
+
+func (c *ForgeController) taskOwner() TaskID {
+	if c == nil {
+		return ""
+	}
+	switch {
+	case c.isTransferActive():
+		return TaskIDTransferEnhancement
+	case c.isEnhanceActive():
+		return TaskIDEnhanceEquipment
+	case c.isExchangeActive():
+		return TaskIDConvertCrystals
+	default:
+		return ""
+	}
+}
+
+func (c *ForgeController) isTransferActive() bool {
+	return c != nil && c.state >= forgeSwitchNew && c.state <= forgeWaitRollback
+}
+
+func (c *ForgeController) isEnhanceActive() bool {
+	return c != nil && c.state >= forgeSubmitEnhance && c.state <= forgeWaitEnhanceSync
+}
+
+func (c *ForgeController) isExchangeActive() bool {
+	return c != nil && (c.pendingExchange != nil || c.exchangeFlight != nil)
+}
+
+func snapshotHasHorse(snapshot ServerSnapshot) bool {
+	for _, worn := range snapshot.Equipment.Worn {
+		if worn.Slot == gsitem.SlotHorse {
+			return true
+		}
+	}
+	return false
+}
+
+func snapshotNeedsEnhancementTransfer(snapshot ServerSnapshot) bool {
+	for _, upgrade := range snapshot.Equipment.Upgrades {
+		if upgrade.TransferRequired && upgrade.TransferAvailable {
+			return true
+		}
+	}
+	return false
+}
+
+func taskServerSnapshot(view TaskSnapshotView) (ServerSnapshot, bool) {
+	switch snapshot := view.(type) {
+	case ServerSnapshot:
+		return snapshot, true
+	case *ServerSnapshot:
+		if snapshot != nil {
+			return *snapshot, true
+		}
+	}
+	return ServerSnapshot{}, false
+}
+
+func firstHeldTaskOwner(leases ...TaskLease) TaskID {
+	for _, lease := range leases {
+		if lease.Held() {
+			return lease.Owner
+		}
+	}
+	return ""
+}
+
+func currentTaskDefinition(id TaskID) (TaskDefinition, bool) {
+	for _, definition := range CurrentTaskDefinitions {
+		if definition.TaskID == id {
+			return definition, true
+		}
+	}
+	return TaskDefinition{}, false
+}
+
+func taskReady(reason string) TaskEvaluation {
+	return TaskEvaluation{Status: TaskStatusReady, TriggerReason: reason}
+}
+
+func taskWaitingData(reason string) TaskEvaluation {
+	return TaskEvaluation{Status: TaskStatusWaitingData, TriggerReason: "snapshot_pending", BlockReason: reason}
+}
+
+func taskReadyWithLeases(reason string, leases []LeaseKind) TaskEvaluation {
+	return TaskEvaluation{Status: TaskStatusReady, TriggerReason: reason, RequiredLeases: leases}
+}
+
+func taskWaitingReceipt(context TaskContext, operation string) TaskEvaluation {
+	return taskWaitingReceiptWithLeases(context, operation, context.State.RequiredLeases)
+}
+
+func taskWaitingReceiptWithLeases(context TaskContext, operation string, leases []LeaseKind) TaskEvaluation {
+	next := context.State.NextEligibleAt
+	if next.IsZero() {
+		next = context.Now
+	}
+	pendingOperation := context.State.PendingOperation
+	if pendingOperation == "" {
+		pendingOperation = operation
+	}
+	return TaskEvaluation{Status: TaskStatusWaitingReceipt, TriggerReason: "receipt_pending",
+		BlockReason: operation, NextEligibleAt: next, PeriodKey: context.State.PeriodKey,
+		PendingOperation: pendingOperation, Receipt: context.State.Receipt, RequiredLeases: leases}
+}
+
+func taskWaitingExternal(reason string) TaskEvaluation {
+	return TaskEvaluation{Status: TaskStatusWaitingExternal, TriggerReason: "external_condition",
+		BlockReason: reason}
+}
+
+func taskParked(reason string) TaskEvaluation {
+	return TaskEvaluation{Status: TaskStatusParked, TriggerReason: "policy_or_dependency",
+		BlockReason: reason}
+}
+
+func taskNotApplicable(reason string) TaskEvaluation {
+	return TaskEvaluation{Status: TaskStatusNotApplicable, TriggerReason: "snapshot_not_applicable",
+		BlockReason: reason}
+}
+
+func taskDone(period, reason string) TaskEvaluation {
+	return TaskEvaluation{Status: TaskStatusDoneForPeriod, TriggerReason: reason,
+		PeriodKey: period, Result: "confirmed"}
+}

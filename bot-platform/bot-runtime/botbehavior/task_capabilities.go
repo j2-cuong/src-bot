@@ -2,9 +2,8 @@ package botbehavior
 
 import "strings"
 
-// taskCapability is an allow-list entry supplied by runtime configuration.
-// A capability never means that work is ready; the planner still needs an
-// authoritative snapshot and a positive task-specific readiness check.
+// taskCapability identifies a task implemented by the runtime. Implemented
+// tasks are always registered; snapshots and task state decide readiness.
 type taskCapability uint8
 
 const (
@@ -52,28 +51,18 @@ func (capability taskCapability) String() string {
 
 func (config Config) allowsTask(capability taskCapability) bool {
 	switch capability {
-	case taskCapabilityOnboard:
-		return config.EnableOnboard
-	case taskCapabilityOrganization:
-		return config.EnableOrganization
-	case taskCapabilityAutoEquip:
-		return config.EnableAutoEquip
-	case taskCapabilityCraftEquipment:
-		return config.EnableCraft
-	case taskCapabilityCraftShell:
-		return config.EnableShellCraft
-	case taskCapabilityShellTrade:
-		return config.EnableShellTrade
-	case taskCapabilityDailyResource:
-		return config.EnableDailyPartyResource
-	case taskCapabilityForge:
-		return config.EnableForge
-	case taskCapabilityCrystalExchange:
-		return config.EnableCrystalExchange
-	case taskCapabilityEnhanceTransfer:
-		return config.EnableEnhanceTransfer
-	case taskCapabilityRepair:
-		return config.EnableRepair
+	case taskCapabilityOnboard,
+		taskCapabilityOrganization,
+		taskCapabilityAutoEquip,
+		taskCapabilityCraftEquipment,
+		taskCapabilityCraftShell,
+		taskCapabilityShellTrade,
+		taskCapabilityDailyResource,
+		taskCapabilityForge,
+		taskCapabilityCrystalExchange,
+		taskCapabilityEnhanceTransfer,
+		taskCapabilityRepair:
+		return true
 	default:
 		return false
 	}
@@ -103,27 +92,13 @@ func (config Config) taskCapabilityNames() string {
 }
 
 func (config Config) continuousCapabilityNames() string {
-	names := make([]string, 0, 7)
-	if config.EnableTeam {
-		names = append(names, "team_auto_accept")
-	}
-	if config.EnableMovement {
-		names = append(names, "movement")
-	}
-	if config.EnableMount {
-		names = append(names, "mount")
-	}
-	if config.EnableSpread {
-		names = append(names, "spread")
-	}
-	if config.EnableFollowLeader {
-		names = append(names, "follow_leader")
-	}
-	if config.EnableTeleportItem {
-		names = append(names, "teleport_item")
-	}
-	if config.EnableItemGrant {
-		names = append(names, "item_grant")
-	}
-	return strings.Join(names, ",")
+	return strings.Join([]string{
+		"team_auto_accept",
+		"movement",
+		"mount",
+		"spread",
+		"follow_leader",
+		"teleport_item",
+		"item_grant",
+	}, ",")
 }

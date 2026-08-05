@@ -44,10 +44,12 @@ type Snapshot struct {
 	// Kin là KINSTATE của chính bot; KinID = 0 nghĩa là chưa có tộc.
 	Kin gskin.State
 	// KinRoster là BASEINFO gần nhất, nil khi chưa xin được.
-	KinRoster *gskin.BaseInfo
+	KinRoster         *gskin.BaseInfo
+	KinRosterRevision uint64
 	// TongBase và TongKins chỉ có ở nhân vật đang thuộc một bang.
-	TongBase *gstong.BaseInfo
-	TongKins *gstong.AllKinInfo
+	TongBase         *gstong.BaseInfo
+	TongBaseRevision uint64
+	TongKins         *gstong.AllKinInfo
 
 	// MoverBusy cho biết bot đang đi dở một chặng.
 	MoverBusy bool

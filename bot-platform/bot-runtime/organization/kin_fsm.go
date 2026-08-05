@@ -20,6 +20,7 @@ const (
 	kinEnsureCash                 // xin cấp bạc
 	kinCreate                     // đã gửi CreateKin, chờ server
 	kinWaitSync                   // chờ KINSTATE xác nhận
+	kinCreateReconcile
 	kinInviteMembers
 	kinPromote
 	kinAssistant
@@ -43,6 +44,8 @@ func (state kinState) String() string {
 		return "create"
 	case kinWaitSync:
 		return "wait_sync"
+	case kinCreateReconcile:
+		return "create_reconcile"
 	case kinInviteMembers:
 		return "invite_members"
 	case kinPromote:
@@ -76,12 +79,16 @@ type kinRuntime struct {
 	lastPromote   time.Time
 	// assistantAsked throttles retries while the success callback is in flight.
 	// The one-hour business cooldown starts only from Kin:SetAssistant_C2.
-	assistantAsked    time.Time
-	assistantMemberID gsscript.KinMemberID
-	lastCreate        time.Time
-	createAttempt     int32
-	kinFullLogged     bool
-	blockedReason     string
+	assistantAsked         time.Time
+	assistantMemberID      gsscript.KinMemberID
+	lastCreate             time.Time
+	createAttempt          int32
+	createGeneration       uint64
+	createBaselineRevision uint64
+	createRefreshRevision  uint64
+	createConfirmed        bool
+	kinFullLogged          bool
+	blockedReason          string
 
 	// inviteWaitReason and inviteSkipReasons are diagnostic state only. They
 	// suppress identical logs while keeping the Admin status specific enough to
@@ -134,6 +141,10 @@ func (c *Coordinator) resetCompletedKinForRole(role, reason string) {
 	kin.assistantAsked = time.Time{}
 	kin.assistantMemberID = 0
 	kin.lastCreate = time.Time{}
+	kin.createGeneration = 0
+	kin.createBaselineRevision = 0
+	kin.createRefreshRevision = 0
+	kin.createConfirmed = false
 	kin.kinFullLogged = false
 	kin.blockedReason = ""
 	kin.inviteWaitReason = ""
@@ -145,7 +156,8 @@ func (c *Coordinator) resetCompletedKinForRole(role, reason string) {
 // activeKinIntentFor trả về tộc đang giữ nhân vật này trong PT nghi thức.
 func (c *Coordinator) activeKinIntentFor(role string) *kinRuntime {
 	for _, kin := range c.kins {
-		if kin.state < kinBuildParty || kin.state > kinWaitSync {
+		if kin.state < kinBuildParty || kin.state == kinDone ||
+			kin.state == kinBlocked && len(kin.party) == 0 {
 			continue
 		}
 		if containsFold(kin.party, role) {
@@ -158,7 +170,7 @@ func (c *Coordinator) activeKinIntentFor(role string) *kinRuntime {
 // dropIntentsFor huỷ mọi đội hình đã đóng băng có chứa nhân vật vừa rớt mạng.
 func (c *Coordinator) dropIntentsFor(roleKey string) {
 	for _, kin := range c.kins {
-		if kin.state < kinBuildParty || kin.state > kinWaitSync {
+		if kin.state < kinBuildParty || kin.state == kinDone || len(kin.party) == 0 {
 			continue
 		}
 		if !containsFold(kin.party, roleKey) {
@@ -166,26 +178,28 @@ func (c *Coordinator) dropIntentsFor(roleKey string) {
 		}
 		// Đã gửi CreateKin rồi thì KHÔNG huỷ: server có thể đang xử lý, và bỏ dở
 		// ở đây sẽ khiến lượt sau tưởng chưa tạo rồi gửi lần hai.
-		if kin.state == kinCreate || kin.state == kinWaitSync {
+		if kin.state >= kinCreate {
 			continue
 		}
 		c.log("ORG_PARTY_RELEASED", "kind", "kin", "kin", kin.spec.Name, "reason", "member_offline")
+		c.queueRitualTeamTeardown(kin.party, "kin", kin.spec.Name)
 		kin.party = nil
-		kin.state = kinWaitParty
+		c.setKinState(kin, kinWaitParty, time.Time{}, "member_offline")
 	}
 	for _, tong := range c.tongs {
-		if tong.state < tongBuildParty || tong.state > tongWaitSync {
+		if tong.state < tongBuildParty || tong.state == tongDone || len(tong.party) == 0 {
 			continue
 		}
 		if !containsFold(tong.party, roleKey) {
 			continue
 		}
-		if tong.state == tongCreate || tong.state == tongWaitSync {
+		if tong.state >= tongCreate {
 			continue
 		}
 		c.log("ORG_PARTY_RELEASED", "kind", "tong", "tong", tong.spec.Name, "reason", "member_offline")
+		c.queueRitualTeamTeardown(tong.party, "tong", tong.spec.Name)
 		tong.party = nil
-		tong.state = tongWaitKins
+		c.setTongState(tong, tongWaitKins, time.Time{}, "member_offline")
 	}
 }
 
@@ -211,6 +225,9 @@ func (c *Coordinator) blockKin(kin *kinRuntime, now time.Time, reason string) Pl
 // stepKin chạy một nhịp của FSM tộc. leader là trạng thái của tộc trưởng.
 func (c *Coordinator) stepKin(kin *kinRuntime, leader *roleState, now time.Time) Plan {
 	snapshot := leader.snapshot
+	if snapshot.Kin.KinID == 0 && c.confirmKinFromFreshRoster(kin, leader) {
+		snapshot = leader.snapshot
+	}
 
 	// Đã có tộc: nhảy thẳng sang phần hậu kỳ. Đây cũng là đường phục hồi sau khi
 	// bot khởi động lại giữa chừng — postcondition được đọc trước mọi hành động.
@@ -218,14 +235,17 @@ func (c *Coordinator) stepKin(kin *kinRuntime, leader *roleState, now time.Time)
 		if kin.state < kinInviteMembers || kin.state == kinBlocked {
 			kin.blockedReason = ""
 			c.setKinState(kin, kinInviteMembers, now, "kin_already_exists")
-			kin.party = nil
 		}
+		if len(kin.party) != 0 && !c.ritualPartyReleased(kin.party) {
+			return Plan{Hold: true, State: kin.state.String(), Reason: "release_founding_party"}
+		}
+		kin.party = nil
 		return c.stepKinPostCreate(kin, leader, now)
 	}
-	if !c.config.CreateEnabled {
-		return Plan{State: kin.state.String(), Reason: "create_capability_disabled"}
-	}
 	if kin.state == kinBlocked || kin.state == kinDone {
+		if kin.state == kinBlocked && len(kin.party) != 0 && c.ritualPartyReleased(kin.party) {
+			kin.party = nil
+		}
 		return Plan{State: kin.state.String(), Reason: kin.blockedReason}
 	}
 
@@ -253,27 +273,27 @@ func (c *Coordinator) stepKin(kin *kinRuntime, leader *roleState, now time.Time)
 			// ritual here would make planRitualTeamRelease leave or dismiss that party.
 			return Plan{State: kin.state.String(), Reason: "leader_manual_team"}
 		}
-		kin.party = party
-		c.log("ORG_PARTY_SELECTED", "kind", "kin", "kin", kin.spec.Name,
-			"key", kin.spec.LeaderName, "members", strings.Join(party[1:], ","), "size", len(party))
-		c.setKinState(kin, kinBuildParty, now, "party_selected")
 		if snapshot.TeamID != 0 {
+			kin.party = party
+			c.log("ORG_PARTY_SELECTED", "kind", "kin", "kin", kin.spec.Name,
+				"key", kin.spec.LeaderName, "members", strings.Join(party[1:], ","), "size", len(party))
+			c.setKinState(kin, kinBuildParty, now, "party_selected")
 			return Plan{Hold: true, State: kin.state.String(), Reason: "adopt_existing_team"}
 		}
-		return Plan{Packets: [][]byte{gsteam.BuildCreate()}, Hold: true, State: kin.state.String()}
+		return Plan{Packets: [][]byte{gsteam.BuildCreate()}, Hold: true, State: kin.state.String(),
+			RitualMutation: RitualMutation{Kind: RitualMutationBeginKinParty,
+				Name: kin.spec.Name, Reason: "party_selected", Party: party}}
 
 	case kinBuildParty:
 		return c.stepBuildParty(kin.party, snapshot, now, kin.since,
 			c.config.PartyAssembleTimeout,
-			func(reason string) { c.setKinState(kin, kinWaitParty, now, reason); kin.party = nil },
+			func(reason string) RitualMutation {
+				return RitualMutation{Kind: RitualMutationResetKinParty, Name: kin.spec.Name, Reason: reason}
+			},
 			func() { c.setKinState(kin, kinTravel, now, "party_ready") },
 			kin.state.String())
 
 	case kinTravel:
-		if !c.config.TravelEnabled {
-			c.setKinState(kin, kinEnsureCash, now, "travel_disabled")
-			return Plan{State: kin.state.String()}
-		}
 		if now.Sub(kin.since) > c.config.TravelTimeout {
 			c.setKinState(kin, kinWaitParty, now, "travel_timeout")
 			kin.party = nil
@@ -293,9 +313,6 @@ func (c *Coordinator) stepKin(kin *kinRuntime, leader *roleState, now time.Time)
 			c.setKinState(kin, kinCreate, now, "cash_ready")
 			return Plan{Hold: true, State: kin.state.String()}
 		}
-		if !c.config.CashGrantEnabled {
-			return c.blockKin(kin, now, "cash_grant_disabled")
-		}
 		if now.Sub(kin.since) > c.config.CashTimeout {
 			c.setKinState(kin, kinEnsureCash, now, "cash_retry")
 			kin.since = now
@@ -303,9 +320,6 @@ func (c *Coordinator) stepKin(kin *kinRuntime, leader *roleState, now time.Time)
 		return Plan{Hold: true, CashTarget: c.config.CashCreateKin, State: kin.state.String()}
 
 	case kinCreate:
-		if !c.config.CreateEnabled {
-			return c.blockKin(kin, now, "create_disabled")
-		}
 		if c.config.RequireYangzhou && !c.partyAtEnvoy(kin.party) {
 			c.setKinState(kin, kinTravel, now, "party_left_envoy")
 			return Plan{}
@@ -315,44 +329,78 @@ func (c *Coordinator) stepKin(kin *kinRuntime, leader *roleState, now time.Time)
 			kin.party = nil
 			return Plan{}
 		}
-		kin.createAttempt++
-		if kin.createAttempt <= 0 {
-			kin.createAttempt = 1
+		attempt := kin.createAttempt + 1
+		if attempt <= 0 {
+			attempt = 1
 		}
-		packet, err := gsscript.BuildKinCreateAttempt(kin.spec.Name, snapshot.Camp, kin.createAttempt)
+		packet, err := gsscript.BuildKinCreateAttempt(kin.spec.Name, snapshot.Camp, attempt)
 		if err != nil {
 			return c.blockKin(kin, now, "build_create_failed:"+err.Error())
 		}
-		kin.lastCreate = now
-		c.setKinState(kin, kinWaitSync, now, "create_sent")
-		c.log("ORG_KIN_CREATE_SENT", "kin", kin.spec.Name, "camp", uint8(snapshot.Camp),
-			"cash", snapshot.Cash, "party", strings.Join(kin.party, ","),
-			"attempt", kin.createAttempt)
-		return Plan{Packets: [][]byte{packet}, Hold: true, State: kin.state.String()}
+		return Plan{Packets: [][]byte{packet}, Hold: true, State: kin.state.String(),
+			KinMutation: KinMutation{Kind: KinMutationCreate, Attempt: attempt,
+				Revision: snapshot.KinRosterRevision}}
 
 	case kinWaitSync:
-		if now.Sub(kin.since) <= c.config.CreateTimeout {
+		if !kin.createConfirmed && now.Sub(kin.since) <= c.config.CreateTimeout {
 			return Plan{Hold: true, State: kin.state.String(), Reason: "wait_kin_sync"}
 		}
 		// Hết giờ mà chưa thấy tộc. Không gửi lại ngay: luồng tạo tộc đi qua
 		// GameCenter nên chậm là bình thường, còn gửi hai lần thì tiền bị trừ hai
 		// lần nếu lần đầu thực ra đã thành công.
-		c.log("ORG_KIN_CREATE_TIMEOUT", "kin", kin.spec.Name,
-			"waited_seconds", int(now.Sub(kin.since).Seconds()))
-		c.setKinState(kin, kinWaitParty, now, "create_timeout")
-		kin.party = nil
-		return Plan{Packets: [][]byte{gskin.BuildRefreshFull()}}
+		if !kin.createConfirmed {
+			c.log("ORG_KIN_CREATE_TIMEOUT", "kin", kin.spec.Name,
+				"waited_seconds", int(now.Sub(kin.since).Seconds()))
+		}
+		return Plan{Packets: [][]byte{gskin.BuildRefreshFull()}, Hold: true,
+			State: kin.state.String(), Reason: "reconcile_create",
+			KinMutation: KinMutation{Kind: KinMutationReconcileCreate,
+				Revision: snapshot.KinRosterRevision}}
+
+	case kinCreateReconcile:
+		if now.Sub(kin.since) <= c.config.SyncTimeout {
+			return Plan{Hold: true, State: kin.state.String(), Reason: "wait_create_baseinfo"}
+		}
+		return c.blockKin(kin, now, "create_result_unconfirmed")
 	}
 	return Plan{State: kin.state.String()}
 }
 
 // stepBuildParty là phần dùng chung của việc dựng PT nghi thức cho tộc và bang.
+func (c *Coordinator) confirmKinFromFreshRoster(kin *kinRuntime, leader *roleState) bool {
+	if kin == nil || leader == nil || (kin.state != kinWaitSync && kin.state != kinCreateReconcile) {
+		return false
+	}
+	threshold := kin.createBaselineRevision
+	if kin.state == kinCreateReconcile {
+		threshold = kin.createRefreshRevision
+	}
+	snapshot := &leader.snapshot
+	roster := snapshot.KinRoster
+	if roster == nil || snapshot.KinRosterRevision <= threshold || roster.KinID == 0 ||
+		!strings.EqualFold(roster.Name, kin.spec.Name) || snapshot.PlayerID == 0 {
+		return false
+	}
+	member, found := roster.FindPlayer(snapshot.PlayerID)
+	if !found || member.Figure != gskin.FigureCaptain {
+		return false
+	}
+	snapshot.Kin.KinID = roster.KinID
+	snapshot.Kin.MemberID = member.MemberID
+	snapshot.Kin.Figure = member.Figure
+	kin.createConfirmed = false
+	kin.createRefreshRevision = 0
+	c.log("ORG_KIN_CREATE_CONFIRMED_BY_ROSTER", "kin", kin.spec.Name,
+		"kin_id", uint32(roster.KinID), "revision", snapshot.KinRosterRevision)
+	return true
+}
+
 func (c *Coordinator) stepBuildParty(party []string, snapshot Snapshot, now, since time.Time,
-	timeout time.Duration, teardown func(string), ready func(), stateName string) Plan {
+	timeout time.Duration, teardown func(string) RitualMutation, ready func(), stateName string) Plan {
 
 	if now.Sub(since) > timeout {
-		teardown("assemble_timeout")
-		return Plan{Packets: [][]byte{gsteam.BuildDismiss()}}
+		return Plan{Packets: [][]byte{gsteam.BuildDismiss()},
+			RitualMutation: teardown("assemble_timeout")}
 	}
 	if snapshot.TeamID == 0 {
 		return Plan{Packets: [][]byte{gsteam.BuildCreate()}, Hold: true,
@@ -361,8 +409,8 @@ func (c *Coordinator) stepBuildParty(party []string, snapshot Snapshot, now, sin
 	if snapshot.TeamID != 0 && snapshot.TeamLeaderID != 0 &&
 		snapshot.TeamLeaderID != snapshot.PlayerID {
 		// Bị kéo vào đội của người khác: bỏ đội rồi dựng lại từ đầu.
-		teardown("not_team_leader")
-		return Plan{Packets: [][]byte{gsteam.BuildLeave()}}
+		return Plan{Packets: [][]byte{gsteam.BuildLeave()},
+			RitualMutation: teardown("not_team_leader")}
 	}
 	if teamMatches(snapshot.TeamMembers, party) {
 		ready()
@@ -552,17 +600,14 @@ func (c *Coordinator) refreshKin(kin *kinRuntime, now time.Time, reason string) 
 	if !kin.lastRefresh.IsZero() && now.Sub(kin.lastRefresh) < c.config.RefreshInterval {
 		return Plan{State: kin.state.String(), Reason: reason}
 	}
-	kin.lastRefresh = now
-	return Plan{Packets: [][]byte{gskin.BuildRefreshFull()}, State: kin.state.String(), Reason: reason}
+	return Plan{Packets: [][]byte{gskin.BuildRefreshFull()}, State: kin.state.String(), Reason: reason,
+		KinMutation: KinMutation{Kind: KinMutationRefresh}}
 }
 
 // stepKinInvite mời các nhân vật cấu hình đang online mà chưa vào tộc.
 func (c *Coordinator) stepKinInvite(kin *kinRuntime, leader *roleState,
 	roster *gskin.BaseInfo, now time.Time) (Plan, bool) {
 
-	if !c.config.InviteEnabled {
-		return Plan{}, true
-	}
 	if roster.Occupancy() >= c.config.ServerKinCap {
 		if !kin.kinFullLogged {
 			kin.kinFullLogged = true
@@ -604,17 +649,9 @@ func (c *Coordinator) stepKinInvite(kin *kinRuntime, leader *roleState,
 				"target", name, "error", err.Error())
 			continue
 		}
-		if kin.invited == nil {
-			kin.invited = make(map[string]kinInviteAttempt)
-		}
-		kin.invited[key] = kinInviteAttempt{
-			sentAt:     now,
-			generation: state.snapshot.Generation,
-		}
-		c.setKinState(kin, kinInviteMembers, now, "invite_member")
-		c.log("ORG_INVITE_SENT", "type", "kin", "kin", kin.spec.Name,
-			"target", name, "target_player_id", uint32(state.snapshot.PlayerID))
-		return Plan{Packets: [][]byte{packet}, State: kinInviteMembers.String()}, false
+		return Plan{Packets: [][]byte{packet}, State: kinInviteMembers.String(),
+			KinMutation: KinMutation{Kind: KinMutationInvite, Target: name,
+				Generation: state.snapshot.Generation}}, false
 	}
 
 	// Mời hết lượt: nếu vẫn còn người cấu hình chưa vào tộc thì chỉ là họ chưa
@@ -674,12 +711,10 @@ func (kin *kinRuntime) clearInviteSkip(name string) {
 func (c *Coordinator) stepKinPromote(kin *kinRuntime, kinID gsscript.KinID,
 	roster *gskin.BaseInfo, now time.Time) (Plan, bool) {
 
-	if !c.config.PromotionEnabled {
-		return Plan{}, true
-	}
 	if !kin.lastPromote.IsZero() && now.Sub(kin.lastPromote) < c.config.PromoteInterval {
 		return Plan{State: kinPromote.String(), Reason: "promote_interval"}, false
 	}
+	waitingReceipt := false
 	for _, member := range roster.Members {
 		switch member.Figure {
 		case gskin.FigureRetire:
@@ -689,6 +724,7 @@ func (c *Coordinator) stepKinPromote(kin *kinRuntime, kinID gsscript.KinID,
 			continue
 		}
 		if last, asked := kin.asked[member.MemberID]; asked && now.Sub(last) < c.config.SyncTimeout {
+			waitingReceipt = true
 			continue
 		}
 		packet, err := gsscript.BuildKinMember2Regular(kinID, member.MemberID)
@@ -705,12 +741,15 @@ func (c *Coordinator) stepKinPromote(kin *kinRuntime, kinID gsscript.KinID,
 			KinMutation: KinMutation{Kind: KinMutationPromote, MemberID: member.MemberID},
 		}, false
 	}
+	if waitingReceipt {
+		return Plan{State: kinPromote.String(), Reason: "promote_receipt"}, false
+	}
 	return Plan{}, true
 }
 
 // stepKinAssistant bổ nhiệm tộc phó theo cấu hình.
 func (c *Coordinator) stepKinAssistant(kin *kinRuntime, roster *gskin.BaseInfo, now time.Time) (Plan, bool) {
-	if !c.config.OfficeEnabled || kin.spec.AssistantName == "" {
+	if kin.spec.AssistantName == "" {
 		return Plan{}, true
 	}
 	desired, inKin := roster.FindName(kin.spec.AssistantName)

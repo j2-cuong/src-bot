@@ -59,14 +59,15 @@ type Mover struct {
 	router Router
 	random *rand.Rand
 
-	state      moveState
-	nextAction time.Time
-	path       []mapdata.Point
-	legIndex   int
-	legSentAt  time.Time
-	lastSeen   gsworld.Position
-	lastSample time.Time
-	sameCount  int
+	state       moveState
+	nextAction  time.Time
+	path        []mapdata.Point
+	legIndex    int
+	legSentAt   time.Time
+	deferredLeg bool
+	lastSeen    gsworld.Position
+	lastSample  time.Time
+	sameCount   int
 
 	// goal là đích cuối của hành trình hiện tại, để nơi gọi biết có cần tính
 	// lại đường hay không khi đội trưởng nhích đi vài bước.
@@ -77,7 +78,8 @@ type Mover struct {
 	keepMounted bool
 
 	// mounted là trạng thái ngựa theo xác nhận của server, không phải theo ý bot.
-	mounted bool
+	mounted      bool
+	mountedKnown bool
 	// mountRequestedAt là lần gần nhất đã gửi lệnh lên ngựa. Server chỉ trả lời
 	// một lần, nên gửi lại khi chưa hết thời gian chờ chỉ tốn gói.
 	mountRequestedAt time.Time
@@ -101,11 +103,12 @@ type Mover struct {
 	visitedRegions    map[mapdata.RegionIndex]bool
 
 	// Bộ đếm để in ra định kỳ, phục vụ đo tải thật thay vì đoán.
-	legsSent   int
-	stuckCount int
-	pathsFound int
-	pathsFail  int
-	directRuns int
+	legsSent      int
+	stuckCount    int
+	pathsFound    int
+	pathsFail     int
+	directRuns    int
+	lastSendError error
 }
 
 // NewMover tạo bộ thực thi di chuyển.
@@ -136,6 +139,7 @@ func (m *Mover) Handle(protocol uint8, payload []byte) bool {
 		m.log.Event("MOUNT_STATE", "mounted", mounted)
 	}
 	m.mounted = mounted
+	m.mountedKnown = true
 	if mounted {
 		// Server đã xác nhận nên lần lỗi trước không còn ý nghĩa. Nếu ACK tới muộn
 		// trong lúc đang chờ retry thì Tick kế tiếp vẫn xuất phát ngay.
@@ -160,12 +164,14 @@ func (m *Mover) Handle(protocol uint8, payload []byte) bool {
 
 // Tick chạy một bước của máy trạng thái. Gọi định kỳ từ vòng lặp chính.
 func (m *Mover) Tick(now time.Time) {
-	if !m.config.EnableMovement {
-		return
-	}
 	self, ok := m.world.Self()
 	if !ok {
 		return // chưa biết mình đứng đâu thì chưa đi được
+	}
+	if m.deferredLeg {
+		m.deferredLeg = false
+		m.sendLeg(now)
+		return
 	}
 	switch m.state {
 	case stateMounting:
@@ -177,7 +183,7 @@ func (m *Mover) Tick(now time.Time) {
 
 // Wander chọn một đích ngẫu nhiên và đi tới đó. Dùng khi bot không bám theo ai.
 func (m *Mover) Wander(now time.Time) {
-	if !m.config.EnableMovement || m.state != stateIdle || now.Before(m.nextAction) {
+	if m.state != stateIdle || now.Before(m.nextAction) {
 		return
 	}
 	self, ok := m.world.Self()
@@ -260,9 +266,6 @@ func (m *Mover) GoToMounted(now time.Time, destination mapdata.Point, keepMounte
 }
 
 func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requireMounted bool) bool {
-	if !m.config.EnableMovement {
-		return false
-	}
 	self, ok := m.world.Self()
 	if !ok {
 		return false
@@ -350,7 +353,7 @@ func (m *Mover) goDirect(now time.Time, from, destination mapdata.Point, reason 
 
 // beginJourney lên ngựa trước khi xuất phát.
 func (m *Mover) beginJourney(now time.Time) {
-	if !m.config.EnableMount || (m.mounted && m.dismountRequestedAt.IsZero()) {
+	if m.mounted && m.dismountRequestedAt.IsZero() {
 		m.state = stateMoving
 		m.sendLeg(now)
 		return
@@ -392,7 +395,7 @@ func (m *Mover) beginJourney(now time.Time) {
 			return
 		}
 		m.state = stateMoving
-		m.sendLeg(now)
+		m.deferredLeg = true
 	}
 }
 
@@ -439,15 +442,33 @@ func (m *Mover) continueAfterMount(now time.Time) {
 // EnsureMounted gửi lệnh lên ngựa mà không cần có đích, dùng ngay khi vừa dịch
 // chuyển sang map mới để bot xuất phát là đã ở trên lưng ngựa.
 func (m *Mover) EnsureMounted(now time.Time) {
-	if !m.config.EnableMount || m.mounted || m.state != stateIdle || m.waitingMountAck || now.Before(m.mountRetryAt) {
+	if m.mounted || m.state != stateIdle {
 		return
 	}
-	m.requestMount(now, "prepare_follow")
+	if m.waitingMountAck {
+		if now.Before(m.nextAction) {
+			return
+		}
+		m.waitingMountAck = false
+		m.mountRetryAt = now.Add(m.mountRetryDelay())
+		m.log.Event("MOUNT_UNAVAILABLE",
+			"reason", "no_confirm_from_server",
+			"retry_ms", m.mountRetryDelay().Milliseconds(),
+			"required", true)
+		return
+	}
+	if now.Before(m.mountRetryAt) {
+		return
+	}
+	if !m.requestMount(now, "prepare_follow") {
+		m.mountRetryAt = now.Add(m.mountRetryDelay())
+	}
 }
 
 func (m *Mover) requestMount(now time.Time, reason string) bool {
 	if err := m.send.Send(gsmove.BuildRide(true)); err != nil {
 		m.log.Error("MOUNT_SEND_FAIL", "error", err)
+		m.lastSendError = err
 		return false
 	}
 	m.mountRequestedAt = now
@@ -485,6 +506,7 @@ func (m *Mover) sendLeg(now time.Time) {
 	}
 	if err := m.send.Send(gsmove.BuildRun(originX, originY, target.X, target.Y)); err != nil {
 		m.log.Error("MOVE_SEND_FAIL", "error", err)
+		m.lastSendError = err
 		m.rest(now, "send_fail")
 		return
 	}
@@ -549,7 +571,7 @@ func (m *Mover) finishJourney(now time.Time) {
 // Dismount gửi lệnh xuống ngựa. Có giãn cách riêng vì follower gọi hàm này ở
 // mọi lần kiểm tra trong vùng gần cho tới khi server trả ACK.
 func (m *Mover) Dismount(now time.Time, reason string) {
-	if !m.config.EnableMount || !m.mounted {
+	if !m.mounted {
 		return
 	}
 	if !m.dismountRequestedAt.IsZero() && now.Sub(m.dismountRequestedAt) < m.mountRetryDelay() {
@@ -557,6 +579,7 @@ func (m *Mover) Dismount(now time.Time, reason string) {
 	}
 	if err := m.send.Send(gsmove.BuildRide(false)); err != nil {
 		m.log.Error("MOUNT_SEND_FAIL", "ride", false, "error", err)
+		m.lastSendError = err
 		return
 	}
 	m.dismountRequestedAt = now
@@ -568,6 +591,7 @@ func (m *Mover) rest(now time.Time, reason string) {
 	m.state = stateIdle
 	m.path = nil
 	m.legIndex = 0
+	m.deferredLeg = false
 	m.hasGoal = false
 	m.requireMounted = false
 	delay := randomDuration(m.random, m.config.IdleMin, m.config.IdleMax)
@@ -584,6 +608,7 @@ func (m *Mover) Stop(now time.Time, reason string) {
 	m.state = stateIdle
 	m.path = nil
 	m.legIndex = 0
+	m.deferredLeg = false
 	m.sameCount = 0
 	m.hasGoal = false
 	m.requireMounted = false
@@ -595,7 +620,9 @@ func (m *Mover) Stop(now time.Time, reason string) {
 // cho xuống ngựa khi dịch chuyển, nên tin vào cờ cũ là sai.
 func (m *Mover) Reset(now time.Time, reason string) {
 	m.Stop(now, reason)
+	m.lastSendError = nil
 	m.mounted = false
+	m.mountedKnown = false
 	m.mountRequestedAt = time.Time{}
 	m.mountRetryAt = time.Time{}
 	m.waitingMountAck = false
@@ -608,6 +635,17 @@ func (m *Mover) Busy() bool { return m.state != stateIdle }
 
 // Mounted cho biết server đã xác nhận bot đang cưỡi ngựa hay chưa.
 func (m *Mover) Mounted() bool { return m.mounted }
+
+func (m *Mover) MountedKnown() bool { return m.mountedKnown }
+
+func (m *Mover) TakeSendError() error {
+	if m == nil {
+		return nil
+	}
+	err := m.lastSendError
+	m.lastSendError = nil
+	return err
+}
 
 // Goal trả về đích của hành trình đang chạy.
 func (m *Mover) Goal() (mapdata.Point, bool) { return m.goal, m.hasGoal }

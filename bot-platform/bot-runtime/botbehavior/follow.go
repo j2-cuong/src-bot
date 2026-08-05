@@ -9,7 +9,6 @@ import (
 	"kiemthe/bot-platform/bot-runtime/botlog"
 	"kiemthe/bot-platform/bot-runtime/grantqueue"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
-	"kiemthe/bot-platform/bot-runtime/gsteam"
 	"kiemthe/bot-platform/bot-runtime/gsworld"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
@@ -95,7 +94,9 @@ type Follower struct {
 	blindSince time.Time
 	// lastTeamRefresh giữ nhịp xin lại SELF_INFO khi map/tên đội trưởng đang
 	// thiếu hoặc có vẻ cũ. Đây thay cho việc phải reconnect để server gửi lại.
-	lastTeamRefresh time.Time
+	lastTeamRefresh      time.Time
+	teamRefreshRequested bool
+	teamRefreshReason    string
 
 	dialogLeader string
 	lastTeleport time.Time
@@ -159,7 +160,7 @@ func formationLateral(config Config, random *rand.Rand) float64 {
 // Trả về true khi Follower đang nắm quyền điều khiển di chuyển, để nơi gọi
 // không bật chế độ đi lang thang đè lên.
 func (f *Follower) Tick(now time.Time) bool {
-	if !f.config.EnableFollowLeader || !f.team.InTeam() {
+	if !f.team.InTeam() {
 		f.leaderNear = false
 		if f.phase != phaseIdle {
 			f.setPhase(now, phaseIdle, "left_team")
@@ -203,7 +204,6 @@ func (f *Follower) Tick(now time.Time) bool {
 			f.dialogLeader = ""
 		}
 		f.followSameMap(now, leaderName, false)
-		f.prefetchTeleportItem(now)
 		return true
 	}
 
@@ -219,7 +219,9 @@ func (f *Follower) Tick(now time.Time) bool {
 	// leaderMapID = 0 nghĩa là server chưa báo map của đội trưởng. Không suy
 	// diễn: chỉ bám nếu nhìn thấy họ, và tuyệt đối không tiêu phù.
 	if selfMapID == 0 || leaderMapID == 0 {
-		f.refreshTeamInfo(now, "leader_map_unknown")
+		if f.refreshTeamInfo(now, "leader_map_unknown") {
+			return true
+		}
 		f.followSameMap(now, leaderName, true)
 		return true
 	}
@@ -235,8 +237,15 @@ func (f *Follower) Tick(now time.Time) bool {
 	}
 
 	f.followSameMap(now, leaderName, false)
-	f.prefetchTeleportItem(now)
 	return true
+}
+
+func (f *Follower) followDecisionDue(now time.Time) bool {
+	if f == nil || f.team == nil {
+		return false
+	}
+	return f.team.Revision() != f.teamRevision || f.lastCheck.IsZero() ||
+		now.Sub(f.lastCheck) >= f.config.FollowRecheck
 }
 
 // followSameMap giữ bot ở phía sau đội trưởng trong cùng một map.
@@ -299,7 +308,9 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 		// A remembered coordinate lets us keep moving, but the team snapshot may
 		// be stale if the captain just changed map. Refresh in parallel so recall
 		// can start as soon as the server reports the new SubWorld.
-		f.refreshTeamInfo(now, "leader_position_remembered")
+		if f.refreshTeamInfo(now, "leader_position_remembered") {
+			return
+		}
 	}
 
 	gap := mapdata.Distance(selfPoint, leaderPoint)
@@ -459,7 +470,7 @@ func (f *Follower) arrivedAfterTeleport(now time.Time) bool {
 	// Tới nơi là bằng chứng chuỗi thao tác lành lặn; xoá lịch sử trượt để lần
 	// sau không phải chịu thời gian chờ dài dành cho việc thử lại.
 	f.teleportFail = 0
-	if f.config.EnableFollowLeader && f.team.InTeam() {
+	if f.team.InTeam() {
 		f.mover.EnsureMounted(now)
 	}
 	return true
@@ -470,9 +481,6 @@ func (f *Follower) arrivedAfterTeleport(now time.Time) bool {
 // Trả về true khi đã bắt đầu một cú dịch chuyển (hoặc đang chờ vật phẩm cho nó),
 // tức là nơi gọi không nên tự đi lại nữa.
 func (f *Follower) recall(now time.Time, leaderName, reason string, fields ...any) bool {
-	if !f.config.EnableTeleportItem {
-		return false
-	}
 	// Chặn cứng invariant ở ngay cổng dùng vật phẩm. Thực thể nhìn thấy là bằng
 	// chứng cùng SubWorld; MapID bằng 0 hoặc bằng map hiện tại đều không đủ điều
 	// kiện tiêu phù.
@@ -590,10 +598,8 @@ func dialogMemberName(option string) string {
 
 // OnMapChanged xử lý thời điểm bot vừa sang map khác.
 //
-// Đây là chỗ đáp ứng yêu cầu "phù xong phải lập tức lên ngựa đi tiếp": mọi thứ
-// nhớ về map cũ bị xoá, bot lên ngựa ngay, và nhịp xem xét kế tiếp chạy luôn
-// thay vì đợi hết chu kỳ — vì đội trưởng rất có thể đã đi chỗ khác trong lúc
-// chờ dịch chuyển.
+// Mọi thứ nhớ về map cũ bị xoá và nhịp xem xét kế tiếp chạy ngay. Việc lên ngựa
+// được scheduler thực hiện ở bước tiếp theo khi task đã có MovementLease.
 func (f *Follower) OnMapChanged(now time.Time) {
 	arriving := f.phase == phaseUsedItem || f.phase == phaseDialogAnswered
 	if arriving {
@@ -613,30 +619,36 @@ func (f *Follower) OnMapChanged(now time.Time) {
 	f.lastCheck = time.Time{}
 	f.dialogLeader = ""
 	f.jumpsAtUse = f.world.SelfJumps()
-
-	if f.config.EnableFollowLeader && f.team.InTeam() {
-		f.mover.EnsureMounted(now)
-	}
 }
 
 // refreshTeamInfo asks the server for a fresh SELF_INFO snapshot. Team MapID is
 // maintained through GameCenter and can arrive late; refreshing this small
 // packet is enough to recover without disconnecting and reconnecting.
-func (f *Follower) refreshTeamInfo(now time.Time, reason string) {
+func (f *Follower) refreshTeamInfo(now time.Time, reason string) bool {
 	const cooldown = 5 * time.Second
 	if !f.lastTeamRefresh.IsZero() && now.Sub(f.lastTeamRefresh) < cooldown {
-		return
+		return false
 	}
-	selfNPCID := f.world.SelfID()
-	if selfNPCID == 0 {
-		return
-	}
-	if err := f.send.Send(gsteam.BuildApplyInfo(selfNPCID)); err != nil {
-		f.log.Error("TEAM_REFRESH_SEND_FAIL", "reason", reason, "error", err)
-		return
+	if f.world.SelfID() == 0 {
+		return false
 	}
 	f.lastTeamRefresh = now
-	f.log.Debug("TEAM_REFRESH_SENT", "reason", reason, "self_npc_id", selfNPCID)
+	f.teamRefreshRequested = true
+	f.teamRefreshReason = reason
+	f.log.Debug("TEAM_REFRESH_QUEUED", "reason", reason, "self_npc_id", f.world.SelfID())
+	return true
+}
+
+func (f *Follower) teamRefreshPending() bool {
+	return f != nil && f.teamRefreshRequested
+}
+
+func (f *Follower) clearTeamRefresh() {
+	if f == nil {
+		return
+	}
+	f.teamRefreshRequested = false
+	f.teamRefreshReason = ""
 }
 
 // prefetchTeleportItem xin sẵn Càn Khôn Phù khi túi đã hết mà bot vẫn đang yên
@@ -647,14 +659,39 @@ func (f *Follower) refreshTeamInfo(now time.Time, reason string) {
 // thời gian chờ vào đường găng. Xin trước thì lúc cần đã có sẵn trong túi.
 //
 // Không đổi bước: đây là việc nền, bot vẫn chạy bộ bám theo bình thường.
-func (f *Follower) prefetchTeleportItem(now time.Time) {
-	if !f.config.EnableTeleportItem || f.phase != phaseIdle {
-		return
+func (f *Follower) canPrefetchTeleportItem(now time.Time) bool {
+	if f == nil || f.phase != phaseIdle || f.granter == nil {
+		return false
 	}
 	if _, has := f.teleportItem(); has {
-		return
+		return false
 	}
+	return f.lastGrant.IsZero() || now.Sub(f.lastGrant) >= f.config.GrantCooldown
+}
+
+func (f *Follower) backgroundGrantPending(now time.Time) bool {
+	if f == nil || f.phase != phaseIdle || f.grantRequestID == "" || f.lastGrant.IsZero() {
+		return false
+	}
+	if _, has := f.teleportItem(); has {
+		return false
+	}
+	return now.Sub(f.lastGrant) <= f.config.GrantWait
+}
+
+func (f *Follower) grantWaitExpired(now time.Time) bool {
+	return f != nil && f.phase == phaseWaitItem && !f.phaseSince.IsZero() &&
+		now.Sub(f.phaseSince) > f.config.GrantWait
+}
+
+func (f *Follower) prefetchTeleportItem(now time.Time) bool {
+	if !f.canPrefetchTeleportItem(now) {
+		return false
+	}
+	previousRequest := f.grantRequestID
+	previousGrant := f.lastGrant
 	f.requestTeleportItem(now, false)
+	return f.grantRequestID != previousRequest || f.lastGrant.After(previousGrant)
 }
 
 // requestTeleportItem xin GameServer cấp Càn Khôn Phù khi túi đã hết.
@@ -670,7 +707,7 @@ func (f *Follower) prefetchTeleportItem(now time.Time) {
 // bước chờ vật phẩm. false là xin sẵn cho lần sau, bot cứ làm việc khác.
 // Trả về true khi đã chuyển sang bước chờ.
 func (f *Follower) requestTeleportItem(now time.Time, blocking bool) bool {
-	if !f.config.EnableItemGrant || f.granter == nil {
+	if f.granter == nil {
 		if blocking {
 			f.log.Event("GRANT_SKIP", "reason", "disabled_or_no_channel")
 		}

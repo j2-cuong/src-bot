@@ -417,6 +417,15 @@ func (w *World) KnowsPlayer(playerID uint32) bool {
 	return ok
 }
 
+// MapGeneration changes whenever the authoritative world sync moves the
+// character to another map instance. Session-local NPC indexes from an older
+// generation must not be reused for friend or trade requests.
+func (w *World) MapGeneration() uint64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.mapChanges
+}
+
 // SelfJumps trả về số lần server DỜI bot đi chỗ khác (s2c_npcpos). Nơi gọi so
 // sánh hai lần đọc để biết một cú dịch chuyển trong cùng map đã xảy ra.
 func (w *World) SelfJumps() uint64 {

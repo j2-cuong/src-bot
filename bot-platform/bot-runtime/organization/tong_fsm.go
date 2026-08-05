@@ -18,6 +18,7 @@ const (
 	tongEnsureCash
 	tongCreate
 	tongWaitSync
+	tongCreateReconcile
 	tongInviteKins
 	tongOffices
 	tongDone
@@ -38,6 +39,8 @@ func (state tongState) String() string {
 		return "create"
 	case tongWaitSync:
 		return "wait_sync"
+	case tongCreateReconcile:
+		return "create_reconcile"
 	case tongInviteKins:
 		return "invite_kins"
 	case tongOffices:
@@ -61,11 +64,15 @@ type tongRuntime struct {
 	// invited nhớ lần gần nhất đã mời một tộc vào bang, khoá là tên TỘC.
 	invited map[string]time.Time
 
-	lastRefresh   time.Time
-	lastAppoint   time.Time
-	lastCreate    time.Time
-	tongFull      bool
-	blockedReason string
+	lastRefresh            time.Time
+	lastAppoint            time.Time
+	lastCreate             time.Time
+	createGeneration       uint64
+	createBaselineRevision uint64
+	createRefreshRevision  uint64
+	createConfirmed        bool
+	tongFull               bool
+	blockedReason          string
 }
 
 // tongForKey trả về bang mà nhân vật này làm bang chủ.
@@ -93,6 +100,10 @@ func (c *Coordinator) resetCompletedTongForRole(role, reason string) {
 	tong.lastRefresh = time.Time{}
 	tong.lastAppoint = time.Time{}
 	tong.lastCreate = time.Time{}
+	tong.createGeneration = 0
+	tong.createBaselineRevision = 0
+	tong.createRefreshRevision = 0
+	tong.createConfirmed = false
 	tong.tongFull = false
 	tong.blockedReason = ""
 	c.setTongState(tong, tongWaitKins, time.Time{}, reason)
@@ -107,7 +118,8 @@ func (c *Coordinator) isTongKey(tong *tongRuntime, role string) bool {
 // activeTongIntentFor trả về bang đang giữ nhân vật này trong PT nghi thức.
 func (c *Coordinator) activeTongIntentFor(role string) *tongRuntime {
 	for _, tong := range c.tongs {
-		if tong.state < tongBuildParty || tong.state > tongWaitSync {
+		if tong.state < tongBuildParty || tong.state == tongDone ||
+			tong.state == tongBlocked && len(tong.party) == 0 {
 			continue
 		}
 		if containsFold(tong.party, role) {
@@ -138,10 +150,10 @@ func (c *Coordinator) blockTong(tong *tongRuntime, now time.Time, reason string)
 
 // stepTong chạy một nhịp của FSM bang. master là trạng thái của bang chủ.
 func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Time) Plan {
-	if tong.state == tongBlocked || tong.state == tongDone {
-		return Plan{State: tong.state.String(), Reason: tong.blockedReason}
-	}
 	snapshot := master.snapshot
+	if snapshot.Kin.TongID == 0 && c.confirmTongFromFreshBase(tong, master) {
+		snapshot = master.snapshot
+	}
 
 	// Bang chủ phải có tộc trước đã: server đòi người gọi CreateTong là tộc
 	// trưởng của một tộc đang tồn tại.
@@ -153,18 +165,22 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 	}
 
 	if snapshot.Kin.TongID != 0 {
-		// Release the ritual intent as soon as the server confirms the Tong so
-		// all three Kin captains can rebuild their configured member parties.
-		tong.party = nil
-		if tong.state < tongInviteKins {
+		if tong.state < tongInviteKins || tong.state == tongBlocked {
+			tong.blockedReason = ""
 			c.setTongState(tong, tongInviteKins, now, "tong_already_exists")
 		}
+		if len(tong.party) != 0 && !c.ritualPartyReleased(tong.party) {
+			return Plan{Hold: true, State: tong.state.String(), Reason: "release_founding_party"}
+		}
+		tong.party = nil
 		return c.stepTongPostCreate(tong, master, now)
 	}
-	if !c.config.CreateEnabled {
-		return Plan{State: tong.state.String(), Reason: "create_capability_disabled"}
+	if tong.state == tongBlocked || tong.state == tongDone {
+		if tong.state == tongBlocked && len(tong.party) != 0 && c.ritualPartyReleased(tong.party) {
+			tong.party = nil
+		}
+		return Plan{State: tong.state.String(), Reason: tong.blockedReason}
 	}
-
 	switch tong.state {
 	case tongWaitKins:
 		party, ok := c.selectTongParty(tong, master)
@@ -180,15 +196,13 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 	case tongBuildParty:
 		return c.stepBuildParty(tong.party, snapshot, now, tong.since,
 			c.config.PartyAssembleTimeout,
-			func(reason string) { c.setTongState(tong, tongWaitKins, now, reason); tong.party = nil },
+			func(reason string) RitualMutation {
+				return RitualMutation{Kind: RitualMutationResetTongParty, Name: tong.spec.Name, Reason: reason}
+			},
 			func() { c.setTongState(tong, tongTravel, now, "party_ready") },
 			tong.state.String())
 
 	case tongTravel:
-		if !c.config.TravelEnabled {
-			c.setTongState(tong, tongEnsureCash, now, "travel_disabled")
-			return Plan{State: tong.state.String()}
-		}
 		if now.Sub(tong.since) > c.config.TravelTimeout {
 			c.setTongState(tong, tongWaitKins, now, "travel_timeout")
 			tong.party = nil
@@ -208,18 +222,12 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 			c.setTongState(tong, tongCreate, now, "cash_ready")
 			return Plan{Hold: true, State: tong.state.String()}
 		}
-		if !c.config.CashGrantEnabled {
-			return c.blockTong(tong, now, "cash_grant_disabled")
-		}
 		if now.Sub(tong.since) > c.config.CashTimeout {
 			tong.since = now
 		}
 		return Plan{Hold: true, CashTarget: c.config.CashCreateTong, State: tong.state.String()}
 
 	case tongCreate:
-		if !c.config.CreateEnabled {
-			return c.blockTong(tong, now, "create_disabled")
-		}
 		if c.config.RequireYangzhou && !c.partyAtEnvoy(tong.party) {
 			c.setTongState(tong, tongTravel, now, "party_left_envoy")
 			return Plan{}
@@ -233,21 +241,28 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 		if err != nil {
 			return c.blockTong(tong, now, "build_create_failed:"+err.Error())
 		}
-		tong.lastCreate = now
-		c.setTongState(tong, tongWaitSync, now, "create_sent")
-		c.log("ORG_TONG_CREATE_SENT", "tong", tong.spec.Name, "camp", uint8(snapshot.Camp),
-			"cash", snapshot.Cash, "party", strings.Join(tong.party, ","))
-		return Plan{Packets: [][]byte{packet}, Hold: true, State: tong.state.String()}
+		return Plan{Packets: [][]byte{packet}, Hold: true, State: tong.state.String(),
+			TongMutation: TongMutation{Kind: TongMutationCreate, TongName: tong.spec.Name,
+				Revision: snapshot.TongBaseRevision}}
 
 	case tongWaitSync:
-		if now.Sub(tong.since) <= c.config.CreateTimeout {
+		if !tong.createConfirmed && now.Sub(tong.since) <= c.config.CreateTimeout {
 			return Plan{Hold: true, State: tong.state.String(), Reason: "wait_tong_sync"}
 		}
-		c.log("ORG_TONG_CREATE_TIMEOUT", "tong", tong.spec.Name,
-			"waited_seconds", int(now.Sub(tong.since).Seconds()))
-		c.setTongState(tong, tongWaitKins, now, "create_timeout")
-		tong.party = nil
-		return Plan{Packets: [][]byte{gstong.BuildRefresh(-1)}}
+		if !tong.createConfirmed {
+			c.log("ORG_TONG_CREATE_TIMEOUT", "tong", tong.spec.Name,
+				"waited_seconds", int(now.Sub(tong.since).Seconds()))
+		}
+		return Plan{Packets: [][]byte{gstong.BuildRefresh(-1)}, Hold: true,
+			State: tong.state.String(), Reason: "reconcile_create",
+			TongMutation: TongMutation{Kind: TongMutationReconcileCreate,
+				TongName: tong.spec.Name, Revision: snapshot.TongBaseRevision}}
+
+	case tongCreateReconcile:
+		if now.Sub(tong.since) <= c.config.SyncTimeout {
+			return Plan{Hold: true, State: tong.state.String(), Reason: "wait_create_baseinfo"}
+		}
+		return c.blockTong(tong, now, "create_result_unconfirmed")
 	}
 	return Plan{State: tong.state.String()}
 }
@@ -257,6 +272,28 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 // Ứng viên là tộc trưởng của các tộc KHÁC cùng bang, tộc đã tồn tại và chưa có
 // bang. Thứ tự lấy theo thứ tự tất định trong catalog (bang chủ, phó bang chủ,
 // rồi trưởng lão theo tên) nên hai lần chạy cho cùng một đội hình.
+func (c *Coordinator) confirmTongFromFreshBase(tong *tongRuntime, master *roleState) bool {
+	if tong == nil || master == nil || (tong.state != tongWaitSync && tong.state != tongCreateReconcile) {
+		return false
+	}
+	threshold := tong.createBaselineRevision
+	if tong.state == tongCreateReconcile {
+		threshold = tong.createRefreshRevision
+	}
+	snapshot := &master.snapshot
+	base := snapshot.TongBase
+	if base == nil || snapshot.TongBaseRevision <= threshold || base.TongID == 0 ||
+		!strings.EqualFold(base.Name, tong.spec.Name) || base.MasterKinID != snapshot.Kin.KinID {
+		return false
+	}
+	snapshot.Kin.TongID = base.TongID
+	tong.createConfirmed = false
+	tong.createRefreshRevision = 0
+	c.log("ORG_TONG_CREATE_CONFIRMED_BY_BASE", "tong", tong.spec.Name,
+		"tong_id", uint32(base.TongID), "revision", snapshot.TongBaseRevision)
+	return true
+}
+
 func (c *Coordinator) selectTongParty(tong *tongRuntime, master *roleState) ([]string, bool) {
 	if master.snapshot.PlayerID == 0 || !master.snapshot.Camp.Valid() {
 		return nil, false
@@ -335,19 +372,16 @@ func (c *Coordinator) refreshTong(tong *tongRuntime, now time.Time, reason strin
 	if !tong.lastRefresh.IsZero() && now.Sub(tong.lastRefresh) < c.config.RefreshInterval {
 		return Plan{State: tong.state.String(), Reason: reason}
 	}
-	tong.lastRefresh = now
 	return Plan{
-		Packets: [][]byte{gstong.BuildRefresh(-1), gstong.BuildRequestAllKins()},
-		State:   tong.state.String(),
-		Reason:  reason,
+		Packets:      [][]byte{gstong.BuildRequestAllKins()},
+		State:        tong.state.String(),
+		Reason:       reason,
+		TongMutation: TongMutation{Kind: TongMutationRefresh, TongName: tong.spec.Name},
 	}
 }
 
 // stepTongInvite mời các tộc cấu hình chưa vào bang.
 func (c *Coordinator) stepTongInvite(tong *tongRuntime, kins *gstong.AllKinInfo, now time.Time) (Plan, bool) {
-	if !c.config.InviteEnabled {
-		return Plan{}, true
-	}
 	if kins.Count() >= c.config.TongKinCap {
 		if !tong.tongFull {
 			tong.tongFull = true
@@ -383,14 +417,15 @@ func (c *Coordinator) stepTongInvite(tong *tongRuntime, kins *gstong.AllKinInfo,
 				"target_kin", kinName, "error", err.Error())
 			continue
 		}
-		tong.invited[strings.ToLower(kinName)] = now
 		c.setTongState(tong, tongInviteKins, now, "invite_kin")
 		c.log("ORG_INVITE_SENT", "type", "tong", "tong", tong.spec.Name,
 			"target_kin", kinName, "target", kinSpec.LeaderName,
 			"target_player_id", uint32(state.snapshot.PlayerID))
 		return Plan{
-			Packets: [][]byte{packet, gstong.BuildRequestAllKins()},
+			Packets: [][]byte{packet},
 			State:   tongInviteKins.String(),
+			TongMutation: TongMutation{Kind: TongMutationInvite,
+				TongName: tong.spec.Name, TargetKin: kinName},
 		}, false
 	}
 	return Plan{}, true
@@ -403,10 +438,6 @@ func (c *Coordinator) stepTongInvite(tong *tongRuntime, kins *gstong.AllKinInfo,
 // chức vụ đó chỉ cần XÁC MINH — và server cũng không có lệnh hạ an toàn về
 // slot chung 0 nếu chúng lệch.
 func (c *Coordinator) stepTongOffices(tong *tongRuntime, kins *gstong.AllKinInfo, now time.Time) (Plan, bool) {
-	if !c.config.OfficeEnabled {
-		return Plan{}, true
-	}
-
 	master, joined := kins.FindName(tong.spec.MasterKin)
 	if !joined {
 		return c.blockTong(tong, now, "master_kin_missing"), false
@@ -454,13 +485,12 @@ func (c *Coordinator) stepTongOffices(tong *tongRuntime, kins *gstong.AllKinInfo
 		return c.refreshTong(tong, now, "vice_captain_unknown"), false
 	}
 	if !tong.lastAppoint.IsZero() && now.Sub(tong.lastAppoint) < c.config.SyncTimeout {
-		return Plan{State: tongOffices.String(), Reason: "appoint_pending"}, false
+		return c.refreshTong(tong, now, "appoint_pending"), false
 	}
 	packet, err := gsscript.BuildTongSetViceMaster(vice.KinID, captain.MemberID)
 	if err != nil {
 		return c.blockTong(tong, now, "build_appoint_failed:"+err.Error()), false
 	}
-	tong.lastAppoint = now
 	c.setTongState(tong, tongOffices, now, "appoint_vice")
 	c.log("ORG_TONG_OFFICE_RECONCILE", "tong", tong.spec.Name,
 		"kin", vice.Name, "kin_id", uint32(vice.KinID),
@@ -468,7 +498,8 @@ func (c *Coordinator) stepTongOffices(tong *tongRuntime, kins *gstong.AllKinInfo
 		"desired_figure", int(gstong.FigureViceMaster),
 		"actual_figure", int(vice.TongFigure))
 	return Plan{
-		Packets: [][]byte{packet, gstong.BuildRequestAllKins()},
-		State:   tongOffices.String(),
+		Packets:      [][]byte{packet},
+		State:        tongOffices.String(),
+		TongMutation: TongMutation{Kind: TongMutationSetVice, TongName: tong.spec.Name},
 	}, false
 }

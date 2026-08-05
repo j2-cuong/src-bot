@@ -139,7 +139,7 @@ func (e *Equipper) SetCraftCatalog(catalog *CraftCatalog) {
 // OnInventoryChanged báo rằng ảnh túi vừa đổi. Equipper không xử lý ngay trong
 // Handle để một đợt AddItem/switch gồm nhiều gói có thời gian đồng bộ xong.
 func (e *Equipper) OnInventoryChanged(now time.Time) {
-	if e == nil || !e.config.EnableAutoEquip {
+	if e == nil {
 		return
 	}
 	e.inventoryDirty = true
@@ -176,12 +176,35 @@ func (e *Equipper) Active() bool {
 }
 
 func (e *Equipper) Queued() bool {
-	return e != nil && e.config.EnableAutoEquip && e.inventoryDirty
+	return e != nil && e.inventoryDirty
+}
+
+func (e *Equipper) NextEligibleAt(now time.Time) (time.Time, bool) {
+	if e == nil || e.waiting {
+		return time.Time{}, false
+	}
+	if e.inventoryDirty {
+		next := e.inventoryChanged.Add(e.config.AutoEquipDelay)
+		if now.Before(next) {
+			return next, true
+		}
+		return time.Time{}, false
+	}
+	if e.character != nil {
+		state := e.character.State()
+		if state.HasLevel && state.Level != e.lastLevel {
+			return time.Time{}, false
+		}
+	}
+	if !e.nextScan.IsZero() && now.Before(e.nextScan) {
+		return e.nextScan, true
+	}
+	return time.Time{}, false
 }
 
 // Tick rà lại túi đồ theo chu kỳ và mặc món tốt hơn nếu có.
 func (e *Equipper) Tick(now time.Time) {
-	if e == nil || !e.config.EnableAutoEquip {
+	if e == nil {
 		return
 	}
 	if e.waiting {
