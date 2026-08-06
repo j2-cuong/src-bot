@@ -175,6 +175,41 @@ type SkillCurve struct {
 	LuaFile               string
 }
 
+// At nội suy tuyến tính giá trị của đường cong COOLDOWN tại mức kỹ năng
+// level. Giá trị đơn vị là giây. Không có điểm dữ liệu thì trả về 0; level
+// thấp hơn điểm đầu tiên thì lấy điểm đầu tiên, cao hơn điểm cuối thì lấy
+// điểm cuối cùng.
+func (curve SkillCurve) At(level uint8) float64 {
+	return curveAt(curve.Cooldown, level)
+}
+
+func curveAt(points []CurvePoint, level uint8) float64 {
+	if len(points) == 0 {
+		return 0
+	}
+	first := points[0]
+	if level <= first.Level {
+		return first.Value
+	}
+	last := points[len(points)-1]
+	if level >= last.Level {
+		return last.Value
+	}
+	for index := 1; index < len(points); index++ {
+		right := points[index]
+		if level > right.Level {
+			continue
+		}
+		left := points[index-1]
+		if left.Level == right.Level {
+			return right.Value
+		}
+		ratio := float64(level-left.Level) / float64(right.Level-left.Level)
+		return left.Value + (right.Value-left.Value)*ratio
+	}
+	return last.Value
+}
+
 type RotationRule struct {
 	RouteKey          string
 	RouteName         string

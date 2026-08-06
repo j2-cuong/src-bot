@@ -31,6 +31,9 @@ type TaskScheduler struct {
 	registrations    map[TaskID]TaskRegistration
 	states           map[TaskID]TaskRuntimeState
 	order            []TaskID
+	orderIndex       map[TaskID]int
+	readyScratch     []TaskID
+	oldStateScratch  []TaskRuntimeState
 	stepCounts       map[TaskID]*atomic.Uint64
 	leases           SchedulerState
 	graphErr         error
@@ -46,6 +49,7 @@ func NewTaskScheduler(character string, log TaskTransitionLogger) *TaskScheduler
 		log:           log,
 		registrations: make(map[TaskID]TaskRegistration),
 		states:        make(map[TaskID]TaskRuntimeState),
+		orderIndex:    make(map[TaskID]int),
 		stepCounts:    make(map[TaskID]*atomic.Uint64),
 		graphErr:      fmt.Errorf("task graph not validated"),
 	}
@@ -83,6 +87,7 @@ func (scheduler *TaskScheduler) Register(registration TaskRegistration) error {
 
 	registration.Definition = definition
 	scheduler.registrations[definition.TaskID] = registration
+	scheduler.orderIndex[definition.TaskID] = len(scheduler.order)
 	scheduler.order = append(scheduler.order, definition.TaskID)
 	scheduler.stepCounts[definition.TaskID] = new(atomic.Uint64)
 	scheduler.states[definition.TaskID] = TaskRuntimeState{
@@ -210,11 +215,16 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 	scheduler.releaseStaleGeneration(generation)
 	generationKnown := snapshot != nil && generation != 0
 
-	oldStates := make(map[TaskID]TaskRuntimeState, len(scheduler.order))
-	for _, id := range scheduler.order {
+	oldStates := scheduler.oldStateScratch[:0]
+	if cap(oldStates) < len(scheduler.order) {
+		oldStates = make([]TaskRuntimeState, len(scheduler.order))
+	} else {
+		oldStates = oldStates[:len(scheduler.order)]
+	}
+	for index, id := range scheduler.order {
 		registration := scheduler.registrations[id]
-		oldState := cloneTaskRuntimeState(scheduler.states[id])
-		oldStates[id] = oldState
+		oldState := scheduler.states[id]
+		oldStates[index] = oldState
 		state := cloneTaskRuntimeState(oldState)
 		state.TaskID = registration.Definition.TaskID
 		state.TaskGroup = registration.Definition.TaskGroup
@@ -256,8 +266,16 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 			// Keep the last authoritative decision until its cadence expires. A
 			// relevant snapshot revision change bypasses this cache immediately.
 		default:
+			contextState := cloneTaskRuntimeStateForBoundary(state)
+			if oldState.Status == TaskStatusWaitingReceipt &&
+				oldState.PendingOperation != "" && oldState.RequiredLeases != nil {
+				// Retained leases are part of an in-flight receipt workflow. Keep
+				// them visible to reconciliation without changing the definition's
+				// default lease set for a new READY run.
+				contextState.RequiredLeases = cloneLeaseKinds(oldState.RequiredLeases)
+			}
 			evaluation := callTaskReconcile(registration.Reconcile, TaskContext{
-				Now: now, Snapshot: snapshot, State: cloneTaskRuntimeStateForBoundary(state),
+				Now: now, Snapshot: snapshot, State: contextState,
 			})
 			state = applyTaskEvaluation(state, evaluation)
 			if evaluation.NextEligibleAt.IsZero() &&
@@ -278,8 +296,8 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 
 	// Finalize snapshot, event, safe-zone, and cooldown gates for every task
 	// before evaluating cross-task dependencies.
-	for _, id := range scheduler.order {
-		oldState := oldStates[id]
+	for index, id := range scheduler.order {
+		oldState := oldStates[index]
 		state := cloneTaskRuntimeState(scheduler.states[id])
 		normalizeTaskOutcome(oldState, &state, now,
 			scheduler.character+":"+string(state.TaskID))
@@ -295,8 +313,8 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 
 	// All dependency states are now final for this snapshot, so registration
 	// order cannot affect whether a READY task is eligible.
-	for _, id := range scheduler.order {
-		oldState := oldStates[id]
+	for index, id := range scheduler.order {
+		oldState := oldStates[index]
 		state := cloneTaskRuntimeState(scheduler.states[id])
 		if state.Status == TaskStatusReady {
 			if reason, blocked := scheduler.blockedByDependencies(state); blocked {
@@ -307,6 +325,10 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 		}
 		scheduler.finishReconcile(oldState, state, now)
 	}
+	for index := range oldStates {
+		oldStates[index] = TaskRuntimeState{}
+	}
+	scheduler.oldStateScratch = oldStates[:0]
 }
 
 // RunOne reconciles the latest snapshot, selects the highest-priority READY
@@ -319,6 +341,24 @@ func (scheduler *TaskScheduler) RunOne(snapshot TaskSnapshotView, now time.Time)
 		now = time.Now()
 	}
 	scheduler.Reconcile(snapshot, now)
+	return scheduler.runOneReconciled(snapshot, now)
+}
+
+// RunOnePrepared selects and steps a task after the caller has already called
+// Reconcile with the same snapshot and time. This avoids a duplicate full task
+// graph reconciliation in the main bot tick, while RunOne remains safe for
+// standalone callers.
+func (scheduler *TaskScheduler) RunOnePrepared(snapshot TaskSnapshotView, now time.Time) (TaskID, bool) {
+	if scheduler == nil || scheduler.graphErr != nil {
+		return "", false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return scheduler.runOneReconciled(snapshot, now)
+}
+
+func (scheduler *TaskScheduler) runOneReconciled(snapshot TaskSnapshotView, now time.Time) (TaskID, bool) {
 
 	candidates := scheduler.readyTasks(now)
 	for _, id := range candidates {
@@ -355,6 +395,9 @@ func (scheduler *TaskScheduler) RunOne(snapshot TaskSnapshotView, now time.Time)
 
 		oldState = cloneTaskRuntimeState(state)
 		state = applyTaskStepResult(state, result)
+		if state.Status == TaskStatusWaitingReceipt && result.RetainLeases != nil {
+			state.RequiredLeases = cloneLeaseKinds(result.RetainLeases)
+		}
 		if state.Status == "" || state.Status == TaskStatusRunning {
 			state.Status = TaskStatusReady
 			if state.TriggerReason == "" {
@@ -445,15 +488,52 @@ func (scheduler *TaskScheduler) Leases() SchedulerState {
 	return scheduler.leases
 }
 
+// HasPendingLease reports whether the last reconciliation found a task that
+// needs a lease and can become active. It lets the standalone SkillPlanner
+// yield before the scheduler starts a newly eligible item workflow.
+func (scheduler *TaskScheduler) HasPendingLease(kind LeaseKind) bool {
+	if scheduler == nil {
+		return false
+	}
+	for _, id := range scheduler.order {
+		state := scheduler.states[id]
+		if state.Status != TaskStatusReady && state.Status != TaskStatusWaitingReceipt &&
+			state.Status != TaskStatusRunning {
+			continue
+		}
+		for _, required := range state.RequiredLeases {
+			if required == kind {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (scheduler *TaskScheduler) finishReconcile(oldState, state TaskRuntimeState, now time.Time) {
 	if state.Status == TaskStatusWaitingReceipt {
 		scheduler.releaseExcept(state.TaskID, state.RequiredLeases)
+	} else if state.PendingOperation != "" && state.TriggerReason == "scheduler_policy" &&
+		(state.Status == TaskStatusParked || state.Status == TaskStatusWaitingData) {
+		// Pause the workflow outside its safety gates, but keep transactional
+		// lanes so another item/dialog workflow cannot enter before reconciliation.
+		scheduler.releaseExcept(state.TaskID, retainedTransactionLeases(oldState.RequiredLeases))
 	} else if !taskStatusMayHoldLeases(state.Status) {
 		scheduler.releaseOwner(state.TaskID)
 	}
 	scheduler.syncTaskLeases(&state)
 	scheduler.states[state.TaskID] = cloneTaskRuntimeState(state)
 	scheduler.logTransition(oldState, state, now)
+}
+
+func retainedTransactionLeases(leases []LeaseKind) []LeaseKind {
+	retained := make([]LeaseKind, 0, 2)
+	for _, lease := range leases {
+		if lease == LeaseItem || lease == LeaseDialog {
+			retained = append(retained, lease)
+		}
+	}
+	return retained
 }
 
 func (scheduler *TaskScheduler) blockedBySchedulerPolicy(state TaskRuntimeState,
@@ -476,7 +556,10 @@ func (scheduler *TaskScheduler) blockedBySchedulerPolicy(state TaskRuntimeState,
 		}
 		return "", "", false
 	}
-	if state.Status != TaskStatusReady {
+	// WAITING_RECEIPT tasks are stepped again when their poll deadline arrives,
+	// so runtime safety gates must remain active for the whole workflow, not
+	// only for its first READY step.
+	if state.Status != TaskStatusReady && state.Status != TaskStatusWaitingReceipt {
 		return "", "", false
 	}
 	if registration, exists := scheduler.registrations[state.TaskID]; exists &&
@@ -544,10 +627,11 @@ func (scheduler *TaskScheduler) blockedByDependencies(state TaskRuntimeState) (s
 }
 
 func (scheduler *TaskScheduler) readyTasks(now time.Time) []TaskID {
-	ready := make([]TaskID, 0, len(scheduler.order))
-	orderIndex := make(map[TaskID]int, len(scheduler.order))
-	for index, id := range scheduler.order {
-		orderIndex[id] = index
+	ready := scheduler.readyScratch[:0]
+	if cap(ready) < len(scheduler.order) {
+		ready = make([]TaskID, 0, len(scheduler.order))
+	}
+	for _, id := range scheduler.order {
 		state := scheduler.states[id]
 		if scheduler.lifecycleBlocked && hasLifecycleGatedLease(state.RequiredLeases) {
 			continue
@@ -566,8 +650,9 @@ func (scheduler *TaskScheduler) readyTasks(now time.Time) []TaskID {
 		if leftState.Status != rightState.Status {
 			return leftState.Status == TaskStatusReady
 		}
-		return orderIndex[ready[left]] < orderIndex[ready[right]]
+		return scheduler.orderIndex[ready[left]] < scheduler.orderIndex[ready[right]]
 	})
+	scheduler.readyScratch = ready
 	return ready
 }
 
@@ -578,14 +663,25 @@ func (scheduler *TaskScheduler) acquireLeases(owner TaskID, generation uint64,
 	}
 
 	uniqueKinds := uniqueLeaseKinds(kinds)
-	preemptOwners := make(map[TaskID]struct{})
+	var preemptOwners [4]TaskID
+	preemptCount := 0
 	for _, kind := range uniqueKinds {
 		lease := scheduler.leases.Lease(kind)
 		if !lease.Held() || lease.Owner == owner {
 			continue
 		}
 		if scheduler.canPreempt(owner, lease.Owner) {
-			preemptOwners[lease.Owner] = struct{}{}
+			seen := false
+			for index := 0; index < preemptCount; index++ {
+				if preemptOwners[index] == lease.Owner {
+					seen = true
+					break
+				}
+			}
+			if !seen && preemptCount < len(preemptOwners) {
+				preemptOwners[preemptCount] = lease.Owner
+				preemptCount++
+			}
 			continue
 		}
 		return false, lease.Owner
@@ -594,8 +690,8 @@ func (scheduler *TaskScheduler) acquireLeases(owner TaskID, generation uint64,
 	// Do not preempt any holder until every requested lease is known to be
 	// acquirable; otherwise a failed multi-lease request would partially mutate
 	// scheduler ownership.
-	for preemptOwner := range preemptOwners {
-		scheduler.preemptOwner(preemptOwner, owner, now)
+	for index := 0; index < preemptCount; index++ {
+		scheduler.preemptOwner(preemptOwners[index], owner, now)
 	}
 	for _, kind := range uniqueKinds {
 		lease := scheduler.leases.Lease(kind)
@@ -634,6 +730,10 @@ func (scheduler *TaskScheduler) canPreempt(candidate, holder TaskID) bool {
 		// interruptible so event or organization work can take ownership.
 		return scheduler.leases.ItemLease.Owner != holder &&
 			scheduler.leases.DialogLease.Owner != holder
+	}
+	if holderState.PendingOperation != "" &&
+		(scheduler.leases.ItemLease.Owner == holder || scheduler.leases.DialogLease.Owner == holder) {
+		return false
 	}
 	return true
 }
@@ -674,18 +774,30 @@ func (scheduler *TaskScheduler) preemptOwner(holder, candidate TaskID, now time.
 }
 
 func (scheduler *TaskScheduler) releaseExcept(owner TaskID, retained []LeaseKind) {
-	retain := make(map[LeaseKind]struct{}, len(retained))
+	var keepAction, keepMovement, keepItem, keepDialog bool
 	for _, kind := range retained {
-		retain[kind] = struct{}{}
+		switch kind {
+		case LeaseAction:
+			keepAction = true
+		case LeaseMovement:
+			keepMovement = true
+		case LeaseItem:
+			keepItem = true
+		case LeaseDialog:
+			keepDialog = true
+		}
 	}
-	for _, kind := range []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog} {
-		lease := scheduler.leases.Lease(kind)
-		if lease.Owner != owner {
-			continue
-		}
-		if _, keep := retain[kind]; !keep {
-			scheduler.setLease(kind, TaskLease{})
-		}
+	if lease := scheduler.leases.ActionLease; lease.Owner == owner && !keepAction {
+		scheduler.setLease(LeaseAction, TaskLease{})
+	}
+	if lease := scheduler.leases.MovementLease; lease.Owner == owner && !keepMovement {
+		scheduler.setLease(LeaseMovement, TaskLease{})
+	}
+	if lease := scheduler.leases.ItemLease; lease.Owner == owner && !keepItem {
+		scheduler.setLease(LeaseItem, TaskLease{})
+	}
+	if lease := scheduler.leases.DialogLease; lease.Owner == owner && !keepDialog {
+		scheduler.setLease(LeaseDialog, TaskLease{})
 	}
 }
 
@@ -733,7 +845,7 @@ func (scheduler *TaskScheduler) syncTaskLeases(state *TaskRuntimeState) {
 }
 
 func (scheduler *TaskScheduler) logTransition(oldState, newState TaskRuntimeState, now time.Time) {
-	if scheduler == nil || scheduler.log == nil || !significantTaskChange(oldState, newState, now) {
+	if scheduler == nil || scheduler.log == nil || !significantTaskChange(oldState, newState) {
 		return
 	}
 	scheduler.log.Event("TASK_STATE_CHANGE",
@@ -931,19 +1043,25 @@ func defaultTaskRetryDelay(attempt int, seed string) time.Duration {
 }
 
 func uniqueLeaseKinds(kinds []LeaseKind) []LeaseKind {
-	seen := make(map[LeaseKind]struct{}, len(kinds))
-	result := make([]LeaseKind, 0, len(kinds))
+	var result [4]LeaseKind
+	count := 0
 	for _, kind := range kinds {
 		if kind == "" {
 			continue
 		}
-		if _, exists := seen[kind]; exists {
-			continue
+		duplicate := false
+		for index := 0; index < count; index++ {
+			if result[index] == kind {
+				duplicate = true
+				break
+			}
 		}
-		seen[kind] = struct{}{}
-		result = append(result, kind)
+		if !duplicate && count < len(result) {
+			result[count] = kind
+			count++
+		}
 	}
-	return result
+	return result[:count]
 }
 
 func knownLeaseKind(kind LeaseKind) bool {
@@ -955,15 +1073,34 @@ func knownLeaseKind(kind LeaseKind) bool {
 	}
 }
 
-func significantTaskChange(oldState, newState TaskRuntimeState, now time.Time) bool {
+func significantTaskChange(oldState, newState TaskRuntimeState) bool {
 	if oldState.Status != newState.Status ||
 		oldState.BlockReason != newState.BlockReason ||
-		oldState.SnapshotRevision != newState.SnapshotRevision ||
 		oldState.Generation != newState.Generation {
 		return true
 	}
-	return !oldState.NextEligibleAt.IsZero() && !now.Before(oldState.NextEligibleAt) &&
-		oldState.NextEligibleAt != newState.NextEligibleAt
+	// Snapshot revisions advance for every nearby NPC packet. Logging that
+	// counter for every task turns a busy combat area into an I/O storm; the
+	// state/block/receipt fields above already capture actionable transitions.
+	if oldState.PendingOperation != newState.PendingOperation ||
+		oldState.Receipt != newState.Receipt ||
+		oldState.Result != newState.Result ||
+		!sameLeaseKinds(oldState.HeldLeases, newState.HeldLeases) {
+		return true
+	}
+	return false
+}
+
+func sameLeaseKinds(left, right []LeaseKind) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
 }
 
 func taskLeaseSummary(state TaskRuntimeState) string {

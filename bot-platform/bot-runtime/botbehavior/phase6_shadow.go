@@ -10,11 +10,12 @@ import (
 
 const (
 	phase6PartyObservationInterval = 500 * time.Millisecond
-	phase6HardLeashRadius          = uint32(1800)
+	phase6HardLeashRadius          = uint32(1200)
 	phase6SafeCastMax              = uint32(520)
-	phase6HPTieBand                = uint16(5)
+	phase6HPTieBand                = uint16(50)
 	phase6MantleTieBand            = uint16(0)
-	phase6ApproachTieBand          = uint32(64)
+	phase6LifeAbsTieBand           = uint32(500)
+	phase6ApproachTieBand          = uint32(100)
 )
 
 type phase6PartyStateKey struct {
@@ -89,7 +90,13 @@ func (b *Bot) registerPhase6ShadowTasks() error {
 			return err
 		}
 	}
-	return b.registerPhase6CastTask()
+	if err := b.registerPhase6CastTask(); err != nil {
+		return err
+	}
+	if err := b.registerPhase6CombatApproachTask(); err != nil {
+		return err
+	}
+	return b.registerPhase6BuffTasks()
 }
 
 func (b *Bot) reconcilePhase6LifecycleShadow(id TaskID, context TaskContext) TaskEvaluation {
@@ -210,12 +217,16 @@ func (b *Bot) observePhase6Lifecycle(now time.Time) {
 	b.lastShadowLifeState = state
 	switch state {
 	case CharacterLifeDead:
+		b.releasePhase6AuraDamage()
 		b.abortPhase6Cast(now, "self_dead")
+		b.abortPhase6Buff(now, "self_dead")
 		b.postRevivePending = false
 		b.resetPostReviveStability()
 		b.closePhase6ActionGate(now, "dead")
 	case CharacterLifeReviving:
+		b.releasePhase6AuraDamage()
 		b.abortPhase6Cast(now, "self_reviving")
+		b.abortPhase6Buff(now, "self_reviving")
 		b.postRevivePending = true
 		b.resetPostReviveStability()
 		b.closePhase6ActionGate(now, "reviving")
@@ -354,7 +365,8 @@ func (b *Bot) stepPhase6TargetShadow(context TaskStepContext, snapshot ServerSna
 			NextEligibleAt: registrySnapshot.Target.ExpiresAt, Result: "shadow_only"}
 	}
 
-	input, ok := b.phase6TargetSelectionInput(snapshot, context.Now, 0, nil)
+	input, ok := b.phase6TargetSelectionInputWithHold(snapshot, context.Now, 0, nil,
+		b.phase6RotationHoldNpcID, b.phase6RotationHoldSince)
 	b.phase6TargetPlanWorldRevision = b.world.Revision()
 	ttl := b.config.CombatProposalTTL
 	if ttl <= 0 {
@@ -367,9 +379,12 @@ func (b *Bot) stepPhase6TargetShadow(context TaskStepContext, snapshot ServerSna
 	}
 	selection, selected := gscombat.SelectTarget(input)
 	if !selected {
+		b.phase6RotationHoldNpcID = 0
+		b.phase6RotationHoldSince = time.Time{}
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "no_eligible_shadow_target",
 			NextEligibleAt: next, Result: "shadow_only"}
 	}
+	b.phase6RotationHoldTarget(selection.Candidate.NpcID, selection.BuiltAt)
 	proposal := gscombat.TargetProposal{
 		TeamNumber: b.config.TeamNumber, TeamID: registrySnapshot.TeamID,
 		Owner: registrySnapshot.Owner.Member, PartyEpoch: registrySnapshot.PartyEpoch,
@@ -489,6 +504,7 @@ func (b *Bot) observePhase6Party(snapshot ServerSnapshot, now time.Time) (gscomb
 }
 
 func (b *Bot) unregisterPhase6Party(now time.Time) {
+	b.clearPhase6HostilePlayers()
 	if b == nil || b.phase6PartyTeamNumber == 0 || b.phase6PartyMember.PlayerID == 0 ||
 		b.phase6PartyMember.Generation == 0 {
 		return
@@ -507,16 +523,47 @@ func (b *Bot) phase6TargetLeaseValid(snapshot ServerSnapshot, lease gscombat.Tar
 	if !lease.ValidAt(now) || b == nil || b.world == nil {
 		return false
 	}
+	if leaderTarget, valid := b.phase6LeaderHitTarget(now); valid && leaderTarget != lease.TargetNpcID {
+		return false
+	}
 	entity, exists := b.world.Entity(lease.TargetNpcID)
 	if !exists {
 		return false
 	}
-	input, ok := b.phase6TargetSelectionInput(snapshot, now, lease.TargetNpcID, []gsworld.Entity{entity})
+	input, ok := b.phase6TargetSelectionInputWithHold(snapshot, now, lease.TargetNpcID,
+		[]gsworld.Entity{entity}, lease.TargetNpcID, lease.SelectedAt)
 	if !ok {
 		return false
 	}
 	selection, selected := gscombat.SelectTarget(input)
 	return selected && selection.Candidate.NpcID == lease.TargetNpcID
+}
+
+func (b *Bot) phase6CombatLeaderAnchor(snapshot ServerSnapshot, now time.Time, self gsworld.Entity,
+	worldRevision uint64) (uint32, gsworld.Position, uint64, time.Time, bool) {
+	team := snapshot.Organization.Team
+	if !team.Meta.Known {
+		if b.team != nil && b.team.InTeam() {
+			return 0, gsworld.Position{}, 0, time.Time{}, false
+		}
+		return self.ID, self.Position, self.PositionRevision, self.PositionObservedAt, true
+	}
+	if !team.InTeam || team.LeaderID == 0 ||
+		self.PlayerID != 0 && self.PlayerID == team.LeaderID {
+		return self.ID, self.Position, self.PositionRevision, self.PositionObservedAt, true
+	}
+	if leader, visible := b.world.EntityByPlayerID(team.LeaderID); visible && leader.ID != 0 &&
+		leader.Generation == snapshot.Character.CombatGeneration && leader.PositionRevision != 0 &&
+		!leader.PositionObservedAt.IsZero() {
+		return leader.ID, leader.Position, leader.PositionRevision, leader.PositionObservedAt, true
+	}
+	if b.follower != nil && b.follower.hasLeaderPos && !b.follower.lastLeaderSeen.IsZero() &&
+		(b.config.LeaderMemory <= 0 || now.Sub(b.follower.lastLeaderSeen) <= b.config.LeaderMemory) &&
+		(team.Meta.UpdatedAt.IsZero() || !b.follower.lastLeaderSeen.Before(team.Meta.UpdatedAt)) {
+		return 0, gsworld.Position{X: b.follower.lastLeaderPos.X, Y: b.follower.lastLeaderPos.Y},
+			worldRevision, b.follower.lastLeaderSeen, true
+	}
+	return 0, gsworld.Position{}, 0, time.Time{}, false
 }
 
 func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time, lockedNpcID uint32,
@@ -525,18 +572,23 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 		!snapshot.Character.PositionKnown || snapshot.Character.MapID == 0 || snapshot.Character.SubWorldID == 0 {
 		return gscombat.TargetSelectionInput{}, false
 	}
-	leader, known := b.world.Self()
-	if !known || leader.ID == 0 || leader.Generation != snapshot.Character.CombatGeneration ||
-		!leader.HasCurrentCamp || leader.PositionRevision == 0 || leader.PositionObservedAt.IsZero() ||
-		leader.CurrentCampRevision == 0 || leader.CurrentCampObservedAt.IsZero() {
+	self, known := b.world.Self()
+	if !known || self.ID == 0 || self.Generation != snapshot.Character.CombatGeneration ||
+		!self.HasCurrentCamp || self.PositionRevision == 0 || self.PositionObservedAt.IsZero() ||
+		self.CurrentCampRevision == 0 || self.CurrentCampObservedAt.IsZero() {
 		return gscombat.TargetSelectionInput{}, false
 	}
 	worldRevision := b.world.Revision()
 	if worldRevision == 0 {
 		return gscombat.TargetSelectionInput{}, false
 	}
+	leaderNpcID, leaderPosition, leaderRevision, leaderObservedAt, leaderKnown :=
+		b.phase6CombatLeaderAnchor(snapshot, now, self, worldRevision)
+	if !leaderKnown {
+		return gscombat.TargetSelectionInput{}, false
+	}
 	memberNpcIDs := make([]uint32, 0, len(snapshot.Organization.Team.Members)+1)
-	memberNpcIDs = append(memberNpcIDs, leader.ID)
+	memberNpcIDs = append(memberNpcIDs, self.ID)
 	for _, member := range snapshot.Organization.Team.Members {
 		if entity, visible := b.world.EntityByPlayerID(member.PlayerID); visible && entity.ID != 0 {
 			memberNpcIDs = append(memberNpcIDs, entity.ID)
@@ -546,52 +598,83 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 	input := gscombat.TargetSelectionInput{
 		Generation: generation, SnapshotRevision: worldRevision, BuiltAt: now,
 		MapID: snapshot.Character.MapID, SubWorldID: snapshot.Character.SubWorldID,
-		LeaderNpcID: leader.ID, MemberNpcIDs: memberNpcIDs,
+		LeaderNpcID: leaderNpcID, MemberNpcIDs: memberNpcIDs,
+		SelfPosition: gscombat.PositionObservation{
+			X: self.Position.X, Y: self.Position.Y,
+			Meta: phase6ObservationMeta(true, self.PositionRevision, generation, self.PositionObservedAt),
+		},
 		LeaderPosition: gscombat.PositionObservation{
-			X: leader.Position.X, Y: leader.Position.Y,
-			Meta: phase6ObservationMeta(true, leader.PositionRevision, generation, leader.PositionObservedAt),
+			X: leaderPosition.X, Y: leaderPosition.Y,
+			Meta: phase6ObservationMeta(true, leaderRevision, generation, leaderObservedAt),
 		},
 		LeaderCurrentCamp: gscombat.Uint8Observation{
-			Value: leader.CurrentCamp,
-			Meta: phase6ObservationMeta(leader.HasCurrentCamp, leader.CurrentCampRevision,
-				generation, leader.CurrentCampObservedAt),
+			Value: self.CurrentCamp,
+			Meta: phase6ObservationMeta(self.HasCurrentCamp, self.CurrentCampRevision,
+				generation, self.CurrentCampObservedAt),
 		},
-		AnchorX: leader.Position.X, AnchorY: leader.Position.Y,
+		AnchorX: leaderPosition.X, AnchorY: leaderPosition.Y,
 		HardLeashRadius: phase6HardLeashRadius, SafeCastMax: phase6SafeCastMax,
+		ApproachBudget:  phase6CombatApproachBudget(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level),
 		LeaderLockNpcID: lockedNpcID, CandidateCap: b.config.CombatCandidateCap,
 		HPTieBand: phase6HPTieBand, MantleTieBand: phase6MantleTieBand,
-		ApproachTieBand: phase6ApproachTieBand,
-		Freshness:       gscombat.DefaultTargetFreshnessPolicy(), ResolveHostility: phase6CurrentCampHostility,
+		LifeAbsTieBand: phase6LifeAbsTieBand, ApproachTieBand: phase6ApproachTieBand,
+		Freshness: gscombat.DefaultTargetFreshnessPolicy(), ResolveHostility: phase6CurrentCampHostility,
 	}
+	if b.config.LeaderMemory > 0 {
+		input.Freshness.LeaderPositionMaxAge = b.config.LeaderMemory
+	}
+	fullSyncGuaranteed := entities == nil
 	if entities == nil {
 		candidateLimit := input.CandidateCap
 		if candidateLimit <= 0 {
 			candidateLimit = gscombat.DefaultTargetCandidateCap
 		}
-		entities = b.world.NearbyEntities(gsworld.NearbyEntityQuery{
+		monsters, players := b.world.NearbyEntitiesByKindPair(gsworld.NearbyEntityQuery{
 			Anchor: gsworld.Position{X: input.AnchorX, Y: input.AnchorY}, Radius: input.HardLeashRadius,
 			Limit: candidateLimit, Generation: generation, RequireFullSync: true,
-			MatchKind: true, Kind: 0, ExcludeIDs: memberNpcIDs,
-		})
+			ExcludeIDs: memberNpcIDs,
+		}, 0, 1)
+		entities = append(monsters, players...)
 	}
 	input.Candidates = make([]gscombat.TargetCandidate, 0, len(entities))
 	for _, entity := range entities {
 		input.Candidates = append(input.Candidates,
-			b.phase6TargetCandidate(snapshot, entity))
+			b.phase6TargetCandidateWithFullSync(snapshot, entity, fullSyncGuaranteed))
 	}
 	return input, true
 }
 
 func (b *Bot) phase6TargetCandidate(snapshot ServerSnapshot, entity gsworld.Entity) gscombat.TargetCandidate {
-	generation := snapshot.Character.CombatGeneration
 	fullIdentity := b.world.HasFullNpc(entity.ID)
+	return b.phase6TargetCandidateWithFullSync(snapshot, entity, fullIdentity)
+}
+
+func (b *Bot) phase6TargetCandidateWithFullSync(snapshot ServerSnapshot, entity gsworld.Entity,
+	fullIdentity bool) gscombat.TargetCandidate {
+	generation := snapshot.Character.CombatGeneration
 	fullMeta := phase6ObservationMeta(fullIdentity, entity.FullSyncRevision, entity.Generation, entity.LastFullSyncAt)
 	vitalsMeta := phase6ObservationMeta(entity.HasVitals, entity.VitalsRevision, entity.Generation, entity.VitalsObservedAt)
-	attackable := fullIdentity && entity.Kind == 0 && entity.HasVitals && entity.MaxLife > 0
+	kindAllowed := fullIdentity && (entity.Kind == 0 || entity.Kind == 1)
+	attackableKnown := fullIdentity && entity.HasVitals && entity.MaxLife > 0
+	attackableRevision := entity.VitalsRevision
+	attackableObservedAt := entity.VitalsObservedAt
+	attackable := attackableKnown
+	if entity.Kind == 1 {
+		attackableKnown = attackableKnown && entity.HasFightMode
+		attackable = attackableKnown && entity.FightMode
+		if entity.FightModeRevision != 0 &&
+			(attackableRevision == 0 || entity.FightModeRevision < attackableRevision) {
+			attackableRevision = entity.FightModeRevision
+		}
+		if !entity.FightModeObservedAt.IsZero() &&
+			(attackableObservedAt.IsZero() || entity.FightModeObservedAt.Before(attackableObservedAt)) {
+			attackableObservedAt = entity.FightModeObservedAt
+		}
+	}
 	return gscombat.TargetCandidate{
 		NpcID: entity.ID, PlayerID: entity.PlayerID, Kind: entity.Kind,
 		MapID: snapshot.Character.MapID, SubWorldID: snapshot.Character.SubWorldID,
-		KindAllowed: fullIdentity && entity.Kind == 0,
+		KindAllowed: kindAllowed,
 		Position: gscombat.PositionObservation{
 			X: entity.Position.X, Y: entity.Position.Y,
 			Meta: phase6ObservationMeta(entity.PositionRevision != 0, entity.PositionRevision,
@@ -604,8 +687,8 @@ func (b *Bot) phase6TargetCandidate(snapshot ServerSnapshot, entity gsworld.Enti
 		Protected: gscombat.BoolObservation{Value: entity.Protected, Meta: fullMeta},
 		Attackable: gscombat.BoolObservation{
 			Value: attackable,
-			Meta: phase6ObservationMeta(attackable, entity.VitalsRevision,
-				entity.Generation, entity.VitalsObservedAt),
+			Meta: phase6ObservationMeta(attackableKnown, attackableRevision,
+				entity.Generation, attackableObservedAt),
 		},
 		Vitals: gscombat.VitalsObservation{
 			LifePermille: entity.LifePermille, CurrentLife: entity.CurrentLife, MaxLife: entity.MaxLife,

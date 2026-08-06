@@ -373,6 +373,42 @@ func behaviorConfigFromEnvironment() botbehavior.Config {
 	if value := envInt("BOT_COMBAT_CANARY_PARTY_MAX", config.CombatCanaryPartyMax); value >= 2 && value <= 3 {
 		config.CombatCanaryPartyMax = value
 	}
+	if value := envInt("BOT_COMBAT_AURA_DAMAGE_QUOTA", config.AuraDamageQuota); value >= 0 && value <= 300 {
+		config.AuraDamageQuota = value
+	}
+	if value := envInt("BOT_COMBAT_MAX_CONCURRENT_ENGAGED", config.MaxConcurrentEngaged); value >= 0 && value <= 300 {
+		config.MaxConcurrentEngaged = value
+	}
+	// BOT_*_BUDGET_PER_SECOND bật governors (spec 09 §3.4). Combat is the
+	// fleet-wide default for the other lanes, while each lane may override it
+	// independently for large PK areas.
+	if _, configured := os.LookupEnv("BOT_COMBAT_BUDGET_PER_SECOND"); configured {
+		if value := envFloat("BOT_COMBAT_BUDGET_PER_SECOND", config.CombatBudgetPerSecond); value >= 0 && value <= 1000 {
+			config.CombatBudgetPerSecond = value
+			config.MovementBudgetPerSecond = value
+			config.DialogBudgetPerSecond = value
+			config.ItemBudgetPerSecond = value
+		}
+	}
+	if value := envFloat("BOT_MOVEMENT_BUDGET_PER_SECOND", config.MovementBudgetPerSecond); value >= 0 && value <= 1000 {
+		config.MovementBudgetPerSecond = value
+	}
+	if value := envFloat("BOT_DIALOG_BUDGET_PER_SECOND", config.DialogBudgetPerSecond); value >= 0 && value <= 1000 {
+		config.DialogBudgetPerSecond = value
+	}
+	if value := envFloat("BOT_ITEM_BUDGET_PER_SECOND", config.ItemBudgetPerSecond); value >= 0 && value <= 1000 {
+		config.ItemBudgetPerSecond = value
+	}
+	if value := envFloat("BOT_SNAPSHOT_BUDGET_PER_SECOND", config.SnapshotBudgetPerSecond); value >= 0 && value <= 1000 {
+		config.SnapshotBudgetPerSecond = value
+	}
+	if value := envFloat("BOT_GOVERNOR_BURST", config.GovernorBurst); value == 0 || value >= 1 && value <= 1000 {
+		config.GovernorBurst = value
+	} else {
+		fmt.Fprintf(stderrTarget,
+			"CONFIG_WARN name=BOT_GOVERNOR_BURST error=%q using_default=%g\n",
+			"must be zero or between 1 and 1000", config.GovernorBurst)
+	}
 	if value := envInt("BOT_PACKETS_PER_SECOND", config.PacketsPerSecond); value >= 0 && value <= 100000 {
 		config.PacketsPerSecond = value
 	}
@@ -500,6 +536,16 @@ func envInt(name string, fallback int) int {
 	value, err := configuredInt(name, fallback, 0, 86400)
 	if err != nil {
 		fmt.Fprintf(stderrTarget, "CONFIG_WARN name=%s error=%q using_default=%d\n", name, clean(err), fallback)
+		return fallback
+	}
+	return value
+}
+
+// envFloat đọc một biến môi trường kiểu số thực, trả về mặc định khi không đặt.
+func envFloat(name string, fallback float64) float64 {
+	value, err := configuredFloat(name, fallback, 0, 1e9)
+	if err != nil {
+		fmt.Fprintf(stderrTarget, "CONFIG_WARN name=%s error=%q using_default=%g\n", name, clean(err), fallback)
 		return fallback
 	}
 	return value

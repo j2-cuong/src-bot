@@ -101,6 +101,7 @@ type ForgeController struct {
 
 	switchResultSeen bool
 	switchResultOK   bool
+	switchResult     gsitem.SwitchResult
 	transferRequest  string
 	rollbackReason   string
 
@@ -229,17 +230,32 @@ func (c *ForgeController) Handle(packet gsprotocol.Packet, _ time.Time) bool {
 	if c == nil {
 		return false
 	}
-	if packet.Protocol != gsitem.ProtocolSwitchResult ||
-		(c.state != forgeWaitSwitch && c.state != forgeWaitRollback) {
+	switch packet.Protocol {
+	case gsitem.ProtocolSwitchResult:
+		if c.state != forgeWaitSwitch && c.state != forgeWaitRollback {
+			return false
+		}
+		result, ok := gsitem.ParseSwitchResult(packet.Payload)
+		if !ok {
+			return false
+		}
+		c.switchResultSeen = true
+		c.switchResultOK = result.Success
+		c.switchResult = result
+		return true
+	case gsitem.ProtocolSwitchEnd:
+		// Server luôn gửi gói "đã xử lý xong" này sau mỗi gói 85, kể cả khi
+		// thất bại. Hai nhánh thoát sớm của c2sSwitchItem (ForbitTrade /
+		// IsDupedItem) chỉ gửi 141 mà KHÔNG gửi 126, nên nhận 141 mà chưa thấy
+		// 126 nghĩa là lệnh đã trượt.
+		if (c.state == forgeWaitSwitch || c.state == forgeWaitRollback) && !c.switchResultSeen {
+			c.switchResultSeen = true
+			c.switchResultOK = false
+			return true
+		}
 		return false
 	}
-	result, ok := gsitem.ParseSwitchResult(packet.Payload)
-	if !ok {
-		return false
-	}
-	c.switchResultSeen = true
-	c.switchResultOK = result.Success
-	return true
+	return false
 }
 
 // Tick advances at most one packet or internal admin request.
@@ -576,6 +592,29 @@ func (c *ForgeController) waitSwitch(now time.Time) {
 		c.setState(forgeSubmitTransfer, now)
 		return
 	}
+	// Server không gửi s2c_syncitem sau lệnh mặc đồ: túi chỉ thay đổi qua gói
+	// kết quả 126 (mang vị trí pick/drop). Nhận 126 thành công là đủ để xác
+	// nhận lệnh, áp dụng cục bộ rồi đi tiếp thay vì chờ một gói không bao giờ tới.
+	if c.switchResultSeen && c.switchResultOK {
+		if !c.applySwitchLocal(now) {
+			return
+		}
+		newItem, newOK = c.inventory.FindID(c.newID)
+		oldItem, oldOK = c.inventory.FindID(c.oldID)
+		if !newOK || !newItem.HasSyncFields(gsitem.SyncEquipmentFields) ||
+			newItem.Room != gsitem.RoomEquip || newItem.X != c.slot || !oldOK ||
+			!oldItem.HasSyncFields(gsitem.SyncEquipmentFields) ||
+			!gsitem.IsBagRoom(oldItem.Room) {
+			c.block(now, "switch_inventory_changed")
+			return
+		}
+		if newItem.Enhance >= c.expectedEnhance {
+			c.complete("FORGE_REPLACEMENT_OK")
+			return
+		}
+		c.setState(forgeSubmitTransfer, now)
+		return
+	}
 	if c.switchResultSeen && !c.switchResultOK {
 		c.abort(now, "switch_rejected")
 		return
@@ -583,6 +622,40 @@ func (c *ForgeController) waitSwitch(now time.Time) {
 	if c.expired(now) {
 		c.block(now, "switch_sync_timeout")
 	}
+}
+
+// applySwitchLocal áp dụng kết quả gói 126 vào túi cục bộ. Trả về false khi
+// kết quả không khớp kỳ vọng (pick phải là đồ trong túi, drop phải là ô trang
+// bị) hoặc khi item tại hai ô không phải cặp đang xử lý.
+func (c *ForgeController) applySwitchLocal(now time.Time) bool {
+	result := c.switchResult
+	if !gsitem.IsBagRoom(result.PickRoom) || result.DropRoom != gsitem.RoomEquip {
+		c.logEvent("FORGE_SWITCH_UNEXPECTED_POSITIONS", "pick_room", result.PickRoom,
+			"pick_x", result.PickX, "pick_y", result.PickY, "drop_room", result.DropRoom,
+			"drop_x", result.DropX, "drop_y", result.DropY)
+		c.block(now, "switch_inventory_changed")
+		return false
+	}
+	expectedPick := c.newID
+	expectedDrop := c.oldID
+	if c.state == forgeWaitRollback {
+		expectedPick = c.oldID
+		expectedDrop = c.newID
+	}
+	pickItem, pickOK := c.inventory.FindAt(result.PickRoom, result.PickX, result.PickY)
+	dropItem, dropOK := c.inventory.FindAt(result.DropRoom, result.DropX, result.DropY)
+	if !pickOK || pickItem.ID != expectedPick || !dropOK || dropItem.ID != expectedDrop {
+		c.logEvent("FORGE_SWITCH_INVENTORY_MISMATCH", "pick_item", pickItem.ID,
+			"drop_item", dropItem.ID, "expected_pick", expectedPick, "expected_drop", expectedDrop)
+		c.block(now, "switch_inventory_changed")
+		return false
+	}
+	fromPick, fromDrop := c.inventory.ApplySwitch(result, expectedPick, expectedDrop)
+	if fromPick == 0 || fromDrop == 0 {
+		c.block(now, "switch_inventory_changed")
+		return false
+	}
+	return true
 }
 
 func (c *ForgeController) submitTransfer(now time.Time) {
@@ -620,8 +693,22 @@ func (c *ForgeController) submitTransfer(now time.Time) {
 func (c *ForgeController) waitTransferReceipt(now time.Time) {
 	status, detail, found := c.operations.OperationStatus(c.transferRequest)
 	if !found {
-		// Do not release the item arbiter while the GS queue still owns this
-		// request; a duplicate transfer could delete or regenerate twice.
+		newItem, newOK := c.inventory.FindID(c.newID)
+		_, oldExists := c.inventory.FindID(c.oldID)
+		if newOK && newItem.HasSyncFields(gsitem.SyncEquipmentFields) &&
+			newItem.Room == gsitem.RoomEquip && newItem.X == c.slot &&
+			!oldExists && newItem.Enhance == c.expectedEnhance {
+			c.logEvent("FORGE_TRANSFER_RECONCILED", "request_id", c.transferRequest,
+				"reason", "authoritative_inventory_without_receipt")
+			c.complete("FORGE_TRANSFER_OK")
+			return
+		}
+		// Keep the lane while the GS queue normally owns the request, but fail
+		// boundedly if the receipt channel disappears instead of deadlocking all
+		// later item workflows.
+		if c.expired(now) {
+			c.block(now, "enhance_transfer_receipt_timeout")
+		}
 		return
 	}
 	if status != "OK" {
@@ -693,6 +780,23 @@ func (c *ForgeController) waitRollback(now time.Time) {
 		c.block(now, c.rollbackReason)
 		return
 	}
+	// Cùng nguyên tắc waitSwitch: server không gửi syncitem sau lệnh mặc đồ,
+	// kết quả 126 thành công là tín hiệu hoàn tất.
+	if c.switchResultSeen && c.switchResultOK {
+		if !c.applySwitchLocal(now) {
+			return
+		}
+		oldItem, oldOK = c.inventory.FindID(c.oldID)
+		newItem, newOK = c.inventory.FindID(c.newID)
+		if !oldOK || oldItem.Room != gsitem.RoomEquip || oldItem.X != c.slot ||
+			!newOK || !gsitem.IsBagRoom(newItem.Room) {
+			c.block(now, c.rollbackReason+": rollback_inventory_changed")
+			return
+		}
+		c.logEvent("FORGE_TRANSFER_ROLLBACK_OK", "old_id", c.oldID, "new_id", c.newID)
+		c.block(now, c.rollbackReason)
+		return
+	}
 	if c.switchResultSeen && !c.switchResultOK {
 		c.block(now, c.rollbackReason+": rollback_rejected")
 		return
@@ -742,6 +846,7 @@ func (c *ForgeController) reset() {
 	c.expectedEnhance = 0
 	c.switchResultSeen = false
 	c.switchResultOK = false
+	c.switchResult = gsitem.SwitchResult{}
 	c.transferRequest = ""
 	c.rollbackReason = ""
 	c.pendingExchange = nil

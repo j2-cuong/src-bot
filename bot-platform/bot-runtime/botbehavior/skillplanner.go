@@ -1,0 +1,1693 @@
+// skillplanner.go — Máy trạng thái phân bổ điểm kỹ năng (SkillPlanner).
+//
+// Spec: docs/phase6/03-cong-diem-ky-nang.md §3 + docs/phase6/09-hien-thuc-trong-bot.md §7.
+//
+// FSM (mỗi trạng thái một tên riêng — không dùng chung trạng thái, đủ rõ để
+// đọc log truy ngược):
+//
+//	IDLE → WAIT_ADMISSION → TRIGGERED → QUIESCE_COMBAT → WAIT_SNAPSHOT → REQUEST_RESET
+//	     → WAIT_RESET_RECEIPT → WAIT_RESET_STATE → PLAN → SEND_POINT
+//	     → WAIT_POINT_STATE → (WAIT_ROUTE_COMMIT sau điểm đầu tiên)
+//	     → REAPPLY_AURA → VERIFY_DIGEST → RESUME → BOOK_ENSURE
+//	     → FORMATION_ENSURE → IDLE
+//
+// Mọi trạng thái có thể rơi sang FAILED_SAFE. Không nhánh lỗi nào tự ý cho
+// combat chạy lại với bảng kỹ năng dở dang — thà đứng yên còn hơn đánh với
+// một nửa số điểm ở sai chỗ (spec 03 §3.1).
+//
+// Quy tắc không kẹt vĩnh viễn:
+//   - Mọi WAIT_* đều có hạn chót; hết hạn thì retry có giới hạn, hết retry là
+//     FAILED_SAFE (có backoff, không gửi mãi).
+//   - FAILED_SAFE TRƯỚC khi xác nhận tẩy tủy là an toàn: về IDLE, chờ 60 giây
+//     rồi thử lại. FAILED_SAFE SAU khi đã tẩy (dangerous) thì đứng yên, log.
+//   - Đang chết thì TẠM DỪNG mọi hạn chót, hồi sinh xong mới tính lại thời
+//     gian — không bao giờ fail chỉ vì chết lâu (spec 03 §3.3).
+//   - Đứt phiên (reconnect) thì bỏ cuộc chạy, đánh giá lại từ đầu nhịp sau.
+package botbehavior
+
+import (
+	"fmt"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/botlog"
+	"kiemthe/bot-platform/bot-runtime/grantqueue"
+	"kiemthe/bot-platform/bot-runtime/gschar"
+	"kiemthe/bot-platform/bot-runtime/gsfightplan"
+	"kiemthe/bot-platform/bot-runtime/gsitem"
+	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+	"kiemthe/bot-platform/bot-runtime/gsskill"
+	"kiemthe/bot-platform/bot-runtime/gstask"
+)
+
+// SkillPlannerState là tên một trạng thái trong máy trạng thái.
+type SkillPlannerState string
+
+const (
+	SkillPlannerIDLE             SkillPlannerState = "IDLE"
+	SkillPlannerTriggered        SkillPlannerState = "TRIGGERED"
+	SkillPlannerWaitAdmission    SkillPlannerState = "WAIT_ADMISSION"
+	SkillPlannerQuiesceCombat    SkillPlannerState = "QUIESCE_COMBAT"
+	SkillPlannerWaitSnapshot     SkillPlannerState = "WAIT_SNAPSHOT"
+	SkillPlannerRequestReset     SkillPlannerState = "REQUEST_RESET"
+	SkillPlannerWaitResetReceipt SkillPlannerState = "WAIT_RESET_RECEIPT"
+	SkillPlannerWaitResetState   SkillPlannerState = "WAIT_RESET_STATE"
+	SkillPlannerPlan             SkillPlannerState = "PLAN"
+	SkillPlannerSendPoint        SkillPlannerState = "SEND_POINT"
+	SkillPlannerWaitPointState   SkillPlannerState = "WAIT_POINT_STATE"
+	SkillPlannerWaitRouteCommit  SkillPlannerState = "WAIT_ROUTE_COMMIT"
+	SkillPlannerReapplyAura      SkillPlannerState = "REAPPLY_AURA"
+	SkillPlannerVerifyDigest     SkillPlannerState = "VERIFY_DIGEST"
+	SkillPlannerResume           SkillPlannerState = "RESUME"
+	SkillPlannerBookEnsure       SkillPlannerState = "BOOK_ENSURE"
+	SkillPlannerFormationEnsure  SkillPlannerState = "FORMATION_ENSURE"
+	SkillPlannerFailedSafe       SkillPlannerState = "FAILED_SAFE"
+)
+
+// Các hằng số thời gian. Mọi con số đều là biên an toàn rộng hơn hành vi thật
+// của server, để retry chạy trước khi vô vọng.
+const (
+	// skillPlannerPointFloor là trần tối đa 1 gói cộng điểm mỗi 120 ms mỗi bot
+	// (spec 03 §3.6). Nhịp toàn tiến trình do SkillPointBudget chặn.
+	skillPlannerPointFloor = 120 * time.Millisecond
+	// skillPlannerSnapshotSettle là thời gian ảnh chụp kỹ năng phải ĐỨNG YÊN
+	// trước khi tin là nhất quán (đợt 217 sau tẩy tủy có thể tới rải rác).
+	skillPlannerSnapshotSettle  = 400 * time.Millisecond
+	skillPlannerPointTimeout    = 6 * time.Second
+	skillPlannerRouteTimeout    = 12 * time.Second
+	skillPlannerCastTimeout     = 15 * time.Second
+	skillPlannerSnapshotTimeout = 15 * time.Second
+	skillPlannerItemTimeout     = 8 * time.Second
+	skillPlannerBagTimeout      = 30 * time.Second
+	// SKILLBOOK_TRAIN is deliberately spread over GameServer polls (the
+	// process-wide work budget is 32 AddBookKarma calls per poll), so its
+	// receipt can take about two minutes for a level-100 book.
+	skillPlannerBookTrainTimeout = 4 * time.Minute
+	skillPlannerDialogTimeout    = 15 * time.Second
+	// skillPlannerSafeBackoff là thời gian IDLE phải chờ sau một FAILED_SAFE
+	// an toàn trước khi đánh giá lại — tránh quậy bridge thành chuỗi.
+	skillPlannerSafeBackoff = 60 * time.Second
+	// skillPlannerMaxResetAttempts là số lần tối đa xin tẩy tủy cho một
+	// generation. Biên nhận bridge là idempotent nên xin lại không hại.
+	skillPlannerMaxResetAttempts = 3
+	// skillPlannerMaxPointResends là số lần gửi lại tối đa cho CÙNG MỘT step
+	// khi 217 không tới — server bỏ gói thừa im lặng nên gửi lại là an toàn.
+	skillPlannerMaxPointResends = 2
+	// Lua represents integers exactly only up to 2^53. This scale lets the
+	// character level dominate clock movement while staying below that limit.
+	skillPlannerGenerationLevelScale uint64 = 10_000_000_000_000
+)
+
+// Task id đọc từ gstask. Quy ước MAKELONG(chỉ số, task) = (task << 16) | chỉ số,
+// đúng như BindMoneyTaskID trong gstask.
+const (
+	// (1022, 215) — đã xong nhiệm vụ cấp 110 chưa (mở khoá ô 11).
+	taskIDQuest110 uint32 = (1022 << 16) | 215
+	// (3028, 1) — mốc nạp thẻ tích luỹ, hàng rào của "Tu Luyện Nhanh Mật Tịch".
+	taskIDRecharge uint32 = (3028 << 16) | 1
+)
+
+// Template các vật phẩm Phase 6 (spec 03 §5 và §8).
+var (
+	formationTemplate = gsitem.Template{Genre: 1, Detail: 15, Particular: 7, Level: 1} // Trận pháp-Trung: Bát Quái Trận-Càn
+)
+
+// SkillCombatQuiesce do Bot cung cấp: trả về true khi không còn cast đang bay
+// hay terminal chưa xử lý — lúc đó tẩy tủy mới an toàn (spec 03 §3.3).
+type SkillCombatQuiesce interface {
+	SkillPlannerCastSettled() bool
+	// SkillPlannerSafeZone trả về trạng thái khu an toàn hiện tại: đánh giá
+	// kích hoạt tẩy tủy chỉ được phép chạy khi đang TRONG khu an toàn (PK tắt
+	// — thành thị / tân thủ thôn). Ngoài khu an toàn phải ưu tiên giao tranh.
+	SkillPlannerSafeZone() (safe, known bool)
+	// SkillPlannerInvalidateAura transfers the verified allocation change to
+	// the aura task without coupling aura periods to combat skill EXP updates.
+	SkillPlannerInvalidateAura()
+}
+
+// skillBookStage là bước nhỏ trong trạng thái BOOK_ENSURE.
+type skillBookStage int
+
+const (
+	bookStageNone             skillBookStage = iota
+	bookStageWaitPurchase                    // chờ biên nhận SKILLBOOK_PURCHASE
+	bookStageWaitBag                         // chờ quyển vào túi
+	bookStageUseItem                         // bấm dùng quyển để tự đeo (book.lua:OnUse)
+	bookStageWaitEquip                       // chờ quyển xuất hiện ở ô trang bị
+	bookStageWaitTrainReceipt                // chờ biên nhận SKILLBOOK_TRAIN
+	bookStageWaitTrainState                  // chờ 217 sau khi server cộng kinh nghiệm
+)
+
+// skillFormationStage là bước nhỏ trong trạng thái FORMATION_ENSURE.
+type skillFormationStage int
+
+const (
+	formationStageNone skillFormationStage = iota
+	formationStageWaitGrant
+	formationStageEquip
+	formationStageWaitEquip
+)
+
+// SkillPlanner là máy trạng thái phân bổ điểm kỹ năng của một bot.
+type SkillPlanner struct {
+	role                string
+	log                 *botlog.Logger
+	config              Config
+	quiesce             SkillCombatQuiesce
+	character           *gschar.Tracker
+	tasks               *gstask.Tracker
+	skills              *gsskill.Tracker
+	inventory           *gsitem.Inventory
+	operations          AdminOperations
+	granter             ItemGranter
+	limiter             *OperationLimiter
+	send                Sender
+	budget              *SkillPointBudget
+	itemArbiter         *ItemOperationArbiter
+	allocationAdmission *SkillAllocationAdmission
+
+	state          SkillPlannerState
+	stateEnteredAt time.Time
+	stateReason    string
+
+	// Bộ đếm đánh giá kích hoạt ở IDLE.
+	changeKey            string
+	lastEvalAt           time.Time
+	failedLevel          byte // FAILED_SAFE cứng ở cấp này — không thử lại tới khi đổi cấp
+	nextEvalAt           time.Time
+	bookLevel            byte // cấp cuối đã chạy BOOK_ENSURE thành công
+	bookFailedLevel      byte
+	formationLevel       byte // cấp cuối đã chạy FORMATION_ENSURE thành công
+	formationFailedLevel byte
+	failureCode          string // code FAILED_SAFE gần nhất để log định kỳ
+
+	// Ảnh chụp của lần chạy đang dở.
+	sessionGen      uint64 // generation phiên (Bot truyền vào mỗi Tick)
+	generation      uint64 // generation phiên chốt khi bắt đầu chạy
+	resetGeneration uint64 // generation bridge bền qua restart, chốt cho cả lượt chạy
+	faction         byte
+	route           byte
+	level           byte
+	quest110        bool
+	dangerous       bool // đã có biên nhận tẩy tủy — lỗi sau đó phải đứng yên
+	pauseStart      time.Time
+	resetAttempts   int
+
+	// Xin tẩy tủy qua bridge.
+	resetRequestID string
+	resetDeadline  time.Time
+
+	// Phân bổ điểm.
+	plan            SkillPlan
+	planStep        int
+	stepDeadline    time.Time
+	pointsBefore    int32
+	levelBefore     int32
+	expectedLevel   int32
+	sawLevelEvent   bool
+	sawPointEvent   bool
+	pointResends    int
+	lastPointSentAt time.Time
+	firstPointSent  bool
+	routeDeadline   time.Time
+	auraSkillID     int32
+
+	// Mật tịch.
+	bookStage          skillBookStage
+	bookWanted         gsitem.Template
+	bookRequestID      string
+	bookDeadline       time.Time
+	bookRetries        int
+	bookTrainRequestID string
+	bookTrainBaseline  uint64
+	bookTrainRetries   int
+	bookTrainDeadline  time.Time
+	bookTrained        bool
+
+	// Trận pháp.
+	formationStage    skillFormationStage
+	formationRequest  string
+	formationGrantAt  time.Time
+	formationDeadline time.Time
+	formationRetries  int
+	lastFormationLog  time.Time
+	itemSwitchSeen    bool
+
+	// Allocation admission is deliberately separate from the item arbiter. A
+	// queued planner keeps its old skill table and may continue combat; only an
+	// admitted planner is allowed to reset it.
+	allocationToken    uint64
+	allocationQueued   bool
+	allocationHeld     bool
+	allocationQueuedAt time.Time
+	allocationSpent    int32
+}
+
+// NewSkillPlanner tạo máy trạng thái phân bổ cho một bot.
+func NewSkillPlanner(config Config, log *botlog.Logger, send Sender, quiesce SkillCombatQuiesce,
+	character *gschar.Tracker, tasks *gstask.Tracker, skills *gsskill.Tracker,
+	inventory *gsitem.Inventory, operations AdminOperations, granter ItemGranter,
+	limiter *OperationLimiter, role string) *SkillPlanner {
+
+	return &SkillPlanner{
+		role:                role,
+		log:                 log,
+		config:              config,
+		quiesce:             quiesce,
+		character:           character,
+		tasks:               tasks,
+		skills:              skills,
+		inventory:           inventory,
+		operations:          operations,
+		granter:             granter,
+		limiter:             limiter,
+		send:                send,
+		budget:              GetProcessSkillPointBudget(config.SkillPointBudgetPerSecond),
+		allocationAdmission: GetProcessSkillAllocationAdmission(),
+		state:               SkillPlannerIDLE,
+	}
+}
+
+// Blocking cho biết máy đang chạy một lần tẩy tủy + phân bổ — combat và các
+// workflow khác phải đứng ngoài.
+func (p *SkillPlanner) Blocking() bool {
+	return p != nil && p.state != SkillPlannerIDLE && p.state != SkillPlannerWaitAdmission &&
+		(p.state != SkillPlannerFailedSafe || p.dangerous)
+}
+
+// Tick chạy một nhịp của máy trạng thái. Trả về true nghĩa là bot phải đứng
+// yên trong nhịp này (đang giữ quyền).
+func (p *SkillPlanner) Tick(now time.Time, sessionGeneration uint64) bool {
+	if p == nil {
+		return false
+	}
+	if p.character == nil || p.skills == nil {
+		return false
+	}
+	p.sessionGen = sessionGeneration
+	// Đứt phiên: gsskill.Tracker bị xoá sạch theo generation mới. Bỏ cuộc chạy
+	// đang dở, nhịp sau IDLE sẽ đánh giá lại từ trạng thái mới.
+	if p.generation != 0 && sessionGeneration != 0 && p.generation != sessionGeneration {
+		p.abortRun(now, "session_generation_changed")
+	}
+	if p.allocationHeld && !p.allocationAdmission.Poll(p.allocationToken, now) {
+		p.failSafe(now, "ALLOC_ADMISSION_LOST", "process_wide_lease_expired",
+			p.dangerous || p.resetRequestID != "")
+		return p.holdStill()
+	}
+	if p.state != SkillPlannerIDLE {
+		p.pauseWhileDead(now)
+	}
+	if p.state != SkillPlannerIDLE && p.state != SkillPlannerFailedSafe && p.quiesce != nil {
+		safe, known := p.quiesce.SkillPlannerSafeZone()
+		if !known || !safe {
+			// Khi reset đã được gửi, server có thể đã áp dụng dù biên nhận chưa
+			// tới. Giữ nguyên FSM và đứng yên cho tới khi trở lại khu an toàn.
+			if !p.dangerous && p.resetRequestID == "" {
+				p.abortRun(now, "safe_zone_unavailable")
+			}
+			return p.holdStill()
+		}
+	}
+	if p.state != SkillPlannerIDLE {
+		if !p.tickStateMachine(now) {
+			return false
+		}
+	}
+	if p.state == SkillPlannerIDLE {
+		p.tickIDLE(now)
+	}
+	return p.holdStill()
+}
+
+// holdStill cho biết bot phải đứng yên trong nhịp này.
+//
+// FAILED_SAFE TRƯỚC tẩy tủy không giữ bot (an toàn để chơi tiếp, thử lại sau
+// backoff); FAILED_SAFE SAU tẩy tủy thì giữ đứng yên — thà đứng yên còn hơn
+// đánh với bảng kỹ năng nửa chừng.
+// Handle consumes equip acknowledgements for manual/formation operations sent
+// directly by the planner. Some server builds send only s2c_switchitem and no
+// follow-up item sync, so the local inventory must apply the confirmed swap.
+func (p *SkillPlanner) Handle(packet gsprotocol.Packet, now time.Time) bool {
+	if p == nil || p.inventory == nil {
+		return false
+	}
+	template, slot, waiting := p.pendingEquip()
+	if !waiting {
+		return false
+	}
+	switch packet.Protocol {
+	case gsitem.ProtocolSwitchResult:
+		result, ok := gsitem.ParseSwitchResult(packet.Payload)
+		if !ok {
+			return false
+		}
+		p.itemSwitchSeen = true
+		if !result.Success {
+			p.finishPendingEquip(now, false, "equip_rejected")
+			return true
+		}
+		_, bag, hasEquipped, hasBag := p.findItem(template)
+		if hasEquipped {
+			return true
+		}
+		if !hasBag || result.PickRoom != bag.Room || result.PickX != bag.X ||
+			result.PickY != bag.Y || result.DropRoom != gsitem.RoomEquip ||
+			result.DropX != slot || result.DropY != 0 {
+			p.finishPendingEquip(now, false, "equip_result_mismatch")
+			return true
+		}
+		if !p.inventory.ApplyEquipResult(result, bag.ID) {
+			p.finishPendingEquip(now, false, "equip_inventory_changed")
+			return true
+		}
+		p.log.Event("SKILL_ITEM_SWITCH_APPLIED", "item_id", bag.ID,
+			"slot", gsitem.SlotName(slot), "outbound", false)
+		return true
+	case gsitem.ProtocolSwitchEnd:
+		// Two early server rejection paths emit only the end marker. A successful
+		// switch always emitted protocol 126 first.
+		if !p.itemSwitchSeen {
+			p.finishPendingEquip(now, false, "equip_result_missing")
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *SkillPlanner) pendingEquip() (gsitem.Template, uint8, bool) {
+	switch {
+	case p.state == SkillPlannerBookEnsure && p.bookStage == bookStageWaitEquip:
+		return p.bookWanted, gsitem.SlotBook, true
+	case p.state == SkillPlannerFormationEnsure && p.formationStage == formationStageWaitEquip:
+		return formationTemplate, gsitem.SlotZhen, true
+	default:
+		return gsitem.Template{}, 0, false
+	}
+}
+
+func (p *SkillPlanner) finishPendingEquip(now time.Time, success bool, reason string) {
+	if p.state == SkillPlannerBookEnsure {
+		p.finishBook(now, success, reason)
+		return
+	}
+	p.finishFormation(now, success, reason)
+}
+
+func (p *SkillPlanner) holdStill() bool {
+	if p.state == SkillPlannerIDLE || p.state == SkillPlannerWaitAdmission ||
+		p.state == SkillPlannerFailedSafe && !p.dangerous {
+		return false
+	}
+	return true
+}
+
+// ---------------------------------------------------------------------------
+// IDLE — đánh giá kích hoạt
+// ---------------------------------------------------------------------------
+
+// tickIDLE đánh giá xem có cần chạy một lần tẩy tủy + phân bổ không.
+//
+// Kích hoạt (spec 03 §3.2): lên cấp, quest 110 vừa mở, mới vào game mà bảng
+// chưa khớp digest, build_version đổi. Vì solver là hàm thuần của trạng thái
+// THẬT nên mọi kích hoạt trên đều hiện ra giống nhau: kế hoạch từ trạng thái
+// thật có steps > 0 (còn thiếu) hoặc có ô trên target (đổi build — phải hạ).
+func (p *SkillPlanner) tickIDLE(now time.Time) {
+	state := p.character.State()
+	if !state.HasCurPlayer || state.Faction == 0 || state.Route == 0 || !state.HasLevel {
+		return
+	}
+	if state.HasLife && state.CurrentLife == 0 {
+		return // chết thì đợi hồi sinh rồi mới tính
+	}
+	// Ngoài khu an toàn (PK bật) không kích hoạt tẩy tủy / mật tịch / trận pháp:
+	// bot phải ưu tiên giao tranh, các chức năng phi chiến đấu đợi về thành.
+	if p.quiesce != nil {
+		if safe, known := p.quiesce.SkillPlannerSafeZone(); !known || !safe {
+			return
+		}
+	}
+	// Mật tịch / trận pháp là chức năng độc lập với phân bổ điểm: chạy cả khi
+	// CombatAllocate tắt, và bù cho lần vào game giữa cấp (bookLevel chỉ lưu
+	// trong tiến trình này). Cấp đã FAILED_SAFE thì thôi, đổi cấp sẽ thử lại.
+	if p.config.CombatBook && p.bookLevel < state.Level && state.Level >= 20 &&
+		p.bookFailedLevel != state.Level {
+		p.latchStandaloneIdentity(state)
+		p.enterBookEnsure(now)
+		return
+	}
+	if p.config.CombatFormation && p.formationLevel < state.Level && state.Level >= 70 &&
+		p.formationFailedLevel != state.Level {
+		p.latchStandaloneIdentity(state)
+		p.enterFormationEnsure(now)
+		return
+	}
+	if !p.config.CombatAllocate {
+		return
+	}
+	if p.nextEvalAt.After(now) {
+		return
+	}
+	if state.Level < 10 {
+		return // quá thấp — tẩy tủy chưa có ý nghĩa
+	}
+	quest110 := p.quest110Done()
+	snapshot := p.skills.Snapshot()
+	ready := snapshot.Known && snapshot.PointsKnown
+	key := fmt.Sprintf("l=%d|q=%t|r=%d|%t", state.Level, quest110, snapshot.ContentRevision, ready)
+	if key == p.changeKey && now.Sub(p.lastEvalAt) < skillPlannerSafeBackoff {
+		return
+	}
+	p.changeKey = key
+	p.lastEvalAt = now
+	if !ready {
+		return
+	}
+	if state.Level == p.failedLevel {
+		return // đã FAILED_SAFE cứng ở cấp này — chờ đổi cấp/quest
+	}
+	data := gsfightplan.Canonical()
+	plan := SolveSkillPlan(data, state.Faction, state.Route, state.Level, quest110,
+		skillLevels(snapshot), snapshot.RemainingPoints)
+	if plan.Blocked == SkillPlanBlockedRouteUnsupported {
+		return // nhánh chưa có chính sách — không cộng điểm, không giao tranh
+	}
+	if len(plan.Steps) == 0 && !overAllocated(plan, snapshot) {
+		return // bảng đã khớp — không cần làm gì
+	}
+	// Queue before quiescing/resetting. While another bot owns the process-wide
+	// lane this bot keeps its old allocation and remains available to combat.
+	p.queueRun(now, "plan_mismatch", state, snapshot)
+}
+
+func (p *SkillPlanner) latchStandaloneIdentity(state gschar.State) {
+	p.generation = p.sessionGen
+	p.faction = state.Faction
+	p.route = state.Route
+	p.level = state.Level
+	p.quest110 = p.quest110Done()
+	// Standalone book/formation work has not reset the skill table. A receipt
+	// retained from an older allocation cycle must not make this run dangerous.
+	p.dangerous = false
+	p.resetRequestID = ""
+}
+
+func (p *SkillPlanner) quest110Done() bool {
+	if p.tasks == nil {
+		return false
+	}
+	value, known := p.tasks.Value(taskIDQuest110)
+	return known && value >= 1
+}
+
+func (p *SkillPlanner) rechargeTaskValue() (int32, bool) {
+	if p.tasks == nil {
+		return 0, false
+	}
+	return p.tasks.Value(taskIDRecharge)
+}
+
+func (p *SkillPlanner) queueRun(now time.Time, reason string, state gschar.State,
+	snapshot gsskill.Snapshot) {
+
+	p.generation = p.sessionGen
+	p.faction = state.Faction
+	p.route = state.Route
+	p.level = state.Level
+	p.quest110 = p.quest110Done()
+	p.stateReason = reason
+	p.allocationSpent = skillAllocationSpent(state.Level, snapshot.RemainingPoints)
+	p.allocationQueuedAt = now
+	p.allocationToken, p.allocationHeld = p.allocationAdmission.Enqueue(
+		p.role, p.allocationSpent, now)
+	p.allocationQueued = !p.allocationHeld
+	if p.allocationHeld {
+		p.log.Event("SKILL_ALLOC_ADMISSION_GRANTED", "spent", p.allocationSpent,
+			"wait_ms", int64(0), "outbound", false)
+		p.beginRun(now, reason, state)
+		return
+	}
+	p.setState(now, SkillPlannerWaitAdmission)
+	p.log.Event("SKILL_ALLOC_ADMISSION_QUEUED", "spent", p.allocationSpent,
+		"outbound", false)
+}
+
+// tickWaitAdmission polls without blocking combat or item workflows. Identity
+// changes cancel the stale request so a later IDLE evaluation can enqueue with
+// the correct level and fairness key.
+func (p *SkillPlanner) tickWaitAdmission(now time.Time, state gschar.State) {
+	if !state.HasCurPlayer || !state.HasLevel || state.Faction == 0 || state.Route == 0 ||
+		state.Level != p.level || state.Faction != p.faction || state.Route != p.route {
+		p.releaseAllocationAdmission(now)
+		p.changeKey = ""
+		p.setState(now, SkillPlannerIDLE)
+		return
+	}
+	if !p.allocationAdmission.Poll(p.allocationToken, now) {
+		return
+	}
+	p.allocationQueued = false
+	p.allocationHeld = true
+	p.log.Event("SKILL_ALLOC_ADMISSION_GRANTED", "spent", p.allocationSpent,
+		"wait_ms", now.Sub(p.allocationQueuedAt).Milliseconds(), "outbound", false)
+	p.beginRun(now, p.stateReason, state)
+}
+
+// beginRun chốt ảnh chụp kích hoạt và vào TRIGGERED.
+func (p *SkillPlanner) beginRun(now time.Time, reason string, state gschar.State) {
+	p.generation = p.sessionGen
+	p.faction = state.Faction
+	p.route = state.Route
+	p.level = state.Level
+	p.resetGeneration = p.nextResetGeneration(now, state.Level)
+	p.quest110 = p.quest110Done()
+	p.dangerous = false
+	p.resetRequestID = ""
+	p.resetAttempts = 0
+	p.pointResends = 0
+	p.pauseStart = time.Time{}
+	p.stateReason = reason
+	p.setState(now, SkillPlannerTriggered)
+	p.log.Event("SKILL_ALLOC_TRIGGERED", "reason", reason, "faction", p.faction,
+		"route", p.route, "level", p.level, "quest110", p.quest110, "outbound", false)
+}
+
+// ---------------------------------------------------------------------------
+// Các trạng thái chạy
+// ---------------------------------------------------------------------------
+
+func (p *SkillPlanner) tickStateMachine(now time.Time) bool {
+	snapshot := p.skills.Snapshot()
+	state := p.character.State()
+	// Chết thì đứng yên, không tiến state, không tính hạn chót — pauseWhileDead
+	// đã cộng bù thời gian chết vào các hạn chót khi hồi sinh.
+	if state.HasLife && state.CurrentLife == 0 {
+		return true
+	}
+	switch p.state {
+	case SkillPlannerTriggered:
+		p.tickTriggered(now, state)
+	case SkillPlannerWaitAdmission:
+		p.tickWaitAdmission(now, state)
+	case SkillPlannerQuiesceCombat:
+		p.tickQuiesce(now)
+	case SkillPlannerWaitSnapshot:
+		p.tickWaitSnapshot(now, snapshot)
+	case SkillPlannerRequestReset:
+		p.tickRequestReset(now, snapshot)
+	case SkillPlannerWaitResetReceipt:
+		p.tickWaitResetReceipt(now, snapshot)
+	case SkillPlannerWaitResetState:
+		p.tickWaitResetState(now, snapshot)
+	case SkillPlannerPlan:
+		p.tickPlan(now, snapshot)
+	case SkillPlannerSendPoint:
+		p.tickSendPoint(now, snapshot)
+	case SkillPlannerWaitPointState:
+		p.tickWaitPointState(now, snapshot)
+	case SkillPlannerWaitRouteCommit:
+		p.tickWaitRouteCommit(now, state)
+	case SkillPlannerReapplyAura:
+		p.tickReapplyAura(now, snapshot)
+	case SkillPlannerVerifyDigest:
+		p.tickVerifyDigest(now, snapshot)
+	case SkillPlannerResume:
+		p.tickResume(now)
+	case SkillPlannerBookEnsure:
+		p.tickBookEnsure(now)
+	case SkillPlannerFormationEnsure:
+		p.tickFormationEnsure(now)
+	case SkillPlannerFailedSafe:
+		p.tickFailedSafe(now)
+	}
+	return true
+}
+
+// pauseWhileDead treo các hạn chót khi nhân vật chết: spec 03 §3.3 yêu cầu
+// "đang chết thì chờ hồi sinh" — chết lâu không được tính là lỗi thời gian.
+func (p *SkillPlanner) pauseWhileDead(now time.Time) {
+	state := p.character.State()
+	dead := state.HasLife && state.CurrentLife == 0
+	if dead && p.pauseStart.IsZero() {
+		p.pauseStart = now
+		return
+	}
+	if !dead && !p.pauseStart.IsZero() {
+		deadSpan := now.Sub(p.pauseStart)
+		p.pauseStart = time.Time{}
+		if deadSpan > 0 {
+			p.stateEnteredAt = p.stateEnteredAt.Add(deadSpan)
+			p.stepDeadline = p.stepDeadline.Add(deadSpan)
+			p.routeDeadline = p.routeDeadline.Add(deadSpan)
+			p.resetDeadline = p.resetDeadline.Add(deadSpan)
+			p.bookDeadline = p.bookDeadline.Add(deadSpan)
+			p.bookTrainDeadline = p.bookTrainDeadline.Add(deadSpan)
+			p.formationDeadline = p.formationDeadline.Add(deadSpan)
+		}
+	}
+}
+
+// tickTriggered gộp kích hoạt (spec 03 §3.2): nếu cấp/phái/hệ đổi giữa chừng
+// thì chụp lại ảnh mới, kéo dài chạy chứ không chồng hai lần tẩy tủy.
+func (p *SkillPlanner) tickTriggered(now time.Time, state gschar.State) {
+	changed := state.Level != p.level || state.Faction != p.faction || state.Route != p.route
+	if changed && state.HasLevel && state.Faction != 0 && state.Route != 0 {
+		p.level = state.Level
+		p.faction = state.Faction
+		p.route = state.Route
+		p.quest110 = p.quest110Done()
+		p.resetAttempts = 0
+		p.log.Event("SKILL_ALLOC_TRIGGER_REFRESHED", "faction", p.faction, "route", p.route,
+			"level", p.level, "outbound", false)
+	}
+	p.setState(now, SkillPlannerQuiesceCombat)
+}
+
+// tickQuiesce dọn sân trước khi tẩy (spec 03 §3.3): chờ cast bay kết thúc,
+// chờ không còn terminal chưa xử lý.
+func (p *SkillPlanner) tickQuiesce(now time.Time) {
+	if p.quiesce != nil && p.quiesce.SkillPlannerCastSettled() {
+		p.setState(now, SkillPlannerWaitSnapshot)
+		return
+	}
+	if now.Sub(p.stateEnteredAt) > skillPlannerCastTimeout {
+		p.failSafe(now, "ALLOC_QUIESCE_TIMEOUT", "cast_still_flying", false)
+		return
+	}
+	p.log.Debug("SKILL_ALLOC_QUIESCE", "reason", "cast_pending", "outbound", false)
+}
+
+// tickWaitSnapshot chờ một ảnh chụp kỹ năng nhất quán: đầy đủ và ĐỨNG YÊN
+// một khoảng, để các đợt 217 rải rác không làm request reset dựa trên trạng
+// thái nửa chừng.
+func (p *SkillPlanner) tickWaitSnapshot(now time.Time, snapshot gsskill.Snapshot) {
+	if !snapshot.Known || !snapshot.PointsKnown || !p.characterHasIdentity() {
+		p.log.Debug("SKILL_ALLOC_WAIT_SNAPSHOT", "reason", "incomplete", "outbound", false)
+		if now.Sub(p.stateEnteredAt) > skillPlannerSnapshotTimeout {
+			p.failSafe(now, "ALLOC_SNAPSHOT_TIMEOUT", "skills_snapshot_incomplete", false)
+		}
+		return
+	}
+	if now.Sub(p.stateEnteredAt) < skillPlannerSnapshotSettle {
+		return
+	}
+	p.setState(now, SkillPlannerRequestReset)
+}
+
+func (p *SkillPlanner) characterHasIdentity() bool {
+	state := p.character.State()
+	return state.HasCurPlayer && state.HasLevel && state.Faction != 0 && state.Route != 0
+}
+
+// tickRequestReset gửi typed operation RESET_SKILL_POINT qua bridge
+// (spec 03 §3.4). expected_level là hàng rào quan trọng nhất phía server: nó
+// chặn yêu cầu cũ tới muộn xoá sạch điểm ngay giữa trận.
+func (p *SkillPlanner) tickRequestReset(now time.Time, snapshot gsskill.Snapshot) {
+	if p.operations == nil {
+		p.failSafe(now, "ALLOC_RESET_BRIDGE_UNAVAILABLE", "admin_bridge_nil", false)
+		return
+	}
+	if p.resetAttempts >= skillPlannerMaxResetAttempts {
+		p.failSafe(now, "ALLOC_RESET_EXHAUSTED", "reset_attempts_exhausted", false)
+		return
+	}
+	p.resetAttempts++
+	requestID, err := p.operations.RequestResetSkillPoint(p.role, p.level, p.faction, p.route,
+		SkillPlanBuildVersion, p.bridgeGeneration(), now)
+	if err != nil {
+		p.log.Error("SKILL_ALLOC_RESET_REQUEST_FAILED", "error", err.Error(), "outbound", true)
+		p.failSafe(now, "ALLOC_RESET_REQUEST_ERROR", err.Error(), false)
+		return
+	}
+	p.resetRequestID = requestID
+	p.resetDeadline = now.Add(p.receiptWait())
+	p.setState(now, SkillPlannerWaitResetReceipt)
+	p.log.Event("SKILL_ALLOC_RESET_REQUESTED", "request", requestID, "expected_level", p.level,
+		"expected_faction", p.faction, "expected_route", p.route, "generation", p.bridgeGeneration(),
+		"outbound", true)
+}
+
+// bridgeGeneration giữ nguyên cho mọi retry trong một lượt chạy. Cấp nhân vật
+// chiếm phần cao và thời gian millisecond chiếm phần thấp, nên generation vẫn
+// tăng qua restart mà không vượt miền số nguyên chính xác của Lua.
+func (p *SkillPlanner) bridgeGeneration() uint64 {
+	return p.resetGeneration
+}
+
+func (p *SkillPlanner) nextResetGeneration(now time.Time, level byte) uint64 {
+	unixMillis := now.UnixMilli()
+	if unixMillis < 0 {
+		unixMillis = 0
+	}
+	candidate := uint64(level)*skillPlannerGenerationLevelScale +
+		uint64(unixMillis)%skillPlannerGenerationLevelScale
+	if candidate <= p.resetGeneration {
+		candidate = p.resetGeneration + 1
+	}
+	return candidate
+}
+
+// tickWaitResetReceipt chờ biên nhận bridge. Biên nhận KHÔNG phải trạng thái
+// game: applied/already_done mới sang WAIT_RESET_STATE, rejected là chết cứng.
+func (p *SkillPlanner) tickWaitResetReceipt(now time.Time, snapshot gsskill.Snapshot) {
+	status, detail, found := p.operations.OperationStatus(p.resetRequestID)
+	if !found {
+		if p.resetStateConfirmed(snapshot) {
+			p.dangerous = true
+			p.setState(now, SkillPlannerPlan)
+			p.log.Event("SKILL_ALLOC_RESET_RECONCILED", "request", p.resetRequestID,
+				"reason", "authoritative_state_without_receipt", "outbound", false)
+			return
+		}
+		if now.After(p.resetDeadline) {
+			p.retryReset(now, "reset_receipt_timeout")
+		}
+		return
+	}
+	switch status {
+	case "OK":
+		p.dangerous = true
+		p.setState(now, SkillPlannerWaitResetState)
+		p.log.Event("SKILL_ALLOC_RESET_RECEIPT", "status", status, "detail", detail,
+			"outbound", false)
+	default:
+		p.failSafe(now, "ALLOC_RESET_REJECTED", detail, false)
+	}
+}
+
+// retryReset xin tẩy lại cùng generation — biên nhận bridge là idempotent nên
+// xin lại cùng (role, expected_level, build_version, generation) không tẩy lần
+// hai (spec 03 §3.4).
+func (p *SkillPlanner) retryReset(now time.Time, reason string) {
+	p.log.Event("SKILL_ALLOC_RESET_RETRY", "reason", reason, "attempts", p.resetAttempts,
+		"outbound", false)
+	if p.resetAttempts >= skillPlannerMaxResetAttempts {
+		// Không có biên nhận không chứng minh server chưa áp dụng. Sau ít nhất
+		// một request thành công, phải coi bảng kỹ năng là có thể đã bị reset.
+		p.failSafe(now, "ALLOC_RESET_UNCONFIRMED", reason, p.resetRequestID != "")
+		return
+	}
+	p.setState(now, SkillPlannerRequestReset)
+}
+
+// tickWaitResetState — CHỈ gói 217 mới chứng minh đã tẩy (spec 03 §3.5):
+//
+//   - môn phái không đổi;
+//   - 217 sub 6 báo điểm còn lại TUYỆT ĐỐI (cấp − 1);
+//   - mọi kỹ năng của nhánh đã biết đều về cấp 0.
+//
+// Hệ phái không bắt buộc về 0: nếu server giữ hệ phái sau ResetFightSkillPoint
+// thì WAIT_ROUTE_COMMIT vẫn an toàn (đã đúng hệ — đi thẳng). Bắt buộc route=0
+// có thể kẹt vĩnh viễn nếu bản server không xoá hệ phái.
+func (p *SkillPlanner) tickWaitResetState(now time.Time, snapshot gsskill.Snapshot) {
+	if !snapshot.Known || !snapshot.PointsKnown {
+		p.log.Debug("SKILL_ALLOC_WAIT_RESET_STATE", "reason", "snapshot_incomplete", "outbound", false)
+	} else {
+		factionOK, pointsOK, levelsZero := p.resetStateParts(snapshot)
+		if factionOK && pointsOK && levelsZero {
+			p.setState(now, SkillPlannerPlan)
+			p.log.Event("SKILL_ALLOC_RESET_CONFIRMED", "points", snapshot.RemainingPoints,
+				"level", p.level, "outbound", false)
+			return
+		}
+		p.log.Debug("SKILL_ALLOC_WAIT_RESET_STATE", "faction_ok", factionOK, "points_ok", pointsOK,
+			"levels_zero", levelsZero, "points", snapshot.RemainingPoints, "outbound", false)
+	}
+	if now.Sub(p.stateEnteredAt) > 2*p.receiptWait() {
+		p.retryReset(now, "reset_state_unconfirmed")
+	}
+}
+
+// tickPlan chạy SkillSolver trên trạng thái SAU TẨY TỦY (cấp 0, điểm cấp − 1).
+func (p *SkillPlanner) resetStateConfirmed(snapshot gsskill.Snapshot) bool {
+	if !snapshot.Known || !snapshot.PointsKnown {
+		return false
+	}
+	factionOK, pointsOK, levelsZero := p.resetStateParts(snapshot)
+	return factionOK && pointsOK && levelsZero
+}
+
+func (p *SkillPlanner) resetStateParts(snapshot gsskill.Snapshot) (bool, bool, bool) {
+	factionOK := p.character.State().Faction == p.faction
+	pointsOK := snapshot.RemainingPoints == int32(p.level)-1
+	levelsZero := allRouteSkillsZero(snapshot, p.faction, p.route)
+	return factionOK, pointsOK, levelsZero
+}
+
+func (p *SkillPlanner) tickPlan(now time.Time, snapshot gsskill.Snapshot) {
+	data := gsfightplan.Canonical()
+	p.plan = SolveSkillPlan(data, p.faction, p.route, p.level, p.quest110,
+		skillLevels(snapshot), snapshot.RemainingPoints)
+	if p.plan.Blocked == SkillPlanBlockedRouteUnsupported {
+		p.failSafe(now, "ALLOC_PLAN_ROUTE_UNSUPPORTED", p.plan.RouteKey, true)
+		return
+	}
+	p.planStep = 0
+	p.firstPointSent = false
+	p.pointResends = 0
+	if len(p.plan.Steps) == 0 {
+		p.setState(now, SkillPlannerVerifyDigest)
+		return
+	}
+	p.log.Event("SKILL_ALLOC_PLAN", "steps", len(p.plan.Steps), "blocked", p.plan.Blocked,
+		"hash", p.plan.PlanHash, "points", snapshot.RemainingPoints, "outbound", false)
+	p.setState(now, SkillPlannerSendPoint)
+}
+
+// tickSendPoint gửi MỘT gói cộng điểm (spec 03 §3.6). Chỉ một yêu cầu đang
+// bay; nhịp 120 ms mỗi bot + token bucket toàn tiến trình.
+func (p *SkillPlanner) tickSendPoint(now time.Time, snapshot gsskill.Snapshot) {
+	if p.planStep >= len(p.plan.Steps) {
+		if p.firstPointSent {
+			p.setState(now, SkillPlannerReapplyAura)
+			return
+		}
+		// Không có step nào nhưng chưa qua WAIT_ROUTE_COMMIT: đi thẳng.
+		p.setState(now, SkillPlannerWaitRouteCommit)
+		return
+	}
+	step := p.plan.Steps[p.planStep]
+	// Trần 120 ms mỗi bot kiểm TRƯỚC, rồi mới tới token bucket toàn tiến
+	// trình — nhịn sàn không được đốt token tiến trình (spec 03 §3.6).
+	if now.Sub(p.lastPointSentAt) < skillPlannerPointFloor {
+		return
+	}
+	if !p.budget.Allow(now) {
+		return // hết token toàn tiến trình — nhịn, không xếp hàng
+	}
+	currentLevel := int32(0)
+	if level, exists := skillLevel(snapshot, step.SkillID); exists {
+		currentLevel = level
+	}
+	if currentLevel != step.FromLevel {
+		// Trạng thái lệch kế hoạch (ví dụ nối lại phiên cũ): dừng an toàn.
+		p.failSafe(now, "ALLOC_PLAN_STATE_DIVERGED",
+			fmt.Sprintf("skill=%d want_from=%d real=%d", step.SkillID, step.FromLevel, currentLevel), true)
+		return
+	}
+	packet := gsskill.BuildAddSkillPoint(int32(p.route), step.SkillID)
+	if !p.sendPacket(packet, "alloc_point") {
+		return
+	}
+	p.pointsBefore = snapshot.RemainingPoints
+	p.levelBefore = currentLevel
+	p.expectedLevel = currentLevel + 1
+	p.sawLevelEvent = false
+	p.sawPointEvent = false
+	p.stepDeadline = now.Add(skillPlannerPointTimeout)
+	p.lastPointSentAt = now
+	p.setState(now, SkillPlannerWaitPointState)
+	p.log.Event("SKILL_ALLOC_POINT_SENT", "step", p.planStep, "skill", step.SkillID,
+		"slot", step.Slot, "from", step.FromLevel, "to", step.ToLevel,
+		"points_before", p.pointsBefore, "outbound", true)
+}
+
+// tickWaitPointState chờ 217 chứng minh step xong: cấp tăng đúng from→to
+// (sub 0/2) VÀ điểm giảm đúng 1 (sub 6). Hai sự kiện có thể tới khác thứ tự —
+// phải chờ đủ cả hai (spec 03 §3.6).
+func (p *SkillPlanner) tickWaitPointState(now time.Time, snapshot gsskill.Snapshot) {
+	step := p.plan.Steps[p.planStep]
+	if !snapshot.Known {
+		return // đang giữa đợt đồng bộ 217 — chờ
+	}
+	currentLevel, levelKnown := skillLevel(snapshot, step.SkillID)
+	pointsKnown := snapshot.PointsKnown
+	if levelKnown && currentLevel > p.expectedLevel {
+		p.failSafe(now, "ALLOC_STATE_DIVERGED",
+			fmt.Sprintf("skill=%d level=%d want=%d", step.SkillID, currentLevel, p.expectedLevel), true)
+		return
+	}
+	if pointsKnown && snapshot.RemainingPoints < p.pointsBefore-1 {
+		p.failSafe(now, "ALLOC_STATE_DIVERGED",
+			fmt.Sprintf("points=%d want_at_least=%d", snapshot.RemainingPoints, p.pointsBefore-1), true)
+		return
+	}
+	if levelKnown && currentLevel == p.expectedLevel {
+		p.sawLevelEvent = true
+	}
+	if pointsKnown && snapshot.RemainingPoints == p.pointsBefore-1 {
+		p.sawPointEvent = true
+	}
+	if p.sawLevelEvent && p.sawPointEvent {
+		p.pointResends = 0
+		if !p.firstPointSent {
+			p.setState(now, SkillPlannerWaitRouteCommit)
+			p.routeDeadline = now.Add(skillPlannerRouteTimeout)
+			return
+		}
+		p.planStep++
+		p.setState(now, SkillPlannerSendPoint)
+		return
+	}
+	if now.After(p.stepDeadline) {
+		if p.sawLevelEvent || p.sawPointEvent {
+			p.failSafe(now, "ALLOC_POINT_PARTIAL_CONFIRMATION",
+				fmt.Sprintf("skill=%d level_seen=%t points_seen=%t level=%d points=%d",
+					step.SkillID, p.sawLevelEvent, p.sawPointEvent, currentLevel,
+					snapshot.RemainingPoints), true)
+			return
+		}
+		if p.pointResends >= skillPlannerMaxPointResends {
+			p.failSafe(now, "ALLOC_POINT_UNCONFIRMED",
+				fmt.Sprintf("skill=%d level=%d points=%d", step.SkillID, currentLevel,
+					snapshot.RemainingPoints), true)
+			return
+		}
+		p.pointResends++
+		p.log.Event("SKILL_ALLOC_POINT_RESEND", "step", p.planStep, "skill", step.SkillID,
+			"resend", p.pointResends, "outbound", true)
+		p.setState(now, SkillPlannerSendPoint)
+	}
+}
+
+// tickWaitRouteCommit — bước duy nhất không có đường lùi (spec 03 §3.7):
+// điểm đầu tiên sau tẩy tủy chốt lại hệ phái (knpcskill.cpp:1261). Chờ 124
+// xác nhận Route đúng; nếu hệ phái vốn không bị tẩy thì route đã đúng — đi
+// thẳng.
+func (p *SkillPlanner) tickWaitRouteCommit(now time.Time, state gschar.State) {
+	if state.Route == p.route {
+		p.firstPointSent = true
+		p.planStep++
+		p.setState(now, SkillPlannerSendPoint)
+		p.log.Event("SKILL_ALLOC_ROUTE_COMMITTED", "route", p.route, "outbound", false)
+		return
+	}
+	if now.After(p.routeDeadline) {
+		p.failSafe(now, "ALLOC_ROUTE_UNCONFIRMED",
+			fmt.Sprintf("route=%d want=%d", state.Route, p.route), true)
+		return
+	}
+	p.log.Debug("SKILL_ALLOC_WAIT_ROUTE", "route", state.Route, "want", p.route, "outbound", false)
+}
+
+// tickReapplyAura hands aura ownership back to the Phase 6 aura task without
+// sending a duplicate from the standalone planner.
+func (p *SkillPlanner) tickReapplyAura(now time.Time, _ gsskill.Snapshot) {
+	aura := auraForRoute(p.faction, p.route)
+	p.auraSkillID = aura
+	p.setState(now, SkillPlannerVerifyDigest)
+	p.log.Event("SKILL_ALLOC_AURA_DEFERRED", "skill", aura,
+		"owner", TaskIDFutureAuraSelect, "outbound", false)
+}
+
+// tickVerifyDigest so cấp THẬT của mọi kỹ năng trong nhánh với desired
+// (spec 03 §3.8). Khớp → RESUME; lệch → FAILED_SAFE, giữ combat tắt.
+func (p *SkillPlanner) tickVerifyDigest(now time.Time, snapshot gsskill.Snapshot) {
+	if !snapshot.Known {
+		return
+	}
+	for _, skillID := range routeSkillIDs(nil, fmt.Sprintf("%d:%d", p.faction, p.route)) {
+		level, known := skillLevel(snapshot, skillID)
+		if !known {
+			level = 0
+		}
+		desired := p.plan.Desired[skillID]
+		if level != desired {
+			p.failSafe(now, "ALLOC_STATE_DIVERGED",
+				fmt.Sprintf("verify skill=%d level=%d want=%d", skillID, level, desired), true)
+			return
+		}
+	}
+	if p.quiesce != nil {
+		p.quiesce.SkillPlannerInvalidateAura()
+	}
+	p.setState(now, SkillPlannerResume)
+	p.log.Event("SKILL_ALLOC_DIGEST_OK", "hash", p.plan.PlanHash, "steps", len(p.plan.Steps),
+		"blocked", p.plan.Blocked, "outbound", false)
+}
+
+// tickResume chốt digest rồi sang mật tịch / trận pháp nếu bật (spec 09 §7).
+func (p *SkillPlanner) tickResume(now time.Time) {
+	// The skill digest is complete. Optional book/formation work may now abort
+	// safely if the character leaves town so combat can resume outdoors.
+	p.releaseAllocationAdmission(now)
+	p.dangerous = false
+	p.resetRequestID = ""
+	p.failedLevel = 0
+	p.nextEvalAt = time.Time{}
+	p.changeKey = ""
+	p.quest110 = p.quest110Done()
+	p.bookLevel = 0
+	p.bookFailedLevel = 0
+	p.formationLevel = 0
+	p.formationFailedLevel = 0
+	if p.config.CombatBook {
+		p.enterBookEnsure(now)
+		return
+	}
+	if p.config.CombatFormation {
+		p.enterFormationEnsure(now)
+		return
+	}
+	p.finishCycle(now)
+}
+
+func (p *SkillPlanner) finishCycle(now time.Time) {
+	p.log.Event("SKILL_ALLOC_DONE", "faction", p.faction, "route", p.route, "level", p.level,
+		"outbound", false)
+	p.dangerous = false
+	p.resetRequestID = ""
+	p.releaseAllocationAdmission(now)
+	p.setState(now, SkillPlannerIDLE)
+}
+
+// ---------------------------------------------------------------------------
+// Mật tịch — BOOK_ENSURE (spec 03 §5)
+// ---------------------------------------------------------------------------
+
+// enterBookEnsure vào trạng thái đảm bảo mật tịch: cấp đúng quyển theo
+// (môn phái − 1) × 2 + hệ phái, mua qua bridge SKILLBOOK_PURCHASE nếu chưa
+// có, đeo qua c2s_playeruseitem. Book/Formation đổi túi đồ nên giữ khoá
+// ItemOperationArbiter (spec 09 §7, spec 03 §8.3).
+func (p *SkillPlanner) enterBookEnsure(now time.Time) {
+	state := p.character.State()
+	tier := manualTierForLevel(state.Level)
+	if tier == 0 {
+		p.enterFormationEnsure(now)
+		return
+	}
+	p.setState(now, SkillPlannerBookEnsure)
+	p.bookStage = bookStageNone
+	p.bookWanted = gsitem.Template{Genre: 1, Detail: 14,
+		Particular: uint16((int(state.Faction)-1)*2 + int(state.Route)), Level: tier}
+	p.bookRetries = 0
+	p.bookTrainRequestID = ""
+	p.bookTrainBaseline = 0
+	p.bookTrainRetries = 0
+	p.bookTrainDeadline = time.Time{}
+	p.bookTrained = false
+	p.itemSwitchSeen = false
+	p.bookDeadline = now.Add(skillPlannerBagTimeout)
+	p.acquireArbiter(now)
+}
+
+// manualTierForLevel — ba mốc ReqProp1 = 5/<cấp> trong book.txt (spec 03 §5.1).
+func manualTierForLevel(level byte) uint8 {
+	switch {
+	case level >= 100:
+		return 3
+	case level >= 70:
+		return 2
+	case level >= 20:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (p *SkillPlanner) tickBookEnsure(now time.Time) {
+	// Khoá túi đồ đang bị workflow khác giữ: nhường, chờ tới hạn chót rồi mới
+	// tính là blocked — không cướp khoá giữa chừng (spec 09 §7).
+	if !p.arbiterOwned() {
+		if !p.acquireArbiter(now) && now.After(p.bookDeadline) {
+			p.finishBook(now, false, "arbiter_busy")
+		}
+		return
+	}
+	_, _, hasEquipped, hasBag := p.findItem(p.bookWanted)
+	if hasEquipped {
+		p.tickBookTrain(now)
+		return
+	}
+	switch p.bookStage {
+	case bookStageNone:
+		if hasBag {
+			p.bookStage = bookStageUseItem
+			p.bookDeadline = now.Add(skillPlannerItemTimeout)
+			p.tickBookEnsure(now)
+			return
+		}
+		if p.bookRetries >= 2 {
+			p.finishBook(now, false, "book_purchase_exhausted")
+			return
+		}
+		if p.operations == nil {
+			p.finishBook(now, false, "book_bridge_unavailable")
+			return
+		}
+		if p.limiter != nil && !p.limiter.Allow(now) {
+			return
+		}
+		p.bookRetries++
+		requestID, err := p.operations.RequestSkillBookPurchase(p.role, p.faction, p.route, p.level, now)
+		if err != nil {
+			p.finishBook(now, false, "book_purchase_request_error:"+err.Error())
+			return
+		}
+		p.bookRequestID = requestID
+		p.bookStage = bookStageWaitPurchase
+		p.bookDeadline = now.Add(p.receiptWait())
+		p.log.Event("SKILL_BOOK_PURCHASE_REQUESTED", "request", requestID,
+			"wanted", bookTemplateString(p.bookWanted), "outbound", true)
+	case bookStageWaitPurchase:
+		status, detail, found := p.operations.OperationStatus(p.bookRequestID)
+		if !found {
+			if now.After(p.bookDeadline) {
+				p.finishBook(now, false, "book_purchase_receipt_timeout")
+			}
+			return
+		}
+		switch status {
+		case "OK":
+			p.bookStage = bookStageWaitBag
+			p.bookDeadline = now.Add(skillPlannerBagTimeout)
+		default:
+			p.finishBook(now, false, "book_purchase_rejected:"+detail)
+		}
+	case bookStageWaitBag:
+		_, _, _, hasBag := p.findItem(p.bookWanted)
+		if hasBag {
+			p.bookStage = bookStageUseItem
+			p.bookDeadline = now.Add(skillPlannerItemTimeout)
+			return
+		}
+		if now.After(p.bookDeadline) {
+			p.finishBook(now, false, "book_not_in_bag_timeout")
+		}
+	case bookStageUseItem:
+		_, bag, _, hasBag := p.findItem(p.bookWanted)
+		if !hasBag {
+			p.finishBook(now, false, "book_missing_before_use")
+			return
+		}
+		p.itemSwitchSeen = false
+		if p.limiter != nil && !p.limiter.Allow(now) {
+			return
+		}
+		if !p.sendPacket(gsitem.BuildUseItem(bag.Room, bag.X, bag.Y), "book_use") {
+			return
+		}
+		p.bookStage = bookStageWaitEquip
+		p.bookDeadline = now.Add(skillPlannerItemTimeout)
+		p.log.Event("SKILL_BOOK_USE_SENT", "room", bag.Room, "x", bag.X, "y", bag.Y, "outbound", true)
+	case bookStageWaitEquip:
+		_, _, hasEquipped, _ := p.findItem(p.bookWanted)
+		if hasEquipped {
+			p.tickBookTrain(now)
+			return
+		}
+		if now.After(p.bookDeadline) {
+			p.finishBook(now, false, "book_equip_timeout")
+		}
+	}
+}
+
+// tickBookTrain — "Tu Luyện Nhanh Mật Tịch" (spec 03 §5.3, §5.6): kỹ năng mật
+// tịch chỉ lên bằng kinh nghiệm, không nhận điểm kỹ năng. Hàng rào: mốc nạp
+// thẻ (3028, 1) ≥ 5000. Nhánh task chưa đủ → ghi BOOK_TRAIN_BLOCKED và giữ
+// kỹ năng ở cấp 1, bot vẫn đánh bình thường.
+func (p *SkillPlanner) tickBookTrain(now time.Time) {
+	if p.bookTrained {
+		p.finishBook(now, true, "done")
+		return
+	}
+	recharge, known := p.rechargeTaskValue()
+	if !known {
+		p.log.Event("SKILL_BOOK_TRAIN_DEFERRED", "reason", "recharge_task_unknown", "outbound", false)
+		p.bookTrained = true
+		p.finishBook(now, true, "train_deferred")
+		return
+	}
+	if recharge < 5000 {
+		p.log.Event("SKILL_BOOK_TRAIN_BLOCKED", "task3028", recharge, "outbound", false)
+		p.bookTrained = true
+		p.finishBook(now, true, "train_blocked")
+		return
+	}
+	if p.operations == nil {
+		p.log.Event("SKILL_BOOK_TRAIN_DEFERRED", "reason", "bridge_unavailable", "outbound", false)
+		p.bookTrained = true
+		p.finishBook(now, true, "train_deferred")
+		return
+	}
+
+	// Keep one server request in flight. The operation is capped at 1000
+	// AddBookKarma calls, and a single bounded retry covers a lost receipt
+	// without turning a reconnect into an unbounded training loop.
+	switch p.bookStage {
+	case bookStageWaitTrainReceipt:
+		status, detail, found := p.operations.OperationStatus(p.bookTrainRequestID)
+		if !found {
+			if now.After(p.bookTrainDeadline) {
+				if p.bookTrainRetries >= 1 {
+					p.finishBook(now, false, "book_train_receipt_timeout")
+					return
+				}
+				p.bookTrainRetries++
+				p.bookStage = bookStageNone
+			}
+			return
+		}
+		if status != "OK" {
+			p.log.Event("SKILL_BOOK_TRAIN_REJECTED", "detail", detail, "outbound", false)
+			p.bookTrained = true
+			p.finishBook(now, true, "train_rejected:"+detail)
+			return
+		}
+		p.bookStage = bookStageWaitTrainState
+		p.bookTrainDeadline = now.Add(skillPlannerItemTimeout)
+		return
+	case bookStageWaitTrainState:
+		snapshot := p.skills.Snapshot()
+		if snapshot.ObservationRevision > p.bookTrainBaseline || now.After(p.bookTrainDeadline) {
+			p.log.Event("SKILL_BOOK_TRAIN_OK", "request", p.bookTrainRequestID,
+				"observation_revision", snapshot.ObservationRevision, "outbound", false)
+			p.bookTrained = true
+			p.finishBook(now, true, "train_done")
+		}
+		return
+	}
+
+	if p.limiter != nil && !p.limiter.Allow(now) {
+		return
+	}
+	p.bookTrainBaseline = p.skills.Snapshot().ObservationRevision
+	requestID, err := p.operations.RequestSkillBookTrain(p.role, now)
+	if err != nil {
+		p.finishBook(now, false, "book_train_request_error:"+err.Error())
+		return
+	}
+	p.bookTrainRequestID = requestID
+	p.bookStage = bookStageWaitTrainReceipt
+	p.bookTrainDeadline = now.Add(skillPlannerBookTrainTimeout)
+	p.log.Event("SKILL_BOOK_TRAIN_REQUESTED", "request", requestID,
+		"task3028", recharge, "baseline_revision", p.bookTrainBaseline, "outbound", true)
+}
+
+// finishBook kết thúc trạng thái mật tịch: done (đeo đủ, luyện xong/hoãn) hay
+// blocked (mua/đeo không xong) — cả hai đều KHÔNG chặn bot chơi tiếp.
+func (p *SkillPlanner) finishBook(now time.Time, done bool, reason string) {
+	p.releaseArbiter()
+	p.log.Event("SKILL_BOOK_FINISH", "done", done, "reason", reason, "outbound", false)
+	if done {
+		p.bookLevel = p.level
+	} else {
+		p.bookFailedLevel = p.level
+	}
+	if p.config.CombatFormation {
+		p.enterFormationEnsure(now)
+		return
+	}
+	p.finishCycle(now)
+}
+
+// ---------------------------------------------------------------------------
+// Trận pháp — FORMATION_ENSURE (spec 03 §8)
+// ---------------------------------------------------------------------------
+
+// enterFormationEnsure vào trạng thái đảm bảo trận pháp cấp 70:
+// 1/15/7/1 (Bát Quái Trận-Càn) mặc ở ô trận pháp.
+//
+// Vật phẩm trận pháp cuối 1/15/7/1 được XIN thẳng qua kênh item grant như
+// Càn Khôn Phù (grants.tsv → bot_item_grant.lua), không mua hộp trung gian và
+// không chạy hộp thoại NPC.
+func (p *SkillPlanner) enterFormationEnsure(now time.Time) {
+	if !p.config.CombatFormation {
+		p.finishCycle(now)
+		return
+	}
+	p.setState(now, SkillPlannerFormationEnsure)
+	p.formationStage = formationStageNone
+	p.formationRetries = 0
+	p.itemSwitchSeen = false
+	p.formationDeadline = now.Add(skillPlannerBagTimeout)
+	p.acquireArbiter(now)
+}
+
+func (p *SkillPlanner) tickFormationEnsure(now time.Time) {
+	state := p.character.State()
+	if state.Level < 70 {
+		p.finishFormation(now, true, "below_level")
+		return
+	}
+	if !p.arbiterOwned() {
+		if !p.acquireArbiter(now) && now.After(p.formationDeadline) {
+			p.finishFormation(now, false, "arbiter_busy")
+		}
+		return
+	}
+	_, _, hasEquipped, _ := p.findItem(formationTemplate)
+	if hasEquipped {
+		p.finishFormation(now, true, "already_equipped")
+		return
+	}
+	switch p.formationStage {
+	case formationStageNone:
+		_, item, _, hasItem := p.findItem(formationTemplate)
+		if hasItem {
+			p.formationStage = formationStageEquip
+			p.formationDeadline = now.Add(skillPlannerItemTimeout)
+			p.log.Event("SKILL_FORMATION_FOUND", "room", item.Room, "x", item.X, "y", item.Y, "outbound", false)
+			return
+		}
+		if p.granter == nil {
+			p.log.Event("SKILL_FORMATION_DEFERRED", "reason", "grant_channel_unavailable", "outbound", false)
+			p.finishFormation(now, true, "formation_acquire_deferred")
+			return
+		}
+		if p.formationRetries >= 2 {
+			p.finishFormation(now, false, "formation_grant_exhausted")
+			return
+		}
+		// Nhịp xin phải giãn cách (server quét file theo chu kỳ, có cooldown
+		// cấp theo nhân vật): không spam file yêu cầu trong một lượt chờ.
+		if !p.formationGrantAt.IsZero() && now.Sub(p.formationGrantAt) < 30*time.Second {
+			return
+		}
+		if p.limiter != nil && !p.limiter.Allow(now) {
+			return
+		}
+		requestID, err := p.granter.RequestItem(p.role, grantQueueTemplate(formationTemplate), 1, now)
+		if err != nil {
+			p.finishFormation(now, false, "formation_grant_request_error:"+err.Error())
+			return
+		}
+		p.formationRetries++
+		p.formationRequest = requestID
+		p.formationGrantAt = now
+		p.formationStage = formationStageWaitGrant
+		p.formationDeadline = now.Add(75 * time.Second)
+		p.log.Event("SKILL_FORMATION_GRANT_REQUESTED", "request", requestID, "outbound", true)
+	case formationStageWaitGrant:
+		// grantqueue dùng cooldown chung 60 giây theo nhân vật; chờ đủ một
+		// chu kỳ cooldown cộng nhịp quét server trước khi kết luận thất bại.
+		_, _, _, hasItem := p.findItem(formationTemplate)
+		if hasItem {
+			p.formationStage = formationStageEquip
+			p.formationDeadline = now.Add(skillPlannerItemTimeout)
+			p.log.Event("SKILL_FORMATION_GRANTED", "request", p.formationRequest, "outbound", false)
+			return
+		}
+		if now.After(p.formationDeadline) {
+			if p.formationRetries < 2 {
+				p.log.Event("SKILL_FORMATION_GRANT_RETRY", "request", p.formationRequest,
+					"attempts", p.formationRetries, "outbound", false)
+				p.formationStage = formationStageNone
+				return
+			}
+			p.finishFormation(now, false, "formation_grant_timeout")
+		}
+	case formationStageEquip:
+		_, item, _, hasItem := p.findItem(formationTemplate)
+		if !hasItem {
+			p.finishFormation(now, false, "formation_missing_before_equip")
+			return
+		}
+		p.itemSwitchSeen = false
+		if p.limiter != nil && !p.limiter.Allow(now) {
+			return
+		}
+		if !p.sendPacket(gsitem.BuildEquip(item.Room, item.X, item.Y, gsitem.SlotZhen), "formation_equip") {
+			return
+		}
+		p.formationStage = formationStageWaitEquip
+		p.formationDeadline = now.Add(skillPlannerItemTimeout)
+		p.log.Event("SKILL_FORMATION_EQUIP_SENT", "outbound", true)
+	case formationStageWaitEquip:
+		_, _, hasEquipped, _ := p.findItem(formationTemplate)
+		if hasEquipped {
+			p.finishFormation(now, true, "equipped")
+			return
+		}
+		if now.After(p.formationDeadline) {
+			p.finishFormation(now, false, "formation_equip_timeout")
+		}
+	}
+}
+
+func (p *SkillPlanner) finishFormation(now time.Time, done bool, reason string) {
+	p.releaseArbiter()
+	p.log.Event("SKILL_FORMATION_FINISH", "done", done, "reason", reason, "outbound", false)
+	if done {
+		p.formationLevel = p.level
+	} else {
+		p.formationFailedLevel = p.level
+	}
+	p.finishCycle(now)
+}
+
+// ---------------------------------------------------------------------------
+// FAILED_SAFE
+// ---------------------------------------------------------------------------
+
+func (p *SkillPlanner) failSafe(now time.Time, code, detail string, dangerous bool) {
+	p.dangerous = p.dangerous || dangerous
+	p.failureCode = code
+	p.log.Error("SKILL_ALLOC_FAILED_SAFE", "code", code, "detail", detail,
+		"state", p.state, "dangerous", p.dangerous, "outbound", false)
+	p.releaseAllocationAdmission(now)
+	p.setState(now, SkillPlannerFailedSafe)
+}
+
+func (p *SkillPlanner) tickFailedSafe(now time.Time) {
+	if p.dangerous {
+		// Đã tẩy mà chưa phân bổ xong: đứng yên, ghi log định kỳ. Không có
+		// đường lùi tự động — vận hành xem log SKILL_ALLOC_FAILED_SAFE.
+		if now.Sub(p.lastFormationLog) > time.Minute {
+			p.lastFormationLog = now
+			p.log.Event("SKILL_ALLOC_STILL_SAFE", "code", p.failureCode, "outbound", false)
+		}
+		return
+	}
+	// Chưa tẩy: về IDLE, chờ backoff rồi đánh giá lại. Không quậy bridge.
+	p.failedLevel = p.level
+	p.nextEvalAt = now.Add(skillPlannerSafeBackoff)
+	p.setState(now, SkillPlannerIDLE)
+}
+
+// abortRun bỏ cuộc chạy đang dở (đứt phiên, hỏng tracker).
+func (p *SkillPlanner) abortRun(now time.Time, reason string) {
+	p.releaseArbiter()
+	p.releaseAllocationAdmission(now)
+	p.log.Event("SKILL_ALLOC_ABORTED", "reason", reason, "state", p.state, "outbound", false)
+	p.resetRequestID = ""
+	p.setState(now, SkillPlannerIDLE)
+}
+
+// Close releases process-wide admission even if the session disappears before
+// its next Tick. Release is idempotent, so callers do not need to inspect the
+// planner state.
+func (p *SkillPlanner) Close(now time.Time) {
+	if p == nil {
+		return
+	}
+	p.releaseArbiter()
+	p.releaseAllocationAdmission(now)
+}
+
+// ---------------------------------------------------------------------------
+// Tiện ích
+// ---------------------------------------------------------------------------
+
+func (p *SkillPlanner) setState(now time.Time, state SkillPlannerState) {
+	p.state = state
+	p.stateEnteredAt = now
+}
+
+func (p *SkillPlanner) releaseAllocationAdmission(now time.Time) {
+	if p.allocationToken == 0 {
+		return
+	}
+	p.allocationAdmission.Release(p.allocationToken, now)
+	p.allocationToken = 0
+	p.allocationQueued = false
+	p.allocationHeld = false
+	p.allocationQueuedAt = time.Time{}
+	p.allocationSpent = 0
+}
+
+func skillAllocationSpent(level byte, remaining int32) int32 {
+	available := int32(level) - 1
+	if available < 0 {
+		available = 0
+	}
+	spent := available - remaining
+	if spent < 0 {
+		return 0
+	}
+	if spent > available {
+		return available
+	}
+	return spent
+}
+
+func (p *SkillPlanner) receiptWait() time.Duration {
+	if p.config.AdminRequestWait > 0 {
+		return p.config.AdminRequestWait
+	}
+	return 30 * time.Second
+}
+
+// skillPlannerArbiterOwner là chủ khoá ItemOperationArbiter của planner
+// (spec 09 §7: Book/Formation đổi túi đồ nên giữ khoá).
+const skillPlannerArbiterOwner = "skill_planner"
+
+func (p *SkillPlanner) acquireArbiter(now time.Time) bool {
+	if p.arbiter() == nil {
+		return true // không có arbiter — không cần khoá
+	}
+	return p.arbiter().Acquire(skillPlannerArbiterOwner, now)
+}
+
+// arbiterOwned — true khi khoá đang thuộc planner (hay không tồn tại).
+func (p *SkillPlanner) arbiterOwned() bool {
+	if p.arbiter() == nil {
+		return true
+	}
+	return p.arbiter().Busy() && p.arbiter().OwnedBy(skillPlannerArbiterOwner)
+}
+
+func (p *SkillPlanner) releaseArbiter() {
+	if p.arbiter() != nil {
+		p.arbiter().Release(skillPlannerArbiterOwner)
+	}
+}
+
+// arbiter — Bot gắn ItemOperationArbiter cho planner qua setter để tránh vòng
+// khởi tạo (planner được dựng trong newBot cùng lúc với arbiter).
+func (p *SkillPlanner) arbiter() *ItemOperationArbiter {
+	return p.itemArbiter
+}
+
+// SetItemArbiter gắn khoá ItemOperationArbiter (spec 09 §7).
+func (p *SkillPlanner) SetItemArbiter(arbiter *ItemOperationArbiter) {
+	p.itemArbiter = arbiter
+}
+
+// sendPacket gửi một gói và xử lý lỗi vận chuyển: throttle thì nhịn (nhịp
+// sau thử lại), lỗi khác thì chờ nhịp sau — gói có thể đã ra socket, không
+// được gửi chồng.
+func (p *SkillPlanner) sendPacket(packet []byte, operation string) bool {
+	if p.send == nil {
+		return false
+	}
+	if err := p.send.Send(packet); err != nil {
+		if !SendThrottled(err) {
+			p.log.Error("SKILL_ALLOC_SEND_ERROR", "operation", operation, "error", err.Error(),
+				"outbound", true)
+		}
+		return false
+	}
+	return true
+}
+
+// findItem tìm vật phẩm theo template: trả về bản đang đeo (phòng trang bị)
+// và bản trong túi (nếu có).
+func (p *SkillPlanner) findItem(template gsitem.Template) (equipped, bag gsitem.Item, hasEquipped, hasBag bool) {
+	if p.inventory == nil {
+		return gsitem.Item{}, gsitem.Item{}, false, false
+	}
+	for _, item := range p.inventory.Snapshot() {
+		if item.Template != template {
+			continue
+		}
+		if item.Room == gsitem.RoomEquip && !hasEquipped {
+			equipped, hasEquipped = item, true
+		}
+		if isBagRoom(item.Room) && !hasBag {
+			bag, hasBag = item, true
+		}
+	}
+	return
+}
+
+// countItem đếm tổng số lượng theo template trong túi.
+func (p *SkillPlanner) countItem(template gsitem.Template) int {
+	if p.inventory == nil {
+		return 0
+	}
+	total := 0
+	for _, item := range p.inventory.Snapshot() {
+		if item.Template == template && isBagRoom(item.Room) {
+			count := int(item.Count)
+			if count < 1 {
+				count = 1
+			}
+			total += count
+		}
+	}
+	return total
+}
+
+func isBagRoom(room uint8) bool {
+	switch room {
+	case gsitem.RoomMainBag, gsitem.RoomExtBagBar, gsitem.RoomExtBag1, gsitem.RoomExtBag2, gsitem.RoomExtBag3:
+		return true
+	default:
+		return false
+	}
+}
+
+// skillLevels trích cấp thật của mọi kỹ năng đã biết từ ảnh chụp 217.
+func skillLevels(snapshot gsskill.Snapshot) map[int32]int32 {
+	levels := make(map[int32]int32, len(snapshot.Skills))
+	for _, skill := range snapshot.Skills {
+		if skill.HasLevel {
+			levels[skill.SkillID] = skill.Level
+		}
+	}
+	return levels
+}
+
+// skillLevel trả về cấp của một kỹ năng từ ảnh chụp 217.
+func skillLevel(snapshot gsskill.Snapshot, skillID int32) (int32, bool) {
+	for _, skill := range snapshot.Skills {
+		if skill.SkillID == skillID && skill.HasLevel {
+			return skill.Level, true
+		}
+	}
+	return 0, false
+}
+
+// allRouteSkillsZero kiểm "mọi kỹ năng của nhánh đã biết đều cấp 0" — điều
+// kiện thứ ba của WAIT_RESET_STATE (spec 03 §3.5).
+func allRouteSkillsZero(snapshot gsskill.Snapshot, faction, route uint8) bool {
+	for _, skillID := range routeSkillIDs(nil, fmt.Sprintf("%d:%d", faction, route)) {
+		if level, known := skillLevel(snapshot, skillID); known && level != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// overAllocated true khi một kỹ năng của nhánh đang CAO HƠN mục tiêu — dấu
+// hiệu build_version đổi chính sách (hạ target). Phải tẩy lại, không được
+// bỏ qua (spec 03 §3.8: lệch → ALLOC_STATE_DIVERGED).
+func overAllocated(plan SkillPlan, snapshot gsskill.Snapshot) bool {
+	for _, skillID := range routeSkillIDs(nil, plan.RouteKey) {
+		level, _ := skillLevel(snapshot, skillID)
+		if level > plan.Desired[skillID] {
+			return true
+		}
+	}
+	return false
+}
+
+// auraForRoute trả về vòng sáng bắt buộc của nhánh (spec 03 §6), 0 nếu nhánh
+// không có vòng sáng.
+func auraForRoute(faction, route uint8) int32 {
+	data := gsfightplan.Canonical()
+	routeKey := fmt.Sprintf("%d:%d", faction, route)
+	for _, buff := range data.Buffs {
+		if buff.RouteKey == routeKey && buff.Kind == gsfightplan.BuffAura {
+			return buff.SkillID
+		}
+	}
+	return 0
+}
+
+// bookTemplateString để ghi log dạng 1/14/<chỉ số>/<bậc>.
+func bookTemplateString(template gsitem.Template) string {
+	return fmt.Sprintf("1/%d/%d/%d", template.Detail, template.Particular, template.Level)
+}
+
+// grantQueueTemplate chuyển một Template gsitem sang dạng grantqueue để xin
+// vật phẩm qua kênh grants.tsv → bot_item_grant.lua (cùng đường Càn Khôn Phù).
+func grantQueueTemplate(template gsitem.Template) grantqueue.Template {
+	return grantqueue.Template{
+		Genre:      int(template.Genre),
+		Detail:     int(template.Detail),
+		Particular: int(template.Particular),
+		Level:      int(template.Level),
+	}
+}

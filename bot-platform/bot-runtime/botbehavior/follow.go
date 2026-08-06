@@ -114,6 +114,14 @@ type Follower struct {
 	lastGrant      time.Time
 	grantRequestID string
 
+	// combatActive là trạng thái đội đang chiến đấu do Observe cập nhật mỗi
+	// nhịp (spec 09 §3.7): khi đội trưởng đang đánh nhau, vòng bám nới ra bằng
+	// tầm đánh an toàn để bot dừng ở rìa vòng chiến thay vì ép sát chồng lên
+	// đội trưởng.
+	combatActive  bool
+	combatRadius  uint32
+	lastObserveAt time.Time
+
 	// Bộ đếm phục vụ log định kỳ.
 	teleports    int
 	teleportFail int
@@ -157,6 +165,59 @@ func formationLateral(config Config, random *rand.Rand) float64 {
 	// Vị trí 1..6 trải đều lên đoạn [-FollowSpacing, +FollowSpacing].
 	ratio := float64(config.TeamPosition-1)/float64(teamSize-1)*2 - 1
 	return ratio * config.FollowSpacing
+}
+
+// phase6FollowerCombatActive báo cho Follower biết đội đang giao tranh: đội
+// trưởng vừa thi triển chiêu (gói 93/133 trong thời hạn TTL) hoặc rotation
+// đang giữ một mục tiêu. Bán kính nới vòng bám bằng tầm đánh an toàn.
+func (b *Bot) phase6FollowerCombatActive(now time.Time) bool {
+	if b == nil {
+		return false
+	}
+	if !b.phase6LeaderHitAt.IsZero() && now.Sub(b.phase6LeaderHitAt) <= phase6LeaderTargetTTL {
+		return true
+	}
+	return b.phase6RotationHoldNpcID != 0
+}
+
+// Observe cập nhật ngữ cảnh chiến đấu cho quyết định bám theo (spec 09
+// §3.7). combatActive true nghĩa là đội đang giao tranh: follower nới vòng
+// bám ra combatRadius thay vì ép bot chồng lên đội trưởng đang đứng đánh.
+// combatRadius nhỏ hơn khoảng cách đội hình mặc định thì không có tác dụng.
+func (f *Follower) Observe(now time.Time, combatActive bool, combatRadius uint32) {
+	if f == nil {
+		return
+	}
+	changed := f.combatActive != combatActive || f.combatRadius != combatRadius
+	if changed {
+		f.combatActive = combatActive
+		f.combatRadius = combatRadius
+	}
+	f.lastObserveAt = now
+	// Keep leader memory fresh even when Combat owns the movement lease and
+	// the Follow task is not selected by the scheduler.
+	if f.team != nil && f.world != nil && f.team.InTeam() && f.team.LeaderID() != 0 {
+		if leader, visible := f.world.EntityByPlayerID(f.team.LeaderID()); visible {
+			f.lastLeaderPos = mapdata.Point{X: leader.Position.X, Y: leader.Position.Y}
+			f.hasLeaderPos = true
+			f.lastLeaderSeen = now
+			f.blindSince = time.Time{}
+		} else {
+			if f.hasLeaderPos && now.Sub(f.lastLeaderSeen) > f.config.LeaderMemory &&
+				f.blindSince.IsZero() {
+				f.blindSince = now
+			}
+			// Combat may own movement for a long interval, so the Follow task
+			// cannot refresh a stale team MapID itself. Queue the same throttled
+			// SELF_INFO refresh used by Tick once leader memory has expired.
+			if !f.hasLeaderPos || now.Sub(f.lastLeaderSeen) > f.config.LeaderMemory {
+				f.refreshTeamInfo(now, "leader_memory_expired")
+			}
+		}
+	}
+	if changed && combatActive {
+		f.log.Debug("FOLLOW_COMBAT_OBSERVED", "radius", combatRadius)
+	}
 }
 
 // Tick chạy một nhịp quyết định của việc bám theo đội trưởng.
@@ -329,6 +390,13 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 	nearSlack := max(24.0, f.config.ArriveRadius)
 	nearRadius := formationRadius + nearSlack
 	resumeRadius := nearRadius + nearSlack
+	if f.combatActive && f.combatRadius > uint32(nearRadius) {
+		// Đội đang chiến đấu: dừng ở rìa vòng chiến (tầm đánh an toàn) thay vì
+		// chạy sát vào đội trưởng. Vòng bám nới ra nhưng vẫn giữ hysteresis để
+		// không lên xuống ngựa liên tục khi đội trưởng nhích trong trận.
+		nearRadius = float64(f.combatRadius)
+		resumeRadius = nearRadius + nearSlack
+	}
 	inNearRange := gap <= nearRadius || (f.leaderNear && gap <= resumeRadius)
 	if inNearRange {
 		f.leaderNear = true

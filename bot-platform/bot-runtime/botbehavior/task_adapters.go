@@ -55,6 +55,10 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 	}
 	switch id {
 	case TaskIDRefreshNPCSnapshot:
+		if context.Now.Before(b.npcSnapshotBudgetNextAt) {
+			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "npc_snapshot_budget",
+				BlockReason: "governor_snapshot_budget_exhausted", NextEligibleAt: b.npcSnapshotBudgetNextAt}
+		}
 		_, next, ready, pending := b.nextNPCSnapshotRequest(context.Now)
 		if ready {
 			return taskReady("npc_full_snapshot_required")
@@ -218,6 +222,11 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		return taskNotApplicable("no_equipment_upgrade")
 	case TaskIDTransferEnhancement:
+		if context.State.Status == TaskStatusWaitingReceipt &&
+			context.State.PendingOperation == "forge_station" {
+			return taskWaitingReceiptWithLeases(context, "forge_station",
+				context.State.RequiredLeases)
+		}
 		if b.forge == nil {
 			return taskParked("forge_controller_unavailable")
 		}
@@ -236,6 +245,11 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		return taskNotApplicable("no_enhancement_transfer")
 	case TaskIDEnhanceEquipment:
+		if context.State.Status == TaskStatusWaitingReceipt &&
+			context.State.PendingOperation == "forge_station" {
+			return taskWaitingReceiptWithLeases(context, "forge_station",
+				context.State.RequiredLeases)
+		}
 		if b.forge == nil {
 			return taskParked("forge_controller_unavailable")
 		}
@@ -262,6 +276,11 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		return taskNotApplicable("no_enhancement_plan")
 	case TaskIDConvertCrystals:
+		if context.State.Status == TaskStatusWaitingReceipt &&
+			context.State.PendingOperation == "forge_station" {
+			return taskWaitingReceiptWithLeases(context, "forge_station",
+				context.State.RequiredLeases)
+		}
 		if b.forge == nil {
 			return taskParked("forge_controller_unavailable")
 		}
@@ -759,6 +778,9 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 	case TaskIDTransferEnhancement:
 		if !b.forge.Active() {
 			if result, waiting := b.ensureForgeStation(context.Now); waiting {
+				if result.Status == TaskStatusWaitingReceipt {
+					result.RetainLeases = []LeaseKind{LeaseMovement, LeaseItem}
+				}
 				return result
 			}
 		}
@@ -772,6 +794,9 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 	case TaskIDEnhanceEquipment:
 		if !b.forge.Active() {
 			if result, waiting := b.ensureForgeStation(context.Now); waiting {
+				if result.Status == TaskStatusWaitingReceipt {
+					result.RetainLeases = []LeaseKind{LeaseMovement, LeaseItem}
+				}
 				return result
 			}
 		}
@@ -803,6 +828,9 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		if !b.forge.Active() && b.forge.taskOwner() == "" {
 			if result, waiting := b.ensureForgeStation(context.Now); waiting {
+				if result.Status == TaskStatusWaitingReceipt {
+					result.RetainLeases = []LeaseKind{LeaseMovement, LeaseItem}
+				}
 				return result
 			}
 			if snapshot, ok := taskServerSnapshot(context.Snapshot); ok &&
@@ -864,6 +892,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		return b.movementStepResult("formation", context.Now)
 	case TaskIDFollowLeader:
+		b.follower.Observe(context.Now, b.phase6FollowerCombatActive(context.Now), phase6SafeCastMax)
 		if b.mover.Busy() && !b.follower.followDecisionDue(context.Now) {
 			b.mover.Tick(context.Now)
 		} else {

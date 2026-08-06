@@ -19,6 +19,7 @@ const (
 	TargetReasonUnknown TargetReason = iota
 	TargetReasonLeaderLock
 	TargetReasonLexicographic
+	TargetReasonHeld
 )
 
 type ObservationMeta struct {
@@ -84,6 +85,7 @@ type TargetCandidate struct {
 
 type TargetFreshnessPolicy struct {
 	PositionMaxAge       time.Duration
+	LeaderPositionMaxAge time.Duration
 	LifeMaxAge           time.Duration
 	LockedPositionMaxAge time.Duration
 	LockedLifeMaxAge     time.Duration
@@ -96,6 +98,7 @@ type TargetFreshnessPolicy struct {
 func DefaultTargetFreshnessPolicy() TargetFreshnessPolicy {
 	return TargetFreshnessPolicy{
 		PositionMaxAge:       2 * time.Second,
+		LeaderPositionMaxAge: 2 * time.Second,
 		LifeMaxAge:           2 * time.Second,
 		LockedPositionMaxAge: 5 * time.Second,
 		LockedLifeMaxAge:     5 * time.Second,
@@ -115,6 +118,7 @@ type TargetSelectionInput struct {
 	SubWorldID        int32
 	LeaderNpcID       uint32
 	MemberNpcIDs      []uint32
+	SelfPosition      PositionObservation
 	LeaderPosition    PositionObservation
 	LeaderCurrentCamp Uint8Observation
 
@@ -122,11 +126,26 @@ type TargetSelectionInput struct {
 	AnchorY         int32
 	HardLeashRadius uint32
 	SafeCastMax     uint32
+	ApproachBudget  uint32
 	LeaderLockNpcID uint32
+
+	// ExcludedNpcIDs loại tạm các thực thể khỏi danh sách ứng viên (spec 04
+	// §2.1: mục tiêu server trả NOTARGET/TARGERERR bị cấm 30 giây).
+	ExcludedNpcIDs []uint32
+	// HoldNpcID là mục tiêu đang giữ. Khi có một mục tiêu hợp lệ tốt hơn theo
+	// bộ so sánh, bộ chọn chỉ đổi sang nó nếu đã giữ quá SwitchGrace và nó
+	// thắng mục tiêu hiện tại ở tiêu chí tỉ lệ máu với biên SwitchHPBand ‰
+	// (gấp đôi LifeStep, spec 04 §6) — tránh nhảy qua nhảy lại giữa hai con
+	// máu xấp xỉ nhau.
+	HoldNpcID    uint32
+	HoldSince    time.Time
+	SwitchGrace  time.Duration
+	SwitchHPBand uint16
 
 	CandidateCap     int
 	HPTieBand        uint16
 	MantleTieBand    uint16
+	LifeAbsTieBand   uint32
 	ApproachTieBand  uint32
 	Freshness        TargetFreshnessPolicy
 	ResolveHostility HostilityResolver
@@ -138,6 +157,7 @@ type TargetKey struct {
 	ActivityPolicyRank uint8
 	LifeClass          uint16
 	MantleClass        uint16
+	AbsoluteLifeClass  uint16
 	AbsoluteLife       uint32
 	ApproachClass      uint16
 	MatchupRank        uint8
@@ -181,7 +201,11 @@ func SelectTarget(input TargetSelectionInput) (TargetSelectionResult, bool) {
 	capLimit := normalizeCandidateCap(input.CandidateCap)
 	lockedID := input.LeaderLockNpcID
 
-	bounded := &targetMaxHeap{lockedNpcID: lockedID, targets: make([]rankedTarget, 0, capLimit)}
+	bounded := &targetMaxHeap{
+		lockedNpcID: lockedID,
+		heldNpcID:   input.HoldNpcID,
+		targets:     make([]rankedTarget, 0, capLimit),
+	}
 	heap.Init(bounded)
 	for _, candidate := range input.Candidates {
 		distanceSquared, leaderDistanceSquared, valid := validTargetCandidate(input, policy, candidate, candidate.NpcID == lockedID)
@@ -197,7 +221,7 @@ func SelectTarget(input TargetSelectionInput) (TargetSelectionResult, bool) {
 			heap.Push(bounded, entry)
 			continue
 		}
-		if proximityLess(entry, bounded.targets[0], lockedID) {
+		if proximityLess(entry, bounded.targets[0], lockedID, input.HoldNpcID) {
 			bounded.targets[0] = entry
 			heap.Fix(bounded, 0)
 		}
@@ -221,7 +245,48 @@ func SelectTarget(input TargetSelectionInput) (TargetSelectionResult, bool) {
 	if winner.candidate.NpcID == lockedID {
 		result.Reason = TargetReasonLeaderLock
 	}
+	if held, keep := applyTargetHoldPolicy(ranked, input, winner); keep {
+		result.Candidate = held.candidate
+		result.Key = held.key
+		result.Reason = TargetReasonHeld
+	}
 	return result, true
+}
+
+// applyTargetHoldPolicy giữ mục tiêu hiện tại khi ứng viên tốt hơn chưa "tốt
+// hơn hẳn" (spec 04 §6): phải thắng bậc tỉ lệ máu với biên gấp đôi LifeStep,
+// và mục tiêu hiện tại phải đã được giữ ít nhất SwitchGrace. Hoà thì giữ.
+func applyTargetHoldPolicy(ranked []rankedTarget, input TargetSelectionInput, winner rankedTarget) (rankedTarget, bool) {
+	if input.HoldNpcID == 0 || winner.candidate.NpcID == input.HoldNpcID ||
+		winner.candidate.NpcID == input.LeaderLockNpcID {
+		return rankedTarget{}, false
+	}
+	holdIndex := -1
+	for index := range ranked {
+		if ranked[index].candidate.NpcID == input.HoldNpcID {
+			holdIndex = index
+			break
+		}
+	}
+	if holdIndex < 0 {
+		return rankedTarget{}, false
+	}
+	if input.HoldSince.IsZero() || input.SwitchGrace <= 0 ||
+		input.BuiltAt.Before(input.HoldSince.Add(input.SwitchGrace)) {
+		return ranked[holdIndex], true
+	}
+	band := input.SwitchHPBand
+	if band == 0 {
+		return ranked[holdIndex], true
+	}
+	holdPermille := ranked[holdIndex].candidate.Vitals.LifePermille
+	if winner.candidate.Vitals.LifePermille >= holdPermille {
+		return ranked[holdIndex], true
+	}
+	if holdPermille-winner.candidate.Vitals.LifePermille < band {
+		return ranked[holdIndex], true
+	}
+	return rankedTarget{}, false
 }
 
 // CompareTargetKeys returns a total deterministic ordering. Tie classes are
@@ -236,8 +301,8 @@ func CompareTargetKeys(left, right TargetKey) int {
 		return compareUnsigned(uint64(left.LifeClass), uint64(right.LifeClass))
 	case left.MantleClass != right.MantleClass:
 		return compareUnsigned(uint64(left.MantleClass), uint64(right.MantleClass))
-	case left.AbsoluteLife != right.AbsoluteLife:
-		return compareUnsigned(uint64(left.AbsoluteLife), uint64(right.AbsoluteLife))
+	case left.AbsoluteLifeClass != right.AbsoluteLifeClass:
+		return compareUnsigned(uint64(left.AbsoluteLifeClass), uint64(right.AbsoluteLifeClass))
 	case left.ApproachClass != right.ApproachClass:
 		return compareUnsigned(uint64(left.ApproachClass), uint64(right.ApproachClass))
 	case left.MatchupRank != right.MatchupRank:
@@ -250,15 +315,17 @@ func CompareTargetKeys(left, right TargetKey) int {
 func validSelectionInput(input TargetSelectionInput) bool {
 	policy := normalizeFreshnessPolicy(input.Freshness)
 	return input.Generation != 0 && input.SnapshotRevision != 0 && !input.BuiltAt.IsZero() &&
-		input.LeaderNpcID != 0 && input.HardLeashRadius != 0 && input.ResolveHostility != nil &&
-		observationFresh(input.LeaderPosition.Meta, input.Generation, input.BuiltAt, policy.PositionMaxAge) &&
+		input.HardLeashRadius != 0 && input.ResolveHostility != nil &&
+		observationFresh(input.SelfPosition.Meta, input.Generation, input.BuiltAt, policy.PositionMaxAge) &&
+		observationFresh(input.LeaderPosition.Meta, input.Generation, input.BuiltAt, policy.LeaderPositionMaxAge) &&
 		observationFresh(input.LeaderCurrentCamp.Meta, input.Generation, input.BuiltAt, policy.CampMaxAge)
 }
 
 func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPolicy, candidate TargetCandidate, locked bool) (uint64, uint64, bool) {
 	if candidate.NpcID == 0 || candidate.NpcID == input.LeaderNpcID || memberNpcID(input.MemberNpcIDs, candidate.NpcID) ||
 		candidate.Denied || !candidate.KindAllowed ||
-		candidate.MapID != input.MapID || candidate.SubWorldID != input.SubWorldID {
+		candidate.MapID != input.MapID || candidate.SubWorldID != input.SubWorldID ||
+		excludedNpcID(input.ExcludedNpcIDs, candidate.NpcID) {
 		return 0, 0, false
 	}
 	positionMaxAge := policy.PositionMaxAge
@@ -280,15 +347,21 @@ func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPoli
 	if !known || !hostile {
 		return 0, 0, false
 	}
-	distanceSquared := squaredDistance(input.AnchorX, input.AnchorY, candidate.Position.X, candidate.Position.Y)
+	leashDistanceSquared := squaredDistance(input.AnchorX, input.AnchorY, candidate.Position.X, candidate.Position.Y)
 	hardLeashSquared := saturatingSquare(uint64(input.HardLeashRadius))
-	if distanceSquared > hardLeashSquared {
+	if leashDistanceSquared > hardLeashSquared {
 		return 0, 0, false
 	}
-	leaderDistanceSquared := squaredDistance(
-		input.LeaderPosition.X, input.LeaderPosition.Y, candidate.Position.X, candidate.Position.Y,
+	selfDistanceSquared := squaredDistance(
+		input.SelfPosition.X, input.SelfPosition.Y, candidate.Position.X, candidate.Position.Y,
 	)
-	return distanceSquared, leaderDistanceSquared, true
+	if input.ApproachBudget > 0 && input.SafeCastMax > 0 {
+		maxApproach := uint64(input.SafeCastMax) + uint64(input.ApproachBudget)
+		if selfDistanceSquared > saturatingSquare(maxApproach) {
+			return 0, 0, false
+		}
+	}
+	return selfDistanceSquared, leashDistanceSquared, true
 }
 
 func prepareTargetKeys(targets []rankedTarget, input TargetSelectionInput) {
@@ -315,6 +388,7 @@ func prepareTargetKeys(targets []rankedTarget, input TargetSelectionInput) {
 
 	lifeValues := make([]tieValue, len(targets))
 	mantleValues := make([]tieValue, len(targets))
+	absoluteValues := make([]tieValue, len(targets))
 	approachValues := make([]tieValue, len(targets))
 	for index := range targets {
 		target := &targets[index]
@@ -327,7 +401,7 @@ func prepareTargetKeys(targets []rankedTarget, input TargetSelectionInput) {
 		if candidate.Vitals.AbsoluteLifeKnown && observationFresh(candidate.Vitals.Meta, input.Generation, input.BuiltAt, policy.LifeMaxAge) {
 			target.absoluteEffective = candidate.Vitals.CurrentLife
 		}
-		distance := integerSquareRoot(target.leaderDistanceSquared)
+		distance := integerSquareRoot(target.distanceSquared)
 		if distance > uint64(input.SafeCastMax) {
 			difference := distance - uint64(input.SafeCastMax)
 			if difference > uint64(^uint32(0)) {
@@ -338,10 +412,12 @@ func prepareTargetKeys(targets []rankedTarget, input TargetSelectionInput) {
 		}
 		lifeValues[index] = tieValue{value: uint64(candidate.Vitals.LifePermille), npcID: candidate.NpcID, index: index}
 		mantleValues[index] = tieValue{value: uint64(target.mantleEffective), npcID: candidate.NpcID, index: index}
+		absoluteValues[index] = tieValue{value: uint64(target.absoluteEffective), npcID: candidate.NpcID, index: index}
 		approachValues[index] = tieValue{value: uint64(target.approachCost), npcID: candidate.NpcID, index: index}
 	}
 	lifeClasses := assignAnchoredTieClasses(lifeValues, uint64(input.HPTieBand))
 	mantleClasses := assignAnchoredTieClasses(mantleValues, uint64(input.MantleTieBand))
+	absoluteClasses := assignAnchoredTieClasses(absoluteValues, uint64(input.LifeAbsTieBand))
 	approachClasses := assignAnchoredTieClasses(approachValues, uint64(input.ApproachTieBand))
 	for index := range targets {
 		candidate := targets[index].candidate
@@ -356,8 +432,9 @@ func prepareTargetKeys(targets []rankedTarget, input TargetSelectionInput) {
 		targets[index].key = TargetKey{
 			LeaderLockRank: lockRank, ActivityPolicyRank: candidate.ActivityPolicyRank,
 			LifeClass: lifeClasses[index], MantleClass: mantleClasses[index],
-			AbsoluteLife: targets[index].absoluteEffective, ApproachClass: approachClasses[index],
-			MatchupRank: matchup, NpcID: candidate.NpcID,
+			AbsoluteLifeClass: absoluteClasses[index], AbsoluteLife: targets[index].absoluteEffective,
+			ApproachClass: approachClasses[index],
+			MatchupRank:   matchup, NpcID: candidate.NpcID,
 		}
 	}
 }
@@ -399,13 +476,14 @@ func assignAnchoredTieClasses(values []tieValue, band uint64) []uint16 {
 
 type targetMaxHeap struct {
 	lockedNpcID uint32
+	heldNpcID   uint32
 	targets     []rankedTarget
 }
 
 func (targets targetMaxHeap) Len() int { return len(targets.targets) }
 
 func (targets targetMaxHeap) Less(left, right int) bool {
-	return proximityLess(targets.targets[right], targets.targets[left], targets.lockedNpcID)
+	return proximityLess(targets.targets[right], targets.targets[left], targets.lockedNpcID, targets.heldNpcID)
 }
 
 func (targets targetMaxHeap) Swap(left, right int) {
@@ -425,7 +503,7 @@ func (targets *targetMaxHeap) Pop() any {
 	return value
 }
 
-func proximityLess(left, right rankedTarget, lockedNpcID uint32) bool {
+func proximityLess(left, right rankedTarget, lockedNpcID, heldNpcID uint32) bool {
 	leftLockRank := uint8(1)
 	rightLockRank := uint8(1)
 	if lockedNpcID != 0 && left.candidate.NpcID == lockedNpcID {
@@ -436,6 +514,17 @@ func proximityLess(left, right rankedTarget, lockedNpcID uint32) bool {
 	}
 	if leftLockRank != rightLockRank {
 		return leftLockRank < rightLockRank
+	}
+	leftHoldRank := uint8(1)
+	rightHoldRank := uint8(1)
+	if heldNpcID != 0 && left.candidate.NpcID == heldNpcID {
+		leftHoldRank = 0
+	}
+	if heldNpcID != 0 && right.candidate.NpcID == heldNpcID {
+		rightHoldRank = 0
+	}
+	if leftHoldRank != rightHoldRank {
+		return leftHoldRank < rightHoldRank
 	}
 	if left.distanceSquared != right.distanceSquared {
 		return left.distanceSquared < right.distanceSquared
@@ -457,6 +546,9 @@ func normalizeFreshnessPolicy(policy TargetFreshnessPolicy) TargetFreshnessPolic
 	defaults := DefaultTargetFreshnessPolicy()
 	if policy.PositionMaxAge <= 0 {
 		policy.PositionMaxAge = defaults.PositionMaxAge
+	}
+	if policy.LeaderPositionMaxAge <= 0 {
+		policy.LeaderPositionMaxAge = defaults.LeaderPositionMaxAge
 	}
 	if policy.LifeMaxAge <= 0 {
 		policy.LifeMaxAge = defaults.LifeMaxAge
@@ -490,6 +582,15 @@ func observationFresh(meta ObservationMeta, generation uint64, builtAt time.Time
 func memberNpcID(memberIDs []uint32, npcID uint32) bool {
 	for _, memberID := range memberIDs {
 		if memberID == npcID {
+			return true
+		}
+	}
+	return false
+}
+
+func excludedNpcID(excludedIDs []uint32, npcID uint32) bool {
+	for _, excludedID := range excludedIDs {
+		if excludedID == npcID {
 			return true
 		}
 	}

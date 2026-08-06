@@ -343,12 +343,61 @@ type snapshotObservation struct {
 	value      any
 }
 
+type equipmentSnapshotCacheKey struct {
+	inventorySource   *gsitem.Inventory
+	inventoryRevision uint64
+	catalog           *CraftCatalog
+	level             uint8
+	faction           uint8
+	route             uint8
+	sex               uint8
+	loginReady        bool
+	operationsReady   bool
+}
+
+type craftingSnapshotCacheKey struct {
+	inventorySource   *gsitem.Inventory
+	inventoryRevision uint64
+	crafter           *CraftController
+	crafterRevision   uint64
+	catalog           *CraftCatalog
+	level             uint8
+	faction           uint8
+	route             uint8
+	sex               uint8
+	gatherPoint       uint32
+	makePoint         uint32
+	hasLevel          bool
+	hasGatherPoint    bool
+	hasMakePoint      bool
+	loginReady        bool
+	operationsReady   bool
+}
+
 // ServerSnapshotBuilder preserves revisions across captures without mixing
 // task runtime state into the server snapshot.
 type ServerSnapshotBuilder struct {
 	mu                sync.Mutex
 	observations      map[string]snapshotObservation
 	enhancementMatrix []EnhancementMatrixRowSnapshot
+
+	// Inventory snapshots are immutable copies owned by this builder. Reusing
+	// them while the source revision is unchanged avoids sorting and copying the
+	// same bag on every bot tick.
+	inventorySource       *gsitem.Inventory
+	inventoryRevision     uint64
+	inventoryItems        []gsitem.Item
+	inventoryItemsKnown   bool
+	inventorySnapshot     InventorySnapshot
+	inventoryCacheValid   bool
+	inventoryCacheSettled bool
+
+	equipmentCacheKey   equipmentSnapshotCacheKey
+	equipmentSnapshot   EquipmentSnapshot
+	equipmentCacheValid bool
+	craftingCacheKey    craftingSnapshotCacheKey
+	craftingSnapshot    CraftingSnapshot
+	craftingCacheValid  bool
 }
 
 func NewServerSnapshotBuilder() *ServerSnapshotBuilder {
@@ -380,19 +429,56 @@ func (builder *ServerSnapshotBuilder) Capture(bot *Bot, now time.Time, generatio
 	loginReady := bot != nil && bot.loginReady
 	snapshotSettled := loginReady && bot.snapshotLogged
 	items := []gsitem.Item(nil)
-	if bot != nil && bot.inventory != nil {
-		items = bot.inventory.Snapshot()
+	inventoryChanged := false
+	var inventorySource *gsitem.Inventory
+	if bot != nil {
+		inventorySource = bot.inventory
+	}
+	if inventorySource != nil {
+		if !builder.inventoryItemsKnown || builder.inventorySource != inventorySource {
+			items, builder.inventoryRevision = inventorySource.SnapshotWithRevision()
+			builder.inventorySource = inventorySource
+			builder.inventoryItems = items
+			builder.inventoryItemsKnown = true
+			inventoryChanged = true
+		} else if updated, revision, changed := inventorySource.SnapshotIfChanged(builder.inventoryRevision); changed {
+			items = updated
+			builder.inventoryRevision = revision
+			builder.inventoryItems = updated
+			inventoryChanged = true
+		} else {
+			items = builder.inventoryItems
+		}
+	} else if builder.inventoryItemsKnown {
+		builder.inventorySource = nil
+		builder.inventoryRevision = 0
+		builder.inventoryItems = nil
+		builder.inventoryItemsKnown = false
+		inventoryChanged = true
 	}
 
 	snapshot.Character = buildCharacterSnapshot(bot, loginReady)
 	snapshot.Character.Meta = builder.observe("character", snapshot.Character.Meta.Known,
 		generation, withoutCharacterMeta(snapshot.Character), now)
 
-	snapshot.Inventory = buildInventorySnapshot(items, snapshotSettled)
+	if !builder.inventoryCacheValid || inventoryChanged ||
+		builder.inventoryCacheSettled != snapshotSettled {
+		builder.inventorySnapshot = buildInventorySnapshot(items, snapshotSettled)
+		builder.inventoryCacheValid = true
+		builder.inventoryCacheSettled = snapshotSettled
+	}
+	snapshot.Inventory = builder.inventorySnapshot
 	snapshot.Inventory.Meta = builder.observe("inventory", snapshot.Inventory.Meta.Known,
 		generation, withoutInventoryMeta(snapshot.Inventory), now)
 
-	snapshot.Equipment = buildEquipmentSnapshot(bot, items, snapshotSettled)
+	equipmentKey := equipmentCacheKey(bot, snapshot.Character, inventorySource,
+		builder.inventoryRevision, snapshotSettled)
+	if !builder.equipmentCacheValid || builder.equipmentCacheKey != equipmentKey {
+		builder.equipmentSnapshot = buildEquipmentSnapshot(bot, items, snapshotSettled)
+		builder.equipmentCacheKey = equipmentKey
+		builder.equipmentCacheValid = true
+	}
+	snapshot.Equipment = builder.equipmentSnapshot
 	snapshot.Equipment.Meta = builder.observe("equipment", snapshot.Equipment.Meta.Known,
 		generation, withoutEquipmentMeta(snapshot.Equipment), now)
 
@@ -400,8 +486,15 @@ func (builder *ServerSnapshotBuilder) Capture(bot *Bot, now time.Time, generatio
 	snapshot.Resources.Meta = builder.observe("resources", snapshot.Resources.Meta.Known,
 		generation, withoutResourcesMeta(snapshot.Resources), now)
 
-	snapshot.Crafting = buildCraftingSnapshot(bot, items, snapshotSettled,
-		builder.enhancementMatrix)
+	craftingKey := craftingCacheKey(bot, snapshot.Character, snapshot.Resources,
+		inventorySource, builder.inventoryRevision, snapshotSettled)
+	if !builder.craftingCacheValid || builder.craftingCacheKey != craftingKey {
+		builder.craftingSnapshot = buildCraftingSnapshot(bot, items, snapshotSettled,
+			builder.enhancementMatrix)
+		builder.craftingCacheKey = craftingKey
+		builder.craftingCacheValid = true
+	}
+	snapshot.Crafting = builder.craftingSnapshot
 	snapshot.Crafting.Meta = builder.observe("crafting", snapshot.Crafting.Meta.Known,
 		generation, withoutCraftingMeta(snapshot.Crafting), now)
 
@@ -446,7 +539,7 @@ func (builder *ServerSnapshotBuilder) observe(key string, known bool, generation
 	}
 	previous, exists := builder.observations[key]
 	changed := !exists || previous.generation != generation || previous.known != known ||
-		!reflect.DeepEqual(previous.value, value)
+		!snapshotValueEqual(previous.value, value)
 	if !changed {
 		return SnapshotMeta{Known: known, Revision: previous.revision,
 			UpdatedAt: previous.updatedAt, Generation: generation}
@@ -459,6 +552,205 @@ func (builder *ServerSnapshotBuilder) observe(key string, known bool, generation
 		known: known, generation: generation, revision: revision, updatedAt: now, value: value,
 	}
 	return SnapshotMeta{Known: known, Revision: revision, UpdatedAt: now, Generation: generation}
+}
+
+func snapshotValueEqual(left, right any) bool {
+	switch previous := left.(type) {
+	case InventorySnapshot:
+		current, ok := right.(InventorySnapshot)
+		return ok && inventorySnapshotEqual(previous, current)
+	case EquipmentSnapshot:
+		current, ok := right.(EquipmentSnapshot)
+		return ok && equipmentSnapshotEqual(previous, current)
+	case CraftingSnapshot:
+		current, ok := right.(CraftingSnapshot)
+		return ok && craftingSnapshotEqual(previous, current)
+	default:
+		return reflect.DeepEqual(left, right)
+	}
+}
+
+func inventorySnapshotEqual(left, right InventorySnapshot) bool {
+	return left.CapacityKnown == right.CapacityKnown &&
+		left.CapacitySlots == right.CapacitySlots &&
+		left.OccupiedSlots == right.OccupiedSlots &&
+		left.EmptySlots == right.EmptySlots &&
+		left.CraftFieldsKnown == right.CraftFieldsKnown &&
+		left.Crystals == right.Crystals &&
+		left.BoundSoulStones == right.BoundSoulStones &&
+		left.UnboundSoulStones == right.UnboundSoulStones &&
+		left.BoundShells == right.BoundShells &&
+		left.UnboundShells == right.UnboundShells &&
+		equalComparableSlice(left.Items, right.Items) &&
+		equalComparableSlice(left.BagEquipment, right.BagEquipment) &&
+		equalComparableSlice(left.HorseItems, right.HorseItems) &&
+		equalComparableSlice(left.Reins, right.Reins)
+}
+
+func equipmentSnapshotEqual(left, right EquipmentSnapshot) bool {
+	return left.FieldsKnown == right.FieldsKnown &&
+		left.DamagedCount == right.DamagedCount &&
+		left.MinEnhance == right.MinEnhance &&
+		left.MaxEnhance == right.MaxEnhance &&
+		left.RequiredLevel == right.RequiredLevel &&
+		left.CanReplace == right.CanReplace &&
+		left.CanTransferEnhance == right.CanTransferEnhance &&
+		equalComparableSlice(left.Worn, right.Worn) &&
+		equalComparableSlice(left.Upgrades, right.Upgrades)
+}
+
+func craftingSnapshotEqual(left, right CraftingSnapshot) bool {
+	if left.RecipeStateKnown != right.RecipeStateKnown ||
+		left.CatalogRecipeCount != right.CatalogRecipeCount ||
+		left.WearableEquipmentLevel != right.WearableEquipmentLevel ||
+		left.EnhancementMatrixKnown != right.EnhancementMatrixKnown ||
+		left.CrystalUpgradeAvailable != right.CrystalUpgradeAvailable ||
+		left.CrystalDowngradeAvailable != right.CrystalDowngradeAvailable ||
+		left.SelectedRecipeLearned != right.SelectedRecipeLearned ||
+		left.SelectedRecipeReady != right.SelectedRecipeReady ||
+		left.SelectedRecipeBlockReason != right.SelectedRecipeBlockReason ||
+		left.SelectedShellRecipeLearned != right.SelectedShellRecipeLearned ||
+		left.SelectedShellRecipeReady != right.SelectedShellRecipeReady ||
+		left.SelectedShellRecipeBlockReason != right.SelectedShellRecipeBlockReason ||
+		left.ReservedGatherPoint != right.ReservedGatherPoint ||
+		left.ReservedMakePoint != right.ReservedMakePoint ||
+		left.RemainingGatherPoint != right.RemainingGatherPoint ||
+		left.RemainingMakePoint != right.RemainingMakePoint {
+		return false
+	}
+	return equalComparableSlice(left.LifeSkills, right.LifeSkills) &&
+		equalComparableSlice(left.LearnedRecipes, right.LearnedRecipes) &&
+		equalComparableSlice(left.MissingRecipes, right.MissingRecipes) &&
+		equalComparableSlice(left.CurrentLevelMissingSlots, right.CurrentLevelMissingSlots) &&
+		equalComparableSlice(left.PreparedFutureEquipment, right.PreparedFutureEquipment) &&
+		equalComparableSlice(left.WearableBagEquipment, right.WearableBagEquipment) &&
+		equalEnhancementMatrix(left.EnhancementMatrix, right.EnhancementMatrix) &&
+		equalCraftRecipe(left.SelectedEquipmentRecipe, right.SelectedEquipmentRecipe) &&
+		equalCraftRecipe(left.SelectedShellRecipe, right.SelectedShellRecipe) &&
+		equalEnhancementPlan(left.NextEnhancement, right.NextEnhancement) &&
+		equalCrystalExchange(left.NextCrystalExchange, right.NextCrystalExchange)
+}
+
+func equalEnhancementMatrix(left, right []EnhancementMatrixRowSnapshot) bool {
+	if (left == nil) != (right == nil) {
+		return false
+	}
+	if len(left) != len(right) {
+		return false
+	}
+	if len(left) > 0 && &left[0] == &right[0] {
+		return true
+	}
+	for index := range left {
+		leftRow, rightRow := left[index], right[index]
+		if leftRow.Class != rightRow.Class || leftRow.Target != rightRow.Target ||
+			leftRow.MaterialValue != rightRow.MaterialValue ||
+			leftRow.RequiredValue != rightRow.RequiredValue || leftRow.Percent != rightRow.Percent ||
+			!equalComparableSlice(leftRow.Crystals, rightRow.Crystals) {
+			return false
+		}
+	}
+	return true
+}
+
+func equalCraftRecipe(left, right *CraftRecipe) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	if left == right {
+		return true
+	}
+	return left.ID == right.ID && left.SkillID == right.SkillID &&
+		left.RequiredSkillLevel == right.RequiredSkillLevel &&
+		left.GatherCost == right.GatherCost && left.MakeCost == right.MakeCost &&
+		left.Product == right.Product && left.ProductBound == right.ProductBound &&
+		left.RequiredLevel == right.RequiredLevel && left.Faction == right.Faction &&
+		left.Series == right.Series && left.WeaponCategory == right.WeaponCategory &&
+		left.SoulStoneCount == right.SoulStoneCount &&
+		equalComparableSlice(left.Products, right.Products) &&
+		equalComparableSlice(left.Materials, right.Materials)
+}
+
+func equalEnhancementPlan(left, right *EnhancementPlanSnapshot) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	if left == right {
+		return true
+	}
+	return left.EquipmentID == right.EquipmentID && left.FromEnhance == right.FromEnhance &&
+		left.TargetEnhance == right.TargetEnhance &&
+		equalComparableSlice(left.CrystalIDs, right.CrystalIDs) &&
+		equalComparableSlice(left.CrystalLevels, right.CrystalLevels)
+}
+
+func equalCrystalExchange(left, right *CrystalExchangeRequest) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	return *left == *right
+}
+
+func equalComparableSlice[T comparable](left, right []T) bool {
+	if (left == nil) != (right == nil) {
+		return false
+	}
+	if len(left) != len(right) {
+		return false
+	}
+	if len(left) > 0 && &left[0] == &right[0] {
+		return true
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
+}
+
+func craftCatalogFor(bot *Bot) *CraftCatalog {
+	if bot == nil {
+		return nil
+	}
+	if bot.equipper != nil {
+		return bot.equipper.craftCatalog
+	}
+	if bot.crafter != nil {
+		return bot.crafter.catalog
+	}
+	return nil
+}
+
+func equipmentCacheKey(bot *Bot, character CharacterSnapshot, inventory *gsitem.Inventory,
+	inventoryRevision uint64, loginReady bool) equipmentSnapshotCacheKey {
+	return equipmentSnapshotCacheKey{
+		inventorySource: inventory, inventoryRevision: inventoryRevision,
+		catalog: craftCatalogFor(bot), level: character.Level, faction: character.Faction,
+		route: character.Route, sex: character.Sex, loginReady: loginReady,
+		operationsReady: bot != nil && bot.operations != nil,
+	}
+}
+
+func craftingCacheKey(bot *Bot, character CharacterSnapshot, resources ResourcesSnapshot,
+	inventory *gsitem.Inventory, inventoryRevision uint64, loginReady bool) craftingSnapshotCacheKey {
+	var crafter *CraftController
+	var crafterRevision uint64
+	if bot != nil {
+		crafter = bot.crafter
+		if crafter != nil {
+			crafterRevision = crafter.SnapshotRevision()
+		}
+	}
+	return craftingSnapshotCacheKey{
+		inventorySource: inventory, inventoryRevision: inventoryRevision,
+		crafter: crafter, crafterRevision: crafterRevision, catalog: craftCatalogFor(bot),
+		level: character.Level, faction: character.Faction, route: character.Route, sex: character.Sex,
+		gatherPoint: resources.GatherPoint, makePoint: resources.MakePoint,
+		hasLevel: character.LevelKnown, hasGatherPoint: resources.GatherPointKnown,
+		hasMakePoint: resources.MakePointKnown, loginReady: loginReady,
+		operationsReady: bot != nil && bot.operations != nil,
+	}
 }
 
 func buildCharacterSnapshot(bot *Bot, loginReady bool) CharacterSnapshot {
@@ -500,11 +792,13 @@ func buildCharacterSnapshot(bot *Bot, loginReady bool) CharacterSnapshot {
 		snapshot.RoleIDKnown = true
 	}
 	if bot.world != nil {
-		snapshot.MapID = bot.world.MapTemplateID()
-		snapshot.SubWorldID = bot.world.MapIndex()
-		snapshot.RegionID = bot.world.RegionID()
-		snapshot.MapName = bot.world.MapName()
-		if self, known := bot.world.Self(); known {
+		worldHeader := bot.world.SnapshotHeader()
+		snapshot.MapID = worldHeader.MapTemplateID
+		snapshot.SubWorldID = worldHeader.SubWorldID
+		snapshot.RegionID = worldHeader.RegionID
+		snapshot.MapName = worldHeader.MapName
+		if worldHeader.SelfKnown {
+			self := worldHeader.Self
 			if self.PlayerID != 0 {
 				snapshot.RoleID = self.PlayerID
 				snapshot.RoleIDKnown = true
@@ -524,7 +818,7 @@ func buildCharacterSnapshot(bot *Bot, loginReady bool) CharacterSnapshot {
 		snapshot.MountedKnown = bot.mover.MountedKnown()
 	}
 	if bot.world != nil {
-		snapshot.SafeZone = bot.itemWorkflowSafeMap()
+		snapshot.SafeZone = len(hangoutSpotsFor(snapshot.MapID)) != 0
 		snapshot.SafeZoneKnown = bot.seenMapID
 	}
 	snapshot.Meta.Known = loginReady && snapshot.IdentityKnown && snapshot.LevelKnown &&
@@ -534,8 +828,11 @@ func buildCharacterSnapshot(bot *Bot, loginReady bool) CharacterSnapshot {
 
 func buildInventorySnapshot(items []gsitem.Item, loginReady bool) InventorySnapshot {
 	snapshot := InventorySnapshot{
-		Meta:             SnapshotMeta{Known: loginReady},
-		Items:            append([]gsitem.Item(nil), items...),
+		Meta: SnapshotMeta{Known: loginReady},
+		// items is already a private, sorted copy produced by Inventory. Snapshot
+		// consumers are read-only, so copying it again only doubles the hot-path
+		// allocation without adding isolation.
+		Items:            items,
 		CapacityKnown:    loginReady,
 		CapacitySlots:    40,
 		CraftFieldsKnown: loginReady,
@@ -902,18 +1199,41 @@ func buildOrganizationSnapshot(bot *Bot) OrganizationSnapshot {
 		snapshot.Team.LeaderID = bot.team.leaderID
 		snapshot.Team.Purpose = bot.team.Purpose()
 		snapshot.Team.PurposeKnown = teamKnown
-		for _, member := range bot.team.members {
-			entry := TeamMemberSnapshot{
-				PlayerID: member.PlayerID, Name: member.Name, Level: member.Level,
-				Online: member.Online, MapID: member.MapID,
+		memberCount := len(bot.team.members)
+		if memberCount > 0 {
+			snapshot.Team.Members = make([]TeamMemberSnapshot, memberCount)
+			var stackPlayerIDs [6]uint32
+			var stackEntities [6]gsworld.Entity
+			var stackKnown [6]bool
+			playerIDs := stackPlayerIDs[:]
+			entities := stackEntities[:]
+			known := stackKnown[:]
+			if memberCount > len(stackPlayerIDs) {
+				playerIDs = make([]uint32, memberCount)
+				entities = make([]gsworld.Entity, memberCount)
+				known = make([]bool, memberCount)
+			} else {
+				playerIDs = playerIDs[:memberCount]
+				entities = entities[:memberCount]
+				known = known[:memberCount]
+			}
+			for index, member := range bot.team.members {
+				snapshot.Team.Members[index] = TeamMemberSnapshot{
+					PlayerID: member.PlayerID, Name: member.Name, Level: member.Level,
+					Online: member.Online, MapID: member.MapID,
+				}
+				playerIDs[index] = member.PlayerID
 			}
 			if bot.world != nil {
-				if entity, known := bot.world.EntityByPlayerID(member.PlayerID); known {
-					entry.Position = entity.Position
-					entry.PositionKnown = true
+				bot.world.EntitiesByPlayerIDs(playerIDs, entities, known)
+				for index, entity := range entities {
+					if !known[index] {
+						continue
+					}
+					snapshot.Team.Members[index].Position = entity.Position
+					snapshot.Team.Members[index].PositionKnown = true
 				}
 			}
-			snapshot.Team.Members = append(snapshot.Team.Members, entry)
 		}
 	}
 

@@ -1,0 +1,519 @@
+package botbehavior
+
+import (
+	"fmt"
+	"sort"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/gscombat"
+	"kiemthe/bot-platform/bot-runtime/gsfightplan"
+	"kiemthe/bot-platform/bot-runtime/gsworld"
+)
+
+const (
+	phase6EmeiFaction       uint8  = 5
+	phase6EmeiSupportRoute  uint8  = 2
+	phase6EmeiHealSkillID   int32  = 98
+	phase6EmeiReviveSkillID int32  = 110
+	phase6EmeiHealThreshold uint16 = 600
+	phase6EmeiSupportMaxAge        = 2 * time.Second
+)
+
+// phase6RotationCombatActions là các nhóm hành động RotationEngine thi triển.
+// buff/self_buff/team_buff/heal thuộc về BuffKeeper (spec 09), ngoại lệ heal
+// và revive của Nga My Phụ Trợ được xử lý bằng policy target riêng bên dưới.
+var phase6RotationCombatActions = map[gsfightplan.Action]struct{}{
+	gsfightplan.ActionPrimaryAttack:   {},
+	gsfightplan.ActionAttack:          {},
+	gsfightplan.ActionAlternateAttack: {},
+	gsfightplan.ActionFillerAttack:    {},
+	gsfightplan.ActionControl:         {},
+	gsfightplan.ActionDebuff:          {},
+}
+
+// rotationCastDriver thi triển chuỗi chiêu của rotation (spec 05) qua cast
+// engine dùng chung. Driver READY đầu tiên theo thứ tự đăng ký thắng nên
+// rotation đăng ký trước canary trong các cấu hình hoạt động mới.
+type rotationCastDriver struct {
+	bot *Bot
+}
+
+func newRotationCastDriver(bot *Bot) *rotationCastDriver {
+	return &rotationCastDriver{bot: bot}
+}
+
+func (driver *rotationCastDriver) ID() string {
+	return "rotation"
+}
+
+func (driver *rotationCastDriver) Plan(snapshot ServerSnapshot, now time.Time) (Phase6CastPlan, TaskStatus, string) {
+	if driver.bot == nil {
+		return Phase6CastPlan{}, TaskStatusFailedSafe, "rotation_driver_unconfigured"
+	}
+	return driver.bot.phase6RotationCastPlan(snapshot, now)
+}
+
+// phase6RotationCastPlan duyệt rotation của route hiện tại theo thứ tự ưu
+// tiên và chọn chiêu đầu tiên vượt qua mọi cổng (spec 05 §1.1):
+//
+//	learned (gói 217) → forbidAll (217 sub 5) → forbidSkill (217 sub 4)
+//	→ [MinLevel, MaxLevel] → cooldown (Curve.At theo cấp kỹ năng, đồng hồ cục
+//	bộ mốc gói 93, CDERR +1s) → vũ khí (WeaponLimit) → target hợp lệ
+//	→ trong tầm (AttackRadiusMPS, cap SafeCastMax; IgnoreDistance bỏ qua)
+//
+// Không có chiêu nào vượt cổng là đứng yên hợp lệ (không phải lỗi).
+func (b *Bot) phase6RotationCastPlan(snapshot ServerSnapshot, now time.Time) (Phase6CastPlan, TaskStatus, string) {
+	return b.phase6RotationPlan(snapshot, now, false)
+}
+
+// phase6RotationApproachPlan chạy cùng các guard rotation nhưng cho phép trả
+// plan khi mục tiêu còn ngoài tầm. Controller dùng plan này để đi tới mép tầm;
+// cast task vẫn gọi phase6RotationCastPlan và không bao giờ bắn ngoài tầm.
+func (b *Bot) phase6RotationApproachPlan(snapshot ServerSnapshot, now time.Time) (Phase6CastPlan, TaskStatus, string) {
+	return b.phase6RotationPlan(snapshot, now, true)
+}
+
+func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, allowOutOfRange bool) (Phase6CastPlan, TaskStatus, string) {
+	if b == nil {
+		return Phase6CastPlan{}, TaskStatusFailedSafe, "rotation_unconfigured"
+	}
+	character := snapshot.Character
+	if !character.IdentityKnown || character.Faction == 0 || character.Route == 0 {
+		return Phase6CastPlan{}, TaskStatusNotApplicable, "rotation_route_state_mismatch"
+	}
+	if !character.LevelKnown {
+		return Phase6CastPlan{}, TaskStatusWaitingData, "character_level_unknown"
+	}
+	if !character.LifeStateKnown || character.LifeState != CharacterLifeAlive || b.lifecycleBlocked ||
+		character.CombatGeneration == 0 {
+		return Phase6CastPlan{}, TaskStatusParked, "combat_lifecycle_blocked"
+	}
+	if !character.PositionKnown {
+		return Phase6CastPlan{}, TaskStatusWaitingData, "self_position_unknown"
+	}
+	if !allowOutOfRange && (!character.MovingKnown || character.Moving ||
+		!character.DoingKnown || !phase6DoingAtRest(character.Doing)) {
+		return Phase6CastPlan{}, TaskStatusWaitingData, "self_not_stably_stationary"
+	}
+	if !allowOutOfRange {
+		if !character.MountedKnown {
+			return Phase6CastPlan{}, TaskStatusWaitingData, "mount_state_unknown"
+		}
+		if character.Mounted {
+			return Phase6CastPlan{}, TaskStatusParked, "combat_mounted"
+		}
+	}
+	if !character.SafeZoneKnown {
+		return Phase6CastPlan{}, TaskStatusWaitingData, "safe_zone_unknown"
+	}
+	if character.SafeZone {
+		return Phase6CastPlan{}, TaskStatusParked, "safe_zone"
+	}
+	if !snapshot.Skills.Known || snapshot.Skills.Generation != b.sessionObserverGeneration() {
+		return Phase6CastPlan{}, TaskStatusWaitingData, "skill_snapshot_unknown"
+	}
+	if !snapshot.Skills.AllForbiddenKnown {
+		return Phase6CastPlan{}, TaskStatusWaitingData, "skill_forbid_unknown"
+	}
+	if snapshot.Skills.AllForbidden != 0 {
+		return Phase6CastPlan{}, TaskStatusParked, "all_skills_forbidden"
+	}
+
+	data := gsfightplan.Canonical()
+	if supportPlan, supportStatus, supportReason := b.phase6EmeiSupportPlan(snapshot, now); supportStatus != TaskStatusNotApplicable {
+		return supportPlan, supportStatus, supportReason
+	}
+	weaponCategory, weaponKnown := phase6WeaponCategory(snapshot)
+	rules := b.phase6RotationRules(data, character.Faction, character.Route, character.Level)
+	if len(rules) == 0 {
+		return Phase6CastPlan{}, TaskStatusNotApplicable, "rotation_route_unsupported"
+	}
+
+	blockedStatus := TaskStatusNotApplicable
+	blockedReason := "rotation_no_rule_ready"
+	for _, rule := range rules {
+		skillLevel, learned := b.phase6RotationSkillLevel(snapshot, rule.SkillID)
+		if !learned {
+			continue
+		}
+		forbidden, known := b.phase6RotationSkillForbidden(snapshot, rule.SkillID)
+		if !known {
+			if blockedStatus == TaskStatusNotApplicable {
+				blockedStatus = TaskStatusWaitingData
+				blockedReason = "skill_forbid_unknown"
+			}
+			continue
+		}
+		if forbidden != 0 {
+			continue
+		}
+		if b.phase6RotationSkillCooldown(rule.SkillID, now) {
+			if blockedStatus == TaskStatusNotApplicable {
+				blockedStatus = TaskStatusCooldown
+				blockedReason = "rotation_cooldown"
+			}
+			continue
+		}
+		profile, valid := data.Profile(rule.SkillID)
+		if !valid {
+			continue
+		}
+		if profile.WeaponLimit != 0 {
+			if !weaponKnown {
+				return Phase6CastPlan{}, TaskStatusWaitingData, "weapon_state_unknown"
+			}
+			if int16(weaponCategory) != profile.WeaponLimit {
+				continue
+			}
+		}
+		target, targetReady := b.phase6RotationTarget(snapshot, now)
+		if !targetReady {
+			if blockedStatus == TaskStatusNotApplicable {
+				blockedStatus = TaskStatusWaitingData
+				blockedReason = "rotation_target_unavailable"
+			}
+			continue
+		}
+		rangeMPS := b.phase6RotationRangeMPS(rule, profile)
+		if !rule.IgnoreDistance && rangeMPS > 0 &&
+			!phase6WithinRange(character.Position, target.Position, rangeMPS) && !allowOutOfRange {
+			continue
+		}
+		if target.ID > 0x7fffffff {
+			return Phase6CastPlan{}, TaskStatusFailedSafe, "target_id_out_of_wire_range"
+		}
+		packet := gscombat.BuildCast(gscombat.CastRequest{
+			AntiBotKey: 0, MpsY: int32(target.ID), SkillID: int32(rule.SkillID), MpsX: -1,
+		})
+		b.phase6RotationLastCastLevel[rule.SkillID] = skillLevel
+		return Phase6CastPlan{
+			Driver: "rotation", SkillID: uint32(rule.SkillID), SkillLevel: skillLevel,
+			RangeMPS: rangeMPS, Target: target, Packet: packet,
+		}, TaskStatusReady, ""
+	}
+	return Phase6CastPlan{}, blockedStatus, blockedReason
+}
+
+type phase6EmeiAlly struct {
+	entity gsworld.Entity
+}
+
+// phase6EmeiSupportPlan handles the two exceptional active skills on Nga My
+// Phu Tro. They share the normal combat cast FSM, but their target policy is
+// ally/dead-ally rather than enemy selection and they never pass through the
+// full-party buff gate.
+func (b *Bot) phase6EmeiSupportPlan(snapshot ServerSnapshot, now time.Time) (Phase6CastPlan, TaskStatus, string) {
+	if b == nil || snapshot.Character.Faction != phase6EmeiFaction || snapshot.Character.Route != phase6EmeiSupportRoute {
+		return Phase6CastPlan{}, TaskStatusNotApplicable, "emei_support_route_mismatch"
+	}
+	if !snapshot.Organization.Team.Meta.Known && b.team != nil && b.team.InTeam() {
+		return Phase6CastPlan{}, TaskStatusWaitingData, "emei_support_party_snapshot_unknown"
+	}
+	allies, ready := b.phase6EmeiPartyAllies(snapshot, now)
+	if !ready {
+		return Phase6CastPlan{}, TaskStatusWaitingData, "emei_support_ally_state_unknown"
+	}
+	data := gsfightplan.Canonical()
+	for _, skillID := range []int32{phase6EmeiReviveSkillID, phase6EmeiHealSkillID} {
+		level, learned := b.phase6RotationSkillLevel(snapshot, skillID)
+		if !learned {
+			continue
+		}
+		forbidden, known := b.phase6RotationSkillForbidden(snapshot, skillID)
+		if !known {
+			return Phase6CastPlan{}, TaskStatusWaitingData, "emei_support_skill_state_unknown"
+		}
+		if forbidden != 0 || b.phase6RotationSkillCooldown(skillID, now) {
+			continue
+		}
+		profile, valid := data.Profile(skillID)
+		if !valid || profile.Relation != "ally" && profile.Relation != "revivable" {
+			return Phase6CastPlan{}, TaskStatusFailedSafe, "emei_support_skill_definition_invalid"
+		}
+		target, found := phase6EmeiSupportTarget(allies, skillID, profile.AttackRadiusMPS, snapshot.Character.Position)
+		if !found {
+			continue
+		}
+		if target.entity.ID > 0x7fffffff {
+			return Phase6CastPlan{}, TaskStatusFailedSafe, "target_id_out_of_wire_range"
+		}
+		packet := gscombat.BuildCast(gscombat.CastRequest{
+			AntiBotKey: 0, MpsY: int32(target.entity.ID), SkillID: skillID, MpsX: -1,
+		})
+		b.phase6RotationLastCastLevel[skillID] = level
+		return Phase6CastPlan{
+			Driver: "rotation_support", SkillID: uint32(skillID), SkillLevel: level,
+			RangeMPS: phase6SupportRange(profile.AttackRadiusMPS), Target: target.entity, Packet: packet,
+		}, TaskStatusReady, "emei_support_ready"
+	}
+	return Phase6CastPlan{}, TaskStatusNotApplicable, "emei_support_not_needed"
+}
+
+func (b *Bot) phase6EmeiPartyAllies(snapshot ServerSnapshot, now time.Time) ([]phase6EmeiAlly, bool) {
+	if b == nil || b.world == nil {
+		return nil, false
+	}
+	team := snapshot.Organization.Team
+	if !team.InTeam {
+		return nil, true
+	}
+	if !team.Meta.Known || snapshot.Character.RoleID == 0 || snapshot.Character.CombatGeneration == 0 {
+		return nil, false
+	}
+	allies := make([]phase6EmeiAlly, 0, len(team.Members))
+	for _, member := range team.Members {
+		if !member.Online || member.PlayerID == 0 {
+			continue
+		}
+		if member.MapID != 0 && int32(member.MapID) != snapshot.Character.MapID {
+			continue
+		}
+		entity, known := b.world.EntityByPlayerID(member.PlayerID)
+		if !known || entity.ID == 0 || entity.Generation != snapshot.Character.CombatGeneration ||
+			!entity.HasVitals || entity.MaxLife == 0 || entity.VitalsRevision == 0 || entity.VitalsObservedAt.IsZero() ||
+			now.Before(entity.VitalsObservedAt) || now.Sub(entity.VitalsObservedAt) > phase6EmeiSupportMaxAge ||
+			entity.PositionRevision == 0 || entity.PositionObservedAt.IsZero() || now.Before(entity.PositionObservedAt) ||
+			now.Sub(entity.PositionObservedAt) > phase6EmeiSupportMaxAge {
+			return nil, false
+		}
+		allies = append(allies, phase6EmeiAlly{entity: entity})
+	}
+	sort.Slice(allies, func(left, right int) bool {
+		return allies[left].entity.ID < allies[right].entity.ID
+	})
+	return allies, true
+}
+
+func phase6EmeiSupportTarget(allies []phase6EmeiAlly, skillID int32, radius int32,
+	self gsworld.Position) (phase6EmeiAlly, bool) {
+	maxRange := phase6SupportRange(radius)
+	var selected phase6EmeiAlly
+	found := false
+	for _, ally := range allies {
+		if ally.entity.Dead || ally.entity.CurrentLife == 0 {
+			if skillID != phase6EmeiReviveSkillID && skillID != phase6EmeiHealSkillID {
+				continue
+			}
+			if skillID == phase6EmeiReviveSkillID && ally.entity.Reviving {
+				continue
+			}
+			if skillID == phase6EmeiHealSkillID {
+				continue
+			}
+		} else if skillID == phase6EmeiReviveSkillID {
+			continue
+		}
+		if ally.entity.ID == 0 || !phase6WithinRange(self, ally.entity.Position, maxRange) {
+			continue
+		}
+		if skillID == phase6EmeiHealSkillID && ally.entity.LifePermille >= phase6EmeiHealThreshold {
+			continue
+		}
+		if !found || skillID == phase6EmeiHealSkillID && phase6EmeiAllyLessInjured(ally, selected) {
+			selected, found = ally, true
+		}
+	}
+	return selected, found
+}
+
+func phase6EmeiAllyLessInjured(left, right phase6EmeiAlly) bool {
+	if left.entity.LifePermille != right.entity.LifePermille {
+		return left.entity.LifePermille < right.entity.LifePermille
+	}
+	if left.entity.CurrentLife != right.entity.CurrentLife {
+		return left.entity.CurrentLife < right.entity.CurrentLife
+	}
+	return left.entity.ID < right.entity.ID
+}
+
+func phase6SupportRange(radius int32) uint32 {
+	if radius <= 0 || uint32(radius) > phase6SafeCastMax {
+		return phase6SafeCastMax
+	}
+	return uint32(radius)
+}
+
+// phase6RotationRules lọc rotation của route theo cấp nhân vật và nhóm hành
+// động sát thương/khống chế, sắp theo Priority tăng dần.
+func (b *Bot) phase6RotationRules(data *gsfightplan.Data, faction, route, playerLevel uint8) []gsfightplan.RotationRule {
+	if b == nil || data == nil {
+		return nil
+	}
+	if b.phase6RotationRulesData == data && b.phase6RotationRulesFaction == faction &&
+		b.phase6RotationRulesRoute == route && b.phase6RotationRulesLevel == playerLevel {
+		return b.phase6RotationRulesCached
+	}
+	routeKey := fmt.Sprintf("%d:%d", faction, route)
+	rules := make([]gsfightplan.RotationRule, 0, 8)
+	for _, rule := range data.Rotations {
+		if rule.RouteKey != routeKey {
+			continue
+		}
+		if _, combat := phase6RotationCombatActions[rule.Action]; !combat {
+			continue
+		}
+		if playerLevel < rule.MinLevel || rule.MaxLevel != 0 && playerLevel > rule.MaxLevel {
+			continue
+		}
+		rules = append(rules, rule)
+	}
+	for index := 1; index < len(rules); index++ {
+		for cursor := index; cursor > 0 && rules[cursor].Priority < rules[cursor-1].Priority; cursor-- {
+			rules[cursor], rules[cursor-1] = rules[cursor-1], rules[cursor]
+		}
+	}
+	b.phase6RotationRulesData = data
+	b.phase6RotationRulesFaction = faction
+	b.phase6RotationRulesRoute = route
+	b.phase6RotationRulesLevel = playerLevel
+	b.phase6RotationRulesCached = rules
+	return rules
+}
+
+func (b *Bot) phase6RotationSkillLevel(snapshot ServerSnapshot, skillID int32) (int32, bool) {
+	for _, skill := range snapshot.Skills.Skills {
+		if skill.SkillID != skillID {
+			continue
+		}
+		return skill.Level, skill.HasLevel && skill.Level > 0
+	}
+	return 0, false
+}
+
+func (b *Bot) phase6RotationSkillForbidden(snapshot ServerSnapshot, skillID int32) (int32, bool) {
+	for _, skill := range snapshot.Skills.Skills {
+		if skill.SkillID != skillID {
+			continue
+		}
+		return skill.Forbidden, skill.HasForbidden
+	}
+	return 0, false
+}
+
+// phase6RotationSkillCooldown kiểm tra đồng hồ hồi chiêu cục bộ. Mốc khởi
+// động là gói 93/89 (xem phase6RotationMarkCooldown); CDERR (89 lý do
+// Cooldown) cộng thêm một giây an toàn.
+func (b *Bot) phase6RotationSkillCooldown(skillID int32, now time.Time) bool {
+	if b.phase6RotationReadyAt == nil {
+		return false
+	}
+	readyAt, exists := b.phase6RotationReadyAt[skillID]
+	return exists && now.Before(readyAt)
+}
+
+// phase6RotationMarkCooldown đặt đồng hồ hồi chiêu cho skillID sau khi gói 93
+// xác nhận cast. Không có đường cong cooldown thì dùng một giây mặc định.
+func (b *Bot) phase6RotationMarkCooldown(skillID int32, now time.Time) {
+	if b == nil {
+		return
+	}
+	if b.phase6RotationReadyAt == nil {
+		b.phase6RotationReadyAt = make(map[int32]time.Time)
+	}
+	level := b.phase6RotationLastCastLevel[skillID]
+	cooldown := 0.0
+	if data := gsfightplan.Canonical(); data != nil {
+		if curve, exists := data.Curve(skillID); exists {
+			if level > 0 && level < 256 {
+				cooldown = curve.At(uint8(level))
+			} else if len(curve.Cooldown) > 0 {
+				cooldown = curve.At(curve.Cooldown[len(curve.Cooldown)-1].Level)
+			}
+		}
+	}
+	if cooldown <= 0 {
+		cooldown = 1
+	}
+	b.phase6RotationReadyAt[skillID] = now.Add(time.Duration(cooldown * float64(time.Second)))
+}
+
+// phase6RotationMarkCooldownError thực hiện chính sách CDERR +1s: server báo
+// hồi chiêu chưa xong dù đồng hồ cục bộ đã hết — lệch đồng hồ, nới thêm một
+// giây cho lần sau.
+func (b *Bot) phase6RotationMarkCooldownError(skillID int32, now time.Time) {
+	if b == nil {
+		return
+	}
+	readyAt := now.Add(time.Second)
+	if previous, exists := b.phase6RotationReadyAt[skillID]; exists && previous.After(readyAt) {
+		readyAt = previous
+	}
+	if b.phase6RotationReadyAt == nil {
+		b.phase6RotationReadyAt = make(map[int32]time.Time)
+	}
+	b.phase6RotationReadyAt[skillID] = readyAt
+}
+
+// phase6RotationTarget chọn mục tiêu cho rotation: ưu tiên lease dùng chung
+// của đội (đồng bộ với targeting), không có thì tự chọn qua bộ so sánh với
+// chính sách giữ mục tiêu cục bộ.
+func (b *Bot) phase6RotationTarget(snapshot ServerSnapshot, now time.Time) (gsworld.Entity, bool) {
+	if b == nil || b.world == nil {
+		return gsworld.Entity{}, false
+	}
+	worldRevision := b.world.Revision()
+	key := phase6CombatPlanKey(snapshot, now, worldRevision)
+	if b.phase6CombatPlanCache.matches(key) && b.phase6CombatPlanCache.targetValid {
+		cache := &b.phase6CombatPlanCache
+		return cache.target, cache.targetFound
+	}
+	registrySnapshot, _, partyKnown := b.observePhase6Party(snapshot, now)
+	if partyKnown && registrySnapshot.HasTarget && registrySnapshot.Target.ValidAt(now) &&
+		b.phase6TargetLeaseValid(snapshot, registrySnapshot.Target, now) {
+		if entity, known := b.world.Entity(registrySnapshot.Target.TargetNpcID); known {
+			b.phase6RotationHoldTarget(entity.ID, registrySnapshot.Target.SelectedAt)
+			return b.cachePhase6RotationTarget(key, entity, true)
+		}
+	}
+	input, ok := b.phase6TargetSelectionInputWithHold(snapshot, now, 0, nil,
+		b.phase6RotationHoldNpcID, b.phase6RotationHoldSince)
+	if !ok {
+		return b.cachePhase6RotationTarget(key, gsworld.Entity{}, false)
+	}
+	selection, selected := gscombat.SelectTarget(input)
+	if !selected {
+		b.phase6RotationHoldNpcID = 0
+		b.phase6RotationHoldSince = time.Time{}
+		return b.cachePhase6RotationTarget(key, gsworld.Entity{}, false)
+	}
+	b.phase6RotationHoldTarget(selection.Candidate.NpcID, selection.BuiltAt)
+	entity, known := b.world.Entity(selection.Candidate.NpcID)
+	return b.cachePhase6RotationTarget(key, entity, known)
+}
+
+func (b *Bot) cachePhase6RotationTarget(key phase6CombatPlanCacheKey,
+	target gsworld.Entity, found bool) (gsworld.Entity, bool) {
+	cache := &b.phase6CombatPlanCache
+	if !cache.matches(key) {
+		*cache = phase6CombatPlanCache{key: key}
+	}
+	cache.targetValid = true
+	cache.targetFound = found
+	cache.target = target
+	return target, found
+}
+
+func (b *Bot) phase6RotationHoldTarget(npcID uint32, selectedAt time.Time) {
+	if b == nil || npcID == 0 || npcID == b.phase6RotationHoldNpcID {
+		return
+	}
+	b.phase6RotationHoldNpcID = npcID
+	b.phase6RotationHoldSince = selectedAt
+}
+
+// phase6RotationRangeMPS xác định tầm thi triển của một rule: ưu tiên tầm
+// của rule, sau đó tầm profile, cap bằng SafeCastMax (spec 04 §3.1).
+func (b *Bot) phase6RotationRangeMPS(rule gsfightplan.RotationRule, profile gsfightplan.SkillProfile) uint32 {
+	rangeMPS := uint32(rule.AttackRadiusMPS)
+	if rangeMPS == 0 {
+		if profile.AttackRadiusMPS > 0 {
+			rangeMPS = uint32(profile.AttackRadiusMPS)
+		} else {
+			rangeMPS = phase6SafeCastMax
+		}
+	}
+	if rangeMPS > phase6SafeCastMax {
+		return phase6SafeCastMax
+	}
+	return rangeMPS
+}

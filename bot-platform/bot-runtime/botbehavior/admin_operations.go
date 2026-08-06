@@ -17,5 +17,15 @@ type AdminOperations interface {
 	RequestEnhanceEquipmentDirect(role string, equipmentID uint32, fromEnhance, targetEnhance uint8,
 		crystalIDs []uint32, now time.Time) (string, error)
 	RequestEnhanceTransferDirect(role string, oldID, newID uint32, expectedEnhance uint8, now time.Time) (string, error)
+	// RequestResetSkillPoint xin tẩy tủy. expected_level/faction/route chặn yêu
+	// cầu cũ tới muộn; generation chặn trùng lặp qua restart (spec 03 §3.4).
+	RequestResetSkillPoint(role string, level, faction, route uint8, buildVersion string,
+		generation uint64, now time.Time) (string, error)
+	// RequestSkillBookPurchase xin server phát mật tịch đúng bậc cho cấp hiện
+	// tại (spec 03 §5.2).
+	RequestSkillBookPurchase(role string, faction, route uint8, level byte, now time.Time) (string, error)
+	// RequestSkillBookTrain runs the server-owned bounded fast-training flow on
+	// the currently equipped manual (spec 03 SS5.3).
+	RequestSkillBookTrain(role string, now time.Time) (string, error)
 	OperationStatus(requestID string) (status, detail string, found bool)
 }

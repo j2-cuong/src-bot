@@ -91,8 +91,9 @@ func (item Item) HasSyncFields(fields SyncFields) bool {
 
 // Inventory giữ toàn bộ vật phẩm bot biết. An toàn khi dùng từ nhiều goroutine.
 type Inventory struct {
-	mu    sync.RWMutex
-	items map[uint32]Item
+	mu       sync.RWMutex
+	items    map[uint32]Item
+	revision uint64
 }
 
 // NewInventory tạo một túi đồ rỗng.
@@ -186,7 +187,11 @@ func (i *Inventory) applySync(payload []byte) {
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if previous, exists := i.items[id]; exists && previous == item {
+		return
+	}
 	i.items[id] = item
+	i.revision++
 }
 
 // applyCount đọc KITEM_COUNT_SYNC (7 byte): item id và số lượng stack mới.
@@ -204,9 +209,14 @@ func (i *Inventory) applyCount(payload []byte) {
 	if !ok {
 		return
 	}
-	item.Count = gsprotocol.U16(payload, 5)
-	item.Synced |= SyncCount
-	i.items[id] = item
+	updated := item
+	updated.Count = gsprotocol.U16(payload, 5)
+	updated.Synced |= SyncCount
+	if updated == item {
+		return
+	}
+	i.items[id] = updated
+	i.revision++
 }
 
 // remove xoá một vật phẩm khỏi túi khi server báo đã mất.
@@ -216,7 +226,11 @@ func (i *Inventory) remove(id uint32) {
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if _, exists := i.items[id]; !exists {
+		return
+	}
 	delete(i.items, id)
+	i.revision++
 }
 
 // Find tìm vật phẩm đầu tiên khớp một trong các loại đã cho. Dùng để tìm Càn
@@ -245,6 +259,82 @@ func (i *Inventory) FindID(id uint32) (Item, bool) {
 	return item, ok
 }
 
+// FindAt tra một vật phẩm theo vị trí ô.
+func (i *Inventory) FindAt(room, x, y uint8) (Item, bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	for _, item := range i.items {
+		if item.Room == room && item.X == x && item.Y == y {
+			return item, true
+		}
+	}
+	return Item{}, false
+}
+
+// ApplySwitch đổi chỗ đúng hai vật phẩm kỳ vọng theo kết quả của gói
+// s2c_switchitem (126): item ở pick chuyển về drop, item ở drop chuyển về pick.
+//
+// Server chỉ gửi gói kết quả này sau lệnh mặc đồ, KHÔNG gửi thêm s2c_syncitem
+// (98), nên nơi xử lý kết quả phải tự cập nhật túi cục bộ nếu không muốn chờ
+// đợi vô ích. Kiểm tra và đổi chỗ diễn ra trong cùng một critical section để
+// không thể cập nhật nửa chừng khi inventory đổi giữa hai lần tra cứu.
+func (i *Inventory) ApplySwitch(result SwitchResult, expectedPickID, expectedDropID uint32) (uint32, uint32) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	fromPick, pickOK := i.findAt(result.PickRoom, result.PickX, result.PickY)
+	fromDrop, dropOK := i.findAt(result.DropRoom, result.DropX, result.DropY)
+	if !pickOK || !dropOK || fromPick.ID != expectedPickID || fromDrop.ID != expectedDropID {
+		return 0, 0
+	}
+	fromPick.Room = result.DropRoom
+	fromPick.X = result.DropX
+	fromPick.Y = result.DropY
+	i.items[fromPick.ID] = fromPick
+	fromDrop.Room = result.PickRoom
+	fromDrop.X = result.PickX
+	fromDrop.Y = result.PickY
+	i.items[fromDrop.ID] = fromDrop
+	i.revision++
+	return fromPick.ID, fromDrop.ID
+}
+
+// ApplyEquipResult applies a successful equip result when the server does not
+// follow it with an item-sync packet. The destination slot may be empty.
+func (i *Inventory) ApplyEquipResult(result SwitchResult, expectedPickID uint32) bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	fromPick, pickOK := i.findAt(result.PickRoom, result.PickX, result.PickY)
+	if !pickOK || fromPick.ID != expectedPickID || result.DropRoom != RoomEquip {
+		return false
+	}
+	fromDrop, dropOK := i.findAt(result.DropRoom, result.DropX, result.DropY)
+	if dropOK && fromDrop.ID == expectedPickID {
+		return false
+	}
+	fromPick.Room = result.DropRoom
+	fromPick.X = result.DropX
+	fromPick.Y = result.DropY
+	i.items[fromPick.ID] = fromPick
+	if dropOK {
+		fromDrop.Room = result.PickRoom
+		fromDrop.X = result.PickX
+		fromDrop.Y = result.PickY
+		i.items[fromDrop.ID] = fromDrop
+	}
+	i.revision++
+	return true
+}
+
+// findAt tra item theo vị trí, gọi khi đã giữ mu.
+func (i *Inventory) findAt(room, x, y uint8) (Item, bool) {
+	for _, item := range i.items {
+		if item.Room == room && item.X == x && item.Y == y {
+			return item, true
+		}
+	}
+	return Item{}, false
+}
+
 // Snapshot trả về bản sao toàn bộ vật phẩm đang theo dõi.
 //
 // Thứ tự map trong Go là ngẫu nhiên, nên hàm này sắp xếp theo (Room, Y, X) để
@@ -253,9 +343,40 @@ func (i *Inventory) FindID(id uint32) (Item, bool) {
 func (i *Inventory) Snapshot() []Item {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
+	return snapshotItemsLocked(i.items)
+}
 
-	result := make([]Item, 0, len(i.items))
-	for _, item := range i.items {
+// SnapshotWithRevision returns a sorted copy and the mutation revision observed
+// under the same read lock. Callers can retain the revision to skip rebuilding
+// derived views until the inventory actually changes.
+func (i *Inventory) SnapshotWithRevision() ([]Item, uint64) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return snapshotItemsLocked(i.items), i.revision
+}
+
+// SnapshotIfChanged returns a sorted copy only when the inventory revision is
+// newer than revision. The revision and changed flag are read atomically with
+// the item map, so a caller never pairs stale items with a newer revision.
+func (i *Inventory) SnapshotIfChanged(revision uint64) (items []Item, current uint64, changed bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	if i.revision == revision {
+		return nil, i.revision, false
+	}
+	return snapshotItemsLocked(i.items), i.revision, true
+}
+
+// Revision returns the current mutation revision without copying the bag.
+func (i *Inventory) Revision() uint64 {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.revision
+}
+
+func snapshotItemsLocked(itemsByID map[uint32]Item) []Item {
+	result := make([]Item, 0, len(itemsByID))
+	for _, item := range itemsByID {
 		result = append(result, item)
 	}
 	sort.Slice(result, func(a, b int) bool {

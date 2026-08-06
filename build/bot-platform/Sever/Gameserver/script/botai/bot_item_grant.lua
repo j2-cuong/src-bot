@@ -53,6 +53,8 @@ tb.nHeartbeatMax  = 20;     -- nhịp tim cũ hơn mức này coi như phiên bo
 tb.tbAllowedItem = {
 	["18,1,85,1"] = 1,
 	["18,1,91,1"] = 1,
+	["18,1,320,1"] = 1,
+	["1,15,7,1"] = 1,
 };
 
 -- Danh sách trắng MỐC BẠC được phép nâng tới. Đúng hai hằng số của server:

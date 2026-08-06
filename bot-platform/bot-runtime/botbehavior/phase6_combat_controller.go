@@ -1,0 +1,364 @@
+package botbehavior
+
+import (
+	"errors"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/gsworld"
+	"kiemthe/bot-platform/bot-runtime/mapdata"
+)
+
+var errPhase6CombatDefinitionMissing = errors.New("phase6 combat definition missing")
+
+// Các hằng số vận hành của CombatController (spec 05 §3, spec 04 §3.1).
+const (
+	// phase6CombatApproachMargin là khoảng dừng trước tầm thi triển khi tiến
+	// vào: dừng sớm hơn tầm một chút để chuyển trạng thái mượt.
+	phase6CombatApproachMargin uint32 = 12
+	// phase6CombatCrowdMin là khoảng cách tối thiểu với mục tiêu: đứng sát
+	// quá thì lùi ra (spec 05 §3.3 crowded).
+	phase6CombatCrowdMin uint32 = 90
+)
+
+// phase6CombatState là 6 trạng thái của CombatController (spec 05 §3.2).
+type phase6CombatState string
+
+const (
+	phase6CombatDisabled   phase6CombatState = "disabled"
+	phase6CombatIdle       phase6CombatState = "idle"
+	phase6CombatBuffing    phase6CombatState = "buffing"
+	phase6CombatEngaged    phase6CombatState = "engaged"
+	phase6CombatDead       phase6CombatState = "dead"
+	phase6CombatRecovering phase6CombatState = "recovering"
+)
+
+// 20 mã lý do của CombatController (spec 05 §3.2). Lý do là chuỗi cố định để
+// log và scheduler đối chiếu được; không phải thông báo cho người dùng.
+const (
+	phase6CombatReasonDisabled             = "DISABLED"
+	phase6CombatReasonSafeZone             = "SAFE_ZONE"
+	phase6CombatReasonLifecycleBlocked     = "LIFECYCLE_BLOCKED"
+	phase6CombatReasonDead                 = "DEAD"
+	phase6CombatReasonReviving             = "REVIVING"
+	phase6CombatReasonPostReviveRecovering = "POST_REVIVE_RECOVERING"
+	phase6CombatReasonBuffing              = "BUFFING"
+	phase6CombatReasonNoTarget             = "NO_TARGET"
+	phase6CombatReasonTargetBanned         = "TARGET_BANNED"
+	phase6CombatReasonTargetUnreachable    = "TARGET_UNREACHABLE"
+	phase6CombatReasonRouteMismatch        = "ROUTE_MISMATCH"
+	phase6CombatReasonSkillUnlearned       = "SKILL_UNLEARNED"
+	phase6CombatReasonAllForbidden         = "ALL_FORBIDDEN"
+	phase6CombatReasonSkillForbidden       = "SKILL_FORBIDDEN"
+	phase6CombatReasonWeaponMismatch       = "WEAPON_MISMATCH"
+	phase6CombatReasonCooldown             = "COOLDOWN"
+	phase6CombatReasonRangeOutside         = "RANGE_OUTSIDE"
+	phase6CombatReasonMovementLeaseHeld    = "MOVEMENT_LEASE_HELD"
+	phase6CombatReasonSkillStateUnknown    = "SKILL_STATE_UNKNOWN"
+	phase6CombatReasonStandingBy           = "STANDING_BY"
+)
+
+// phase6CombatControllerState tính trạng thái hiện tại của controller từ
+// snapshot (pure function, không giữ state phiên). Lý do chi tiết đi kèm để
+// reconcile/step ghi log đúng nguồn chặn.
+func (b *Bot) phase6CombatControllerState(snapshot ServerSnapshot, now time.Time) (phase6CombatState, string) {
+	state, reason := b.phase6CombatControllerStateUnbounded(snapshot, now)
+	if state != phase6CombatEngaged {
+		b.releasePhase6Engaged()
+		return state, reason
+	}
+	if !b.phase6EngagedQuotaAllowed() {
+		return phase6CombatIdle, phase6CombatReasonStandingBy
+	}
+	return state, reason
+}
+
+func (b *Bot) phase6CombatControllerStateUnbounded(snapshot ServerSnapshot, now time.Time) (phase6CombatState, string) {
+	if b == nil {
+		return phase6CombatDisabled, phase6CombatReasonDisabled
+	}
+	character := snapshot.Character
+	if !character.LifeStateKnown {
+		return phase6CombatDisabled, phase6CombatReasonSkillStateUnknown
+	}
+	switch character.LifeState {
+	case CharacterLifeDead:
+		return phase6CombatDead, phase6CombatReasonDead
+	case CharacterLifeReviving:
+		return phase6CombatRecovering, phase6CombatReasonReviving
+	}
+	if b.lifecycleBlocked {
+		return phase6CombatRecovering, phase6CombatReasonLifecycleBlocked
+	}
+	if b.postRevivePending {
+		return phase6CombatRecovering, phase6CombatReasonPostReviveRecovering
+	}
+	if b.phase6BuffFSM != nil {
+		if _, pending := b.phase6BuffFSM.Pending(); pending {
+			return phase6CombatBuffing, phase6CombatReasonBuffing
+		}
+	}
+	if character.SafeZoneKnown && character.SafeZone {
+		return phase6CombatIdle, phase6CombatReasonSafeZone
+	}
+	if character.CombatGeneration == 0 || !character.IdentityKnown || character.Faction == 0 || character.Route == 0 {
+		return phase6CombatIdle, phase6CombatReasonRouteMismatch
+	}
+	_, status, reason := b.phase6CombatMovementPlan(snapshot, now)
+	if status == TaskStatusReady {
+		return phase6CombatEngaged, reason
+	}
+	switch reason {
+	case "rotation_cooldown", "rotation_no_rule_ready":
+		return phase6CombatIdle, phase6CombatReasonCooldown
+	case "rotation_target_unavailable":
+		return phase6CombatIdle, phase6CombatReasonNoTarget
+	case "all_skills_forbidden":
+		return phase6CombatIdle, phase6CombatReasonAllForbidden
+	case "skill_forbid_unknown", "skill_snapshot_unknown", "weapon_state_unknown", "safe_zone_unknown":
+		return phase6CombatIdle, phase6CombatReasonSkillStateUnknown
+	}
+	return phase6CombatIdle, phase6CombatReasonStandingBy
+}
+
+func (b *Bot) phase6CombatMovementPlan(snapshot ServerSnapshot, now time.Time) (Phase6CastPlan, TaskStatus, string) {
+	if b == nil {
+		return Phase6CastPlan{}, TaskStatusFailedSafe, "combat_unconfigured"
+	}
+	worldRevision := uint64(0)
+	if b.world != nil {
+		worldRevision = b.world.Revision()
+	}
+	key := phase6CombatPlanKey(snapshot, now, worldRevision)
+	if b.phase6CombatPlanCache.matches(key) && b.phase6CombatPlanCache.movementValid {
+		cache := &b.phase6CombatPlanCache
+		return cache.movementPlan, cache.movementStatus, cache.movementReason
+	}
+	castPlan, castStatus, castReason := b.phase6CombatCastPlan(snapshot, now)
+	if castStatus == TaskStatusReady {
+		return b.cachePhase6CombatMovement(key, castPlan, castStatus, castReason)
+	}
+	approachPlan, approachStatus, approachReason := b.phase6RotationApproachPlan(snapshot, now)
+	if approachStatus == TaskStatusReady {
+		return b.cachePhase6CombatMovement(key, approachPlan, approachStatus, "rotation_approach_ready")
+	}
+	if castStatus != TaskStatusNotApplicable {
+		return b.cachePhase6CombatMovement(key, castPlan, castStatus, castReason)
+	}
+	return b.cachePhase6CombatMovement(key, approachPlan, approachStatus, approachReason)
+}
+
+func (b *Bot) cachePhase6CombatMovement(key phase6CombatPlanCacheKey, plan Phase6CastPlan,
+	status TaskStatus, reason string) (Phase6CastPlan, TaskStatus, string) {
+	cache := &b.phase6CombatPlanCache
+	if !cache.matches(key) {
+		*cache = phase6CombatPlanCache{key: key}
+	}
+	cache.movementValid = true
+	cache.movementPlan, cache.movementStatus, cache.movementReason = plan, status, reason
+	return plan, status, reason
+}
+
+// registerPhase6CombatApproachTask đăng ký task di chuyển của CombatController
+// (approach/reposition/leash). Chỉ chạy khi cả shadow lẫn cast được bật.
+func (b *Bot) registerPhase6CombatApproachTask() error {
+	if b == nil || b.scheduler == nil || !b.config.CombatShadow || !b.config.CombatCast {
+		return nil
+	}
+	definition, ok := FutureTaskDefinition(TaskIDFutureCombatApproach)
+	if !ok {
+		return errPhase6CombatDefinitionMissing
+	}
+	definition.Dependencies = []TaskID{}
+	definition.RequiredSnapshots = []SnapshotKind{
+		SnapshotCharacter, SnapshotWorld, SnapshotSkills, SnapshotEquipment, SnapshotTeam,
+	}
+	definition.RequiredLeases = []LeaseKind{LeaseMovement}
+	definition.ConflictsWithItemWorkflow = true
+	return b.scheduler.Register(TaskRegistration{
+		Definition: definition,
+		Reconcile:  b.reconcilePhase6CombatApproach,
+		Step:       b.stepPhase6CombatApproach,
+	})
+}
+
+func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return taskWaitingData("server_snapshot_unavailable")
+	}
+	state, reason := b.phase6CombatControllerState(snapshot, context.Now)
+	if state != phase6CombatEngaged {
+		return TaskEvaluation{Status: TaskStatusNotApplicable, TriggerReason: "combat_state_standby",
+			BlockReason: "combat_state_" + string(state) + ":" + reason}
+	}
+	// Movement planning dùng đúng rotation READY kế tiếp, nhưng không bắt mục
+	// tiêu phải nằm trong tầm trước khi xin lease di chuyển.
+	plan, status, planReason := b.phase6CombatMovementPlan(snapshot, context.Now)
+	if status != TaskStatusReady {
+		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "combat_horizon_closed",
+			BlockReason: planReason, NextEligibleAt: context.Now.Add(taskPollInterval)}
+	}
+	target := plan.Target
+	distance := phase6DistanceSquared(snapshot.Character.Position, target.Position)
+	if distance <= phase6DistanceSquaredLimit(plan.RangeMPS) {
+		if snapshot.Character.MountedKnown && snapshot.Character.Mounted {
+			return taskReadyWithLeases("combat_dismount_due", []LeaseKind{LeaseMovement})
+		}
+		// Đã trong tầm — cast task lo phần thi triển, controller đứng yên.
+		return taskNotApplicable("combat_in_cast_range")
+	}
+	withinLeash, leashKnown := b.phase6CombatTargetWithinLeaderLeash(snapshot, context.Now, target)
+	if !leashKnown {
+		return taskWaitingData("combat_leader_anchor_unknown")
+	}
+	if !withinLeash {
+		// Mức 3 — leash break: mục tiêu rời xa quá dây xích cứng. Không đuổi;
+		// bỏ mục tiêu, để follow/traveler đưa về vị trí đội.
+		b.phase6RotationHoldNpcID = 0
+		b.phase6RotationHoldSince = time.Time{}
+		b.logPhase6LeashBreak(target.ID, context.Now)
+		return taskNotApplicable("combat_leash_break")
+	}
+	return taskReadyWithLeases("combat_approach_due", []LeaseKind{LeaseMovement})
+}
+
+func (b *Bot) logPhase6LeashBreak(targetNpcID uint32, now time.Time) {
+	if b == nil || b.log == nil || targetNpcID == 0 {
+		return
+	}
+	if b.phase6LeashBreakLogTarget == targetNpcID &&
+		!b.phase6LeashBreakLogAt.IsZero() && now.Sub(b.phase6LeashBreakLogAt) < 2*time.Second {
+		return
+	}
+	b.phase6LeashBreakLogTarget = targetNpcID
+	b.phase6LeashBreakLogAt = now
+	b.log.Event("COMBAT_LEASH_BREAK", "target_npc_id", targetNpcID, "outbound", false)
+}
+
+func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "snapshot_pending",
+			BlockReason: "server_snapshot_unavailable"}
+	}
+	now := context.Now
+	state, reason := b.phase6CombatControllerState(snapshot, now)
+	if state != phase6CombatEngaged {
+		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "combat_state_standby",
+			BlockReason: "combat_state_" + string(state) + ":" + reason}
+	}
+	plan, status, planReason := b.phase6CombatMovementPlan(snapshot, now)
+	if status != TaskStatusReady {
+		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "combat_horizon_closed",
+			BlockReason: planReason, NextEligibleAt: now.Add(taskPollInterval)}
+	}
+	distance := phase6DistanceSquared(snapshot.Character.Position, plan.Target.Position)
+	if distance <= phase6DistanceSquaredLimit(plan.RangeMPS) {
+		if b.mover != nil && b.mover.MountedKnown() && b.mover.Mounted() {
+			// Dismount only after reaching cast range; doing it while approaching
+			// would make the generic mover mount again before sending its run leg.
+			b.mover.Dismount(now, "combat_cast_range")
+			return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "combat_dismount_pending",
+				NextEligibleAt: now.Add(taskPollInterval), PendingOperation: "combat_dismount",
+				RetainLeases: []LeaseKind{LeaseMovement}}
+		}
+		if b.mover != nil && b.mover.Busy() {
+			b.mover.Stop(now, "combat_in_cast_range")
+		}
+		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "combat_in_cast_range"}
+	}
+	withinLeash, leashKnown := b.phase6CombatTargetWithinLeaderLeash(snapshot, now, plan.Target)
+	if !leashKnown {
+		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "combat_leader_anchor_unknown"}
+	}
+	if !withinLeash {
+		b.phase6RotationHoldNpcID = 0
+		b.phase6RotationHoldSince = time.Time{}
+		if b.mover != nil && b.mover.Busy() {
+			b.mover.Stop(now, "combat_leash_break")
+		}
+		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "combat_leash_break"}
+	}
+	if b.mover != nil && b.mover.Busy() {
+		b.mover.Tick(now)
+		return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "combat_approach_pending",
+			NextEligibleAt: now.Add(taskPollInterval), PendingOperation: "combat_approach",
+			RetainLeases: []LeaseKind{LeaseMovement}}
+	}
+	character := snapshot.Character
+	destination, ok := b.phase6CombatApproachDestination(character.Position, plan.Target.Position, plan.RangeMPS)
+	if !ok {
+		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "combat_position_unstable",
+			BlockReason: "self_or_target_position_invalid"}
+	}
+	if b.mover == nil || !b.mover.GoTo(now, destination, false) {
+		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "combat_approach_refused",
+			BlockReason: "mover_unavailable"}
+	}
+	b.log.Event("COMBAT_APPROACH", "target_npc_id", plan.Target.ID,
+		"destination_x", destination.X, "destination_y", destination.Y,
+		"range_mps", plan.RangeMPS, "outbound", true)
+	return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "combat_approach_pending",
+		NextEligibleAt: now.Add(taskPollInterval), PendingOperation: "combat_approach",
+		RetainLeases: []LeaseKind{LeaseMovement}}
+}
+
+// phase6CombatApproachDestination tính điểm dừng: cách mục tiêu một khoảng
+// bằng tầm thi triển trừ biên an toàn, lùi ra nếu đứng quá sát (crowded).
+func (b *Bot) phase6CombatApproachDestination(self, target gsworld.Position, rangeMPS uint32) (mapdata.Point, bool) {
+	dx := float64(int64(target.X) - int64(self.X))
+	dy := float64(int64(target.Y) - int64(self.Y))
+	distance := sqrtFloat(dx*dx + dy*dy)
+	if distance < 1 {
+		return mapdata.Point{}, false
+	}
+	desired := float64(rangeMPS)
+	if rangeMPS > phase6CombatApproachMargin {
+		desired -= float64(phase6CombatApproachMargin)
+	} else {
+		desired = 0
+	}
+	if distance < float64(phase6CombatCrowdMin) {
+		desired = float64(phase6CombatCrowdMin)
+	}
+	scale := desired / distance
+	return mapdata.Point{
+		X: int32(float64(target.X) - dx*scale),
+		Y: int32(float64(target.Y) - dy*scale),
+	}, true
+}
+
+func (b *Bot) phase6CombatTargetWithinLeaderLeash(snapshot ServerSnapshot, now time.Time,
+	target gsworld.Entity) (bool, bool) {
+	if b == nil || b.world == nil {
+		return false, false
+	}
+	self, known := b.world.Self()
+	if !known {
+		return false, false
+	}
+	_, leaderPosition, _, _, anchorKnown := b.phase6CombatLeaderAnchor(
+		snapshot, now, self, b.world.Revision(),
+	)
+	if !anchorKnown {
+		return false, false
+	}
+	return phase6DistanceSquared(leaderPosition, target.Position) <=
+		phase6DistanceSquaredLimit(phase6HardLeashRadius), true
+}
+
+func phase6DistanceSquaredLimit(radius uint32) uint64 {
+	limit := uint64(radius)
+	return limit * limit
+}
+
+func sqrtFloat(value float64) float64 {
+	if value <= 0 {
+		return 0
+	}
+	guess := value
+	for range 24 {
+		guess = 0.5 * (guess + value/guess)
+	}
+	return guess
+}

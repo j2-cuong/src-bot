@@ -72,19 +72,20 @@ type Snapshot struct {
 	ObservationRevision uint64
 	ContentRevision     uint64
 	ObservedAt          time.Time
-	States              []TrackedState
-	Receipt             SkillCastObservation
-	HasReceipt          bool
-	DirectCast          SkillCastObservation
-	HasDirectCast       bool
-	Failure             SkillFailureObservation
-	HasFailure          bool
-	Death               DeathObservation
-	HasDeath            bool
-	Revive              ReviveObservation
-	HasRevive           bool
-	SkillLevel          SkillLevelObservationRecord
-	HasSkillLevel       bool
+	// States is an immutable, revision-cached view. Callers must not modify it.
+	States        []TrackedState
+	Receipt       SkillCastObservation
+	HasReceipt    bool
+	DirectCast    SkillCastObservation
+	HasDirectCast bool
+	Failure       SkillFailureObservation
+	HasFailure    bool
+	Death         DeathObservation
+	HasDeath      bool
+	Revive        ReviveObservation
+	HasRevive     bool
+	SkillLevel    SkillLevelObservationRecord
+	HasSkillLevel bool
 }
 
 // Tracker reduces combat observations. Death and revive remain events here;
@@ -93,8 +94,11 @@ type Snapshot struct {
 type Tracker struct {
 	mu sync.RWMutex
 
-	snapshot Snapshot
-	states   map[StateKey]TrackedState
+	snapshot             Snapshot
+	states               map[StateKey]TrackedState
+	statesRevision       uint64
+	cachedStatesRevision uint64
+	cachedStates         []TrackedState
 }
 
 func NewTracker() *Tracker {
@@ -123,6 +127,9 @@ func (tracker *Tracker) SetGeneration(generation uint64, observedAt time.Time) {
 		state.ObservedAt = observedAt
 		state.Generation = generation
 		tracker.states[key] = state
+	}
+	if len(tracker.states) > 0 {
+		tracker.statesRevision++
 	}
 }
 
@@ -167,7 +174,11 @@ func (tracker *Tracker) ApplyAt(packet gsprotocol.Packet, observedAt time.Time) 
 			return true, err
 		}
 		revision := nextObservation()
-		changed := tracker.invalidateActorStatesLocked(death.NpcID, revision, observedAt)
+		statesChanged, statesTouched := tracker.invalidateActorStatesLocked(death.NpcID, revision, observedAt)
+		changed := statesChanged
+		if statesTouched {
+			tracker.statesRevision++
+		}
 		changed = changed || !tracker.snapshot.HasDeath || tracker.snapshot.Death.Death != death
 		tracker.snapshot.Death = DeathObservation{Death: death, ObservedAt: observedAt, Revision: revision, Generation: tracker.snapshot.Generation}
 		tracker.snapshot.HasDeath = true
@@ -209,13 +220,18 @@ func (tracker *Tracker) ApplyAt(packet gsprotocol.Packet, observedAt time.Time) 
 		}
 		revision := nextObservation()
 		markContentChanged(tracker.applyStateEffectLocked(effect, revision, observedAt))
+		tracker.statesRevision++
 	case ProtocolPlayerReviveS2C:
 		revive, err := ParsePlayerRevive(packet.Payload)
 		if err != nil {
 			return true, err
 		}
 		revision := nextObservation()
-		changed := tracker.invalidateActorStatesLocked(revive.NpcID, revision, observedAt)
+		statesChanged, statesTouched := tracker.invalidateActorStatesLocked(revive.NpcID, revision, observedAt)
+		changed := statesChanged
+		if statesTouched {
+			tracker.statesRevision++
+		}
 		changed = changed || !tracker.snapshot.HasRevive || tracker.snapshot.Revive.Revive != revive
 		tracker.snapshot.Revive = ReviveObservation{Revive: revive, ObservedAt: observedAt, Revision: revision, Generation: tracker.snapshot.Generation}
 		tracker.snapshot.HasRevive = true
@@ -266,12 +282,13 @@ func (tracker *Tracker) applyStateEffectLocked(effect StateEffect, revision uint
 	return true
 }
 
-func (tracker *Tracker) invalidateActorStatesLocked(actorID uint32, revision uint64, observedAt time.Time) bool {
-	changed := false
+func (tracker *Tracker) invalidateActorStatesLocked(actorID uint32, revision uint64,
+	observedAt time.Time) (changed, touched bool) {
 	for key, state := range tracker.states {
 		if key.AffectedID != actorID {
 			continue
 		}
+		touched = true
 		changed = changed || state.Knowledge != StateUnknown
 		state.Knowledge = StateUnknown
 		state.ObservationRevision = revision
@@ -279,30 +296,34 @@ func (tracker *Tracker) invalidateActorStatesLocked(actorID uint32, revision uin
 		state.Generation = tracker.snapshot.Generation
 		tracker.states[key] = state
 	}
-	return changed
+	return changed, touched
 }
 
 func (tracker *Tracker) Snapshot() Snapshot {
 	if tracker == nil {
 		return Snapshot{}
 	}
-	tracker.mu.RLock()
-	defer tracker.mu.RUnlock()
-	snapshot := tracker.snapshot
-	snapshot.States = make([]TrackedState, 0, len(tracker.states))
-	for _, state := range tracker.states {
-		state.Effect = cloneStateEffect(state.Effect)
-		snapshot.States = append(snapshot.States, state)
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	if tracker.cachedStatesRevision != tracker.statesRevision {
+		tracker.cachedStates = make([]TrackedState, 0, len(tracker.states))
+		for _, state := range tracker.states {
+			state.Effect = cloneStateEffect(state.Effect)
+			tracker.cachedStates = append(tracker.cachedStates, state)
+		}
+		sort.Slice(tracker.cachedStates, func(left, right int) bool {
+			if tracker.cachedStates[left].Key.AffectedID != tracker.cachedStates[right].Key.AffectedID {
+				return tracker.cachedStates[left].Key.AffectedID < tracker.cachedStates[right].Key.AffectedID
+			}
+			if tracker.cachedStates[left].Key.SkillID != tracker.cachedStates[right].Key.SkillID {
+				return tracker.cachedStates[left].Key.SkillID < tracker.cachedStates[right].Key.SkillID
+			}
+			return tracker.cachedStates[left].Key.StateType < tracker.cachedStates[right].Key.StateType
+		})
+		tracker.cachedStatesRevision = tracker.statesRevision
 	}
-	sort.Slice(snapshot.States, func(left, right int) bool {
-		if snapshot.States[left].Key.AffectedID != snapshot.States[right].Key.AffectedID {
-			return snapshot.States[left].Key.AffectedID < snapshot.States[right].Key.AffectedID
-		}
-		if snapshot.States[left].Key.SkillID != snapshot.States[right].Key.SkillID {
-			return snapshot.States[left].Key.SkillID < snapshot.States[right].Key.SkillID
-		}
-		return snapshot.States[left].Key.StateType < snapshot.States[right].Key.StateType
-	})
+	snapshot := tracker.snapshot
+	snapshot.States = tracker.cachedStates
 	return snapshot
 }
 

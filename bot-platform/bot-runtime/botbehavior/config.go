@@ -29,6 +29,9 @@ type Config struct {
 	CombatBook      bool
 	CombatFormation bool
 	CombatViewEquip bool
+	// SkillPointBudgetPerSecond là trần gói cộng điểm toàn tiến trình
+	// (spec 08 §7, mặc định 60 gói/giây). Nhỏ hơn 1 thì dùng mặc định.
+	SkillPointBudgetPerSecond int
 	// Shadow budgets bound passive target planning and post-revive stabilization.
 	CombatCandidateCap   int
 	CombatProposalTTL    time.Duration
@@ -37,6 +40,20 @@ type Config struct {
 	CombatCastQuarantine time.Duration
 	CombatCastFloor      time.Duration
 	CombatCanaryPartyMax int
+	// AuraDamageQuota caps the number of damage-aura bots in one process.
+	AuraDamageQuota int
+	// MaxConcurrentEngaged caps bots holding the process-wide combat lease.
+	// Zero disables this additional cap.
+	MaxConcurrentEngaged int
+	// Governor rates là trần gói theo nhóm hành động (spec 09 §3.4): combat,
+	// movement, dialog, item, snapshot mỗi nhóm một thùng token riêng. GovernorBurst
+	// <= 0 hoặc toàn bộ lane rate <= 0 thì governors tắt hoàn toàn (nil).
+	CombatBudgetPerSecond   float64
+	MovementBudgetPerSecond float64
+	DialogBudgetPerSecond   float64
+	ItemBudgetPerSecond     float64
+	SnapshotBudgetPerSecond float64
+	GovernorBurst           float64
 	// PacketsPerSecond and PacketBurst configure the process-wide circuit
 	// breaker. Zero keeps it disabled until fleet peak rates are measured.
 	PacketsPerSecond int
@@ -246,22 +263,31 @@ type Config struct {
 // DefaultConfig trả về cấu hình mặc định, cố tình dè dặt về tải.
 func DefaultConfig() Config {
 	return Config{
-		CombatShadow:         false,
-		CombatCast:           false,
-		CombatBuff:           false,
-		CombatAllocate:       false,
-		CombatBook:           false,
-		CombatFormation:      false,
-		CombatViewEquip:      false,
-		CombatCandidateCap:   64,
-		CombatProposalTTL:    2 * time.Second,
-		CombatReviveSettle:   1500 * time.Millisecond,
-		CombatCastTimeout:    2500 * time.Millisecond,
-		CombatCastQuarantine: 4 * time.Second,
-		CombatCastFloor:      time.Second,
-		CombatCanaryPartyMax: 3,
-		PacketsPerSecond:     0,
-		PacketBurst:          0,
+		CombatShadow:              false,
+		CombatCast:                false,
+		CombatBuff:                false,
+		CombatAllocate:            false,
+		CombatBook:                false,
+		CombatFormation:           false,
+		CombatViewEquip:           false,
+		SkillPointBudgetPerSecond: SkillPointBudgetPerSecondDefault,
+		CombatCandidateCap:        64,
+		CombatProposalTTL:         2 * time.Second,
+		CombatReviveSettle:        1500 * time.Millisecond,
+		CombatCastTimeout:         2500 * time.Millisecond,
+		CombatCastQuarantine:      4 * time.Second,
+		CombatCastFloor:           time.Second,
+		CombatCanaryPartyMax:      3,
+		AuraDamageQuota:           60,
+		MaxConcurrentEngaged:      120,
+		CombatBudgetPerSecond:     450,
+		MovementBudgetPerSecond:   375,
+		DialogBudgetPerSecond:     0,
+		ItemBudgetPerSecond:       0,
+		SnapshotBudgetPerSecond:   50,
+		GovernorBurst:             5,
+		PacketsPerSecond:          0,
+		PacketBurst:               0,
 
 		TeamReplyDelayMin: 500 * time.Millisecond,
 		TeamReplyDelayMax: 2 * time.Second,

@@ -50,6 +50,9 @@ const (
 	OpCrystalExchange        Operation = "CRYSTAL_EXCHANGE"
 	OpEnhanceEquipmentDirect Operation = "ENHANCE_EQUIPMENT_DIRECT"
 	OpEnhanceTransferDirect  Operation = "ENHANCE_TRANSFER_DIRECT"
+	OpResetSkillPoint        Operation = "RESET_SKILL_POINT"
+	OpSkillBookPurchase      Operation = "SKILLBOOK_PURCHASE"
+	OpSkillBookTrain         Operation = "SKILLBOOK_TRAIN"
 )
 
 type RosterEntry struct {
@@ -220,6 +223,47 @@ func (q *Queue) RequestKimTe(role string, equipmentID uint32, now time.Time) (st
 	return q.request(role, OpRepairKimTe, now, equipmentID)
 }
 
+// RequestResetSkillPoint xin tẩy tủy kỹ năng. Đúng 5 cột tham số: level,
+// faction, route, buildVersion, generation. Server phải từ chối yêu cầu mà
+// expected_level/faction/route không khớp nhân vật hiện tại, và bỏ qua yêu
+// cầu có generation nhỏ hơn cái đã áp — idempotent qua restart (spec 03 §3.4).
+func (q *Queue) RequestResetSkillPoint(role string, level, faction, route uint8,
+	buildVersion string, generation uint64, now time.Time) (string, error) {
+	if level == 0 {
+		return "", fmt.Errorf("expected level must be positive")
+	}
+	if faction == 0 || route == 0 {
+		return "", fmt.Errorf("expected faction and route are required")
+	}
+	if buildVersion == "" {
+		return "", fmt.Errorf("build version is required")
+	}
+	if generation == 0 {
+		return "", fmt.Errorf("generation must be positive")
+	}
+	return q.request(role, OpResetSkillPoint, now, level, faction, route, buildVersion, generation)
+}
+
+// RequestSkillBookPurchase xin phát đúng quyển mật tịch (môn phái, hệ phái)
+// và bậc cho cấp hiện tại. Server phải từ chối nếu cấp chưa đạt mốc bậc
+// (spec 03 §5.2).
+func (q *Queue) RequestSkillBookPurchase(role string, faction, route uint8, level byte, now time.Time) (string, error) {
+	if faction == 0 || route == 0 {
+		return "", fmt.Errorf("faction and route are required")
+	}
+	if level == 0 {
+		return "", fmt.Errorf("level must be positive")
+	}
+	return q.request(role, OpSkillBookPurchase, now, faction, route, level)
+}
+
+// RequestSkillBookTrain asks the GameServer to run the bounded fast-training
+// flow against the currently equipped manual. The server owns every guard and
+// mutation, and the request carries no template that could select another book.
+func (q *Queue) RequestSkillBookTrain(role string, now time.Time) (string, error) {
+	return q.request(role, OpSkillBookTrain, now)
+}
+
 // RequestCrystalExchange exchanges adjacent levels and keeps the input binding
 // state on every produced crystal.
 func (q *Queue) RequestCrystalExchange(role string, fromLevel, toLevel, bind, batches int, now time.Time) (string, error) {
@@ -338,7 +382,8 @@ func (q *Queue) request(role string, operation Operation, now time.Time, args ..
 var allowedOperations = map[Operation]struct{}{
 	OpLifeSkillLevel: {}, OpPartyDailyResource: {}, OpCraftGoodsCash: {}, OpRecycleCraftItems: {},
 	OpRepairKimTe: {}, OpCrystalExchange: {}, OpEnhanceEquipmentDirect: {},
-	OpEnhanceTransferDirect: {},
+	OpEnhanceTransferDirect: {}, OpResetSkillPoint: {}, OpSkillBookPurchase: {},
+	OpSkillBookTrain: {},
 }
 
 func (q *Queue) Receipt(requestID string) (Receipt, bool) {

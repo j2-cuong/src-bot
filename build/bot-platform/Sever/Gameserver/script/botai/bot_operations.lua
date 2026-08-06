@@ -1,6 +1,7 @@
 -- Typed bot-only server operations. This bridge is intentionally separate
 -- from bot_item_grant.lua so existing grants and cooldowns do not change.
 Require("\\script\\item\\function\\repairequip.lua");
+Require("\\script\\item\\function\\bookkarma.lua");
 Require("\\script\\iDoctor\\BuaCuongHoa\\RutCuongHoa.lua");
 
 Item.tbBotOperations = Item.tbBotOperations or {};
@@ -23,6 +24,8 @@ tb.szCraftStuffFallback = "\\bot-data\\item\\stuffitem.txt";
 tb.nPollSeconds = 3;
 tb.nMaxPerPoll = 8;
 tb.nMaxWorkPerPoll = 32;
+tb.nMaxBookKarmaPerPoll = 32;
+tb.nMaxBookKarmaTotal = 1000;
 tb.nMaxAgeSeconds = 300;
 tb.nHeartbeatMax = 20;
 tb.nHeartbeatFutureSkew = 5;
@@ -84,7 +87,7 @@ tb.tbEffects = tb.tbEffects or {};
 tb.tbPendingEffects = tb.tbPendingEffects or {};
 tb.tbRoleInFlight = tb.tbRoleInFlight or {};
 tb.tbRuntimeFailed = tb.tbRuntimeFailed or {};
-tb.nRuntimeRevision = 8;
+tb.nRuntimeRevision = 10;
 tb.nRosterLoaded = 0;
 tb.nLedgerLoaded = 0;
 
@@ -471,7 +474,9 @@ function tb:LoadEffects(nNow)
 		local bResumable = tbEffect.szOperation == "RECYCLE_CRAFT_ITEMS" or
 			tbEffect.szOperation == "CRYSTAL_EXCHANGE" or
 			tbEffect.szOperation == "ENHANCE_TRANSFER_DIRECT" or
-			tbEffect.szOperation == "ENHANCE_EQUIPMENT_DIRECT";
+			tbEffect.szOperation == "ENHANCE_EQUIPMENT_DIRECT" or
+			tbEffect.szOperation == "RESET_SKILL_POINT" or
+			tbEffect.szOperation == "SKILLBOOK_TRAIN";
 		local bPending = bResumable and nPhase >= self.EFFECT_PHASE_MUTATION_INTENT and
 			nPhase < self.EFFECT_PHASE_DONE;
 		if (tbEffect.szOperation == "REPAIR_KIMTE" and (tonumber(tbEffect.nTargetB) or 0) < 0) then
@@ -568,11 +573,55 @@ function tb:UpdateEffectPhase(szRequestId, tbEffect, nPhase)
 	if ((tbEffect.szOperation == "RECYCLE_CRAFT_ITEMS" or
 		tbEffect.szOperation == "CRYSTAL_EXCHANGE" or
 		tbEffect.szOperation == "ENHANCE_TRANSFER_DIRECT" or
-		tbEffect.szOperation == "ENHANCE_EQUIPMENT_DIRECT") and
+		tbEffect.szOperation == "ENHANCE_EQUIPMENT_DIRECT" or
+		tbEffect.szOperation == "RESET_SKILL_POINT" or
+		tbEffect.szOperation == "SKILLBOOK_TRAIN") and
 		nPhase >= self.EFFECT_PHASE_MUTATION_INTENT) then
 		self.tbPendingEffects[szRequestId] = tbEffect;
 	end
 	return 1;
+end
+
+function tb:BuildResetSkillSignature(nLevel, nFaction, nRoute, szBuildVersion, nGeneration)
+	return string.format("reset:%d:%d:%d:%.0f:%s",
+		nLevel, nFaction, nRoute, nGeneration, szBuildVersion);
+end
+
+function tb:ParseResetSkillSignature(szSignature)
+	local nLevel, nFaction, nRoute, nGeneration, szBuildVersion = string.match(
+		szSignature or "", "^reset:(%d+):(%d+):(%d+):(%d+):(.+)$");
+	if (not nLevel) then
+		return nil;
+	end
+	return {
+		nLevel = tonumber(nLevel),
+		nFaction = tonumber(nFaction),
+		nRoute = tonumber(nRoute),
+		nGeneration = tonumber(nGeneration),
+		szBuildVersion = szBuildVersion,
+	};
+end
+
+function tb:BuildBookTrainSignature(pItem)
+	return string.format("booktrain:%.0f:%d:%d:%d:%d:%d",
+		pItem.dwId, pItem.nGenre, pItem.nDetail, pItem.nParticular,
+		pItem.nLevel, tonumber(pItem.nVersion) or 0);
+end
+
+function tb:ParseBookTrainSignature(szSignature)
+	local nItemId, nGenre, nDetail, nParticular, nLevel, nVersion = string.match(
+		szSignature or "", "^booktrain:(%d+):(%d+):(%d+):(%d+):(%d+):(%d+)$");
+	if (not nItemId) then
+		return nil;
+	end
+	return {
+		nItemId = tonumber(nItemId),
+		nGenre = tonumber(nGenre),
+		nDetail = tonumber(nDetail),
+		nParticular = tonumber(nParticular),
+		nLevel = tonumber(nLevel),
+		nVersion = tonumber(nVersion),
+	};
 end
 
 function tb:Finish(szRequestId, szRole, szOperation, szStatus, szDetail)
@@ -628,6 +677,19 @@ function tb:BuildPendingEffectRow(szRequestId, tbEffect, nNow)
 		return { "v1", szRequestId, tbEffect.szRole, tbEffect.szOperation,
 			tonumber(nFrom), tonumber(nTo), tonumber(nBind), tonumber(nBatches),
 			tonumber(nSourceId) or 0, nNow };
+	elseif (tbEffect.szOperation == "RESET_SKILL_POINT") then
+		local tbMeta = self:ParseResetSkillSignature(tbEffect.szSignature);
+		if (not tbMeta) then
+			return nil;
+		end
+		return { "v1", szRequestId, tbEffect.szRole, tbEffect.szOperation,
+			tbMeta.nLevel, tbMeta.nFaction, tbMeta.nRoute, tbMeta.szBuildVersion,
+			tbMeta.nGeneration, nNow };
+	elseif (tbEffect.szOperation == "SKILLBOOK_TRAIN") then
+		if (not self:ParseBookTrainSignature(tbEffect.szSignature)) then
+			return nil;
+		end
+		return { "v1", szRequestId, tbEffect.szRole, tbEffect.szOperation, 0, nNow };
 	end
 	return nil;
 end
@@ -756,7 +818,9 @@ function tb:ProcessRow(tbRow, nNow)
 	local bAuthorizedResume = tbExistingEffect and
 		(szOperation == "RECYCLE_CRAFT_ITEMS" or szOperation == "CRYSTAL_EXCHANGE" or
 			szOperation == "ENHANCE_TRANSFER_DIRECT" or
-			szOperation == "ENHANCE_EQUIPMENT_DIRECT") and
+			szOperation == "ENHANCE_EQUIPMENT_DIRECT" or
+			szOperation == "RESET_SKILL_POINT" or
+			szOperation == "SKILLBOOK_TRAIN") and
 		nExistingPhase >= self.EFFECT_PHASE_MUTATION_INTENT and 1 or 0;
 	if ((nNow - nIssuedAt > self.nMaxAgeSeconds or nIssuedAt - nNow > self.nMaxAgeSeconds) and
 		not tbExistingEffect) then
@@ -811,7 +875,8 @@ function tb:ProcessRow(tbRow, nNow)
 		return 0;
 	end
 	if (szOperation == "RECYCLE_CRAFT_ITEMS" or szOperation == "ENHANCE_TRANSFER_DIRECT" or
-		szOperation == "ENHANCE_EQUIPMENT_DIRECT" or szOperation == "CRYSTAL_EXCHANGE") then
+		szOperation == "ENHANCE_EQUIPMENT_DIRECT" or szOperation == "CRYSTAL_EXCHANGE" or
+		szOperation == "RESET_SKILL_POINT" or szOperation == "SKILLBOOK_TRAIN") then
 		local szActiveRequest = self.tbRoleInFlight[szRole];
 		if (szActiveRequest and szActiveRequest ~= szRequestId) then
 			return 0;
@@ -838,6 +903,14 @@ function tb:ProcessRow(tbRow, nNow)
 			pPlayer, tbOperationRow, szRequestId);
 	elseif (szOperation == "ENHANCE_TRANSFER_DIRECT") then
 		bOK, szDetail, nWork, bRetry = self:ProcessEnhanceTransferDirect(pPlayer, tbOperationRow, szRequestId);
+	elseif (szOperation == "RESET_SKILL_POINT") then
+		bOK, szDetail, nWork, bRetry = self:ProcessResetSkillPoint(
+			pPlayer, tbOperationRow, szRequestId);
+	elseif (szOperation == "SKILLBOOK_PURCHASE") then
+		bOK, szDetail, nWork = self:ProcessSkillBookPurchase(pPlayer, tbOperationRow);
+	elseif (szOperation == "SKILLBOOK_TRAIN") then
+		bOK, szDetail, nWork, bRetry = self:ProcessSkillBookTrain(
+			pPlayer, tbOperationRow, szRequestId);
 	else
 		self:Finish(szRequestId, szRole, szOperation, "REJECTED", "operation_not_allowed");
 		return 1, 1;
@@ -898,6 +971,314 @@ function tb:ProcessLifeSkill(pPlayer, tbRow)
 	end
 	return 1, string.format("recipe=%d skill=%d before=%d target=%d after=%d known=1",
 		nRecipeId, nSkillId, nBefore, nTarget, nAfter);
+end
+
+function tb:ProcessResetSkillPoint(pPlayer, tbRow, szRequestId)
+	local nExpectedLevel = tonumber(tbRow[5]);
+	local nExpectedFaction = tonumber(tbRow[6]);
+	local nExpectedRoute = tonumber(tbRow[7]);
+	local szBuildVersion = tbRow[8];
+	local nGeneration = tonumber(tbRow[9]);
+	if (not nExpectedLevel or nExpectedLevel < 1 or nExpectedLevel > 255 or
+		nExpectedLevel ~= math.floor(nExpectedLevel) or not nExpectedFaction or
+		nExpectedFaction < 1 or nExpectedFaction > 12 or
+		nExpectedFaction ~= math.floor(nExpectedFaction) or not nExpectedRoute or
+		nExpectedRoute < 1 or nExpectedRoute > 2 or
+		nExpectedRoute ~= math.floor(nExpectedRoute) or type(szBuildVersion) ~= "string" or
+		szBuildVersion == "" or szBuildVersion == "0" or not nGeneration or
+		nGeneration < 1 or nGeneration ~= math.floor(nGeneration)) then
+		return 0, "invalid_reset_skill_request";
+	end
+	if (pPlayer.nLevel ~= nExpectedLevel) then
+		return 0, string.format("reset_skill_level_mismatch:%d:%d",
+			nExpectedLevel, pPlayer.nLevel);
+	end
+	if (pPlayer.nFaction ~= nExpectedFaction) then
+		return 0, string.format("reset_skill_faction_mismatch:%d:%d",
+			nExpectedFaction, pPlayer.nFaction);
+	end
+	if (pPlayer.nRouteId ~= nExpectedRoute) then
+		return 0, string.format("reset_skill_route_mismatch:%d:%d",
+			nExpectedRoute, pPlayer.nRouteId or 0);
+	end
+
+	local szSignature = self:BuildResetSkillSignature(nExpectedLevel, nExpectedFaction,
+		nExpectedRoute, szBuildVersion, nGeneration);
+	local tbRequestEffect = self.tbEffects[szRequestId];
+	if (tbRequestEffect and (tbRequestEffect.szRole ~= pPlayer.szName or
+		tbRequestEffect.szOperation ~= "RESET_SKILL_POINT" or
+		tbRequestEffect.szSignature ~= szSignature)) then
+		return 0, "reset_skill_effect_mismatch";
+	end
+
+	local nMaxAppliedGeneration = 0;
+	local tbEffect = nil;
+	local szEffectRequestId = nil;
+	local nEffectPhase = -1;
+	for szKnownRequestId, tbKnownEffect in pairs(self.tbEffects or {}) do
+		if (tbKnownEffect.szRole == pPlayer.szName and
+			tbKnownEffect.szOperation == "RESET_SKILL_POINT") then
+			local tbMeta = self:ParseResetSkillSignature(tbKnownEffect.szSignature);
+			if (tbMeta) then
+				local nKnownPhase = tonumber(tbKnownEffect.nPhase) or self.EFFECT_PHASE_AUTHORIZED;
+				if (nKnownPhase >= self.EFFECT_PHASE_MUTATION_INTENT and
+					tbMeta.nGeneration > nMaxAppliedGeneration) then
+					nMaxAppliedGeneration = tbMeta.nGeneration;
+				end
+				if (tbMeta.nGeneration == nGeneration) then
+					if (tbKnownEffect.szSignature ~= szSignature) then
+						return 0, "reset_skill_generation_conflict";
+					end
+					if (nKnownPhase > nEffectPhase) then
+						tbEffect = tbKnownEffect;
+						szEffectRequestId = szKnownRequestId;
+						nEffectPhase = nKnownPhase;
+					end
+				end
+			end
+		end
+	end
+	if (nGeneration < nMaxAppliedGeneration) then
+		return 0, string.format("reset_skill_stale_generation:%.0f:%.0f",
+			nGeneration, nMaxAppliedGeneration);
+	end
+
+	if (tbEffect and nEffectPhase >= self.EFFECT_PHASE_DONE) then
+		return 1, string.format(
+			"level=%d faction=%d route=%d generation=%.0f build=%s already_applied=1",
+			nExpectedLevel, nExpectedFaction, nExpectedRoute, nGeneration,
+			szBuildVersion), 1;
+	end
+	if (not tbEffect) then
+		local szEffectError;
+		tbEffect, szEffectError = self:EnsureEffect(szRequestId, pPlayer.szName,
+			"RESET_SKILL_POINT", szSignature, nExpectedLevel, nExpectedFaction,
+			nExpectedRoute, nGeneration);
+		if (not tbEffect) then
+			return 0, szEffectError or "reset_skill_effect_unavailable";
+		end
+		szEffectRequestId = szRequestId;
+		nEffectPhase = tonumber(tbEffect.nPhase) or self.EFFECT_PHASE_AUTHORIZED;
+	end
+	if (nEffectPhase < self.EFFECT_PHASE_MUTATION_INTENT) then
+		if (self:UpdateEffectPhase(szEffectRequestId, tbEffect,
+			self.EFFECT_PHASE_MUTATION_INTENT) ~= 1) then
+			return 0, "reset_skill_intent_write_failed";
+		end
+	end
+
+	-- A retry with the same generation cannot race allocation: the bot waits for
+	-- this receipt before sending its first skill point.
+	pPlayer.ResetFightSkillPoint();
+	if (self:UpdateEffectPhase(szEffectRequestId, tbEffect, self.EFFECT_PHASE_DONE) ~= 1) then
+		return 0, "reset_skill_done_receipt_pending", 1, 1;
+	end
+	return 1, string.format("level=%d faction=%d route=%d generation=%.0f build=%s applied=1",
+		nExpectedLevel, nExpectedFaction, nExpectedRoute, nGeneration, szBuildVersion), 1;
+end
+
+function tb:CountPlayerTemplateOwned(pPlayer, nGenre, nDetail, nParticular, nLevel)
+	local nCount = 0;
+	for _, nRoom in ipairs(self:PlayerItemRooms()) do
+		local tbIndexes = pPlayer.FindAllItem(nRoom) or {};
+		for _, nIndex in ipairs(tbIndexes) do
+			local pItem = KItem.GetItemObj(nIndex);
+			if (pItem and pItem.nGenre == nGenre and pItem.nDetail == nDetail and
+				pItem.nParticular == nParticular and pItem.nLevel == nLevel) then
+				nCount = nCount + (tonumber(pItem.nCount) or 1);
+			end
+		end
+	end
+	return nCount;
+end
+
+function tb:ProcessSkillBookPurchase(pPlayer, tbRow)
+	local nExpectedFaction = tonumber(tbRow[5]);
+	local nExpectedRoute = tonumber(tbRow[6]);
+	local nExpectedLevel = tonumber(tbRow[7]);
+	if (not nExpectedFaction or nExpectedFaction < 1 or nExpectedFaction > 12 or
+		nExpectedFaction ~= math.floor(nExpectedFaction) or not nExpectedRoute or
+		nExpectedRoute < 1 or nExpectedRoute > 2 or
+		nExpectedRoute ~= math.floor(nExpectedRoute) or not nExpectedLevel or
+		nExpectedLevel < 1 or nExpectedLevel > 255 or
+		nExpectedLevel ~= math.floor(nExpectedLevel)) then
+		return 0, "invalid_skillbook_request";
+	end
+	if (pPlayer.nLevel ~= nExpectedLevel) then
+		return 0, string.format("skillbook_level_mismatch:%d:%d",
+			nExpectedLevel, pPlayer.nLevel);
+	end
+	if (pPlayer.nFaction ~= nExpectedFaction) then
+		return 0, string.format("skillbook_faction_mismatch:%d:%d",
+			nExpectedFaction, pPlayer.nFaction);
+	end
+	if (pPlayer.nRouteId ~= nExpectedRoute) then
+		return 0, string.format("skillbook_route_mismatch:%d:%d",
+			nExpectedRoute, pPlayer.nRouteId or 0);
+	end
+
+	local nGrade = 0;
+	if (nExpectedLevel >= 100) then
+		nGrade = 3;
+	elseif (nExpectedLevel >= 70) then
+		nGrade = 2;
+	elseif (nExpectedLevel >= 20) then
+		nGrade = 1;
+	else
+		return 0, "skillbook_level_below_minimum";
+	end
+	local nParticular = (nExpectedFaction - 1) * 2 + nExpectedRoute;
+	local nOwnedBefore = self:CountPlayerTemplateOwned(
+		pPlayer, 1, 14, nParticular, nGrade);
+	if (nOwnedBefore > 0) then
+		return 1, string.format(
+			"template=1:14:%d:%d grade=%d owned=%d granted=0 already_owned=1",
+			nParticular, nGrade, nGrade, nOwnedBefore), 1;
+	end
+	if (pPlayer.CountFreeBagCell() < 1 or
+		self:CanAdd(pPlayer, 1, 14, nParticular, nGrade, 0, 1) ~= 1) then
+		return 0, "skillbook_bag_full";
+	end
+	local pItem = pPlayer.AddItemEx(1, 14, nParticular, nGrade, { bMsg = 0 });
+	local nOwnedAfter = self:CountPlayerTemplateOwned(
+		pPlayer, 1, 14, nParticular, nGrade);
+	if (not pItem or nOwnedAfter < 1) then
+		return 0, "skillbook_add_not_applied";
+	end
+	return 1, string.format(
+		"template=1:14:%d:%d grade=%d owned_before=0 owned_after=%d granted=1",
+		nParticular, nGrade, nGrade, nOwnedAfter), 1;
+end
+
+function tb:ProcessSkillBookTrain(pPlayer, tbRow, szRequestId)
+	local tbEffect = self.tbEffects[szRequestId];
+	if (tbEffect and (tbEffect.szRole ~= pPlayer.szName or
+		tbEffect.szOperation ~= "SKILLBOOK_TRAIN")) then
+		return 0, "skillbook_train_effect_mismatch";
+	end
+	if (tbEffect and (tonumber(tbEffect.nPhase) or self.EFFECT_PHASE_AUTHORIZED) >=
+		self.EFFECT_PHASE_DONE) then
+		return 1, string.format("item=%.0f already_applied=1", tbEffect.nBeforeA or 0), 1;
+	end
+	local nRecharge = pPlayer.GetTask(3028, 1);
+	if (not nRecharge or nRecharge < 5000) then
+		return 0, string.format("skillbook_train_task3028_below_min:%d", nRecharge or 0);
+	end
+	if (pPlayer.CountFreeBagCell() < 3) then
+		return 0, "skillbook_train_bag_cells_below_min";
+	end
+	local pItem = pPlayer.GetEquip(Item.EQUIPPOS_BOOK);
+	if (not pItem) then
+		return 0, "skillbook_train_book_not_equipped";
+	end
+	local nBookLevel = tonumber(pItem.GetGenInfo(1)) or 0;
+	local nBookKarma = tonumber(pItem.GetGenInfo(2)) or 0;
+	local szSignature = self:BuildBookTrainSignature(pItem);
+	if (tbEffect and tbEffect.szSignature ~= szSignature) then
+		return 0, "skillbook_train_effect_mismatch";
+	end
+	if (not tbEffect) then
+		local szEffectError;
+		tbEffect, szEffectError = self:EnsureEffect(szRequestId, pPlayer.szName,
+			"SKILLBOOK_TRAIN", szSignature, pItem.dwId, nBookLevel,
+			nBookKarma, 0);
+		if (not tbEffect) then
+			return 0, szEffectError or "skillbook_train_effect_unavailable";
+		end
+	end
+	local nPhase = tonumber(tbEffect.nPhase) or self.EFFECT_PHASE_AUTHORIZED;
+	if (nPhase >= self.EFFECT_PHASE_DONE) then
+		return 1, string.format("item=%.0f book_level=%d karma=%d already_applied=1",
+			pItem.dwId, nBookLevel, nBookKarma), 1;
+	end
+	local tbMeta = self:ParseBookTrainSignature(tbEffect.szSignature);
+	if (not tbMeta or pItem.dwId ~= tbMeta.nItemId or pItem.nGenre ~= tbMeta.nGenre or
+		pItem.nDetail ~= tbMeta.nDetail or pItem.nParticular ~= tbMeta.nParticular or
+		pItem.nLevel ~= tbMeta.nLevel or (tonumber(pItem.nVersion) or 0) ~= tbMeta.nVersion or
+		nBookLevel < (tonumber(tbEffect.nTargetA) or nBookLevel)) then
+		return 0, "skillbook_train_equipped_book_changed";
+	end
+	if (nPhase < self.EFFECT_PHASE_MUTATION_INTENT) then
+		if (self:UpdateEffectPhase(szRequestId, tbEffect,
+			self.EFFECT_PHASE_MUTATION_INTENT) ~= 1) then
+			return 0, "skillbook_train_intent_write_failed";
+		end
+	end
+
+	local tbSkills = {};
+	for nSlot = 17, 20 do
+		local nSkillId = tonumber(pItem.GetExtParam(nSlot)) or 0;
+		if (nSkillId > 0) then
+			tbSkills[#tbSkills + 1] = {
+				nId = nSkillId,
+				nBefore = tonumber(pPlayer.GetSkillLevel(nSkillId)) or 0,
+			};
+		end
+	end
+	local nBeforeLevel = nBookLevel;
+	local nBeforeKarma = nBookKarma;
+	local nWork = 0;
+	local nTotalWork = tonumber(tbEffect.nTargetB) or 0;
+	local bProgress = false;
+	while (nWork < self.nMaxBookKarmaPerPoll and nTotalWork < self.nMaxBookKarmaTotal) do
+		pItem = pPlayer.GetEquip(Item.EQUIPPOS_BOOK);
+		if (not pItem) then
+			return 0, "skillbook_train_book_removed_during_work", math.max(1, nWork);
+		end
+		nBookLevel = tonumber(pItem.GetGenInfo(1)) or 0;
+		nBookKarma = tonumber(pItem.GetGenInfo(2)) or 0;
+		if (nBookLevel >= 100) then
+			break;
+		end
+		local nOldLevel = nBookLevel;
+		local nOldKarma = nBookKarma;
+		local nNextTotalWork = nTotalWork + 1;
+		if (self:AppendEffect(szRequestId, tbEffect.szRole, tbEffect.szOperation,
+			tbEffect.szSignature, tbEffect.nBeforeA, tbEffect.nTargetA,
+			tbEffect.nBeforeB, nNextTotalWork, self.EFFECT_PHASE_MUTATION_INTENT) ~= 1) then
+			return 0, "skillbook_train_work_receipt_pending", math.max(1, nWork), 1;
+		end
+		nTotalWork = nNextTotalWork;
+		tbEffect.nTargetB = nTotalWork;
+		tbEffect.nPhase = self.EFFECT_PHASE_MUTATION_INTENT;
+		tbEffect.nCreatedAt = GetTime();
+		self.tbEffects[szRequestId] = tbEffect;
+		self.tbPendingEffects[szRequestId] = tbEffect;
+		if (Item:AddBookKarma(pPlayer, 3000) ~= 1) then
+			return 0, "skillbook_train_karma_call_failed", math.max(1, nWork);
+		end
+		nWork = nWork + 1;
+		pItem = pPlayer.GetEquip(Item.EQUIPPOS_BOOK);
+		if (not pItem) then
+			return 0, "skillbook_train_book_removed_after_work", math.max(1, nWork);
+		end
+		nBookLevel = tonumber(pItem.GetGenInfo(1)) or 0;
+		nBookKarma = tonumber(pItem.GetGenInfo(2)) or 0;
+		if (nBookLevel ~= nOldLevel or nBookKarma ~= nOldKarma) then
+			bProgress = true;
+		else
+			-- AddBookKarma intentionally returns success when the character-level
+			-- cap prevents progress; finish this request and retry after leveling.
+			break;
+		end
+	end
+	local tbSkillDetail = {};
+	for _, tbSkill in ipairs(tbSkills) do
+		tbSkillDetail[#tbSkillDetail + 1] = string.format("%d:%d>%d", tbSkill.nId,
+			tbSkill.nBefore, tonumber(pPlayer.GetSkillLevel(tbSkill.nId)) or 0);
+	end
+	local szDetail = string.format("item=%.0f book_level=%d>%d karma=%d>%d work=%d total_work=%d skills=%s",
+		pItem.dwId, nBeforeLevel, nBookLevel, nBeforeKarma, nBookKarma, nWork, nTotalWork,
+		table.concat(tbSkillDetail, ","));
+	if (nBookLevel >= 100 or not bProgress or nTotalWork >= self.nMaxBookKarmaTotal) then
+		if (self:UpdateEffectPhase(szRequestId, tbEffect, self.EFFECT_PHASE_DONE) ~= 1) then
+			return 0, "skillbook_train_done_receipt_pending", math.max(1, nWork), 1;
+		end
+		return 1, szDetail..(nBookLevel >= 100 and " complete=1" or
+			nTotalWork >= self.nMaxBookKarmaTotal and " work_limit=1000" or " blocked_level_cap=1"),
+			math.max(1, nWork);
+	end
+	return 0, szDetail.." retry_budget=1", math.max(1, nWork), 1;
 end
 
 function tb:ConfiguredTeamSize(nTeam)
@@ -2231,6 +2612,9 @@ function tb:ProcessEnhanceTransferDirect(pPlayer, tbRow, szRequestId)
 		if (bApplied ~= 1) then
 			return 0, szApplyError or "enhance_transfer_regenerate_pending", math.max(1, nWork), 1;
 		end
+		-- Regenerate mutates the server-side item object but does not emit the
+		-- item sync packet. Push the new enhancement/bind state to the client.
+		pNew.Sync();
 		nWork = nWork + 1;
 		if (self:UpdateEffectPhase(szRequestId, tbEffect, self.EFFECT_PHASE_OUTPUT_APPLIED) ~= 1) then
 			return 0, "enhance_transfer_regenerate_receipt_pending", math.max(1, nWork), 1;

@@ -8,12 +8,14 @@ import (
 	"kiemthe/bot-platform/bot-runtime/botlog"
 	"kiemthe/bot-platform/bot-runtime/gschar"
 	"kiemthe/bot-platform/bot-runtime/gscombat"
+	"kiemthe/bot-platform/bot-runtime/gsfightplan"
 	"kiemthe/bot-platform/bot-runtime/gsfriend"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gskin"
 	"kiemthe/bot-platform/bot-runtime/gslifeskill"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
 	"kiemthe/bot-platform/bot-runtime/gsskill"
+	"kiemthe/bot-platform/bot-runtime/gstask"
 	"kiemthe/bot-platform/bot-runtime/gsteam"
 	"kiemthe/bot-platform/bot-runtime/gstong"
 	"kiemthe/bot-platform/bot-runtime/gsworld"
@@ -34,6 +36,8 @@ type Bot struct {
 	character *gschar.Tracker
 	combat    *gscombat.Tracker
 	skills    *gsskill.Tracker
+	tasks     *gstask.Tracker
+	planner   *SkillPlanner
 	inventory *gsitem.Inventory
 	team      *TeamState
 	mover     *Mover
@@ -67,11 +71,14 @@ type Bot struct {
 
 	lastStats                     time.Time
 	lastSentPackets               uint64
+	lastOnlineMark                time.Time
 	lastMapID                     int32
 	lastSubWorldID                int32
 	seenMapID                     bool
 	lastDialog                    time.Time
 	lastMoveSnapshotRequest       time.Time
+	moveSnapshotBudgetNextAt      time.Time
+	npcSnapshotBudgetNextAt       time.Time
 	npcRequests                   map[uint32]time.Time
 	itemStationary                bool // Used only by inert compatibility helpers.
 	teamSnapshotRequestedAt       time.Time
@@ -96,17 +103,49 @@ type Bot struct {
 	phase6TargetPlanWorldRevision uint64
 	phase6CastFSM                 *gscombat.CastFSM
 	phase6CastNextAt              time.Time
+	phase6CastDrivers             []phase6CastDriver
+	phase6BuffFSM                 *gscombat.CastFSM
+	phase6BuffReadyAt             map[int32]time.Time
+	phase6BuffPendingSkillID      int32
+	phase6BuffPendingCooldown     time.Duration
+	phase6BuffNextAt              time.Time
+	phase6BuffHoldLogAt           time.Time
+	phase6Banned                  map[uint32]time.Time
+	phase6LeaderHitNpcID          uint32
+	phase6LeaderHitAt             time.Time
+	phase6RotationReadyAt         map[int32]time.Time
+	phase6RotationLastCastLevel   map[int32]int32
+	phase6RotationRulesData       *gsfightplan.Data
+	phase6RotationRulesFaction    uint8
+	phase6RotationRulesRoute      uint8
+	phase6RotationRulesLevel      uint8
+	phase6RotationRulesCached     []gsfightplan.RotationRule
+	phase6RotationHoldNpcID       uint32
+	phase6RotationHoldSince       time.Time
+	phase6CombatPlanCache         phase6CombatPlanCache
+	phase6LeashBreakLogTarget     uint32
+	phase6LeashBreakLogAt         time.Time
+	auraDamageQuota               *AuraDamageQuota
+	phase6AuraDamageClaimed       bool
+	engagedQuota                  *EngagedQuota
+	phase6EngagedClaimed          bool
+	phase6AuraSwitchAt            time.Time
+	phase6AuraRevision            uint64
 }
 
 const (
-	protocolRequestNpc      uint8 = 73
-	protocolNpcRequestFail  uint8 = 138
-	protocolPlayerLoginEnd  uint8 = 165
-	npcRequestRetry               = 5 * time.Second
-	moveSnapshotRequestInterval   = 1 * time.Second
-	teamSnapshotRetry             = 5 * time.Second
-	teamSnapshotMaxAttempts       = 3
-	maxNpcRequestsInFlight        = 20
+	protocolRequestNpc          uint8 = 73
+	protocolNpcRequestFail      uint8 = 138
+	protocolPlayerLoginEnd      uint8 = 165
+	npcRequestRetry                   = 5 * time.Second
+	moveSnapshotRequestInterval       = 1 * time.Second
+	teamSnapshotRetry                 = 5 * time.Second
+	teamSnapshotMaxAttempts           = 3
+	maxNpcRequestsInFlight            = 4
+	// Queue heartbeats are process-wide files. Refreshing once per brain tick
+	// makes 300 sessions contend on the same mutex without improving liveness;
+	// keep a 2s cadence, well below the 10s stale-entry cutoff.
+	onlineMarkInterval = 2 * time.Second
 )
 
 // New tạo bộ hành vi cho một phiên bot đã vào game.
@@ -137,59 +176,83 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	role string, seed int64, roleCreated bool, organization OrganizationHooks) *Bot {
 
 	random := rand.New(rand.NewSource(seed))
+	var governors *Governors
+	if config.GovernorBurst > 0 && (config.CombatBudgetPerSecond > 0 ||
+		config.MovementBudgetPerSecond > 0 || config.DialogBudgetPerSecond > 0 ||
+		config.ItemBudgetPerSecond > 0 || config.SnapshotBudgetPerSecond > 0) {
+		governors = GetProcessGovernors(config.CombatBudgetPerSecond, config.MovementBudgetPerSecond,
+			config.DialogBudgetPerSecond, config.ItemBudgetPerSecond, config.SnapshotBudgetPerSecond,
+			config.GovernorBurst)
+	}
+	governedSend := send
+	if send != nil && governors != nil {
+		governedSend = &governedSender{inner: send, governors: governors}
+	}
 	world := gsworld.NewWorld()
 	character := gschar.NewTracker()
 	inventory := gsitem.NewInventory()
-	team := NewTeamState(config, log, send, random)
+	team := NewTeamState(config, log, governedSend, random)
 	team.SetSelfName(role)
-	mover := NewMover(config, log, send, world, router, random)
-	traveler := NewTraveler(config, log, send, world, mover)
+	mover := NewMover(config, log, governedSend, world, router, random)
+	traveler := NewTraveler(config, log, governedSend, world, mover)
 	arbiter := &ItemOperationArbiter{}
 	bot := &Bot{
-		config:        config,
-		log:           log,
-		send:          send,
-		role:          role,
-		granter:       granter,
-		operations:    operations,
-		limiter:       limiter,
-		world:         world,
-		character:     character,
-		combat:        gscombat.NewTracker(),
-		skills:        gsskill.NewTracker(),
-		inventory:     inventory,
-		team:          team,
-		mover:         mover,
-		follower:      NewFollower(config, log, send, world, team, inventory, mover, granter, role, random),
-		spreader:      NewSpreader(config, log, world, mover, random),
-		onboarder:     NewOnboarder(config, log, send, character, inventory, team, roleCreated),
-		equipper:      NewControlledEquipper(config, log, send, character, inventory, arbiter, limiter),
-		traveler:      traveler,
-		arbiter:       arbiter,
-		items:         newItemWorkflowScheduler(config.ItemWorkflowInterval, config.LoginSnapshotSettle),
-		scheduler:     NewTaskScheduler(role, log),
-		snapshots:     NewServerSnapshotBuilder(),
-		generation:    organization.Generation,
-		random:        random,
-		npcRequests:   make(map[uint32]time.Time),
-		phase6CastFSM: gscombat.NewCastFSM(config.CombatCastQuarantine),
+		config:          config,
+		log:             log,
+		send:            governedSend,
+		role:            role,
+		granter:         granter,
+		operations:      operations,
+		limiter:         limiter,
+		world:           world,
+		character:       character,
+		combat:          gscombat.NewTracker(),
+		skills:          gsskill.NewTracker(),
+		tasks:           gstask.NewTracker(),
+		inventory:       inventory,
+		team:            team,
+		mover:           mover,
+		follower:        NewFollower(config, log, governedSend, world, team, inventory, mover, granter, role, random),
+		spreader:        NewSpreader(config, log, world, mover, random),
+		onboarder:       NewOnboarder(config, log, governedSend, character, inventory, team, roleCreated),
+		equipper:        NewControlledEquipper(config, log, governedSend, character, inventory, arbiter, limiter),
+		traveler:        traveler,
+		arbiter:         arbiter,
+		items:           newItemWorkflowScheduler(config.ItemWorkflowInterval, config.LoginSnapshotSettle),
+		scheduler:       NewTaskScheduler(role, log),
+		snapshots:       NewServerSnapshotBuilder(),
+		generation:      organization.Generation,
+		random:          random,
+		npcRequests:     make(map[uint32]time.Time),
+		phase6CastFSM:   gscombat.NewCastFSM(config.CombatCastQuarantine),
+		phase6BuffFSM:   gscombat.NewCastFSM(config.CombatCastQuarantine),
+		auraDamageQuota: GetProcessAuraDamageQuota(config.AuraDamageQuota),
+		engagedQuota:    GetProcessEngagedQuota(config.MaxConcurrentEngaged),
 	}
+	bot.addPhase6CastDriver(newRotationCastDriver(bot))
+	bot.addPhase6CastDriver(newPhase6CanaryDriver(bot, config.CombatCanaryPartyMax))
 	bot.equipper.SetCraftCatalog(craftCatalog)
 	shopTrigger := NewNPCShopTrigger(log, world, mover, config.MaterialVendorSpots)
-	bot.crafter = NewCraftController(log, send, character, inventory, operations, role,
+	bot.crafter = NewCraftController(log, governedSend, character, inventory, operations, role,
 		craftCatalog, arbiter, limiter, shopTrigger, world, mover, config.MoneyBankSpots)
-	bot.trader = NewShellTradeController(log, send, world, team, inventory, arbiter, limiter,
+	bot.trader = NewShellTradeController(log, governedSend, world, team, inventory, arbiter, limiter,
 		organization.Generation)
 	bot.daily = NewDailyResourceController(config, log, operations, limiter, team, role, character)
-	bot.repairer = NewRepairController(log, send, inventory, operations, role, arbiter, limiter)
+	bot.repairer = NewRepairController(log, governedSend, inventory, operations, role, arbiter, limiter)
 	bot.forge = NewForgeController(ForgeControllerConfig{
 		Role: role, ActionTimeout: config.AdminRequestWait, RetryDelay: config.AdminRequestCooldown,
-	}, log, send, character, inventory, operations, arbiter, limiter, world, mover,
+	}, log, governedSend, character, inventory, operations, arbiter, limiter, world, mover,
 		config.ForgeMasterSpots)
 	bot.forge.SetCraftCatalog(craftCatalog)
-	bot.organizer = NewOrganizer(config, log, send, world, character, team, mover, traveler,
+	bot.organizer = NewOrganizer(config, log, governedSend, world, character, team, mover, traveler,
 		organization.Coordinator, organization.Cash, role, organization.Generation)
 	bot.registerTaskAdapters()
+	// SkillPlanner dựng sau cùng: nó cần Bot làm nguồn "đã yên cast chưa"
+	// (SkillCombatQuiesce) và arbiter để giữ khoá túi đồ khi chạy mật tịch /
+	// trận pháp (spec 09 §7).
+	bot.planner = NewSkillPlanner(config, log, governedSend, bot, character, bot.tasks, bot.skills,
+		inventory, operations, granter, limiter, role)
+	bot.planner.SetItemArbiter(arbiter)
 	// Team replies share the outbound action lane: onboarding and a committed
 	// item transaction must finish before normal PT mutations can be sent.
 	team.SetWorkflowGate(func() bool {
@@ -296,6 +359,10 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 	if itemHandled {
 		return
 	}
+	if b.planner != nil && b.planner.Handle(packet, now) {
+		b.equipper.OnInventoryChanged(now)
+		return
+	}
 	// Onboarder được quyền nhận kết quả đổi chỗ vật phẩm TRƯỚC: lúc nó còn chạy
 	// thì Equipper phải đứng ngoài, nếu không hai bên cùng nhận một kết quả và
 	// cùng tưởng đó là của lệnh mình vừa gửi.
@@ -320,8 +387,12 @@ func (b *Bot) observePhase6Packet(packet gsprotocol.Packet, now time.Time) {
 			b.log.Error("COMBAT_PACKET_REJECTED", "protocol", packet.Protocol, "bytes", len(packet.Payload), "error", err)
 		}
 	}
+	b.observePhase6LeaderHit(packet, now)
 	if b.phase6CastFSM != nil {
 		b.phase6CastFSM.ObservePacket(packet, now)
+	}
+	if b.phase6BuffFSM != nil {
+		b.phase6BuffFSM.ObservePacket(packet, now)
 	}
 	if b.skills != nil {
 		// Learned skills, points, and forbid flags survive map and life epochs.
@@ -339,6 +410,11 @@ func (b *Bot) observePhase6Packet(packet gsprotocol.Packet, now time.Time) {
 		if packet.Protocol == protocolPlayerLoginEnd {
 			b.skills.CompleteInitialSync(now)
 		}
+	}
+	if b.tasks != nil {
+		// Task values (163/178) lái các cổng phân bổ: nhiệm vụ cấp 110 mở ô 11,
+		// mốc nạp thẻ mở "Tu Luyện Nhanh Mật Tịch" (spec 03 §2.2, §5.6).
+		b.tasks.Apply(packet)
 	}
 }
 
@@ -467,11 +543,13 @@ func (b *Bot) sendNPCSnapshotRequest(id uint32, now time.Time) error {
 	}
 	if err := b.send.Send(buildRequestNpc(id)); err != nil {
 		if SendThrottled(err) {
+			b.npcSnapshotBudgetNextAt = now.Add(taskPollInterval)
 			return err
 		}
 		b.log.Error("NPC_FULL_SYNC_REQUEST_FAIL", "npc_id", id, "error", err)
 		return err
 	}
+	b.npcSnapshotBudgetNextAt = time.Time{}
 	b.npcRequests[id] = now
 	b.log.Debug("NPC_FULL_SYNC_REQUESTED", "npc_id", id)
 	return nil
@@ -571,11 +649,14 @@ func (b *Bot) Tick(now time.Time) {
 		b.lastStats = now
 		b.lastSentPackets = b.sentPackets()
 	}
-	if b.granter != nil && b.role != "" {
-		b.granter.MarkOnline(b.role, now)
-	}
-	if b.operations != nil && b.role != "" {
-		b.operations.MarkOnline(b.role, now)
+	if b.role != "" && (b.lastOnlineMark.IsZero() || now.Sub(b.lastOnlineMark) >= onlineMarkInterval) {
+		if b.granter != nil {
+			b.granter.MarkOnline(b.role, now)
+		}
+		if b.operations != nil {
+			b.operations.MarkOnline(b.role, now)
+		}
+		b.lastOnlineMark = now
 	}
 	watchdogThreshold := 3 * b.config.AdminRequestWait
 	if watchdogThreshold <= 0 {
@@ -590,7 +671,39 @@ func (b *Bot) Tick(now time.Time) {
 	}
 
 	snapshot := b.snapshots.Capture(b, now, b.generation)
-	b.scheduler.RunOne(snapshot, now)
+	if b.follower != nil {
+		b.follower.Observe(now, b.phase6FollowerCombatActive(now), phase6SafeCastMax)
+	}
+	// Reconcile once before the standalone planner so a newly eligible item
+	// task is visible to its lane gate. The prepared scheduler step below reuses
+	// this decision after the planner yields.
+	b.scheduler.Reconcile(snapshot, now)
+	// SkillPlanner giữ quyền: tẩy tủy + phân bổ điểm phải là hành động duy nhất
+	// của bot trong lúc chạy (spec 09 §7). Không chạy scheduler để không có
+	// workflow nào giành túi đồ hay giành chân giữa chừng; dừng luôn quãng
+	// đường đang đi để không đánh/lê chân trong lúc tẩy.
+	//
+	// Một lượt planner mới phải chờ lane túi đồ, đặc biệt chuỗi mặc đồ mới rồi
+	// chuyển cường hóa của Dã Luyện. Lượt planner đang chạy vẫn giữ quyền đến hết.
+	skillBlocking := false
+	itemLaneBusy := b.itemWorkflowClaimsLane()
+	if b.scheduler != nil && b.scheduler.Leases().ItemLease.Held() {
+		itemLaneBusy = true
+	}
+	if b.scheduler != nil && b.scheduler.HasPendingLease(LeaseItem) {
+		itemLaneBusy = true
+	}
+	forgePending := b.forge != nil && (b.forge.Active() || b.forge.CanStart(now))
+	castSettled := b.SkillPlannerCastSettled()
+	if b.planner != nil && (b.planner.Blocking() ||
+		!itemLaneBusy && !forgePending && castSettled) {
+		skillBlocking = b.planner.Tick(now, b.sessionObserverGeneration())
+	}
+	if skillBlocking {
+		b.mover.Reset(now, "skill_alloc")
+	} else {
+		b.scheduler.RunOnePrepared(snapshot, now)
+	}
 	b.requestMovingSelfSnapshot(now)
 	b.syncMovementLease(now)
 
@@ -618,6 +731,7 @@ func (b *Bot) Tick(now time.Time) {
 			"faction", character.Faction,
 			"route", character.Route,
 			"level", character.Level,
+			"skill_alloc", b.skillPlannerState(),
 			"equipped", equipped,
 			"equip_rejected", equipRejected,
 			"onboard_phase", b.onboarder.Phase(),
@@ -660,12 +774,17 @@ func (b *Bot) requestMovingSelfSnapshot(now time.Time) {
 		now.Before(b.lastMoveSnapshotRequest.Add(moveSnapshotRequestInterval)) {
 		return
 	}
+	if now.Before(b.moveSnapshotBudgetNextAt) {
+		return
+	}
 	id := b.world.SelfID()
 	if id == 0 {
 		return
 	}
 	if err := b.send.Send(buildRequestNpc(id)); err != nil {
-		if !SendThrottled(err) {
+		if SendThrottled(err) {
+			b.moveSnapshotBudgetNextAt = now.Add(taskPollInterval)
+		} else {
 			b.log.Error("MOVE_SELF_SNAPSHOT_REQUEST_FAIL", "npc_id", id, "error", err)
 		}
 		return
@@ -1165,7 +1284,7 @@ func (b *Bot) skipItemWorkflow(kind itemWorkflowKind, reason string) {
 }
 
 func (b *Bot) itemWorkflowSafeMap() bool {
-	return b != nil && len(hangoutSpotsFor(b.world.MapTemplateID())) != 0
+	return b != nil && b.world != nil && len(hangoutSpotsFor(b.world.MapTemplateID())) != 0
 }
 
 func (b *Bot) itemWorkflowInFlight() bool {
@@ -1225,6 +1344,11 @@ func (b *Bot) holdStillForItems(now time.Time, owner string) {
 // Close tắt nhịp tim khi phiên game kết thúc, thu hẹp khoảng thời gian mà một
 // yêu cầu cũ còn có thể được GameServer chấp nhận.
 func (b *Bot) Close(now time.Time) {
+	if b.planner != nil {
+		b.planner.Close(now)
+	}
+	b.releasePhase6AuraDamage()
+	b.releasePhase6Engaged()
 	b.unregisterPhase6Party(now)
 	if b.granter != nil && b.role != "" {
 		b.granter.MarkOffline(b.role, now)
@@ -1256,6 +1380,53 @@ func (b *Bot) SkillSnapshot() gsskill.Snapshot {
 		return gsskill.Snapshot{}
 	}
 	return b.skills.Snapshot()
+}
+
+// skillPlannerState trả về tên trạng thái của SkillPlanner để ghi BOT_STATS.
+func (b *Bot) skillPlannerState() string {
+	if b == nil || b.planner == nil {
+		return ""
+	}
+	return string(b.planner.state)
+}
+
+// SkillPlannerCastSettled implements SkillCombatQuiesce: an allocation reset
+// may only start once no cast attempt is in flight and no terminal is pending
+// (spec 03 §3.3).
+func (b *Bot) SkillPlannerCastSettled() bool {
+	if b == nil {
+		return true
+	}
+	if b.phase6CastFSM != nil {
+		if _, pending := b.phase6CastFSM.Pending(); pending || b.phase6CastFSM.TerminalPending() {
+			return false
+		}
+	}
+	if b.phase6BuffFSM != nil {
+		if _, pending := b.phase6BuffFSM.Pending(); pending || b.phase6BuffFSM.TerminalPending() {
+			return false
+		}
+	}
+	return true
+}
+
+// SkillPlannerSafeZone implements SkillCombatQuiesce: allocation runs only
+// inside the safe zone (city / starter village) where PK is disabled.
+func (b *Bot) SkillPlannerSafeZone() (bool, bool) {
+	if b == nil {
+		return false, false
+	}
+	return b.itemWorkflowSafeMap(), b.seenMapID
+}
+
+// SkillPlannerInvalidateAura marks the next aura selection as a new period
+// after a verified skill-point allocation. Skill EXP updates must not do this:
+// they are frequent during PK and would make hundreds of bots resend aura.
+func (b *Bot) SkillPlannerInvalidateAura() {
+	if b == nil {
+		return
+	}
+	b.phase6AuraRevision++
 }
 
 // CharacterLifeState returns the authoritative self lifecycle reduced by

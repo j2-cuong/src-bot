@@ -252,6 +252,10 @@ type CraftController struct {
 	recipes      map[uint16]CraftRecipe
 	skillLevels  map[int]int
 	knownRecipes map[uint16]bool
+	// snapshotRevision advances when authoritative skill/recipe state changes.
+	// ServerSnapshotBuilder uses it to avoid re-planning the immutable catalog
+	// on every bot tick.
+	snapshotRevision uint64
 
 	goal            *craftGoal
 	selected        CraftRecipe
@@ -680,12 +684,16 @@ func (c *CraftController) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	switch event.Type {
 	case gslifeskill.EventAddSkill, gslifeskill.EventSetSkillLevel:
 		c.skillLevels[int(event.SkillID)] = int(event.Level)
+		c.snapshotRevision++
 	case gslifeskill.EventDeleteSkill:
 		delete(c.skillLevels, int(event.SkillID))
+		c.snapshotRevision++
 	case gslifeskill.EventAddRecipe:
 		c.knownRecipes[uint16(event.RecipeID)] = true
+		c.snapshotRevision++
 	case gslifeskill.EventDeleteRecipe:
 		delete(c.knownRecipes, uint16(event.RecipeID))
+		c.snapshotRevision++
 	case gslifeskill.EventProductResult:
 		if c.waiting != craftWaitResult || uint16(event.RecipeID) != c.waitRecipeID {
 			break
@@ -1630,6 +1638,7 @@ func (c *CraftController) reconcileAdminReceipt(now time.Time) bool {
 			}
 			c.skillLevels[receipt.skillID] = receipt.after
 			c.knownRecipes[receipt.recipeID] = true
+			c.snapshotRevision++
 			c.event("CRAFT_SKILL_RECEIPT_APPLIED", "request", c.waitRequestID,
 				"recipe", receipt.recipeID, "skill", receipt.skillID,
 				"target", receipt.target, "after", receipt.after)
@@ -1656,6 +1665,15 @@ func (c *CraftController) reconcileAdminReceipt(now time.Time) bool {
 			"state", c.waiting, "seconds", int(now.Sub(c.waitSince).Seconds()))
 	}
 	return false
+}
+
+// SnapshotRevision identifies changes that can affect CraftingSnapshot while
+// the inventory and character state remain unchanged.
+func (c *CraftController) SnapshotRevision() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.snapshotRevision
 }
 
 func (c *CraftController) adminTargetReady() bool {

@@ -1,0 +1,386 @@
+package botbehavior
+
+import (
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/gscombat"
+	"kiemthe/bot-platform/bot-runtime/gsfightplan"
+	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+	"kiemthe/bot-platform/bot-runtime/gsworld"
+)
+
+// Các hằng số chính sách chọn mục tiêu (spec 04 §2.1, §4.2, §6).
+const (
+	// phase6BannedDuration là thời gian loại một mục tiêu sau khi server trả
+	// mã NOTARGET/TARGERERR (spec 04 §2.1).
+	phase6BannedDuration = 30 * time.Second
+	// phase6LeaderTargetTTL là thời hạn tin tưởng mục tiêu của đội trưởng quan
+	// sát từ gói 93/133 (spec 04 §4.2).
+	phase6LeaderTargetTTL = 6 * time.Second
+	// phase6TargetSwitchGrace là thời gian tối thiểu phải giữ mục tiêu hiện
+	// tại trước khi được đổi sang ứng viên "tốt hơn hẳn" (spec 04 §6).
+	phase6TargetSwitchGrace = 2 * time.Second
+	// phase6SwitchHPBand gấp đôi LifeStep (50‰) — biên "tốt hơn hẳn" của bậc
+	// tỉ lệ máu (spec 04 §6).
+	phase6SwitchHPBand = uint16(100)
+	// phase6HostilePlayerTTL giới hạn quyền phản công người chơi vào cùng cửa
+	// sổ ý định ngắn như mục tiêu đội trưởng; hết hạn bot lại fail-closed.
+	phase6HostilePlayerTTL = 6 * time.Second
+)
+
+var phase6ApproachBudgetCache struct {
+	sync.Once
+	byRouteLevel map[uint32]uint32
+}
+
+func phase6CombatApproachBudget(faction, route, level uint8) uint32 {
+	phase6ApproachBudgetCache.Do(func() {
+		phase6ApproachBudgetCache.byRouteLevel = make(map[uint32]uint32)
+		data := gsfightplan.Canonical()
+		for _, rule := range data.Rotations {
+			if rule.Action != gsfightplan.ActionPrimaryAttack || rule.TargetMode != gsfightplan.TargetEnemy {
+				continue
+			}
+			parts := strings.SplitN(rule.RouteKey, ":", 2)
+			if len(parts) != 2 {
+				continue
+			}
+			factionValue, errFaction := strconv.ParseUint(parts[0], 10, 8)
+			routeValue, errRoute := strconv.ParseUint(parts[1], 10, 8)
+			if errFaction != nil || errRoute != nil {
+				continue
+			}
+			budget := uint32(400)
+			if profile, ok := data.Profile(rule.SkillID); ok && profile.IsMelee {
+				budget = 700
+			}
+			maxLevel := rule.MaxLevel
+			if maxLevel == 0 {
+				maxLevel = ^uint8(0)
+			}
+			for candidateLevel := rule.MinLevel; ; candidateLevel++ {
+				key := uint32(factionValue)<<16 | uint32(routeValue)<<8 | uint32(candidateLevel)
+				if _, exists := phase6ApproachBudgetCache.byRouteLevel[key]; !exists {
+					phase6ApproachBudgetCache.byRouteLevel[key] = budget
+				}
+				if candidateLevel == maxLevel {
+					break
+				}
+			}
+		}
+	})
+	key := uint32(faction)<<16 | uint32(route)<<8 | uint32(level)
+	if budget, ok := phase6ApproachBudgetCache.byRouteLevel[key]; ok {
+		return budget
+	}
+	return 400
+}
+
+type phase6HostilePlayerKey struct {
+	teamNumber uint16
+	teamID     uint32
+	bot        *Bot
+}
+
+type phase6HostileParty struct {
+	mu        sync.RWMutex
+	attackers map[uint32]time.Time
+}
+
+var phase6HostilePlayers sync.Map
+
+func phase6HostilePartyFor(key phase6HostilePlayerKey) *phase6HostileParty {
+	if stored, exists := phase6HostilePlayers.Load(key); exists {
+		return stored.(*phase6HostileParty)
+	}
+	created := &phase6HostileParty{attackers: make(map[uint32]time.Time)}
+	stored, _ := phase6HostilePlayers.LoadOrStore(key, created)
+	return stored.(*phase6HostileParty)
+}
+
+// phase6BanTarget đưa một mục tiêu vào danh sách loại trừ có thời hạn. Gọi khi
+// cast FSM nhận mã lý do 3 (NOTARGET) hoặc 9 (TARGERERR) — server đã chứng
+// minh thực thể đó không đánh được, bắn lại chỉ tốn CPU của nó.
+func (b *Bot) phase6BanTarget(targetNpcID uint32, now time.Time) {
+	if b == nil || targetNpcID == 0 {
+		return
+	}
+	if b.phase6Banned == nil {
+		b.phase6Banned = make(map[uint32]time.Time)
+	}
+	b.phase6Banned[targetNpcID] = now.Add(phase6BannedDuration)
+	b.log.Event("TARGET_BANNED", "npc_id", targetNpcID,
+		"until_ms", int(phase6BannedDuration.Milliseconds()), "outbound", false)
+}
+
+// phase6BannedNpcIDs trả danh sách mục tiêu đang bị loại trừ, dọn các mục đã
+// hết hạn trên đường đi.
+func (b *Bot) phase6BannedNpcIDs(now time.Time) []uint32 {
+	if b == nil || len(b.phase6Banned) == 0 {
+		return nil
+	}
+	var banned []uint32
+	for id, until := range b.phase6Banned {
+		if now.Before(until) {
+			banned = append(banned, id)
+			continue
+		}
+		delete(b.phase6Banned, id)
+	}
+	return banned
+}
+
+// observePhase6LeaderHit đọc gói 93/133 để bắt mục tiêu mà đội trưởng đang
+// đánh (spec 04 §4.1): caster == leaderNpcID và nMpsX == -1 thì nMpsY là mục
+// tiêu. Chỉ áp dụng khi đội trưởng khác chính bot (leader của mình cũng có
+// thể là chính mình trong đội 1 người — khi đó mục tiêu do bộ chọn quyết).
+func (b *Bot) observePhase6LeaderHit(packet gsprotocol.Packet, now time.Time) {
+	if b == nil || b.world == nil || b.team == nil {
+		return
+	}
+	var cast gscombat.SkillCast
+	var err error
+	switch packet.Protocol {
+	case gscombat.ProtocolSkillCastS2C:
+		cast, err = gscombat.ParseSkillCast(packet.Payload)
+	case gscombat.ProtocolDirectCastS2C:
+		cast, err = gscombat.ParseDirectSkillCast(packet.Payload)
+	default:
+		return
+	}
+	if err != nil || cast.MpsX != -1 {
+		return
+	}
+	b.observePhase6PartyAttacker(cast, now)
+	leaderID := b.team.LeaderID()
+	if leaderID == 0 {
+		return
+	}
+	self, selfKnown := b.world.Self()
+	if !selfKnown || self.ID == 0 || self.PlayerID == 0 {
+		return
+	}
+	if self.PlayerID == leaderID {
+		return
+	}
+	leader, visible := b.world.EntityByPlayerID(leaderID)
+	if !visible || leader.ID == 0 || leader.ID != cast.LauncherID || cast.MpsY <= 0 {
+		return
+	}
+	b.phase6LeaderHitNpcID = uint32(cast.MpsY)
+	b.phase6LeaderHitAt = now
+	b.log.Debug("TARGET_LEADER_HIT", "npc_id", cast.MpsY, "leader_npc_id", leader.ID)
+}
+
+// observePhase6PartyAttacker ghi nhận đúng trường hợp PK phòng vệ trong spec
+// 04 §2.2: một người chơi vừa nhắm chiêu vào bot hoặc đồng đội đang thấy được.
+func (b *Bot) observePhase6PartyAttacker(cast gscombat.SkillCast, now time.Time) {
+	if cast.LauncherID == 0 || cast.MpsY <= 0 {
+		return
+	}
+	// Most observed casts target an enemy. Resolve the party target first so
+	// the common path avoids a second member-by-member world scan.
+	if !b.phase6PartyMemberNpcID(uint32(cast.MpsY)) {
+		return
+	}
+	launcher, known := b.world.Entity(cast.LauncherID)
+	if !known || launcher.Kind != 1 || b.phase6PartyMemberNpcID(cast.LauncherID) {
+		return
+	}
+	key := b.phase6HostilePlayerKey()
+	party := phase6HostilePartyFor(key)
+	party.mu.Lock()
+	party.attackers[cast.LauncherID] = now.Add(phase6HostilePlayerTTL)
+	party.mu.Unlock()
+	b.log.Debug("TARGET_HOSTILE_PLAYER_OBSERVED", "npc_id", cast.LauncherID,
+		"party_target_npc_id", cast.MpsY)
+}
+
+func (b *Bot) phase6PartyMemberNpcID(npcID uint32) bool {
+	if b == nil || b.world == nil || npcID == 0 {
+		return false
+	}
+	var playerIDs [6]uint32
+	count := 0
+	if b.team != nil {
+		for _, member := range b.team.members {
+			if member.PlayerID == 0 || count == len(playerIDs) {
+				continue
+			}
+			playerIDs[count] = member.PlayerID
+			count++
+		}
+	}
+	return b.world.IsSelfOrPlayerNPC(npcID, playerIDs[:count])
+}
+
+// phase6ApplyHostilePlayerPolicy evaluates all visible player candidates under
+// one read lock. Combat target scans are frequent and a per-candidate RLock
+// causes needless contention when many bots share the same party registry.
+func (b *Bot) phase6ApplyHostilePlayerPolicy(candidates []gscombat.TargetCandidate,
+	leaderHit uint32, leaderHitValid bool, now time.Time) {
+	if b == nil || len(candidates) == 0 {
+		return
+	}
+	key := b.phase6HostilePlayerKey()
+	hasPlayer := false
+	for index := range candidates {
+		if candidates[index].Kind == 1 {
+			hasPlayer = true
+			break
+		}
+	}
+	if !hasPlayer {
+		return
+	}
+	value, found := phase6HostilePlayers.Load(key)
+	if !found {
+		for index := range candidates {
+			if candidates[index].Kind == 1 {
+				candidates[index].KindAllowed = leaderHitValid && candidates[index].NpcID == leaderHit
+				candidates[index].Denied = !candidates[index].KindAllowed
+			}
+		}
+		return
+	}
+	party := value.(*phase6HostileParty)
+	party.mu.RLock()
+	hasExpired := false
+	for index := range candidates {
+		candidate := &candidates[index]
+		if candidate.Kind != 1 {
+			continue
+		}
+		allowed := leaderHitValid && candidate.NpcID == leaderHit
+		if !allowed {
+			until, exists := party.attackers[candidate.NpcID]
+			if exists {
+				if now.Before(until) {
+					allowed = true
+				} else {
+					hasExpired = true
+				}
+			}
+		}
+		candidate.KindAllowed = allowed
+		candidate.Denied = !allowed
+	}
+	party.mu.RUnlock()
+	if !hasExpired {
+		return
+	}
+	// Expiry cleanup is rare; upgrade only this party's lock after the read pass.
+	party.mu.Lock()
+	for npcID, until := range party.attackers {
+		if !now.Before(until) {
+			delete(party.attackers, npcID)
+		}
+	}
+	empty := len(party.attackers) == 0
+	party.mu.Unlock()
+	if empty {
+		phase6HostilePlayers.CompareAndDelete(key, party)
+	}
+}
+
+func (b *Bot) clearPhase6HostilePlayers() {
+	if b == nil {
+		return
+	}
+	key := b.phase6HostilePlayerKey()
+	if key.bot == nil {
+		return
+	}
+	phase6HostilePlayers.Delete(key)
+}
+
+func (b *Bot) phase6HostilePlayerKey() phase6HostilePlayerKey {
+	if b != nil && b.team != nil && b.config.TeamNumber != 0 {
+		if teamID := b.team.TeamID(); teamID != 0 {
+			return phase6HostilePlayerKey{teamNumber: b.config.TeamNumber, teamID: teamID}
+		}
+	}
+	return phase6HostilePlayerKey{bot: b}
+}
+
+// phase6LeaderHitTarget trả mục tiêu của đội trưởng nếu vẫn còn trong thời
+// hạn TTL (spec 04 §4.2). Thực thể phải còn tồn tại và không bị loại trừ.
+func (b *Bot) phase6LeaderHitTarget(now time.Time) (uint32, bool) {
+	if b == nil || b.phase6LeaderHitNpcID == 0 || b.phase6LeaderHitAt.IsZero() {
+		return 0, false
+	}
+	if now.Sub(b.phase6LeaderHitAt) > phase6LeaderTargetTTL {
+		b.phase6LeaderHitNpcID = 0
+		return 0, false
+	}
+	if b.phase6TargetBanned(b.phase6LeaderHitNpcID, now) {
+		b.phase6LeaderHitNpcID = 0
+		return 0, false
+	}
+	if _, known := b.world.Entity(b.phase6LeaderHitNpcID); !known {
+		b.phase6LeaderHitNpcID = 0
+		return 0, false
+	}
+	return b.phase6LeaderHitNpcID, true
+}
+
+func (b *Bot) phase6TargetBanned(targetNpcID uint32, now time.Time) bool {
+	if b == nil || len(b.phase6Banned) == 0 {
+		return false
+	}
+	until, exists := b.phase6Banned[targetNpcID]
+	if !exists {
+		return false
+	}
+	if now.Before(until) {
+		return true
+	}
+	delete(b.phase6Banned, targetNpcID)
+	return false
+}
+
+// phase6TargetSelectionInputWithHold mở rộng phase6TargetSelectionInput với
+// chính sách giữ mục tiêu và loại trừ mục tiêu bị ban (spec 04 §6, §2.1).
+// holdNpcID == 0 thì không áp dụng chính sách giữ.
+func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now time.Time,
+	lockedNpcID uint32, entities []gsworld.Entity, holdNpcID uint32, holdSince time.Time) (gscombat.TargetSelectionInput, bool) {
+
+	scanAll := entities == nil
+	input, ok := b.phase6TargetSelectionInput(snapshot, now, lockedNpcID, entities)
+	if !ok {
+		return gscombat.TargetSelectionInput{}, false
+	}
+	input.ExcludedNpcIDs = b.phase6BannedNpcIDs(now)
+	leaderHit, leaderHitValid := b.phase6LeaderHitTarget(now)
+	if lockedNpcID == 0 && leaderHitValid {
+		input.LeaderLockNpcID = leaderHit
+	}
+	if scanAll {
+		for _, npcID := range []uint32{holdNpcID, leaderHit} {
+			if npcID == 0 || phase6CandidatePresent(input.Candidates, npcID) {
+				continue
+			}
+			if entity, known := b.world.Entity(npcID); known {
+				input.Candidates = append(input.Candidates, b.phase6TargetCandidate(snapshot, entity))
+			}
+		}
+	}
+	b.phase6ApplyHostilePlayerPolicy(input.Candidates, leaderHit, leaderHitValid, now)
+	input.HoldNpcID = holdNpcID
+	input.HoldSince = holdSince
+	input.SwitchGrace = phase6TargetSwitchGrace
+	input.SwitchHPBand = phase6SwitchHPBand
+	return input, true
+}
+
+func phase6CandidatePresent(candidates []gscombat.TargetCandidate, npcID uint32) bool {
+	for _, candidate := range candidates {
+		if candidate.NpcID == npcID {
+			return true
+		}
+	}
+	return false
+}

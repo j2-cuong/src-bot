@@ -175,6 +175,33 @@ type World struct {
 	combatGeneration uint64
 }
 
+// SnapshotHeader returns map metadata and the self entity under one read lock.
+// Snapshot builders request these fields together on every bot tick.
+type SnapshotHeader struct {
+	MapTemplateID int32
+	SubWorldID    int32
+	RegionID      int32
+	MapName       string
+	Self          Entity
+	SelfKnown     bool
+}
+
+func (w *World) SnapshotHeader() SnapshotHeader {
+	if w == nil {
+		return SnapshotHeader{}
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return SnapshotHeader{
+		MapTemplateID: w.templateID,
+		SubWorldID:    w.subWorldID,
+		RegionID:      w.region,
+		MapName:       w.mapName,
+		Self:          w.self,
+		SelfKnown:     w.hasSelf && w.selfID != 0,
+	}
+}
+
 // NewWorld tạo một bộ theo dõi thế giới rỗng.
 func NewWorld() *World {
 	return &World{
@@ -864,10 +891,55 @@ func (w *World) EntityByPlayerID(playerID uint32) (Entity, bool) {
 	return entity, ok
 }
 
+// EntitiesByPlayerIDs resolves several team members while holding one read
+// lock. The caller supplies output buffers at least as long as playerIDs.
+func (w *World) EntitiesByPlayerIDs(playerIDs []uint32, out []Entity, known []bool) {
+	if len(out) < len(playerIDs) || len(known) < len(playerIDs) {
+		return
+	}
+	if w == nil {
+		for index := range playerIDs {
+			out[index] = Entity{}
+			known[index] = false
+		}
+		return
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	for index, playerID := range playerIDs {
+		out[index] = Entity{}
+		known[index] = false
+		npcID, playerKnown := w.players[playerID]
+		if !playerKnown {
+			continue
+		}
+		out[index], known[index] = w.entities[npcID]
+	}
+}
+
 // KnowsPlayer cho biết bot đã học được npc id của một PlayerID hay chưa.
 //
 // Biết id mà chưa thấy đối tượng là chuyện bình thường: người đó vừa ra khỏi
 // region, gói vị trí kế tiếp sẽ dựng lại họ.
+// IsSelfOrPlayerNPC reports whether npcID belongs to this client or to one of
+// the supplied player IDs while holding a single world read lock.
+func (w *World) IsSelfOrPlayerNPC(npcID uint32, playerIDs []uint32) bool {
+	if w == nil || npcID == 0 {
+		return false
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if npcID == w.selfID {
+		return true
+	}
+	for _, playerID := range playerIDs {
+		if playerID != 0 && w.players[playerID] == npcID {
+			return true
+		}
+	}
+	return false
+}
+
 func (w *World) KnowsPlayer(playerID uint32) bool {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
@@ -953,12 +1025,6 @@ func (w *World) NearbyEntities(query NearbyEntityQuery) []Entity {
 	if limit > MaximumNearbyEntityLimit {
 		limit = MaximumNearbyEntityLimit
 	}
-	excluded := make(map[uint32]struct{}, len(query.ExcludeIDs))
-	for _, id := range query.ExcludeIDs {
-		if id != 0 {
-			excluded[id] = struct{}{}
-		}
-	}
 	radiusSquared := uint64(query.Radius) * uint64(query.Radius)
 	bounded := make(nearbyEntityMaxHeap, 0, limit)
 	heap.Init(&bounded)
@@ -968,7 +1034,7 @@ func (w *World) NearbyEntities(query NearbyEntityQuery) []Entity {
 		if id == 0 {
 			continue
 		}
-		if _, skip := excluded[id]; skip {
+		if nearbyExcluded(query.ExcludeIDs, id) {
 			continue
 		}
 		if query.Generation != 0 && entity.Generation != query.Generation {
@@ -1006,6 +1072,86 @@ func (w *World) NearbyEntities(query NearbyEntityQuery) []Entity {
 		entities[index] = bounded[index].entity
 	}
 	return entities
+}
+
+// NearbyEntitiesByKindPair returns the nearest bounded set for two kinds in a
+// single world scan. Combat normally asks for NPCs and players separately;
+// sharing the read lock and traversal halves the hot-path work in a crowded
+// map while preserving the per-kind candidate cap.
+func (w *World) NearbyEntitiesByKindPair(query NearbyEntityQuery, firstKind, secondKind uint8) ([]Entity, []Entity) {
+	if w == nil || query.Limit <= 0 {
+		return nil, nil
+	}
+	if firstKind == secondKind {
+		query.MatchKind = true
+		query.Kind = firstKind
+		return w.NearbyEntities(query), nil
+	}
+	limit := query.Limit
+	if limit > MaximumNearbyEntityLimit {
+		limit = MaximumNearbyEntityLimit
+	}
+	radiusSquared := uint64(query.Radius) * uint64(query.Radius)
+	first := make(nearbyEntityMaxHeap, 0, limit)
+	second := make(nearbyEntityMaxHeap, 0, limit)
+	heap.Init(&first)
+	heap.Init(&second)
+	w.mu.RLock()
+	for id, entity := range w.entities {
+		if id == 0 || nearbyExcluded(query.ExcludeIDs, id) ||
+			query.Generation != 0 && entity.Generation != query.Generation {
+			continue
+		}
+		if query.RequireFullSync {
+			if _, known := w.fullSynced[id]; !known {
+				continue
+			}
+		}
+		if entity.Kind != firstKind && entity.Kind != secondKind {
+			continue
+		}
+		distanceSquared := positionDistanceSquared(query.Anchor, entity.Position)
+		if distanceSquared > radiusSquared {
+			continue
+		}
+		entry := nearbyEntity{entity: entity, distanceSquared: distanceSquared}
+		target := &first
+		if entity.Kind == secondKind {
+			target = &second
+		}
+		if target.Len() < limit {
+			heap.Push(target, entry)
+		} else if nearbyEntityCloser(entry, (*target)[0]) {
+			(*target)[0] = entry
+			heap.Fix(target, 0)
+		}
+	}
+	w.mu.RUnlock()
+	return nearbyEntitiesFromHeap(first), nearbyEntitiesFromHeap(second)
+}
+
+func nearbyEntitiesFromHeap(bounded nearbyEntityMaxHeap) []Entity {
+	sort.Slice(bounded, func(left, right int) bool {
+		return nearbyEntityCloser(bounded[left], bounded[right])
+	})
+	entities := make([]Entity, len(bounded))
+	for index := range bounded {
+		entities[index] = bounded[index].entity
+	}
+	return entities
+}
+
+// nearbyExcluded avoids a short-lived map allocation on every combat scan.
+// Party/member exclusion lists are normally single-digit, so a linear check
+// is cheaper and keeps the hot path allocation-free apart from the bounded
+// result heap.
+func nearbyExcluded(ids []uint32, candidate uint32) bool {
+	for _, id := range ids {
+		if id != 0 && id == candidate {
+			return true
+		}
+	}
+	return false
 }
 
 func nearbyEntityCloser(left, right nearbyEntity) bool {

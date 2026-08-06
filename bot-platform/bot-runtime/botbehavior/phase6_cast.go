@@ -18,20 +18,38 @@ const (
 	phase6CanarySkillID uint32 = 21
 )
 
-type phase6CanaryCastPlan struct {
-	signature  gscombat.CastSignature
-	packet     []byte
-	skillLevel int32
-	rangeMPS   uint32
-	target     gsworld.Entity
+// phase6CanaryDriver thi triển skill 21 cho canary Đao Thiếu (faction 1,
+// route 1:1, cấp 10..49, đội 2..3). Đây là driver mặc định của cast engine
+// dùng chung: các hoạt động khác (boss/BHD/TK/TSH/train) đăng ký driver
+// riêng của chúng, và engine chỉ chọn một plan READY mỗi nhịp
+// (phase6_combat.go).
+type phase6CanaryDriver struct {
+	bot      *Bot
+	partyMax int
+}
+
+func newPhase6CanaryDriver(bot *Bot, partyMax int) *phase6CanaryDriver {
+	if partyMax < 2 {
+		partyMax = 3
+	} else if partyMax > 3 {
+		partyMax = 3
+	}
+	return &phase6CanaryDriver{bot: bot, partyMax: partyMax}
+}
+
+func (driver *phase6CanaryDriver) ID() string {
+	return "canary"
+}
+
+func (driver *phase6CanaryDriver) Plan(snapshot ServerSnapshot, now time.Time) (Phase6CastPlan, TaskStatus, string) {
+	if driver.bot == nil {
+		return Phase6CastPlan{}, TaskStatusFailedSafe, "canary_driver_unconfigured"
+	}
+	return driver.bot.phase6CanaryCastPlan(snapshot, now, driver.partyMax)
 }
 
 func (b *Bot) registerPhase6CastTask() error {
 	if b == nil || b.scheduler == nil || !b.config.CombatShadow || !b.config.CombatCast {
-		return nil
-	}
-	if !senderPacketBudgetEnabled(b.send) {
-		b.log.Error("COMBAT_CAST_DISABLED", "reason", "packet_budget_unconfigured", "outbound", false)
 		return nil
 	}
 	definition, ok := FutureTaskDefinition(TaskIDFutureCombatCast)
@@ -71,17 +89,21 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "cast_global_floor",
 			BlockReason: "next_eligible_at", NextEligibleAt: b.phase6CastNextAt}
 	}
-	plan, status, reason := b.phase6CanaryCastPlan(snapshot, context.Now)
+	plan, status, reason := b.phase6CombatCastPlan(snapshot, context.Now)
 	if status != TaskStatusReady {
-		return TaskEvaluation{Status: status, TriggerReason: "canary_cast_guard", BlockReason: reason}
+		return TaskEvaluation{Status: status, TriggerReason: "combat_cast_guard", BlockReason: reason}
 	}
-	if retryAt, blocked := b.phase6CastFSM.RetryAt(plan.signature, context.Now); blocked {
+	signature := gscombat.CastSignature{
+		Generation: snapshot.Character.CombatGeneration, LauncherID: snapshot.Character.NpcID,
+		SkillID: plan.SkillID, TargetNpcID: plan.Target.ID,
+	}
+	if retryAt, blocked := b.phase6CastFSM.RetryAt(signature, context.Now); blocked {
 		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "cast_signature_quarantined",
 			BlockReason: "late_receipt_window", NextEligibleAt: retryAt,
-			PeriodKey: phase6CastPeriod(plan.signature)}
+			PeriodKey: phase6CastPeriod(signature)}
 	}
-	return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "canary_cast_ready",
-		PeriodKey: phase6CastPeriod(plan.signature), Result: "state_selected"}
+	return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "combat_cast_ready",
+		PeriodKey: phase6CastPeriod(signature), Result: "state_selected"}
 }
 
 func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
@@ -111,20 +133,30 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "cast_global_floor",
 			NextEligibleAt: b.phase6CastNextAt}
 	}
-	plan, status, reason := b.phase6CanaryCastPlan(snapshot, context.Now)
+	plan, status, reason := b.phase6CombatCastPlan(snapshot, context.Now)
 	if status != TaskStatusReady {
-		return TaskStepResult{Status: status, TriggerReason: "canary_cast_guard", BlockReason: reason}
+		return TaskStepResult{Status: status, TriggerReason: "combat_cast_guard", BlockReason: reason}
 	}
-	if retryAt, blocked := b.phase6CastFSM.RetryAt(plan.signature, context.Now); blocked {
+	if !b.phase6EngagedAllowed(context.Now) {
+		// EngagedQuota: một thao tác chiến đấu tại một thời điểm — buff đang
+		// treo thì không khởi động cast mới (spec 09 §3.6).
+		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "engaged_quota_buff_inflight",
+			NextEligibleAt: context.Now.Add(taskPollInterval)}
+	}
+	signature := gscombat.CastSignature{
+		Generation: snapshot.Character.CombatGeneration, LauncherID: snapshot.Character.NpcID,
+		SkillID: plan.SkillID, TargetNpcID: plan.Target.ID,
+	}
+	if retryAt, blocked := b.phase6CastFSM.RetryAt(signature, context.Now); blocked {
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "cast_signature_quarantined",
 			BlockReason: "late_receipt_window", NextEligibleAt: retryAt,
-			PeriodKey: phase6CastPeriod(plan.signature)}
+			PeriodKey: phase6CastPeriod(signature)}
 	}
 	timeout := b.config.CombatCastTimeout
 	if timeout <= 0 {
 		timeout = 2500 * time.Millisecond
 	}
-	attempt, err := b.phase6CastFSM.Begin(plan.signature, len(plan.packet), context.Now, context.Now.Add(timeout))
+	attempt, err := b.phase6CastFSM.Begin(signature, len(plan.Packet), context.Now, context.Now.Add(timeout))
 	if err != nil {
 		return TaskStepResult{Status: TaskStatusFailedSafe, TriggerReason: "cast_reserve_failed",
 			BlockReason: err.Error(), Result: "failed_safe"}
@@ -133,19 +165,19 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 		b.phase6CastFSM.CancelUnsent(attempt.ID)
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "cast_sender_unavailable"}
 	}
-	if err := b.send.Send(plan.packet); err != nil {
+	if err := b.send.Send(plan.Packet); err != nil {
 		if SendThrottled(err) {
 			b.phase6CastFSM.CancelUnsent(attempt.ID)
 			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "cast_send_throttled",
 				BlockReason: "packet_circuit_breaker", NextEligibleAt: context.Now.Add(taskPollInterval),
-				PeriodKey: phase6CastPeriod(plan.signature), Result: "not_sent_retry"}
+				PeriodKey: phase6CastPeriod(signature), Result: "not_sent_retry"}
 		}
 		failedAt := time.Now()
 		b.phase6CastFSM.MarkSendUncertain(attempt.ID, failedAt)
 		_, _ = b.phase6CastFSM.TakeTerminal()
 		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "cast_send_uncertain",
 			BlockReason: err.Error(), NextEligibleAt: failedAt.Add(b.castQuarantineDuration()),
-			PeriodKey: phase6CastPeriod(plan.signature), Result: "transport_result_unknown"}
+			PeriodKey: phase6CastPeriod(signature), Result: "transport_result_unknown"}
 	}
 	sentAt := time.Now()
 	updated, marked := b.phase6CastFSM.MarkSent(attempt.ID, sentAt, sentAt.Add(timeout))
@@ -156,15 +188,16 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	}
 	attempt = updated
 	b.log.Event("COMBAT_CAST_SENT",
-		"attempt_id", attempt.ID, "skill_id", plan.signature.SkillID, "skill_level", plan.skillLevel,
-		"target_npc_id", plan.signature.TargetNpcID, "combat_generation", plan.signature.Generation,
-		"range_mps", plan.rangeMPS, "distance_sq", phase6DistanceSquared(snapshot.Character.Position, plan.target.Position),
+		"attempt_id", attempt.ID, "driver", plan.Driver,
+		"skill_id", plan.SkillID, "skill_level", plan.SkillLevel,
+		"target_npc_id", attempt.Signature.TargetNpcID, "combat_generation", attempt.Signature.Generation,
+		"range_mps", plan.RangeMPS, "distance_sq", phase6DistanceSquared(snapshot.Character.Position, plan.Target.Position),
 		"anti_bot_key_zero", true, "outbound", true)
 	return TaskStepResult{
 		Status: TaskStatusWaitingReceipt, TriggerReason: "cast_packet_sent",
 		NextEligibleAt:   phase6CastPollAt(context.Now, attempt.Deadline),
 		PendingOperation: fmt.Sprintf("cast:%d", attempt.ID),
-		PeriodKey:        phase6CastPeriod(plan.signature), Result: "outbound_pending",
+		PeriodKey:        phase6CastPeriod(signature), Result: "outbound_pending",
 		RetainLeases: []LeaseKind{LeaseAction},
 	}
 }
@@ -187,6 +220,12 @@ func (b *Bot) phase6PendingCastTargetValid(snapshot ServerSnapshot, attempt gsco
 	if target.Generation != attempt.Signature.Generation {
 		return false
 	}
+	// Revive skill 110 intentionally targets a dead ally. A generic combat
+	// target guard must not abort that pending cast merely because the target's
+	// life is still zero while the server processes it.
+	if attempt.Signature.SkillID == uint32(phase6EmeiReviveSkillID) {
+		return true
+	}
 	return !target.Dead && (!target.HasVitals || target.CurrentLife > 0)
 }
 
@@ -201,10 +240,23 @@ func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerm
 	}
 	switch terminal.Kind {
 	case gscombat.CastTerminalReceipt:
+		// Gói 93 xác nhận cast — mốc khởi động đồng hồ hồi chiêu cục bộ
+		// (spec 05 §2.2).
+		b.phase6RotationMarkCooldown(int32(terminal.Attempt.Signature.SkillID), now)
 	case gscombat.CastTerminalFailure:
 		trigger = "cast_rejected"
 		result = "authoritative_failure"
 		level = "error"
+		if terminal.Failure == gscombat.SkillFailureNoTarget || terminal.Failure == gscombat.SkillFailureTarget {
+			// Server đã chứng minh mục tiêu không đánh được (spec 04 §2.1):
+			// loại nó 30 giây để khỏi lãng phí lần cast kế tiếp.
+			b.phase6BanTarget(terminal.Attempt.Signature.TargetNpcID, now)
+		}
+		if terminal.Failure == gscombat.SkillFailureCooldown {
+			// CDERR +1s: server báo hồi chiêu chưa xong dù đồng hồ cục bộ
+			// đã hết — nới thêm một giây (spec 05 §2.2).
+			b.phase6RotationMarkCooldownError(int32(terminal.Attempt.Signature.SkillID), now)
+		}
 		failureBackoff := now.Add(3 * time.Second)
 		if failureBackoff.After(next) {
 			next = failureBackoff
@@ -239,94 +291,84 @@ func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerm
 		Receipt: string(terminal.Kind)}
 }
 
-func (b *Bot) phase6CanaryCastPlan(snapshot ServerSnapshot, now time.Time) (phase6CanaryCastPlan, TaskStatus, string) {
+func (b *Bot) phase6CanaryCastPlan(snapshot ServerSnapshot, now time.Time, partyMax int) (Phase6CastPlan, TaskStatus, string) {
 	character := snapshot.Character
 	if !character.IdentityKnown || character.Faction != phase6CanaryFaction || character.Route != phase6CanaryRoute {
-		return phase6CanaryCastPlan{}, TaskStatusNotApplicable, "canary_route_state_mismatch"
+		return Phase6CastPlan{}, TaskStatusNotApplicable, "canary_route_state_mismatch"
 	}
 	if !character.LevelKnown || character.Level < 10 || character.Level > 49 {
-		return phase6CanaryCastPlan{}, TaskStatusNotApplicable, "canary_level_band_mismatch"
+		return Phase6CastPlan{}, TaskStatusNotApplicable, "canary_level_band_mismatch"
 	}
 	if !character.LifeStateKnown || character.LifeState != CharacterLifeAlive || b.lifecycleBlocked ||
 		character.CombatGeneration == 0 {
-		return phase6CanaryCastPlan{}, TaskStatusParked, "combat_lifecycle_blocked"
+		return Phase6CastPlan{}, TaskStatusParked, "combat_lifecycle_blocked"
 	}
 	if !character.PositionKnown || !character.MovingKnown || character.Moving ||
 		!character.DoingKnown || !phase6DoingAtRest(character.Doing) {
-		return phase6CanaryCastPlan{}, TaskStatusWaitingData, "self_not_stably_stationary"
+		return Phase6CastPlan{}, TaskStatusWaitingData, "self_not_stably_stationary"
 	}
 	if !character.SafeZoneKnown {
-		return phase6CanaryCastPlan{}, TaskStatusWaitingData, "safe_zone_unknown"
+		return Phase6CastPlan{}, TaskStatusWaitingData, "safe_zone_unknown"
 	}
 	if character.SafeZone {
-		return phase6CanaryCastPlan{}, TaskStatusParked, "safe_zone"
+		return Phase6CastPlan{}, TaskStatusParked, "safe_zone"
 	}
 	if !snapshot.Skills.Known || snapshot.Skills.Generation != b.sessionObserverGeneration() {
-		return phase6CanaryCastPlan{}, TaskStatusWaitingData, "skill_snapshot_unknown"
+		return Phase6CastPlan{}, TaskStatusWaitingData, "skill_snapshot_unknown"
 	}
 	skillLevel, skillReady := phase6CanarySkillReady(snapshot)
 	if !skillReady {
-		return phase6CanaryCastPlan{}, TaskStatusWaitingData, "canary_skill_not_authoritatively_ready"
+		return Phase6CastPlan{}, TaskStatusWaitingData, "canary_skill_not_authoritatively_ready"
 	}
 	rule, profile, verified := phase6CanarySkillDefinition(character.Level)
 	if !verified {
-		return phase6CanaryCastPlan{}, TaskStatusFailedSafe, "canary_skill_definition_invalid"
+		return Phase6CastPlan{}, TaskStatusFailedSafe, "canary_skill_definition_invalid"
 	}
 	weaponCategory, weaponKnown := phase6WeaponCategory(snapshot)
 	if !weaponKnown || int16(weaponCategory) != profile.WeaponLimit {
-		return phase6CanaryCastPlan{}, TaskStatusWaitingData, "canary_weapon_state_mismatch"
+		return Phase6CastPlan{}, TaskStatusWaitingData, "canary_weapon_state_mismatch"
 	}
 	if !snapshot.Organization.Team.Meta.Known {
-		return phase6CanaryCastPlan{}, TaskStatusWaitingData, "party_snapshot_unknown"
+		return Phase6CastPlan{}, TaskStatusWaitingData, "party_snapshot_unknown"
 	}
 	partySize := phase6AuthoritativePartySize(snapshot)
-	partyMax := b.config.CombatCanaryPartyMax
-	if partyMax < 2 {
-		partyMax = 3
-	} else if partyMax > 3 {
-		partyMax = 3
-	}
 	if !snapshot.Organization.Team.InTeam || partySize < 2 || partySize > partyMax {
-		return phase6CanaryCastPlan{}, TaskStatusNotApplicable, "canary_party_size_mismatch"
+		return Phase6CastPlan{}, TaskStatusNotApplicable, "canary_party_size_mismatch"
 	}
 	registrySnapshot, member, partyKnown := b.observePhase6Party(snapshot, now)
 	if !partyKnown || !registrySnapshot.HasOwner || !registrySnapshot.HasTarget ||
 		member.PlayerID == 0 || !registrySnapshot.Target.ValidAt(now) {
-		return phase6CanaryCastPlan{}, TaskStatusWaitingData, "shared_target_lease_unavailable"
+		return Phase6CastPlan{}, TaskStatusWaitingData, "shared_target_lease_unavailable"
 	}
 	if !b.phase6TargetLeaseValid(snapshot, registrySnapshot.Target, now) {
-		return phase6CanaryCastPlan{}, TaskStatusWaitingData, "shared_target_invalid"
+		return Phase6CastPlan{}, TaskStatusWaitingData, "shared_target_invalid"
 	}
 	targetID := registrySnapshot.Target.TargetNpcID
 	if targetID == 0 || targetID > math.MaxInt32 {
-		return phase6CanaryCastPlan{}, TaskStatusFailedSafe, "target_id_out_of_wire_range"
+		return Phase6CastPlan{}, TaskStatusFailedSafe, "target_id_out_of_wire_range"
 	}
 	self, selfKnown := b.world.Self()
 	if !selfKnown || self.ID != character.NpcID || self.PlayerID != character.RoleID ||
 		self.Generation != character.CombatGeneration {
-		return phase6CanaryCastPlan{}, TaskStatusWaitingData, "self_identity_fence_failed"
+		return Phase6CastPlan{}, TaskStatusWaitingData, "self_identity_fence_failed"
 	}
 	target, targetKnown := b.world.Entity(targetID)
 	if !targetKnown || target.Generation != character.CombatGeneration {
-		return phase6CanaryCastPlan{}, TaskStatusWaitingData, "target_position_unknown"
+		return Phase6CastPlan{}, TaskStatusWaitingData, "target_position_unknown"
 	}
 	rangeMPS := uint32(rule.AttackRadiusMPS)
 	if rangeMPS == 0 || rangeMPS > phase6SafeCastMax {
 		rangeMPS = phase6SafeCastMax
 	}
 	if !phase6WithinRange(character.Position, target.Position, rangeMPS) {
-		return phase6CanaryCastPlan{}, TaskStatusParked, "target_out_of_canary_range"
-	}
-	signature := gscombat.CastSignature{
-		Generation: character.CombatGeneration, LauncherID: character.NpcID,
-		SkillID: phase6CanarySkillID, TargetNpcID: targetID,
+		return Phase6CastPlan{}, TaskStatusParked, "target_out_of_canary_range"
 	}
 	packet := gscombat.BuildCast(gscombat.CastRequest{
 		AntiBotKey: 0, MpsY: int32(targetID), SkillID: int32(phase6CanarySkillID), MpsX: -1,
 	})
-	return phase6CanaryCastPlan{
-		signature: signature, packet: packet, skillLevel: skillLevel,
-		rangeMPS: rangeMPS, target: target,
+	return Phase6CastPlan{
+		Driver: "canary", SkillID: phase6CanarySkillID, SkillLevel: skillLevel,
+		RangeMPS: rangeMPS, Target: target, Packet: packet,
 	}, TaskStatusReady, ""
 }
 
@@ -461,4 +503,18 @@ func (b *Bot) abortPhase6Cast(now time.Time, reason string) {
 		return
 	}
 	b.log.Error("COMBAT_CAST_ABORTED", "attempt_id", attempt.ID, "reason", reason, "outbound", true)
+}
+
+func (b *Bot) abortPhase6Buff(now time.Time, reason string) {
+	if b == nil || b.phase6BuffFSM == nil {
+		return
+	}
+	attempt, pending := b.phase6BuffFSM.Pending()
+	if !pending {
+		_, _ = b.phase6BuffFSM.TakeTerminal()
+		return
+	}
+	b.phase6BuffFSM.Abort(now, reason)
+	_, _ = b.phase6BuffFSM.TakeTerminal()
+	b.log.Error("BUFF_CAST_ABORTED", "attempt_id", attempt.ID, "reason", reason, "outbound", true)
 }

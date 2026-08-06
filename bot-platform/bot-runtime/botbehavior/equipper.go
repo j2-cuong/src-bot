@@ -157,6 +157,11 @@ func (e *Equipper) Handle(packet gsprotocol.Packet, now time.Time) bool {
 		if !ok {
 			return false
 		}
+		if result.Success {
+			// Some server builds acknowledge the switch without sending a follow-up
+			// item sync. Reconcile the two slots before the next scan.
+			e.inventory.ApplyEquipResult(result, e.waitingID)
+		}
 		e.finish(now, result.Success, "server_result")
 		return true
 	case gsitem.ProtocolSwitchEnd:
