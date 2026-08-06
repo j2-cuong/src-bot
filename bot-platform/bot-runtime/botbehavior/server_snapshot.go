@@ -197,7 +197,6 @@ type EnhancementPlanSnapshot struct {
 	TargetEnhance uint8
 	CrystalIDs    []uint32
 	CrystalLevels []uint8
-	Probability   uint8
 }
 
 type CraftingSnapshot struct {
@@ -570,7 +569,8 @@ func buildInventorySnapshot(items []gsitem.Item, loginReady bool) InventorySnaps
 		switch {
 		case item.Template.Genre == gsenhance.CrystalGenre &&
 			item.Template.Detail == gsenhance.CrystalDetail &&
-			item.Template.Particular == gsenhance.CrystalParticular &&
+			gsenhance.IsCrystalTemplate(item.Template.Genre, item.Template.Detail,
+				item.Template.Particular, item.Template.Level) &&
 			item.Template.Level >= gsenhance.MinCrystalLevel &&
 			item.Template.Level <= gsenhance.MaxCrystalLevel:
 			if item.Bound {
@@ -867,18 +867,22 @@ func buildCraftingSnapshot(bot *Bot, items []gsitem.Item, loginReady bool,
 	}
 	snapshot.CrystalUpgradeAvailable = bot.operations != nil
 	snapshot.CrystalDowngradeAvailable = snapshot.CrystalUpgradeAvailable
-	if plan, ok := planNextEquipmentEnhance(items); ok {
-		snapshot.NextEnhancement = &EnhancementPlanSnapshot{
-			EquipmentID: plan.equipmentID, FromEnhance: plan.fromEnhance,
-			TargetEnhance: plan.targetEnhance,
-			CrystalIDs:    append([]uint32(nil), plan.crystalIDs...),
-			CrystalLevels: append([]uint8(nil), plan.crystalLevels...),
-			Probability:   plan.probability,
+	if bot.operations != nil {
+		if action, ok := planNextEnhancementAction(items); ok {
+			switch action.kind {
+			case enhancementActionApply:
+				plan := action.enhance
+				snapshot.NextEnhancement = &EnhancementPlanSnapshot{
+					EquipmentID: plan.equipmentID, FromEnhance: plan.fromEnhance,
+					TargetEnhance: plan.targetEnhance,
+					CrystalIDs:    append([]uint32(nil), plan.crystalIDs...),
+					CrystalLevels: append([]uint8(nil), plan.crystalLevels...),
+				}
+			case enhancementActionExchange:
+				request := action.exchange
+				snapshot.NextCrystalExchange = &request
+			}
 		}
-	}
-	if request, ok := PlanNextCrystalExchange(items); ok {
-		copy := request
-		snapshot.NextCrystalExchange = &copy
 	}
 	snapshot.Meta.Known = loginReady && snapshot.RecipeStateKnown &&
 		snapshot.EnhancementMatrixKnown

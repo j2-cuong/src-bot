@@ -12,7 +12,11 @@ import (
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
 
-const materialVendorTemplateID uint16 = 3565
+const (
+	materialVendorTemplateID uint16 = 3565
+	forgeMasterTemplateID    uint16 = 3574
+	moneyBankTemplateID      uint16 = 3567
+)
 
 var materialShopOptions = map[int]string{
 	16: "Khoáng thạch",
@@ -25,6 +29,7 @@ var materialShopOptions = map[int]string{
 // CraftShopTrigger opens and confirms a material shop without bypassing the
 // NPC dialog. The controller remains responsible for pacing returned packets.
 type CraftShopTrigger interface {
+	EnsureNearby(now time.Time) (ready bool, err error)
 	NextPacket(shopID int, now time.Time) (packet []byte, ready bool, err error)
 	MarkPacketSent(now time.Time)
 	HandleDialog(script gsitem.UIScript, now time.Time) bool
@@ -70,6 +75,14 @@ type NPCShopTrigger struct {
 func NewNPCShopTrigger(log *botlog.Logger, world *gsworld.World, mover *Mover,
 	spots map[int32][]mapdata.Point) *NPCShopTrigger {
 	return &NPCShopTrigger{log: log, world: world, mover: mover, spots: spots}
+}
+
+func (t *NPCShopTrigger) EnsureNearby(now time.Time) (bool, error) {
+	if t == nil {
+		return false, fmt.Errorf("material vendor station is unavailable")
+	}
+	return ensureNearNPCStation(t.world, t.mover, t.spots, materialVendorTemplateID,
+		now, "at_material_vendor")
 }
 
 func (t *NPCShopTrigger) NextPacket(shopID int, now time.Time) ([]byte, bool, error) {
@@ -212,4 +225,39 @@ func nearestShopSpot(spots []mapdata.Point, from gsworld.Position) (mapdata.Poin
 		}
 	}
 	return best, true
+}
+
+func ensureNearNPCStation(world *gsworld.World, mover *Mover, spots map[int32][]mapdata.Point,
+	templateID uint16, now time.Time, stopReason string) (bool, error) {
+	if world == nil || mover == nil {
+		return false, fmt.Errorf("npc station %d is unavailable", templateID)
+	}
+	self, known := world.Self()
+	if !known {
+		return false, nil
+	}
+	target := mapdata.Point{}
+	if npc, found := world.NearestByTemplate(templateID, self.Position); found {
+		target = mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}
+	} else {
+		var ok bool
+		target, ok = nearestShopSpot(spots[world.MapTemplateID()], self.Position)
+		if !ok {
+			return false, fmt.Errorf("npc station %d is unavailable on map %d",
+				templateID, world.MapTemplateID())
+		}
+	}
+	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+	if mapdata.Distance(from, target) > gsdialog.InteractRadius {
+		if mover.Busy() {
+			mover.Tick(now)
+		} else {
+			mover.GoTo(now, target, true)
+		}
+		return false, nil
+	}
+	if mover.Busy() {
+		mover.Stop(now, stopReason)
+	}
+	return true, nil
 }

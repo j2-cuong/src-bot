@@ -11,8 +11,11 @@ type AdminOperations interface {
 	RequestLifeSkillRecipe(role string, recipeID uint16, now time.Time) (string, error)
 	RequestPartyDailyResource(role string, teamNumber uint16, now time.Time) (string, error)
 	RequestCraftGoodsCash(role string, shopID, goodsID, count int, now time.Time) (string, error)
+	RequestRecycleCraftItems(role string, itemIDs []uint32, now time.Time) (string, error)
 	RequestKimTe(role string, equipmentID uint32, now time.Time) (string, error)
 	RequestCrystalExchange(role string, fromLevel, toLevel, bind, batches int, now time.Time) (string, error)
+	RequestEnhanceEquipmentDirect(role string, equipmentID uint32, fromEnhance, targetEnhance uint8,
+		crystalIDs []uint32, now time.Time) (string, error)
 	RequestEnhanceTransferDirect(role string, oldID, newID uint32, expectedEnhance uint8, now time.Time) (string, error)
 	OperationStatus(requestID string) (status, detail string, found bool)
 }

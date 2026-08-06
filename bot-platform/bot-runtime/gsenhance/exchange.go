@@ -3,16 +3,18 @@ package gsenhance
 import "errors"
 
 const (
-	CrystalGenre      uint8  = 18
-	CrystalDetail     uint16 = 1
-	CrystalParticular uint16 = 114
-	MinCrystalLevel   uint8  = 1
-	MaxCrystalLevel   uint8  = 12
+	CrystalGenre  uint8  = 18
+	CrystalDetail uint16 = 1
+	// Huyen Tinh has separate unbound and bound particulars on the server.
+	CrystalParticular      uint16 = 1
+	CrystalBoundParticular uint16 = 114
+	MinCrystalLevel        uint8  = 1
+	MaxCrystalLevel        uint8  = 12
 )
 
 var ErrInvalidExchangeLevel = errors.New("crystal exchange level is outside the adjacent 1..12 range")
 
-// ItemTemplate identifies a bound crystal template 18/1/114/L.
+// ItemTemplate identifies a Huyen Tinh template 18/1/{1|114}/L.
 type ItemTemplate struct {
 	Genre      uint8
 	Detail     uint16
@@ -28,7 +30,7 @@ type ExchangeIntent struct {
 	OutputCount uint8
 }
 
-// CrystalTemplate returns the bound crystal template for a valid level.
+// CrystalTemplate returns the canonical unbound crystal template for a valid level.
 func CrystalTemplate(level uint8) (ItemTemplate, error) {
 	if level < MinCrystalLevel || level > MaxCrystalLevel {
 		return ItemTemplate{}, ErrInvalidCrystalLevel
@@ -39,6 +41,14 @@ func CrystalTemplate(level uint8) (ItemTemplate, error) {
 		Particular: CrystalParticular,
 		Level:      level,
 	}, nil
+}
+
+// IsCrystalTemplate accepts both the unbound (particular 1) and bound
+// (particular 114) Huyen Tinh variants used by the active server.
+func IsCrystalTemplate(genre uint8, detail, particular uint16, level uint8) bool {
+	return genre == CrystalGenre && detail == CrystalDetail &&
+		(particular == CrystalParticular || particular == CrystalBoundParticular) &&
+		level >= MinCrystalLevel && level <= MaxCrystalLevel
 }
 
 // UpgradeIntent returns 3 x level L -> 1 x level L+1.

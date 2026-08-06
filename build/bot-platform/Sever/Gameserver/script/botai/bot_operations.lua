@@ -32,6 +32,9 @@ tb.nLedgerRetention = 3600;
 tb.nDailyAmount = 22500;
 tb.nMaxItemCount = 16;
 tb.nMaxExchangeBatches = 8;
+tb.nMaxCraftRecycleItems = 256;
+tb.nMaxCraftRecycleDeletesPerPoll = 16;
+tb.nCraftRecycleRate = 1000;
 tb.nMaxMoneyTarget = 2147483647;
 tb.nEarnReason = 102;
 tb.nKimTeLevel = 3;
@@ -44,6 +47,33 @@ tb.EFFECT_PHASE_OUTPUT_APPLIED = 40;
 tb.EFFECT_PHASE_QUOTA_APPLIED = 50;
 tb.EFFECT_PHASE_DONE = 100;
 
+-- Independent GameServer copy of the canonical matrix in
+-- bot-runtime/gsenhance/planner.go. Direct enhancement never trusts the bot's
+-- material calculation; both copies must change together.
+tb.tbEnhanceDetailClass = {
+	[1] = "weapon", [2] = "weapon",
+	[3] = "armor", [7] = "armor", [8] = "armor", [9] = "armor", [10] = "armor",
+	[4] = "accessory", [5] = "accessory", [6] = "accessory", [11] = "accessory",
+};
+tb.tbEnhanceCanonical = {
+	weapon = {
+		[1] = "5:1", [2] = "5:1", [3] = "5:1", [4] = "5:3", [5] = "6:1",
+		[6] = "5:2,6:1", [7] = "6:3", [8] = "8:1", [9] = "7:1,8:1",
+		[10] = "8:2", [11] = "6:1,9:1", [12] = "7:3,8:1,10:1",
+	},
+	armor = {
+		[1] = "5:1", [2] = "5:1", [3] = "5:1", [4] = "5:1", [5] = "5:1",
+		[6] = "4:2,5:1", [7] = "5:3", [8] = "7:1", [9] = "4:1,5:1,7:1",
+		[10] = "6:3,7:1", [11] = "8:1", [12] = "6:1,9:1",
+	},
+	accessory = {
+		[1] = "5:1", [2] = "5:1", [3] = "5:1", [4] = "5:1", [5] = "4:1,5:1",
+		[6] = "4:1,5:2", [7] = "5:1,6:1", [8] = "5:1,6:1,7:1",
+		[9] = "4:1,5:1,6:2,7:1", [10] = "6:2,7:2",
+		[11] = "6:2,7:1,8:1", [12] = "8:2,9:1",
+	},
+};
+
 tb.tbProcessed = tb.tbProcessed or {};
 tb.tbRoster = tb.tbRoster or {};
 tb.tbOnline = tb.tbOnline or {};
@@ -54,7 +84,7 @@ tb.tbEffects = tb.tbEffects or {};
 tb.tbPendingEffects = tb.tbPendingEffects or {};
 tb.tbRoleInFlight = tb.tbRoleInFlight or {};
 tb.tbRuntimeFailed = tb.tbRuntimeFailed or {};
-tb.nRuntimeRevision = 3;
+tb.nRuntimeRevision = 8;
 tb.nRosterLoaded = 0;
 tb.nLedgerLoaded = 0;
 
@@ -73,6 +103,9 @@ function tb:Start()
 	self:LoadEffects(GetTime());
 	if (self:LoadCraftShopCatalog() ~= 1) then
 		print("[BotOperations] craft catalog disabled: "..(self.szCraftCatalogError or "unknown"));
+	end
+	if (self:BuildCraftRecycleCatalog() ~= 1) then
+		print("[BotOperations] craft recycle catalog pending");
 	end
 	self.nLedgerLoaded = GetTime();
 	self.nTimerId = Timer:Register(self.nPollSeconds * Env.GAME_FPS, self.OnTimer, self);
@@ -114,28 +147,18 @@ function tb:LoadRoster()
 end
 
 function tb:LoadPolicy()
-	local nTransferThreshold = 0;
 	local tbFile = KLib.LoadTabFile(self.szPolicyFile);
 	if (not tbFile) then
-		self.nEnhanceTransferRechargeThreshold = 0;
 		return 0;
 	end
 	for nRow = 2, #tbFile do
 		local szKey = tbFile[nRow][1];
 		local nValue = tonumber(tbFile[nRow][2]);
-		if (szKey == "EnhanceTransferRechargeThreshold" and nValue and nValue > 0) then
-			nTransferThreshold = nValue;
-		elseif (szKey == "DailyResourceAmount" and nValue == 22500) then
+		if (szKey == "DailyResourceAmount" and nValue == 22500) then
 			self.nDailyAmount = nValue;
 		end
 	end
-	self.nEnhanceTransferRechargeThreshold = nTransferThreshold;
 	return 1;
-end
-
-function tb:GetEnhanceTransferRechargeThreshold()
-	self:LoadPolicy();
-	return self.nEnhanceTransferRechargeThreshold or 0;
 end
 
 function tb:LoadTabFileWithFallback(szPrimary, szFallback)
@@ -155,6 +178,30 @@ function tb:BuildTabHeader(tbRow)
 		end
 	end
 	return tbHeader;
+end
+
+-- KLib.LoadTabFile can pad short operation rows to the widest request row.
+function tb:NormalizeRequestRow(tbRow)
+	if (type(tbRow) ~= "table") then
+		return tbRow;
+	end
+	local nLast = #tbRow;
+	while (nLast > 0) do
+		local varCell = tbRow[nLast];
+		if (varCell ~= nil and (type(varCell) ~= "string" or
+			string.match(varCell, "^%s*$") == nil)) then
+			break
+		end
+		nLast = nLast - 1;
+	end
+	if (nLast == #tbRow) then
+		return tbRow;
+	end
+	local tbNormalized = {};
+	for nIndex = 1, nLast do
+		tbNormalized[nIndex] = tbRow[nIndex];
+	end
+	return tbNormalized;
 end
 
 function tb:IsValidSessionToken(szToken)
@@ -421,8 +468,10 @@ function tb:LoadEffects(nNow)
 	for szRequestId, tbEffect in pairs(tbLatest) do
 		local nCreatedAt = tonumber(tbEffect.nCreatedAt) or 0;
 		local nPhase = tonumber(tbEffect.nPhase) or self.EFFECT_PHASE_AUTHORIZED;
-		local bResumable = tbEffect.szOperation == "CRYSTAL_EXCHANGE" or
-			tbEffect.szOperation == "ENHANCE_TRANSFER_DIRECT";
+		local bResumable = tbEffect.szOperation == "RECYCLE_CRAFT_ITEMS" or
+			tbEffect.szOperation == "CRYSTAL_EXCHANGE" or
+			tbEffect.szOperation == "ENHANCE_TRANSFER_DIRECT" or
+			tbEffect.szOperation == "ENHANCE_EQUIPMENT_DIRECT";
 		local bPending = bResumable and nPhase >= self.EFFECT_PHASE_MUTATION_INTENT and
 			nPhase < self.EFFECT_PHASE_DONE;
 		if (tbEffect.szOperation == "REPAIR_KIMTE" and (tonumber(tbEffect.nTargetB) or 0) < 0) then
@@ -516,8 +565,10 @@ function tb:UpdateEffectPhase(szRequestId, tbEffect, nPhase)
 	tbEffect.nPhase = nPhase;
 	tbEffect.nCreatedAt = GetTime();
 	self.tbEffects[szRequestId] = tbEffect;
-	if ((tbEffect.szOperation == "CRYSTAL_EXCHANGE" or
-		tbEffect.szOperation == "ENHANCE_TRANSFER_DIRECT") and
+	if ((tbEffect.szOperation == "RECYCLE_CRAFT_ITEMS" or
+		tbEffect.szOperation == "CRYSTAL_EXCHANGE" or
+		tbEffect.szOperation == "ENHANCE_TRANSFER_DIRECT" or
+		tbEffect.szOperation == "ENHANCE_EQUIPMENT_DIRECT") and
 		nPhase >= self.EFFECT_PHASE_MUTATION_INTENT) then
 		self.tbPendingEffects[szRequestId] = tbEffect;
 	end
@@ -541,13 +592,28 @@ function tb:Finish(szRequestId, szRole, szOperation, szStatus, szDetail)
 end
 
 function tb:BuildPendingEffectRow(szRequestId, tbEffect, nNow)
-	if (tbEffect.szOperation == "ENHANCE_TRANSFER_DIRECT") then
+	if (tbEffect.szOperation == "ENHANCE_EQUIPMENT_DIRECT") then
+		local tbMeta = self:ParseEnhanceEquipmentSignature(tbEffect.szSignature);
+		if (not tbMeta) then
+			return nil;
+		end
+		return { "v1", szRequestId, tbEffect.szRole, tbEffect.szOperation,
+			tbMeta.nEquipmentId, tbMeta.nFromEnhance, tbMeta.nTargetEnhance,
+			tbMeta.szCrystalIds, 0, nNow };
+	elseif (tbEffect.szOperation == "ENHANCE_TRANSFER_DIRECT") then
 		local tbMeta = self:ParseTransferSignature(tbEffect.szSignature);
 		if (not tbMeta) then
 			return nil;
 		end
 		return { "v1", szRequestId, tbEffect.szRole, tbEffect.szOperation,
 			tbMeta.nOldId, tbMeta.nNewId, tbMeta.nExpectedEnhance, nNow };
+	elseif (tbEffect.szOperation == "RECYCLE_CRAFT_ITEMS") then
+		local tbMeta = self:ParseCraftRecycleSignature(tbEffect.szSignature);
+		if (not tbMeta) then
+			return nil;
+		end
+		return { "v1", szRequestId, tbEffect.szRole, tbEffect.szOperation,
+			tbMeta.szItemIds, 0, 0, 0, 0, nNow };
 	elseif (tbEffect.szOperation == "CRYSTAL_EXCHANGE") then
 		local nFrom, nTo, nBind, nBatches, nSourceId = string.match(tbEffect.szSignature or "",
 			"^exchange:(%d+):(%d+):(%d+):(%d+):(%d+)$");
@@ -665,6 +731,7 @@ function tb:ProcessRowProtected(tbRow, nNow)
 end
 
 function tb:ProcessRow(tbRow, nNow)
+	tbRow = self:NormalizeRequestRow(tbRow);
 	if (not tbRow or #tbRow < 6 or (tbRow[1] ~= "v1" and tbRow[1] ~= "v2")) then
 		return 0;
 	end
@@ -687,7 +754,9 @@ function tb:ProcessRow(tbRow, nNow)
 	local nExistingPhase = tbExistingEffect and
 		(tonumber(tbExistingEffect.nPhase) or self.EFFECT_PHASE_AUTHORIZED) or 0;
 	local bAuthorizedResume = tbExistingEffect and
-		(szOperation == "CRYSTAL_EXCHANGE" or szOperation == "ENHANCE_TRANSFER_DIRECT") and
+		(szOperation == "RECYCLE_CRAFT_ITEMS" or szOperation == "CRYSTAL_EXCHANGE" or
+			szOperation == "ENHANCE_TRANSFER_DIRECT" or
+			szOperation == "ENHANCE_EQUIPMENT_DIRECT") and
 		nExistingPhase >= self.EFFECT_PHASE_MUTATION_INTENT and 1 or 0;
 	if ((nNow - nIssuedAt > self.nMaxAgeSeconds or nIssuedAt - nNow > self.nMaxAgeSeconds) and
 		not tbExistingEffect) then
@@ -741,7 +810,8 @@ function tb:ProcessRow(tbRow, nNow)
 	if (not pPlayer) then
 		return 0;
 	end
-	if (szOperation == "ENHANCE_TRANSFER_DIRECT") then
+	if (szOperation == "RECYCLE_CRAFT_ITEMS" or szOperation == "ENHANCE_TRANSFER_DIRECT" or
+		szOperation == "ENHANCE_EQUIPMENT_DIRECT" or szOperation == "CRYSTAL_EXCHANGE") then
 		local szActiveRequest = self.tbRoleInFlight[szRole];
 		if (szActiveRequest and szActiveRequest ~= szRequestId) then
 			return 0;
@@ -758,8 +828,14 @@ function tb:ProcessRow(tbRow, nNow)
 		bOK, szDetail = self:ProcessCraftGoodsCash(pPlayer, tbOperationRow);
 	elseif (szOperation == "REPAIR_KIMTE") then
 		bOK, szDetail, nWork, bRetry = self:ProcessKimTe(pPlayer, tbOperationRow, szRequestId);
+	elseif (szOperation == "RECYCLE_CRAFT_ITEMS") then
+		bOK, szDetail, nWork, bRetry = self:ProcessCraftRecycle(
+			pPlayer, tbOperationRow, szRequestId);
 	elseif (szOperation == "CRYSTAL_EXCHANGE") then
 		bOK, szDetail, nWork, bRetry = self:ProcessCrystalExchange(pPlayer, tbOperationRow, szRequestId);
+	elseif (szOperation == "ENHANCE_EQUIPMENT_DIRECT") then
+		bOK, szDetail, nWork, bRetry = self:ProcessEnhanceEquipmentDirect(
+			pPlayer, tbOperationRow, szRequestId);
 	elseif (szOperation == "ENHANCE_TRANSFER_DIRECT") then
 		bOK, szDetail, nWork, bRetry = self:ProcessEnhanceTransferDirect(pPlayer, tbOperationRow, szRequestId);
 	else
@@ -796,15 +872,31 @@ function tb:ProcessLifeSkill(pPlayer, tbRow)
 	end
 	local nBefore = LifeSkill:GetSkillLevel(pPlayer, nSkillId);
 	if (nBefore <= 0) then
-		LifeSkill:AddLifeSkill(pPlayer, nSkillId, nTarget);
+		local tbSkill = LifeSkill:NewSkill(pPlayer, nSkillId, nTarget, 0);
+		if (not tbSkill) then
+			return 0, "lifeskill_create_failed";
+		end
+		pPlayer.SaveAddLifeSkill(nSkillId, nTarget, 0);
 	elseif (nBefore < nTarget) then
-		LifeSkill:SetSkillLevel(pPlayer, nSkillId, nTarget);
+		local tbPlayerSkills = LifeSkill:GetMyLifeSkill(pPlayer);
+		local tbSkill = tbPlayerSkills and tbPlayerSkills.tbLifeSkills[nSkillId];
+		if (not tbSkill) then
+			return 0, "lifeskill_state_missing";
+		end
+		tbSkill.nLevel = nTarget;
+		pPlayer.SaveLifeSkillLevel(nSkillId, nTarget);
 	end
 	local nAfter = LifeSkill:GetSkillLevel(pPlayer, nSkillId);
 	if (nAfter < nTarget) then
 		return 0, string.format("lifeskill_not_applied:%d:%d", nBefore, nAfter);
 	end
-	return 1, string.format("recipe=%d skill=%d before=%d target=%d after=%d",
+	if (LifeSkill:HasLearnRecipe(pPlayer, nRecipeId) ~= 1) then
+		LifeSkill:AddRecipe(pPlayer, nRecipeId, 0);
+	end
+	if (LifeSkill:HasLearnRecipe(pPlayer, nRecipeId) ~= 1) then
+		return 0, string.format("lifeskill_recipe_not_applied:%d:%d", nSkillId, nRecipeId);
+	end
+	return 1, string.format("recipe=%d skill=%d before=%d target=%d after=%d known=1",
 		nRecipeId, nSkillId, nBefore, nTarget, nAfter);
 end
 
@@ -1030,12 +1122,432 @@ function tb:FindPlayerBagItemById(pPlayer, nItemId)
 	return nil;
 end
 
+-- Search every player-owned room before treating an intent-recorded runtime ID
+-- as consumed. Moving a crystal out of the bag must never become a free input.
+function tb:FindPlayerItemByIdAnyRoom(pPlayer, nItemId)
+	local nRoomCount = tonumber(Item.ROOM_NUM) or 31;
+	for nRoom = 0, nRoomCount - 1 do
+		local tbIndexes = pPlayer.FindAllItem(nRoom) or {};
+		for _, nIndex in ipairs(tbIndexes) do
+			local pItem = KItem.GetItemObj(nIndex);
+			if (pItem and pItem.dwId == nItemId) then
+				return pItem, nRoom;
+			end
+		end
+	end
+	return nil;
+end
+
+function tb:CraftRecycleKey(nGenre, nDetail, nParticular, nLevel, nSeries)
+	return string.format("%d:%d:%d:%d:%d",
+		nGenre, nDetail, nParticular, nLevel, nSeries);
+end
+
+function tb:BuildCraftRecycleCatalog()
+	if (not LifeSkill or type(LifeSkill.tbRecipeDatas) ~= "table") then
+		return 0;
+	end
+	local tbAllowed = {};
+	local tbProtected = {};
+	local nProducts = 0;
+	for _, tbRecipe in pairs(LifeSkill.tbRecipeDatas) do
+		for _, tbProduct in ipairs(tbRecipe.tbProductSet or {}) do
+			local tbItem = tbProduct.tbItem;
+			local nGenre = tbItem and tonumber(tbItem[1]);
+			local nDetail = tbItem and tonumber(tbItem[2]);
+			local nParticular = tbItem and tonumber(tbItem[3]);
+			local nLevel = tbItem and tonumber(tbItem[4]);
+			local nRate = tonumber(tbProduct.nRate) or 0;
+			if (nGenre and nGenre >= 1 and nGenre <= 4 and nDetail and nParticular and
+				nLevel and nRate > 0) then
+				local tbBase = KItem.GetItemBaseProp(nGenre, nDetail, nParticular, nLevel);
+				if (tbBase) then
+					local nSeries = tonumber(tbBase.nSeries) or 0;
+					if (nSeries <= 0) then
+						nSeries = tonumber(tbItem[6]) or 0;
+					end
+					local szKey = self:CraftRecycleKey(
+						nGenre, nDetail, nParticular, nLevel, nSeries);
+					if (nRate == 4) then
+						tbProtected[szKey] = 1;
+					else
+						tbAllowed[szKey] = 1;
+					end
+					nProducts = nProducts + 1;
+				end
+			end
+		end
+	end
+	if (nProducts < 1) then
+		return 0;
+	end
+	for szKey in pairs(tbProtected) do
+		tbAllowed[szKey] = nil;
+	end
+	self.tbCraftRecycleProducts = tbAllowed;
+	self.tbCraftRecycleProtected = tbProtected;
+	self.nCraftRecycleCatalogLoaded = 1;
+	return 1;
+end
+
+function tb:ParseCraftRecycleIds(szItemIds)
+	if (type(szItemIds) ~= "string" or szItemIds == "" or
+		string.find(szItemIds, "[^0-9,]")) then
+		return nil;
+	end
+	local tbIds = {};
+	local tbSeen = {};
+	for szId in string.gmatch(szItemIds, "[^,]+") do
+		local nId = tonumber(szId);
+		if (not nId or nId <= 0 or nId > 4294967295 or nId ~= math.floor(nId) or
+			tbSeen[nId]) then
+			return nil;
+		end
+		tbSeen[nId] = 1;
+		tbIds[#tbIds + 1] = nId;
+	end
+	if (#tbIds < 1 or #tbIds > self.nMaxCraftRecycleItems) then
+		return nil;
+	end
+	table.sort(tbIds);
+	local tbParts = {};
+	for _, nId in ipairs(tbIds) do
+		tbParts[#tbParts + 1] = string.format("%.0f", nId);
+	end
+	if (table.concat(tbParts, ",") ~= szItemIds) then
+		return nil;
+	end
+	return tbIds;
+end
+
+function tb:ValidateCraftRecycleItem(pPlayer, pItem, nRoom)
+	if (not pItem or self:IsBagRoom(nRoom) ~= 1 or pItem.IsEquip() ~= 1 or
+		pItem.nGenre < 1 or pItem.nGenre > 4) then
+		return nil, "craft_recycle_item_not_bag_equipment";
+	end
+	if (pItem.nCustomType ~= Item.CUSTOM_TYPE_MAKER or
+		tostring(pItem.szCustomString or "") ~= pPlayer.szName) then
+		return nil, "craft_recycle_item_not_role_crafted";
+	end
+	if (pItem.IsBind() ~= 0) then
+		return nil, "craft_recycle_item_bound";
+	end
+	local nEnhance = tonumber(pItem.nEnhTimes) or 0;
+	if (nEnhance ~= 0) then
+		return nil, "craft_recycle_item_enhanced";
+	end
+	local nStrengthen = tonumber(pItem.nStrengthen) or 0;
+	if (nStrengthen ~= 0) then
+		return nil, "craft_recycle_item_strengthened";
+	end
+	if (self.nCraftRecycleCatalogLoaded ~= 1 and self:BuildCraftRecycleCatalog() ~= 1) then
+		return nil, "craft_recycle_catalog_unavailable";
+	end
+	local nSeries = tonumber(pItem.nSeries) or 0;
+	local szKey = self:CraftRecycleKey(pItem.nGenre, pItem.nDetail,
+		pItem.nParticular, pItem.nLevel, nSeries);
+	if (self.tbCraftRecycleProtected and self.tbCraftRecycleProtected[szKey]) then
+		return nil, "craft_recycle_four_percent_protected";
+	end
+	if (not self.tbCraftRecycleProducts or not self.tbCraftRecycleProducts[szKey]) then
+		return nil, "craft_recycle_product_not_allowed";
+	end
+	local tbClass = Item.tbClass[pItem.szClass] or Item.tbClass["default"];
+	if (not tbClass or not tbClass.GetChangeable or tbClass:GetChangeable(pItem) ~= 1) then
+		return nil, "craft_recycle_item_not_changeable";
+	end
+	local nMakeCost = tonumber(pItem.nMakeCost) or 0;
+	if (nMakeCost <= 0 or nMakeCost ~= math.floor(nMakeCost)) then
+		return nil, "craft_recycle_make_cost_invalid";
+	end
+	return {
+		nId = pItem.dwId, nGenre = pItem.nGenre, nDetail = pItem.nDetail,
+		nParticular = pItem.nParticular, nLevel = pItem.nLevel, nSeries = nSeries,
+		nBind = pItem.IsBind(), nEnhance = nEnhance, nStrengthen = nStrengthen,
+		nMakeCost = nMakeCost,
+	};
+end
+
+function tb:IsCraftRecycleSnapshot(pPlayer, pItem, nRoom, tbMeta)
+	local tbCurrent, szError = self:ValidateCraftRecycleItem(pPlayer, pItem, nRoom);
+	if (not tbCurrent) then
+		return 0, szError;
+	end
+	if (tbCurrent.nId ~= tbMeta.nId or tbCurrent.nGenre ~= tbMeta.nGenre or
+		tbCurrent.nDetail ~= tbMeta.nDetail or
+		tbCurrent.nParticular ~= tbMeta.nParticular or
+		tbCurrent.nLevel ~= tbMeta.nLevel or tbCurrent.nSeries ~= tbMeta.nSeries or
+		tbCurrent.nBind ~= tbMeta.nBind or tbCurrent.nEnhance ~= tbMeta.nEnhance or
+		tbCurrent.nStrengthen ~= tbMeta.nStrengthen or
+		tbCurrent.nMakeCost ~= tbMeta.nMakeCost) then
+		return 0, "craft_recycle_item_snapshot_changed";
+	end
+	return 1;
+end
+
+function tb:BuildCraftRecycleSignature(tbItems, nAward)
+	local tbSorted = {};
+	for _, tbItem in ipairs(tbItems or {}) do
+		tbSorted[#tbSorted + 1] = tbItem;
+	end
+	table.sort(tbSorted, function(tbLeft, tbRight) return tbLeft.nId < tbRight.nId; end);
+	local tbTokens = {};
+	for _, tbItem in ipairs(tbSorted) do
+		tbTokens[#tbTokens + 1] = string.format("%.0f-%d-%d-%d-%d-%d-%d-%d-%d-%.0f",
+			tbItem.nId, tbItem.nGenre, tbItem.nDetail, tbItem.nParticular,
+			tbItem.nLevel, tbItem.nSeries + 1, tbItem.nBind, tbItem.nEnhance,
+			tbItem.nStrengthen, tbItem.nMakeCost);
+	end
+	return string.format("craftrecycle:%d:%s", nAward, table.concat(tbTokens, ","));
+end
+
+function tb:ParseCraftRecycleSignature(szSignature)
+	local nAward, szTokens = string.match(szSignature or "", "^craftrecycle:(%d+):(.+)$");
+	nAward = tonumber(nAward);
+	if (not nAward or nAward < 1 or not szTokens) then
+		return nil;
+	end
+	local tbItems = {};
+	local tbSeen = {};
+	local nTotalMakeCost = 0;
+	for szToken in string.gmatch(szTokens, "[^,]+") do
+		local nId, nGenre, nDetail, nParticular, nLevel, nSeriesPlus,
+			nBind, nEnhance, nStrengthen, nMakeCost = string.match(szToken,
+			"^(%d+)%-(%d+)%-(%d+)%-(%d+)%-(%d+)%-(%d+)%-(%d+)%-(%d+)%-(%d+)%-(%d+)$");
+		nId = tonumber(nId);
+		nGenre = tonumber(nGenre);
+		nDetail = tonumber(nDetail);
+		nParticular = tonumber(nParticular);
+		nLevel = tonumber(nLevel);
+		nSeriesPlus = tonumber(nSeriesPlus);
+		nBind = tonumber(nBind);
+		nEnhance = tonumber(nEnhance);
+		nStrengthen = tonumber(nStrengthen);
+		nMakeCost = tonumber(nMakeCost);
+		if (not nId or nId <= 0 or nId > 4294967295 or tbSeen[nId] or
+			not nGenre or nGenre < 1 or nGenre > 4 or not nDetail or not nParticular or
+			not nLevel or not nSeriesPlus or nSeriesPlus < 1 or nBind ~= 0 or
+			nEnhance ~= 0 or nStrengthen ~= 0 or not nMakeCost or nMakeCost <= 0) then
+			return nil;
+		end
+		tbSeen[nId] = 1;
+		tbItems[#tbItems + 1] = {
+			nId = nId, nGenre = nGenre, nDetail = nDetail, nParticular = nParticular,
+			nLevel = nLevel, nSeries = nSeriesPlus - 1, nBind = nBind,
+			nEnhance = nEnhance, nStrengthen = nStrengthen, nMakeCost = nMakeCost,
+		};
+		nTotalMakeCost = nTotalMakeCost + nMakeCost;
+	end
+	if (#tbItems < 1 or #tbItems > self.nMaxCraftRecycleItems or
+		math.floor(nTotalMakeCost / self.nCraftRecycleRate) ~= nAward) then
+		return nil;
+	end
+	table.sort(tbItems, function(tbLeft, tbRight) return tbLeft.nId < tbRight.nId; end);
+	if (self:BuildCraftRecycleSignature(tbItems, nAward) ~= szSignature) then
+		return nil;
+	end
+	local tbIdParts = {};
+	for _, tbItem in ipairs(tbItems) do
+		tbIdParts[#tbIdParts + 1] = string.format("%.0f", tbItem.nId);
+	end
+	return {
+		nAward = nAward, nTotalMakeCost = nTotalMakeCost, tbItems = tbItems,
+		szItemIds = table.concat(tbIdParts, ","),
+	};
+end
+
+function tb:ParseEnhanceCrystalIds(szCrystalIds)
+	if (type(szCrystalIds) ~= "string" or szCrystalIds == "" or
+		string.find(szCrystalIds, "[^0-9,]")) then
+		return nil;
+	end
+	local tbIds = {};
+	local tbSeen = {};
+	for szId in string.gmatch(szCrystalIds, "[^,]+") do
+		local nId = tonumber(szId);
+		if (not nId or nId <= 0 or nId > 4294967295 or nId ~= math.floor(nId) or
+			tbSeen[nId]) then
+			return nil;
+		end
+		tbSeen[nId] = 1;
+		tbIds[#tbIds + 1] = nId;
+	end
+	if (#tbIds < 1 or #tbIds > self.nMaxItemCount) then
+		return nil;
+	end
+	local tbRoundTrip = {};
+	for _, nId in ipairs(tbIds) do
+		tbRoundTrip[#tbRoundTrip + 1] = string.format("%.0f", nId);
+	end
+	if (table.concat(tbRoundTrip, ",") ~= szCrystalIds) then
+		return nil;
+	end
+	return tbIds;
+end
+
+function tb:CanonicalEnhanceCrystalIds(tbIds)
+	local tbSorted = {};
+	for _, nId in ipairs(tbIds or {}) do
+		tbSorted[#tbSorted + 1] = nId;
+	end
+	table.sort(tbSorted, function(nLeft, nRight) return nLeft < nRight; end);
+	local tbParts = {};
+	for _, nId in ipairs(tbSorted) do
+		tbParts[#tbParts + 1] = string.format("%.0f", nId);
+	end
+	return table.concat(tbParts, ",");
+end
+
+function tb:GetEnhanceCanonicalCounts(nDetail, nTargetEnhance)
+	local szClass = self.tbEnhanceDetailClass[nDetail];
+	local szPlan = szClass and self.tbEnhanceCanonical[szClass] and
+		self.tbEnhanceCanonical[szClass][nTargetEnhance];
+	if (not szPlan) then
+		return nil;
+	end
+	local tbCounts = {};
+	local nTotal = 0;
+	for szToken in string.gmatch(szPlan, "[^,]+") do
+		local nLevel, nCount = string.match(szToken, "^(%d+):(%d+)$");
+		nLevel = tonumber(nLevel);
+		nCount = tonumber(nCount);
+		if (not nLevel or not nCount or nLevel < 1 or nLevel > 12 or nCount < 1) then
+			return nil;
+		end
+		tbCounts[nLevel] = (tbCounts[nLevel] or 0) + nCount;
+		nTotal = nTotal + nCount;
+	end
+	if (nTotal < 1 or nTotal > self.nMaxItemCount) then
+		return nil;
+	end
+	return tbCounts, nTotal;
+end
+
+function tb:IsEnhanceEquipmentIdentity(pEquip, nRoom, tbMeta)
+	return pEquip and nRoom == Item.ROOM_EQUIP and pEquip.IsEquip() == 1 and
+		pEquip.dwId == tbMeta.nEquipmentId and pEquip.nGenre == tbMeta.nGenre and
+		pEquip.nDetail == tbMeta.nDetail and pEquip.nParticular == tbMeta.nParticular and
+		pEquip.nLevel == tbMeta.nLevel and
+		(tonumber(pEquip.nSeries) or 0) == tbMeta.nSeries and
+		(tonumber(pEquip.nRefineLevel) or 0) == tbMeta.nRefineLevel;
+end
+
+function tb:IsEnhanceEquipmentBefore(pEquip, nRoom, tbMeta)
+	return self:IsEnhanceEquipmentIdentity(pEquip, nRoom, tbMeta) and
+		pEquip.nEnhTimes == tbMeta.nFromEnhance and pEquip.IsBind() == tbMeta.nEquipBind;
+end
+
+function tb:IsEnhanceEquipmentApplied(pEquip, nRoom, tbMeta)
+	local nExpectedBind = tbMeta.nForceBind == 1 and 1 or tbMeta.nEquipBind;
+	return self:IsEnhanceEquipmentIdentity(pEquip, nRoom, tbMeta) and
+		pEquip.nEnhTimes == tbMeta.nTargetEnhance and pEquip.IsBind() == nExpectedBind;
+end
+
+function tb:IsEnhanceCrystalSnapshot(pItem, nRoom, tbCrystal, bRequireBag)
+	local nCount = pItem and (tonumber(pItem.nCount) or 1) or 0;
+	local nParticular = tbCrystal.nBind == 1 and 114 or 1;
+	return pItem and (bRequireBag ~= 1 or self:IsBagRoom(nRoom) == 1) and
+		pItem.dwId == tbCrystal.nId and pItem.nGenre == 18 and pItem.nDetail == 1 and
+		pItem.nParticular == nParticular and pItem.nLevel == tbCrystal.nLevel and
+		pItem.IsBind() == tbCrystal.nBind and nCount == 1;
+end
+
+function tb:BuildEnhanceEquipmentSignature(nEquipmentId, nFromEnhance, nTargetEnhance,
+	pEquip, tbCrystals, nForceBind)
+	local tbSorted = {};
+	for _, tbCrystal in ipairs(tbCrystals or {}) do
+		tbSorted[#tbSorted + 1] = tbCrystal;
+	end
+	table.sort(tbSorted, function(tbLeft, tbRight) return tbLeft.nId < tbRight.nId; end);
+	local tbTokens = {};
+	for _, tbCrystal in ipairs(tbSorted) do
+		tbTokens[#tbTokens + 1] = string.format("%.0f-%d-%d",
+			tbCrystal.nId, tbCrystal.nLevel, tbCrystal.nBind);
+	end
+	return string.format(
+		"enhance:%.0f:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%s",
+		nEquipmentId, nFromEnhance, nTargetEnhance, pEquip.nGenre, pEquip.nDetail,
+		pEquip.nParticular, pEquip.nLevel, (tonumber(pEquip.nSeries) or -1) + 1,
+		tonumber(pEquip.nRefineLevel) or 0, pEquip.IsBind(), nForceBind,
+		table.concat(tbTokens, ","));
+end
+
+function tb:ParseEnhanceEquipmentSignature(szSignature)
+	local tbValues = { string.match(szSignature or "",
+		"^enhance:(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(-?%d+):(%d+):(%d+):(.+)$") };
+	if (#tbValues ~= 12) then
+		return nil;
+	end
+	for nIndex = 1, 11 do
+		tbValues[nIndex] = tonumber(tbValues[nIndex]);
+	end
+	local tbCrystals = {};
+	local tbIds = {};
+	local tbSeen = {};
+	for szToken in string.gmatch(tbValues[12], "[^,]+") do
+		local nId, nLevel, nBind = string.match(szToken, "^(%d+)%-(%d+)%-(%d+)$");
+		nId = tonumber(nId);
+		nLevel = tonumber(nLevel);
+		nBind = tonumber(nBind);
+		if (not nId or nId <= 0 or nId > 4294967295 or tbSeen[nId] or
+			not nLevel or nLevel < 1 or nLevel > 12 or (nBind ~= 0 and nBind ~= 1)) then
+			return nil;
+		end
+		tbSeen[nId] = 1;
+		tbIds[#tbIds + 1] = nId;
+		tbCrystals[#tbCrystals + 1] = { nId = nId, nLevel = nLevel, nBind = nBind };
+	end
+	if (#tbCrystals < 1 or #tbCrystals > self.nMaxItemCount or
+		(tbValues[10] ~= 0 and tbValues[10] ~= 1) or
+		(tbValues[11] ~= 0 and tbValues[11] ~= 1)) then
+		return nil;
+	end
+	return {
+		nEquipmentId = tbValues[1], nFromEnhance = tbValues[2], nTargetEnhance = tbValues[3],
+		nGenre = tbValues[4], nDetail = tbValues[5], nParticular = tbValues[6],
+		nLevel = tbValues[7], nSeries = tbValues[8] - 1, nRefineLevel = tbValues[9],
+		nEquipBind = tbValues[10], nForceBind = tbValues[11], tbCrystals = tbCrystals,
+		szCrystalIds = self:CanonicalEnhanceCrystalIds(tbIds),
+	};
+end
+
+function tb:ValidateEnhanceEquipmentSnapshot(pPlayer, tbMeta)
+	local pEquip, nEquipRoom = self:FindPlayerEquipmentById(pPlayer, tbMeta.nEquipmentId);
+	if (not self:IsEnhanceEquipmentBefore(pEquip, nEquipRoom, tbMeta)) then
+		return nil, "enhance_equipment_changed";
+	end
+	local tbCounts, nExpectedCount = self:GetEnhanceCanonicalCounts(
+		tbMeta.nDetail, tbMeta.nTargetEnhance);
+	if (not tbCounts or nExpectedCount ~= #tbMeta.tbCrystals) then
+		return nil, "enhance_matrix_mismatch";
+	end
+	local tbActual = {};
+	for _, tbCrystal in ipairs(tbMeta.tbCrystals) do
+		local pCrystal, nCrystalRoom = self:FindPlayerItemByIdAnyRoom(pPlayer, tbCrystal.nId);
+		if (not self:IsEnhanceCrystalSnapshot(pCrystal, nCrystalRoom, tbCrystal, 1)) then
+			return nil, "enhance_crystal_changed_or_not_in_bag";
+		end
+		tbActual[tbCrystal.nLevel] = (tbActual[tbCrystal.nLevel] or 0) + 1;
+	end
+	for nLevel = 1, 12 do
+		if ((tbActual[nLevel] or 0) ~= (tbCounts[nLevel] or 0)) then
+			return nil, "enhance_matrix_mismatch";
+		end
+	end
+	return pEquip;
+end
+
 function tb:BuildTransferSignature(nOldId, nNewId, nExpectedEnhance, tbContext, pOld, pNew)
+	local tbPolicy = tbContext.tbPolicy or {};
+	local bHighTransfer = tonumber(tbContext.bHighTransfer) or 0;
+	local nQuotaTask = bHighTransfer == 1 and (tonumber(tbPolicy.nTask) or 0) or 0;
+	local nQuotaBefore = bHighTransfer == 1 and
+		(tonumber(tbContext.nQuotaBefore) or 0) or 0;
 	return string.format(
 		"transfer:%.0f:%.0f:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d:%d",
 		nOldId, nNewId, nExpectedEnhance, tbContext.nNewEnhanceBefore,
-		tbContext.tbPolicy.nTask, tbContext.nQuotaBefore, tbContext.nForceBind,
-		tbContext.bHighTransfer, pOld.nGenre, pOld.nDetail, pOld.nParticular,
+		nQuotaTask, nQuotaBefore, tbContext.nForceBind, bHighTransfer,
+		pOld.nGenre, pOld.nDetail, pOld.nParticular,
 		pOld.nLevel, (tonumber(pOld.nSeries) or -1) + 1, tonumber(pOld.nRefineLevel) or 0,
 		pOld.IsBind(), pNew.nGenre, pNew.nDetail, pNew.nParticular, pNew.nLevel,
 		(tonumber(pNew.nSeries) or -1) + 1, tonumber(pNew.nRefineLevel) or 0, pNew.IsBind());
@@ -1043,7 +1555,7 @@ end
 
 function tb:ParseTransferSignature(szSignature)
 	local tbValues = { string.match(szSignature or "",
-		"^transfer:(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+)$") };
+		"^transfer:(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(-?%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(%d+):(-?%d+):(%d+)$") };
 	if (#tbValues ~= 22) then
 		return nil;
 	end
@@ -1216,6 +1728,369 @@ function tb:ProcessKimTe(pPlayer, tbRow, szRequestId)
 		nEquipmentId, nLevel, nQuote, pKimTe.dwId), 1;
 end
 
+function tb:ProcessCraftRecycle(pPlayer, tbRow, szRequestId)
+	local szItemIds = tostring(tbRow[5] or "");
+	local tbIds = self:ParseCraftRecycleIds(szItemIds);
+	if (not tbIds) then
+		return 0, "invalid_craft_recycle_request";
+	end
+	local tbEffect = self.tbEffects[szRequestId];
+	local tbMeta;
+	if (not tbEffect) then
+		local tbItems = {};
+		local nTotalMakeCost = 0;
+		for _, nItemId in ipairs(tbIds) do
+			local pItem, nRoom = self:FindPlayerItemByIdAnyRoom(pPlayer, nItemId);
+			if (not pItem) then
+				return 0, "craft_recycle_item_not_owned";
+			end
+			local tbItem, szItemError = self:ValidateCraftRecycleItem(pPlayer, pItem, nRoom);
+			if (not tbItem) then
+				return 0, szItemError;
+			end
+			tbItems[#tbItems + 1] = tbItem;
+			nTotalMakeCost = nTotalMakeCost + tbItem.nMakeCost;
+		end
+		local nAward = math.floor(nTotalMakeCost / self.nCraftRecycleRate);
+		if (nAward < 1) then
+			return 0, "craft_recycle_award_zero";
+		end
+		local nBeforeSoul = pPlayer.GetItemCountInBags(18, 1, 205, 1, -1, 0);
+		local szSignature = self:BuildCraftRecycleSignature(tbItems, nAward);
+		tbEffect = self:EnsureEffect(szRequestId, pPlayer.szName,
+			"RECYCLE_CRAFT_ITEMS", szSignature, #tbItems, 0,
+			nBeforeSoul, nBeforeSoul + nAward);
+		if (not tbEffect) then
+			return 0, "craft_recycle_effect_unavailable";
+		end
+		tbMeta = self:ParseCraftRecycleSignature(szSignature);
+	else
+		if (tbEffect.szRole ~= pPlayer.szName or
+			tbEffect.szOperation ~= "RECYCLE_CRAFT_ITEMS") then
+			return 0, "craft_recycle_effect_mismatch";
+		end
+		tbMeta = self:ParseCraftRecycleSignature(tbEffect.szSignature);
+		if (not tbMeta or tbMeta.szItemIds ~= szItemIds) then
+			return 0, "craft_recycle_effect_signature_invalid";
+		end
+	end
+	if (not tbMeta) then
+		return 0, "craft_recycle_effect_signature_invalid";
+	end
+	local nPhase = tonumber(tbEffect.nPhase) or self.EFFECT_PHASE_AUTHORIZED;
+	if (nPhase >= self.EFFECT_PHASE_DONE) then
+		return 1, string.format("items=%d make_cost=%d award=%d already_applied=1",
+			#tbMeta.tbItems, tbMeta.nTotalMakeCost, tbMeta.nAward), 1;
+	end
+	local nCurrentSoul = pPlayer.GetItemCountInBags(18, 1, 205, 1, -1, 0);
+	if (nCurrentSoul < tbEffect.nBeforeB or nCurrentSoul > tbEffect.nTargetB) then
+		return 0, string.format("craft_recycle_soul_state_conflict:%d:%d:%d",
+			nCurrentSoul, tbEffect.nBeforeB, tbEffect.nTargetB), 1,
+			nPhase >= self.EFFECT_PHASE_MUTATION_INTENT and 1 or 0;
+	end
+	local nWork = 0;
+	if (nPhase < self.EFFECT_PHASE_INPUT_APPLIED) then
+		if (nPhase < self.EFFECT_PHASE_MUTATION_INTENT) then
+			for _, tbItem in ipairs(tbMeta.tbItems) do
+				local pItem, nRoom = self:FindPlayerItemByIdAnyRoom(pPlayer, tbItem.nId);
+				if (not pItem or self:IsCraftRecycleSnapshot(pPlayer, pItem, nRoom, tbItem) ~= 1) then
+					return 0, "craft_recycle_input_state_conflict";
+				end
+			end
+			if (self:UpdateEffectPhase(szRequestId, tbEffect,
+				self.EFFECT_PHASE_MUTATION_INTENT) ~= 1) then
+				return 0, "craft_recycle_consume_intent_write_failed", 1, 1;
+			end
+			nPhase = self.EFFECT_PHASE_MUTATION_INTENT;
+		end
+		for _, tbItem in ipairs(tbMeta.tbItems) do
+			local pItem, nRoom = self:FindPlayerItemByIdAnyRoom(pPlayer, tbItem.nId);
+			if (pItem) then
+				if (self:IsBagRoom(nRoom) ~= 1) then
+					return 0, "craft_recycle_item_moved", math.max(1, nWork), 1;
+				end
+				if (nWork >= self.nMaxCraftRecycleDeletesPerPoll) then
+					return 0, "craft_recycle_input_pending", math.max(1, nWork), 1;
+				end
+				if (self:IsCraftRecycleSnapshot(pPlayer, pItem, nRoom, tbItem) ~= 1) then
+					return 0, "craft_recycle_item_snapshot_changed", math.max(1, nWork), 1;
+				end
+				if (pPlayer.DelItem(pItem, Player.emKLOSEITEM_CHANGE_HUN) ~= 1) then
+					return 0, "craft_recycle_item_delete_pending", math.max(1, nWork), 1;
+				end
+				nWork = nWork + 1;
+			end
+		end
+		for _, tbItem in ipairs(tbMeta.tbItems) do
+			local pItem, nRoom = self:FindPlayerItemByIdAnyRoom(pPlayer, tbItem.nId);
+			if (pItem) then
+				return 0, self:IsBagRoom(nRoom) == 1 and
+					"craft_recycle_input_pending" or "craft_recycle_item_moved",
+					math.max(1, nWork), 1;
+			end
+		end
+		if (self:UpdateEffectPhase(szRequestId, tbEffect,
+			self.EFFECT_PHASE_INPUT_APPLIED) ~= 1) then
+			return 0, "craft_recycle_consume_receipt_pending", math.max(1, nWork), 1;
+		end
+		nPhase = self.EFFECT_PHASE_INPUT_APPLIED;
+	end
+	nCurrentSoul = pPlayer.GetItemCountInBags(18, 1, 205, 1, -1, 0);
+	if (nCurrentSoul < tbEffect.nBeforeB or nCurrentSoul > tbEffect.nTargetB) then
+		return 0, "craft_recycle_soul_state_conflict_after_delete", math.max(1, nWork), 1;
+	end
+	if (nCurrentSoul < tbEffect.nTargetB) then
+		if (pPlayer.CalcFreeItemCountInBags(18, 1, 205, 1, 0, 0) <
+			tbEffect.nTargetB - nCurrentSoul) then
+			return 0, "craft_recycle_soulstone_bag_full", math.max(1, nWork), 1;
+		end
+		if (nPhase < self.EFFECT_PHASE_OUTPUT_INTENT and
+			self:UpdateEffectPhase(szRequestId, tbEffect,
+				self.EFFECT_PHASE_OUTPUT_INTENT) ~= 1) then
+			return 0, "craft_recycle_output_intent_write_failed", math.max(1, nWork), 1;
+		end
+		local nMissing = tbEffect.nTargetB - nCurrentSoul;
+		pPlayer.AddStackItem(18, 1, 205, 1, nil, nMissing);
+		nWork = nWork + 1;
+		nCurrentSoul = pPlayer.GetItemCountInBags(18, 1, 205, 1, -1, 0);
+		if (nCurrentSoul > tbEffect.nTargetB) then
+			return 0, "craft_recycle_soulstone_overcredited", math.max(1, nWork), 1;
+		elseif (nCurrentSoul < tbEffect.nTargetB) then
+			return 0, "craft_recycle_output_pending", math.max(1, nWork), 1;
+		end
+	end
+	if (self:UpdateEffectPhase(szRequestId, tbEffect,
+		self.EFFECT_PHASE_OUTPUT_APPLIED) ~= 1) then
+		return 0, "craft_recycle_output_receipt_pending", math.max(1, nWork), 1;
+	end
+	if (self:UpdateEffectPhase(szRequestId, tbEffect,
+		self.EFFECT_PHASE_DONE) ~= 1) then
+		return 0, "craft_recycle_done_receipt_pending", math.max(1, nWork), 1;
+	end
+	return 1, string.format("items=%d make_cost=%d award=%d source=craft",
+		#tbMeta.tbItems, tbMeta.nTotalMakeCost, tbMeta.nAward), math.max(1, nWork);
+end
+
+function tb:ProcessEnhanceEquipmentDirect(pPlayer, tbRow, szRequestId)
+	local nEquipmentId = tonumber(tbRow[5]);
+	local nFromEnhance = tonumber(tbRow[6]);
+	local nTargetEnhance = tonumber(tbRow[7]);
+	local szCrystalIds = tostring(tbRow[8] or "");
+	local tbRequestIds = self:ParseEnhanceCrystalIds(szCrystalIds);
+	if (not nEquipmentId or nEquipmentId <= 0 or nEquipmentId > 4294967295 or
+		nEquipmentId ~= math.floor(nEquipmentId) or not nFromEnhance or
+		nFromEnhance ~= math.floor(nFromEnhance) or not nTargetEnhance or
+		nTargetEnhance ~= math.floor(nTargetEnhance) or nTargetEnhance < 1 or
+		nTargetEnhance > 12 or nTargetEnhance ~= nFromEnhance + 1 or not tbRequestIds) then
+		return 0, "invalid_enhance_equipment_request";
+	end
+	local tbHelper = SpecialEvent.RutCuongHoa;
+	if (not tbHelper or not tbHelper.RegenerateTransferTarget or
+		not tbHelper.IsSupportedEquipGenre or not tbHelper.CanApplyTransferLevel) then
+		return 0, "enhance_equipment_helper_unavailable";
+	end
+
+	local tbEffect = self.tbEffects[szRequestId];
+	local tbMeta;
+	if (not tbEffect) then
+		local pEquip, nEquipRoom = self:FindPlayerEquipmentById(pPlayer, nEquipmentId);
+		if (not pEquip or nEquipRoom ~= Item.ROOM_EQUIP or pEquip.IsEquip() ~= 1 or
+			pEquip.nEnhTimes ~= nFromEnhance) then
+			return 0, "enhance_equipment_not_equipped_or_level_changed";
+		end
+		local tbCounts, nExpectedCount = self:GetEnhanceCanonicalCounts(
+			pEquip.nDetail, nTargetEnhance);
+		if (not tbCounts or nExpectedCount ~= #tbRequestIds) then
+			return 0, "enhance_matrix_mismatch";
+		end
+		if (not tbHelper.IsSupportedEquipGenre or
+			tbHelper:IsSupportedEquipGenre(pEquip.nGenre) ~= true) then
+			return 0, "enhance_equipment_genre_blocked";
+		end
+		local nMaximum = Item:CalcMaxEnhanceTimes(pEquip);
+		if (not nMaximum or nMaximum < nTargetEnhance) then
+			return 0, "enhance_equipment_max_level_too_low";
+		end
+		if (nTargetEnhance == 12) then
+			local bEligible, szEligibilityError = tbHelper:CanApplyTransferLevel(
+				pEquip, nTargetEnhance);
+			if (bEligible ~= 1) then
+				return 0, szEligibilityError or "enhance_equipment_target_ineligible";
+			end
+		end
+
+		local tbCrystals = {};
+		local tbActualCounts = {};
+		local nForceBind = 0;
+		for _, nCrystalId in ipairs(tbRequestIds) do
+			local pCrystal, nCrystalRoom = self:FindPlayerItemByIdAnyRoom(pPlayer, nCrystalId);
+			local nCount = pCrystal and (tonumber(pCrystal.nCount) or 1) or 0;
+			local nBind = pCrystal and pCrystal.IsBind() or 0;
+			local nParticular = nBind == 1 and 114 or 1;
+			if (not pCrystal or self:IsBagRoom(nCrystalRoom) ~= 1 or nCount ~= 1 or
+				pCrystal.nGenre ~= 18 or pCrystal.nDetail ~= 1 or
+				pCrystal.nParticular ~= nParticular or pCrystal.nLevel < 1 or pCrystal.nLevel > 12) then
+				return 0, "enhance_crystal_invalid_or_not_singleton";
+			end
+			tbCrystals[#tbCrystals + 1] = {
+				nId = nCrystalId, nLevel = pCrystal.nLevel, nBind = nBind,
+			};
+			tbActualCounts[pCrystal.nLevel] = (tbActualCounts[pCrystal.nLevel] or 0) + 1;
+			if (nBind == 1) then
+				nForceBind = 1;
+			end
+		end
+		for nLevel = 1, 12 do
+			if ((tbActualCounts[nLevel] or 0) ~= (tbCounts[nLevel] or 0)) then
+				return 0, "enhance_matrix_mismatch";
+			end
+		end
+		local szSignature = self:BuildEnhanceEquipmentSignature(nEquipmentId,
+			nFromEnhance, nTargetEnhance, pEquip, tbCrystals, nForceBind);
+		tbEffect = self:EnsureEffect(szRequestId, pPlayer.szName,
+			"ENHANCE_EQUIPMENT_DIRECT", szSignature, nEquipmentId, nTargetEnhance,
+			nFromEnhance, #tbCrystals);
+		if (not tbEffect) then
+			return 0, "enhance_equipment_effect_write_failed";
+		end
+		tbMeta = self:ParseEnhanceEquipmentSignature(szSignature);
+	else
+		if (tbEffect.szRole ~= pPlayer.szName or
+			tbEffect.szOperation ~= "ENHANCE_EQUIPMENT_DIRECT" or
+			tbEffect.nBeforeA ~= nEquipmentId or tbEffect.nTargetA ~= nTargetEnhance or
+			tbEffect.nBeforeB ~= nFromEnhance or tbEffect.nTargetB ~= #tbRequestIds) then
+			return 0, "enhance_equipment_effect_mismatch";
+		end
+		tbMeta = self:ParseEnhanceEquipmentSignature(tbEffect.szSignature);
+	end
+	if (not tbMeta or tbMeta.nEquipmentId ~= nEquipmentId or
+		tbMeta.nFromEnhance ~= nFromEnhance or tbMeta.nTargetEnhance ~= nTargetEnhance or
+		tbMeta.szCrystalIds ~= self:CanonicalEnhanceCrystalIds(tbRequestIds) or
+		#tbMeta.tbCrystals ~= tbEffect.nTargetB) then
+		return 0, "enhance_equipment_effect_invalid";
+	end
+
+	local nPhase = tonumber(tbEffect.nPhase) or self.EFFECT_PHASE_AUTHORIZED;
+	if (nPhase >= self.EFFECT_PHASE_DONE) then
+		return 1, string.format("equipment=%.0f from=%d target=%d crystals=%d already_applied=1",
+			nEquipmentId, nFromEnhance, nTargetEnhance, #tbMeta.tbCrystals), 1;
+	end
+	local nWork = 0;
+	if (nPhase == self.EFFECT_PHASE_AUTHORIZED) then
+		local pEquip, szSnapshotError = self:ValidateEnhanceEquipmentSnapshot(pPlayer, tbMeta);
+		if (not pEquip) then
+			return 0, szSnapshotError or "enhance_state_changed_before_intent";
+		end
+		local nMaximum = Item:CalcMaxEnhanceTimes(pEquip);
+		if (not nMaximum or nMaximum < nTargetEnhance) then
+			return 0, "enhance_equipment_max_level_changed";
+		end
+		if (nTargetEnhance == 12) then
+			local bEligible, szEligibilityError = tbHelper:CanApplyTransferLevel(
+				pEquip, nTargetEnhance);
+			if (bEligible ~= 1) then
+				return 0, szEligibilityError or "enhance_equipment_target_ineligible";
+			end
+		end
+		if (self:UpdateEffectPhase(szRequestId, tbEffect,
+			self.EFFECT_PHASE_MUTATION_INTENT) ~= 1) then
+			return 0, "enhance_consume_intent_write_failed";
+		end
+		nPhase = self.EFFECT_PHASE_MUTATION_INTENT;
+	end
+
+	if (nPhase < self.EFFECT_PHASE_INPUT_APPLIED) then
+		local pEquip, nEquipRoom = self:FindPlayerEquipmentById(pPlayer, nEquipmentId);
+		if (not self:IsEnhanceEquipmentBefore(pEquip, nEquipRoom, tbMeta)) then
+			return 0, "enhance_equipment_changed_after_intent", math.max(1, nWork), 1;
+		end
+		for _, tbCrystal in ipairs(tbMeta.tbCrystals) do
+			local pCrystal, nCrystalRoom = self:FindPlayerItemByIdAnyRoom(
+				pPlayer, tbCrystal.nId);
+			if (pCrystal) then
+				if (not self:IsEnhanceCrystalSnapshot(pCrystal, nCrystalRoom, tbCrystal, 1)) then
+					return 0, "enhance_crystal_moved_or_changed_after_intent",
+						math.max(1, nWork), 1;
+				end
+				if (pPlayer.DelItem(pCrystal) ~= 1 and
+					self:FindPlayerItemByIdAnyRoom(pPlayer, tbCrystal.nId)) then
+					return 0, "enhance_crystal_delete_pending", math.max(1, nWork), 1;
+				end
+				nWork = nWork + 1;
+			end
+			if (self:FindPlayerItemByIdAnyRoom(pPlayer, tbCrystal.nId)) then
+				return 0, "enhance_crystal_still_present", math.max(1, nWork), 1;
+			end
+		end
+		if (self:UpdateEffectPhase(szRequestId, tbEffect,
+			self.EFFECT_PHASE_INPUT_APPLIED) ~= 1) then
+			return 0, "enhance_input_receipt_pending", math.max(1, nWork), 1;
+		end
+		nPhase = self.EFFECT_PHASE_INPUT_APPLIED;
+	end
+
+	local pEquip, nEquipRoom = self:FindPlayerEquipmentById(pPlayer, nEquipmentId);
+	if (not self:IsEnhanceEquipmentIdentity(pEquip, nEquipRoom, tbMeta) or
+		(pEquip.nEnhTimes ~= nFromEnhance and pEquip.nEnhTimes ~= nTargetEnhance)) then
+		return 0, "enhance_equipment_conflict_after_consume", math.max(1, nWork), 1;
+	end
+	if (nPhase < self.EFFECT_PHASE_OUTPUT_INTENT) then
+		if (pEquip.nEnhTimes == nFromEnhance and pEquip.IsBind() ~= tbMeta.nEquipBind) then
+			return 0, "enhance_equipment_bind_changed_before_regenerate",
+				math.max(1, nWork), 1;
+		end
+		if (self:UpdateEffectPhase(szRequestId, tbEffect,
+			self.EFFECT_PHASE_OUTPUT_INTENT) ~= 1) then
+			return 0, "enhance_output_intent_write_failed", math.max(1, nWork), 1;
+		end
+		nPhase = self.EFFECT_PHASE_OUTPUT_INTENT;
+	end
+	if (nPhase < self.EFFECT_PHASE_OUTPUT_APPLIED) then
+		if (not self:IsEnhanceEquipmentApplied(pEquip, nEquipRoom, tbMeta)) then
+			if (pEquip.nEnhTimes ~= nFromEnhance and pEquip.nEnhTimes ~= nTargetEnhance) then
+				return 0, "enhance_equipment_level_conflict", math.max(1, nWork), 1;
+			end
+			local nExpectedBind = tbMeta.nForceBind == 1 and 1 or tbMeta.nEquipBind;
+			if (pEquip.nEnhTimes == nFromEnhance and pEquip.IsBind() ~= tbMeta.nEquipBind) then
+				return 0, "enhance_equipment_bind_conflict", math.max(1, nWork), 1;
+			elseif (pEquip.nEnhTimes == nTargetEnhance and
+				pEquip.IsBind() ~= nExpectedBind and
+				(not (tbMeta.nForceBind == 1 and pEquip.IsBind() == 0))) then
+				return 0, "enhance_equipment_applied_bind_conflict", math.max(1, nWork), 1;
+			end
+			Setting:SetGlobalObj(pPlayer);
+			local bApplied, szApplyError = tbHelper:RegenerateTransferTarget(
+				pEquip, nTargetEnhance, tbMeta.nForceBind);
+			Setting:RestoreGlobalObj();
+			if (bApplied ~= 1) then
+				return 0, szApplyError or "enhance_regenerate_pending", math.max(1, nWork), 1;
+			end
+			nWork = nWork + 1;
+		end
+		if (self:UpdateEffectPhase(szRequestId, tbEffect,
+			self.EFFECT_PHASE_OUTPUT_APPLIED) ~= 1) then
+			return 0, "enhance_output_receipt_pending", math.max(1, nWork), 1;
+		end
+		nPhase = self.EFFECT_PHASE_OUTPUT_APPLIED;
+	end
+
+	pEquip, nEquipRoom = self:FindPlayerEquipmentById(pPlayer, nEquipmentId);
+	if (not self:IsEnhanceEquipmentApplied(pEquip, nEquipRoom, tbMeta)) then
+		return 0, "enhance_equipment_not_applied", math.max(1, nWork), 1;
+	end
+	for _, tbCrystal in ipairs(tbMeta.tbCrystals) do
+		if (self:FindPlayerItemByIdAnyRoom(pPlayer, tbCrystal.nId)) then
+			return 0, "enhance_consumed_crystal_reappeared", math.max(1, nWork), 1;
+		end
+	end
+	if (self:UpdateEffectPhase(szRequestId, tbEffect, self.EFFECT_PHASE_DONE) ~= 1) then
+		return 0, "enhance_done_receipt_pending", math.max(1, nWork), 1;
+	end
+	return 1, string.format("equipment=%.0f from=%d target=%d crystals=%d force_bind=%d",
+		nEquipmentId, nFromEnhance, nTargetEnhance, #tbMeta.tbCrystals,
+		tbMeta.nForceBind), math.max(1, nWork);
+end
+
 function tb:ProcessEnhanceTransferDirect(pPlayer, tbRow, szRequestId)
 	local nOldId = tonumber(tbRow[5]);
 	local nNewId = tonumber(tbRow[6]);
@@ -1228,7 +2103,8 @@ function tb:ProcessEnhanceTransferDirect(pPlayer, tbRow, szRequestId)
 		return 0, "invalid_enhance_transfer_request";
 	end
 	local tbHelper = SpecialEvent.RutCuongHoa;
-	if (not tbHelper or not tbHelper.ValidateDirectTransfer or not tbHelper.RegenerateTransferTarget) then
+	if (not tbHelper or not tbHelper.ValidateBotDirectTransfer or
+		not tbHelper.RegenerateTransferTarget) then
 		return 0, "enhance_transfer_helper_unavailable";
 	end
 
@@ -1244,7 +2120,7 @@ function tb:ProcessEnhanceTransferDirect(pPlayer, tbRow, szRequestId)
 			return 0, "enhance_transfer_item_room_mismatch";
 		end
 		Setting:SetGlobalObj(pPlayer);
-		local tbContext, szValidateError = tbHelper:ValidateDirectTransfer(
+		local tbContext, szValidateError = tbHelper:ValidateBotDirectTransfer(
 			pPlayer, pOld, pNew, nExpectedEnhance);
 		Setting:RestoreGlobalObj();
 		if (not tbContext) then
@@ -1294,7 +2170,7 @@ function tb:ProcessEnhanceTransferDirect(pPlayer, tbRow, szRequestId)
 			return 0, "enhance_transfer_room_or_target_changed_before_intent";
 		end
 		Setting:SetGlobalObj(pPlayer);
-		local tbContext, szValidateError = tbHelper:ValidateDirectTransfer(
+		local tbContext, szValidateError = tbHelper:ValidateBotDirectTransfer(
 			pPlayer, pOld, pNew, nExpectedEnhance);
 		Setting:RestoreGlobalObj();
 		if (not tbContext or self:BuildTransferSignature(nOldId, nNewId,
@@ -1416,8 +2292,9 @@ function tb:ProcessCrystalExchange(pPlayer, tbRow, szRequestId)
 	local nOutput = nBatches * 3;
 	if (nTo > nFrom) then
 		nInput = nBatches * 3;
-		nOutput = nBatches;
+		 nOutput = nBatches;
 	end
+	local nParticular = nBind == 1 and 114 or 1;
 	local szSignature = string.format("exchange:%d:%d:%d:%d", nFrom, nTo, nBind, nBatches);
 	if (nSourceId > 0) then
 		szSignature = string.format("exchange:%d:%d:%d:%d:%.0f",
@@ -1425,19 +2302,19 @@ function tb:ProcessCrystalExchange(pPlayer, tbRow, szRequestId)
 	end
 	local tbEffect = self.tbEffects[szRequestId];
 	if (not tbEffect) then
-		local nHaveFrom = pPlayer.GetItemCountInBags(18, 1, 114, nFrom, -1, nBind);
+		local nHaveFrom = pPlayer.GetItemCountInBags(18, 1, nParticular, nFrom, -1, nBind);
 		if (nHaveFrom < nInput) then
 			return 0, string.format("exchange_input_missing:%d:%d", nHaveFrom, nInput);
 		end
 		if (nSourceId > 0) then
 			local pSource = self:FindPlayerBagItemById(pPlayer, nSourceId);
 			if (not pSource or pSource.nGenre ~= 18 or pSource.nDetail ~= 1 or
-				pSource.nParticular ~= 114 or pSource.nLevel ~= nFrom or
+				pSource.nParticular ~= nParticular or pSource.nLevel ~= nFrom or
 				pSource.IsBind() ~= nBind or (tonumber(pSource.nCount) or 1) < nInput) then
 				return 0, "exchange_source_invalid";
 			end
 		end
-		local nHaveTo = pPlayer.GetItemCountInBags(18, 1, 114, nTo, -1, nBind);
+		local nHaveTo = pPlayer.GetItemCountInBags(18, 1, nParticular, nTo, -1, nBind);
 		tbEffect = self:EnsureEffect(szRequestId, pPlayer.szName, "CRYSTAL_EXCHANGE",
 			szSignature, nHaveFrom, nHaveFrom - nInput, nHaveTo, nHaveTo + nOutput);
 	else
@@ -1457,8 +2334,8 @@ function tb:ProcessCrystalExchange(pPlayer, tbRow, szRequestId)
 			nFrom, nTo, nBind), 1;
 	end
 
-	local nCurrentFrom = pPlayer.GetItemCountInBags(18, 1, 114, nFrom, -1, nBind);
-	local nCurrentTo = pPlayer.GetItemCountInBags(18, 1, 114, nTo, -1, nBind);
+	local nCurrentFrom = pPlayer.GetItemCountInBags(18, 1, nParticular, nFrom, -1, nBind);
+	local nCurrentTo = pPlayer.GetItemCountInBags(18, 1, nParticular, nTo, -1, nBind);
 	if (nCurrentFrom < tbEffect.nTargetA or nCurrentFrom > tbEffect.nBeforeA) then
 		return 0, string.format("exchange_input_state_conflict:%d:%d:%d",
 			nCurrentFrom, tbEffect.nBeforeA, tbEffect.nTargetA), 1,
@@ -1473,7 +2350,7 @@ function tb:ProcessCrystalExchange(pPlayer, tbRow, szRequestId)
 	local nMissingOutput = tbEffect.nTargetB - nCurrentTo;
 	if (nCurrentFrom > tbEffect.nTargetA and nMissingOutput > 0 and
 		tbEffect.nTargetA ~= 0 and
-		self:CanAdd(pPlayer, 18, 1, 114, nTo, nBind, nMissingOutput) ~= 1) then
+		self:CanAdd(pPlayer, 18, 1, nParticular, nTo, nBind, nMissingOutput) ~= 1) then
 		return 0, "exchange_output_bag_full_before_consume", 1, 1;
 	end
 	if (nCurrentFrom > tbEffect.nTargetA) then
@@ -1486,7 +2363,7 @@ function tb:ProcessCrystalExchange(pPlayer, tbRow, szRequestId)
 			local pSource = self:FindPlayerBagItemById(pPlayer, nSourceId);
 			local nSourceCount = pSource and (tonumber(pSource.nCount) or 1) or 0;
 			if (not pSource or pSource.nGenre ~= 18 or pSource.nDetail ~= 1 or
-				pSource.nParticular ~= 114 or pSource.nLevel ~= nFrom or
+				pSource.nParticular ~= nParticular or pSource.nLevel ~= nFrom or
 				pSource.IsBind() ~= nBind or nSourceCount < nRemainingInput) then
 				return 0, "exchange_source_state_conflict", math.max(1, nWork), 1;
 			end
@@ -1498,9 +2375,9 @@ function tb:ProcessCrystalExchange(pPlayer, tbRow, szRequestId)
 				return 0, "exchange_source_count_failed", math.max(1, nWork), 1;
 			end
 		else
-			pPlayer.ConsumeItemInBags2(nRemainingInput, 18, 1, 114, nFrom, -1, nBind);
+			pPlayer.ConsumeItemInBags2(nRemainingInput, 18, 1, nParticular, nFrom, -1, nBind);
 		end
-		local nAfterConsume = pPlayer.GetItemCountInBags(18, 1, 114, nFrom, -1, nBind);
+		local nAfterConsume = pPlayer.GetItemCountInBags(18, 1, nParticular, nFrom, -1, nBind);
 		nWork = nWork + math.max(0, nCurrentFrom - nAfterConsume);
 		if (nAfterConsume < tbEffect.nTargetA) then
 			return 0, "exchange_input_consumed_below_target", math.max(1, nWork), 1;
@@ -1514,7 +2391,7 @@ function tb:ProcessCrystalExchange(pPlayer, tbRow, szRequestId)
 		return 0, "exchange_input_receipt_pending", math.max(1, nWork), 1;
 	end
 
-	nCurrentTo = pPlayer.GetItemCountInBags(18, 1, 114, nTo, -1, nBind);
+	nCurrentTo = pPlayer.GetItemCountInBags(18, 1, nParticular, nTo, -1, nBind);
 	if (nCurrentTo < tbEffect.nBeforeB or nCurrentTo > tbEffect.nTargetB) then
 		return 0, "exchange_output_changed_after_consume", math.max(1, nWork), 1;
 	end
@@ -1524,13 +2401,13 @@ function tb:ProcessCrystalExchange(pPlayer, tbRow, szRequestId)
 			return 0, "exchange_output_intent_write_failed", math.max(1, nWork), 1;
 		end
 		local bAdded, nAdded, szAddError = self:AddItemsToTargetResumable(pPlayer,
-			18, 1, 114, nTo, nBind, nBind, tbEffect.nTargetB);
+			18, 1, nParticular, nTo, nBind, nBind, tbEffect.nTargetB);
 		nWork = nWork + math.max(0, nAdded or 0);
 		if (bAdded ~= 1) then
 			return 0, szAddError or "exchange_output_pending", math.max(1, nWork), 1;
 		end
 	end
-	nCurrentTo = pPlayer.GetItemCountInBags(18, 1, 114, nTo, -1, nBind);
+	nCurrentTo = pPlayer.GetItemCountInBags(18, 1, nParticular, nTo, -1, nBind);
 	if (nCurrentFrom ~= tbEffect.nTargetA or nCurrentTo ~= tbEffect.nTargetB) then
 		return 0, "exchange_final_state_pending", math.max(1, nWork), 1;
 	end

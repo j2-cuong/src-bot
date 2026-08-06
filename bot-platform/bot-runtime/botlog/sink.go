@@ -305,7 +305,8 @@ func (sink *rotatingSink) rotateExistingLocked(now time.Time) error {
 	}
 	for {
 		sink.rotationID++
-		name := fmt.Sprintf("bots-%s-%03d.log", now.Format("20060102-150405.000"), sink.rotationID)
+		name := fmt.Sprintf("bots-%s-%03d.log",
+			now.In(vietnamLogLocation).Format("20060102-150405.000"), sink.rotationID)
 		destination := filepath.Join(sink.directory, name)
 		if _, err := os.Stat(destination); err == nil {
 			continue
@@ -367,7 +368,7 @@ func (sink *rotatingSink) enforceTotalCapLocked() error {
 }
 
 func localDay(now time.Time) string {
-	return now.Format("2006-01-02")
+	return now.In(vietnamLogLocation).Format("2006-01-02")
 }
 
 func reportSinkError(err error) {
@@ -377,7 +378,7 @@ func reportSinkError(err error) {
 	consoleMutex.Lock()
 	defer consoleMutex.Unlock()
 	fmt.Fprintf(os.Stderr, "ts=%s BOT_LOG_FILE_ERROR group=task level=error error=%q\n",
-		time.Now().UTC().Format("2006-01-02T15:04:05.000Z"), err)
+		formatLogTimestamp(time.Now()), err)
 }
 
 type sessionSampler struct {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,19 +30,26 @@ const (
 	// One batch performs four item mutations (3->1 or 1->3). Eight batches
 	// stay within the GameServer's 32-work budget for a single poll.
 	MaxExchangeBatches = 8
-	maxReceiptCache    = 16384
-	receiptCacheTrim   = 1024
+	MaxEnhanceCrystals = 16
+	MaxRecycleItems    = 256
+	// KLib.LoadTabFile requires every request row to have one fixed width.
+	requestArgumentColumns = 5
+	requestColumnCount     = 6 + requestArgumentColumns
+	maxReceiptCache        = 16384
+	receiptCacheTrim       = 1024
 )
 
 type Operation string
 
 const (
-	OpLifeSkillLevel        Operation = "LIFESKILL_LEVEL"
-	OpPartyDailyResource    Operation = "PARTY_DAILY_RESOURCE"
-	OpCraftGoodsCash        Operation = "CRAFT_GOODS_CASH"
-	OpRepairKimTe           Operation = "REPAIR_KIMTE"
-	OpCrystalExchange       Operation = "CRYSTAL_EXCHANGE"
-	OpEnhanceTransferDirect Operation = "ENHANCE_TRANSFER_DIRECT"
+	OpLifeSkillLevel         Operation = "LIFESKILL_LEVEL"
+	OpPartyDailyResource     Operation = "PARTY_DAILY_RESOURCE"
+	OpCraftGoodsCash         Operation = "CRAFT_GOODS_CASH"
+	OpRecycleCraftItems      Operation = "RECYCLE_CRAFT_ITEMS"
+	OpRepairKimTe            Operation = "REPAIR_KIMTE"
+	OpCrystalExchange        Operation = "CRYSTAL_EXCHANGE"
+	OpEnhanceEquipmentDirect Operation = "ENHANCE_EQUIPMENT_DIRECT"
+	OpEnhanceTransferDirect  Operation = "ENHANCE_TRANSFER_DIRECT"
 )
 
 type RosterEntry struct {
@@ -50,9 +58,7 @@ type RosterEntry struct {
 	TeamPosition byte
 }
 
-type Policy struct {
-	EnhanceTransferRechargeThreshold int
-}
+type Policy struct{}
 
 type Receipt struct {
 	RequestID string
@@ -94,12 +100,16 @@ func Open(directory string) (*Queue, error) {
 	if _, err := rand.Read(boot[:]); err != nil {
 		return nil, fmt.Errorf("create boot id: %w", err)
 	}
-	return &Queue{
+	queue := &Queue{
 		directory: directory,
 		bootID:    hex.EncodeToString(boot[:]),
 		online:    make(map[string]time.Time),
 		receipts:  make(map[string]Receipt),
-	}, nil
+	}
+	if err := queue.normalizeRequestFile(); err != nil {
+		return nil, fmt.Errorf("normalize request queue: %w", err)
+	}
+	return queue, nil
 }
 
 func (q *Queue) Directory() string { return q.directory }
@@ -150,12 +160,8 @@ func (q *Queue) PublishRoster(entries []RosterEntry) error {
 	return writeFileAtomic(filepath.Join(q.directory, RosterFileName), builder.String())
 }
 
-func (q *Queue) PublishPolicy(policy Policy) error {
-	if policy.EnhanceTransferRechargeThreshold < 0 {
-		return fmt.Errorf("enhance transfer recharge threshold must not be negative")
-	}
-	content := fmt.Sprintf("Key\tValue\nEnhanceTransferRechargeThreshold\t%d\nDailyResourceAmount\t%d\n",
-		policy.EnhanceTransferRechargeThreshold, DailyResourceAmount)
+func (q *Queue) PublishPolicy(_ Policy) error {
+	content := fmt.Sprintf("Key\tValue\nDailyResourceAmount\t%d\n", DailyResourceAmount)
 	return writeFileAtomic(filepath.Join(q.directory, PolicyFileName), content)
 }
 
@@ -184,6 +190,27 @@ func (q *Queue) RequestCraftGoodsCash(role string, shopID, goodsID, count int, n
 		return "", fmt.Errorf("goods count must be in 1..65535")
 	}
 	return q.request(role, OpCraftGoodsCash, now, shopID, goodsID, count)
+}
+
+// RequestRecycleCraftItems asks the GameServer to validate exact bot-crafted
+// equipment IDs and apply the native aggregate conversion rounding once.
+func (q *Queue) RequestRecycleCraftItems(role string, itemIDs []uint32, now time.Time) (string, error) {
+	if len(itemIDs) < 1 || len(itemIDs) > MaxRecycleItems {
+		return "", fmt.Errorf("craft recycle item count must be in 1..%d", MaxRecycleItems)
+	}
+	canonical := append([]uint32(nil), itemIDs...)
+	sort.Slice(canonical, func(i, j int) bool { return canonical[i] < canonical[j] })
+	parts := make([]string, len(canonical))
+	for index, itemID := range canonical {
+		if itemID == 0 {
+			return "", fmt.Errorf("craft recycle item ids must be positive")
+		}
+		if index > 0 && itemID == canonical[index-1] {
+			return "", fmt.Errorf("craft recycle item ids must be distinct")
+		}
+		parts[index] = strconv.FormatUint(uint64(itemID), 10)
+	}
+	return q.request(role, OpRecycleCraftItems, now, strings.Join(parts, ","))
 }
 
 func (q *Queue) RequestKimTe(role string, equipmentID uint32, now time.Time) (string, error) {
@@ -239,6 +266,35 @@ func (q *Queue) RequestEnhanceTransferDirect(role string, oldID, newID uint32, e
 	return q.request(role, OpEnhanceTransferDirect, now, oldID, newID, expectedEnhance)
 }
 
+// RequestEnhanceEquipmentDirect asks the GameServer to consume the exact
+// singleton crystals and regenerate the equipped item at the next level.
+func (q *Queue) RequestEnhanceEquipmentDirect(role string, equipmentID uint32,
+	fromEnhance, targetEnhance uint8, crystalIDs []uint32, now time.Time) (string, error) {
+	if equipmentID == 0 {
+		return "", fmt.Errorf("equipment id must be positive")
+	}
+	if targetEnhance < 1 || targetEnhance > 12 || int(targetEnhance) != int(fromEnhance)+1 {
+		return "", fmt.Errorf("target enhancement must be the next level in 1..12")
+	}
+	if len(crystalIDs) < 1 || len(crystalIDs) > MaxEnhanceCrystals {
+		return "", fmt.Errorf("enhancement crystal count must be in 1..%d", MaxEnhanceCrystals)
+	}
+	seen := make(map[uint32]struct{}, len(crystalIDs))
+	parts := make([]string, len(crystalIDs))
+	for index, id := range crystalIDs {
+		if id == 0 {
+			return "", fmt.Errorf("enhancement crystal ids must be positive")
+		}
+		if _, exists := seen[id]; exists {
+			return "", fmt.Errorf("enhancement crystal ids must be distinct")
+		}
+		seen[id] = struct{}{}
+		parts[index] = strconv.FormatUint(uint64(id), 10)
+	}
+	return q.request(role, OpEnhanceEquipmentDirect, now, equipmentID, fromEnhance,
+		targetEnhance, strings.Join(parts, ","))
+}
+
 func (q *Queue) request(role string, operation Operation, now time.Time, args ...any) (string, error) {
 	role = strings.TrimSpace(role)
 	if err := validateRole(role); err != nil {
@@ -250,6 +306,9 @@ func (q *Queue) request(role string, operation Operation, now time.Time, args ..
 	if now.IsZero() {
 		return "", fmt.Errorf("issued time is required")
 	}
+	if len(args) > requestArgumentColumns {
+		return "", fmt.Errorf("too many admin operation arguments")
+	}
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -258,8 +317,11 @@ func (q *Queue) request(role string, operation Operation, now time.Time, args ..
 
 	var builder strings.Builder
 	fmt.Fprintf(&builder, "v2\t%s\t%s\t%s\t%s", requestID, role, operation, q.bootID)
-	for _, arg := range args {
-		value := fmt.Sprint(arg)
+	for index := 0; index < requestArgumentColumns; index++ {
+		value := "0"
+		if index < len(args) {
+			value = fmt.Sprint(args[index])
+		}
 		if strings.ContainsAny(value, "\t\r\n") {
 			return "", fmt.Errorf("invalid admin operation argument")
 		}
@@ -274,8 +336,8 @@ func (q *Queue) request(role string, operation Operation, now time.Time, args ..
 }
 
 var allowedOperations = map[Operation]struct{}{
-	OpLifeSkillLevel: {}, OpPartyDailyResource: {}, OpCraftGoodsCash: {},
-	OpRepairKimTe: {}, OpCrystalExchange: {},
+	OpLifeSkillLevel: {}, OpPartyDailyResource: {}, OpCraftGoodsCash: {}, OpRecycleCraftItems: {},
+	OpRepairKimTe: {}, OpCrystalExchange: {}, OpEnhanceEquipmentDirect: {},
 	OpEnhanceTransferDirect: {},
 }
 
@@ -353,6 +415,53 @@ func (q *Queue) refreshReceiptsLockedForce(force bool) error {
 	}
 	q.receiptMod = info.ModTime()
 	return nil
+}
+
+func normalizeRequestLine(line string) string {
+	line = strings.TrimSuffix(line, "\r")
+	fields := strings.Split(line, "\t")
+	if len(fields) < 6 || fields[0] != "v2" || len(fields)-6 > requestArgumentColumns {
+		return line
+	}
+	issuedAt := strings.TrimSpace(fields[len(fields)-1])
+	if _, err := strconv.ParseInt(issuedAt, 10, 64); err != nil {
+		return line
+	}
+	normalized := make([]string, 0, requestColumnCount)
+	normalized = append(normalized, fields[:5]...)
+	normalized = append(normalized, fields[5:len(fields)-1]...)
+	for len(normalized) < requestColumnCount-1 {
+		normalized = append(normalized, "0")
+	}
+	normalized = append(normalized, issuedAt)
+	return strings.Join(normalized, "\t")
+}
+
+func (q *Queue) normalizeRequestFile() error {
+	path := filepath.Join(q.directory, RequestFileName)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	lines := strings.Split(string(raw), "\n")
+	changed := false
+	for index, line := range lines {
+		if line == "" {
+			continue
+		}
+		normalized := normalizeRequestLine(line)
+		if normalized != line {
+			lines[index] = normalized
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return writeFileAtomic(path, strings.Join(lines, "\n"))
 }
 
 func (q *Queue) storeReceiptLocked(receipt Receipt) {
@@ -490,6 +599,7 @@ func (q *Queue) compactLocked() error {
 		if line == "" {
 			continue
 		}
+		line = normalizeRequestLine(line)
 		fields := strings.Split(line, "\t")
 		if len(fields) < 2 {
 			continue

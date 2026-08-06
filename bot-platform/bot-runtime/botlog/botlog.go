@@ -10,6 +10,12 @@ import (
 	"time"
 )
 
+var vietnamLogLocation = time.FixedZone("UTC+7", 7*60*60)
+
+func formatLogTimestamp(value time.Time) string {
+	return value.In(vietnamLogLocation).Format("2006-01-02T15:04:05.000Z07:00")
+}
+
 type taskScope struct {
 	taskID     string
 	generation uint64
@@ -268,7 +274,7 @@ func (l *Logger) write(target *os.File, level string, group logGroup, event stri
 	var builder strings.Builder
 	builder.Grow(160)
 	builder.WriteString("ts=")
-	builder.WriteString(now.UTC().Format("2006-01-02T15:04:05.000Z"))
+	builder.WriteString(formatLogTimestamp(now))
 	builder.WriteByte(' ')
 	builder.WriteString(event)
 	builder.WriteString(" bot_id=")

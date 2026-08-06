@@ -71,9 +71,11 @@ type Bot struct {
 	lastSubWorldID                int32
 	seenMapID                     bool
 	lastDialog                    time.Time
+	lastMoveSnapshotRequest       time.Time
 	npcRequests                   map[uint32]time.Time
 	itemStationary                bool // Used only by inert compatibility helpers.
 	teamSnapshotRequestedAt       time.Time
+	teamSnapshotAttempts          int
 	lastCombatParseLog            time.Time
 	lastSkillParseLog             time.Time
 	lastSkillUnknownLog           time.Time
@@ -97,12 +99,14 @@ type Bot struct {
 }
 
 const (
-	protocolRequestNpc     uint8 = 73
-	protocolNpcRequestFail uint8 = 138
-	protocolPlayerLoginEnd uint8 = 165
-	npcRequestRetry              = 5 * time.Second
-	teamSnapshotRetry            = 5 * time.Second
-	maxNpcRequestsInFlight       = 20
+	protocolRequestNpc      uint8 = 73
+	protocolNpcRequestFail  uint8 = 138
+	protocolPlayerLoginEnd  uint8 = 165
+	npcRequestRetry               = 5 * time.Second
+	moveSnapshotRequestInterval   = 1 * time.Second
+	teamSnapshotRetry             = 5 * time.Second
+	teamSnapshotMaxAttempts       = 3
+	maxNpcRequestsInFlight        = 20
 )
 
 // New tạo bộ hành vi cho một phiên bot đã vào game.
@@ -173,14 +177,15 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	bot.equipper.SetCraftCatalog(craftCatalog)
 	shopTrigger := NewNPCShopTrigger(log, world, mover, config.MaterialVendorSpots)
 	bot.crafter = NewCraftController(log, send, character, inventory, operations, role,
-		craftCatalog, arbiter, limiter, shopTrigger)
+		craftCatalog, arbiter, limiter, shopTrigger, world, mover, config.MoneyBankSpots)
 	bot.trader = NewShellTradeController(log, send, world, team, inventory, arbiter, limiter,
 		organization.Generation)
 	bot.daily = NewDailyResourceController(config, log, operations, limiter, team, role, character)
 	bot.repairer = NewRepairController(log, send, inventory, operations, role, arbiter, limiter)
 	bot.forge = NewForgeController(ForgeControllerConfig{
 		Role: role, ActionTimeout: config.AdminRequestWait, RetryDelay: config.AdminRequestCooldown,
-	}, log, send, character, inventory, operations, arbiter, limiter)
+	}, log, send, character, inventory, operations, arbiter, limiter, world, mover,
+		config.ForgeMasterSpots)
 	bot.forge.SetCraftCatalog(craftCatalog)
 	bot.organizer = NewOrganizer(config, log, send, world, character, team, mover, traveler,
 		organization.Coordinator, organization.Cash, role, organization.Generation)
@@ -228,6 +233,11 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 	characterBefore := b.character.State()
 	b.character.Apply(packet)
 	_ = characterTaskKnowledgeAdvanced(characterBefore, b.character.State())
+	if b.mover != nil {
+		selfNPCID := b.character.State().NpcID
+		b.mover.ObservePlayerMountSync(packet.Protocol, packet.Payload, selfNPCID)
+		b.mover.ObserveMoveSync(packet.Protocol, packet.Payload, selfNPCID, now)
+	}
 	b.handleNpcDiscovery(packet, now)
 
 	worldHandled := b.world.ApplyAt(packet, now)
@@ -246,13 +256,24 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 		b.equipper.OnInventoryChanged(now)
 		return
 	}
-	teamKnownBefore := b.team.SnapshotKnown()
+	teamIDBefore := b.team.TeamID()
 	if b.team.Handle(packet, now) {
-		if subMessage, ok := gsteam.SubMessage(packet.Payload); ok && subMessage == gsteam.SyncSelfInfo {
-			b.teamSnapshotRequestedAt = time.Time{}
-			b.follower.clearTeamRefresh()
+		if subMessage, ok := gsteam.SubMessage(packet.Payload); ok {
+			switch subMessage {
+			case gsteam.SyncSelfInfo, gsteam.SyncCreateOK:
+				b.teamSnapshotRequestedAt = time.Time{}
+				b.teamSnapshotAttempts = 0
+				b.follower.clearTeamRefresh()
+			case gsteam.SyncLeave:
+				// A member leaving does not satisfy an unrelated forced refresh.
+				// Reset the probe only when this packet actually ended our team.
+				if teamIDBefore != 0 && !b.team.InTeam() {
+					b.teamSnapshotRequestedAt = time.Time{}
+					b.teamSnapshotAttempts = 0
+					b.follower.clearTeamRefresh()
+				}
+			}
 		}
-		_ = teamKnownBefore
 		return
 	}
 	organizationKnownBefore := b.organizer.MembershipKnown()
@@ -570,6 +591,7 @@ func (b *Bot) Tick(now time.Time) {
 
 	snapshot := b.snapshots.Capture(b, now, b.generation)
 	b.scheduler.RunOne(snapshot, now)
+	b.requestMovingSelfSnapshot(now)
 	b.syncMovementLease(now)
 
 	if now.Sub(b.lastStats) >= time.Minute {
@@ -627,6 +649,31 @@ func (b *Bot) Tick(now time.Time) {
 	}
 }
 
+// requestMovingSelfSnapshot asks the server for an authoritative self snapshot
+// while a leg is active. Movement sync packets carry only destinations; the
+// full NPC snapshot is the source of the actual server position.
+func (b *Bot) requestMovingSelfSnapshot(now time.Time) {
+	if b == nil || b.mover == nil || !b.mover.Moving() || b.send == nil || b.world == nil {
+		return
+	}
+	if !b.lastMoveSnapshotRequest.IsZero() &&
+		now.Before(b.lastMoveSnapshotRequest.Add(moveSnapshotRequestInterval)) {
+		return
+	}
+	id := b.world.SelfID()
+	if id == 0 {
+		return
+	}
+	if err := b.send.Send(buildRequestNpc(id)); err != nil {
+		if !SendThrottled(err) {
+			b.log.Error("MOVE_SELF_SNAPSHOT_REQUEST_FAIL", "npc_id", id, "error", err)
+		}
+		return
+	}
+	b.lastMoveSnapshotRequest = now
+	b.log.Debug("MOVE_SELF_SNAPSHOT_REQUESTED", "npc_id", id)
+}
+
 func (b *Bot) sentPackets() uint64 {
 	counter, ok := b.send.(SendCounter)
 	if !ok {
@@ -680,8 +727,28 @@ func (b *Bot) requestTeamSnapshot(now time.Time) (bool, error) {
 		return false, err
 	}
 	b.teamSnapshotRequestedAt = now
+	b.teamSnapshotAttempts++
 	b.log.Event("TEAM_SNAPSHOT_REQUESTED", "npc_id", npcID, "at", now.Unix())
 	return true, nil
+}
+
+func (b *Bot) shouldAssumeSoloTeamSnapshot(now time.Time) bool {
+	if b == nil || b.team == nil || b.team.SnapshotKnown() ||
+		b.follower != nil && b.follower.teamRefreshPending() ||
+		b.teamSnapshotAttempts < teamSnapshotMaxAttempts || b.teamSnapshotRequestedAt.IsZero() ||
+		now.Before(b.teamSnapshotRequestedAt.Add(teamSnapshotRetry)) {
+		return false
+	}
+	return b.team.canAssumeNoTeamSnapshot(now)
+}
+
+func (b *Bot) assumeSoloTeamSnapshot(now time.Time) bool {
+	if !b.shouldAssumeSoloTeamSnapshot(now) || !b.team.assumeNoTeamSnapshot(now) {
+		return false
+	}
+	b.teamSnapshotRequestedAt = time.Time{}
+	b.teamSnapshotAttempts = 0
+	return true
 }
 
 func (b *Bot) tryStartPendingShellTrade(snapshot botTaskSnapshot, now time.Time) bool {

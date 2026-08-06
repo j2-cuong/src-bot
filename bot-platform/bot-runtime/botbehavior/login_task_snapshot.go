@@ -165,7 +165,8 @@ func summarizeTaskInventory(items []gsitem.Item) taskInventorySnapshot {
 		if gsitem.IsBagRoom(item.Room) && item.HasSyncFields(gsitem.SyncCraftFields) {
 			if item.Template.Genre == gsenhance.CrystalGenre &&
 				item.Template.Detail == gsenhance.CrystalDetail &&
-				item.Template.Particular == gsenhance.CrystalParticular &&
+				gsenhance.IsCrystalTemplate(item.Template.Genre, item.Template.Detail,
+					item.Template.Particular, item.Template.Level) &&
 				item.Template.Level >= gsenhance.MinCrystalLevel &&
 				item.Template.Level <= gsenhance.MaxCrystalLevel {
 				snapshot.Crystals[item.Template.Level] += count

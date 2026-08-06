@@ -7,6 +7,7 @@ import (
 
 	"kiemthe/bot-platform/bot-runtime/botlog"
 	"kiemthe/bot-platform/bot-runtime/gsmove"
+	"kiemthe/bot-platform/bot-runtime/gsprotocol"
 	"kiemthe/bot-platform/bot-runtime/gsworld"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
@@ -51,6 +52,18 @@ const (
 	stateMoving                    // đang đi hết các chặng của đường đã tìm
 )
 
+const (
+	protocolSyncPlayer     uint8 = 74
+	protocolSyncPlayerMin  uint8 = 75
+	protocolSyncPlayerMin2 uint8 = 76
+	protocolSyncPlayerMin3 uint8 = 77
+	mountedPlayerFlag            = 0x20
+	playerSyncFixedSize          = 39
+	playerSyncMinSize            = 7
+	playerSyncFightSize          = 11
+	playerSyncFullSize           = 22
+)
+
 // Mover thực thi việc di chuyển: nhận một đích, tìm đường trên địa hình thật,
 // lên ngựa, rồi gửi từng chặng và theo dõi tiến độ.
 //
@@ -70,9 +83,13 @@ type Mover struct {
 	path        []mapdata.Point
 	legIndex    int
 	legSentAt   time.Time
+	legAcked    bool
+	legAckedAt  time.Time
+	legProtocol uint8
+	legFallback bool
 	deferredLeg bool
 	lastSeen    gsworld.Position
-	lastSample  time.Time
+	lastPosRev  uint64
 	sameCount   int
 
 	// goal là đích cuối của hành trình hiện tại, để nơi gọi biết có cần tính
@@ -86,6 +103,9 @@ type Mover struct {
 	// mounted là trạng thái ngựa theo xác nhận của server, không phải theo ý bot.
 	mounted      bool
 	mountedKnown bool
+	// mountSnapshotUnknownSince bắt đầu cửa sổ chờ snapshot sau login/đổi map.
+	// Server không gửi s2c_itemride khi trạng thái nạp từ DB vẫn là chưa cưỡi.
+	mountSnapshotUnknownSince time.Time
 	// mountRequestedAt là lần gần nhất đã gửi lệnh lên ngựa. Server chỉ trả lời
 	// một lần, nên gửi lại khi chưa hết thời gian chờ chỉ tốn gói.
 	mountRequestedAt time.Time
@@ -149,6 +169,7 @@ func (m *Mover) Handle(protocol uint8, payload []byte) bool {
 	}
 	m.mounted = mounted
 	m.mountedKnown = true
+	m.mountSnapshotUnknownSince = time.Time{}
 	if mounted {
 		// Server đã xác nhận nên lần lỗi trước không còn ý nghĩa. Nếu ACK tới muộn
 		// trong lúc đang chờ retry thì Tick kế tiếp vẫn xuất phát ngay.
@@ -175,6 +196,110 @@ func (m *Mover) Handle(protocol uint8, payload []byte) bool {
 		m.mountSendPending = false
 	}
 	return true
+}
+
+// ObservePlayerMountSync reads the ride bit carried by the normal player
+// snapshots. Unlike s2c_itemride, the server sends these snapshots even when
+// the loaded state is unmounted, making them the preferred initial source.
+func (m *Mover) ObservePlayerMountSync(protocol uint8, payload []byte, selfNPCID uint32) bool {
+	id, mounted, ok := parsePlayerMountSync(protocol, payload)
+	if !ok || selfNPCID == 0 || id != selfNPCID {
+		return false
+	}
+	if mounted != m.mounted {
+		m.log.Event("MOUNT_STATE", "mounted", mounted, "source", "player_sync")
+	}
+	m.mounted = mounted
+	m.mountedKnown = true
+	m.mountSnapshotUnknownSince = time.Time{}
+	if mounted {
+		m.mountRetryAt = time.Time{}
+		m.waitingMountAck = false
+		m.mountSendPending = false
+		return true
+	}
+	if !m.dismountRequestedAt.IsZero() {
+		m.dismountRequestedAt = time.Time{}
+		if m.state == stateMounting {
+			m.nextAction = time.Time{}
+		}
+	}
+	return true
+}
+
+// ObserveMoveSync records the immediate server acknowledgement for the current
+// leg. Its coordinates are the accepted destination, not the current position.
+func (m *Mover) ObserveMoveSync(protocol uint8, payload []byte, selfNPCID uint32, now time.Time) bool {
+	var move gsmove.MoveSync
+	var ok bool
+	switch protocol {
+	case gsmove.ProtocolWalkSync:
+		move, ok = gsmove.ParseWalkSync(payload)
+	case gsmove.ProtocolRunSync:
+		move, ok = gsmove.ParseRunSync(payload)
+	default:
+		return false
+	}
+	if !ok || selfNPCID == 0 || move.NpcID != selfNPCID {
+		return false
+	}
+	if m.state != stateMoving || m.legIndex >= len(m.path) {
+		return true
+	}
+	target := m.path[m.legIndex]
+	if move.MpsX != target.X || move.MpsY != target.Y {
+		m.log.Debug("MOVE_ACK_OTHER_TARGET",
+			"protocol", protocol,
+			"x", move.MpsX, "y", move.MpsY,
+			"expected_x", target.X, "expected_y", target.Y)
+		return true
+	}
+	if !m.legAcked {
+		m.log.Debug("MOVE_LEG_ACK",
+			"leg", m.legIndex+1, "of", len(m.path),
+			"protocol", protocol,
+			"ack_ms", now.Sub(m.legSentAt).Milliseconds())
+	}
+	m.legAcked = true
+	m.legAckedAt = now
+	return true
+}
+
+func parsePlayerMountSync(protocol uint8, payload []byte) (uint32, bool, bool) {
+	var id uint32
+	var flags byte
+	switch protocol {
+	case protocolSyncPlayer:
+		if len(payload) < playerSyncFixedSize || 1+int(gsprotocol.U16(payload, 1)) != len(payload) {
+			return 0, false, false
+		}
+		id = gsprotocol.U32(payload, 3)
+		flags = payload[14]
+	case protocolSyncPlayerMin:
+		if len(payload) != playerSyncMinSize {
+			return 0, false, false
+		}
+		id = gsprotocol.U32(payload, 1)
+		flags = payload[6]
+	case protocolSyncPlayerMin2:
+		if len(payload) != playerSyncFightSize {
+			return 0, false, false
+		}
+		id = gsprotocol.U32(payload, 1)
+		flags = payload[6]
+	case protocolSyncPlayerMin3:
+		if len(payload) != playerSyncFullSize {
+			return 0, false, false
+		}
+		id = gsprotocol.U32(payload, 1)
+		flags = payload[6]
+	default:
+		return 0, false, false
+	}
+	if id == 0 {
+		return 0, false, false
+	}
+	return id, flags&mountedPlayerFlag != 0, true
 }
 
 // Tick chạy một bước của máy trạng thái. Gọi định kỳ từ vòng lặp chính.
@@ -281,6 +406,9 @@ func (m *Mover) GoToMounted(now time.Time, destination mapdata.Point, keepMounte
 }
 
 func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requireMounted bool) bool {
+	if m == nil || now.Before(m.nextAction) {
+		return false
+	}
 	self, ok := m.world.Self()
 	if !ok {
 		return false
@@ -560,9 +688,13 @@ func (m *Mover) sendLeg(now time.Time) {
 	m.deferredLeg = false
 	m.legsSent++
 	m.legSentAt = now
-	m.lastSample = now
+	m.legAcked = false
+	m.legAckedAt = time.Time{}
+	m.legProtocol = gsmove.ProtocolRun
+	m.legFallback = false
 	if self, ok := m.world.Self(); ok {
 		m.lastSeen = self.Position
+		m.lastPosRev = self.PositionRevision
 	}
 	m.sameCount = 0
 	m.noteRegion(now, target)
@@ -573,6 +705,34 @@ func (m *Mover) sendLeg(now time.Time) {
 }
 
 // advance kiểm tra đã đi hết chặng chưa và chuyển sang chặng kế tiếp.
+const moveAckWait = 1500 * time.Millisecond
+
+func (m *Mover) fallbackToWalk(now time.Time, self gsworld.Entity, target mapdata.Point) bool {
+	if m.legFallback || now.Sub(m.legSentAt) < moveAckWait || self.Position != m.lastSeen {
+		return false
+	}
+	if err := m.send.Send(gsmove.BuildWalk(0, 0, target.X, target.Y)); err != nil {
+		if SendThrottled(err) {
+			return false
+		}
+		m.log.Error("MOVE_FALLBACK_SEND_FAIL", "error", err)
+		m.lastSendError = err
+		m.rest(now, "fallback_send_fail")
+		return true
+	}
+	m.legsSent++
+	m.legSentAt = now
+	m.legAcked = false
+	m.legAckedAt = time.Time{}
+	m.legProtocol = gsmove.ProtocolWalk
+	m.legFallback = true
+	m.log.Event("MOVE_WALK_FALLBACK",
+		"leg", m.legIndex+1, "of", len(m.path),
+		"x", target.X, "y", target.Y,
+		"reason", "run_ack_missing")
+	return true
+}
+
 func (m *Mover) advance(now time.Time, self gsworld.Entity) {
 	if m.legIndex >= len(m.path) {
 		m.finishJourney(now)
@@ -585,15 +745,20 @@ func (m *Mover) advance(now time.Time, self gsworld.Entity) {
 		m.sendLeg(now)
 		return
 	}
+	if !m.legAcked && m.fallbackToWalk(now, self, target) {
+		return
+	}
 
-	// Phát hiện kẹt: vị trí không đổi qua nhiều lần đọc, hoặc quá thời gian.
-	if now.Sub(m.lastSample) >= time.Second {
-		m.lastSample = now
+	// Count only authoritative position observations. Scheduler ticks are not
+	// position samples and can make a quiet region look stuck.
+	if self.PositionRevision != 0 && self.PositionRevision != m.lastPosRev {
+		m.lastPosRev = self.PositionRevision
 		if self.Position == m.lastSeen {
 			m.sameCount++
 		} else {
 			m.sameCount = 0
 			m.lastSeen = self.Position
+			m.legAcked = true
 		}
 	}
 	if m.sameCount >= m.config.StuckSamples || now.Sub(m.legSentAt) > m.config.LegTimeout {
@@ -602,7 +767,10 @@ func (m *Mover) advance(now time.Time, self gsworld.Entity) {
 			"leg", m.legIndex+1, "of", len(m.path),
 			"x", current.X, "y", current.Y,
 			"target_x", target.X, "target_y", target.Y,
-			"waited_s", int(now.Sub(m.legSentAt).Seconds()))
+			"waited_s", int(now.Sub(m.legSentAt).Seconds()),
+			"acked", m.legAcked,
+			"protocol", m.legProtocol,
+			"position_revision", self.PositionRevision)
 		m.rest(now, "stuck")
 	}
 }
@@ -643,6 +811,10 @@ func (m *Mover) rest(now time.Time, reason string) {
 	m.path = nil
 	m.legIndex = 0
 	m.deferredLeg = false
+	m.legAcked = false
+	m.legAckedAt = time.Time{}
+	m.legProtocol = 0
+	m.legFallback = false
 	m.hasGoal = false
 	m.requireMounted = false
 	delay := randomDuration(m.random, m.config.IdleMin, m.config.IdleMax)
@@ -661,6 +833,10 @@ func (m *Mover) Stop(now time.Time, reason string) {
 	m.legIndex = 0
 	m.deferredLeg = false
 	m.sameCount = 0
+	m.legAcked = false
+	m.legAckedAt = time.Time{}
+	m.legProtocol = 0
+	m.legFallback = false
 	m.hasGoal = false
 	m.requireMounted = false
 	m.nextAction = now
@@ -674,6 +850,7 @@ func (m *Mover) Reset(now time.Time, reason string) {
 	m.lastSendError = nil
 	m.mounted = false
 	m.mountedKnown = false
+	m.mountSnapshotUnknownSince = now
 	m.mountRequestedAt = time.Time{}
 	m.mountRetryAt = time.Time{}
 	m.mountSendPending = false
@@ -683,12 +860,36 @@ func (m *Mover) Reset(now time.Time, reason string) {
 }
 
 // Busy cho biết bot có đang trên đường đi hay không.
-func (m *Mover) Busy() bool { return m.state != stateIdle }
+func (m *Mover) Busy() bool { return m != nil && m.state != stateIdle }
+
+func (m *Mover) Moving() bool { return m != nil && m.state == stateMoving }
 
 // Mounted cho biết server đã xác nhận bot đang cưỡi ngựa hay chưa.
 func (m *Mover) Mounted() bool { return m.mounted }
 
 func (m *Mover) MountedKnown() bool { return m.mountedKnown }
+
+const mountSnapshotSettle = 5 * time.Second
+
+// MountSnapshotSettled reports whether the login/map-transition ride sync has
+// stayed silent long enough to match the server's authoritative unmounted path.
+func (m *Mover) MountSnapshotSettled(now time.Time) bool {
+	return m != nil && !m.mountedKnown && !m.mountSnapshotUnknownSince.IsZero() &&
+		!now.Before(m.mountSnapshotUnknownSince.Add(mountSnapshotSettle))
+}
+
+// AssumeUnmountedAfterSettle materializes the server's silent unmounted state.
+// A later s2c_itemride remains authoritative and overwrites this assumption.
+func (m *Mover) AssumeUnmountedAfterSettle(now time.Time) bool {
+	if !m.MountSnapshotSettled(now) {
+		return false
+	}
+	m.mounted = false
+	m.mountedKnown = true
+	m.mountSnapshotUnknownSince = time.Time{}
+	m.log.Event("MOUNT_STATE_ASSUMED", "mounted", false, "reason", "initial_sync_silence")
+	return true
+}
 
 func (m *Mover) TakeSendError() error {
 	if m == nil {

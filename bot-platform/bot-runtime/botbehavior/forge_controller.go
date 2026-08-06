@@ -10,6 +10,8 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsenhance"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+	"kiemthe/bot-platform/bot-runtime/gsworld"
+	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
 
 const (
@@ -58,7 +60,7 @@ type forgeState uint8
 const (
 	forgeIdle forgeState = iota
 	forgeSubmitEnhance
-	forgeWaitEnhanceResult
+	forgeWaitEnhanceReceipt
 	forgeWaitEnhanceSync
 	forgeSwitchNew
 	forgeWaitSwitch
@@ -73,15 +75,20 @@ const (
 // standalone crystal exchange. Replacement equips the candidate first, then
 // asks the internal GameServer bridge to transfer the old enhancement.
 type ForgeController struct {
-	config       ForgeControllerConfig
-	log          *botlog.Logger
-	send         Sender
-	character    *gschar.Tracker
-	inventory    *gsitem.Inventory
-	operations   AdminOperations
-	arbiter      *ItemOperationArbiter
-	limiter      *OperationLimiter
-	craftCatalog *CraftCatalog
+	config         ForgeControllerConfig
+	log            *botlog.Logger
+	send           Sender
+	character      *gschar.Tracker
+	inventory      *gsitem.Inventory
+	operations     AdminOperations
+	arbiter        *ItemOperationArbiter
+	limiter        *OperationLimiter
+	craftCatalog   *CraftCatalog
+	world          *gsworld.World
+	mover          *Mover
+	stationSpots   map[int32][]mapdata.Point
+	stationReady   bool
+	stationErrorAt time.Time
 
 	state      forgeState
 	stateSince time.Time
@@ -105,10 +112,11 @@ type ForgeController struct {
 	qualityRejected map[uint32]struct{}
 	blockedUntil    time.Time
 
-	enhancePlan       equipmentEnhancePlan
-	enhanceResult     gsenhance.Result
-	enhanceResultSeen bool
-	enhanceRetryAt    time.Time
+	enhancePlan            equipmentEnhancePlan
+	enhanceRequest         string
+	enhanceRetryAt         time.Time
+	enhanceSuppressed      []equipmentEnhanceInventoryKey
+	enhanceSuppressedUntil time.Time
 }
 
 func (c *ForgeController) SetCraftCatalog(catalog *CraftCatalog) {
@@ -119,7 +127,8 @@ func (c *ForgeController) SetCraftCatalog(catalog *CraftCatalog) {
 
 func NewForgeController(config ForgeControllerConfig, log *botlog.Logger, send Sender,
 	character *gschar.Tracker, inventory *gsitem.Inventory, operations AdminOperations,
-	arbiter *ItemOperationArbiter, limiter *OperationLimiter) *ForgeController {
+	arbiter *ItemOperationArbiter, limiter *OperationLimiter, world *gsworld.World,
+	mover *Mover, stationSpots map[int32][]mapdata.Point) *ForgeController {
 
 	if config.ActionTimeout <= 0 {
 		config.ActionTimeout = 30 * time.Second
@@ -136,6 +145,9 @@ func NewForgeController(config ForgeControllerConfig, log *botlog.Logger, send S
 		operations:      operations,
 		arbiter:         arbiter,
 		limiter:         limiter,
+		world:           world,
+		mover:           mover,
+		stationSpots:    stationSpots,
 		skippedUntil:    make(map[uint32]time.Time),
 		qualityRejected: make(map[uint32]struct{}),
 	}
@@ -155,6 +167,32 @@ func (c *ForgeController) Blocked() (string, bool) {
 		return "", false
 	}
 	return c.blockedBy, true
+}
+
+func (c *ForgeController) EnsureStation(now time.Time) (bool, error) {
+	if c == nil {
+		return false, errors.New("forge controller is nil")
+	}
+	ready, err := ensureNearNPCStation(c.world, c.mover, c.stationSpots,
+		forgeMasterTemplateID, now, "at_forge_master")
+	if err != nil {
+		c.stationReady = false
+		if c.stationErrorAt.IsZero() || now.Sub(c.stationErrorAt) >= 30*time.Second {
+			c.stationErrorAt = now
+			c.logError("FORGE_STATION_UNAVAILABLE", "error", err)
+		}
+		return false, err
+	}
+	if !ready {
+		c.stationReady = false
+		return false, nil
+	}
+	if !c.stationReady {
+		c.stationReady = true
+		c.stationErrorAt = time.Time{}
+		c.logEvent("FORGE_STATION_READY", "template", forgeMasterTemplateID)
+	}
+	return true, nil
 }
 
 // QueueCrystalExchange schedules one adjacent-level exchange.
@@ -185,21 +223,11 @@ func (c *ForgeController) QueueCrystalExchange(request CrystalExchangeRequest) e
 	return nil
 }
 
-// Handle records authoritative enhancement and equipment-switch results.
-// Inventory sync remains the final commit signal for both workflows.
+// Handle records authoritative equipment-switch results. Direct enhancement
+// uses the admin receipt plus inventory sync and has no native result packet.
 func (c *ForgeController) Handle(packet gsprotocol.Packet, _ time.Time) bool {
 	if c == nil {
 		return false
-	}
-	if packet.Protocol == gsenhance.ProtocolEnhanceResult &&
-		(c.state == forgeWaitEnhanceResult || c.state == forgeWaitEnhanceSync) {
-		result, err := gsenhance.ParseResult(packet.Payload)
-		if err != nil || result.Mode != gsenhance.ModeEnhance {
-			return false
-		}
-		c.enhanceResult = result
-		c.enhanceResultSeen = true
-		return true
 	}
 	if packet.Protocol != gsitem.ProtocolSwitchResult ||
 		(c.state != forgeWaitSwitch && c.state != forgeWaitRollback) {
@@ -223,6 +251,12 @@ func (c *ForgeController) Tick(now time.Time) {
 		c.blockedBy = ""
 		c.blockedUntil = time.Time{}
 	}
+	if c.exchangeFlight == nil && c.state == forgeIdle {
+		ready, err := c.EnsureStation(now)
+		if err != nil || !ready {
+			return
+		}
+	}
 	if c.exchangeFlight != nil {
 		c.waitExchange(now)
 		return
@@ -240,12 +274,12 @@ func (c *ForgeController) Tick(now time.Time) {
 			c.tickActive(now)
 			return
 		}
-		if c.operations != nil && !now.Before(c.exchangeRetryAt) {
-			if request, ok := PlanNextCrystalExchange(c.inventory.Snapshot()); ok {
-				c.pendingExchange = &request
-				c.pendingOrigin = "enhance_matrix"
-				c.tickExchange(now)
-			}
+		if action, ok := c.nextEnhancementAction(c.inventory.Snapshot(), now); ok &&
+			action.kind == enhancementActionExchange {
+			request := action.exchange
+			c.pendingExchange = &request
+			c.pendingOrigin = "enhance_matrix"
+			c.tickExchange(now)
 		}
 		return
 	}
@@ -262,24 +296,16 @@ func (c *ForgeController) CanStart(now time.Time) bool {
 			return true
 		}
 	}
-	if !now.Before(c.enhanceRetryAt) {
-		if _, ok := planNextEquipmentEnhance(c.inventory.Snapshot()); ok {
-			return true
-		}
-	}
-	if c.operations != nil && !now.Before(c.exchangeRetryAt) {
-		_, ok := PlanNextCrystalExchange(c.inventory.Snapshot())
-		return ok
-	}
-	return false
+	_, ok := c.nextEnhancementAction(c.inventory.Snapshot(), now)
+	return ok
 }
 
 func (c *ForgeController) tickActive(now time.Time) {
 	switch c.state {
 	case forgeSubmitEnhance:
 		c.submitEnhance(now)
-	case forgeWaitEnhanceResult:
-		c.waitEnhanceResult(now)
+	case forgeWaitEnhanceReceipt:
+		c.waitEnhanceReceipt(now)
 	case forgeWaitEnhanceSync:
 		c.waitEnhanceSync(now)
 	case forgeSwitchNew:
@@ -722,8 +748,7 @@ func (c *ForgeController) reset() {
 	c.pendingOrigin = ""
 	c.exchangeFlight = nil
 	c.enhancePlan = equipmentEnhancePlan{}
-	c.enhanceResult = gsenhance.Result{}
-	c.enhanceResultSeen = false
+	c.enhanceRequest = ""
 }
 
 func (c *ForgeController) setState(state forgeState, now time.Time) {
@@ -758,9 +783,8 @@ func (c *ForgeController) logError(event string, fields ...any) {
 
 func isExchangeCrystal(item gsitem.Item, level uint8, bound bool) bool {
 	return item.HasSyncFields(gsitem.SyncCraftFields) && gsitem.IsBagRoom(item.Room) &&
-		item.Template.Genre == gsenhance.CrystalGenre &&
-		item.Template.Detail == gsenhance.CrystalDetail &&
-		item.Template.Particular == gsenhance.CrystalParticular &&
+		gsenhance.IsCrystalTemplate(item.Template.Genre, item.Template.Detail,
+			item.Template.Particular, item.Template.Level) &&
 		item.Template.Level == level && item.Bound == bound
 }
 

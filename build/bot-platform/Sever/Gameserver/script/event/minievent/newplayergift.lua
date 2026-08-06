@@ -122,8 +122,8 @@ function tbGift:OnOpenGiftOkTieuHuyItem(tbItemObj)
 end
 
 function tbGift:nTinhHoat()
-	me.ChangeCurMakePoint(500000);
-	me.ChangeCurGatherPoint(500000);
+	me.ChangeCurMakePoint(100000);
+	me.ChangeCurGatherPoint(100000);
 end
 
 -----------------------------------------------MUA LẠI HOẠT ĐỘNG-------------------------------------------------

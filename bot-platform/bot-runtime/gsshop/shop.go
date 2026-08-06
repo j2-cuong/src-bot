@@ -10,6 +10,7 @@ import (
 const (
 	ProtocolOpenSale uint8 = 132 // s2c_opensalebox
 	ProtocolBuyItem  uint8 = 93  // c2s_playerbuyitem
+	ProtocolShopExit uint8 = 176 // c2s_shopexit
 )
 
 var (
@@ -50,4 +51,13 @@ func BuildBuyItem(buyIndex, count int) ([]byte, error) {
 	packet[1] = byte(buyIndex)
 	gsprotocol.PutU16(packet, 2, uint16(count))
 	return packet, nil
+}
+
+// BuildShopExit closes the NPC shop currently associated with shopID. The
+// server rejects movement packets while this shop state remains open.
+func BuildShopExit(shopID int32) []byte {
+	packet := make([]byte, 5)
+	packet[0] = ProtocolShopExit
+	gsprotocol.PutI32(packet, 1, shopID)
+	return packet
 }

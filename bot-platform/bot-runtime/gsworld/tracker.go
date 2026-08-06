@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"kiemthe/bot-platform/bot-runtime/gsmove"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
 )
 
@@ -217,6 +218,8 @@ func (w *World) ApplyAt(packet gsprotocol.Packet, observedAt time.Time) bool {
 	case ProtocolNpcPos:
 		w.applyNpcPos(packet.Payload, observedAt)
 		return true
+	case gsmove.ProtocolWalkSync, gsmove.ProtocolRunSync:
+		return w.applyMoveSync(packet.Protocol, packet.Payload, observedAt)
 	case ProtocolNpcRemove:
 		if len(packet.Payload) < 5 {
 			return false
@@ -224,6 +227,55 @@ func (w *World) ApplyAt(packet gsprotocol.Packet, observedAt time.Time) bool {
 		return w.removeEntity(gsprotocol.U32(packet.Payload, 1))
 	}
 	return false
+}
+
+// applyMoveSync records the destination carried by the server's walk/run
+// acknowledgement. This packet is not a position snapshot: actual position
+// continues to come from NPC sync packets.
+func (w *World) applyMoveSync(protocol uint8, payload []byte, observedAt time.Time) bool {
+	var move gsmove.MoveSync
+	var ok bool
+	switch protocol {
+	case gsmove.ProtocolWalkSync:
+		move, ok = gsmove.ParseWalkSync(payload)
+	case gsmove.ProtocolRunSync:
+		move, ok = gsmove.ParseRunSync(payload)
+	default:
+		return false
+	}
+	if !ok || move.NpcID == 0 {
+		return false
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	revision := w.nextRevisionLocked()
+	entity := w.entities[move.NpcID]
+	entity.ID = move.NpcID
+	entity.PlayerID = w.owners[move.NpcID]
+	if entity.PositionRevision != 0 {
+		entity.DeltaX = clampMoveDelta(move.MpsX - entity.Position.X)
+		entity.DeltaY = clampMoveDelta(move.MpsY - entity.Position.Y)
+	}
+	entity.Revision = revision
+	entity.Generation = w.combatGeneration
+	entity.ObservedAt = observedAt
+	w.entities[move.NpcID] = entity
+	if move.NpcID == w.selfID {
+		w.self = entity
+		w.hasSelf = true
+	}
+	return true
+}
+
+func clampMoveDelta(delta int32) int16 {
+	if delta > 32767 {
+		return 32767
+	}
+	if delta < -32768 {
+		return -32768
+	}
+	return int16(delta)
 }
 
 // setSelfID ghi nhận npc id của chính bot, lấy từ s2c_synccurplayer.

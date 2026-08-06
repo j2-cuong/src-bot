@@ -20,11 +20,13 @@ type TeamState struct {
 	send   Sender
 	random *rand.Rand
 
-	teamID        uint32
-	leaderID      uint32
-	members       []gsteam.Member
-	selfName      string
-	snapshotKnown bool
+	teamID              uint32
+	leaderID            uint32
+	members             []gsteam.Member
+	selfName            string
+	snapshotKnown       bool
+	membershipPendingAt time.Time
+	membershipObserved  bool
 	// selfCreatedTeam distinguishes a create acknowledgement waiting for world
 	// identity from an incomplete SELF_INFO for a team led by somebody else.
 	selfCreatedTeam bool
@@ -66,6 +68,7 @@ type pendingTeamJoin struct {
 
 const teamRequestTTL = 5 * time.Minute
 const teamSendRetry = 2 * time.Second
+const teamMembershipSnapshotGrace = 30 * time.Second
 
 // SetInviteGate cài thêm một điều kiện nhận lời mời vào đội. nil để gỡ bỏ.
 func (t *TeamState) SetInviteGate(gate func(inviter string) bool) {
@@ -161,9 +164,10 @@ func (t *TeamState) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	case gsteam.SyncCreateOK:
 		t.onCreateOK(packet.Payload)
 	case gsteam.SyncSelfAdd:
+		t.expectMembershipSnapshot(now, true)
 		t.log.Event("TEAM_SELF_ADD")
 	case gsteam.SyncAddMember:
-		t.onAddMember(packet.Payload)
+		t.onAddMember(packet.Payload, now)
 	case gsteam.SyncLeave:
 		t.onLeave(packet.Payload)
 	case gsteam.SyncMemberState:
@@ -191,6 +195,8 @@ func (t *TeamState) onCreateOK(payload []byte) {
 		t.purpose = TeamPurposeNormalGroup
 	}
 	t.snapshotKnown = true
+	t.membershipPendingAt = time.Time{}
+	t.membershipObserved = false
 	t.leaderID = t.selfPlayerID
 	t.selfCreatedTeam = true
 	t.members = nil
@@ -284,6 +290,8 @@ func (t *TeamState) onSelfInfo(payload []byte) {
 	}
 	previous := t.teamID
 	t.snapshotKnown = true
+	t.membershipPendingAt = time.Time{}
+	t.membershipObserved = false
 	t.teamID = info.TeamID
 	if t.teamID == 0 {
 		t.purpose = TeamPurposeNone
@@ -322,11 +330,14 @@ func (t *TeamState) onSelfInfo(payload []byte) {
 
 // onAddMember keeps the local roster complete. Without this, later map-state
 // packets for a member who joined after SELF_INFO are silently discarded.
-func (t *TeamState) onAddMember(payload []byte) {
+func (t *TeamState) onAddMember(payload []byte, now time.Time) {
 	member, ok := gsteam.ParseAddMember(payload)
 	if !ok || member.PlayerID == 0 {
 		t.log.Error("TEAM_ADD_MEMBER_PARSE_FAIL", "bytes", len(payload))
 		return
+	}
+	if t.teamID == 0 {
+		t.expectMembershipSnapshot(now, true)
 	}
 	for index := range t.members {
 		if t.members[index].PlayerID == member.PlayerID {
@@ -357,6 +368,9 @@ func (t *TeamState) onLeave(payload []byte) {
 		t.teamID, t.leaderID, t.members = 0, 0, nil
 		t.purpose = TeamPurposeNone
 		t.selfCreatedTeam = false
+		t.snapshotKnown = true
+		t.membershipPendingAt = time.Time{}
+		t.membershipObserved = false
 		t.pendingReplyAt = time.Time{}
 		t.pendingInvite = gsteam.Invite{}
 		clear(t.repliedTo)
@@ -496,6 +510,7 @@ func (t *TeamState) Tick(now time.Time) bool {
 		return true
 	}
 	t.repliedTo[invite.LeaderID] = now
+	t.expectMembershipSnapshot(now, false)
 	// Server không trả lời gì khi từ chối gói này, nên im lặng sau đây là bình
 	// thường. Chỉ SELF_INFO tới mới xác nhận là đã vào đội.
 	t.log.Event("TEAM_REPLY_SENT", "leader", invite.Name, "leader_id", invite.LeaderID, "accept", true)
@@ -582,10 +597,48 @@ func (t *TeamState) TeamID() uint32 {
 	return t.teamID
 }
 
-// SnapshotKnown distinguishes an authoritative no-team snapshot from the zero
-// value before the server has sent SELF_INFO (or acknowledged a local create).
+// SnapshotKnown distinguishes a usable no-team snapshot from the zero value
+// before SELF_INFO, a local create acknowledgement, or the bounded solo fallback.
 func (t *TeamState) SnapshotKnown() bool {
 	return t != nil && (t.snapshotKnown || t.teamID != 0)
+}
+
+func (t *TeamState) canAssumeNoTeamSnapshot(now time.Time) bool {
+	if t == nil || t.teamID != 0 {
+		return false
+	}
+	if t.membershipObserved {
+		return false
+	}
+	return t.membershipPendingAt.IsZero() ||
+		!now.Before(t.membershipPendingAt.Add(teamMembershipSnapshotGrace))
+}
+
+func (t *TeamState) assumeNoTeamSnapshot(now time.Time) bool {
+	if !t.canAssumeNoTeamSnapshot(now) {
+		return false
+	}
+	t.teamID, t.leaderID, t.members = 0, 0, nil
+	t.purpose = TeamPurposeNone
+	t.selfCreatedTeam = false
+	t.snapshotKnown = true
+	t.membershipPendingAt = time.Time{}
+	t.membershipObserved = false
+	t.revision++
+	t.log.Event("TEAM_SNAPSHOT_ASSUMED_SOLO", "reason", "apply_info_no_response")
+	return true
+}
+
+func (t *TeamState) expectMembershipSnapshot(now time.Time, observed bool) {
+	if t == nil || t.teamID != 0 {
+		return
+	}
+	t.membershipPendingAt = now
+	t.membershipObserved = t.membershipObserved || observed
+	if t.snapshotKnown {
+		t.snapshotKnown = false
+		t.revision++
+	}
 }
 
 // MemberNames trả về tên mọi thành viên đang trong đội.

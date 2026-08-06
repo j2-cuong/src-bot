@@ -1,6 +1,7 @@
 package botbehavior
 
 import (
+	"slices"
 	"sort"
 	"time"
 
@@ -14,44 +15,167 @@ type equipmentEnhancePlan struct {
 	targetEnhance uint8
 	crystalIDs    []uint32
 	crystalLevels []uint8
-	probability   uint8
-	money         gsenhance.MoneyType
+}
+
+type enhancementActionKind uint8
+
+const (
+	enhancementActionNone enhancementActionKind = iota
+	enhancementActionApply
+	enhancementActionExchange
+)
+
+type enhancementAction struct {
+	kind     enhancementActionKind
+	enhance  equipmentEnhancePlan
+	exchange CrystalExchangeRequest
+}
+
+type equipmentEnhanceInventoryKey struct {
+	id         uint32
+	kind       uint8
+	room       uint8
+	genre      uint8
+	detail     uint16
+	particular uint16
+	level      uint8
+	count      uint16
+	enhance    uint8
+	bound      bool
+	synced     gsitem.SyncFields
 }
 
 func planNextEquipmentEnhance(items []gsitem.Item) (equipmentEnhancePlan, bool) {
-	for _, equipment := range items {
-		if !isEnhanceExchangeCandidate(equipment) || equipment.ID == 0 {
-			continue
-		}
+	action, ok := planNextEnhancementAction(items)
+	if !ok || action.kind != enhancementActionApply {
+		return equipmentEnhancePlan{}, false
+	}
+	return action.enhance, true
+}
 
+func (c *ForgeController) nextEnhancementAction(items []gsitem.Item, now time.Time) (enhancementAction, bool) {
+	if c == nil || c.operations == nil || c.enhanceStateSuppressed(items, now) {
+		return enhancementAction{}, false
+	}
+	if retryAt := c.enhancementWorkflowRetryAt(); !retryAt.IsZero() && now.Before(retryAt) {
+		return enhancementAction{}, false
+	}
+	action, ok := planNextEnhancementAction(items)
+	if !ok {
+		return enhancementAction{}, false
+	}
+	return action, true
+}
+
+func (c *ForgeController) enhancementWorkflowRetryAt() time.Time {
+	if c == nil {
+		return time.Time{}
+	}
+	if c.exchangeRetryAt.After(c.enhanceRetryAt) {
+		return c.exchangeRetryAt
+	}
+	return c.enhanceRetryAt
+}
+
+// planNextEnhancementAction keeps crystal conversion and direct enhancement on
+// the same item. Replanning after every successful step naturally exhausts one
+// item before moving to the next in weapon, accessory, then armor order.
+func planNextEnhancementAction(items []gsitem.Item) (enhancementAction, bool) {
+	counts := countExchangeCrystals(items)
+	totals := totalExchangeCrystals(counts)
+	for _, equipment := range orderedEnhanceEquipment(items) {
 		target := equipment.Enhance + 1
 		row, err := gsenhance.PlanDetail(equipment.Template.Detail, target)
 		if err != nil {
-			continue
-		}
-		coverage, err := gsenhance.CoverageDetail(equipment.Template.Detail, target, row)
-		if err != nil || coverage.Percent != 100 {
 			continue
 		}
 		if err := gsenhance.ValidateDetailServerConstraints(equipment.Template.Detail, target, row); err != nil {
 			continue
 		}
 
-		ids, levels, ok := selectSingletonCrystalRow(items, row)
-		if !ok {
+		if ids, levels, ready := selectSingletonCrystalRow(items, row); ready {
+			return enhancementAction{
+				kind: enhancementActionApply,
+				enhance: equipmentEnhancePlan{
+					equipmentID: equipment.ID, fromEnhance: equipment.Enhance,
+					targetEnhance: target, crystalIDs: ids, crystalLevels: levels,
+				},
+			}, true
+		}
+
+		needed := crystalRowCounts(row)
+		if crystalRowReady(totals, needed) {
+			if request, ready := normalizeStackedCrystalRow(items, needed); ready {
+				return enhancementAction{kind: enhancementActionExchange, exchange: request}, true
+			}
 			continue
 		}
-		return equipmentEnhancePlan{
-			equipmentID:   equipment.ID,
-			fromEnhance:   equipment.Enhance,
-			targetEnhance: target,
-			crystalIDs:    ids,
-			crystalLevels: levels,
-			probability:   uint8(coverage.Percent),
-			money:         gsenhance.MoneyBound,
-		}, true
+		if crystalExchangeValue(totals) < crystalExchangeValue(needed) {
+			continue
+		}
+		if request, ready := exchangeTowardMissingCrystal(counts, totals, needed); ready {
+			return enhancementAction{kind: enhancementActionExchange, exchange: request}, true
+		}
 	}
-	return equipmentEnhancePlan{}, false
+	return enhancementAction{}, false
+}
+
+func orderedEnhanceEquipment(items []gsitem.Item) []gsitem.Item {
+	result := make([]gsitem.Item, 0, len(items))
+	for _, item := range items {
+		if isEnhanceExchangeCandidate(item) && item.ID != 0 {
+			result = append(result, item)
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		leftClass, leftSlot := enhancementPriority(result[i])
+		rightClass, rightSlot := enhancementPriority(result[j])
+		if leftClass != rightClass {
+			return leftClass < rightClass
+		}
+		if leftSlot != rightSlot {
+			return leftSlot < rightSlot
+		}
+		return result[i].ID < result[j].ID
+	})
+	return result
+}
+
+func enhancementPriority(item gsitem.Item) (class int, slot int) {
+	equipmentClass, ok := gsenhance.ClassifyDetail(item.Template.Detail)
+	if !ok {
+		return 3, int(item.X)
+	}
+	switch equipmentClass {
+	case gsenhance.ClassWeapon:
+		class = 0
+	case gsenhance.ClassAccessory:
+		class = 1
+	case gsenhance.ClassArmor:
+		class = 2
+	default:
+		class = 3
+	}
+	equipmentSlot := item.X
+	if classifiedSlot, known := gsitem.EquipSlot(item.Template.Detail); known {
+		equipmentSlot = classifiedSlot
+	}
+	slot = enhancementSlotPriority(equipmentSlot)
+	return class, slot
+}
+
+func enhancementSlotPriority(slot uint8) int {
+	order := [...]uint8{
+		gsitem.SlotWeapon,
+		gsitem.SlotAmulet, gsitem.SlotRing, gsitem.SlotNecklace, gsitem.SlotPendant,
+		gsitem.SlotHead, gsitem.SlotBody, gsitem.SlotBelt, gsitem.SlotFoot, gsitem.SlotCuff,
+	}
+	for index, candidate := range order {
+		if candidate == slot {
+			return index
+		}
+	}
+	return len(order) + int(slot)
 }
 
 func selectSingletonCrystalRow(items []gsitem.Item, row []gsenhance.CrystalStack) ([]uint32, []uint8, bool) {
@@ -61,7 +185,8 @@ func selectSingletonCrystalRow(items []gsitem.Item, row []gsenhance.CrystalStack
 			item.ID == 0 || item.Count != 1 ||
 			item.Template.Genre != gsenhance.CrystalGenre ||
 			item.Template.Detail != gsenhance.CrystalDetail ||
-			item.Template.Particular != gsenhance.CrystalParticular {
+			!gsenhance.IsCrystalTemplate(item.Template.Genre, item.Template.Detail,
+				item.Template.Particular, item.Template.Level) {
 			continue
 		}
 		byLevel[item.Template.Level] = append(byLevel[item.Template.Level], item.ID)
@@ -101,16 +226,45 @@ func validateEquipmentEnhancePlan(items []gsitem.Item, plan equipmentEnhancePlan
 		equipment.Enhance != plan.fromEnhance || equipment.Enhance+1 != plan.targetEnhance {
 		return false
 	}
-	if len(plan.crystalIDs) == 0 || len(plan.crystalIDs) != len(plan.crystalLevels) {
+	row, err := gsenhance.PlanDetail(equipment.Template.Detail, plan.targetEnhance)
+	if err != nil || len(plan.crystalIDs) == 0 || len(plan.crystalIDs) > gsenhance.MaxCrystalItems ||
+		len(plan.crystalIDs) != len(plan.crystalLevels) {
 		return false
 	}
+	expectedLevels := make(map[uint8]int, len(row))
+	expectedCount := 0
+	for _, stack := range row {
+		expectedLevels[stack.Level] += int(stack.Count)
+		expectedCount += int(stack.Count)
+	}
+	if len(plan.crystalIDs) != expectedCount {
+		return false
+	}
+	seen := make(map[uint32]struct{}, len(plan.crystalIDs))
 	for index, id := range plan.crystalIDs {
+		if id == 0 {
+			return false
+		}
+		if _, exists := seen[id]; exists {
+			return false
+		}
+		seen[id] = struct{}{}
 		item, ok := crystals[id]
 		if !ok || !gsitem.IsBagRoom(item.Room) || !item.HasSyncFields(gsitem.SyncCraftFields) ||
 			item.Count != 1 || item.Template.Genre != gsenhance.CrystalGenre ||
 			item.Template.Detail != gsenhance.CrystalDetail ||
-			item.Template.Particular != gsenhance.CrystalParticular ||
+			!gsenhance.IsCrystalTemplate(item.Template.Genre, item.Template.Detail,
+				item.Template.Particular, item.Template.Level) ||
 			item.Template.Level != plan.crystalLevels[index] {
+			return false
+		}
+		expectedLevels[item.Template.Level]--
+		if expectedLevels[item.Template.Level] < 0 {
+			return false
+		}
+	}
+	for _, remaining := range expectedLevels {
+		if remaining != 0 {
 			return false
 		}
 	}
@@ -118,19 +272,18 @@ func validateEquipmentEnhancePlan(items []gsitem.Item, plan equipmentEnhancePlan
 }
 
 func (c *ForgeController) startEnhance(now time.Time) bool {
-	if c.send == nil || now.Before(c.enhanceRetryAt) {
+	items := c.inventory.Snapshot()
+	action, ok := c.nextEnhancementAction(items, now)
+	if !ok || action.kind != enhancementActionApply || !c.arbiter.Acquire(forgeOwner, now) {
 		return false
 	}
-	plan, ok := planNextEquipmentEnhance(c.inventory.Snapshot())
-	if !ok || !c.arbiter.Acquire(forgeOwner, now) {
-		return false
-	}
+	plan := action.enhance
 	c.enhancePlan = plan
-	c.enhanceResultSeen = false
+	c.enhanceRequest = ""
 	c.setState(forgeSubmitEnhance, now)
 	c.logEvent("FORGE_ENHANCE_START", "equipment_id", plan.equipmentID,
 		"from", plan.fromEnhance, "target", plan.targetEnhance,
-		"crystals", len(plan.crystalIDs), "probability", plan.probability)
+		"crystals", len(plan.crystalIDs))
 	return true
 }
 
@@ -142,70 +295,69 @@ func (c *ForgeController) submitEnhance(now time.Time) {
 	if !c.allow(now) {
 		return
 	}
-	packet, err := gsenhance.BuildEnhance(c.enhancePlan.equipmentID, c.enhancePlan.money,
-		c.enhancePlan.crystalIDs, c.enhancePlan.probability)
+	requestID, err := c.operations.RequestEnhanceEquipmentDirect(c.config.Role,
+		c.enhancePlan.equipmentID, c.enhancePlan.fromEnhance,
+		c.enhancePlan.targetEnhance, c.enhancePlan.crystalIDs, now)
 	if err != nil {
-		c.failEnhance(now, "enhance_packet_invalid: "+err.Error())
+		c.failEnhance(now, "enhance_direct_request_failed: "+err.Error())
 		return
 	}
-	if err := c.send.Send(packet); err != nil {
-		if SendThrottled(err) {
-			return
-		}
-		c.failEnhance(now, "enhance_send_failed: "+err.Error())
-		return
-	}
-	c.logEvent("FORGE_ENHANCE_SENT", "equipment_id", c.enhancePlan.equipmentID,
+	c.enhanceRequest = requestID
+	c.logEvent("FORGE_ENHANCE_DIRECT_REQUESTED", "request_id", requestID,
+		"equipment_id", c.enhancePlan.equipmentID, "from", c.enhancePlan.fromEnhance,
 		"target", c.enhancePlan.targetEnhance, "crystals", len(c.enhancePlan.crystalIDs))
-	c.setState(forgeWaitEnhanceResult, now)
+	c.setState(forgeWaitEnhanceReceipt, now)
 }
 
-func (c *ForgeController) waitEnhanceResult(now time.Time) {
-	if !c.enhanceResultSeen {
+func (c *ForgeController) waitEnhanceReceipt(now time.Time) {
+	if c.reconcileEnhanceInventory(now) {
+		return
+	}
+	status, detail, found := c.operations.OperationStatus(c.enhanceRequest)
+	if !found {
 		if c.expired(now) {
-			// The result packet can be lost while equipment/material sync still
-			// arrives. Keep ownership for one reconciliation window instead of
-			// treating an unknown commit as a terminal failure.
-			c.logEvent("FORGE_ENHANCE_RESULT_MISSING", "equipment_id", c.enhancePlan.equipmentID,
-				"target", c.enhancePlan.targetEnhance)
-			c.setState(forgeWaitEnhanceSync, now)
+			c.suppressEnhance(now, "enhance_direct_receipt_timeout", c.inventory.Snapshot())
 		}
 		return
 	}
-	if c.enhanceResult.Code == gsenhance.ResultNoOperation {
-		c.failEnhance(now, "enhance_server_result_"+enhanceResultName(c.enhanceResult.Code))
+	if status != "OK" {
+		c.suppressEnhance(now, "enhance_direct_rejected: "+detail, c.inventory.Snapshot())
 		return
 	}
+	c.logEvent("FORGE_ENHANCE_DIRECT_RECEIPT_OK", "request_id", c.enhanceRequest,
+		"detail", detail)
 	c.setState(forgeWaitEnhanceSync, now)
 }
 
 func (c *ForgeController) waitEnhanceSync(now time.Time) {
+	if c.reconcileEnhanceInventory(now) {
+		return
+	}
+	if c.expired(now) {
+		c.suppressEnhance(now, "enhance_inventory_timeout", c.inventory.Snapshot())
+	}
+}
+
+func (c *ForgeController) reconcileEnhanceInventory(now time.Time) bool {
 	equipment, ok := c.inventory.FindID(c.enhancePlan.equipmentID)
 	if ok && equipment.HasSyncFields(gsitem.SyncEquipmentFields) &&
 		equipment.Room == gsitem.RoomEquip && equipment.Enhance == c.enhancePlan.targetEnhance &&
 		c.enhanceMaterialsConsumed() {
 		c.logEvent("FORGE_ENHANCE_OK", "equipment_id", equipment.ID,
 			"enhance", equipment.Enhance)
+		c.enhanceSuppressed = nil
+		c.enhanceSuppressedUntil = time.Time{}
 		c.enhanceRetryAt = now
 		c.reset()
 		c.arbiter.Release(forgeOwner)
-		return
-	}
-	if ok && equipment.HasSyncFields(gsitem.SyncEquipmentFields) &&
-		equipment.Room == gsitem.RoomEquip && equipment.Enhance == c.enhancePlan.fromEnhance &&
-		c.enhanceMaterialsConsumed() &&
-		(!c.enhanceResultSeen || c.enhanceResult.Code == gsenhance.ResultFailure) {
-		c.failEnhance(now, "enhance_server_result_failure")
-		return
+		return true
 	}
 	if ok && equipment.HasSyncFields(gsitem.SyncEquipmentFields) &&
 		equipment.Enhance > c.enhancePlan.targetEnhance {
 		c.failEnhance(now, "enhance_exceeded_target")
-		return
+		return true
 	}
-	if c.expired(now) {
-		c.failEnhance(now, "enhance_inventory_timeout")
-	}
+	return false
 }
 
 func (c *ForgeController) enhanceMaterialsConsumed() bool {
@@ -226,15 +378,55 @@ func (c *ForgeController) failEnhance(now time.Time, reason string) {
 	c.arbiter.Release(forgeOwner)
 }
 
-func enhanceResultName(code gsenhance.ResultCode) string {
-	switch code {
-	case gsenhance.ResultNoOperation:
-		return "no_operation"
-	case gsenhance.ResultFailure:
-		return "failure"
-	case gsenhance.ResultSuccess:
-		return "success"
-	default:
-		return "invalid"
+func (c *ForgeController) suppressEnhance(now time.Time, reason string, items []gsitem.Item) {
+	c.enhanceSuppressed = snapshotEquipmentEnhanceInventory(items)
+	c.enhanceSuppressedUntil = now.Add(c.config.RetryDelay)
+	c.failEnhance(now, reason)
+}
+
+func (c *ForgeController) enhanceStateSuppressed(items []gsitem.Item, now time.Time) bool {
+	if len(c.enhanceSuppressed) == 0 {
+		return false
 	}
+	if !c.enhanceSuppressedUntil.IsZero() && !now.Before(c.enhanceSuppressedUntil) {
+		c.enhanceSuppressed = nil
+		c.enhanceSuppressedUntil = time.Time{}
+		return false
+	}
+	current := snapshotEquipmentEnhanceInventory(items)
+	if slices.Equal(current, c.enhanceSuppressed) {
+		return true
+	}
+	c.enhanceSuppressed = nil
+	c.enhanceSuppressedUntil = time.Time{}
+	return false
+}
+
+func snapshotEquipmentEnhanceInventory(items []gsitem.Item) []equipmentEnhanceInventoryKey {
+	result := make([]equipmentEnhanceInventoryKey, 0, len(items))
+	for _, item := range items {
+		kind := uint8(0)
+		switch {
+		case item.Room == gsitem.RoomEquip && gsitem.IsEquipGenre(item.Template.Genre):
+			kind = 1
+		case gsenhance.IsCrystalTemplate(item.Template.Genre, item.Template.Detail,
+			item.Template.Particular, item.Template.Level):
+			kind = 2
+		default:
+			continue
+		}
+		result = append(result, equipmentEnhanceInventoryKey{
+			id: item.ID, kind: kind, room: item.Room, genre: item.Template.Genre,
+			detail: item.Template.Detail, particular: item.Template.Particular,
+			level: item.Template.Level, count: item.Count, enhance: item.Enhance,
+			bound: item.Bound, synced: item.Synced,
+		})
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].kind != result[j].kind {
+			return result[i].kind < result[j].kind
+		}
+		return result[i].id < result[j].id
+	})
+	return result
 }

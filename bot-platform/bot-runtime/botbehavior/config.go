@@ -228,12 +228,15 @@ type Config struct {
 	// Unknown task data is still deferred after this window, never skipped.
 	LoginSnapshotSettle time.Duration
 
-	// Đơn vị là vạn đồng. Giá trị này bắt buộc lấy từ môi trường triển khai;
-	// zero nghĩa là chưa cấu hình và luồng chuyển cường hóa phải đứng ngoài.
-	EnhanceTransferRechargeThreshold int
 	// MaterialVendorSpots là vị trí Bất Động Tiên Sinh dùng để mở đúng shop
 	// nguyên liệu đã xác minh trước khi gửi chỉ số món mua.
-	MaterialVendorSpots  map[int32][]mapdata.Point
+	MaterialVendorSpots map[int32][]mapdata.Point
+	// ForgeMasterSpots is the verified location of the enhancement NPC. Bot-only
+	// enhancement and crystal conversion still walk here before mutating items.
+	ForgeMasterSpots map[int32][]mapdata.Point
+	// MoneyBankSpots is the verified location of the Qianzhuang owner. Bot-only
+	// craft recycling walks here before deleting crafted equipment.
+	MoneyBankSpots       map[int32][]mapdata.Point
 	AdminRequestCooldown time.Duration
 	AdminRequestWait     time.Duration
 	ItemActionsPerSecond int

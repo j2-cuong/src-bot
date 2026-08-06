@@ -125,6 +125,8 @@ func initRuntime() {
 	}
 	initOrganizationDriverSpots()
 	initMaterialVendorSpots()
+	initForgeMasterSpots()
+	initMoneyBankSpots()
 
 	fixed, dynamic := runtimeProtocolTable.Counts()
 	fmt.Printf("PROTOCOL_TABLE_OK entries=%d fixed=%d dynamic=%d verified_overrides=%v\n",
@@ -205,6 +207,56 @@ func initMaterialVendorSpots() {
 	fmt.Fprintf(stderrTarget, "CRAFT_VENDOR_SETTING_MISSING template=%d\n", vendorTemplateID)
 }
 
+func initForgeMasterSpots() {
+	const forgeTemplateID uint16 = 3574
+	for _, gameServerRoot := range gameServerDirectories() {
+		settingRoot := filepath.Join(gameServerRoot, "setting")
+		if _, err := os.Stat(mapdata.MapListPath(settingRoot)); err != nil {
+			continue
+		}
+		spots, err := mapdata.LoadNpcTemplateSpots(settingRoot, forgeTemplateID)
+		if err != nil {
+			fmt.Fprintf(stderrTarget, "FORGE_MASTER_SETTING_ERROR path=%q error=%q\n",
+				settingRoot, clean(err))
+			continue
+		}
+		runtimeBehavior.ForgeMasterSpots = spots
+		pointCount := 0
+		for _, mapSpots := range spots {
+			pointCount += len(mapSpots)
+		}
+		fmt.Printf("FORGE_MASTER_SETTING_OK path=%q maps=%d points=%d\n",
+			settingRoot, len(spots), pointCount)
+		return
+	}
+	fmt.Fprintf(stderrTarget, "FORGE_MASTER_SETTING_MISSING template=%d\n", forgeTemplateID)
+}
+
+func initMoneyBankSpots() {
+	const moneyBankTemplateID uint16 = 3567
+	for _, gameServerRoot := range gameServerDirectories() {
+		settingRoot := filepath.Join(gameServerRoot, "setting")
+		if _, err := os.Stat(mapdata.MapListPath(settingRoot)); err != nil {
+			continue
+		}
+		spots, err := mapdata.LoadNpcTemplateSpots(settingRoot, moneyBankTemplateID)
+		if err != nil {
+			fmt.Fprintf(stderrTarget, "MONEY_BANK_SETTING_ERROR path=%q error=%q\n",
+				settingRoot, clean(err))
+			continue
+		}
+		runtimeBehavior.MoneyBankSpots = spots
+		pointCount := 0
+		for _, mapSpots := range spots {
+			pointCount += len(mapSpots)
+		}
+		fmt.Printf("MONEY_BANK_SETTING_OK path=%q template=%d maps=%d points=%d\n",
+			settingRoot, moneyBankTemplateID, len(spots), pointCount)
+		return
+	}
+	fmt.Fprintf(stderrTarget, "MONEY_BANK_SETTING_MISSING template=%d\n", moneyBankTemplateID)
+}
+
 // initItemGrant mở hàng đợi cấp tài nguyên và công bố danh bạ nhân vật bot.
 //
 // Danh bạ là lớp bảo vệ cuối: script Lua chỉ cấp đồ cho tên có trong đó, nên
@@ -256,9 +308,7 @@ func initAdminOperations(queueDirectory string, records []accounts.Account) {
 		fmt.Fprintf(stderrTarget, "BOT_OPERATIONS_ROSTER_ERROR error=%q\n", clean(err))
 		return
 	}
-	if err := queue.PublishPolicy(adminqueue.Policy{
-		EnhanceTransferRechargeThreshold: runtimeBehavior.EnhanceTransferRechargeThreshold,
-	}); err != nil {
+	if err := queue.PublishPolicy(adminqueue.Policy{}); err != nil {
 		fmt.Fprintf(stderrTarget, "BOT_OPERATIONS_POLICY_ERROR error=%q\n", clean(err))
 		return
 	}
@@ -266,9 +316,8 @@ func initAdminOperations(queueDirectory string, records []accounts.Account) {
 	// operations after the bot process restarts. Completed rows are compacted by
 	// adminqueue as new requests are appended.
 	runtimeAdminQueue = queue
-	fmt.Printf("BOT_OPERATIONS_OK dir=%q roster=%d catalog=%v transfer_threshold=%d\n",
-		queueDirectory, len(roster), runtimeCraftCatalog != nil,
-		runtimeBehavior.EnhanceTransferRechargeThreshold)
+	fmt.Printf("BOT_OPERATIONS_OK dir=%q roster=%d catalog=%v\n",
+		queueDirectory, len(roster), runtimeCraftCatalog != nil)
 }
 
 // closeRuntime đóng file dữ liệu địa hình khi tiến trình kết thúc.

@@ -10,35 +10,11 @@ import (
 // It only plans; inventory mutation and server submission remain the caller's
 // responsibility.
 func PlanNextCrystalExchange(items []gsitem.Item) (CrystalExchangeRequest, bool) {
-	counts := countExchangeCrystals(items)
-	totals := totalExchangeCrystals(counts)
-
-	for _, item := range items {
-		if !isEnhanceExchangeCandidate(item) {
-			continue
-		}
-
-		row, err := gsenhance.PlanDetail(item.Template.Detail, item.Enhance+1)
-		if err != nil {
-			continue
-		}
-		needed := crystalRowCounts(row)
-		if crystalRowReady(totals, needed) {
-			if request, ok := normalizeStackedCrystalRow(items, needed); ok {
-				return request, true
-			}
-			continue
-		}
-		if crystalExchangeValue(totals) < crystalExchangeValue(needed) {
-			continue
-		}
-
-		if request, ok := exchangeTowardMissingCrystal(counts, totals, needed); ok {
-			return request, true
-		}
+	action, ok := planNextEnhancementAction(items)
+	if !ok || action.kind != enhancementActionExchange {
+		return CrystalExchangeRequest{}, false
 	}
-
-	return CrystalExchangeRequest{}, false
+	return action.exchange, true
 }
 
 // normalizeStackedCrystalRow temporarily downgrades one exact stack item. The
@@ -83,18 +59,28 @@ func normalizeStackedCrystalRow(items []gsitem.Item,
 
 func isMatrixCrystal(item gsitem.Item) bool {
 	return gsitem.IsBagRoom(item.Room) && item.HasSyncFields(gsitem.SyncCraftFields) &&
-		item.ID != 0 && item.Template.Genre == gsenhance.CrystalGenre &&
-		item.Template.Detail == gsenhance.CrystalDetail &&
-		item.Template.Particular == gsenhance.CrystalParticular &&
-		item.Template.Level >= gsenhance.MinCrystalLevel &&
-		item.Template.Level <= gsenhance.MaxCrystalLevel
+		item.ID != 0 && gsenhance.IsCrystalTemplate(item.Template.Genre,
+		item.Template.Detail, item.Template.Particular, item.Template.Level)
 }
 
 func isEnhanceExchangeCandidate(item gsitem.Item) bool {
 	return item.Room == gsitem.RoomEquip &&
 		gsitem.IsEquipGenre(item.Template.Genre) &&
 		item.HasSyncFields(gsitem.SyncEquipmentFields) &&
-		item.Enhance < gsenhance.MaxEnhanceTarget
+		item.Enhance < matrixEnhanceLimit(item)
+}
+
+// Item:CalcMaxEnhanceTimes has the same limits through +12 in both supported
+// script versions. Higher tiers are outside the direct matrix workflow.
+func matrixEnhanceLimit(item gsitem.Item) uint8 {
+	switch {
+	case item.Template.Level <= 3:
+		return 4
+	case item.Template.Level <= 6:
+		return 8
+	default:
+		return gsenhance.MaxEnhanceTarget
+	}
 }
 
 func countExchangeCrystals(items []gsitem.Item) [2][gsenhance.MaxCrystalLevel + 1]uint64 {
@@ -103,9 +89,8 @@ func countExchangeCrystals(items []gsitem.Item) [2][gsenhance.MaxCrystalLevel + 
 		if !gsitem.IsBagRoom(item.Room) || !item.HasSyncFields(gsitem.SyncCraftFields) ||
 			item.Template.Genre != gsenhance.CrystalGenre ||
 			item.Template.Detail != gsenhance.CrystalDetail ||
-			item.Template.Particular != gsenhance.CrystalParticular ||
-			item.Template.Level < gsenhance.MinCrystalLevel ||
-			item.Template.Level > gsenhance.MaxCrystalLevel {
+			!gsenhance.IsCrystalTemplate(item.Template.Genre, item.Template.Detail,
+				item.Template.Particular, item.Template.Level) {
 			continue
 		}
 

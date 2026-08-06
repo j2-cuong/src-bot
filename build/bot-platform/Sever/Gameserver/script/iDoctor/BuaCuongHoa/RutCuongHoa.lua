@@ -14,6 +14,7 @@ tbRutCuongHoa.TASK_BOI = 3127;
 tbRutCuongHoa.TASK_NHAN = 3128;
 tbRutCuongHoa.TASK_LIEN = 3129;
 tbRutCuongHoa.TASK_VU = 3130;
+tbRutCuongHoa.TRANSFER_RECHARGE_THRESHOLD = 3000;
 
 tbRutCuongHoa.szHistoryFile = "\\script\\iDoctor\\BuaCuongHoa\\LichSuCuongHoa.txt";
 
@@ -81,10 +82,7 @@ function tbRutCuongHoa:GetQuotaTotal(nRecharge)
 end
 
 function tbRutCuongHoa:GetRechargeThreshold()
-	if (Item.tbBotOperations and Item.tbBotOperations.GetEnhanceTransferRechargeThreshold) then
-		return Item.tbBotOperations:GetEnhanceTransferRechargeThreshold();
-	end
-	return 0;
+	return self.TRANSFER_RECHARGE_THRESHOLD;
 end
 
 function tbRutCuongHoa:IsSupportedEquipGenre(nGenre)
@@ -146,7 +144,7 @@ function tbRutCuongHoa:CanApplyTransferLevel(pEquip, nEnhance)
 	return 1;
 end
 
-function tbRutCuongHoa:ValidateDirectTransfer(pPlayer, pOld, pNew, nExpectedEnhance)
+function tbRutCuongHoa:ValidateBotDirectTransfer(pPlayer, pOld, pNew, nExpectedEnhance)
 	nExpectedEnhance = tonumber(nExpectedEnhance) or 0;
 	if (not pPlayer or not pOld or not pNew or pOld.dwId == pNew.dwId) then
 		return nil, "transfer_item_missing_or_duplicate";
@@ -178,28 +176,12 @@ function tbRutCuongHoa:ValidateDirectTransfer(pPlayer, pOld, pNew, nExpectedEnha
 		nNewEnhanceBefore = pNew.nEnhTimes,
 		nOldBind = pOld.IsBind(),
 		nForceBind = pOld.IsBind() == 1 and 1 or 0,
-		nQuotaBefore = 0,
-		nQuotaTotal = 0,
-		nRecharge = pPlayer.GetTask(3028, 1),
-		nThreshold = 0,
-		bHighTransfer = nExpectedEnhance >= 12 and 1 or 0,
 	};
-	if (tbResult.bHighTransfer == 1) then
+	if (nExpectedEnhance >= 12) then
 		local bTargetOK, szTargetError = self:CanApplyTransferLevel(pNew, nExpectedEnhance);
 		if (bTargetOK ~= 1) then
 			return nil, szTargetError;
 		end
-		tbResult.nThreshold = self:GetRechargeThreshold();
-		if (tbResult.nThreshold <= 0 or tbResult.nRecharge < tbResult.nThreshold) then
-			return nil, "transfer_recharge_threshold_not_met";
-		end
-		tbResult.nQuotaTotal = self:GetQuotaTotal(tbResult.nRecharge);
-		tbResult.nQuotaBefore = pPlayer.GetTask(tbOldPolicy.nTask, 1);
-		if (tbResult.nQuotaTotal <= 0 or tbResult.nQuotaBefore >= tbResult.nQuotaTotal) then
-			return nil, "transfer_slot_quota_exhausted";
-		end
-		-- The legacy scroll is bound, so the direct high transfer must bind too.
-		tbResult.nForceBind = 1;
 	end
 	return tbResult;
 end
@@ -256,10 +238,6 @@ function tbRutCuongHoa:OnDialog()
 		return 0;
 	end
 	local nRequired = self:GetRechargeThreshold();
-	if (nRequired <= 0) then
-		Dialog:Say("Bot operation policy is missing EnhanceTransferRechargeThreshold");
-		return 0;
-	end
 	local nRecharge = me.GetTask(3028, 1);
 	if (nRecharge < nRequired) then
 		Dialog:Say("Tính năng này chỉ dành cho người chơi đạt mốc tích lũy rút <color=cyan>"..nRequired.." vạn đồng<color> trở lên");
