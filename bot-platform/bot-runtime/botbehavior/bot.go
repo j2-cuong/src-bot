@@ -83,6 +83,8 @@ type Bot struct {
 	itemStationary                bool // Used only by inert compatibility helpers.
 	teamSnapshotRequestedAt       time.Time
 	teamSnapshotAttempts          int
+	teamSnapshotNextAt            time.Time
+	teamSnapshotBackoff           time.Duration
 	lastCombatParseLog            time.Time
 	lastSkillParseLog             time.Time
 	lastSkillUnknownLog           time.Time
@@ -91,6 +93,7 @@ type Bot struct {
 	postRevivePending             bool
 	postReviveStableAt            time.Time
 	postReviveStableKey           phase6PostReviveStableKey
+	sessionRecoveryReason         string
 	deathShadowGeneration         uint64
 	reviveShadowGeneration        uint64
 	postReviveShadowGeneration    uint64
@@ -103,6 +106,7 @@ type Bot struct {
 	phase6TargetPlanWorldRevision uint64
 	phase6CastFSM                 *gscombat.CastFSM
 	phase6CastNextAt              time.Time
+	phase6CastGeneration          uint64
 	phase6CastDrivers             []phase6CastDriver
 	phase6BuffFSM                 *gscombat.CastFSM
 	phase6BuffReadyAt             map[int32]time.Time
@@ -134,14 +138,16 @@ type Bot struct {
 }
 
 const (
-	protocolRequestNpc          uint8 = 73
-	protocolNpcRequestFail      uint8 = 138
-	protocolPlayerLoginEnd      uint8 = 165
-	npcRequestRetry                   = 5 * time.Second
-	moveSnapshotRequestInterval       = 1 * time.Second
-	teamSnapshotRetry                 = 5 * time.Second
-	teamSnapshotMaxAttempts           = 3
-	maxNpcRequestsInFlight            = 4
+	protocolRequestNpc           uint8 = 73
+	protocolNpcRequestFail       uint8 = 138
+	protocolPlayerLoginEnd       uint8 = 165
+	npcRequestRetry                    = 5 * time.Second
+	moveSnapshotRequestInterval        = 1 * time.Second
+	teamSnapshotRetry                  = 5 * time.Second
+	teamSnapshotMaxAttempts            = 3
+	teamSnapshotForcedMinBackoff       = 10 * time.Second
+	teamSnapshotForcedMaxBackoff       = 30 * time.Second
+	maxNpcRequestsInFlight             = 4
 	// Queue heartbeats are process-wide files. Refreshing once per brain tick
 	// makes 300 sessions contend on the same mutex without improving liveness;
 	// keep a 2s cadence, well below the 10s stale-entry cutoff.
@@ -175,6 +181,7 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	operations AdminOperations, limiter *OperationLimiter, craftCatalog *CraftCatalog,
 	role string, seed int64, roleCreated bool, organization OrganizationHooks) *Bot {
 
+	limiter = limiter.For(role)
 	random := rand.New(rand.NewSource(seed))
 	var governors *Governors
 	if config.GovernorBurst > 0 && (config.CombatBudgetPerSecond > 0 ||
@@ -190,11 +197,12 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	}
 	world := gsworld.NewWorld()
 	character := gschar.NewTracker()
+	skills := gsskill.NewTracker()
 	inventory := gsitem.NewInventory()
 	team := NewTeamState(config, log, governedSend, random)
 	team.SetSelfName(role)
 	mover := NewMover(config, log, governedSend, world, router, random)
-	traveler := NewTraveler(config, log, governedSend, world, mover)
+	traveler := NewTraveler(config, log, governedSend, world, inventory, mover)
 	arbiter := &ItemOperationArbiter{}
 	bot := &Bot{
 		config:          config,
@@ -207,14 +215,14 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 		world:           world,
 		character:       character,
 		combat:          gscombat.NewTracker(),
-		skills:          gsskill.NewTracker(),
+		skills:          skills,
 		tasks:           gstask.NewTracker(),
 		inventory:       inventory,
 		team:            team,
 		mover:           mover,
 		follower:        NewFollower(config, log, governedSend, world, team, inventory, mover, granter, role, random),
 		spreader:        NewSpreader(config, log, world, mover, random),
-		onboarder:       NewOnboarder(config, log, governedSend, character, inventory, team, roleCreated),
+		onboarder:       NewOnboarder(config, log, governedSend, character, skills, inventory, team, roleCreated),
 		equipper:        NewControlledEquipper(config, log, governedSend, character, inventory, arbiter, limiter),
 		traveler:        traveler,
 		arbiter:         arbiter,
@@ -287,7 +295,7 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 			b.loginReadyAt = now
 			b.snapshotQuietAt = now
 			if b.organizer != nil {
-				b.organizer.MarkLoginReady()
+				b.organizer.MarkLoginReady(now)
 			}
 		}
 	} else if isTaskSnapshotProtocol(packet.Protocol) {
@@ -320,17 +328,27 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 		return
 	}
 	teamIDBefore := b.team.TeamID()
+	teamSnapshotBefore := b.teamSnapshotSignature()
 	if b.team.Handle(packet, now) {
+		teamSnapshotChanged := teamSnapshotBefore != b.teamSnapshotSignature()
 		if subMessage, ok := gsteam.SubMessage(packet.Payload); ok {
 			switch subMessage {
 			case gsteam.SyncSelfInfo, gsteam.SyncCreateOK:
+				if teamSnapshotChanged {
+					b.resetTeamSnapshotBackoff()
+				}
 				b.teamSnapshotRequestedAt = time.Time{}
 				b.teamSnapshotAttempts = 0
 				b.follower.clearTeamRefresh()
+			case gsteam.SyncSelfAdd, gsteam.SyncAddMember, gsteam.SyncChangeLeader, gsteam.SyncMemberState:
+				if subMessage == gsteam.SyncSelfAdd || teamSnapshotChanged {
+					b.resetTeamSnapshotBackoff()
+				}
 			case gsteam.SyncLeave:
 				// A member leaving does not satisfy an unrelated forced refresh.
 				// Reset the probe only when this packet actually ended our team.
 				if teamIDBefore != 0 && !b.team.InTeam() {
+					b.resetTeamSnapshotBackoff()
 					b.teamSnapshotRequestedAt = time.Time{}
 					b.teamSnapshotAttempts = 0
 					b.follower.clearTeamRefresh()
@@ -406,6 +424,15 @@ func (b *Bot) observePhase6Packet(packet gsprotocol.Packet, now time.Time) {
 			(b.lastSkillUnknownLog.IsZero() || now.Sub(b.lastSkillUnknownLog) >= time.Minute) {
 			b.lastSkillUnknownLog = now
 			b.log.Event("SKILL_SUB_UNKNOWN", "protocol", packet.Protocol, "sub", result.UnknownSubprotocol, "bytes", len(packet.Payload))
+		}
+		if packet.Protocol == gschar.ProtocolCurPlayer || packet.Protocol == protocolPlayerLoginEnd {
+			character := b.character.State()
+			if character.HasSkillPoints &&
+				b.skills.SeedRemainingPoints(int32(character.SkillPoints), now) {
+				b.log.Event("SKILL_POINTS_SEED_RESULT", "status", "applied",
+					"source", "curplayer", "points", character.SkillPoints,
+					"generation", sessionGeneration, "outbound", false)
+			}
 		}
 		if packet.Protocol == protocolPlayerLoginEnd {
 			b.skills.CompleteInitialSync(now)
@@ -590,6 +617,7 @@ func (b *Bot) onWorldSync(now time.Time) {
 		"map", b.world.MapName(),
 		"safe", b.itemWorkflowSafeMap())
 	b.abortPhase6Cast(now, "map_changed")
+	b.abortPhase6Buff(now, "map_changed")
 	b.mover.Reset(now, "map_changed")
 	b.follower.OnMapChanged(now)
 	b.organizer.OnMapChanged(now)
@@ -666,11 +694,15 @@ func (b *Bot) Tick(now time.Time) {
 	if b.daily != nil {
 		b.daily.Reconcile(now)
 	}
+	if b.organizer != nil {
+		b.organizer.SettleMembership(now)
+	}
 	if b.shouldLogLoginSnapshot(now) {
 		b.logLoginTaskSnapshot(now)
 	}
 
 	snapshot := b.snapshots.Capture(b, now, b.generation)
+	b.settlePhase6CombatAttempts(snapshot, now)
 	if b.follower != nil {
 		b.follower.Observe(now, b.phase6FollowerCombatActive(now), phase6SafeCastMax)
 	}
@@ -678,29 +710,52 @@ func (b *Bot) Tick(now time.Time) {
 	// task is visible to its lane gate. The prepared scheduler step below reuses
 	// this decision after the planner yields.
 	b.scheduler.Reconcile(snapshot, now)
+	if b.sessionRecoveryReason != "" {
+		return
+	}
 	// SkillPlanner giữ quyền: tẩy tủy + phân bổ điểm phải là hành động duy nhất
 	// của bot trong lúc chạy (spec 09 §7). Không chạy scheduler để không có
 	// workflow nào giành túi đồ hay giành chân giữa chừng; dừng luôn quãng
 	// đường đang đi để không đánh/lê chân trong lúc tẩy.
 	//
-	// Một lượt planner mới phải chờ lane túi đồ, đặc biệt chuỗi mặc đồ mới rồi
-	// chuyển cường hóa của Dã Luyện. Lượt planner đang chạy vẫn giữ quyền đến hết.
+	// Một lượt planner mới chỉ phải chờ giao dịch túi đồ đã thực sự bắt đầu.
+	// Task item mới ở READY không được chặn planner đánh giá: nếu không, craft có
+	// thể liên tục giành lượt trước và khiến cộng skill nằm IDLE vô thời hạn.
 	skillBlocking := false
-	itemLaneBusy := b.itemWorkflowClaimsLane()
-	if b.scheduler != nil && b.scheduler.Leases().ItemLease.Held() {
-		itemLaneBusy = true
-	}
-	if b.scheduler != nil && b.scheduler.HasPendingLease(LeaseItem) {
-		itemLaneBusy = true
-	}
-	forgePending := b.forge != nil && (b.forge.Active() || b.forge.CanStart(now))
+	itemLaneBusy := b.itemWorkflowInFlight()
+	forgeActive := b.forge != nil && b.forge.Active()
 	castSettled := b.SkillPlannerCastSettled()
+	onboardingActive := b.onboarder != nil && b.onboarder.Active()
+	schedulerTransactionBusy, schedulerTransactionOwner := b.schedulerTransactionInFlight()
+	plannerTicked := false
 	if b.planner != nil && (b.planner.Blocking() ||
-		!itemLaneBusy && !forgePending && castSettled) {
+		!onboardingActive && !itemLaneBusy && !forgeActive &&
+			!schedulerTransactionBusy && castSettled) {
+		plannerTicked = true
 		skillBlocking = b.planner.Tick(now, b.sessionObserverGeneration())
 	}
+	if b.planner != nil && b.config.CombatAllocate && !plannerTicked {
+		reason := "planner_gate_closed"
+		switch {
+		case onboardingActive:
+			reason = "onboarding_active"
+		case itemLaneBusy:
+			reason = "item_operation_in_flight"
+		case forgeActive:
+			reason = "forge_operation_in_flight"
+		case schedulerTransactionBusy:
+			reason = "scheduler_transaction_in_flight"
+		case !castSettled:
+			reason = "combat_cast_in_flight"
+		}
+		b.planner.guardSummary(now, reason, "item_owner", b.itemWorkflowOwner(),
+			"task_owner", schedulerTransactionOwner)
+	}
+	mandatoryPending := b.planner != nil && !onboardingActive && b.planner.MandatoryPending(now)
 	if skillBlocking {
 		b.mover.Reset(now, "skill_alloc")
+	} else if mandatoryPending {
+		b.scheduler.RunOnePreparedBlockNewItems(snapshot, now)
 	} else {
 		b.scheduler.RunOnePrepared(snapshot, now)
 	}
@@ -718,6 +773,9 @@ func (b *Bot) Tick(now time.Time) {
 		teleports, repaths, recalls, phase := b.follower.Stats()
 		equipped, equipRejected := b.equipper.Stats()
 		character := b.character.State()
+		skillState, skillReason, skillAge, skillFailure := b.planner.Diagnostics(now)
+		skillSnapshot := b.skills.Snapshot()
+		auraStatus, auraReason := b.phase6AuraDiagnostics()
 		organizationPending, organizationReason := b.organizer.TaskPending(now)
 		leases := b.scheduler.Leases()
 		b.log.Event("BOT_STATS",
@@ -731,7 +789,15 @@ func (b *Bot) Tick(now time.Time) {
 			"faction", character.Faction,
 			"route", character.Route,
 			"level", character.Level,
-			"skill_alloc", b.skillPlannerState(),
+			"skill_alloc", skillState,
+			"skill_alloc_reason", skillReason,
+			"skill_alloc_age_seconds", skillAge,
+			"skill_alloc_failure", skillFailure,
+			"skills_known", skillSnapshot.Known,
+			"skill_points_known", skillSnapshot.PointsKnown,
+			"skill_points", skillSnapshot.RemainingPoints,
+			"aura_status", auraStatus,
+			"aura_reason", auraReason,
 			"equipped", equipped,
 			"equip_rejected", equipRejected,
 			"onboard_phase", b.onboarder.Phase(),
@@ -761,6 +827,30 @@ func (b *Bot) Tick(now time.Time) {
 			"steps_top", stepsTop,
 			"packets_sent", packetsSent)
 	}
+}
+
+func (b *Bot) requestSessionRecovery(id TaskID, context TaskRecoveryContext) {
+	if b == nil || b.sessionRecoveryReason != "" {
+		return
+	}
+	b.sessionRecoveryReason = "task_watchdog:" + string(id)
+	if b.log != nil {
+		b.log.Error("BOT_SESSION_RECOVERY_REQUESTED",
+			"task_id", id,
+			"timeout_seconds", int(context.Timeout.Seconds()),
+			"pending_operation", context.State.PendingOperation)
+	}
+}
+
+// TakeSessionRecoveryRequest lets the connection supervisor rebuild every FSM
+// from fresh login snapshots after a mutating workflow exceeds its hard limit.
+func (b *Bot) TakeSessionRecoveryRequest() (string, bool) {
+	if b == nil || b.sessionRecoveryReason == "" {
+		return "", false
+	}
+	reason := b.sessionRecoveryReason
+	b.sessionRecoveryReason = ""
+	return reason, true
 }
 
 // requestMovingSelfSnapshot asks the server for an authoritative self snapshot
@@ -830,6 +920,9 @@ func (b *Bot) requestTeamSnapshot(now time.Time) (bool, error) {
 	if b == nil || b.team == nil || b.send == nil || !b.loginReady || b.team.SnapshotKnown() && !forced {
 		return false, nil
 	}
+	if forced && !b.teamSnapshotNextAt.IsZero() && now.Before(b.teamSnapshotNextAt) {
+		return false, nil
+	}
 	if !b.teamSnapshotRequestedAt.IsZero() &&
 		now.Sub(b.teamSnapshotRequestedAt) < teamSnapshotRetry {
 		return false, nil
@@ -847,8 +940,70 @@ func (b *Bot) requestTeamSnapshot(now time.Time) (bool, error) {
 	}
 	b.teamSnapshotRequestedAt = now
 	b.teamSnapshotAttempts++
+	if forced {
+		b.follower.clearTeamRefresh()
+		b.advanceTeamSnapshotBackoff(now)
+	}
 	b.log.Event("TEAM_SNAPSHOT_REQUESTED", "npc_id", npcID, "at", now.Unix())
 	return true, nil
+}
+
+func (b *Bot) advanceTeamSnapshotBackoff(now time.Time) {
+	if b == nil {
+		return
+	}
+	next := b.teamSnapshotBackoff
+	if next < teamSnapshotForcedMinBackoff {
+		next = teamSnapshotForcedMinBackoff
+	} else {
+		next *= 2
+		if next > teamSnapshotForcedMaxBackoff {
+			next = teamSnapshotForcedMaxBackoff
+		}
+	}
+	b.teamSnapshotBackoff = next
+	b.teamSnapshotNextAt = now.Add(next)
+}
+
+func (b *Bot) resetTeamSnapshotBackoff() {
+	if b == nil {
+		return
+	}
+	b.teamSnapshotNextAt = time.Time{}
+	b.teamSnapshotBackoff = 0
+}
+
+func (b *Bot) teamSnapshotSignature() uint64 {
+	if b == nil || b.team == nil {
+		return 0
+	}
+	const (
+		offset = uint64(1469598103934665603)
+		prime  = uint64(1099511628211)
+	)
+	hash := offset
+	mix := func(value uint64) {
+		hash ^= value
+		hash *= prime
+	}
+	if b.team.SnapshotKnown() {
+		mix(1)
+	}
+	mix(uint64(b.team.teamID))
+	mix(uint64(b.team.leaderID))
+	mix(uint64(len(b.team.members)))
+	for _, member := range b.team.members {
+		mix(uint64(member.PlayerID))
+		mix(uint64(member.Level))
+		if member.Online {
+			mix(1)
+		}
+		mix(uint64(member.MapID))
+		for index := 0; index < len(member.Name); index++ {
+			mix(uint64(member.Name[index]))
+		}
+	}
+	return hash
 }
 
 func (b *Bot) shouldAssumeSoloTeamSnapshot(now time.Time) bool {
@@ -867,6 +1022,7 @@ func (b *Bot) assumeSoloTeamSnapshot(now time.Time) bool {
 	}
 	b.teamSnapshotRequestedAt = time.Time{}
 	b.teamSnapshotAttempts = 0
+	b.resetTeamSnapshotBackoff()
 	return true
 }
 
@@ -1305,6 +1461,19 @@ func (b *Bot) itemWorkflowClaimsLane() bool {
 	return b != nil && (b.items != nil && b.items.claimsLane() || b.itemWorkflowInFlight())
 }
 
+func (b *Bot) schedulerTransactionInFlight() (bool, TaskID) {
+	if b == nil || b.scheduler == nil {
+		return false, ""
+	}
+	leases := b.scheduler.Leases()
+	for _, lease := range []TaskLease{leases.ActionLease, leases.DialogLease} {
+		if lease.Held() {
+			return true, lease.Owner
+		}
+	}
+	return false, ""
+}
+
 func (b *Bot) itemWorkflowOwner() string {
 	if b == nil {
 		return ""
@@ -1390,6 +1559,21 @@ func (b *Bot) skillPlannerState() string {
 	return string(b.planner.state)
 }
 
+func (b *Bot) phase6AuraDiagnostics() (status, reason string) {
+	if b == nil || b.scheduler == nil {
+		return "UNAVAILABLE", "scheduler_unavailable"
+	}
+	state, registered := b.scheduler.State(TaskIDFutureAuraSelect)
+	if !registered {
+		return "UNREGISTERED", "config_disabled"
+	}
+	reason = state.BlockReason
+	if reason == "" {
+		reason = state.TriggerReason
+	}
+	return string(state.Status), reason
+}
+
 // SkillPlannerCastSettled implements SkillCombatQuiesce: an allocation reset
 // may only start once no cast attempt is in flight and no terminal is pending
 // (spec 03 §3.3).
@@ -1427,6 +1611,19 @@ func (b *Bot) SkillPlannerInvalidateAura() {
 		return
 	}
 	b.phase6AuraRevision++
+}
+
+// SkillPlannerRequestRecovery implements the dangerous-failure escape hatch:
+// the connection supervisor rebuilds all trackers and FSMs from login state.
+func (b *Bot) SkillPlannerRequestRecovery(reason string) {
+	if b == nil || b.sessionRecoveryReason != "" {
+		return
+	}
+	b.sessionRecoveryReason = "skill_planner:" + reason
+	if b.log != nil {
+		b.log.Error("SKILL_ALLOC_RECOVERY_RESULT", "status", "session_reconnect_queued",
+			"reason", reason, "outbound", false)
+	}
 }
 
 // CharacterLifeState returns the authoritative self lifecycle reduced by

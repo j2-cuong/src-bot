@@ -18,14 +18,28 @@ func (b *Bot) registerTaskAdapters() {
 	for _, catalogDefinition := range CurrentTaskDefinitions {
 		definition := cloneTaskDefinition(catalogDefinition)
 		id := definition.TaskID
+		watchdogEnabled := definition.WatchdogTimeout > 0
+		var recover TaskRecoverFunc
+		if watchdogEnabled {
+			recover = func(context TaskRecoveryContext) TaskRecoveryResult {
+				return b.recoverTask(id, context)
+			}
+		}
 		err := b.scheduler.Register(TaskRegistration{
 			Definition: definition,
 			Reconcile: func(context TaskContext) TaskEvaluation {
-				return b.reconcileTask(id, context)
+				evaluation := b.reconcileTask(id, context)
+				if watchdogEnabled && evaluation.Status == TaskStatusWaitingReceipt {
+					if progress := b.taskWatchdogProgress(id); progress != "" {
+						evaluation.Result = progress
+					}
+				}
+				return evaluation
 			},
 			Step: func(context TaskStepContext) TaskStepResult {
 				return b.stepTask(id, context)
 			},
+			Recover: recover,
 		})
 		if err != nil {
 			if registrationErr == nil {
@@ -33,6 +47,12 @@ func (b *Bot) registerTaskAdapters() {
 			}
 			b.log.Error("TASK_REGISTER_FAIL", "task_id", id, "error", err)
 		}
+	}
+	if err := b.registerPhase6AuraTask(); err != nil {
+		if registrationErr == nil {
+			registrationErr = err
+		}
+		b.log.Error("TASK_REGISTER_FAIL", "task_id", TaskIDFutureAuraSelect, "error", err)
 	}
 	if err := b.registerPhase6ShadowTasks(); err != nil {
 		if registrationErr == nil {
@@ -48,6 +68,23 @@ func (b *Bot) registerTaskAdapters() {
 	}
 }
 
+func (b *Bot) recoverTask(id TaskID, context TaskRecoveryContext) TaskRecoveryResult {
+	if b == nil {
+		return TaskRecoveryResult{Action: TaskRecoveryReconnect, Detail: "bot_unavailable"}
+	}
+	switch id {
+	case TaskIDRefreshNPCSnapshot:
+		// Keep per-NPC timestamps. The normal read-only retry path already makes
+		// stale requests eligible without turning recovery into a packet burst.
+		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "retry_read_only_snapshot"}
+	case TaskIDRefreshTeamSnapshot:
+		// Keep request time and attempt count so retry/assume-solo stays bounded.
+		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "retry_read_only_snapshot"}
+	}
+	b.requestSessionRecovery(id, context)
+	return TaskRecoveryResult{Action: TaskRecoveryReconnect, Detail: "authoritative_session_rebuild"}
+}
+
 func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 	snapshot, ok := taskServerSnapshot(context.Snapshot)
 	if !ok {
@@ -61,7 +98,9 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		_, next, ready, pending := b.nextNPCSnapshotRequest(context.Now)
 		if ready {
-			return taskReady("npc_full_snapshot_required")
+			return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "npc_full_snapshot_required",
+				PendingOperation: context.State.PendingOperation, Receipt: context.State.Receipt,
+				Result: context.State.Result, RequiredLeases: []LeaseKind{LeaseAction}}
 		}
 		if pending {
 			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
@@ -81,6 +120,11 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.character == nil || b.character.State().NpcID == 0 {
 			return taskWaitingData("self_npc_id_unknown")
 		}
+		if forced && !b.teamSnapshotNextAt.IsZero() && context.Now.Before(b.teamSnapshotNextAt) {
+			return TaskEvaluation{Status: TaskStatusCooldown,
+				TriggerReason: "team_snapshot_stable_backoff", BlockReason: "next_eligible_at",
+				NextEligibleAt: b.teamSnapshotNextAt, RequiredLeases: []LeaseKind{}}
+		}
 		if !b.teamSnapshotRequestedAt.IsZero() {
 			next := b.teamSnapshotRequestedAt.Add(teamSnapshotRetry)
 			if context.Now.Before(next) {
@@ -94,7 +138,9 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if forced {
 			reason = "team_snapshot_refresh_requested:" + b.follower.teamRefreshReason
 		}
-		return taskReady(reason)
+		return TaskEvaluation{Status: TaskStatusReady, TriggerReason: reason,
+			PendingOperation: context.State.PendingOperation, Receipt: context.State.Receipt,
+			Result: context.State.Result, RequiredLeases: []LeaseKind{LeaseAction}}
 	case TaskIDOnboardGrantItems, TaskIDOnboardInitializeCharacter, TaskIDOnboardHorse:
 		return b.reconcileOnboarding(id, context)
 	case TaskIDAutoEquip:
@@ -491,12 +537,12 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 	case TaskIDOnboardGrantItems, TaskIDOnboardInitializeCharacter, TaskIDOnboardHorse:
 		b.onboarder.Tick(context.Now)
 		return b.controllerStepResult(b.onboarder.Active(), "onboarding", context.Now,
-			[]LeaseKind{LeaseAction, LeaseItem, LeaseDialog})
+			[]LeaseKind{LeaseAction, LeaseItem, LeaseDialog}, b.taskWatchdogProgress(id))
 	case TaskIDAutoEquip, TaskIDEquipNewEquipment:
 		if b.onboarder != nil && b.onboarder.Phase() == "equip" {
 			b.onboarder.Tick(context.Now)
 			return b.controllerStepResult(b.onboarder.Active(), "onboarding_equip", context.Now,
-				[]LeaseKind{LeaseItem})
+				[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 		}
 		b.equipper.Tick(context.Now)
 		if id == TaskIDEquipNewEquipment && !b.equipper.Active() {
@@ -507,7 +553,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			}
 		}
 		return b.controllerStepResult(b.equipper.Active(), "equip", context.Now,
-			[]LeaseKind{LeaseItem})
+			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 	case TaskIDEnsureMounted:
 		if !b.mover.MountedKnown() && !b.mover.AssumeUnmountedAfterSettle(context.Now) {
 			return TaskStepResult{Status: TaskStatusWaitingData,
@@ -585,7 +631,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			NextEligibleAt: context.Now.Add(taskPollInterval), Result: "observed_or_sent"}
 	case TaskIDRepairEquipment:
 		b.repairer.Tick(context.Now)
-		return b.controllerStepResult(b.repairer.Active(), "repair", context.Now, []LeaseKind{LeaseItem})
+		return b.controllerStepResult(b.repairer.Active(), "repair", context.Now,
+			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 	case TaskIDClaimDailyEnergy:
 		b.daily.Tick(context.Now)
 		if b.daily.Done() {
@@ -601,7 +648,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				TriggerReason: "daily_resource_retry_backoff", BlockReason: "next_eligible_at",
 				NextEligibleAt: next}
 		}
-		return b.controllerStepResult(b.daily.Active(), "daily_resource", context.Now, nil)
+		return b.controllerStepResult(b.daily.Active(), "daily_resource", context.Now, nil,
+			b.taskWatchdogProgress(id))
 	case TaskIDClaimCash:
 		key, cost, needed := b.crafter.CashRequirement()
 		if !needed {
@@ -699,7 +747,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				BlockReason: "controller_backoff", NextEligibleAt: next}
 		}
 		return b.controllerStepResult(b.crafter.Active(), "craft_current_equipment", context.Now,
-			b.craftControllerRetainedLeases())
+			b.craftControllerRetainedLeases(), b.taskWatchdogProgress(id))
 	case TaskIDCraftFutureEquipment:
 		if reason, failed := b.crafter.TakeFailure(craftGoalFutureEquipment); failed {
 			return TaskStepResult{Status: TaskStatusFailedRetryable,
@@ -728,7 +776,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				BlockReason: "controller_backoff", NextEligibleAt: next}
 		}
 		return b.controllerStepResult(b.crafter.Active(), "craft_future_equipment", context.Now,
-			b.craftControllerRetainedLeases())
+			b.craftControllerRetainedLeases(), b.taskWatchdogProgress(id))
 	case TaskIDCraftShell:
 		period := context.Now.Format("20060102")
 		snapshot, snapshotOK := taskServerSnapshot(context.Snapshot)
@@ -772,7 +820,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				Result: "bounded_attempt_complete"}
 		}
 		result := b.controllerStepResult(b.crafter.Active(), "craft_shell", context.Now,
-			b.craftControllerRetainedLeases())
+			b.craftControllerRetainedLeases(), b.taskWatchdogProgress(id))
 		result.PeriodKey = period
 		return result
 	case TaskIDTransferEnhancement:
@@ -790,7 +838,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		b.forge.Tick(context.Now)
 		return b.controllerStepResult(b.forge.Active(), "enhancement_transfer", context.Now,
-			[]LeaseKind{LeaseItem})
+			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 	case TaskIDEnhanceEquipment:
 		if !b.forge.Active() {
 			if result, waiting := b.ensureForgeStation(context.Now); waiting {
@@ -815,7 +863,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		b.forge.Tick(context.Now)
 		return b.controllerStepResult(b.forge.Active(), "equipment_enhancement", context.Now,
-			[]LeaseKind{LeaseItem})
+			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 	case TaskIDConvertCrystals:
 		if b.forge.operations == nil {
 			return TaskStepResult{Status: TaskStatusParked,
@@ -853,7 +901,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				Result: "retry_controller_step"}
 		}
 		return b.controllerStepResult(b.forge.Active(), "crystal_exchange", context.Now,
-			[]LeaseKind{LeaseItem})
+			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 	case TaskIDAutoAcceptNormalTeam:
 		b.team.SetPurpose(TeamPurposeNormalGroup)
 		organizationAction := false
@@ -863,10 +911,19 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				reason != "team_friendship"
 		}
 		if organizationAction {
-			b.organizer.TickForTask(id, context.Now)
+			if !b.organizer.TickForTask(id, context.Now) {
+				return TaskStepResult{Status: TaskStatusNotApplicable,
+					TriggerReason: "normal_team_no_action"}
+			}
 			if detail, failed := b.organizer.TakeStepError(); failed {
 				return TaskStepResult{Status: TaskStatusFailedRetryable,
 					TriggerReason: "organization_step_failed", BlockReason: detail}
+			}
+			if retained, pending := b.organizationTravelWaitLeases(id); pending {
+				return TaskStepResult{Status: TaskStatusWaitingReceipt,
+					TriggerReason:    "organization_travel_pending",
+					NextEligibleAt:   context.Now.Add(taskPollInterval),
+					PendingOperation: "organization_travel", RetainLeases: retained}
 			}
 		} else if b.team.ActionReady(context.Now) {
 			b.team.Tick(context.Now)
@@ -874,6 +931,9 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				return TaskStepResult{Status: TaskStatusFailedRetryable,
 					TriggerReason: "team_send_failed", BlockReason: err.Error()}
 			}
+		} else {
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "normal_team_no_action"}
 		}
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "team_reply_step_complete",
 			NextEligibleAt: context.Now.Add(taskPollInterval), Result: "observed_or_sent"}
@@ -952,7 +1012,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			}
 		}
 		return b.controllerStepResult(b.trader.Active(), "shell_trade", context.Now,
-			[]LeaseKind{LeaseAction, LeaseItem, LeaseDialog})
+			[]LeaseKind{LeaseAction, LeaseItem, LeaseDialog}, b.taskWatchdogProgress(id))
 	default:
 		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "no_action_adapter",
 			Result: "no_action"}
@@ -1540,12 +1600,71 @@ func (b *Bot) craftControllerRetainedLeases() []LeaseKind {
 	return leases
 }
 
+func (b *Bot) taskWatchdogProgress(id TaskID) string {
+	switch id {
+	case TaskIDOnboardGrantItems, TaskIDOnboardInitializeCharacter, TaskIDOnboardHorse,
+		TaskIDAutoEquip:
+		if b.onboarder != nil {
+			return fmt.Sprintf("phase=%s equip=%d/%d ok=%d failed=%d extbags=%d route_try=%d",
+				b.onboarder.Phase(), b.onboarder.equipIndex, len(b.onboarder.equipQueue),
+				b.onboarder.equipOK, b.onboarder.equipFailed,
+				b.onboarder.extBagsOn, b.onboarder.routeTries)
+		}
+	case TaskIDRepairEquipment:
+		if b.repairer != nil {
+			return fmt.Sprintf("wait=%d target=%d equipment=%d request=%s",
+				b.repairer.waiting, b.repairer.target, b.repairer.equipmentID, b.repairer.pendingID)
+		}
+	case TaskIDClaimDailyEnergy:
+		if b.daily != nil {
+			return fmt.Sprintf("request=%s receipt_ok=%t confirmed=%t",
+				b.daily.pendingID, b.daily.receiptOK, b.daily.confirmed)
+		}
+	case TaskIDEquipNewEquipment:
+		if b.equipper != nil {
+			return fmt.Sprintf("waiting=%t item=%d slot=%d",
+				b.equipper.waiting, b.equipper.waitingID, b.equipper.waitingSlot)
+		}
+	case TaskIDCraftCurrentEquipment, TaskIDCraftFutureEquipment, TaskIDCraftShell:
+		if b.crafter != nil {
+			remaining := 0
+			if b.crafter.goal != nil {
+				remaining = b.crafter.goal.remaining
+			}
+			return fmt.Sprintf("wait=%d remaining=%d recipe=%d request=%s recycle=%d",
+				b.crafter.waiting, remaining, b.crafter.waitRecipeID,
+				b.crafter.waitRequestID, b.crafter.recycleIndex)
+		}
+	case TaskIDTransferEnhancement, TaskIDEnhanceEquipment, TaskIDConvertCrystals:
+		if b.forge != nil {
+			exchangeRequest := ""
+			if b.forge.exchangeFlight != nil {
+				exchangeRequest = b.forge.exchangeFlight.requestID
+			}
+			return fmt.Sprintf("state=%d old=%d new=%d transfer=%s enhance=%s exchange=%s",
+				b.forge.state, b.forge.oldID, b.forge.newID, b.forge.transferRequest,
+				b.forge.enhanceRequest, exchangeRequest)
+		}
+	case TaskIDTradeShell:
+		if b.trader != nil {
+			return fmt.Sprintf("state=%d peer=%d requested=%t trading=%t confirm=%d",
+				b.trader.state, b.trader.peerNPCID, b.trader.requestSent,
+				b.trader.trading, b.trader.confirmCode)
+		}
+	}
+	return ""
+}
+
 func (b *Bot) controllerStepResult(active bool, operation string, now time.Time,
-	retained []LeaseKind) TaskStepResult {
+	retained []LeaseKind, progress ...string) TaskStepResult {
+	result := ""
+	if len(progress) != 0 {
+		result = progress[0]
+	}
 	if active {
 		return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: operation + "_pending",
 			NextEligibleAt: now.Add(taskPollInterval), PendingOperation: operation,
-			RetainLeases: retained}
+			RetainLeases: retained, Result: result}
 	}
 	return TaskStepResult{Status: TaskStatusReady, TriggerReason: operation + "_step_complete",
 		Result: "reconcile_required"}
@@ -1660,6 +1779,8 @@ func (b *Bot) organizationTravelWaitLeases(id TaskID) ([]LeaseKind, bool) {
 		}
 	case "open_driver":
 		retained = append(retained, LeaseAction, LeaseDialog)
+	case "wait_map":
+		retained = append(retained, LeaseAction, LeaseMovement, LeaseItem)
 	case "to_envoy":
 		retained = append(retained, LeaseMovement)
 	default:

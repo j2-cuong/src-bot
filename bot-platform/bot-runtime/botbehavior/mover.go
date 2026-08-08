@@ -64,6 +64,13 @@ const (
 	playerSyncFullSize           = 22
 )
 
+const (
+	mountActionHardTimeout  = 30 * time.Second
+	dismountAckHardTimeout  = 15 * time.Second
+	deferredLegHardTimeout  = 10 * time.Second
+	selfSnapshotHardTimeout = 15 * time.Second
+)
+
 // Mover thực thi việc di chuyển: nhận một đích, tìm đường trên địa hình thật,
 // lên ngựa, rồi gửi từng chặng và theo dõi tiến độ.
 //
@@ -78,19 +85,21 @@ type Mover struct {
 	router Router
 	random *rand.Rand
 
-	state       moveState
-	nextAction  time.Time
-	path        []mapdata.Point
-	legIndex    int
-	legSentAt   time.Time
-	legAcked    bool
-	legAckedAt  time.Time
-	legProtocol uint8
-	legFallback bool
-	deferredLeg bool
-	lastSeen    gsworld.Position
-	lastPosRev  uint64
-	sameCount   int
+	state            moveState
+	nextAction       time.Time
+	path             []mapdata.Point
+	legIndex         int
+	legSentAt        time.Time
+	legAcked         bool
+	legAckedAt       time.Time
+	legProtocol      uint8
+	legFallback      bool
+	deferredLeg      bool
+	deferredLegSince time.Time
+	lastSeen         gsworld.Position
+	lastPosRev       uint64
+	sameCount        int
+	selfMissingSince time.Time
 
 	// goal là đích cuối của hành trình hiện tại, để nơi gọi biết có cần tính
 	// lại đường hay không khi đội trưởng nhích đi vài bước.
@@ -118,12 +127,14 @@ type Mover struct {
 	// waitingMountAck phân biệt đang chờ s2c_itemride với đang nằm trong khoảng
 	// giãn cách trước lần thử kế tiếp.
 	waitingMountAck bool
+	mountDeadline   time.Time
 	// requireMounted giữ mọi chặng trong thành và bám đội trưởng đứng chờ ngựa
 	// thay vì âm thầm xuất phát bằng chân sau một timeout ngắn.
 	requireMounted bool
 	// dismountRequestedAt chống gửi lặp lệnh xuống ngựa mỗi nhịp follower trong
 	// lúc server chưa kịp phản hồi.
 	dismountRequestedAt time.Time
+	dismountDeadline    time.Time
 
 	// regionWindow đếm số region MỚI đã bước vào trong cửa sổ một phút. Đây là
 	// đại lượng đắt nhất với GameServer nên phải khống chế trực tiếp.
@@ -175,8 +186,11 @@ func (m *Mover) Handle(protocol uint8, payload []byte) bool {
 		// trong lúc đang chờ retry thì Tick kế tiếp vẫn xuất phát ngay.
 		m.mountRetryAt = time.Time{}
 		m.dismountRequestedAt = time.Time{}
+		m.mountDeadline = time.Time{}
+		m.dismountDeadline = time.Time{}
 	} else {
 		m.dismountRequestedAt = time.Time{}
+		m.dismountDeadline = time.Time{}
 		if wasWaitingMount {
 			m.mountRetryAt = m.mountRequestedAt.Add(m.mountRetryDelay())
 			if m.state == stateMounting {
@@ -216,10 +230,12 @@ func (m *Mover) ObservePlayerMountSync(protocol uint8, payload []byte, selfNPCID
 		m.mountRetryAt = time.Time{}
 		m.waitingMountAck = false
 		m.mountSendPending = false
+		m.mountDeadline = time.Time{}
 		return true
 	}
 	if !m.dismountRequestedAt.IsZero() {
 		m.dismountRequestedAt = time.Time{}
+		m.dismountDeadline = time.Time{}
 		if m.state == stateMounting {
 			m.nextAction = time.Time{}
 		}
@@ -304,10 +320,30 @@ func parsePlayerMountSync(protocol uint8, payload []byte) (uint32, bool, bool) {
 
 // Tick chạy một bước của máy trạng thái. Gọi định kỳ từ vòng lặp chính.
 func (m *Mover) Tick(now time.Time) {
+	if m.expireDismountDeadline(now) || m.expireMountDeadline(now) {
+		return
+	}
+	if m.deferredLeg && !m.deferredLegSince.IsZero() &&
+		now.Sub(m.deferredLegSince) >= deferredLegHardTimeout {
+		m.logHardDeadline("movement_leg_throttled", deferredLegHardTimeout)
+		m.rest(now, "movement_leg_throttle_deadline")
+		return
+	}
 	self, ok := m.world.Self()
+	if !ok && m.state != stateIdle {
+		if m.selfMissingSince.IsZero() {
+			m.selfMissingSince = now
+		} else if now.Sub(m.selfMissingSince) >= selfSnapshotHardTimeout {
+			m.logHardDeadline("world_self_missing", selfSnapshotHardTimeout)
+			m.Reset(now, "world_self_missing_deadline")
+		}
+	} else if !ok {
+		m.selfMissingSince = time.Time{}
+	}
 	if !ok {
 		return // chưa biết mình đứng đâu thì chưa đi được
 	}
+	m.selfMissingSince = time.Time{}
 	if m.deferredLeg {
 		m.deferredLeg = false
 		m.sendLeg(now)
@@ -323,6 +359,9 @@ func (m *Mover) Tick(now time.Time) {
 
 // Wander chọn một đích ngẫu nhiên và đi tới đó. Dùng khi bot không bám theo ai.
 func (m *Mover) Wander(now time.Time) {
+	if m.expireDismountDeadline(now) || m.expireMountDeadline(now) {
+		return
+	}
 	if m.state != stateIdle || now.Before(m.nextAction) {
 		return
 	}
@@ -407,6 +446,9 @@ func (m *Mover) GoToMounted(now time.Time, destination mapdata.Point, keepMounte
 
 func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requireMounted bool) bool {
 	if m == nil || now.Before(m.nextAction) {
+		return false
+	}
+	if m.expireDismountDeadline(now) || m.expireMountDeadline(now) {
 		return false
 	}
 	self, ok := m.world.Self()
@@ -497,6 +539,7 @@ func (m *Mover) goDirect(now time.Time, from, destination mapdata.Point, reason 
 // beginJourney lên ngựa trước khi xuất phát.
 func (m *Mover) beginJourney(now time.Time) {
 	if m.mounted && m.dismountRequestedAt.IsZero() {
+		m.mountDeadline = time.Time{}
 		m.state = stateMoving
 		m.sendLeg(now)
 		return
@@ -516,6 +559,7 @@ func (m *Mover) beginJourney(now time.Time) {
 	// EnsureMounted có thể đã gửi trước khi có đích. Nối hành trình vào đúng lần
 	// chờ ACK đó thay vì phát thêm một lệnh ride.
 	if m.waitingMountAck {
+		m.startMountDeadline(m.mountRequestedAt, now)
 		m.state = stateMounting
 		m.nextAction = m.mountRequestedAt.Add(m.config.MountWait)
 		return
@@ -527,6 +571,7 @@ func (m *Mover) beginJourney(now time.Time) {
 			return
 		}
 		if m.requireMounted {
+			m.startMountDeadline(now, now)
 			m.state = stateMounting
 			m.nextAction = m.mountRetryAt
 			return
@@ -556,15 +601,29 @@ func (m *Mover) beginJourney(now time.Time) {
 // trang bị: KPlayer::DoRideHorse thoát ngay và không phản hồi gì. Chặng ngắn
 // ngoài thành có thể đi bộ; chặng xa, chặng trong thành và follower thì retry.
 func (m *Mover) continueAfterMount(now time.Time) {
+	if m.expireDismountDeadline(now) || m.expireMountDeadline(now) {
+		return
+	}
 	// Có ACK thì đi ngay, không bắt nhân vật chờ nốt MountWait.
 	if m.mounted && m.dismountRequestedAt.IsZero() {
 		m.waitingMountAck = false
 		m.mountRetryAt = time.Time{}
+		m.mountDeadline = time.Time{}
 		m.state = stateMoving
 		m.sendLeg(now)
 		return
 	}
 	if now.Before(m.nextAction) {
+		return
+	}
+	if !m.dismountRequestedAt.IsZero() {
+		previous := m.dismountRequestedAt
+		m.Dismount(now, "required_journey_wait")
+		if m.dismountRequestedAt.Equal(previous) {
+			m.nextAction = now.Add(taskPollInterval)
+		} else {
+			m.nextAction = m.dismountRequestedAt.Add(m.mountRetryDelay())
+		}
 		return
 	}
 	if m.waitingMountAck {
@@ -576,6 +635,7 @@ func (m *Mover) continueAfterMount(now time.Time) {
 			"required", m.requireMounted,
 			"hint", "nhân vật có thể chưa mặc ngựa")
 		if !m.requireMounted {
+			m.mountDeadline = time.Time{}
 			m.state = stateMoving
 			m.sendLeg(now)
 			return
@@ -601,6 +661,9 @@ func (m *Mover) continueAfterMount(now time.Time) {
 // EnsureMounted gửi lệnh lên ngựa mà không cần có đích, dùng ngay khi vừa dịch
 // chuyển sang map mới để bot xuất phát là đã ở trên lưng ngựa.
 func (m *Mover) EnsureMounted(now time.Time) {
+	if m.expireDismountDeadline(now) || m.expireMountDeadline(now) {
+		return
+	}
 	if m.mounted || m.state != stateIdle {
 		return
 	}
@@ -628,6 +691,7 @@ func (m *Mover) EnsureMounted(now time.Time) {
 }
 
 func (m *Mover) requestMount(now time.Time, reason string) bool {
+	m.startMountDeadline(now, now)
 	if err := m.send.Send(gsmove.BuildRide(true)); err != nil {
 		if SendThrottled(err) {
 			m.mountSendPending = true
@@ -636,6 +700,7 @@ func (m *Mover) requestMount(now time.Time, reason string) bool {
 			return false
 		}
 		m.mountSendPending = false
+		m.mountDeadline = time.Time{}
 		m.log.Error("MOUNT_SEND_FAIL", "error", err)
 		m.lastSendError = err
 		return false
@@ -659,6 +724,54 @@ func (m *Mover) mountRetryDelay() time.Duration {
 	return delay
 }
 
+func (m *Mover) startMountDeadline(start, now time.Time) {
+	if m == nil || !m.mountDeadline.IsZero() {
+		return
+	}
+	if start.IsZero() || start.After(now) {
+		start = now
+	}
+	m.mountDeadline = start.Add(mountActionHardTimeout)
+}
+
+func (m *Mover) expireMountDeadline(now time.Time) bool {
+	if m == nil || m.mountDeadline.IsZero() || now.Before(m.mountDeadline) {
+		return false
+	}
+	m.logHardDeadline("mount_ack", mountActionHardTimeout)
+	m.waitingMountAck = false
+	m.mountSendPending = false
+	m.mountRequestedAt = time.Time{}
+	m.mountDeadline = time.Time{}
+	m.Stop(now, "mount_ack_deadline")
+	m.mountRetryAt = now.Add(m.mountRetryDelay())
+	m.nextAction = m.mountRetryAt
+	return true
+}
+
+func (m *Mover) expireDismountDeadline(now time.Time) bool {
+	if m == nil || m.dismountDeadline.IsZero() || now.Before(m.dismountDeadline) {
+		return false
+	}
+	m.logHardDeadline("dismount_ack", dismountAckHardTimeout)
+	// The mounted bit is ambiguous after a lost dismount ACK, so force a fresh
+	// player/ride snapshot before another journey can rely on it.
+	m.Reset(now, "dismount_ack_deadline")
+	return true
+}
+
+func (m *Mover) logHardDeadline(stage string, timeout time.Duration) {
+	if m == nil || m.log == nil {
+		return
+	}
+	m.log.Error("MOVE_HARD_DEADLINE",
+		"stage", stage,
+		"timeout_ms", timeout.Milliseconds(),
+		"state", int(m.state),
+		"required_mount", m.requireMounted,
+		"leg", m.legIndex+1)
+}
+
 // sendLeg gửi lệnh đi chặng hiện tại.
 //
 // Quy ước nOrg lấy từ client thật (KNpc::ClientGotoPos): đang đứng thì gửi 0,0;
@@ -678,6 +791,9 @@ func (m *Mover) sendLeg(now time.Time) {
 	if err := m.send.Send(gsmove.BuildRun(originX, originY, target.X, target.Y)); err != nil {
 		if SendThrottled(err) {
 			m.deferredLeg = true
+			if m.deferredLegSince.IsZero() {
+				m.deferredLegSince = now
+			}
 			return
 		}
 		m.log.Error("MOVE_SEND_FAIL", "error", err)
@@ -686,6 +802,7 @@ func (m *Mover) sendLeg(now time.Time) {
 		return
 	}
 	m.deferredLeg = false
+	m.deferredLegSince = time.Time{}
 	m.legsSent++
 	m.legSentAt = now
 	m.legAcked = false
@@ -787,6 +904,9 @@ func (m *Mover) finishJourney(now time.Time) {
 // Dismount gửi lệnh xuống ngựa. Có giãn cách riêng vì follower gọi hàm này ở
 // mọi lần kiểm tra trong vùng gần cho tới khi server trả ACK.
 func (m *Mover) Dismount(now time.Time, reason string) {
+	if m.expireDismountDeadline(now) {
+		return
+	}
 	if !m.mounted {
 		return
 	}
@@ -802,6 +922,9 @@ func (m *Mover) Dismount(now time.Time, reason string) {
 		return
 	}
 	m.dismountRequestedAt = now
+	if m.dismountDeadline.IsZero() {
+		m.dismountDeadline = now.Add(dismountAckHardTimeout)
+	}
 	m.log.Event("MOUNT_REQUEST", "ride", false, "reason", reason)
 }
 
@@ -811,14 +934,20 @@ func (m *Mover) rest(now time.Time, reason string) {
 	m.path = nil
 	m.legIndex = 0
 	m.deferredLeg = false
+	m.deferredLegSince = time.Time{}
 	m.legAcked = false
 	m.legAckedAt = time.Time{}
 	m.legProtocol = 0
 	m.legFallback = false
 	m.hasGoal = false
 	m.requireMounted = false
+	m.mountDeadline = time.Time{}
+	m.selfMissingSince = time.Time{}
 	delay := randomDuration(m.random, m.config.IdleMin, m.config.IdleMax)
 	m.nextAction = now.Add(delay)
+	if !m.dismountDeadline.IsZero() && m.dismountDeadline.Before(m.nextAction) {
+		m.nextAction = m.dismountDeadline
+	}
 	m.log.Debug("MOVE_REST", "reason", reason, "seconds", int(delay.Seconds()))
 }
 
@@ -832,6 +961,7 @@ func (m *Mover) Stop(now time.Time, reason string) {
 	m.path = nil
 	m.legIndex = 0
 	m.deferredLeg = false
+	m.deferredLegSince = time.Time{}
 	m.sameCount = 0
 	m.legAcked = false
 	m.legAckedAt = time.Time{}
@@ -839,6 +969,8 @@ func (m *Mover) Stop(now time.Time, reason string) {
 	m.legFallback = false
 	m.hasGoal = false
 	m.requireMounted = false
+	m.mountDeadline = time.Time{}
+	m.selfMissingSince = time.Time{}
 	m.nextAction = now
 	m.log.Debug("MOVE_STOP", "reason", reason)
 }
@@ -855,7 +987,11 @@ func (m *Mover) Reset(now time.Time, reason string) {
 	m.mountRetryAt = time.Time{}
 	m.mountSendPending = false
 	m.waitingMountAck = false
+	m.mountDeadline = time.Time{}
 	m.dismountRequestedAt = time.Time{}
+	m.dismountDeadline = time.Time{}
+	m.deferredLegSince = time.Time{}
+	m.selfMissingSince = time.Time{}
 	m.nextAction = now
 }
 

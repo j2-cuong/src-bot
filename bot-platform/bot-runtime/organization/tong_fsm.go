@@ -63,6 +63,8 @@ type tongRuntime struct {
 	party []string
 	// invited nhớ lần gần nhất đã mời một tộc vào bang, khoá là tên TỘC.
 	invited map[string]time.Time
+	// friendDone is progress for the leader/member star of the frozen party.
+	friendDone map[string]bool
 
 	lastRefresh            time.Time
 	lastAppoint            time.Time
@@ -96,6 +98,7 @@ func (c *Coordinator) resetCompletedTongForRole(role, reason string) {
 		return
 	}
 	tong.party = nil
+	clear(tong.friendDone)
 	clear(tong.invited)
 	tong.lastRefresh = time.Time{}
 	tong.lastAppoint = time.Time{}
@@ -118,8 +121,7 @@ func (c *Coordinator) isTongKey(tong *tongRuntime, role string) bool {
 // activeTongIntentFor trả về bang đang giữ nhân vật này trong PT nghi thức.
 func (c *Coordinator) activeTongIntentFor(role string) *tongRuntime {
 	for _, tong := range c.tongs {
-		if tong.state < tongBuildParty || tong.state == tongDone ||
-			tong.state == tongBlocked && len(tong.party) == 0 {
+		if len(tong.party) == 0 || tong.state == tongDone {
 			continue
 		}
 		if containsFold(tong.party, role) {
@@ -163,6 +165,10 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 	if snapshot.Kin.Figure != 1 {
 		return Plan{State: tong.state.String(), Reason: "master_not_kin_captain"}
 	}
+	if ownKin := c.kinForLeader(master.info.RoleName); ownKin != nil &&
+		(!ownKin.relocationDone || len(ownKin.party) != 0 || c.activeKinIntentFor(master.info.RoleName) != nil) {
+		return Plan{State: tong.state.String(), Reason: "wait_master_kin_relocation"}
+	}
 
 	if snapshot.Kin.TongID != 0 {
 		if tong.state < tongInviteKins || tong.state == tongBlocked {
@@ -183,17 +189,31 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 	}
 	switch tong.state {
 	case tongWaitKins:
+		if len(tong.party) != 0 {
+			if !c.ritualPartyReleased(tong.party) {
+				return Plan{Hold: true, State: tong.state.String(), Reason: "wait_party_teardown"}
+			}
+			tong.party = nil
+			clear(tong.friendDone)
+			tong.since = now
+		}
 		party, ok := c.selectTongParty(tong, master)
 		if !ok {
 			return Plan{State: tong.state.String(), Reason: "wait_kin_leaders"}
 		}
 		tong.party = party
+		clear(tong.friendDone)
 		c.log("ORG_PARTY_SELECTED", "kind", "tong", "tong", tong.spec.Name,
 			"key", party[0], "members", strings.Join(party[1:], ","), "size", len(party))
 		c.setTongState(tong, tongBuildParty, now, "party_selected")
 		return Plan{Hold: true, State: tong.state.String(), Reason: "release_persistent_teams"}
 
 	case tongBuildParty:
+		if now.Sub(tong.since) > c.config.PartyAssembleTimeout {
+			c.queueRitualTeamTeardown(tong.party, "tong", tong.spec.Name)
+			c.setTongState(tong, tongWaitKins, now, "assemble_timeout_teardown")
+			return Plan{Hold: true, State: tong.state.String(), Reason: "wait_party_teardown"}
+		}
 		return c.stepBuildParty(tong.party, snapshot, now, tong.since,
 			c.config.PartyAssembleTimeout,
 			func(reason string) RitualMutation {
@@ -204,15 +224,16 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 
 	case tongTravel:
 		if now.Sub(tong.since) > c.config.TravelTimeout {
-			c.setTongState(tong, tongWaitKins, now, "travel_timeout")
-			tong.party = nil
-			return Plan{}
+			c.queueRitualTeamTeardown(tong.party, "tong", tong.spec.Name)
+			c.setTongState(tong, tongWaitKins, now, "travel_timeout_teardown")
+			return Plan{Hold: true, State: tong.state.String(), Reason: "wait_party_teardown"}
 		}
 		if c.partyAtEnvoy(tong.party) {
 			c.setTongState(tong, tongEnsureCash, now, "party_at_envoy")
 			return Plan{Hold: true, State: tong.state.String()}
 		}
-		return Plan{Travel: true, State: tong.state.String(), Reason: "rally_yangzhou"}
+		return Plan{Travel: true, TravelMapID: c.config.YangzhouMapID,
+			State: tong.state.String(), Reason: "rally_yangzhou"}
 
 	case tongEnsureCash:
 		if !snapshot.HasCash {
@@ -233,9 +254,9 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 			return Plan{}
 		}
 		if !teamMatches(snapshot.TeamMembers, tong.party) {
-			c.setTongState(tong, tongWaitKins, now, "party_drifted")
-			tong.party = nil
-			return Plan{}
+			c.queueRitualTeamTeardown(tong.party, "tong", tong.spec.Name)
+			c.setTongState(tong, tongWaitKins, now, "party_drifted_teardown")
+			return Plan{Hold: true, State: tong.state.String(), Reason: "wait_party_teardown"}
 		}
 		packet, err := gsscript.BuildTongCreate(tong.spec.Name, snapshot.Camp)
 		if err != nil {

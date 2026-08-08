@@ -1,6 +1,7 @@
 package botbehavior
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/botlog"
 	"kiemthe/bot-platform/bot-runtime/gsdialog"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
+	"kiemthe/bot-platform/bot-runtime/gsscript"
 	"kiemthe/bot-platform/bot-runtime/gsworld"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
@@ -42,19 +44,22 @@ func (phase travelPhase) name() string {
 
 // Traveler đưa một bot tới đứng cạnh NPC Đặc sứ Võ Lâm Minh Chủ ở Dương Châu.
 //
-// Chỉ NGƯỜI CHỦ TRÌ nghi thức cần nó. Những người còn lại đang ở cùng tổ đội
-// nên phần bám theo đội trưởng sẵn có sẽ tự xin Càn Khôn Phù rồi kéo họ tới —
-// một anchor tự đi, cả đội theo sau, ít hộp thoại chồng nhau hơn hẳn so với
-// việc bốn bot cùng bấm Xa Phu.
+// Mỗi thành viên nghi thức tự dùng Vô Hạn Truyền Tống Phù. Cách này không phụ
+// thuộc follow/QianKun của đội thường và tránh kéo cả đàn qua Xa Phu.
 type Traveler struct {
-	config Config
-	log    *botlog.Logger
-	send   Sender
-	world  *gsworld.World
-	mover  *Mover
+	config    Config
+	log       *botlog.Logger
+	send      Sender
+	world     *gsworld.World
+	inventory *gsitem.Inventory
+	mover     *Mover
 
 	phase                   travelPhase
 	phaseSince              time.Time
+	targetMapID             int32
+	waitMode                string
+	talismanMissingSince    time.Time
+	lastTalismanMissingLog  time.Time
 	driverID                uint32
 	attempts                int
 	lastSendError           error
@@ -71,8 +76,10 @@ type Traveler struct {
 }
 
 // NewTraveler tạo bộ điều khiển chuyến đi.
-func NewTraveler(config Config, log *botlog.Logger, send Sender, world *gsworld.World, mover *Mover) *Traveler {
-	return &Traveler{config: config, log: log, send: send, world: world, mover: mover, slot: config.SpreadSlot}
+func NewTraveler(config Config, log *botlog.Logger, send Sender, world *gsworld.World,
+	inventory *gsitem.Inventory, mover *Mover) *Traveler {
+	return &Traveler{config: config, log: log, send: send, world: world,
+		inventory: inventory, mover: mover, slot: config.SpreadSlot}
 }
 
 // Arrived cho biết bot đã đứng đúng chỗ tập kết chưa.
@@ -94,12 +101,15 @@ func (t *Traveler) TakeSendError() error {
 func (t *Traveler) Reset(now time.Time, reason string) {
 	t.lastSendError = nil
 	t.clearPendingDestinationSelect()
-	if t.phase == travelIdle {
-		return
+	if t.phase != travelIdle || t.targetMapID != 0 {
+		t.log.Debug("ORG_TRAVEL_RESET", "from", t.phase.name(), "reason", reason)
 	}
-	t.log.Debug("ORG_TRAVEL_RESET", "from", t.phase.name(), "reason", reason)
 	t.phase = travelIdle
 	t.phaseSince = now
+	t.targetMapID = 0
+	t.waitMode = ""
+	t.talismanMissingSince = time.Time{}
+	t.lastTalismanMissingLog = time.Time{}
 	t.driverID = 0
 	t.attempts = 0
 	t.lastDriverMissingLog = time.Time{}
@@ -108,6 +118,20 @@ func (t *Traveler) Reset(now time.Time, reason string) {
 // Tick chạy một nhịp của chuyến đi. Trả về true khi Traveler đang giữ quyền
 // điều khiển di chuyển.
 func (t *Traveler) Tick(now time.Time) bool {
+	return t.TickTo(now, t.config.OrganizationMapID)
+}
+
+// TickTo travels to organization maps through the unlimited teleport talisman.
+// A timeout retries the talisman; it never sends these bots back to Xa Phu.
+func (t *Traveler) TickTo(now time.Time, targetMapID int32) bool {
+	if targetMapID <= 0 {
+		t.lastSendError = fmt.Errorf("organization travel target map id must be positive")
+		return true
+	}
+	if t.targetMapID != targetMapID {
+		t.Reset(now, "destination_changed")
+		t.targetMapID = targetMapID
+	}
 	if t.flushPendingDestinationSelect(now) {
 		return true
 	}
@@ -119,8 +143,19 @@ func (t *Traveler) Tick(now time.Time) bool {
 
 	// Đã ở map đích rồi thì mọi bước liên quan tới Xa Phu đều thừa. Kiểm điều này
 	// TRƯỚC mọi bước khác để một cú dịch chuyển bằng Càn Khôn Phù cũng được nhận ra.
-	if t.world.MapTemplateID() == t.config.OrganizationMapID {
-		return t.tickAtDestination(now, selfPoint)
+	if t.world.MapTemplateID() == t.targetMapID {
+		if t.targetMapID == t.config.OrganizationMapID {
+			return t.tickAtDestination(now, selfPoint)
+		}
+		if t.mover.Busy() {
+			t.mover.Stop(now, "organization_map_reached")
+		}
+		if t.phase != travelArrived {
+			t.setPhase(now, travelArrived, "map_reached")
+			t.log.Event("ORG_TRAVEL_ARRIVED", "map_id", t.world.MapTemplateID(),
+				"x", selfPoint.X, "y", selfPoint.Y, "mode", t.waitMode)
+		}
+		return true
 	}
 
 	switch t.phase {
@@ -128,9 +163,11 @@ func (t *Traveler) Tick(now time.Time) bool {
 		if now.Sub(t.phaseSince) <= t.config.OrganizationTravelStepTimeout {
 			return true
 		}
-		t.log.Event("ORG_TRAVEL_MAP_TIMEOUT", "map_id", t.world.MapTemplateID())
+		t.log.Event("ORG_TRAVEL_MAP_TIMEOUT", "map_id", t.world.MapTemplateID(),
+			"target_map_id", t.targetMapID, "mode", t.waitMode)
+		t.attempts++
+		t.waitMode = ""
 		t.setPhase(now, travelIdle, "map_timeout")
-		return true
 
 	case travelOpenDriver:
 		if now.Sub(t.phaseSince) <= t.config.OrganizationTravelStepTimeout {
@@ -139,6 +176,15 @@ func (t *Traveler) Tick(now time.Time) bool {
 		t.attempts++
 		t.log.Event("ORG_TRAVEL_DIALOG_TIMEOUT", "attempts", t.attempts, "driver_id", t.driverID)
 		t.setPhase(now, travelIdle, "dialog_timeout")
+		return true
+	}
+
+	if t.tryUnlimitedTeleport(now) {
+		return true
+	}
+	if t.targetMapID != t.config.OrganizationMapID {
+		// Arbitrary dispersal maps have no stable driver dialog route. A direct
+		// send timeout returns here and retries under the enclosing FSM timeout.
 		return true
 	}
 
@@ -177,6 +223,49 @@ func (t *Traveler) Tick(now time.Time) bool {
 	t.setPhase(now, travelOpenDriver, "dialog_sent")
 	t.log.Event("ORG_TRAVEL_DRIVER_OPENED",
 		"driver_id", driver.ID, "template", driver.TemplateID, "distance", int(distance))
+	return true
+}
+
+func (t *Traveler) tryUnlimitedTeleport(now time.Time) bool {
+	if t.inventory == nil {
+		return t.waitForTalisman(now)
+	}
+	if _, found := t.inventory.Find(gsitem.UnlimitedTeleport195, gsitem.UnlimitedTeleport235); !found {
+		return t.waitForTalisman(now)
+	}
+	t.talismanMissingSince = time.Time{}
+	packet, err := gsscript.BuildUseUnlimitedTrans(t.targetMapID)
+	if err != nil {
+		t.lastSendError = err
+		return true
+	}
+	if err := t.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return true
+		}
+		t.log.Error("ORG_TRAVEL_TALISMAN_SEND_FAIL", "target_map_id", t.targetMapID, "error", err)
+		t.lastSendError = err
+		return true
+	}
+	t.waitMode = "talisman"
+	t.setPhase(now, travelWaitMap, "talisman_sent")
+	t.log.Event("ORG_TRAVEL_TALISMAN_SENT", "target_map_id", t.targetMapID)
+	return true
+}
+
+func (t *Traveler) waitForTalisman(now time.Time) bool {
+	if t.talismanMissingSince.IsZero() {
+		t.talismanMissingSince = now
+		return true
+	}
+	if now.Sub(t.talismanMissingSince) < t.config.OrganizationTravelStepTimeout {
+		return true
+	}
+	if t.lastTalismanMissingLog.IsZero() || now.Sub(t.lastTalismanMissingLog) >= 30*time.Second {
+		t.lastTalismanMissingLog = now
+		t.log.Event("ORG_TRAVEL_TALISMAN_MISSING", "target_map_id", t.targetMapID)
+		t.lastSendError = fmt.Errorf("unlimited teleport talisman missing for map %d", t.targetMapID)
+	}
 	return true
 }
 
@@ -272,10 +361,13 @@ func (t *Traveler) envoySlot() mapdata.Point {
 	if t.slot <= 0 {
 		return center
 	}
-	const slotsPerRing = 8
+	// Keep even high sequence numbers inside the coordinator's 600-MPS envoy
+	// radius. Sixty-four angular slots per ring fit 500 bots without the old
+	// radius growing past the arrival boundary.
+	const slotsPerRing = 64
 	ring := (t.slot-1)/slotsPerRing + 1
 	index := (t.slot - 1) % slotsPerRing
-	radius := 96.0 + float64(ring-1)*32.0
+	radius := 96.0 + float64(ring-1)*40.0
 	angle := 2 * math.Pi * float64(index) / slotsPerRing
 	return mapdata.Point{
 		X: center.X + int32(radius*math.Cos(angle)),
@@ -288,7 +380,7 @@ func (t *Traveler) envoySlot() mapdata.Point {
 // Trả về true khi đã xử lý hộp thoại này. Chỉ nhận khi ĐANG chờ đúng nó: một
 // hộp thoại khác bị bấm nhầm còn tệ hơn là không bấm.
 func (t *Traveler) HandleDialog(script gsitem.UIScript, now time.Time) bool {
-	if t.phase != travelOpenDriver {
+	if t.phase != travelOpenDriver || t.targetMapID != t.config.OrganizationMapID {
 		return false
 	}
 	if script.UIID != gsitem.UISelectDialog {
@@ -343,6 +435,7 @@ func (t *Traveler) flushPendingDestinationSelect(now time.Time) bool {
 	option := t.pendingSelectOption
 	text := t.pendingSelectText
 	t.clearPendingDestinationSelect()
+	t.waitMode = "driver"
 	t.setPhase(now, travelWaitMap, "destination_selected")
 	t.log.Event("ORG_TRAVEL_DESTINATION_SELECTED",
 		"option", option, "text", text, "want", t.config.OrganizationMapName)
@@ -360,9 +453,13 @@ func (t *Traveler) clearPendingDestinationSelect() {
 // OnMapChanged xử lý thời điểm server vừa chuyển bot sang map khác.
 func (t *Traveler) OnMapChanged(now time.Time) {
 	t.lastSendError = nil
-	if t.phase == travelWaitMap && t.world.MapTemplateID() == t.config.OrganizationMapID {
-		t.log.Event("ORG_TRAVEL_MAP_REACHED", "map_id", t.world.MapTemplateID())
-		t.setPhase(now, travelToEnvoy, "map_reached")
+	if t.phase == travelWaitMap && t.world.MapTemplateID() == t.targetMapID {
+		t.log.Event("ORG_TRAVEL_MAP_REACHED", "map_id", t.world.MapTemplateID(), "mode", t.waitMode)
+		if t.targetMapID == t.config.OrganizationMapID {
+			t.setPhase(now, travelToEnvoy, "map_reached")
+		} else {
+			t.setPhase(now, travelArrived, "map_reached")
+		}
 		return
 	}
 	if t.phase != travelIdle && t.phase != travelArrived {

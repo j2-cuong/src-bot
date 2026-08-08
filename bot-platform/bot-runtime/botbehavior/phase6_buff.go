@@ -38,9 +38,6 @@ func (b *Bot) registerPhase6BuffTasks() error {
 	if b == nil || b.scheduler == nil || !b.config.CombatShadow || !b.config.CombatBuff {
 		return nil
 	}
-	if err := b.registerPhase6AuraTask(); err != nil {
-		return err
-	}
 	for _, id := range []TaskID{TaskIDFutureSelfBuff, TaskIDFutureTeamBuff} {
 		definition, ok := FutureTaskDefinition(id)
 		if !ok {
@@ -68,6 +65,15 @@ func (b *Bot) registerPhase6BuffTasks() error {
 }
 
 func (b *Bot) registerPhase6AuraTask() error {
+	if b == nil || b.scheduler == nil {
+		return nil
+	}
+	if !b.config.CombatAllocate && (!b.config.CombatShadow || !b.config.CombatBuff) {
+		b.log.Event("AURA_TASK_RESULT", "status", "disabled", "reason", "config_disabled",
+			"combat_allocate", b.config.CombatAllocate, "combat_shadow", b.config.CombatShadow,
+			"combat_buff", b.config.CombatBuff, "outbound", false)
+		return nil
+	}
 	definition, ok := FutureTaskDefinition(TaskIDFutureAuraSelect)
 	if !ok {
 		return fmt.Errorf("phase6 aura definition missing: %s", TaskIDFutureAuraSelect)
@@ -76,11 +82,17 @@ func (b *Bot) registerPhase6AuraTask() error {
 	definition.RequiredSnapshots = []SnapshotKind{SnapshotCharacter, SnapshotSkills}
 	definition.RequiredLeases = []LeaseKind{LeaseAction}
 	definition.ConflictsWithItemWorkflow = false
-	return b.scheduler.Register(TaskRegistration{
+	if err := b.scheduler.Register(TaskRegistration{
 		Definition: definition,
 		Reconcile:  b.reconcilePhase6Aura,
 		Step:       b.stepPhase6Aura,
-	})
+	}); err != nil {
+		return err
+	}
+	b.log.Event("AURA_TASK_RESULT", "status", "registered",
+		"owner", TaskIDFutureAuraSelect, "combat_allocate", b.config.CombatAllocate,
+		"combat_buff", b.config.CombatBuff, "outbound", false)
+	return nil
 }
 
 func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
@@ -92,9 +104,17 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 	if !character.IdentityKnown || character.Faction == 0 || character.Route == 0 {
 		return taskWaitingData("aura_identity_unknown")
 	}
-	if !character.LifeStateKnown || character.LifeState != CharacterLifeAlive || b.lifecycleBlocked ||
-		character.CombatGeneration == 0 || character.LifecycleGeneration == 0 {
-		return taskParked("aura_lifecycle_blocked")
+	if !character.LifeStateKnown {
+		return taskWaitingData("aura_life_state_unknown")
+	}
+	if character.LifeState != CharacterLifeAlive {
+		return taskParked("aura_not_alive")
+	}
+	if b.lifecycleBlocked {
+		return taskParked("aura_lifecycle_gate_closed")
+	}
+	if character.CombatGeneration == 0 {
+		return taskWaitingData("aura_combat_generation_unknown")
 	}
 	if !snapshot.Skills.Known || snapshot.Skills.Generation != b.sessionObserverGeneration() {
 		return taskWaitingData("aura_skill_snapshot_unknown")
@@ -157,6 +177,8 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 	if !b.phase6AuraDamageAllowed(rule.SkillID) {
 		b.log.Event("AURA_SELECT_SKIPPED", "skill_id", rule.SkillID,
 			"reason", "damage_quota_exhausted", "period", period, "outbound", false)
+		b.log.Event("AURA_SELECT_RESULT", "status", "skipped", "skill_id", rule.SkillID,
+			"reason", "damage_quota_exhausted", "period", period, "outbound", false)
 		return TaskStepResult{Status: TaskStatusDoneForPeriod, TriggerReason: "aura_damage_quota_skipped",
 			BlockReason: "aura_damage_quota_exhausted", PeriodKey: period, Result: "skipped_quota"}
 	}
@@ -167,6 +189,8 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 	}
 	if err := b.send.Send(gscombat.BuildAura(rule.SkillID)); err != nil {
 		b.releasePhase6AuraDamage()
+		b.log.Event("AURA_SELECT_RESULT", "status", "send_failed", "skill_id", rule.SkillID,
+			"reason", err.Error(), "period", period, "outbound", true)
 		if SendThrottled(err) {
 			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "aura_send_throttled",
 				BlockReason: "packet_circuit_breaker", NextEligibleAt: context.Now.Add(phase6AuraSwitchInterval),
@@ -180,6 +204,10 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 	b.log.Event("AURA_SELECT_SENT", "skill_id", rule.SkillID, "skill_name", rule.SkillName,
 		"combat_generation", snapshot.Character.CombatGeneration,
 		"lifecycle_generation", snapshot.Character.LifecycleGeneration, "outbound", true)
+	b.log.Event("AURA_SELECT_RESULT", "status", "sent", "skill_id", rule.SkillID,
+		"skill_name", rule.SkillName, "route", fmt.Sprintf("%d:%d",
+			snapshot.Character.Faction, snapshot.Character.Route), "level", snapshot.Character.Level,
+		"period", period, "outbound", true)
 	return TaskStepResult{Status: TaskStatusDoneForPeriod, TriggerReason: "aura_select_sent",
 		PeriodKey: period, Result: "outbound_unconfirmed"}
 }

@@ -98,13 +98,12 @@ type Follower struct {
 	teamRefreshRequested bool
 	teamRefreshReason    string
 
-	dialogLeader           string
-	dialogSelectPacket     []byte
-	dialogSelectOption     int
-	dialogSelectDeadline   time.Time
-	dialogSelectThrottleAt time.Time
-	lastTeleport           time.Time
-	lastRepath             time.Time
+	dialogLeader         string
+	dialogSelectPacket   []byte
+	dialogSelectOption   int
+	dialogSelectDeadline time.Time
+	lastTeleport         time.Time
+	lastRepath           time.Time
 
 	// jumpsAtUse là số lần bot bị server dời chỗ, đọc ngay trước khi dùng phù.
 	// Con số này nhích lên là bằng chứng cú dịch chuyển đã tới nơi trong trường
@@ -672,21 +671,12 @@ func (f *Follower) flushTeleportDialogSelect(now time.Time) bool {
 	if len(f.dialogSelectPacket) == 0 {
 		return false
 	}
-	if !f.dialogSelectThrottleAt.IsZero() {
-		throttledFor := now.Sub(f.dialogSelectThrottleAt)
-		if throttledFor > 0 {
-			f.dialogSelectDeadline = f.dialogSelectDeadline.Add(throttledFor)
-			f.phaseSince = f.phaseSince.Add(throttledFor)
-		}
-		f.dialogSelectThrottleAt = now
-	}
-	if !f.dialogSelectDeadline.IsZero() && now.After(f.dialogSelectDeadline) {
+	if !f.dialogSelectDeadline.IsZero() && !now.Before(f.dialogSelectDeadline) {
 		f.clearTeleportDialogSelect()
 		return false
 	}
 	if err := f.send.Send(f.dialogSelectPacket); err != nil {
 		if SendThrottled(err) {
-			f.dialogSelectThrottleAt = now
 			return true
 		}
 		f.log.Error("TELEPORT_TARGET_SELECT_FAIL", "leader", f.dialogLeader, "error", err)
@@ -704,7 +694,6 @@ func (f *Follower) clearTeleportDialogSelect() {
 	f.dialogSelectPacket = nil
 	f.dialogSelectOption = 0
 	f.dialogSelectDeadline = time.Time{}
-	f.dialogSelectThrottleAt = time.Time{}
 }
 
 func dialogMemberName(option string) string {

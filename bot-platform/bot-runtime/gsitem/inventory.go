@@ -59,6 +59,10 @@ const (
 var (
 	QianKunFu10  = Template{Genre: 18, Detail: 1, Particular: 85, Level: 1}
 	QianKunFu100 = Template{Genre: 18, Detail: 1, Particular: 91, Level: 1}
+	// UnlimitedTeleport195/235 are the two server-supported unlimited teleport
+	// talismans accepted by c2s:UseUnlimitedTrans.
+	UnlimitedTeleport195 = Template{Genre: 18, Detail: 1, Particular: 195, Level: 1}
+	UnlimitedTeleport235 = Template{Genre: 18, Detail: 1, Particular: 235, Level: 1}
 )
 
 const CustomTypeMaker uint8 = 1

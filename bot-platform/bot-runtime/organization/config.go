@@ -60,6 +60,11 @@ type Config struct {
 	// RequireYangzhou bắt buộc đứng ở Dương Châu trước khi lập tộc/bang. Server
 	// không kiểm map, đây là chính sách của bot.
 	RequireYangzhou bool
+	// DispersalMapIDs are safe cities/newbie villages used after organization
+	// rituals so normal teams never converge in Yangzhou.
+	DispersalMapIDs []int32
+	// This cap applies only to clan provisioning in Yangzhou, never combat.
+	MaxConcurrentKinRituals int
 
 	// Các mốc thời gian.
 	PartyAssembleTimeout time.Duration
@@ -76,6 +81,9 @@ type Config struct {
 	// FriendshipInterval là giãn cách tối thiểu giữa hai lần MỘT nhân vật gửi
 	// AddRelation_C2S, để một tộc đông người không dồn cả loạt lệnh vào một nhịp.
 	FriendshipInterval time.Duration
+	// Process-wide relation write governor. A zero rate disables only this cap.
+	FriendshipPacketsPerSecond float64
+	FriendshipPacketBurst      int
 	// TeamRecreateDelay is the admin-requested quiet period after a full dismiss.
 	TeamRecreateDelay time.Duration
 }
@@ -95,27 +103,31 @@ func DefaultConfig() Config {
 		CashCreateKin:  500000,
 		CashCreateTong: 3000000,
 
-		YangzhouMapID:    26,
-		EnvoyTemplateID:  2606,
-		EnvoyX:           50368,
-		EnvoyY:           107968,
-		EnvoyRadius:      600,
-		DriverTemplateID: 2597,
-		RequireYangzhou:  true,
+		YangzhouMapID:           26,
+		EnvoyTemplateID:         2606,
+		EnvoyX:                  50368,
+		EnvoyY:                  107968,
+		EnvoyRadius:             600,
+		DriverTemplateID:        2597,
+		RequireYangzhou:         true,
+		DispersalMapIDs:         []int32{1, 2, 3, 4, 5, 6, 7, 8, 23, 24, 25, 27, 28, 29},
+		MaxConcurrentKinRituals: 8,
 
-		PartyAssembleTimeout: 120 * time.Second,
-		TravelTimeout:        180 * time.Second,
-		CashTimeout:          60 * time.Second,
-		CreateTimeout:        45 * time.Second,
-		SyncTimeout:          30 * time.Second,
-		InviteInterval:       3 * time.Second,
-		InviteTTL:            5 * time.Minute,
-		PromoteInterval:      time.Second,
-		AssistantCooldown:    time.Hour,
-		RefreshInterval:      10 * time.Second,
-		ActionInterval:       2 * time.Second,
-		FriendshipInterval:   3 * time.Second,
-		TeamRecreateDelay:    10 * time.Minute,
+		PartyAssembleTimeout:       120 * time.Second,
+		TravelTimeout:              180 * time.Second,
+		CashTimeout:                60 * time.Second,
+		CreateTimeout:              45 * time.Second,
+		SyncTimeout:                30 * time.Second,
+		InviteInterval:             3 * time.Second,
+		InviteTTL:                  5 * time.Minute,
+		PromoteInterval:            time.Second,
+		AssistantCooldown:          time.Hour,
+		RefreshInterval:            10 * time.Second,
+		ActionInterval:             2 * time.Second,
+		FriendshipInterval:         3 * time.Second,
+		FriendshipPacketsPerSecond: 12,
+		FriendshipPacketBurst:      4,
+		TeamRecreateDelay:          10 * time.Minute,
 	}
 }
 
@@ -140,8 +152,25 @@ func (config Config) Validate() error {
 	if config.TeamRecreateDelay < 0 {
 		return configError("TeamRecreateDelay phải >= 0")
 	}
+	if len(config.DispersalMapIDs) == 0 {
+		return configError("DispersalMapIDs must not be empty")
+	}
+	for _, mapID := range config.DispersalMapIDs {
+		if mapID <= 0 || mapID == config.YangzhouMapID {
+			return configError("DispersalMapIDs must contain positive maps other than Yangzhou")
+		}
+	}
+	if config.MaxConcurrentKinRituals < 1 {
+		return configError("MaxConcurrentKinRituals must be at least 1")
+	}
 	if config.FriendshipInterval < 0 {
 		return configError("FriendshipInterval phải >= 0")
+	}
+	if config.FriendshipPacketsPerSecond < 0 {
+		return configError("FriendshipPacketsPerSecond phải >= 0")
+	}
+	if config.FriendshipPacketsPerSecond > 0 && config.FriendshipPacketBurst < 1 {
+		return configError("FriendshipPacketBurst phải >= 1 khi bật governor")
 	}
 	return nil
 }

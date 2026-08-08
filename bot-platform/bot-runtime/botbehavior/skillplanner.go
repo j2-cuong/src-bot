@@ -83,6 +83,8 @@ const (
 	// receipt can take about two minutes for a level-100 book.
 	skillPlannerBookTrainTimeout = 4 * time.Minute
 	skillPlannerDialogTimeout    = 15 * time.Second
+	skillPlannerGuardLogInterval = 30 * time.Second
+	skillPlannerRecoveryDelay    = 15 * time.Second
 	// skillPlannerSafeBackoff là thời gian IDLE phải chờ sau một FAILED_SAFE
 	// an toàn trước khi đánh giá lại — tránh quậy bridge thành chuỗi.
 	skillPlannerSafeBackoff = 60 * time.Second
@@ -122,6 +124,9 @@ type SkillCombatQuiesce interface {
 	// SkillPlannerInvalidateAura transfers the verified allocation change to
 	// the aura task without coupling aura periods to combat skill EXP updates.
 	SkillPlannerInvalidateAura()
+	// SkillPlannerRequestRecovery rebuilds the session after a dangerous
+	// allocation failure instead of parking a partially reset bot forever.
+	SkillPlannerRequestRecovery(reason string)
 }
 
 // skillBookStage là bước nhỏ trong trạng thái BOOK_ENSURE.
@@ -171,14 +176,19 @@ type SkillPlanner struct {
 
 	// Bộ đếm đánh giá kích hoạt ở IDLE.
 	changeKey            string
+	resolvedKey          string
 	lastEvalAt           time.Time
-	failedLevel          byte // FAILED_SAFE cứng ở cấp này — không thử lại tới khi đổi cấp
 	nextEvalAt           time.Time
 	bookLevel            byte // cấp cuối đã chạy BOOK_ENSURE thành công
 	bookFailedLevel      byte
 	formationLevel       byte // cấp cuối đã chạy FORMATION_ENSURE thành công
 	formationFailedLevel byte
 	failureCode          string // code FAILED_SAFE gần nhất để log định kỳ
+	lastGuardReason      string
+	lastGuardAt          time.Time
+	guardSince           time.Time
+	guardRecoverySent    bool
+	recoveryRequested    bool
 
 	// Ảnh chụp của lần chạy đang dở.
 	sessionGen      uint64 // generation phiên (Bot truyền vào mỗi Tick)
@@ -415,15 +425,24 @@ func (p *SkillPlanner) holdStill() bool {
 func (p *SkillPlanner) tickIDLE(now time.Time) {
 	state := p.character.State()
 	if !state.HasCurPlayer || state.Faction == 0 || state.Route == 0 || !state.HasLevel {
+		p.guardSummary(now, "identity_incomplete",
+			"has_player", state.HasCurPlayer, "faction", state.Faction,
+			"route", state.Route, "level_known", state.HasLevel)
 		return
 	}
 	if state.HasLife && state.CurrentLife == 0 {
+		p.guardSummary(now, "character_dead", "level", state.Level)
 		return // chết thì đợi hồi sinh rồi mới tính
 	}
 	// Ngoài khu an toàn (PK bật) không kích hoạt tẩy tủy / mật tịch / trận pháp:
 	// bot phải ưu tiên giao tranh, các chức năng phi chiến đấu đợi về thành.
 	if p.quiesce != nil {
 		if safe, known := p.quiesce.SkillPlannerSafeZone(); !known || !safe {
+			reason := "safe_zone_required"
+			if !known {
+				reason = "safe_zone_unknown"
+			}
+			p.guardSummary(now, reason, "safe", safe, "known", known)
 			return
 		}
 	}
@@ -443,12 +462,15 @@ func (p *SkillPlanner) tickIDLE(now time.Time) {
 		return
 	}
 	if !p.config.CombatAllocate {
+		p.guardSummary(now, "allocation_disabled")
 		return
 	}
 	if p.nextEvalAt.After(now) {
+		p.guardSummary(now, "retry_backoff", "retry_in_ms", p.nextEvalAt.Sub(now).Milliseconds())
 		return
 	}
 	if state.Level < 10 {
+		p.guardSummary(now, "level_below_minimum", "level", state.Level)
 		return // quá thấp — tẩy tủy chưa có ý nghĩa
 	}
 	quest110 := p.quest110Done()
@@ -456,25 +478,43 @@ func (p *SkillPlanner) tickIDLE(now time.Time) {
 	ready := snapshot.Known && snapshot.PointsKnown
 	key := fmt.Sprintf("l=%d|q=%t|r=%d|%t", state.Level, quest110, snapshot.ContentRevision, ready)
 	if key == p.changeKey && now.Sub(p.lastEvalAt) < skillPlannerSafeBackoff {
+		if !ready {
+			p.guardSummary(now, "skill_snapshot_incomplete", "skills_known", snapshot.Known,
+				"points_known", snapshot.PointsKnown, "skill_count", len(snapshot.Skills),
+				"generation", snapshot.Generation)
+			p.recoverGuardTimeout(now, "ALLOC_INITIAL_SNAPSHOT_TIMEOUT")
+			return
+		}
+		p.guardSummary(now, "evaluation_unchanged", "level", state.Level,
+			"skills_known", snapshot.Known, "points_known", snapshot.PointsKnown,
+			"content_revision", snapshot.ContentRevision)
 		return
 	}
 	p.changeKey = key
 	p.lastEvalAt = now
 	if !ready {
+		p.guardSummary(now, "skill_snapshot_incomplete", "skills_known", snapshot.Known,
+			"points_known", snapshot.PointsKnown, "skill_count", len(snapshot.Skills),
+			"generation", snapshot.Generation)
+		p.recoverGuardTimeout(now, "ALLOC_INITIAL_SNAPSHOT_TIMEOUT")
 		return
-	}
-	if state.Level == p.failedLevel {
-		return // đã FAILED_SAFE cứng ở cấp này — chờ đổi cấp/quest
 	}
 	data := gsfightplan.Canonical()
 	plan := SolveSkillPlan(data, state.Faction, state.Route, state.Level, quest110,
 		skillLevels(snapshot), snapshot.RemainingPoints)
 	if plan.Blocked == SkillPlanBlockedRouteUnsupported {
+		p.guardSummary(now, "route_unsupported", "route_key", plan.RouteKey,
+			"level", state.Level)
 		return // nhánh chưa có chính sách — không cộng điểm, không giao tranh
 	}
 	if len(plan.Steps) == 0 && !overAllocated(plan, snapshot) {
+		p.resolvedKey = key
+		p.guardSummary(now, "allocation_satisfied", "route_key", plan.RouteKey,
+			"level", state.Level, "remaining_points", snapshot.RemainingPoints,
+			"plan_hash", plan.PlanHash)
 		return // bảng đã khớp — không cần làm gì
 	}
+	p.clearGuard()
 	// Queue before quiescing/resetting. While another bot owns the process-wide
 	// lane this bot keeps its old allocation and remains available to combat.
 	p.queueRun(now, "plan_mismatch", state, snapshot)
@@ -482,6 +522,7 @@ func (p *SkillPlanner) tickIDLE(now time.Time) {
 
 func (p *SkillPlanner) latchStandaloneIdentity(state gschar.State) {
 	p.generation = p.sessionGen
+	p.resolvedKey = ""
 	p.faction = state.Faction
 	p.route = state.Route
 	p.level = state.Level
@@ -516,6 +557,9 @@ func (p *SkillPlanner) queueRun(now time.Time, reason string, state gschar.State
 	p.level = state.Level
 	p.quest110 = p.quest110Done()
 	p.stateReason = reason
+	// The previous digest is no longer authoritative once a new allocation is
+	// queued. Keep MandatoryPending true until the post-run snapshot is checked.
+	p.resolvedKey = ""
 	p.allocationSpent = skillAllocationSpent(state.Level, snapshot.RemainingPoints)
 	p.allocationQueuedAt = now
 	p.allocationToken, p.allocationHeld = p.allocationAdmission.Enqueue(
@@ -562,6 +606,7 @@ func (p *SkillPlanner) beginRun(now time.Time, reason string, state gschar.State
 	p.resetGeneration = p.nextResetGeneration(now, state.Level)
 	p.quest110 = p.quest110Done()
 	p.dangerous = false
+	p.failureCode = ""
 	p.resetRequestID = ""
 	p.resetAttempts = 0
 	p.pointResends = 0
@@ -900,6 +945,11 @@ func (p *SkillPlanner) tickSendPoint(now time.Time, snapshot gsskill.Snapshot) {
 	p.log.Event("SKILL_ALLOC_POINT_SENT", "step", p.planStep, "skill", step.SkillID,
 		"slot", step.Slot, "from", step.FromLevel, "to", step.ToLevel,
 		"points_before", p.pointsBefore, "outbound", true)
+	if p.planStep == 0 || (p.planStep+1)%10 == 0 || p.planStep+1 == len(p.plan.Steps) {
+		p.log.Event("SKILL_ALLOC_PROGRESS_SUMMARY", "step", p.planStep+1,
+			"steps", len(p.plan.Steps), "skill", step.SkillID,
+			"remaining_points", p.pointsBefore, "outbound", true)
+	}
 }
 
 // tickWaitPointState chờ 217 chứng minh step xong: cấp tăng đúng from→to
@@ -908,6 +958,10 @@ func (p *SkillPlanner) tickSendPoint(now time.Time, snapshot gsskill.Snapshot) {
 func (p *SkillPlanner) tickWaitPointState(now time.Time, snapshot gsskill.Snapshot) {
 	step := p.plan.Steps[p.planStep]
 	if !snapshot.Known {
+		if now.After(p.stepDeadline) {
+			p.failSafe(now, "ALLOC_POINT_SNAPSHOT_TIMEOUT",
+				fmt.Sprintf("skill=%d snapshot_unknown", step.SkillID), true)
+		}
 		return // đang giữa đợt đồng bộ 217 — chờ
 	}
 	currentLevel, levelKnown := skillLevel(snapshot, step.SkillID)
@@ -994,6 +1048,9 @@ func (p *SkillPlanner) tickReapplyAura(now time.Time, _ gsskill.Snapshot) {
 // (spec 03 §3.8). Khớp → RESUME; lệch → FAILED_SAFE, giữ combat tắt.
 func (p *SkillPlanner) tickVerifyDigest(now time.Time, snapshot gsskill.Snapshot) {
 	if !snapshot.Known {
+		if now.Sub(p.stateEnteredAt) > skillPlannerSnapshotTimeout {
+			p.failSafe(now, "ALLOC_VERIFY_SNAPSHOT_TIMEOUT", "skills_snapshot_unknown", true)
+		}
 		return
 	}
 	for _, skillID := range routeSkillIDs(nil, fmt.Sprintf("%d:%d", p.faction, p.route)) {
@@ -1023,7 +1080,6 @@ func (p *SkillPlanner) tickResume(now time.Time) {
 	p.releaseAllocationAdmission(now)
 	p.dangerous = false
 	p.resetRequestID = ""
-	p.failedLevel = 0
 	p.nextEvalAt = time.Time{}
 	p.changeKey = ""
 	p.quest110 = p.quest110Done()
@@ -1045,8 +1101,13 @@ func (p *SkillPlanner) tickResume(now time.Time) {
 func (p *SkillPlanner) finishCycle(now time.Time) {
 	p.log.Event("SKILL_ALLOC_DONE", "faction", p.faction, "route", p.route, "level", p.level,
 		"outbound", false)
+	p.log.Event("SKILL_ALLOC_RESULT", "status", "completed", "faction", p.faction,
+		"route", p.route, "level", p.level, "plan_hash", p.plan.PlanHash,
+		"steps", len(p.plan.Steps), "outbound", false)
 	p.dangerous = false
+	p.failureCode = ""
 	p.resetRequestID = ""
+	p.resolvedKey = ""
 	p.releaseAllocationAdmission(now)
 	p.setState(now, SkillPlannerIDLE)
 }
@@ -1433,25 +1494,41 @@ func (p *SkillPlanner) finishFormation(now time.Time, done bool, reason string) 
 func (p *SkillPlanner) failSafe(now time.Time, code, detail string, dangerous bool) {
 	p.dangerous = p.dangerous || dangerous
 	p.failureCode = code
+	p.recoveryRequested = false
 	p.log.Error("SKILL_ALLOC_FAILED_SAFE", "code", code, "detail", detail,
 		"state", p.state, "dangerous", p.dangerous, "outbound", false)
+	p.log.Event("SKILL_ALLOC_RESULT", "status", "failed_safe", "code", code,
+		"detail", detail, "state", p.state, "dangerous", p.dangerous,
+		"outbound", false)
 	p.releaseAllocationAdmission(now)
 	p.setState(now, SkillPlannerFailedSafe)
 }
 
 func (p *SkillPlanner) tickFailedSafe(now time.Time) {
 	if p.dangerous {
-		// Đã tẩy mà chưa phân bổ xong: đứng yên, ghi log định kỳ. Không có
-		// đường lùi tự động — vận hành xem log SKILL_ALLOC_FAILED_SAFE.
+		// Keep the bot still after a reset/partial allocation, then rebuild the
+		// session from authoritative state instead of parking forever.
+		if !p.recoveryRequested && now.Sub(p.stateEnteredAt) >= skillPlannerRecoveryDelay {
+			p.recoveryRequested = true
+			p.log.Event("SKILL_ALLOC_RECOVERY_RESULT", "status", "requested",
+				"code", p.failureCode, "plan_step", p.planStep,
+				"state_age_seconds", int(now.Sub(p.stateEnteredAt).Seconds()),
+				"outbound", false)
+			if p.quiesce != nil {
+				p.quiesce.SkillPlannerRequestRecovery(p.failureCode)
+			}
+		}
 		if now.Sub(p.lastFormationLog) > time.Minute {
 			p.lastFormationLog = now
-			p.log.Event("SKILL_ALLOC_STILL_SAFE", "code", p.failureCode, "outbound", false)
+			p.log.Event("SKILL_ALLOC_GUARD_SUMMARY", "reason", "dangerous_failed_safe",
+				"code", p.failureCode, "recovery_requested", p.recoveryRequested,
+				"outbound", false)
 		}
 		return
 	}
 	// Chưa tẩy: về IDLE, chờ backoff rồi đánh giá lại. Không quậy bridge.
-	p.failedLevel = p.level
 	p.nextEvalAt = now.Add(skillPlannerSafeBackoff)
+	p.recoveryRequested = false
 	p.setState(now, SkillPlannerIDLE)
 }
 
@@ -1461,6 +1538,8 @@ func (p *SkillPlanner) abortRun(now time.Time, reason string) {
 	p.releaseAllocationAdmission(now)
 	p.log.Event("SKILL_ALLOC_ABORTED", "reason", reason, "state", p.state, "outbound", false)
 	p.resetRequestID = ""
+	p.resolvedKey = ""
+	p.recoveryRequested = false
 	p.setState(now, SkillPlannerIDLE)
 }
 
@@ -1475,13 +1554,124 @@ func (p *SkillPlanner) Close(now time.Time) {
 	p.releaseAllocationAdmission(now)
 }
 
+// MandatoryPending reports whether a safe, fully identified character still
+// needs its first allocation decision. The caller uses this to keep a new item
+// workflow from winning the lane before the skill snapshot arrives.
+func (p *SkillPlanner) MandatoryPending(now time.Time) bool {
+	if p == nil || !p.config.CombatAllocate || p.character == nil || p.skills == nil {
+		return false
+	}
+	if p.state == SkillPlannerWaitAdmission {
+		return true
+	}
+	if p.state != SkillPlannerIDLE {
+		return false
+	}
+	if p.nextEvalAt.After(now) {
+		return true
+	}
+	state := p.character.State()
+	if !state.HasCurPlayer || !state.HasLevel || state.Faction == 0 || state.Route == 0 ||
+		state.Level < 10 || state.HasLife && state.CurrentLife == 0 {
+		return false
+	}
+	if p.quiesce != nil {
+		safe, known := p.quiesce.SkillPlannerSafeZone()
+		if !known || !safe {
+			return false
+		}
+	}
+	snapshot := p.skills.Snapshot()
+	if !snapshot.Known || !snapshot.PointsKnown {
+		return true
+	}
+	key := fmt.Sprintf("l=%d|q=%t|r=%d|%t", state.Level, p.quest110Done(),
+		snapshot.ContentRevision, true)
+	return key != p.resolvedKey
+}
+
+func (p *SkillPlanner) Diagnostics(now time.Time) (state, reason string, ageSeconds int64, failure string) {
+	if p == nil {
+		return "", "planner_unavailable", 0, ""
+	}
+	state = string(p.state)
+	reason = p.stateReason
+	if p.state == SkillPlannerIDLE && p.lastGuardReason != "" {
+		reason = p.lastGuardReason
+	}
+	if p.state == SkillPlannerFailedSafe && p.failureCode != "" {
+		reason = p.failureCode
+	}
+	if !p.stateEnteredAt.IsZero() && now.After(p.stateEnteredAt) {
+		ageSeconds = int64(now.Sub(p.stateEnteredAt).Seconds())
+	}
+	return state, reason, ageSeconds, p.failureCode
+}
+
 // ---------------------------------------------------------------------------
 // Tiện ích
 // ---------------------------------------------------------------------------
 
 func (p *SkillPlanner) setState(now time.Time, state SkillPlannerState) {
+	previous := p.state
+	elapsed := int64(0)
+	if !p.stateEnteredAt.IsZero() && now.After(p.stateEnteredAt) {
+		elapsed = now.Sub(p.stateEnteredAt).Milliseconds()
+	}
 	p.state = state
 	p.stateEnteredAt = now
+	if state != SkillPlannerIDLE {
+		p.clearGuard()
+	}
+	highFrequencyPointTransition := previous == SkillPlannerSendPoint && state == SkillPlannerWaitPointState ||
+		previous == SkillPlannerWaitPointState && state == SkillPlannerSendPoint
+	if previous != state && !highFrequencyPointTransition && p.log != nil {
+		p.log.Event("SKILL_ALLOC_STATE_CHANGE", "from", previous, "to", state,
+			"elapsed_ms", elapsed, "reason", p.stateReason, "dangerous", p.dangerous,
+			"failure", p.failureCode, "outbound", false)
+	}
+}
+
+func (p *SkillPlanner) guardSummary(now time.Time, reason string, fields ...any) {
+	if p == nil || p.log == nil || reason == "" {
+		return
+	}
+	changed := reason != p.lastGuardReason
+	if changed {
+		p.guardSince = now
+		p.guardRecoverySent = false
+	}
+	p.lastGuardReason = reason
+	if !changed && !p.lastGuardAt.IsZero() && now.Sub(p.lastGuardAt) < skillPlannerGuardLogInterval {
+		return
+	}
+	p.lastGuardAt = now
+	values := []any{"reason", reason, "state", p.state, "outbound", false}
+	values = append(values, fields...)
+	p.log.Event("SKILL_ALLOC_GUARD_SUMMARY", values...)
+}
+
+func (p *SkillPlanner) recoverGuardTimeout(now time.Time, code string) {
+	if p == nil || p.guardRecoverySent || p.guardSince.IsZero() ||
+		now.Sub(p.guardSince) < skillPlannerSnapshotTimeout {
+		return
+	}
+	p.guardRecoverySent = true
+	p.nextEvalAt = now.Add(skillPlannerSafeBackoff)
+	p.log.Event("SKILL_ALLOC_RECOVERY_RESULT", "status", "deferred", "code", code,
+		"reason", p.lastGuardReason, "state_age_seconds",
+		int(now.Sub(p.guardSince).Seconds()), "retry_after_seconds",
+		int(skillPlannerSafeBackoff.Seconds()), "outbound", false)
+}
+
+func (p *SkillPlanner) clearGuard() {
+	if p == nil {
+		return
+	}
+	p.lastGuardReason = ""
+	p.lastGuardAt = time.Time{}
+	p.guardSince = time.Time{}
+	p.guardRecoverySent = false
 }
 
 func (p *SkillPlanner) releaseAllocationAdmission(now time.Time) {

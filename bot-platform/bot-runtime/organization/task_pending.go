@@ -22,30 +22,41 @@ func (c *Coordinator) RoleTaskPending(role string, now time.Time) (bool, string)
 	if state == nil || !state.online {
 		return false, ""
 	}
-	c.finalizeReleasedRitualParties()
+	c.finalizeReleasedRitualParties(now)
 	if state.pendingKinInvite != nil || state.pendingTongInvite != nil ||
 		state.pendingLeaveTeam || state.pendingTeamDismissID != 0 {
 		return true, "pending_reply"
 	}
-	if pending, reason := c.kinTaskPending(state, now); pending {
+	if pending, reason := c.tongTaskPending(state, now); pending {
 		return true, reason
 	}
-	if pending, reason := c.tongTaskPending(state, now); pending {
+	if pending, reason := c.kinTaskPending(state, now); pending {
 		return true, reason
 	}
 	// Non-leaders do not own a Kin/Tong FSM, but must still release the
 	// temporary founding party before normal team automation resumes.
 	if kin := c.activeKinIntentFor(role); kin != nil {
-		leader := c.roleSnapshot(kin.spec.LeaderName)
-		if kin.state == kinBlocked || leader != nil && leader.snapshot.Kin.KinID != 0 {
+		switch kin.state {
+		case kinTravel:
+			return true, "kin_travel"
+		case kinReturnBuildParty, kinReturnTravel:
+			return true, "kin_relocation_ritual"
+		case kinReturnRelease:
 			if state.snapshot.TeamID != 0 {
 				return true, "kin_release"
 			}
-		} else {
+		case kinBlocked:
+			if state.snapshot.TeamID != 0 {
+				return true, "kin_release"
+			}
+		default:
 			return true, "kin_founding_ritual"
 		}
 	}
 	if tong := c.activeTongIntentFor(role); tong != nil {
+		if tong.state == tongTravel {
+			return true, "tong_travel"
+		}
 		leader := c.roleSnapshot(tong.party[0])
 		if tong.state == tongBlocked || leader != nil && leader.snapshot.Kin.TongID != 0 {
 			if state.snapshot.TeamID != 0 {
@@ -59,13 +70,10 @@ func (c *Coordinator) RoleTaskPending(role string, now time.Time) (bool, string)
 		return true, reason
 	}
 	roleKey := friendshipKey(role)
-	if team := c.configuredTeamFor(state); team != nil &&
-		c.friendshipTaskPending(team.spec.MemberNames, team.friendDone, roleKey, state, now) {
-		return true, "team_friendship"
-	}
-	if kin := c.kins[strings.ToLower(state.info.KinName)]; kin != nil &&
-		c.friendshipTaskPending(kin.spec.MemberNames, kin.friendDone, roleKey, state, now) {
-		return true, "kin_friendship"
+	for _, scope := range c.friendshipScopes(state) {
+		if c.friendshipTaskPending(scope.targets, scope.done, roleKey, state, now) {
+			return true, scope.kind + "_friendship"
+		}
 	}
 	return false, ""
 }
@@ -100,6 +108,10 @@ func (c *Coordinator) configuredTeamTaskPending(state *roleState, now time.Time)
 	if team == nil {
 		return false, ""
 	}
+	c.ensureConfiguredTeamRelocation(team, state, now)
+	if c.configuredTeamAwaitingTong(team) {
+		return false, ""
+	}
 	if team.dismissing {
 		return state.snapshot.TeamID != 0, "team_dismissing"
 	}
@@ -114,6 +126,12 @@ func (c *Coordinator) configuredTeamTaskPending(state *roleState, now time.Time)
 	if leader == nil || !leader.online || leader.snapshot.PlayerID == 0 {
 		return false, ""
 	}
+	if team.relocateBeforeCreate {
+		if strings.EqualFold(state.info.RoleName, team.spec.LeaderName) {
+			return true, "team_relocate"
+		}
+		return false, ""
+	}
 	if !strings.EqualFold(state.info.RoleName, team.spec.LeaderName) {
 		if c.shouldDismissOrphanedConfiguredTeam(team, state, leader) {
 			return true, "team_orphaned_dismiss"
@@ -121,24 +139,17 @@ func (c *Coordinator) configuredTeamTaskPending(state *roleState, now time.Time)
 		if state.snapshot.TeamID != 0 {
 			return false, ""
 		}
-		if leader.snapshot.TeamID == 0 {
-			if c.allOnlineTeamMembersFree(team) {
-				return true, "team_wait_invite"
-			}
-			return false, ""
-		}
-		if leader.snapshot.TeamLeaderID != 0 &&
-			leader.snapshot.TeamLeaderID != leader.snapshot.PlayerID {
-			return false, ""
-		}
-		if rosterHasOutsider(leader.snapshot.TeamMembers, team.spec.MemberNames) {
-			return false, ""
-		}
-		return true, "team_wait_invite"
+		// Waiting for the configured leader is passive. A real incoming invite is
+		// handled independently by Team.ActionReady, so this member must not keep
+		// acquiring action/movement leases while there is nothing it can send.
+		return false, ""
 	}
 
 	if state.snapshot.TeamID == 0 {
 		if !c.allOnlineTeamMembersFree(team) {
+			return false, ""
+		}
+		if !team.lastCreate.IsZero() && now.Sub(team.lastCreate) < c.config.InviteInterval {
 			return false, ""
 		}
 		return true, "team_create"
@@ -155,6 +166,10 @@ func (c *Coordinator) configuredTeamTaskPending(state *roleState, now time.Time)
 		}
 		member := c.roleSnapshot(name)
 		if member != nil && member.online && member.snapshot.TeamID == 0 {
+			key := strings.ToLower(name)
+			if last := team.invited[key]; !last.IsZero() && now.Sub(last) < c.config.InviteInterval {
+				continue
+			}
 			return true, "team_invite:" + name
 		}
 	}
@@ -171,6 +186,9 @@ func (c *Coordinator) kinTaskPending(state *roleState, now time.Time) (bool, str
 	if snapshot.Kin.KinID != 0 {
 		if kin.state == kinDone {
 			return false, ""
+		}
+		if kin.state >= kinReturnBuildParty && kin.state <= kinReturnRelease {
+			return true, "kin_" + kin.state.String()
 		}
 		if len(kin.party) != 0 && !c.ritualPartyReleased(kin.party) {
 			return true, "kin_release"
@@ -195,12 +213,16 @@ func (c *Coordinator) kinTaskPending(state *roleState, now time.Time) (bool, str
 		if snapshot.Level < c.config.KinCreateMinLevel {
 			return false, ""
 		}
+		if kin.state == kinWaitParty && !c.kinRitualSlotAvailable(kin) {
+			return false, ""
+		}
 		party, ok := c.selectKinParty(kin, state)
 		if !ok || snapshot.TeamID != 0 && !foundingTeamAdoptable(snapshot, party) {
 			return false, ""
 		}
 		return true, "kin_" + kin.state.String()
-	case kinBuildParty, kinTravel, kinEnsureCash, kinCreate, kinWaitSync, kinCreateReconcile:
+	case kinBuildParty, kinTravel, kinEnsureCash, kinCreate, kinWaitSync, kinCreateReconcile,
+		kinReturnBuildParty, kinReturnTravel, kinReturnRelease:
 		return true, "kin_" + kin.state.String()
 	default:
 		return false, ""
@@ -277,6 +299,10 @@ func (c *Coordinator) tongTaskPending(state *roleState, now time.Time) (bool, st
 		return false, ""
 	}
 	if state.snapshot.Kin.KinID == 0 || state.snapshot.Kin.Figure != gskin.FigureCaptain {
+		return false, ""
+	}
+	if ownKin := c.kinForLeader(state.info.RoleName); ownKin != nil &&
+		(!ownKin.relocationDone || len(ownKin.party) != 0 || c.activeKinIntentFor(state.info.RoleName) != nil) {
 		return false, ""
 	}
 	if state.snapshot.Kin.TongID != 0 {
@@ -384,15 +410,12 @@ func allConfiguredKinsJoined(tong *tongRuntime, kins *gstong.AllKinInfo) bool {
 	return true
 }
 
-func (c *Coordinator) friendshipTaskPending(members []string, done map[string]bool, roleKey string,
+func (c *Coordinator) friendshipTaskPending(targets []string, done map[string]bool, roleKey string,
 	state *roleState, now time.Time) bool {
 	if done[roleKey] || !c.friendshipReady(state, now) {
 		return false
 	}
-	for _, name := range members {
-		if friendshipKey(name) == roleKey {
-			continue
-		}
+	for _, name := range targets {
 		peer := c.roleSnapshot(name)
 		if !c.friendshipReady(peer, now) {
 			continue

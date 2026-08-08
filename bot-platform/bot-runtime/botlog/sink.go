@@ -1,6 +1,7 @@
 package botlog
 
 import (
+	"bufio"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,13 +37,22 @@ var allGroups = []logGroup{
 }
 
 type logConfig struct {
-	directory     string
-	maxFileBytes  int64
-	maxTotalBytes int64
-	levels        map[logGroup]logLevel
-	sampleSize    int
-	sampleStates  map[string]struct{}
+	directory       string
+	maxFileBytes    int64
+	maxTotalBytes   int64
+	levels          map[logGroup]logLevel
+	taskTransitions taskTransitionMode
+	sampleSize      int
+	sampleStates    map[string]struct{}
 }
+
+type taskTransitionMode uint8
+
+const (
+	taskTransitionsOff taskTransitionMode = iota
+	taskTransitionsMinimal
+	taskTransitionsDetail
+)
 
 func (config logConfig) level(group logGroup) logLevel {
 	if level, exists := config.levels[group]; exists {
@@ -88,6 +98,7 @@ func activeSink() *rotatingSink {
 			return
 		}
 		sink = created
+		go sink.flushLoop()
 	})
 	return sink
 }
@@ -119,13 +130,23 @@ func configFromEnvironment() logConfig {
 
 	levels := make(map[logGroup]logLevel, len(allGroups))
 	for _, group := range allGroups {
-		levels[group] = envLogLevel("BOT_LOG_"+strings.ToUpper(string(group)), levelDetail)
+		levels[group] = envLogLevel("BOT_LOG_"+strings.ToUpper(string(group)), defaultLogLevel(group))
 	}
 	return logConfig{
 		directory: directory, maxFileBytes: maxFileBytes,
 		maxTotalBytes: maxTotalBytes, levels: levels,
-		sampleSize:   envInteger("BOT_LOG_SAMPLE_SIZE", 2, 0, 32),
-		sampleStates: envStringSet("BOT_LOG_SAMPLE_STATES", "TASK:RUNNING,TASK:FAILED_SAFE"),
+		taskTransitions: envTaskTransitionMode("BOT_LOG_TASK_TRANSITIONS", taskTransitionsMinimal),
+		sampleSize:      envInteger("BOT_LOG_SAMPLE_SIZE", 2, 0, 32),
+		sampleStates:    envStringSet("BOT_LOG_SAMPLE_STATES", "TASK:RUNNING,TASK:FAILED_SAFE"),
+	}
+}
+
+func defaultLogLevel(group logGroup) logLevel {
+	switch group {
+	case groupTask, groupCombat:
+		return levelSummary
+	default:
+		return levelOff
 	}
 }
 
@@ -181,6 +202,24 @@ func envLogLevel(name string, fallback logLevel) logLevel {
 	}
 }
 
+func envTaskTransitionMode(name string, fallback taskTransitionMode) taskTransitionMode {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "off", "0", "false":
+		return taskTransitionsOff
+	case "minimal", "summary", "1":
+		return taskTransitionsMinimal
+	case "detail", "debug", "2", "true":
+		return taskTransitionsDetail
+	default:
+		return fallback
+	}
+}
+
+const (
+	logBufferBytes   = 64 * 1024
+	logFlushInterval = time.Second
+)
+
 type rotatingSink struct {
 	mu sync.Mutex
 
@@ -190,8 +229,10 @@ type rotatingSink struct {
 	maxTotalBytes int64
 
 	file       *os.File
+	writer     *bufio.Writer
 	size       int64
 	day        string
+	lastFlush  time.Time
 	rotationID uint64
 }
 
@@ -237,12 +278,17 @@ func (sink *rotatingSink) write(now time.Time, line string) error {
 			return err
 		}
 	}
-	written, err := sink.file.WriteString(line)
+	written, err := sink.writer.WriteString(line)
 	sink.size += int64(written)
 	if err != nil {
-		_ = sink.file.Close()
-		sink.file = nil
+		sink.closeCurrentLocked()
 		return fmt.Errorf("write log file: %w", err)
+	}
+	if now.Sub(sink.lastFlush) >= logFlushInterval || sink.writer.Buffered() >= logBufferBytes/2 {
+		if err := sink.flushLocked(now); err != nil {
+			sink.closeCurrentLocked()
+			return err
+		}
 	}
 	return nil
 }
@@ -256,10 +302,25 @@ func (sink *rotatingSink) sync() error {
 	if sink.file == nil {
 		return nil
 	}
+	if err := sink.flushLocked(time.Now()); err != nil {
+		return err
+	}
 	if err := sink.file.Sync(); err != nil {
 		return fmt.Errorf("sync log file: %w", err)
 	}
 	return nil
+}
+
+func (sink *rotatingSink) flush() error {
+	if sink == nil {
+		return nil
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if sink.file == nil {
+		return nil
+	}
+	return sink.flushLocked(time.Now())
 }
 
 func (sink *rotatingSink) openCurrentLocked(now time.Time) error {
@@ -273,13 +334,18 @@ func (sink *rotatingSink) openCurrentLocked(now time.Time) error {
 		return fmt.Errorf("stat log file: %w", err)
 	}
 	sink.file = file
+	sink.writer = bufio.NewWriterSize(file, logBufferBytes)
 	sink.size = info.Size()
 	sink.day = localDay(now)
+	sink.lastFlush = now
 	return nil
 }
 
 func (sink *rotatingSink) rotateLocked(now time.Time) error {
 	if sink.file != nil {
+		if err := sink.flushLocked(now); err != nil {
+			return err
+		}
 		if err := sink.file.Sync(); err != nil {
 			return fmt.Errorf("sync before rotation: %w", err)
 		}
@@ -287,6 +353,7 @@ func (sink *rotatingSink) rotateLocked(now time.Time) error {
 			return fmt.Errorf("close before rotation: %w", err)
 		}
 		sink.file = nil
+		sink.writer = nil
 	}
 	if err := sink.rotateExistingLocked(now); err != nil {
 		return err
@@ -295,6 +362,44 @@ func (sink *rotatingSink) rotateLocked(now time.Time) error {
 		return err
 	}
 	return sink.enforceTotalCapLocked()
+}
+
+func (sink *rotatingSink) flushLocked(now time.Time) error {
+	if sink == nil || sink.writer == nil || sink.writer.Buffered() == 0 {
+		return nil
+	}
+	if err := sink.writer.Flush(); err != nil {
+		return fmt.Errorf("flush log file: %w", err)
+	}
+	sink.lastFlush = now
+	return nil
+}
+
+func (sink *rotatingSink) flushLoop() {
+	ticker := time.NewTicker(logFlushInterval)
+	defer ticker.Stop()
+	for now := range ticker.C {
+		sink.mu.Lock()
+		err := sink.flushLocked(now)
+		if err != nil {
+			sink.closeCurrentLocked()
+		}
+		sink.mu.Unlock()
+		if err != nil {
+			reportSinkError(err)
+		}
+	}
+}
+
+func (sink *rotatingSink) closeCurrentLocked() {
+	if sink == nil {
+		return
+	}
+	if sink.file != nil {
+		_ = sink.file.Close()
+	}
+	sink.file = nil
+	sink.writer = nil
 }
 
 func (sink *rotatingSink) rotateExistingLocked(now time.Time) error {

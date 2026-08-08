@@ -60,6 +60,9 @@ type Organizer struct {
 	pendingMemoOK     bool
 	pendingMemoReason string
 	pendingMemoValid  bool
+	loginReadyAt      time.Time
+	membershipProbeAt time.Time
+	membershipRetryAt time.Time
 
 	// Keep organization packets in the session as well as the shared
 	// coordinator. snapshot() is rebuilt every Tick, so omitting these fields
@@ -170,11 +173,49 @@ func (o *Organizer) MembershipKnown() bool {
 	return !o.Active() || o.hasKinState
 }
 
-func (o *Organizer) MarkLoginReady() {
+func (o *Organizer) MarkLoginReady(now time.Time) {
 	if o != nil {
 		o.friendsKnown = true
+		o.loginReadyAt = now
 		o.invalidateTaskPendingMemo()
 	}
+}
+
+// SettleMembership bootstraps the authoritative no-Kin state that the server
+// does not send for characters without a Kin. A full roster probe protects
+// reconnecting members whose KINSTATE is merely late; after the bounded login
+// window, silence means this session can safely start organization work.
+func (o *Organizer) SettleMembership(now time.Time) {
+	if !o.Active() || o.hasKinState || o.loginReadyAt.IsZero() {
+		return
+	}
+	o.refreshMembershipFromViews()
+	if o.hasKinState {
+		return
+	}
+	if o.membershipProbeAt.IsZero() && !now.Before(o.membershipRetryAt) {
+		if err := o.send.Send(gskin.BuildRefreshFull()); err != nil {
+			o.membershipRetryAt = now.Add(taskPollInterval)
+			if !SendThrottled(err) {
+				o.log.Error("ORG_MEMBERSHIP_PROBE_FAIL", "error", err)
+			}
+		} else {
+			o.membershipProbeAt = now
+			o.log.Event("ORG_MEMBERSHIP_PROBE_SENT")
+		}
+	}
+	if now.Before(o.loginReadyAt.Add(loginSnapshotHardDeadline)) {
+		return
+	}
+
+	o.kinState = gskin.State{}
+	o.hasKinState = true
+	o.stateRevision++
+	o.coordinator.ObserveKinState(o.role, o.generation, o.kinState)
+	o.invalidateTaskPendingMemo()
+	o.log.Event("ORG_MEMBERSHIP_ASSUMED_NONE",
+		"waited_ms", now.Sub(o.loginReadyAt).Milliseconds(),
+		"probe_sent", !o.membershipProbeAt.IsZero())
 }
 
 func (o *Organizer) FriendSnapshot() ([]gsfriend.State, bool) {
@@ -210,10 +251,12 @@ func (o *Organizer) TaskPending(now time.Time) (bool, string) {
 		return o.cacheTaskPending(now, true, "friend_reply")
 	}
 	pending, reason := o.coordinator.RoleTaskPending(o.role, now)
-	if pending {
+	if pending && o.RitualActive() {
 		o.syncRitualTeamPurpose()
 	} else {
-		o.holding = false
+		if !pending {
+			o.holding = false
+		}
 		if o.team != nil &&
 			(o.team.purpose == TeamPurposeCreateClan || o.team.purpose == TeamPurposeCreateGuild) {
 			o.team.SetPurpose(TeamPurposeNone)
@@ -729,10 +772,14 @@ func (o *Organizer) TickForTask(taskID TaskID, now time.Time) bool {
 
 	switch {
 	case plan.Travel:
+		targetMapID := plan.TravelMapID
+		if targetMapID == 0 {
+			targetMapID = o.config.OrganizationMapID
+		}
 		if o.mover.Busy() {
 			o.mover.Tick(now)
 		} else {
-			o.traveler.Tick(now)
+			o.traveler.TickTo(now, targetMapID)
 		}
 		if err := o.traveler.TakeSendError(); err != nil {
 			o.lastStepError = err

@@ -96,6 +96,12 @@ func initOrganization(records []accounts.Account) bool {
 func organizationConfigFromEnvironment() organization.Config {
 	config := organization.DefaultConfig()
 	config.RequireTeamSnapshot = true
+	if value := envFloat("BOT_ORG_FRIEND_PACKETS_PER_SECOND", config.FriendshipPacketsPerSecond); value >= 0 && value <= 1000 {
+		config.FriendshipPacketsPerSecond = value
+	}
+	if value := envInt("BOT_ORG_FRIEND_PACKET_BURST", config.FriendshipPacketBurst); value >= 1 && value <= 1000 {
+		config.FriendshipPacketBurst = value
+	}
 	return config
 }
 
@@ -110,6 +116,8 @@ const mapDataFileName = "mapdata.db"
 // né được vật cản. Ghi log rõ ràng rồi chạy tiếp.
 func initRuntime() {
 	runtimeBehavior = behaviorConfigFromEnvironment()
+	botbehavior.ConfigureProcessSkillAllocationAdmission(
+		runtimeBehavior.SkillResetStartsPerSecond, runtimeBehavior.SkillResetStartBurst)
 	runtimeItemLimiter = botbehavior.NewOperationLimiter(
 		runtimeBehavior.ItemActionsPerSecond, runtimeBehavior.ItemActionBurst)
 	runtimePacketLimiter = botbehavior.NewPacketLimiter(
@@ -142,7 +150,7 @@ func initRuntime() {
 			"chạy tools/mapdb để sinh file; bot vẫn chạy nhưng di chuyển sẽ đi thẳng, không né vật cản")
 		return
 	}
-	library, stats, err := mapdata.OpenLibrary(path, envInt("BOT_MAP_CACHE", 8))
+	library, stats, err := mapdata.OpenLibrary(path, envInt("BOT_MAP_CACHE", 20))
 	if err != nil {
 		fmt.Fprintf(stderrTarget, "MAPDATA_OPEN_ERROR path=%q error=%q\n", path, clean(err))
 		return
@@ -352,6 +360,12 @@ func behaviorConfigFromEnvironment() botbehavior.Config {
 	config.CombatBook = envBool("BOT_COMBAT_BOOK", config.CombatBook)
 	config.CombatFormation = envBool("BOT_COMBAT_FORMATION", config.CombatFormation)
 	config.CombatViewEquip = envBool("BOT_COMBAT_VIEWEQUIP", config.CombatViewEquip)
+	if value := envFloat("BOT_SKILL_RESET_STARTS_PER_SECOND", config.SkillResetStartsPerSecond); value >= 0 && value <= 100 {
+		config.SkillResetStartsPerSecond = value
+	}
+	if value := envInt("BOT_SKILL_RESET_START_BURST", config.SkillResetStartBurst); value >= 1 && value <= 20 {
+		config.SkillResetStartBurst = value
+	}
 	if value := envInt("BOT_COMBAT_CANDIDATE_CAP", config.CombatCandidateCap); value >= 8 && value <= 64 {
 		config.CombatCandidateCap = value
 	}
@@ -376,7 +390,7 @@ func behaviorConfigFromEnvironment() botbehavior.Config {
 	if value := envInt("BOT_COMBAT_AURA_DAMAGE_QUOTA", config.AuraDamageQuota); value >= 0 && value <= 300 {
 		config.AuraDamageQuota = value
 	}
-	if value := envInt("BOT_COMBAT_MAX_CONCURRENT_ENGAGED", config.MaxConcurrentEngaged); value >= 0 && value <= 300 {
+	if value := envInt("BOT_COMBAT_MAX_CONCURRENT_ENGAGED", config.MaxConcurrentEngaged); value >= 0 && value <= 1000 {
 		config.MaxConcurrentEngaged = value
 	}
 	// BOT_*_BUDGET_PER_SECOND bật governors (spec 09 §3.4). Combat is the
@@ -418,7 +432,7 @@ func behaviorConfigFromEnvironment() botbehavior.Config {
 	if value := envInt("BOT_ITEM_ACTIONS_PER_SECOND", config.ItemActionsPerSecond); value > 0 && value <= 100 {
 		config.ItemActionsPerSecond = value
 	}
-	if value := envInt("BOT_ITEM_ACTION_BURST", config.ItemActionBurst); value > 0 && value <= 20 {
+	if value := envInt("BOT_ITEM_ACTION_BURST", config.ItemActionBurst); value > 0 && value <= 500 {
 		config.ItemActionBurst = value
 	}
 	if seconds := envInt("BOT_LOGIN_SNAPSHOT_SETTLE_SECONDS",

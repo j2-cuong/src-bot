@@ -32,6 +32,10 @@ type Config struct {
 	// SkillPointBudgetPerSecond là trần gói cộng điểm toàn tiến trình
 	// (spec 08 §7, mặc định 60 gói/giây). Nhỏ hơn 1 thì dùng mặc định.
 	SkillPointBudgetPerSecond int
+	// Reset starts are staggered independently from the 20 active allocation
+	// leases so mass login cannot mutate many skill tables in one frame.
+	SkillResetStartsPerSecond float64
+	SkillResetStartBurst      int
 	// Shadow budgets bound passive target planning and post-revive stabilization.
 	CombatCandidateCap   int
 	CombatProposalTTL    time.Duration
@@ -260,7 +264,9 @@ type Config struct {
 	ItemActionBurst      int
 }
 
-// DefaultConfig trả về cấu hình mặc định, cố tình dè dặt về tải.
+// DefaultConfig trả về cấu hình mặc định cho fleet lớn; các governor khác vẫn
+// chịu trách nhiệm giới hạn từng lane, còn limiter item chỉ san tải thao tác
+// nặng chứ không làm bot lần lượt nghỉ combat.
 func DefaultConfig() Config {
 	return Config{
 		CombatShadow:              false,
@@ -271,6 +277,8 @@ func DefaultConfig() Config {
 		CombatFormation:           false,
 		CombatViewEquip:           false,
 		SkillPointBudgetPerSecond: SkillPointBudgetPerSecondDefault,
+		SkillResetStartsPerSecond: 4,
+		SkillResetStartBurst:      2,
 		CombatCandidateCap:        64,
 		CombatProposalTTL:         2 * time.Second,
 		CombatReviveSettle:        1500 * time.Millisecond,
@@ -279,15 +287,17 @@ func DefaultConfig() Config {
 		CombatCastFloor:           time.Second,
 		CombatCanaryPartyMax:      3,
 		AuraDamageQuota:           60,
-		MaxConcurrentEngaged:      120,
-		CombatBudgetPerSecond:     450,
-		MovementBudgetPerSecond:   375,
-		DialogBudgetPerSecond:     0,
-		ItemBudgetPerSecond:       0,
-		SnapshotBudgetPerSecond:   50,
-		GovernorBurst:             5,
-		PacketsPerSecond:          0,
-		PacketBurst:               0,
+		// All bots may participate in PK. Packet governors and the per-bot
+		// in-flight cast guard smooth load without parking whole combatants.
+		MaxConcurrentEngaged:    0,
+		CombatBudgetPerSecond:   600,
+		MovementBudgetPerSecond: 375,
+		DialogBudgetPerSecond:   0,
+		ItemBudgetPerSecond:     0,
+		SnapshotBudgetPerSecond: 50,
+		GovernorBurst:           5,
+		PacketsPerSecond:        0,
+		PacketBurst:             0,
 
 		TeamReplyDelayMin: 500 * time.Millisecond,
 		TeamReplyDelayMax: 2 * time.Second,
@@ -345,8 +355,8 @@ func DefaultConfig() Config {
 
 		AdminRequestCooldown: 5 * time.Second,
 		AdminRequestWait:     30 * time.Second,
-		ItemActionsPerSecond: 5,
-		ItemActionBurst:      2,
+		ItemActionsPerSecond: 100,
+		ItemActionBurst:      100,
 		CraftCount:           1,
 		ShellCraftCount:      1,
 		ItemWorkflowInterval: 3 * time.Hour,
@@ -359,6 +369,6 @@ func DefaultConfig() Config {
 		OrganizationDriverSpots:       fallbackOrganizationDriverSpots,
 		OrganizationEnvoyX:            50368,
 		OrganizationEnvoyY:            107968,
-		OrganizationTravelStepTimeout: 12 * time.Second,
+		OrganizationTravelStepTimeout: 20 * time.Second,
 	}
 }

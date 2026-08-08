@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+	"kiemthe/bot-platform/bot-runtime/gsskill"
 )
 
 // Id các protocol package này đọc.
@@ -41,8 +42,11 @@ const (
 	// Hai gói Ex đồng bộ cả giá trị hiện tại lẫn giới hạn.
 	ProtocolSyncGatherPointEx uint8 = 198
 	ProtocolSyncMakePointEx   uint8 = 199
-	ProtocolNpcDeath          uint8 = 90
-	ProtocolPlayerRevive      uint8 = 137
+	// ProtocolPlayerLevelUp is emitted once for each level gained after the
+	// initial NPC snapshot.
+	ProtocolPlayerLevelUp uint8 = gsprotocol.S2CPlayerlevelup
+	ProtocolNpcDeath      uint8 = 90
+	ProtocolPlayerRevive  uint8 = 137
 )
 
 // State là ảnh chụp trạng thái nhân vật tại một thời điểm.
@@ -82,7 +86,8 @@ type State struct {
 	HasMakePointMax   bool
 	// SkillPoints là wRemainFightSkillPoint — số điểm kỹ năng chưa tiêu. Phải
 	// lớn hơn 0 mới chốt được hệ phái.
-	SkillPoints uint16
+	SkillPoints    uint16
+	HasSkillPoints bool
 	// Potential là wRemainPotential, chỉ để log.
 	Potential uint16
 	// Level là cấp nhân vật, lấy từ KNPC_SYNC của chính mình.
@@ -189,12 +194,50 @@ func (t *Tracker) Apply(packet gsprotocol.Packet) bool {
 		return t.applyPoint(packet.Payload, false, true)
 	case ProtocolSyncMakePointEx:
 		return t.applyPoint(packet.Payload, true, true)
+	case ProtocolPlayerLevelUp:
+		return t.applyLevelUp(packet.Payload)
+	case gsskill.ProtocolS2C:
+		return t.applySkillPoints(packet.Payload)
 	case ProtocolNpcDeath:
 		return t.applyNpcDeath(packet.Payload)
 	case ProtocolPlayerRevive:
 		return t.applyPlayerRevive(packet.Payload)
 	}
 	return false
+}
+
+// applyLevelUp mirrors the native client's Player.LevelUp -> ChangeLevel(1).
+// The packet has no body, so every notification represents exactly one gained
+// level and one newly available fight-skill point.
+func (t *Tracker) applyLevelUp(payload []byte) bool {
+	if len(payload) != 1 {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.state.HasLevel || t.state.Level == ^byte(0) {
+		return false
+	}
+	t.state.Level++
+	if t.state.SkillPoints != ^uint16(0) {
+		t.state.SkillPoints++
+	}
+	t.state.HasSkillPoints = true
+	return true
+}
+
+// applySkillPoints consumes the incremental remaining-point event emitted
+// when scripts grant levels in an already active GameServer session.
+func (t *Tracker) applySkillPoints(payload []byte) bool {
+	points, ok := gsskill.ParseSkillPoint(payload)
+	if !ok || points < 0 || points > int32(^uint16(0)) {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.state.SkillPoints = uint16(points)
+	t.state.HasSkillPoints = true
+	return true
 }
 
 // applyPoint đọc PLAYER_GTP/MKP_SNYC. Gói thường dài 5 byte chứa current;
@@ -303,6 +346,7 @@ func (t *Tracker) applyCurPlayer(payload []byte) bool {
 	t.state.NpcID = gsprotocol.U32(payload, 1)
 	t.state.Potential = gsprotocol.U16(payload, 5)
 	t.state.SkillPoints = gsprotocol.U16(payload, 7)
+	t.state.HasSkillPoints = true
 	t.state.GatherPoint = gsprotocol.U32(payload, 25)
 	t.state.MakePoint = gsprotocol.U32(payload, 29)
 	t.state.HasGatherPoint = true

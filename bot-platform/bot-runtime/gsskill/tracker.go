@@ -220,6 +220,29 @@ func (tracker *Tracker) CompleteInitialSync(observedAt time.Time) {
 	}
 }
 
+// SeedRemainingPoints imports the authoritative login value carried by
+// s2c_synccurplayer. The fight-skill stream does not emit subprotocol 6 during
+// a normal login, so without this seed PointsKnown would remain false until a
+// later level-up, reset, or add-point operation.
+func (tracker *Tracker) SeedRemainingPoints(points int32, observedAt time.Time) bool {
+	if tracker == nil || points < 0 {
+		return false
+	}
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	// Once subprotocol 6 (or an earlier login seed) has established the value,
+	// incremental fight-skill events remain the sole update source.
+	if tracker.pointsKnown {
+		return false
+	}
+	tracker.observationRevision++
+	tracker.contentRevision++
+	tracker.observedAt = observedAt
+	tracker.remainingPoints = points
+	tracker.pointsKnown = true
+	return true
+}
+
 func (tracker *Tracker) Snapshot() Snapshot {
 	if tracker == nil {
 		return Snapshot{}

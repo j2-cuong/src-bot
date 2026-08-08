@@ -249,7 +249,10 @@ type TaskDefinition struct {
 	EventConflictPolicy       EventConflictPolicy
 	RequiredLeases            []LeaseKind
 	ConflictsWithItemWorkflow bool
-	Description               string
+	// WatchdogTimeout bounds one in-flight scheduler wait. Zero leaves recovery
+	// to a controller's narrower state-specific timeout.
+	WatchdogTimeout time.Duration
+	Description     string
 }
 
 // TaskRuntimeState is the mutable progress record for exactly one task.
@@ -267,6 +270,7 @@ type TaskRuntimeState struct {
 	EventConflictPolicy EventConflictPolicy
 	LastAttemptAt       time.Time
 	LastSuccessAt       time.Time
+	WaitingSince        time.Time
 	NextEligibleAt      time.Time
 	PeriodKey           string
 	SnapshotRevision    uint64
@@ -336,11 +340,35 @@ type TaskStepContext struct {
 
 type TaskReconcileFunc func(TaskContext) TaskEvaluation
 type TaskStepFunc func(TaskStepContext) TaskStepResult
+type TaskRecoveryAction string
+
+const (
+	// TaskRecoveryRetry is reserved for read-only operations that can be
+	// repeated locally without duplicating a server mutation.
+	TaskRecoveryRetry TaskRecoveryAction = "RETRY"
+	// TaskRecoveryReconnect rebuilds every controller from authoritative login
+	// snapshots before any mutating workflow can run again.
+	TaskRecoveryReconnect TaskRecoveryAction = "RECONNECT"
+)
+
+type TaskRecoveryResult struct {
+	Action TaskRecoveryAction
+	Detail string
+}
+
+type TaskRecoverFunc func(TaskRecoveryContext) TaskRecoveryResult
+
+type TaskRecoveryContext struct {
+	Now     time.Time
+	State   TaskRuntimeState
+	Timeout time.Duration
+}
 
 type TaskRegistration struct {
 	Definition TaskDefinition
 	Reconcile  TaskReconcileFunc
 	Step       TaskStepFunc
+	Recover    TaskRecoverFunc
 }
 
 // CurrentTaskDefinitions is a catalog, not an active registry. Wiring code
@@ -377,9 +405,9 @@ var CurrentTaskDefinitions = []TaskDefinition{
 		[]SnapshotKind{SnapshotTeam, SnapshotOrganization}, nil, TeamPurposeCreateClan, true,
 		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Join the clan founding party"),
 	currentTask(TaskIDClanCreate, TaskGroupClan, TaskPriorityClanCreate,
-		[]SnapshotKind{SnapshotCharacter, SnapshotTeam, SnapshotOrganization, SnapshotWorld},
+		[]SnapshotKind{SnapshotCharacter, SnapshotTeam, SnapshotOrganization, SnapshotWorld, SnapshotInventory},
 		[]TaskID{TaskIDClanCreateTeam, TaskIDClanJoinCreateTeam}, TeamPurposeCreateClan, true,
-		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement, LeaseDialog}, "Create the clan"),
+		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog}, "Create the clan"),
 	currentTask(TaskIDClanReleaseCreateTeam, TaskGroupClan, TaskPriorityClanReleaseCreateTeam,
 		[]SnapshotKind{SnapshotTeam, SnapshotOrganization}, []TaskID{TaskIDClanCreate}, TeamPurposeCreateClan,
 		true, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Release the clan founding party"),
@@ -400,9 +428,9 @@ var CurrentTaskDefinitions = []TaskDefinition{
 		[]SnapshotKind{SnapshotTeam, SnapshotOrganization}, []TaskID{TaskIDClanCreate}, TeamPurposeCreateGuild,
 		true, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Join the guild founding party"),
 	currentTask(TaskIDGuildCreate, TaskGroupGuild, TaskPriorityGuildCreate,
-		[]SnapshotKind{SnapshotCharacter, SnapshotTeam, SnapshotOrganization, SnapshotWorld},
+		[]SnapshotKind{SnapshotCharacter, SnapshotTeam, SnapshotOrganization, SnapshotWorld, SnapshotInventory},
 		[]TaskID{TaskIDGuildCreateTeam, TaskIDGuildJoinCreateTeam}, TeamPurposeCreateGuild, true,
-		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement, LeaseDialog}, "Create the guild"),
+		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog}, "Create the guild"),
 	currentTask(TaskIDGuildReleaseCreateTeam, TaskGroupGuild, TaskPriorityGuildReleaseCreateTeam,
 		[]SnapshotKind{SnapshotTeam, SnapshotOrganization}, []TaskID{TaskIDGuildCreate}, TeamPurposeCreateGuild,
 		true, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Release the guild founding party"),
@@ -457,8 +485,8 @@ var CurrentTaskDefinitions = []TaskDefinition{
 		"Craft shells from surplus resources"),
 
 	currentTask(TaskIDAutoAcceptNormalTeam, TaskGroupNormal, TaskPriorityAutoAcceptNormalTeam,
-		[]SnapshotKind{SnapshotTeam}, nil, TeamPurposeNormalGroup, false, EventConflictAllow,
-		[]LeaseKind{LeaseAction, LeaseMovement}, "Accept a normal party invite"),
+		[]SnapshotKind{SnapshotTeam, SnapshotInventory}, nil, TeamPurposeNormalGroup, false, EventConflictAllow,
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, "Accept a normal party invite"),
 	currentTask(TaskIDMove, TaskGroupNormal, TaskPriorityMove,
 		[]SnapshotKind{SnapshotCharacter, SnapshotWorld}, nil, TeamPurposeNone, false, EventConflictAllow,
 		[]LeaseKind{LeaseAction, LeaseMovement}, "Execute requested movement"),
@@ -483,12 +511,14 @@ var CurrentTaskDefinitions = []TaskDefinition{
 func currentTask(id TaskID, group TaskGroup, priority int, snapshots []SnapshotKind,
 	dependencies []TaskID, purpose TeamPurpose, safeZone bool, eventPolicy EventConflictPolicy,
 	leases []LeaseKind, description string) TaskDefinition {
-	return TaskDefinition{
+	definition := TaskDefinition{
 		TaskID: id, TaskGroup: group, Priority: priority,
 		RequiredSnapshots: cloneSnapshotKinds(snapshots), Dependencies: cloneTaskIDs(dependencies),
 		TeamPurpose: purpose, SafeZoneRequired: safeZone, EventConflictPolicy: eventPolicy,
 		RequiredLeases: cloneLeaseKinds(leases), Description: description,
 	}
+	definition.WatchdogTimeout = taskWatchdogTimeout(id, group)
+	return definition
 }
 
 func maintenanceTask(id TaskID, priority int, snapshots []SnapshotKind, dependencies []TaskID,
@@ -497,6 +527,29 @@ func maintenanceTask(id TaskID, priority int, snapshots []SnapshotKind, dependen
 		true, EventConflictParkWhenActive, leases, description)
 	definition.ConflictsWithItemWorkflow = true
 	return definition
+}
+
+func taskWatchdogTimeout(id TaskID, group TaskGroup) time.Duration {
+	switch group {
+	case TaskGroupSnapshot:
+		return snapshotTaskWatchdogTimeout
+	case TaskGroupOnboarding:
+		return longTaskWatchdogTimeout
+	case TaskGroupClan, TaskGroupGuild:
+		return organizationTaskWatchdogTimeout
+	}
+	switch id {
+	case TaskIDClaimCash, TaskIDClaimCraftRecipe, TaskIDClaimDailyEnergy,
+		TaskIDRepairEquipment, TaskIDEquipNewEquipment, TaskIDTradeShell:
+		return defaultTaskWatchdogTimeout
+	case TaskIDCraftCurrentEquipment, TaskIDCraftFutureEquipment, TaskIDCraftShell,
+		TaskIDTransferEnhancement, TaskIDEnhanceEquipment, TaskIDConvertCrystals:
+		return longTaskWatchdogTimeout
+	default:
+		// Movement/follow and continuous phase-6 controllers own progress-aware
+		// deadlines. A scheduler wall clock would cancel valid travel or combat.
+		return 0
+	}
 }
 
 func periodicMaintenanceTask(id TaskID, priority int, snapshots []SnapshotKind, dependencies []TaskID,

@@ -140,6 +140,17 @@ func (s onboardState) active() bool {
 	return s != onboardIdle && s != onboardDone && s != onboardFailed
 }
 
+func (s onboardState) waitsForDialog() bool {
+	switch s {
+	case onboardJoinRoot, onboardJoinPick, onboardJoinConfirm, onboardJoinAck,
+		onboardGearRoot, onboardGearSupport, onboardGearFaction, onboardGearRoute,
+		onboardHorsePick, onboardHorseConfirm:
+		return true
+	default:
+		return false
+	}
+}
+
 type pendingUIKind uint8
 
 const (
@@ -198,7 +209,7 @@ type pendingUIOperation struct {
 	packet      []byte
 	sourceState onboardState
 	nextState   onboardState
-	reportAt    time.Time
+	deadline    time.Time
 
 	stage  string
 	option int
@@ -246,6 +257,7 @@ type Onboarder struct {
 	log       *botlog.Logger
 	send      Sender
 	character *gschar.Tracker
+	skills    *gsskill.Tracker
 	inventory *gsitem.Inventory
 	team      *TeamState
 
@@ -258,6 +270,8 @@ type Onboarder struct {
 
 	state      onboardState
 	stateSince time.Time
+	// stateDeadline is reset only on real phase progress, never on throttled sends.
+	stateDeadline time.Time
 	// lastAction là lúc gửi gói gần nhất, dùng để giãn nhịp cho giống người thật.
 	lastAction time.Time
 	// pendingUI retains a one-shot reply only for the FSM state that observed it.
@@ -271,10 +285,15 @@ type Onboarder struct {
 	equipQueue []gsitem.Item
 	equipIndex int
 	// equipSent là lúc gửi lệnh mặc gần nhất; chờ s2c_switchitem rồi mới gửi tiếp.
-	equipSent   time.Time
-	equipWait   bool
-	equipOK     int
-	equipFailed int
+	equipSent        time.Time
+	equipWait        bool
+	equipWaitingID   uint32
+	equipWaitingRoom uint8
+	equipWaitingX    uint8
+	equipWaitingY    uint8
+	equipWaitingSlot uint8
+	equipOK          int
+	equipFailed      int
 
 	// switchWait đánh dấu đang chờ kết quả một lệnh gắn túi mở rộng.
 	switchWait bool
@@ -306,7 +325,10 @@ type Onboarder struct {
 //
 // Server báo kết quả bằng s2c_playerfactiondata ngay trong cùng lượt xử lý; gói
 // đó không tới nghĩa là lệnh đã trượt, gửi thêm chỉ đốt điểm kỹ năng vô ích.
-const maxRouteTries = 2
+const (
+	maxRouteTries           = 1
+	routeSkillRequiredLevel = 10
+)
 
 // NewOnboarder tạo bộ khởi tạo nhân vật.
 //
@@ -318,13 +340,14 @@ const maxRouteTries = 2
 // chính phiên này vừa tạo ra nó, tức chuỗi khởi tạo đứt giữa chừng ngay trong
 // lần chạy trước.
 func NewOnboarder(config Config, log *botlog.Logger, send Sender, character *gschar.Tracker,
-	inventory *gsitem.Inventory, team *TeamState, roleCreated bool) *Onboarder {
+	skills *gsskill.Tracker, inventory *gsitem.Inventory, team *TeamState, roleCreated bool) *Onboarder {
 
 	onboarder := &Onboarder{
 		config:      config,
 		log:         log,
 		send:        send,
 		character:   character,
+		skills:      skills,
 		inventory:   inventory,
 		team:        team,
 		roleCreated: roleCreated,
@@ -405,7 +428,7 @@ func (o *Onboarder) Tick(now time.Time) bool {
 		return false
 	}
 	if o.stateSince.IsZero() {
-		o.stateSince = now
+		o.resetStateClock(now)
 	}
 	if o.pendingUI.active() {
 		o.retryPendingUI(now)
@@ -531,6 +554,10 @@ func (o *Onboarder) tickExtBags(character gschar.State, now time.Time) {
 		o.startJoin(character, now)
 		return
 	}
+	if o.stateExpired(now) {
+		o.fail(now, "extbag_workflow_timeout", "attached", o.extBagsOn)
+		return
+	}
 	if err := o.send.Send(gsitem.BuildAttachExtBag(item.Room, item.X, item.Y, slot)); err != nil {
 		if SendThrottled(err) {
 			return
@@ -634,19 +661,66 @@ func (o *Onboarder) tickRouteVerify(character gschar.State, now time.Time) {
 		o.fail(now, "route_mismatch", "want", o.route.ID, "have", character.Route)
 		return
 	}
-	if character.HasCurPlayer && character.SkillPoints == 0 {
-		o.fail(now, "no_skill_points", "level", character.Level)
+	if !character.HasLevel || character.Level < routeSkillRequiredLevel {
+		o.failAfter(now, o.config.OnboardStepTimeout, "route_level_not_synced")
+		return
+	}
+	if o.routeTries == 0 {
+		points, known, source := o.routeSkillPoints(character)
+		if !known {
+			o.failAfter(now, o.config.OnboardStepTimeout, "skill_points_not_synced")
+			return
+		}
+		if points <= 0 {
+			o.fail(now, "no_skill_points", "level", character.Level, "source", source)
+			return
+		}
+	}
+	if o.stateExpired(now) {
+		reason := "route_not_confirmed"
+		if o.routeTries == 0 {
+			reason = "skill_point_send_timeout"
+		}
+		o.fail(now, reason)
 		return
 	}
 	if o.routeTries < maxRouteTries &&
 		!now.Before(o.routeRetryAt) &&
 		now.Sub(o.lastAction) >= o.config.OnboardRetryDelay {
-		o.sendAddSkillPoint(now)
+		points, known, source := o.routeSkillPoints(character)
+		if known && points > 0 {
+			o.sendAddSkillPoint(now, points, source)
+		}
 	}
 	if o.routeTries == 0 {
 		return
 	}
 	o.failAfter(now, o.config.OnboardStepTimeout, "route_not_confirmed")
+}
+
+// routeSkillPoints prefers the incremental fight-skill stream. A zero from the
+// earlier CURPLAYER snapshot is not final while the same-session level grant
+// may still be publishing its updated remaining-point count.
+func (o *Onboarder) routeSkillPoints(character gschar.State) (int32, bool, string) {
+	if o.skills != nil {
+		snapshot := o.skills.Snapshot()
+		if snapshot.PointsKnown && snapshot.RemainingPoints > 0 {
+			return snapshot.RemainingPoints, true, "fight_skill"
+		}
+	}
+	if character.HasSkillPoints && character.SkillPoints > 0 {
+		return int32(character.SkillPoints), true, "character"
+	}
+	if o.skills != nil {
+		snapshot := o.skills.Snapshot()
+		if snapshot.PointsKnown {
+			return snapshot.RemainingPoints, true, "fight_skill"
+		}
+	}
+	if character.HasSkillPoints {
+		return int32(character.SkillPoints), true, "character"
+	}
+	return 0, false, ""
 }
 
 // tickGearWait chờ trang bị vào túi sau khi chọn xong hệ phái trong menu.
@@ -681,6 +755,10 @@ func (o *Onboarder) startHorse(now time.Time) {
 	if !ok || !gsitem.IsBagRoom(reins.Room) {
 		o.log.Event("ONBOARD_HORSE_SKIP", "reason", "no_reins")
 		o.startEquip(now)
+		return
+	}
+	if o.stateExpired(now) {
+		o.abandonHorse(now, false, "reins_send_timeout")
 		return
 	}
 	if err := o.send.Send(gsitem.BuildUseItem(reins.Room, reins.X, reins.Y)); err != nil {
@@ -832,7 +910,7 @@ func (o *Onboarder) bagHorseCount() int {
 func (o *Onboarder) startEquip(now time.Time) {
 	o.equipQueue = o.pendingEquipment()
 	o.equipIndex = 0
-	o.equipWait = false
+	o.clearEquipWait()
 	o.log.Event("ONBOARD_EQUIP_QUEUED", "items", len(o.equipQueue))
 	o.advance(now, onboardEquip)
 }
@@ -856,13 +934,24 @@ func firstActionableOption(options []string) (int, bool) {
 
 // tickEquip gửi lần lượt lệnh mặc từng món, mỗi lần một gói và chờ kết quả.
 func (o *Onboarder) tickEquip(now time.Time) {
+	if o.stateExpired(now) {
+		remaining := len(o.equipQueue) - o.equipIndex
+		if remaining < 0 {
+			remaining = 0
+		}
+		o.log.Error("ONBOARD_EQUIP_WORKFLOW_TIMEOUT",
+			"index", o.equipIndex, "remaining", remaining)
+		o.equipFailed += remaining
+		o.clearEquipWait()
+		o.equipIndex = len(o.equipQueue)
+	}
 	if o.equipWait {
 		if now.Sub(o.equipSent) < o.config.OnboardStepTimeout {
 			return
 		}
 		o.log.Error("ONBOARD_EQUIP_TIMEOUT", "index", o.equipIndex)
 		o.equipFailed++
-		o.equipWait = false
+		o.clearEquipWait()
 		o.equipIndex++
 	}
 	if o.equipIndex >= len(o.equipQueue) {
@@ -903,6 +992,11 @@ func (o *Onboarder) tickEquip(now time.Time) {
 	o.lastAction = now
 	o.equipSent = now
 	o.equipWait = true
+	o.equipWaitingID = current.ID
+	o.equipWaitingRoom = current.Room
+	o.equipWaitingX = current.X
+	o.equipWaitingY = current.Y
+	o.equipWaitingSlot = slot
 }
 
 // onSwitchResult đọc s2c_switchitem — kết quả THẬT của một lệnh mặc đồ.
@@ -922,7 +1016,17 @@ func (o *Onboarder) onSwitchResult(payload []byte, now time.Time) {
 	if o.state != onboardEquip || !o.equipWait {
 		return
 	}
+	if result.PickRoom != o.equipWaitingRoom || result.PickX != o.equipWaitingX ||
+		result.PickY != o.equipWaitingY || result.DropRoom != gsitem.RoomEquip ||
+		result.DropX != o.equipWaitingSlot || result.DropY != 0 {
+		o.log.Error("ONBOARD_EQUIP_RESULT_MISMATCH",
+			"item_id", o.equipWaitingID,
+			"pick_room", result.PickRoom, "pick_x", result.PickX, "pick_y", result.PickY,
+			"drop_room", result.DropRoom, "drop_x", result.DropX, "drop_y", result.DropY)
+		return
+	}
 	if result.Success {
+		o.inventory.ApplyEquipResult(result, o.equipWaitingID)
 		o.equipOK++
 		o.log.Event("ONBOARD_EQUIP_OK", "slot", gsitem.SlotName(result.DropX))
 	} else {
@@ -931,7 +1035,7 @@ func (o *Onboarder) onSwitchResult(payload []byte, now time.Time) {
 			"slot", gsitem.SlotName(result.DropX),
 			"hint", "thường là thiếu cấp hoặc sai giới tính (TestInvalid)")
 	}
-	o.equipWait = false
+	o.clearEquipWait()
 	o.equipIndex++
 	o.lastAction = now
 }
@@ -952,10 +1056,19 @@ func (o *Onboarder) onSwitchEnd(now time.Time) {
 	case o.state == onboardEquip && o.equipWait:
 		o.log.Error("ONBOARD_EQUIP_NO_RESULT", "index", o.equipIndex)
 		o.equipFailed++
-		o.equipWait = false
+		o.clearEquipWait()
 		o.equipIndex++
 		o.lastAction = now
 	}
+}
+
+func (o *Onboarder) clearEquipWait() {
+	o.equipWait = false
+	o.equipWaitingID = 0
+	o.equipWaitingRoom = 0
+	o.equipWaitingX = 0
+	o.equipWaitingY = 0
+	o.equipWaitingSlot = 0
 }
 
 // onExtBagResult đọc kết quả một lệnh gắn túi mở rộng.
@@ -992,6 +1105,10 @@ func (o *Onboarder) HandleDialog(script gsitem.UIScript, now time.Time) bool {
 	}
 	if o.pendingUI.active() {
 		// Tick owns the retained reply until this FSM state resolves it.
+		return true
+	}
+	if o.state.waitsForDialog() && o.stateExpired(now) {
+		o.tickDialogTimeout(now)
 		return true
 	}
 
@@ -1123,13 +1240,17 @@ func (o *Onboarder) sendUI(now time.Time, op *pendingUIOperation) error {
 	pending := *op
 	pending.packet = append([]byte(nil), op.packet...)
 	pending.keyValues = append([]any(nil), op.keyValues...)
-	pending.reportAt = now.Add(o.config.OnboardStepTimeout)
+	pending.deadline = now.Add(o.config.OnboardStepTimeout)
+	if pending.kind != pendingUIClose && !o.stateDeadline.IsZero() &&
+		o.stateDeadline.Before(pending.deadline) {
+		pending.deadline = o.stateDeadline
+	}
 	o.pendingUI = pending
 
 	fields := []any{
 		"state", pending.sourceState.name(),
 		"action", pending.kind.name(),
-		"report_at", pending.reportAt.Format(time.RFC3339Nano),
+		"deadline", pending.deadline.Format(time.RFC3339Nano),
 	}
 	if pending.kind == pendingUIClose {
 		fields = append(fields, "close_action", pending.closeAction.name())
@@ -1148,22 +1269,14 @@ func (o *Onboarder) retryPendingUI(now time.Time) {
 			"action", op.kind.name())
 		return
 	}
+	if !op.deadline.IsZero() && !now.Before(op.deadline) {
+		o.pendingUI = pendingUIOperation{}
+		o.expirePendingUI(now, op)
+		return
+	}
 
 	err := o.send.Send(op.packet)
 	if SendThrottled(err) {
-		if !now.Before(op.reportAt) {
-			op.reportAt = now.Add(o.config.OnboardStepTimeout)
-			o.pendingUI = op
-			fields := []any{
-				"state", op.sourceState.name(),
-				"action", op.kind.name(),
-				"next_report_at", op.reportAt.Format(time.RFC3339Nano),
-			}
-			if op.kind == pendingUIClose {
-				fields = append(fields, "close_action", op.closeAction.name())
-			}
-			o.log.Event("ONBOARD_UI_STILL_PENDING", fields...)
-		}
 		return
 	}
 	o.pendingUI = pendingUIOperation{}
@@ -1172,6 +1285,23 @@ func (o *Onboarder) retryPendingUI(now time.Time) {
 		return
 	}
 	o.completeUI(now, op)
+}
+
+func (o *Onboarder) expirePendingUI(now time.Time, op pendingUIOperation) {
+	switch op.kind {
+	case pendingUISelect:
+		o.fail(now, "select_send_timeout", "stage", op.stage)
+	case pendingUIHorseSelect:
+		o.abandonHorse(now, false, "horse_select_timeout")
+	case pendingUIHorseConfirm:
+		o.abandonHorse(now, false, "horse_confirm_timeout")
+	case pendingUIClose:
+		o.log.Error("ONBOARD_DIALOG_CLOSE_TIMEOUT",
+			"state", op.sourceState.name(), "action", op.closeAction.name())
+		o.completeUI(now, op)
+	default:
+		o.fail(now, "ui_send_timeout", "action", op.kind.name())
+	}
 }
 
 func (o *Onboarder) handleUIError(now time.Time, op pendingUIOperation, err error) {
@@ -1236,7 +1366,7 @@ func (o *Onboarder) completeDialogClose(now time.Time, op pendingUIOperation) {
 		o.log.Event("ONBOARD_BAG_RETRY",
 			"state", op.sourceState.name(), "attempt", o.bagRetries)
 		o.retryBagTarget = op.sourceState
-		o.stateSince = now
+		o.resetStateClock(now)
 	default:
 		o.fail(now, "dialog_close_action_missing")
 	}
@@ -1251,6 +1381,10 @@ func (o *Onboarder) openBag(now time.Time, next onboardState) {
 	}
 	if !gsitem.IsBagRoom(bag.Room) {
 		o.fail(now, "newbie_bag_not_in_bag_room", "room", bag.Room)
+		return
+	}
+	if o.stateExpired(now) {
+		o.fail(now, "use_item_send_timeout", "next", next.name())
 		return
 	}
 	if err := o.send.Send(gsitem.BuildUseItem(bag.Room, bag.X, bag.Y)); err != nil {
@@ -1270,15 +1404,18 @@ func (o *Onboarder) openBag(now time.Time, next onboardState) {
 //
 // Mỗi lần gọi tiêu một điểm kỹ năng thật khi server chấp nhận, nên số lần gọi
 // bị chặn cứng bởi maxRouteTries.
-func (o *Onboarder) sendAddSkillPoint(now time.Time) {
+func (o *Onboarder) sendAddSkillPoint(now time.Time, points int32, source string) {
 	packet := gsskill.BuildAddSkillPoint(int32(o.route.ID), o.route.FirstSkillID)
 	if err := o.send.Send(packet); err != nil {
 		if SendThrottled(err) {
+			firstDeferred := o.routeRetryAt.IsZero()
 			o.routeRetryAt = now.Add(o.config.OnboardRetryDelay)
-			o.log.Debug("ONBOARD_ROUTE_SEND_DEFERRED",
-				"state", o.state.name(),
-				"action", "add_skill_point",
-				"retry_at", o.routeRetryAt.Format(time.RFC3339Nano))
+			if firstDeferred {
+				o.log.Debug("ONBOARD_ROUTE_SEND_DEFERRED",
+					"state", o.state.name(),
+					"action", "add_skill_point",
+					"retry_at", o.routeRetryAt.Format(time.RFC3339Nano))
+			}
 			return
 		}
 		o.fail(now, "skill_point_send_failed", "error", err.Error())
@@ -1286,14 +1423,15 @@ func (o *Onboarder) sendAddSkillPoint(now time.Time) {
 	}
 	if o.routeTries == 0 {
 		// Confirmation timeout starts only after the first packet was actually sent.
-		o.stateSince = now
+		o.resetStateClock(now)
 	}
 	o.routeTries++
 	o.routeRetryAt = now.Add(o.config.OnboardRetryDelay)
 	o.log.Event("ONBOARD_ROUTE_REQUESTED",
 		"state", o.state.name(), "action", "add_skill_point",
 		"route_id", o.route.ID, "route", o.route.Name,
-		"skill_id", o.route.FirstSkillID, "try", o.routeTries)
+		"skill_id", o.route.FirstSkillID, "try", o.routeTries,
+		"points_before", points, "points_source", source)
 	o.lastAction = now
 }
 
@@ -1350,7 +1488,40 @@ func (o *Onboarder) advance(now time.Time, next onboardState) {
 	o.pendingUI = pendingUIOperation{}
 	o.log.Debug("ONBOARD_STATE", "from", o.state.name(), "to", next.name())
 	o.state = next
+	o.resetStateClock(now)
+}
+
+func (o *Onboarder) resetStateClock(now time.Time) {
 	o.stateSince = now
+	limit := o.stateTimeout(o.state)
+	if limit <= 0 {
+		o.stateDeadline = time.Time{}
+		return
+	}
+	o.stateDeadline = now.Add(limit)
+}
+
+func (o *Onboarder) stateTimeout(state onboardState) time.Duration {
+	switch state {
+	case onboardIdle, onboardDone, onboardFailed:
+		return 0
+	case onboardWaitReady, onboardJoinOpen, onboardGearOpen:
+		return o.config.OnboardReadyTimeout
+	case onboardExtBags:
+		return o.config.OnboardStepTimeout * time.Duration(gsitem.ExtBagBarSlots+1)
+	case onboardEquip:
+		steps := len(o.equipQueue) + 1
+		if steps < 2 {
+			steps = 2
+		}
+		return o.config.OnboardStepTimeout * time.Duration(steps)
+	default:
+		return o.config.OnboardStepTimeout
+	}
+}
+
+func (o *Onboarder) stateExpired(now time.Time) bool {
+	return !o.stateDeadline.IsZero() && !now.Before(o.stateDeadline)
 }
 
 // failAfter dừng quá trình khi một bước chờ quá lâu.

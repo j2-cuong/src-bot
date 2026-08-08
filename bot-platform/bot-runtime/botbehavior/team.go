@@ -37,9 +37,10 @@ type TeamState struct {
 	selfPlayerID uint32
 	// pendingReplyAt là thời điểm sẽ trả lời lời mời đang chờ; zero nghĩa là
 	// không có lời mời nào.
-	pendingReplyAt time.Time
-	pendingInvite  gsteam.Invite
-	pendingJoins   []pendingTeamJoin
+	pendingReplyAt          time.Time
+	pendingInvite           gsteam.Invite
+	pendingInviteReceivedAt time.Time
+	pendingJoins            []pendingTeamJoin
 	// repliedTo nhớ những lời mời đã trả lời để không gửi lại lần nữa; gửi lại
 	// vừa vô ích vừa tạo dấu hiệu bot.
 	repliedTo map[uint32]time.Time
@@ -205,6 +206,7 @@ func (t *TeamState) onCreateOK(payload []byte) {
 	}
 	t.pendingReplyAt = time.Time{}
 	t.pendingInvite = gsteam.Invite{}
+	t.pendingInviteReceivedAt = time.Time{}
 	t.revision++
 	t.log.Event("TEAM_CREATED", "team_id", result.TeamID, "leader_id", t.leaderID,
 		"previous_team_id", previous)
@@ -231,10 +233,6 @@ func (t *TeamState) onInvite(payload []byte, now time.Time) {
 		t.log.Event("TEAM_INVITE_SKIP", "reason", "not_in_whitelist", "leader", invite.Name)
 		return
 	}
-	if t.workflowGate != nil && !t.workflowGate() {
-		t.log.Event("TEAM_INVITE_SKIP", "reason", "item_workflow", "leader", invite.Name)
-		return
-	}
 	if t.inviteGate != nil && !t.inviteGate(invite.Name) {
 		t.log.Event("TEAM_INVITE_SKIP", "reason", "organization_gate", "leader", invite.Name)
 		return
@@ -245,7 +243,12 @@ func (t *TeamState) onInvite(payload []byte, now time.Time) {
 	}
 
 	delay := randomDuration(t.random, t.config.TeamReplyDelayMin, t.config.TeamReplyDelayMax)
+	if t.workflowGate != nil && !t.workflowGate() {
+		delay = teamSendRetry
+		t.log.Event("TEAM_INVITE_QUEUED", "reason", "item_workflow", "leader", invite.Name)
+	}
 	t.pendingInvite = invite
+	t.pendingInviteReceivedAt = now
 	t.pendingReplyAt = now.Add(delay)
 	t.log.Event("TEAM_INVITE_ACCEPT_SCHEDULED", "leader", invite.Name, "delay_ms", delay.Milliseconds())
 }
@@ -317,6 +320,7 @@ func (t *TeamState) onSelfInfo(payload []byte) {
 	if previous != 0 && info.TeamID == 0 {
 		t.pendingReplyAt = time.Time{}
 		t.pendingInvite = gsteam.Invite{}
+		t.pendingInviteReceivedAt = time.Time{}
 		clear(t.repliedTo)
 		t.log.Event("TEAM_LEFT", "team_id", previous)
 		return
@@ -373,6 +377,7 @@ func (t *TeamState) onLeave(payload []byte) {
 		t.membershipObserved = false
 		t.pendingReplyAt = time.Time{}
 		t.pendingInvite = gsteam.Invite{}
+		t.pendingInviteReceivedAt = time.Time{}
 		clear(t.repliedTo)
 		t.revision++
 		return
@@ -484,18 +489,27 @@ func (t *TeamState) Tick(now time.Time) bool {
 	}
 	invite := t.pendingInvite
 	t.pendingReplyAt = time.Time{}
+	if invite.LeaderID == 0 || !t.pendingInviteReceivedAt.IsZero() &&
+		now.Sub(t.pendingInviteReceivedAt) > teamRequestTTL {
+		t.pendingInvite = gsteam.Invite{}
+		t.pendingInviteReceivedAt = time.Time{}
+		t.log.Event("TEAM_INVITE_DROP", "reason", "expired", "leader", invite.Name)
+		return false
+	}
 
 	if t.teamID != 0 {
+		t.pendingInvite = gsteam.Invite{}
+		t.pendingInviteReceivedAt = time.Time{}
 		t.log.Event("TEAM_INVITE_DROP", "reason", "joined_meanwhile", "leader", invite.Name)
 		return false
 	}
 	if t.workflowGate != nil && !t.workflowGate() {
-		t.pendingInvite = gsteam.Invite{}
-		t.log.Event("TEAM_INVITE_DROP", "reason", "item_workflow_started", "leader", invite.Name)
+		t.pendingReplyAt = now.Add(teamSendRetry)
 		return false
 	}
 	if t.inviteGate != nil && !t.inviteGate(invite.Name) {
 		t.pendingInvite = gsteam.Invite{}
+		t.pendingInviteReceivedAt = time.Time{}
 		t.log.Event("TEAM_INVITE_DROP", "reason", "organization_gate_changed", "leader", invite.Name)
 		return false
 	}

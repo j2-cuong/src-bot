@@ -85,6 +85,7 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 			PeriodKey:        phase6CastPeriod(attempt.Signature), Result: "outbound_pending",
 		}
 	}
+	b.preparePhase6CastCadence(snapshot.Character.CombatGeneration, context.Now)
 	if context.Now.Before(b.phase6CastNextAt) {
 		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "cast_global_floor",
 			BlockReason: "next_eligible_at", NextEligibleAt: b.phase6CastNextAt}
@@ -129,6 +130,7 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	if terminal, exists := b.phase6CastFSM.TakeTerminal(); exists {
 		return b.finishPhase6CastTerminal(context.Now, terminal)
 	}
+	b.preparePhase6CastCadence(snapshot.Character.CombatGeneration, context.Now)
 	if context.Now.Before(b.phase6CastNextAt) {
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "cast_global_floor",
 			NextEligibleAt: b.phase6CastNextAt}
@@ -479,11 +481,60 @@ func (b *Bot) castFloorDuration() time.Duration {
 	return time.Second
 }
 
+func (b *Bot) preparePhase6CastCadence(generation uint64, now time.Time) {
+	if b == nil || generation == 0 || b.phase6CastGeneration == generation {
+		return
+	}
+	b.phase6CastGeneration = generation
+	period := b.castFloorDuration()
+	if period <= 0 {
+		return
+	}
+	hash := uint32(2166136261)
+	for index := 0; index < len(b.role); index++ {
+		hash ^= uint32(b.role[index])
+		hash *= 16777619
+	}
+	next := now.Add(time.Duration(uint64(hash) % uint64(period)))
+	if b.phase6CastNextAt.Before(next) {
+		b.phase6CastNextAt = next
+	}
+}
+
 func (b *Bot) castQuarantineDuration() time.Duration {
 	if b.config.CombatCastQuarantine > 0 {
 		return b.config.CombatCastQuarantine
 	}
 	return 4 * time.Second
+}
+
+// settlePhase6CombatAttempts enforces receipt deadlines from the main bot tick.
+// A scheduler task may be preempted, but an in-flight combat FSM must still
+// reach a terminal state and release the action lane on the next reconciliation.
+func (b *Bot) settlePhase6CombatAttempts(snapshot ServerSnapshot, now time.Time) {
+	if b == nil {
+		return
+	}
+	alive := snapshot.Character.LifeStateKnown &&
+		snapshot.Character.LifeState == CharacterLifeAlive && !b.lifecycleBlocked
+	generation := snapshot.Character.CombatGeneration
+
+	if b.phase6CastFSM != nil {
+		if attempt, pending := b.phase6CastFSM.Pending(); pending {
+			b.phase6CastFSM.Poll(now, generation, alive, b.phase6PendingCastTargetValid(snapshot, attempt))
+		}
+		if terminal, exists := b.phase6CastFSM.TakeTerminal(); exists {
+			_ = b.finishPhase6CastTerminal(now, terminal)
+		}
+	}
+	if b.phase6BuffFSM != nil {
+		if _, pending := b.phase6BuffFSM.Pending(); pending {
+			b.phase6BuffFSM.Poll(now, generation, alive, true)
+		}
+		if terminal, exists := b.phase6BuffFSM.TakeTerminal(); exists {
+			_ = b.finishPhase6BuffTerminal(now, terminal)
+		}
+	}
 }
 
 func (b *Bot) abortPhase6Cast(now time.Time, reason string) {
@@ -511,10 +562,15 @@ func (b *Bot) abortPhase6Buff(now time.Time, reason string) {
 	}
 	attempt, pending := b.phase6BuffFSM.Pending()
 	if !pending {
-		_, _ = b.phase6BuffFSM.TakeTerminal()
+		if terminal, exists := b.phase6BuffFSM.TakeTerminal(); exists {
+			_ = b.finishPhase6BuffTerminal(now, terminal)
+		}
 		return
 	}
 	b.phase6BuffFSM.Abort(now, reason)
-	_, _ = b.phase6BuffFSM.TakeTerminal()
+	if terminal, exists := b.phase6BuffFSM.TakeTerminal(); exists {
+		_ = b.finishPhase6BuffTerminal(now, terminal)
+		return
+	}
 	b.log.Error("BUFF_CAST_ABORTED", "attempt_id", attempt.ID, "reason", reason, "outbound", true)
 }

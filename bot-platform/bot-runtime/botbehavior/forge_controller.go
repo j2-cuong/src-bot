@@ -403,6 +403,7 @@ func (c *ForgeController) submitExchange(request CrystalExchangeRequest, origin 
 	c.exchangeFlight = &crystalExchangeFlight{
 		request: request, requestID: requestID, origin: origin,
 		inputBefore: inputBefore, outputBefore: outputBefore,
+		deadline: now.Add(c.config.ActionTimeout),
 	}
 	c.pendingExchange = nil
 	c.pendingOrigin = ""
@@ -413,19 +414,10 @@ func (c *ForgeController) waitExchange(now time.Time) {
 	if flight == nil {
 		return
 	}
-	if !flight.receiptOK {
-		status, detail, found := c.operations.OperationStatus(flight.requestID)
-		if !found {
-			// The GameServer queue may be backlogged. Keep the arbiter until the
-			// request reaches a terminal receipt instead of issuing a duplicate.
-			return
-		}
-		if status != "OK" {
-			c.failExchange(now, "crystal_exchange_rejected: "+detail)
-			return
-		}
-		flight.receiptOK = true
-		flight.deadline = now.Add(c.config.ActionTimeout)
+	status, detail, receiptFound := c.operations.OperationStatus(flight.requestID)
+	if receiptFound && status != "OK" {
+		c.failExchange(now, "crystal_exchange_rejected: "+detail)
+		return
 	}
 
 	request := flight.request
@@ -438,11 +430,21 @@ func (c *ForgeController) waitExchange(now time.Time) {
 	if inputSynced && outputSynced {
 		c.logEvent("FORGE_EXCHANGE_OK", "request_id", flight.requestID,
 			"from", request.FromLevel, "to", request.ToLevel, "batches", request.Batches,
-			"origin", flight.origin)
+			"origin", flight.origin, "receipt_found", receiptFound)
 		c.exchangeFlight = nil
 		c.exchangeRetryAt = now
 		c.arbiter.Release(forgeOwner)
 		return
+	}
+	if !flight.receiptOK {
+		if !receiptFound {
+			if !flight.deadline.IsZero() && !now.Before(flight.deadline) {
+				c.failExchange(now, "crystal_exchange_receipt_timeout")
+			}
+			return
+		}
+		flight.receiptOK = true
+		flight.deadline = now.Add(c.config.ActionTimeout)
 	}
 	if !flight.deadline.IsZero() && !now.Before(flight.deadline) {
 		c.failExchange(now, "crystal_exchange_inventory_timeout")

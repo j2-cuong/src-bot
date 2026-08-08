@@ -21,10 +21,9 @@ import (
 //     mặc được ở cấp 40 sẽ bị bộ 5x, rồi 8x thay thế khi tới cấp. Không có phần
 //     này thì bot mặc bộ đồ đầu đời cho tới lúc ngừng chạy.
 //
-// Quyết định "món nào tốt hơn" dựa trên YÊU CẦU CẤP đọc từ setting của server
-// (package gsequip), không phải trên chỉ số. Đó chính là trục mà game dùng để
-// phân mốc trang bị, và nó có sẵn dữ liệu chính xác — trong khi so chỉ số thì
-// phải cộng cả cường hoá, ngọc và bộ, sai một chỗ là bot tự cởi đồ tốt ra.
+// Trang bị thường được xếp theo YÊU CẦU CẤP đọc từ setting của server. Riêng
+// ngựa xếp theo ItemValue vì tài phú mới phân biệt đúng các ngựa cùng Level=4.
+// Bot không cộng toàn bộ chỉ số vì còn phụ thuộc cường hoá, ngọc và bộ.
 type Equipper struct {
 	config       Config
 	log          *botlog.Logger
@@ -76,9 +75,11 @@ var genreRank = map[uint8]int{
 
 // candidate là một món đang xét cho một ô trang bị, kèm điểm để so sánh.
 type candidate struct {
-	item  gsitem.Item
-	score [3]int
-	known bool
+	item          gsitem.Item
+	score         [4]int64
+	requiredLevel uint8
+	itemValue     uint32
+	known         bool
 }
 
 // pendingEquipSync giữ cả ô trang bị sau một kết quả thành công. Chặn theo item
@@ -411,8 +412,9 @@ func exactWeaponAllowed(item gsitem.Item, who gsequip.Character) bool {
 		requirement.WeaponCategory == who.WeaponCategory
 }
 
-// scoreCandidate chấm điểm một món: yêu cầu cấp trước, rồi tới độ quý, rồi tới
-// bậc đồ.
+// scoreCandidate chấm điểm một món. Trang bị thường ưu tiên yêu cầu cấp, độ quý
+// và bậc đồ. Riêng ngựa ưu tiên ItemValue vì nhiều ngựa cùng bậc nhưng tài phú
+// chênh nhau hàng trăm triệu.
 //
 // Điểm -1 ở vị trí đầu nghĩa là nhân vật KHÔNG mặc được món này.
 //
@@ -422,15 +424,30 @@ func exactWeaponAllowed(item gsitem.Item, who gsequip.Character) bool {
 func scoreCandidate(item gsitem.Item, who gsequip.Character) candidate {
 	requirement, known := gsequip.Lookup(item.Template.Genre, item.Template.Detail,
 		item.Template.Particular, item.Template.Level)
-	entry := candidate{item: item, known: known}
+	entry := candidate{
+		item:          item,
+		known:         known,
+		requiredLevel: requirement.Level,
+		itemValue:     requirement.ItemValue,
+	}
 	if known && !requirement.Allows(who) {
-		entry.score = [3]int{-1, 0, 0}
+		entry.score = [4]int64{-1, 0, 0, 0}
 		return entry
 	}
-	entry.score = [3]int{
-		int(requirement.Level),
-		genreRank[item.Template.Genre],
-		int(item.Template.Level),
+	if slot, ok := gsitem.EquipSlot(item.Template.Detail); ok && slot == gsitem.SlotHorse {
+		entry.score = [4]int64{
+			int64(requirement.ItemValue),
+			int64(requirement.Level),
+			int64(genreRank[item.Template.Genre]),
+			int64(item.Template.Level),
+		}
+		return entry
+	}
+	entry.score = [4]int64{
+		int64(requirement.Level),
+		int64(genreRank[item.Template.Genre]),
+		int64(item.Template.Level),
+		0,
 	}
 	return entry
 }
@@ -472,12 +489,18 @@ func (e *Equipper) equip(now time.Time, entry, current candidate, occupied bool,
 		"detail", item.Template.Detail,
 		"particular", item.Template.Particular,
 		"item_level", item.Template.Level,
-		"req_level", entry.score[0],
+		"req_level", entry.requiredLevel,
 		"char_level", e.lastLevel,
 		"known", entry.known,
 	}
+	if slot == gsitem.SlotHorse {
+		fields = append(fields, "item_value", entry.itemValue)
+	}
 	if occupied {
-		fields = append(fields, "replaces_req_level", current.score[0])
+		fields = append(fields, "replaces_req_level", current.requiredLevel)
+		if slot == gsitem.SlotHorse {
+			fields = append(fields, "replaces_item_value", current.itemValue)
+		}
 	}
 	e.log.Event("EQUIP_SENT", fields...)
 

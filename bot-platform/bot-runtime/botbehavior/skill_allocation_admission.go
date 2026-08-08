@@ -14,10 +14,14 @@ import (
 // enqueue sequence.  A short collection window lets simultaneous level-ups be
 // ordered as a group instead of whichever goroutine happened to tick first.
 type SkillAllocationAdmission struct {
-	mu      sync.Mutex
-	nextSeq uint64
-	active  map[uint64]*skillAllocationRequest
-	waiters map[uint64]*skillAllocationRequest
+	mu            sync.Mutex
+	nextSeq       uint64
+	active        map[uint64]*skillAllocationRequest
+	waiters       map[uint64]*skillAllocationRequest
+	startRate     float64
+	startBurst    float64
+	startTokens   float64
+	startRefillAt time.Time
 }
 
 type skillAllocationRequest struct {
@@ -31,7 +35,7 @@ type skillAllocationRequest struct {
 const (
 	skillAllocationAdmissionCollectWindow = 150 * time.Millisecond
 	skillAllocationAdmissionLeaseTTL      = 45 * time.Second
-	skillAllocationAdmissionMaxConcurrent = 8
+	skillAllocationAdmissionMaxConcurrent = 20
 	skillAllocationAdmissionMaxWait       = 30 * time.Second
 )
 
@@ -39,8 +43,11 @@ const (
 // use GetProcessSkillAllocationAdmission so all sessions share one lane.
 func NewSkillAllocationAdmission() *SkillAllocationAdmission {
 	return &SkillAllocationAdmission{
-		active:  make(map[uint64]*skillAllocationRequest),
-		waiters: make(map[uint64]*skillAllocationRequest),
+		active:      make(map[uint64]*skillAllocationRequest),
+		waiters:     make(map[uint64]*skillAllocationRequest),
+		startRate:   4,
+		startBurst:  2,
+		startTokens: 2,
 	}
 }
 
@@ -51,6 +58,24 @@ var processSkillAllocationAdmission = NewSkillAllocationAdmission()
 // budget without letting hundreds of bots reset at once.
 func GetProcessSkillAllocationAdmission() *SkillAllocationAdmission {
 	return processSkillAllocationAdmission
+}
+
+// ConfigureProcessSkillAllocationAdmission changes only the rate at which new
+// reset cycles begin. The existing cap of 20 active planners is unchanged.
+func ConfigureProcessSkillAllocationAdmission(startsPerSecond float64, burst int) {
+	processSkillAllocationAdmission.Configure(startsPerSecond, burst)
+}
+
+func (a *SkillAllocationAdmission) Configure(startsPerSecond float64, burst int) {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.startRate = startsPerSecond
+	a.startBurst = float64(burst)
+	a.startTokens = a.startBurst
+	a.startRefillAt = time.Time{}
 }
 
 // Enqueue adds a planner to the lane. The returned token identifies this
@@ -137,10 +162,38 @@ func (a *SkillAllocationAdmission) promoteLocked(now time.Time) {
 		if best == nil {
 			return
 		}
+		if !a.takeStartTokenLocked(now) {
+			return
+		}
 		delete(a.waiters, best.token)
 		best.leaseUntil = now.Add(skillAllocationAdmissionLeaseTTL)
 		a.active[best.token] = best
 	}
+}
+
+func (a *SkillAllocationAdmission) takeStartTokenLocked(now time.Time) bool {
+	if a.startRate <= 0 {
+		return true
+	}
+	if a.startBurst < 1 {
+		return false
+	}
+	if a.startRefillAt.IsZero() {
+		a.startRefillAt = now
+	} else if now.After(a.startRefillAt) {
+		a.startTokens += now.Sub(a.startRefillAt).Seconds() * a.startRate
+		if a.startTokens > a.startBurst {
+			a.startTokens = a.startBurst
+		}
+		a.startRefillAt = now
+	} else if now.Before(a.startRefillAt) {
+		a.startRefillAt = now
+	}
+	if a.startTokens < 1 {
+		return false
+	}
+	a.startTokens--
+	return true
 }
 
 func (a *SkillAllocationAdmission) expireActiveLocked(now time.Time) {

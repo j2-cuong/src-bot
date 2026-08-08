@@ -46,7 +46,7 @@ const (
 
 // recordSize là kích thước một bản ghi đã đóng gói. Xem gsequip.decodeTable cho
 // ý nghĩa từng byte; hai nơi phải khớp nhau.
-const recordSize = 15
+const recordSize = 19
 
 // sexAny đánh dấu món đồ không kén giới tính.
 const sexAny = 0xFF
@@ -60,6 +60,7 @@ type record struct {
 	route      byte
 	category   byte
 	baseSeries byte
+	itemValue  uint32
 }
 
 func main() {
@@ -160,6 +161,14 @@ func readSettingFile(path string, into map[uint64]record) (bool, error) {
 		if series, ok := cellInt(cells, columns, "Series"); ok {
 			entry.baseSeries = clampByte(series)
 		}
+		itemValue, hasItemValue := cellUint32(cells, columns, "ItemValue")
+		if detail == 12 && !hasItemValue {
+			return false, fmt.Errorf("horse %d/%d/%d/%d has invalid ItemValue",
+				genre, detail, particular, level)
+		}
+		if hasItemValue {
+			entry.itemValue = itemValue
+		}
 		if detail == 1 || detail == 2 {
 			if category, ok := cellInt(cells, columns, "Category"); ok {
 				entry.category = clampByte(category)
@@ -204,6 +213,18 @@ func cellInt(cells []string, columns map[string]int, name string) (int, bool) {
 	return value, true
 }
 
+func cellUint32(cells []string, columns map[string]int, name string) (uint32, bool) {
+	index, ok := columns[name]
+	if !ok || index >= len(cells) {
+		return 0, false
+	}
+	value, err := strconv.ParseUint(strings.TrimSpace(cells[index]), 10, 32)
+	if err != nil {
+		return 0, false
+	}
+	return uint32(value), true
+}
+
 func clampByte(value int) byte {
 	if value < 0 {
 		return 0
@@ -236,6 +257,7 @@ func render(records []record) ([]byte, error) {
 		buffer[12] = entry.route
 		buffer[13] = entry.category
 		buffer[14] = entry.baseSeries
+		binary.BigEndian.PutUint32(buffer[15:19], entry.itemValue)
 		blob = append(blob, buffer...)
 	}
 	encoded := base64.StdEncoding.EncodeToString(blob)

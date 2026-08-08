@@ -9,14 +9,81 @@ import (
 )
 
 type teamRuntime struct {
-	spec          *TeamSpec
-	dismissing    bool
-	cooldownUntil time.Time
-	lastCreate    time.Time
-	invited       map[string]time.Time
-	// friendDone marks senders whose bounded retry schedule is exhausted for
-	// every configured PT peer. It is not confirmation from the relation server.
+	spec                 *TeamSpec
+	dismissing           bool
+	cooldownUntil        time.Time
+	relocateBeforeCreate bool
+	relocateMapID        int32
+	relocateSince        time.Time
+	relocateAttempts     int
+	relocateRetryAt      time.Time
+	lastCreate           time.Time
+	invited              map[string]time.Time
+	// friendDone marks senders whose bounded leader/member star is exhausted.
+	// It is not confirmation from the relation server.
 	friendDone map[string]bool
+}
+
+func (c *Coordinator) dispersalMapForRole(role string, offset int) int32 {
+	maps := c.config.DispersalMapIDs
+	if len(maps) == 0 {
+		return c.config.YangzhouMapID
+	}
+	index := 0
+	if info, ok := c.catalog.Role(role); ok && info.TeamNumber > 0 {
+		index = int(info.TeamNumber - 1)
+	} else {
+		for _, char := range strings.ToLower(role) {
+			index += int(char)
+		}
+	}
+	index = (index + offset) % len(maps)
+	if index < 0 {
+		index += len(maps)
+	}
+	return maps[index]
+}
+
+func (c *Coordinator) markConfiguredTeamsForRelocation(party []string, now time.Time, reason string) {
+	marked := make(map[uint16]struct{})
+	for _, role := range party {
+		info, ok := c.catalog.Role(role)
+		if !ok || info.TeamNumber == 0 {
+			continue
+		}
+		if _, exists := marked[info.TeamNumber]; exists {
+			continue
+		}
+		team := c.teams[info.TeamNumber]
+		if team == nil {
+			continue
+		}
+		marked[info.TeamNumber] = struct{}{}
+		team.relocateBeforeCreate = true
+		team.relocateAttempts = 0
+		team.relocateMapID = c.dispersalMapForRole(team.spec.LeaderName, 0)
+		team.relocateSince = now
+		team.relocateRetryAt = time.Time{}
+		c.log("ORG_CONFIG_TEAM_RELOCATE_REQUIRED", "team", team.spec.Number,
+			"leader", team.spec.LeaderName, "map_id", team.relocateMapID, "reason", reason)
+	}
+}
+
+func (c *Coordinator) ensureConfiguredTeamRelocation(team *teamRuntime, state *roleState,
+	now time.Time) {
+	if team == nil || state == nil || team.relocateBeforeCreate ||
+		!strings.EqualFold(team.spec.LeaderName, state.info.RoleName) ||
+		state.snapshot.Kin.TongID == 0 || state.snapshot.MapTemplateID != c.config.YangzhouMapID {
+		return
+	}
+	team.relocateBeforeCreate = true
+	team.relocateAttempts = 0
+	team.relocateMapID = c.dispersalMapForRole(team.spec.LeaderName, 0)
+	team.relocateSince = now
+	team.relocateRetryAt = time.Time{}
+	c.log("ORG_CONFIG_TEAM_RELOCATE_REQUIRED", "team", team.spec.Number,
+		"leader", team.spec.LeaderName, "map_id", team.relocateMapID,
+		"reason", "recover_tong_created_in_yangzhou")
 }
 
 // teamDismissRuntime tracks one Admin command against an actual GS TeamID.
@@ -170,7 +237,11 @@ func (c *Coordinator) planConfiguredTeam(state *roleState, now time.Time) Plan {
 	if team == nil {
 		return Plan{}
 	}
+	c.ensureConfiguredTeamRelocation(team, state, now)
 	if c.activeKinIntentFor(state.info.RoleName) != nil || c.activeTongIntentFor(state.info.RoleName) != nil {
+		return Plan{}
+	}
+	if c.configuredTeamAwaitingTong(team) {
 		return Plan{}
 	}
 	if !team.cooldownUntil.IsZero() {
@@ -187,6 +258,58 @@ func (c *Coordinator) planConfiguredTeam(state *roleState, now time.Time) Plan {
 	leader := c.roleSnapshot(team.spec.LeaderName)
 	if leader == nil || !leader.online || leader.snapshot.PlayerID == 0 {
 		return Plan{State: "team_leader_offline", Reason: team.spec.LeaderName}
+	}
+	if team.relocateBeforeCreate {
+		if !strings.EqualFold(state.info.RoleName, team.spec.LeaderName) {
+			return Plan{}
+		}
+		if state.snapshot.TeamID != 0 {
+			packet := gsteam.BuildLeave()
+			reason := "leave_before_relocate"
+			if state.snapshot.TeamLeaderID != 0 &&
+				state.snapshot.TeamLeaderID == state.snapshot.PlayerID {
+				packet = gsteam.BuildDismiss()
+				reason = "dismiss_before_relocate"
+			}
+			return Plan{Packets: [][]byte{packet}, Hold: true,
+				State: "team_relocate_release", Reason: reason}
+		}
+		if !team.relocateRetryAt.IsZero() && now.Before(team.relocateRetryAt) {
+			return Plan{Hold: true, State: "team_relocate_backoff",
+				Reason: team.relocateRetryAt.Format(time.RFC3339)}
+		}
+		if !team.relocateRetryAt.IsZero() {
+			team.relocateRetryAt = time.Time{}
+			team.relocateSince = now
+		}
+		if state.snapshot.MapTemplateID == team.relocateMapID {
+			team.relocateBeforeCreate = false
+			team.relocateSince = time.Time{}
+			team.relocateAttempts = 0
+			c.log("ORG_CONFIG_TEAM_RELOCATED", "team", team.spec.Number,
+				"leader", team.spec.LeaderName, "map_id", team.relocateMapID)
+		} else {
+			if team.relocateSince.IsZero() {
+				team.relocateSince = now
+			}
+			if now.Sub(team.relocateSince) > c.config.TravelTimeout {
+				team.relocateAttempts++
+				team.relocateMapID = c.dispersalMapForRole(team.spec.LeaderName, team.relocateAttempts)
+				team.relocateSince = now
+				if team.relocateAttempts%3 == 0 {
+					team.relocateRetryAt = now.Add(c.config.SyncTimeout)
+					c.log("ORG_CONFIG_TEAM_RELOCATE_BACKOFF", "team", team.spec.Number,
+						"attempt", team.relocateAttempts+1, "map_id", team.relocateMapID,
+						"retry_at", team.relocateRetryAt.Format(time.RFC3339))
+					return Plan{Hold: true, State: "team_relocate_backoff",
+						Reason: team.relocateRetryAt.Format(time.RFC3339)}
+				}
+				c.log("ORG_CONFIG_TEAM_RELOCATE_RETRY", "team", team.spec.Number,
+					"attempt", team.relocateAttempts+1, "map_id", team.relocateMapID)
+			}
+			return Plan{Travel: true, TravelMapID: team.relocateMapID,
+				State: "team_relocate", Reason: fmt.Sprintf("team:%d", team.spec.Number)}
+		}
 	}
 	if !strings.EqualFold(state.info.RoleName, team.spec.LeaderName) {
 		if c.shouldDismissOrphanedConfiguredTeam(team, state, leader) {
@@ -247,6 +370,26 @@ func (c *Coordinator) planConfiguredTeam(state *roleState, now time.Time) Plan {
 	return Plan{State: "team_active", Reason: fmt.Sprintf("team:%d", team.spec.Number)}
 }
 
+func (c *Coordinator) configuredTeamAwaitingTong(team *teamRuntime) bool {
+	if team == nil {
+		return false
+	}
+	leader := c.roleSnapshot(team.spec.LeaderName)
+	if leader == nil || leader.snapshot.Kin.KinID == 0 || leader.snapshot.Kin.TongID != 0 {
+		return false
+	}
+	info, ok := c.catalog.Role(team.spec.LeaderName)
+	if !ok || info.TongName == "" {
+		return false
+	}
+	kin, ok := c.catalog.Kin(info.KinName)
+	if !ok || !strings.EqualFold(kin.LeaderName, team.spec.LeaderName) {
+		return false
+	}
+	tong := c.tongs[strings.ToLower(info.TongName)]
+	return tong != nil && tong.state != tongDone && tong.state != tongBlocked
+}
+
 // When the configured captain disconnects, GameCenter promotes another member.
 // Once the configured captain is back and free, a party containing only this
 // configured roster is an orphaned automatic party, not a manual party. Its
@@ -285,8 +428,8 @@ func rosterHasOutsider(roster, configured []string) bool {
 }
 
 // planRitualTeamRelease gives Kin/Tong founding teams priority over persistent
-// teams. A Kin member may leave, but every Tong participant is a Kin captain
-// and must dismiss the old party so the server cannot transfer its captaincy.
+// teams. Only the actual server captain may dismiss; ordinary members leave
+// during pre-create teardown and wait for the captain after a ritual succeeds.
 func (c *Coordinator) planRitualTeamRelease(state *roleState, now time.Time) (Plan, bool) {
 	leaderName, party, ok := c.ritualPartyFor(state.info.RoleName)
 	if !ok || state.snapshot.TeamID == 0 {
@@ -295,9 +438,7 @@ func (c *Coordinator) planRitualTeamRelease(state *roleState, now time.Time) (Pl
 	releaseRequired := false
 	kinIntent := c.activeKinIntentFor(state.info.RoleName)
 	if kin := kinIntent; kin != nil {
-		leader := c.roleSnapshot(kin.spec.LeaderName)
-		releaseRequired = kin.state == kinBlocked ||
-			leader != nil && leader.snapshot.Kin.KinID != 0
+		releaseRequired = kin.state == kinBlocked || kin.state == kinReturnRelease
 	}
 	tongIntent := c.activeTongIntentFor(state.info.RoleName)
 	if tong := tongIntent; tong != nil {
@@ -314,21 +455,29 @@ func (c *Coordinator) planRitualTeamRelease(state *roleState, now time.Time) (Pl
 		!rosterHasOutsider(state.snapshot.TeamMembers, party) && !releaseRequired {
 		return Plan{}, false
 	}
+	if kinIntent != nil && kinIntent.state == kinReturnRelease && leader != nil &&
+		state.snapshot.TeamLeaderID == leader.snapshot.PlayerID &&
+		!rosterHasOutsider(state.snapshot.TeamMembers, party) {
+		if !strings.EqualFold(state.info.RoleName, leaderName) {
+			return Plan{Hold: true, State: "ritual_release_wait", Reason: "captain_dismiss_pending"}, true
+		}
+		return Plan{Packets: [][]byte{gsteam.BuildDismiss()}, Hold: true,
+			State: "ritual_dismiss_team", Reason: "kin_transport_complete"}, true
+	}
+	if tongIntent != nil && releaseRequired && leader != nil &&
+		state.snapshot.TeamLeaderID == leader.snapshot.PlayerID &&
+		!rosterHasOutsider(state.snapshot.TeamMembers, party) {
+		if !strings.EqualFold(state.info.RoleName, leaderName) {
+			return Plan{Hold: true, State: "ritual_release_wait", Reason: "guild_captain_dismiss_pending"}, true
+		}
+		return Plan{Packets: [][]byte{gsteam.BuildDismiss()}, Hold: true,
+			State: "ritual_dismiss_team", Reason: "tong_ritual_complete"}, true
+	}
 	packet := gsteam.BuildLeave()
 	action := "ritual_leave_team"
-	// Before the Tong ritual is assembled, every participant can still captain
-	// a distinct persistent team and must dismiss it. Once all participants
-	// share the master's team, only the ritual master dismisses; members leave.
-	tongDismissRequired := false
-	if tongIntent != nil && len(tongIntent.party) != 0 {
-		master := c.roleSnapshot(tongIntent.party[0])
-		tongTeamAssembled := master != nil && master.snapshot.TeamID != 0 &&
-			master.snapshot.TeamID == state.snapshot.TeamID
-		tongDismissRequired = !tongTeamAssembled ||
-			strings.EqualFold(state.info.RoleName, tongIntent.party[0])
-	}
-	if tongDismissRequired ||
-		(state.snapshot.TeamLeaderID != 0 && state.snapshot.TeamLeaderID == state.snapshot.PlayerID) {
+	// The server accepts Dismiss only from the actual captain. Tong participants
+	// can still be ordinary members of their persistent party during teardown.
+	if state.snapshot.TeamLeaderID != 0 && state.snapshot.TeamLeaderID == state.snapshot.PlayerID {
 		packet = gsteam.BuildDismiss()
 		action = "ritual_dismiss_team"
 	}
@@ -373,13 +522,18 @@ func (c *Coordinator) queueRitualTeamTeardown(party []string, kind, name string)
 // finalizeReleasedRitualParties clears a completed release from any online
 // participant's tick. This must not depend on the Kin/Tong leader remaining
 // connected after a create confirmation or a blocked ritual.
-func (c *Coordinator) finalizeReleasedRitualParties() {
+func (c *Coordinator) finalizeReleasedRitualParties(now time.Time) {
 	for _, kin := range c.kins {
 		if len(kin.party) == 0 || !c.kinPartyReleaseFinalizable(kin) ||
 			!c.ritualPartyReleased(kin.party) {
 			continue
 		}
 		kin.party = nil
+		leader := c.roleSnapshot(kin.spec.LeaderName)
+		if leader != nil && leader.snapshot.Kin.KinID != 0 {
+			kin.relocationDone = true
+			c.setKinState(kin, kinInviteMembers, now, "server_team_teardown_confirmed")
+		}
 		c.log("ORG_PARTY_RELEASED", "kind", "kin", "kin", kin.spec.Name,
 			"reason", "server_team_teardown_confirmed")
 	}
@@ -387,6 +541,14 @@ func (c *Coordinator) finalizeReleasedRitualParties() {
 		if len(tong.party) == 0 || !c.tongPartyReleaseFinalizable(tong) ||
 			!c.ritualPartyReleased(tong.party) {
 			continue
+		}
+		master := c.roleSnapshot(tong.party[0])
+		if (master != nil && master.snapshot.Kin.TongID != 0) || tong.state == tongBlocked {
+			reason := "tong_created"
+			if tong.state == tongBlocked {
+				reason = "tong_ritual_blocked"
+			}
+			c.markConfiguredTeamsForRelocation(tong.party, now, reason)
 		}
 		tong.party = nil
 		c.log("ORG_PARTY_RELEASED", "kind", "tong", "tong", tong.spec.Name,
@@ -398,11 +560,7 @@ func (c *Coordinator) kinPartyReleaseFinalizable(kin *kinRuntime) bool {
 	if kin == nil {
 		return false
 	}
-	if kin.state == kinBlocked {
-		return true
-	}
-	leader := c.roleSnapshot(kin.spec.LeaderName)
-	return leader != nil && leader.snapshot.Kin.KinID != 0
+	return kin.state == kinBlocked || kin.state == kinReturnRelease
 }
 
 func (c *Coordinator) tongPartyReleaseFinalizable(tong *tongRuntime) bool {

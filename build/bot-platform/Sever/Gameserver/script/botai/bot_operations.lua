@@ -87,9 +87,44 @@ tb.tbEffects = tb.tbEffects or {};
 tb.tbPendingEffects = tb.tbPendingEffects or {};
 tb.tbRoleInFlight = tb.tbRoleInFlight or {};
 tb.tbRuntimeFailed = tb.tbRuntimeFailed or {};
-tb.nRuntimeRevision = 10;
+tb.nRuntimeRevision = 11;
 tb.nRosterLoaded = 0;
 tb.nLedgerLoaded = 0;
+tb.nLogOK = tb.nLogOK or 0;
+tb.nLogRejected = tb.nLogRejected or 0;
+tb.nLogRetry = tb.nLogRetry or 0;
+tb.nLogSummaryAt = tb.nLogSummaryAt or 0;
+
+function tb:BridgeTime()
+	local nNow = GetCurServerTime();
+	if (not nNow or nNow <= 0) then
+		return GetTime();
+	end
+	return nNow;
+end
+
+function tb:LogSummary(nNow)
+	nNow = nNow or GetTime();
+	if (self.nLogSummaryAt <= 0) then
+		self.nLogSummaryAt = nNow;
+		return;
+	end
+	if (nNow - self.nLogSummaryAt < 60) then
+		return;
+	end
+	if (self.nLogOK > 0 or self.nLogRejected > 0 or self.nLogRetry > 0) then
+		local nPending = 0;
+		for _ in pairs(self.tbPendingEffects or {}) do
+			nPending = nPending + 1;
+		end
+		print(string.format("[BotOperations] summary ok=%d rejected=%d retry=%d pending=%d",
+			self.nLogOK, self.nLogRejected, self.nLogRetry, nPending));
+	end
+	self.nLogOK = 0;
+	self.nLogRejected = 0;
+	self.nLogRetry = 0;
+	self.nLogSummaryAt = nNow;
+end
 
 function tb:Start()
 	if (self.nTimerId and self.nStartedRevision == self.nRuntimeRevision) then
@@ -113,6 +148,10 @@ function tb:Start()
 	self.nLedgerLoaded = GetTime();
 	self.nTimerId = Timer:Register(self.nPollSeconds * Env.GAME_FPS, self.OnTimer, self);
 	self.nStartedRevision = self.nRuntimeRevision;
+	local nClockDelta = self:BridgeTime() - GetTime();
+	if (math.abs(nClockDelta) > self.nHeartbeatFutureSkew) then
+		print(string.format("[BotOperations] clock_domain_warning delta=%d", nClockDelta));
+	end
 	print("[BotOperations] enabled, poll="..self.nPollSeconds.."s");
 	return 1;
 end
@@ -635,8 +674,13 @@ function tb:Finish(szRequestId, szRole, szOperation, szStatus, szDetail)
 	if (self.tbRoleInFlight[szRole] == szRequestId) then
 		self.tbRoleInFlight[szRole] = nil;
 	end
-	print(string.format("[BotOperations] %s role=%s op=%s status=%s detail=%s",
-		szRequestId, szRole, szOperation, szStatus, szDetail or ""));
+	if (szStatus == "OK") then
+		self.nLogOK = self.nLogOK + 1;
+	else
+		self.nLogRejected = self.nLogRejected + 1;
+		print(string.format("[BotOperations] %s role=%s op=%s status=%s detail=%s",
+			szRequestId, szRole, szOperation, szStatus, szDetail or ""));
+	end
 	return 1;
 end
 
@@ -694,7 +738,7 @@ function tb:BuildPendingEffectRow(szRequestId, tbEffect, nNow)
 	return nil;
 end
 
-function tb:ProcessPendingEffects(nNow)
+function tb:ProcessPendingEffects(nGameNow, nBridgeNow)
 	local tbRequestIds = {};
 	for szRequestId in pairs(self.tbPendingEffects or {}) do
 		tbRequestIds[#tbRequestIds + 1] = szRequestId;
@@ -703,9 +747,9 @@ function tb:ProcessPendingEffects(nNow)
 	local nWork = 0;
 	for _, szRequestId in ipairs(tbRequestIds) do
 		local tbEffect = self.tbPendingEffects[szRequestId];
-		local tbRow = tbEffect and self:BuildPendingEffectRow(szRequestId, tbEffect, nNow);
+		local tbRow = tbEffect and self:BuildPendingEffectRow(szRequestId, tbEffect, nBridgeNow);
 		if (tbRow) then
-			local bAttempted, nRowWork = self:ProcessRowProtected(tbRow, nNow);
+			local bAttempted, nRowWork = self:ProcessRowProtected(tbRow, nGameNow, nBridgeNow);
 			if (bAttempted == 1) then
 				nHandled = nHandled + 1;
 				nWork = nWork + math.max(1, tonumber(nRowWork) or 1);
@@ -732,20 +776,22 @@ function tb:OnTimer()
 end
 
 function tb:OnTimerUnsafe()
-	local nNow = GetTime();
-	if (nNow - self.nRosterLoaded >= self.nRosterReload) then
+	local nGameNow = GetTime();
+	local nBridgeNow = self:BridgeTime();
+	self:LogSummary(nGameNow);
+	if (nGameNow - self.nRosterLoaded >= self.nRosterReload) then
 		self:LoadRoster();
 		self:LoadPolicy();
 	end
 	self:LoadOnline();
-	if (nNow - self.nLedgerLoaded >= self.nLedgerReload) then
-		self:LoadProcessed(nNow);
+	if (nGameNow - self.nLedgerLoaded >= self.nLedgerReload) then
+		self:LoadProcessed(nGameNow);
 		self:LoadDaily();
-		self:LoadEffects(nNow);
-		self.nLedgerLoaded = nNow;
+		self:LoadEffects(nGameNow);
+		self.nLedgerLoaded = nGameNow;
 	end
 
-	local nHandled, nWork = self:ProcessPendingEffects(nNow);
+	local nHandled, nWork = self:ProcessPendingEffects(nGameNow, nBridgeNow);
 	if (nHandled >= self.nMaxPerPoll or nWork >= self.nMaxWorkPerPoll) then
 		return 1;
 	end
@@ -754,7 +800,7 @@ function tb:OnTimerUnsafe()
 		return 1;
 	end
 	for nRow = 1, #tbFile do
-		local bAttempted, nRowWork = self:ProcessRowProtected(tbFile[nRow], nNow);
+		local bAttempted, nRowWork = self:ProcessRowProtected(tbFile[nRow], nGameNow, nBridgeNow);
 		if (bAttempted == 1) then
 			nHandled = nHandled + 1;
 			nWork = nWork + math.max(1, tonumber(nRowWork) or 1);
@@ -766,13 +812,14 @@ function tb:OnTimerUnsafe()
 	return 1;
 end
 
-function tb:ProcessRowProtected(tbRow, nNow)
+function tb:ProcessRowProtected(tbRow, nGameNow, nBridgeNow)
 	local szRequestId = tbRow and tbRow[2];
 	if (szRequestId and self.tbRuntimeFailed[szRequestId]) then
 		return 0;
 	end
 	local nGlobalDepth = Setting.tbGolbalObjStack and #Setting.tbGolbalObjStack or 0;
-	local bCall, bAttempted, nRowWork = Lib:CallBack({ self.ProcessRow, self, tbRow, nNow });
+	local bCall, bAttempted, nRowWork = Lib:CallBack({
+		self.ProcessRow, self, tbRow, nGameNow, nBridgeNow });
 	if (bCall) then
 		return bAttempted, nRowWork;
 	end
@@ -792,7 +839,7 @@ function tb:ProcessRowProtected(tbRow, nNow)
 	return 1, 1;
 end
 
-function tb:ProcessRow(tbRow, nNow)
+function tb:ProcessRow(tbRow, nGameNow, nBridgeNow)
 	tbRow = self:NormalizeRequestRow(tbRow);
 	if (not tbRow or #tbRow < 6 or (tbRow[1] ~= "v1" and tbRow[1] ~= "v2")) then
 		return 0;
@@ -822,7 +869,8 @@ function tb:ProcessRow(tbRow, nNow)
 			szOperation == "RESET_SKILL_POINT" or
 			szOperation == "SKILLBOOK_TRAIN") and
 		nExistingPhase >= self.EFFECT_PHASE_MUTATION_INTENT and 1 or 0;
-	if ((nNow - nIssuedAt > self.nMaxAgeSeconds or nIssuedAt - nNow > self.nMaxAgeSeconds) and
+	if ((nBridgeNow - nIssuedAt > self.nMaxAgeSeconds or
+		nIssuedAt - nBridgeNow > self.nMaxAgeSeconds) and
 		not tbExistingEffect) then
 		self:Finish(szRequestId, szRole, szOperation, "REJECTED", "expired");
 		return 1, 1;
@@ -858,9 +906,9 @@ function tb:ProcessRow(tbRow, nNow)
 			self:Finish(szRequestId, szRole, szOperation, "REJECTED", "bot_session_mismatch");
 			return 1, 1;
 		end
-		if (self:IsAlive(szRole, nNow, szSessionToken) ~= 1) then
+		if (self:IsAlive(szRole, nBridgeNow, szSessionToken) ~= 1) then
 			self:LoadOnline();
-			if (self:IsAlive(szRole, nNow, szSessionToken) ~= 1) then
+			if (self:IsAlive(szRole, nBridgeNow, szSessionToken) ~= 1) then
 				return 0;
 			end
 		end
@@ -888,7 +936,7 @@ function tb:ProcessRow(tbRow, nNow)
 	if (szOperation == "LIFESKILL_LEVEL") then
 		bOK, szDetail = self:ProcessLifeSkill(pPlayer, tbOperationRow);
 	elseif (szOperation == "PARTY_DAILY_RESOURCE") then
-		bOK, szDetail, nWork = self:ProcessDailyResource(pPlayer, tbOperationRow, nNow);
+		bOK, szDetail, nWork = self:ProcessDailyResource(pPlayer, tbOperationRow, nBridgeNow);
 	elseif (szOperation == "CRAFT_GOODS_CASH") then
 		bOK, szDetail = self:ProcessCraftGoodsCash(pPlayer, tbOperationRow);
 	elseif (szOperation == "REPAIR_KIMTE") then
@@ -916,8 +964,7 @@ function tb:ProcessRow(tbRow, nNow)
 		return 1, 1;
 	end
 	if (bRetry == 1) then
-		print(string.format("[BotOperations] retry_pending request=%s role=%s op=%s detail=%s",
-			szRequestId, szRole, szOperation, szDetail or ""));
+		self.nLogRetry = self.nLogRetry + 1;
 		return 1, nWork or 1;
 	end
 	self:Finish(szRequestId, szRole, szOperation, bOK == 1 and "OK" or "REJECTED", szDetail);
@@ -1291,7 +1338,7 @@ function tb:ConfiguredTeamSize(nTeam)
 	return nCount;
 end
 
-function tb:ProcessDailyResource(pPlayer, tbRow, nNow)
+function tb:ProcessDailyResource(pPlayer, tbRow, nBridgeNow)
 	local nTeam = tonumber(tbRow[5]);
 	local tbLeader = self.tbRoster[pPlayer.szName];
 	if (not nTeam or not tbLeader or tbLeader.nTeam ~= nTeam or tbLeader.nPosition ~= 1) then
@@ -1329,7 +1376,7 @@ function tb:ProcessDailyResource(pPlayer, tbRow, nNow)
 		if (not tbConfigured or tbConfigured.nTeam ~= nTeam) then
 			return 0, "party_contains_non_roster_member";
 		end
-		if (self:IsAlive(pMember.szName, nNow, tbConfigured.szSessionToken) ~= 1) then
+		if (self:IsAlive(pMember.szName, nBridgeNow, tbConfigured.szSessionToken) ~= 1) then
 			return 0, "party_member_bot_offline";
 		end
 		tbMembers[#tbMembers + 1] = pMember;

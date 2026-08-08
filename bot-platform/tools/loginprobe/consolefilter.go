@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"strings"
+
+	"kiemthe/bot-platform/bot-runtime/botlog"
 )
 
 // installConsoleFilter thay os.Stdout bằng đầu ghi của một pipe, rồi lọc lại
@@ -28,6 +30,7 @@ func installConsoleFilter() {
 		return
 	}
 	os.Stdout = writer
+	botlog.SetConsoleFilter(consoleLineAllowed)
 
 	go func() {
 		scanner := bufio.NewScanner(reader)

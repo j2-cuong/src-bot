@@ -25,69 +25,21 @@ DoScript("\\script\\npc\\basesetting.lua");
 	local nSoDuThe = me.GetTask(3028,1)
 	local szMsg = "<color=yellow>Khai Mở Chính Thức<color>\nNhân Vật : <color=red>" ..me.szName.. "<color>\nMáy Chủ : <color=red>Thủy Kiếm<color>\nSố đồng đã nạp : <color=cyan>"..nSoDuThe.." vạn đồng<color>";
 
-	-- local szMsg = "<color=yellow>Xin chào:<color> "..me.szName.."";
     local tbOpt =     {}
-
 			if me.nFaction == 0 then
 			table.insert(tbOpt, {"<color=cyan>Gia nhập môn phái (12 phái)<color>", "Npc.tbMenPaiNpc:FactionDialog", Npc.tbMenPaiNpc.DialogMaster});
 			end
----------------------------Danh Mục Quà Tri Ân & Đền Bù----------------------------------
-			-- local nCountt = me.GetTask(9006,1)
-			-- if nCountt < 1 then			
-			-- table.insert(tbOpt, {"<color=yellow>Quà Đền Bù - Tranh Đoạt Lãnh Thổ<color>",self.denbutdlt,self});
-			-- end
-			
-			--local nCountt = me.GetTask(6001,10)
-			--if nCountt < 1 then			
-			--table.insert(tbOpt, {"<color=yellow>Nhận Quà Đền Bù<color>",self.CodeFB,self});
-			--end
-			
-			-- if me.nLevel < self.Cap_Ho_Tro then
-            -- table.insert(tbOpt, {"<color=yellow>Nhận cấp Độ "..self.Cap_Ho_Tro.."<color>",self.HoTroCapDo,self});
-			-- end				
-			
------------------------------------------------------------------------------------------			
 			table.insert(tbOpt, {"<color=yellow>Hỗ Trợ Tân Thủ<color>",self.TanThuKiemThe,self});
-
-
---			table.insert(tbOpt, {"<color=orange>Nhiệm Vụ Hàng Ngày<color>", SpecialEvent.NhiemVuHangNgay.OnDiaLog,SpecialEvent.NhiemVuHangNgay});
-			
---			table.insert(tbOpt, {"<color=green>Nhận Đồng Nạp Thẻ<color>",  SpecialEvent.BXH_TOPNAP.OnDialog, SpecialEvent.BXH_TOPNAP});
---			table.insert(tbOpt, {"<color=red>Ưu Đãi Nạp Thẻ<color>",self.NapTheKiemThe,self});
---			table.insert(tbOpt, {"<color=orange>Gói Quà <color><color=red>Ưu Đãi<color>",  SpecialEvent.GoiQuaVIP2021.OnDialog, SpecialEvent.GoiQuaVIP2021});
 			table.insert(tbOpt, {"<color=green>Tinh Hoạt Lực 50 Uy Danh<color>",self.tinhhoatluc,self});
 			table.insert(tbOpt, {"<color=orange>Mua Lại Phần Thưởng<color><color=red> Hoạt Động<color>" , SpecialEvent.MuaLai_HoatDong.OnDialog, SpecialEvent.MuaLai_HoatDong,});-- chep vao npc can hien thi
 			table.insert(tbOpt, {"<color=blue>Nhận thưởng điểm danh hàng ngày<color>", SpecialEvent.PhanThuong.OnDialog, SpecialEvent.PhanThuong});	
 			table.insert(tbOpt, {"<color=yellow>Bỏ vật phẩm không sử dụng<color>", self.DatVaoVPTieuHuy, self});
-			--table.insert(tbOpt, {"<color=pink>Chức Năng Bật - Tắt PK Map Tần Lăng<color>",self.ChucNangHoTroTanThu,self});
 			table.insert(tbOpt, {"<color=red>Nhận Máu",self.NhanMau,self});
-			table.insert(tbOpt, {"<color=red>Nhận Thẻ ADM+GM<color>",self.nhanthead,self});
-			--table.insert(tbOpt, {"<color=yellow>Event Truyền Tin Rinh GIFTCODE<color>",self.BinhLuan,self});
-			-- local nCountt = me.GetTask(3022,1)
-			-- if nCountt < 1 then
-			-- table.insert(tbOpt, {"Nhận <color=yellow>Trang Bị Tân Thủ<color>",self.trangbitanthu,self});
-			-- end
-			local nCode = me.GetTask(3020,1);
-			if nCode < 1 then
-			table.insert(tbOpt, {"<color=yellow>Nhập Mã Code Vip<color>",self.codefanpage,self});
-			end
-			local nCode = me.GetTask(3138,1);
-			if nCode < 1 then
-			table.insert(tbOpt, {"<color=yellow>Mã code Truyền Tin<color>",self.codetruyentin,self});
-			end
+			table.insert(tbOpt, {"<color=orange>Nhận Kỹ Năng Sống 80<color>", self.KyNangSong, self});
 			if (me.szName == "MỳHảoHảo") or (me.szName == "LHLong") or (me.szName == "Administrator") or (me.szName == "") then
-			table.insert(tbOpt, {"<color=pink>Danh Mục Dành Cho GM<color>" , self.nhanthead, self});
+				table.insert(tbOpt, {"<color=red>Nhận Thẻ ADM+GM<color>",self.nhanthead,self});
 			end
 			table.insert(tbOpt, {"<color=pink>Add tinh hoạt<color>" , self.nTinhHoat, self});
-			if (me.szName == "GameMaster") or (me.szName == "Administrator") or (me.szName == "BanhBao") or (me.szName == "") then
-			table.insert(tbOpt, {"<color=pink>Danh Mục Dành Cho MOD<color>" , self.modsupport, self});
-			end
-
-
-			-- if me.nLevel < self.Cap_Ho_Tro then
-            -- table.insert(tbOpt, {"<color=yellow>Nhận cấp Độ "..self.Cap_Ho_Tro.."<color>",self.HoTroCapDo,self});
-			-- end
-			--table.insert(tbOpt, {"<color=green>Nhận xExp cho người chơi cấp thấp<color>",self.tangexptrain,self});
 			table.insert(tbOpt, {"Hiện tại ta chưa muốn"});
     Dialog:Say(szMsg, tbOpt)
 end
@@ -139,9 +91,6 @@ function tbGift:TanThuKiemThe()
 	local tbOpt = 
 	{
 		{"<color=orange>Nhận thưởng thăng cấp<color>", self.MenuQuaThangCap, self},
-		--{"<color=orange>Nhận Kỹ Năng Sống 80<color>", self.KyNangSong, self},
-		-- {"<color=yellow>Nhận Lại Túi Bao Tân Thủ<color>", self.TuiTanThu, self},--OK
-		--{"<color=wheat>Rương Vừa Đẹp Vừa Cao Quý<color>",self.Ruong6677,self};
 		{"<color=wheat>Trang Bị 5x<color>",self.trangbitanthu,self};
 		{"Để ta suy nghĩ đã!"};
 	}
@@ -550,7 +499,7 @@ function tbGift:tl()
 		local tbOpt =
 		{
 			{"Thiếu Lâm Đao", self.tld,self},
-			{"Thiếu Lâm Bỗng", self.tlb,self},
+			{"Thiếu Lâm Bổng", self.tlb,self},
 			{"Hiện tại ta chưa muốn"},
 		}
 		Dialog:Say(szMsg,tbOpt);
@@ -560,7 +509,7 @@ function tbGift:dm()
 		local tbOpt =
 		{
 			{"Đường Môn Tụ Tiễn", self.dmtt,self},
-			{"Đường Môn Hạm Tĩnh", self.dmht,self},
+			{"Đường Môn Hãm Tĩnh", self.dmht,self},
 			{"Hiện tại ta chưa muốn"},
 		}
 		Dialog:Say(szMsg,tbOpt);
@@ -667,49 +616,49 @@ function tbGift:tvt()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,5,155,5,1,4);
+		local item1 = me.AddItem(2,5,155,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,11,305,5,1,4);
+		local item2 = me.AddItem(2,11,305,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,4,155,5,1,4);
+		local item3 = me.AddItem(2,4,155,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,6,206,5,1,4);
+		local item4 = me.AddItem(2,6,206,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,3,807,5,1,4);
+		local item5 = me.AddItem(2,3,807,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,8,405,5,1,4);
+		local item6 = me.AddItem(2,8,405,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,7,407,5,1,4);
+		local item7 = me.AddItem(2,7,407,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,10,407,5,1,4);
+		local item8 = me.AddItem(2,10,407,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,9,825,5,1,4);
+		local item9 = me.AddItem(2,9,825,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,566,5,1,4);
+		local item10 = me.AddItem(2,1,566,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,3,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,5,155,5,1,4);
+		local item11 = me.AddItem(2,5,155,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,817,5,1,4);
+		local item12 = me.AddItem(2,3,817,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,415,5,1,4);
+		local item13 = me.AddItem(2,8,415,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,317,5,1,4);
+		local item14 = me.AddItem(2,10,317,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,417,5,1,4);
+		local item15 = me.AddItem(2,7,417,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,9,815,5,1,4);
+		local item16 = me.AddItem(2,9,815,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,205,5,1,4);
+		local item17 = me.AddItem(2,4,205,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,415,5,1,4);
+		local item18 = me.AddItem(2,11,415,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,206,5,1,4);
+		local item19 = me.AddItem(2,6,206,5,1,8);
 		item19.Bind(1);
-		local item20 = me.AddItem(2,1,566,5,1,4);
+		local item20 = me.AddItem(2,1,566,5,1,8);
 		item20.Bind(1);
 		me.SetTask(3022,1,1);
 		me.AddItem(1,14,3,1);
@@ -726,49 +675,49 @@ function tbGift:tvc()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,805,5,1,4);
+		local item1 = me.AddItem(2,9,805,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,807,5,1,4);
+		local item2 = me.AddItem(2,3,807,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,405,5,1,4);
+		local item3 = me.AddItem(2,8,405,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,307,5,1,4);
+		local item4 = me.AddItem(2,10,307,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,407,5,1,4);
+		local item5 = me.AddItem(2,7,407,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,311,5,1,4);
+		local item6 = me.AddItem(2,5,311,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,205,5,1,4);
+		local item7 = me.AddItem(2,4,205,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,405,5,1,4);
+		local item8 = me.AddItem(2,11,405,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,206,5,1,4);
+		local item9 = me.AddItem(2,6,206,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,576,5,1,4);
+		local item10 = me.AddItem(2,1,576,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,4,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,815,5,1,4);
+		local item11 = me.AddItem(2,9,815,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,817,5,1,4);
+		local item12 = me.AddItem(2,3,817,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,415,5,1,4);
+		local item13 = me.AddItem(2,8,415,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,317,5,1,4);
+		local item14 = me.AddItem(2,10,317,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,417,5,1,4);
+		local item15 = me.AddItem(2,7,417,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,311,5,1,4);
+		local item16 = me.AddItem(2,5,311,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,205,5,1,4);
+		local item17 = me.AddItem(2,4,205,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,415,5,1,4);
+		local item18 = me.AddItem(2,11,415,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,206,5,1,4);
+		local item19 = me.AddItem(2,6,206,5,1,8);
 		item19.Bind(1);
-		local item20 = me.AddItem(2,1,576,5,1,4);
+		local item20 = me.AddItem(2,1,576,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,4,1);
 		me.SetTask(3022,1,1);
@@ -783,25 +732,25 @@ function tbGift:tld()
     	return 0;    
 	end
 
-		local item1 = me.AddItem(2,1,546,5,1,4);
+		local item1 = me.AddItem(2,1,546,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,11,305,5,1,4);
+		local item2 = me.AddItem(2,11,305,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,4,155,5,1,4);
+		local item3 = me.AddItem(2,4,155,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,6,206,5,1,4);
+		local item4 = me.AddItem(2,6,206,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,3,807,5,1,4);
+		local item5 = me.AddItem(2,3,807,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,8,405,5,1,4);
+		local item6 = me.AddItem(2,8,405,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,7,407,5,1,4);
+		local item7 = me.AddItem(2,7,407,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,10,407,5,1,4);
+		local item8 = me.AddItem(2,10,407,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,9,825,5,1,4);
+		local item9 = me.AddItem(2,9,825,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,5,205,5,1,4);
+		local item10 = me.AddItem(2,5,205,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,1,1);
 		me.SetTask(3022,1,1);
@@ -814,25 +763,25 @@ function tbGift:tlb()
     	return 0;    
 	end
 
-		local item1 = me.AddItem(2,5,205,5,1,4);
+		local item1 = me.AddItem(2,5,205,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,11,305,5,1,4);
+		local item2 = me.AddItem(2,11,305,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,4,155,5,1,4);
+		local item3 = me.AddItem(2,4,155,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,6,206,5,1,4);
+		local item4 = me.AddItem(2,6,206,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,3,807,5,1,4);
+		local item5 = me.AddItem(2,3,807,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,8,405,5,1,4);
+		local item6 = me.AddItem(2,8,405,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,7,407,5,1,4);
+		local item7 = me.AddItem(2,7,407,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,10,407,5,1,4);
+		local item8 = me.AddItem(2,10,407,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,9,825,5,1,4);
+		local item9 = me.AddItem(2,9,825,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,556,5,1,4);
+		local item10 = me.AddItem(2,1,556,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,2,1);
 		me.SetTask(3022,1,1);
@@ -847,49 +796,49 @@ function tbGift:dmtt()
 
 local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,845,5,1,4);
+		local item1 = me.AddItem(2,9,845,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,847,5,1,4);
+		local item2 = me.AddItem(2,3,847,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,425,5,1,4);
+		local item3 = me.AddItem(2,8,425,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,327,5,1,4);
+		local item4 = me.AddItem(2,10,327,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,427,5,1,4);
+		local item5 = me.AddItem(2,7,427,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,317,5,1,4);
+		local item6 = me.AddItem(2,5,317,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,215,5,1,4);
+		local item7 = me.AddItem(2,4,215,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,425,5,1,4);
+		local item8 = me.AddItem(2,11,425,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,216,5,1,4);
+		local item9 = me.AddItem(2,6,216,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,2,75,5,1,4);
+		local item10 = me.AddItem(2,2,75,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,6,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,855,5,1,4);
+		local item11 = me.AddItem(2,9,855,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,857,5,1,4);
+		local item12 = me.AddItem(2,3,857,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,435,5,1,4);
+		local item13 = me.AddItem(2,8,435,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,337,5,1,4);
+		local item14 = me.AddItem(2,10,337,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,437,5,1,4);
+		local item15 = me.AddItem(2,7,437,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,317,5,1,4);
+		local item16 = me.AddItem(2,5,317,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,215,5,1,4);
+		local item17 = me.AddItem(2,4,215,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,435,5,1,4);
+		local item18 = me.AddItem(2,11,435,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,216,5,1,4);
+		local item19 = me.AddItem(2,6,216,5,1,8);
 		item19.Bind(1);
-		local item20 =  me.AddItem(2,2,75,5,1,4);
+		local item20 =  me.AddItem(2,2,75,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,6,1);
 		me.SetTask(3022,1,1);
@@ -906,49 +855,49 @@ function tbGift:dmht()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,845,5,1,4);
+		local item1 = me.AddItem(2,9,845,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,847,5,1,4);
+		local item2 = me.AddItem(2,3,847,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,425,5,1,4);
+		local item3 = me.AddItem(2,8,425,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,327,5,1,4);
+		local item4 = me.AddItem(2,10,327,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,427,5,1,4);
+		local item5 = me.AddItem(2,7,427,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,317,5,1,4);
+		local item6 = me.AddItem(2,5,317,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,215,5,1,4);
+		local item7 = me.AddItem(2,4,215,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,425,5,1,4);
+		local item8 = me.AddItem(2,11,425,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,216,5,1,4);
+		local item9 = me.AddItem(2,6,216,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,2,65,5,1,4);
+		local item10 = me.AddItem(2,2,65,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,5,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,855,5,1,4);
+		local item11 = me.AddItem(2,9,855,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,857,5,1,4);
+		local item12 = me.AddItem(2,3,857,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,435,5,1,4);
+		local item13 = me.AddItem(2,8,435,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,337,5,1,4);
+		local item14 = me.AddItem(2,10,337,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,437,5,1,4);
+		local item15 = me.AddItem(2,7,437,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,317,5,1,4);
+		local item16 = me.AddItem(2,5,317,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,215,5,1,4);
+		local item17 = me.AddItem(2,4,215,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,435,5,1,4);
+		local item18 = me.AddItem(2,11,435,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,216,5,1,4);
+		local item19 = me.AddItem(2,6,216,5,1,8);
 		item19.Bind(1);
-		local item20 =  me.AddItem(2,2,65,5,1,4);
+		local item20 =  me.AddItem(2,2,65,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,5,1);
 		me.SetTask(3022,1,1);
@@ -965,49 +914,49 @@ function tbGift:ndd()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,845,5,1,4);
+		local item1 = me.AddItem(2,9,845,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,847,5,1,4);
+		local item2 = me.AddItem(2,3,847,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,425,5,1,4);
+		local item3 = me.AddItem(2,8,425,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,327,5,1,4);
+		local item4 = me.AddItem(2,10,327,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,427,5,1,4);
+		local item5 = me.AddItem(2,7,427,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,317,5,1,4);
+		local item6 = me.AddItem(2,5,317,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,215,5,1,4);
+		local item7 = me.AddItem(2,4,215,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,425,5,1,4);
+		local item8 = me.AddItem(2,11,425,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,216,5,1,4);
+		local item9 = me.AddItem(2,6,216,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,586,5,1,4);
+		local item10 = me.AddItem(2,1,586,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,7,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,855,5,1,4);
+		local item11 = me.AddItem(2,9,855,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,857,5,1,4);
+		local item12 = me.AddItem(2,3,857,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,435,5,1,4);
+		local item13 = me.AddItem(2,8,435,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,337,5,1,4);
+		local item14 = me.AddItem(2,10,337,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,437,5,1,4);
+		local item15 = me.AddItem(2,7,437,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,317,5,1,4);
+		local item16 = me.AddItem(2,5,317,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,215,5,1,4);
+		local item17 = me.AddItem(2,4,215,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,435,5,1,4);
+		local item18 = me.AddItem(2,11,435,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,216,5,1,4);
+		local item19 = me.AddItem(2,6,216,5,1,8);
 		item19.Bind(1);
-		local item20 =  me.AddItem(2,1,586,5,1,4);
+		local item20 =  me.AddItem(2,1,586,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,7,1);
 		me.SetTask(3022,1,1);
@@ -1024,49 +973,49 @@ function tbGift:ndc()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,845,5,1,4);
+		local item1 = me.AddItem(2,9,845,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,847,5,1,4);
+		local item2 = me.AddItem(2,3,847,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,425,5,1,4);
+		local item3 = me.AddItem(2,8,425,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,327,5,1,4);
+		local item4 = me.AddItem(2,10,327,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,427,5,1,4);
+		local item5 = me.AddItem(2,7,427,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,317,5,1,4);
+		local item6 = me.AddItem(2,5,317,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,215,5,1,4);
+		local item7 = me.AddItem(2,4,215,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,425,5,1,4);
+		local item8 = me.AddItem(2,11,425,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,216,5,1,4);
+		local item9 = me.AddItem(2,6,216,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,596,5,1,4);
+		local item10 = me.AddItem(2,1,596,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,8,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,855,5,1,4);
+		local item11 = me.AddItem(2,9,855,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,857,5,1,4);
+		local item12 = me.AddItem(2,3,857,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,435,5,1,4);
+		local item13 = me.AddItem(2,8,435,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,337,5,1,4);
+		local item14 = me.AddItem(2,10,337,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,437,5,1,4);
+		local item15 = me.AddItem(2,7,437,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,317,5,1,4);
+		local item16 = me.AddItem(2,5,317,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,215,5,1,4);
+		local item17 = me.AddItem(2,4,215,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,435,5,1,4);
+		local item18 = me.AddItem(2,11,435,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,216,5,1,4);
+		local item19 = me.AddItem(2,6,216,5,1,8);
 		item19.Bind(1);
-		local item20 =  me.AddItem(2,1,596,5,1,4);
+		local item20 =  me.AddItem(2,1,596,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,8,1);
 		me.SetTask(3022,1,1);
@@ -1083,49 +1032,49 @@ function tbGift:mgk()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,845,5,1,4);
+		local item1 = me.AddItem(2,9,845,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,847,5,1,4);
+		local item2 = me.AddItem(2,3,847,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,425,5,1,4);
+		local item3 = me.AddItem(2,8,425,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,327,5,1,4);
+		local item4 = me.AddItem(2,10,327,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,427,5,1,4);
+		local item5 = me.AddItem(2,7,427,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,317,5,1,4);
+		local item6 = me.AddItem(2,5,317,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,215,5,1,4);
+		local item7 = me.AddItem(2,4,215,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,425,5,1,4);
+		local item8 = me.AddItem(2,11,425,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,216,5,1,4);
+		local item9 = me.AddItem(2,6,216,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,976,5,1,4);
+		local item10 = me.AddItem(2,1,976,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,22,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,855,5,1,4);
+		local item11 = me.AddItem(2,9,855,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,857,5,1,4);
+		local item12 = me.AddItem(2,3,857,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,435,5,1,4);
+		local item13 = me.AddItem(2,8,435,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,337,5,1,4);
+		local item14 = me.AddItem(2,10,337,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,437,5,1,4);
+		local item15 = me.AddItem(2,7,437,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,317,5,1,4);
+		local item16 = me.AddItem(2,5,317,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,215,5,1,4);
+		local item17 = me.AddItem(2,4,215,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,435,5,1,4);
+		local item18 = me.AddItem(2,11,435,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,216,5,1,4);
+		local item19 = me.AddItem(2,6,216,5,1,8);
 		item19.Bind(1);
-		local item20 =  me.AddItem(2,1,976,5,1,4);
+		local item20 =  me.AddItem(2,1,976,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,22,1);
 		me.SetTask(3022,1,1);
@@ -1142,49 +1091,49 @@ function tbGift:mgc()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,845,5,1,4);
+		local item1 = me.AddItem(2,9,845,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,847,5,1,4);
+		local item2 = me.AddItem(2,3,847,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,425,5,1,4);
+		local item3 = me.AddItem(2,8,425,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,327,5,1,4);
+		local item4 = me.AddItem(2,10,327,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,427,5,1,4);
+		local item5 = me.AddItem(2,7,427,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,317,5,1,4);
+		local item6 = me.AddItem(2,5,317,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,215,5,1,4);
+		local item7 = me.AddItem(2,4,215,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,425,5,1,4);
+		local item8 = me.AddItem(2,11,425,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,216,5,1,4);
+		local item9 = me.AddItem(2,6,216,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,966,5,1,4);
+		local item10 = me.AddItem(2,1,966,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,21,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,855,5,1,4);
+		local item11 = me.AddItem(2,9,855,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,857,5,1,4);
+		local item12 = me.AddItem(2,3,857,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,435,5,1,4);
+		local item13 = me.AddItem(2,8,435,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,337,5,1,4);
+		local item14 = me.AddItem(2,10,337,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,437,5,1,4);
+		local item15 = me.AddItem(2,7,437,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,317,5,1,4);
+		local item16 = me.AddItem(2,5,317,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,215,5,1,4);
+		local item17 = me.AddItem(2,4,215,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,435,5,1,4);
+		local item18 = me.AddItem(2,11,435,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,216,5,1,4);
+		local item19 = me.AddItem(2,6,216,5,1,8);
 		item19.Bind(1);
-		local item20 =  me.AddItem(2,1,966,5,1,4);
+		local item20 =  me.AddItem(2,1,966,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,21,1);
 		me.SetTask(3022,1,1);
@@ -1201,49 +1150,49 @@ function tbGift:dtk()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,905,5,1,4);
+		local item1 = me.AddItem(2,9,905,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,907,5,1,4);
+		local item2 = me.AddItem(2,3,907,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,445,5,1,4);
+		local item3 = me.AddItem(2,8,445,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,347,5,1,4);
+		local item4 = me.AddItem(2,10,347,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,447,5,1,4);
+		local item5 = me.AddItem(2,7,447,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,323,5,1,4);
+		local item6 = me.AddItem(2,5,323,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,225,5,1,4);
+		local item7 = me.AddItem(2,4,225,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,445,5,1,4);
+		local item8 = me.AddItem(2,11,445,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,226,5,1,4);
+		local item9 = me.AddItem(2,6,226,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,636,5,1,4);
+		local item10 = me.AddItem(2,1,636,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,24,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,915,5,1,4);
+		local item11 = me.AddItem(2,9,915,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,917,5,1,4);
+		local item12 = me.AddItem(2,3,917,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,455,5,1,4);
+		local item13 = me.AddItem(2,8,455,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,357,5,1,4);
+		local item14 = me.AddItem(2,10,357,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,457,5,1,4);
+		local item15 = me.AddItem(2,7,457,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,323,5,1,4);
+		local item16 = me.AddItem(2,5,323,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,225,5,1,4);
+		local item17 = me.AddItem(2,4,225,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,455,5,1,4);
+		local item18 = me.AddItem(2,11,455,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,226,5,1,4);
+		local item19 = me.AddItem(2,6,226,5,1,8);
 		item19.Bind(1);
-		local item20 = me.AddItem(2,1,636,5,1,4);
+		local item20 = me.AddItem(2,1,636,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,24,1);
 		me.SetTask(3022,1,1);
@@ -1260,49 +1209,49 @@ function tbGift:dtc()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,905,5,1,4);
+		local item1 = me.AddItem(2,9,905,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,907,5,1,4);
+		local item2 = me.AddItem(2,3,907,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,445,5,1,4);
+		local item3 = me.AddItem(2,8,445,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,347,5,1,4);
+		local item4 = me.AddItem(2,10,347,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,447,5,1,4);
+		local item5 = me.AddItem(2,7,447,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,323,5,1,4);
+		local item6 = me.AddItem(2,5,323,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,225,5,1,4);
+		local item7 = me.AddItem(2,4,225,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,445,5,1,4);
+		local item8 = me.AddItem(2,11,445,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,226,5,1,4);
+		local item9 = me.AddItem(2,6,226,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,616,5,1,4);
+		local item10 = me.AddItem(2,1,616,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,23,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,915,5,1,4);
+		local item11 = me.AddItem(2,9,915,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,917,5,1,4);
+		local item12 = me.AddItem(2,3,917,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,455,5,1,4);
+		local item13 = me.AddItem(2,8,455,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,357,5,1,4);
+		local item14 = me.AddItem(2,10,357,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,457,5,1,4);
+		local item15 = me.AddItem(2,7,457,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,323,5,1,4);
+		local item16 = me.AddItem(2,5,323,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,225,5,1,4);
+		local item17 = me.AddItem(2,4,225,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,455,5,1,4);
+		local item18 = me.AddItem(2,11,455,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,226,5,1,4);
+		local item19 = me.AddItem(2,6,226,5,1,8);
 		item19.Bind(1);
-		local item20 = me.AddItem(2,1,616,5,1,4);
+		local item20 = me.AddItem(2,1,616,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,23,1);
 		me.SetTask(3022,1,1);
@@ -1317,50 +1266,50 @@ function tbGift:nmc()
     	return 0;    
 	end
 
-		local item11 = me.AddItem(2,9,915,5,1,4);
+		local item11 = me.AddItem(2,9,915,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,917,5,1,4);
+		local item12 = me.AddItem(2,3,917,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,455,5,1,4);
+		local item13 = me.AddItem(2,8,455,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,357,5,1,4);
+		local item14 = me.AddItem(2,10,357,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,457,5,1,4);
+		local item15 = me.AddItem(2,7,457,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,323,5,1,4);
+		local item16 = me.AddItem(2,5,323,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,225,5,1,4);
+		local item17 = me.AddItem(2,4,225,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,455,5,1,4);
+		local item18 = me.AddItem(2,11,455,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,226,5,1,4);
+		local item19 = me.AddItem(2,6,226,5,1,8);
 		item19.Bind(1);
-		local item20 = me.AddItem(2,1,626,5,1,4);
+		local item20 = me.AddItem(2,1,626,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,9,1);
 		me.SetTask(3022,1,1);
 	
 end
 function tbGift:nmk()
-		local item11 = me.AddItem(2,9,915,5,1,4);
+		local item11 = me.AddItem(2,9,915,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,917,5,1,4);
+		local item12 = me.AddItem(2,3,917,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,455,5,1,4);
+		local item13 = me.AddItem(2,8,455,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,357,5,1,4);
+		local item14 = me.AddItem(2,10,357,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,457,5,1,4);
+		local item15 = me.AddItem(2,7,457,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,323,5,1,4);
+		local item16 = me.AddItem(2,5,323,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,225,5,1,4);
+		local item17 = me.AddItem(2,4,225,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,455,5,1,4);
+		local item18 = me.AddItem(2,11,455,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,226,5,1,4);
+		local item19 = me.AddItem(2,6,226,5,1,8);
 		item19.Bind(1);
-		local item10 = me.AddItem(2,1,636,5,1,4);
+		local item10 = me.AddItem(2,1,636,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,10,1);
 		me.SetTask(3022,1,1);
@@ -1375,49 +1324,49 @@ function tbGift:tyd()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,905,5,1,4);
+		local item1 = me.AddItem(2,9,905,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,907,5,1,4);
+		local item2 = me.AddItem(2,3,907,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,445,5,1,4);
+		local item3 = me.AddItem(2,8,445,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,347,5,1,4);
+		local item4 = me.AddItem(2,10,347,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,447,5,1,4);
+		local item5 = me.AddItem(2,7,447,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,323,5,1,4);
+		local item6 = me.AddItem(2,5,323,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,225,5,1,4);
+		local item7 = me.AddItem(2,4,225,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,445,5,1,4);
+		local item8 = me.AddItem(2,11,445,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,226,5,1,4);
+		local item9 = me.AddItem(2,6,226,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,606,5,1,4);
+		local item10 = me.AddItem(2,1,606,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,12,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,915,5,1,4);
+		local item11 = me.AddItem(2,9,915,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,917,5,1,4);
+		local item12 = me.AddItem(2,3,917,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,455,5,1,4);
+		local item13 = me.AddItem(2,8,455,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,357,5,1,4);
+		local item14 = me.AddItem(2,10,357,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,457,5,1,4);
+		local item15 = me.AddItem(2,7,457,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,323,5,1,4);
+		local item16 = me.AddItem(2,5,323,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,225,5,1,4);
+		local item17 = me.AddItem(2,4,225,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,455,5,1,4);
+		local item18 = me.AddItem(2,11,455,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,226,5,1,4);
+		local item19 = me.AddItem(2,6,226,5,1,8);
 		item19.Bind(1);
-		local item20 =  me.AddItem(2,1,606,5,1,4);
+		local item20 =  me.AddItem(2,1,606,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,12,1);
 		me.SetTask(3022,1,1);
@@ -1434,49 +1383,49 @@ function tbGift:tyk()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,905,5,1,4);
+		local item1 = me.AddItem(2,9,905,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,907,5,1,4);
+		local item2 = me.AddItem(2,3,907,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,445,5,1,4);
+		local item3 = me.AddItem(2,8,445,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,347,5,1,4);
+		local item4 = me.AddItem(2,10,347,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,447,5,1,4);
+		local item5 = me.AddItem(2,7,447,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,323,5,1,4);
+		local item6 = me.AddItem(2,5,323,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,225,5,1,4);
+		local item7 = me.AddItem(2,4,225,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,445,5,1,4);
+		local item8 = me.AddItem(2,11,445,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,226,5,1,4);
+		local item9 = me.AddItem(2,6,226,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,636,5,1,4);
+		local item10 = me.AddItem(2,1,636,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,11,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,915,5,1,4);
+		local item11 = me.AddItem(2,9,915,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,917,5,1,4);
+		local item12 = me.AddItem(2,3,917,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,455,5,1,4);
+		local item13 = me.AddItem(2,8,455,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,357,5,1,4);
+		local item14 = me.AddItem(2,10,357,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,457,5,1,4);
+		local item15 = me.AddItem(2,7,457,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,323,5,1,4);
+		local item16 = me.AddItem(2,5,323,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,225,5,1,4);
+		local item17 = me.AddItem(2,4,225,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,455,5,1,4);
+		local item18 = me.AddItem(2,11,455,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,226,5,1,4);
+		local item19 = me.AddItem(2,6,226,5,1,8);
 		item19.Bind(1);
-		local item20 = me.AddItem(2,1,636,5,1,4);
+		local item20 = me.AddItem(2,1,636,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,11,1);
 		me.SetTask(3022,1,1);
@@ -1493,49 +1442,49 @@ function tbGift:cbr()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,945,5,1,4);
+		local item1 = me.AddItem(2,9,945,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,947,5,1,4);
+		local item2 = me.AddItem(2,3,947,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,465,5,1,4);
+		local item3 = me.AddItem(2,8,465,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,367,5,1,4);
+		local item4 = me.AddItem(2,10,367,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,467,5,1,4);
+		local item5 = me.AddItem(2,7,467,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,329,5,1,4);
+		local item6 = me.AddItem(2,5,329,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,235,5,1,4);
+		local item7 = me.AddItem(2,4,235,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,465,5,1,4);
+		local item8 = me.AddItem(2,11,465,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,236,5,1,4);
+		local item9 = me.AddItem(2,6,236,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,666,5,1,4);
+		local item10 = me.AddItem(2,1,666,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,13,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,955,5,1,4);
+		local item11 = me.AddItem(2,9,955,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,957,5,1,4);
+		local item12 = me.AddItem(2,3,957,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,475,5,1,4);
+		local item13 = me.AddItem(2,8,475,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,377,5,1,4);
+		local item14 = me.AddItem(2,10,377,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,477,5,1,4);
+		local item15 = me.AddItem(2,7,477,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,329,5,1,4);
+		local item16 = me.AddItem(2,5,329,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,235,5,1,4);
+		local item17 = me.AddItem(2,4,235,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,475,5,1,4);
+		local item18 = me.AddItem(2,11,475,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,236,5,1,4);
+		local item19 = me.AddItem(2,6,236,5,1,8);
 		item19.Bind(1);
-		local item20 = me.AddItem(2,1,666,5,1,4);
+		local item20 = me.AddItem(2,1,666,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,13,1);
 		me.SetTask(3022,1,1);
@@ -1552,49 +1501,49 @@ function tbGift:cbb()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,945,5,1,4);
+		local item1 = me.AddItem(2,9,945,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,947,5,1,4);
+		local item2 = me.AddItem(2,3,947,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,465,5,1,4);
+		local item3 = me.AddItem(2,8,465,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,367,5,1,4);
+		local item4 = me.AddItem(2,10,367,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,467,5,1,4);
+		local item5 = me.AddItem(2,7,467,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,329,5,1,4);
+		local item6 = me.AddItem(2,5,329,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,235,5,1,4);
+		local item7 = me.AddItem(2,4,235,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,465,5,1,4);
+		local item8 = me.AddItem(2,11,465,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,236,5,1,4);
+		local item9 = me.AddItem(2,6,236,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,646,5,1,4);
+		local item10 = me.AddItem(2,1,646,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,14,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,955,5,1,4);
+		local item11 = me.AddItem(2,9,955,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,957,5,1,4);
+		local item12 = me.AddItem(2,3,957,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,475,5,1,4);
+		local item13 = me.AddItem(2,8,475,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,377,5,1,4);
+		local item14 = me.AddItem(2,10,377,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,477,5,1,4);
+		local item15 = me.AddItem(2,7,477,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,329,5,1,4);
+		local item16 = me.AddItem(2,5,329,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,235,5,1,4);
+		local item17 = me.AddItem(2,4,235,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,475,5,1,4);
+		local item18 = me.AddItem(2,11,475,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,236,5,1,4);
+		local item19 = me.AddItem(2,6,236,5,1,8);
 		item19.Bind(1);
-		local item20 = me.AddItem(2,1,646,5,1,4);
+		local item20 = me.AddItem(2,1,646,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,14,1);
 		me.SetTask(3022,1,1);
@@ -1611,49 +1560,49 @@ function tbGift:tnd()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,945,5,1,4);
+		local item1 = me.AddItem(2,9,945,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,947,5,1,4);
+		local item2 = me.AddItem(2,3,947,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,465,5,1,4);
+		local item3 = me.AddItem(2,8,465,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,367,5,1,4);
+		local item4 = me.AddItem(2,10,367,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,467,5,1,4);
+		local item5 = me.AddItem(2,7,467,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,329,5,1,4);
+		local item6 = me.AddItem(2,5,329,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,235,5,1,4);
+		local item7 = me.AddItem(2,4,235,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,465,5,1,4);
+		local item8 = me.AddItem(2,11,465,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,236,5,1,4);
+		local item9 = me.AddItem(2,6,236,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,676,5,1,4);
+		local item10 = me.AddItem(2,1,676,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,16,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,955,5,1,4);
+		local item11 = me.AddItem(2,9,955,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,957,5,1,4);
+		local item12 = me.AddItem(2,3,957,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,475,5,1,4);
+		local item13 = me.AddItem(2,8,475,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,377,5,1,4);
+		local item14 = me.AddItem(2,10,377,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,477,5,1,4);
+		local item15 = me.AddItem(2,7,477,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,329,5,1,4);
+		local item16 = me.AddItem(2,5,329,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,235,5,1,4);
+		local item17 = me.AddItem(2,4,235,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,475,5,1,4);
+		local item18 = me.AddItem(2,11,475,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,236,5,1,4);
+		local item19 = me.AddItem(2,6,236,5,1,8);
 		item19.Bind(1);
-		local item20 = me.AddItem(2,1,676,5,1,4);
+		local item20 = me.AddItem(2,1,676,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,16,1);
 		me.SetTask(3022,1,1);
@@ -1670,49 +1619,49 @@ function tbGift:tnt()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,945,5,1,4);
+		local item1 = me.AddItem(2,9,945,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,947,5,1,4);
+		local item2 = me.AddItem(2,3,947,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,465,5,1,4);
+		local item3 = me.AddItem(2,8,465,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,367,5,1,4);
+		local item4 = me.AddItem(2,10,367,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,467,5,1,4);
+		local item5 = me.AddItem(2,7,467,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,329,5,1,4);
+		local item6 = me.AddItem(2,5,329,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,235,5,1,4);
+		local item7 = me.AddItem(2,4,235,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,465,5,1,4);
+		local item8 = me.AddItem(2,11,465,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,236,5,1,4);
+		local item9 = me.AddItem(2,6,236,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,656,5,1,4);
+		local item10 = me.AddItem(2,1,656,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,15,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,955,5,1,4);
+		local item11 = me.AddItem(2,9,955,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,957,5,1,4);
+		local item12 = me.AddItem(2,3,957,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,475,5,1,4);
+		local item13 = me.AddItem(2,8,475,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,377,5,1,4);
+		local item14 = me.AddItem(2,10,377,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,477,5,1,4);
+		local item15 = me.AddItem(2,7,477,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,329,5,1,4);
+		local item16 = me.AddItem(2,5,329,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,235,5,1,4);
+		local item17 = me.AddItem(2,4,235,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,475,5,1,4);
+		local item18 = me.AddItem(2,11,475,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,236,5,1,4);
+		local item19 = me.AddItem(2,6,236,5,1,8);
 		item19.Bind(1);
-		local item20 = me.AddItem(2,1,656,5,1,4);
+		local item20 = me.AddItem(2,1,656,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,15,1);
 		me.SetTask(3022,1,1);
@@ -1729,49 +1678,49 @@ function tbGift:vdkhi()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,985,5,1,4);
+		local item1 = me.AddItem(2,9,985,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,987,5,1,4);
+		local item2 = me.AddItem(2,3,987,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,485,5,1,4);
+		local item3 = me.AddItem(2,8,485,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,387,5,1,4);
+		local item4 = me.AddItem(2,10,387,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,487,5,1,4);
+		local item5 = me.AddItem(2,7,487,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,335,5,1,4);
+		local item6 = me.AddItem(2,5,335,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,245,5,1,4);
+		local item7 = me.AddItem(2,4,245,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,485,5,1,4);
+		local item8 = me.AddItem(2,11,485,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,246,5,1,4);
+		local item9 = me.AddItem(2,6,246,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,706,5,1,4);
+		local item10 = me.AddItem(2,1,706,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,17,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,995,5,1,4);
+		local item11 = me.AddItem(2,9,995,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,997,5,1,4);
+		local item12 = me.AddItem(2,3,997,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,495,5,1,4);
+		local item13 = me.AddItem(2,8,495,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,397,5,1,4);
+		local item14 = me.AddItem(2,10,397,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,497,5,1,4);
+		local item15 = me.AddItem(2,7,497,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,335,5,1,4);
+		local item16 = me.AddItem(2,5,335,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,245,5,1,4);
+		local item17 = me.AddItem(2,4,245,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,495,5,1,4);
+		local item18 = me.AddItem(2,11,495,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,246,5,1,4);
+		local item19 = me.AddItem(2,6,246,5,1,8);
 		item19.Bind(1);
-		local item20 = me.AddItem(2,1,706,5,1,4);
+		local item20 = me.AddItem(2,1,706,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,17,1);
 		me.SetTask(3022,1,1);
@@ -1789,48 +1738,48 @@ function tbGift:vdkiem()
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
 		me.SetTask(3022,1,1);
-		local item1 = me.AddItem(2,9,985,5,1,4);
+		local item1 = me.AddItem(2,9,985,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,987,5,1,4);
+		local item2 = me.AddItem(2,3,987,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,485,5,1,4);
+		local item3 = me.AddItem(2,8,485,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,387,5,1,4);
+		local item4 = me.AddItem(2,10,387,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,487,5,1,4);
+		local item5 = me.AddItem(2,7,487,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,335,5,1,4);
+		local item6 = me.AddItem(2,5,335,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,245,5,1,4);
+		local item7 = me.AddItem(2,4,245,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,485,5,1,4);
+		local item8 = me.AddItem(2,11,485,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,246,5,1,4);
+		local item9 = me.AddItem(2,6,246,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,696,5,1,4);
+		local item10 = me.AddItem(2,1,696,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,18,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,995,5,1,4);
+		local item11 = me.AddItem(2,9,995,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,997,5,1,4);
+		local item12 = me.AddItem(2,3,997,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,495,5,1,4);
+		local item13 = me.AddItem(2,8,495,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,397,5,1,4);
+		local item14 = me.AddItem(2,10,397,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,497,5,1,4);
+		local item15 = me.AddItem(2,7,497,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,335,5,1,4);
+		local item16 = me.AddItem(2,5,335,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,245,5,1,4);
+		local item17 = me.AddItem(2,4,245,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,495,5,1,4);
+		local item18 = me.AddItem(2,11,495,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,246,5,1,4);
+		local item19 = me.AddItem(2,6,246,5,1,8);
 		item19.Bind(1);
-		local item20 = me.AddItem(2,1,696,5,1,4);
+		local item20 = me.AddItem(2,1,696,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,18,1);
 		me.SetTask(3022,1,1);
@@ -1847,49 +1796,49 @@ function tbGift:clk()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,985,5,1,4);
+		local item1 = me.AddItem(2,9,985,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,987,5,1,4);
+		local item2 = me.AddItem(2,3,987,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,485,5,1,4);
+		local item3 = me.AddItem(2,8,485,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,387,5,1,4);
+		local item4 = me.AddItem(2,10,387,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,487,5,1,4);
+		local item5 = me.AddItem(2,7,487,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,335,5,1,4);
+		local item6 = me.AddItem(2,5,335,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,245,5,1,4);
+		local item7 = me.AddItem(2,4,245,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,485,5,1,4);
+		local item8 = me.AddItem(2,11,485,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,246,5,1,4);
+		local item9 = me.AddItem(2,6,246,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,716,5,1,4);
+		local item10 = me.AddItem(2,1,716,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,20,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item21 = me.AddItem(2,9,995,5,1,4);
+		local item21 = me.AddItem(2,9,995,5,1,8);
 		item21.Bind(1);
-		local item12 = me.AddItem(2,3,997,5,1,4);
+		local item12 = me.AddItem(2,3,997,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,495,5,1,4);
+		local item13 = me.AddItem(2,8,495,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,397,5,1,4);
+		local item14 = me.AddItem(2,10,397,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,497,5,1,4);
+		local item15 = me.AddItem(2,7,497,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,335,5,1,4);
+		local item16 = me.AddItem(2,5,335,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,245,5,1,4);
+		local item17 = me.AddItem(2,4,245,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,495,5,1,4);
+		local item18 = me.AddItem(2,11,495,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,246,5,1,4);
+		local item19 = me.AddItem(2,6,246,5,1,8);
 		item19.Bind(1);
-		local item20 = me.AddItem(2,1,716,5,1,4);
+		local item20 = me.AddItem(2,1,716,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,20,1);
 		me.SetTask(3022,1,1);
@@ -1906,49 +1855,49 @@ function tbGift:cld()
 
 	local tbInfo	= GetPlayerInfoForLadderGC(me.szName);
 	if tbInfo.nSex == 0 then
-		local item1 = me.AddItem(2,9,985,5,1,4);
+		local item1 = me.AddItem(2,9,985,5,1,8);
 		item1.Bind(1);
-		local item2 = me.AddItem(2,3,987,5,1,4);
+		local item2 = me.AddItem(2,3,987,5,1,8);
 		item2.Bind(1);
-		local item3 = me.AddItem(2,8,485,5,1,4);
+		local item3 = me.AddItem(2,8,485,5,1,8);
 		item3.Bind(1);
-		local item4 = me.AddItem(2,10,387,5,1,4);
+		local item4 = me.AddItem(2,10,387,5,1,8);
 		item4.Bind(1);
-		local item5 = me.AddItem(2,7,487,5,1,4);
+		local item5 = me.AddItem(2,7,487,5,1,8);
 		item5.Bind(1);
-		local item6 = me.AddItem(2,5,335,5,1,4);
+		local item6 = me.AddItem(2,5,335,5,1,8);
 		item6.Bind(1);
-		local item7 = me.AddItem(2,4,245,5,1,4);
+		local item7 = me.AddItem(2,4,245,5,1,8);
 		item7.Bind(1);
-		local item8 = me.AddItem(2,11,485,5,1,4);
+		local item8 = me.AddItem(2,11,485,5,1,8);
 		item8.Bind(1);
-		local item9 = me.AddItem(2,6,246,5,1,4);
+		local item9 = me.AddItem(2,6,246,5,1,8);
 		item9.Bind(1);
-		local item10 = me.AddItem(2,1,686,5,1,4);
+		local item10 = me.AddItem(2,1,686,5,1,8);
 		item10.Bind(1);
 		me.AddItem(1,14,19,1);
 		me.SetTask(3022,1,1);
 	end
 	if tbInfo.nSex == 1 then
-		local item11 = me.AddItem(2,9,995,5,1,4);
+		local item11 = me.AddItem(2,9,995,5,1,8);
 		item11.Bind(1);
-		local item12 = me.AddItem(2,3,997,5,1,4);
+		local item12 = me.AddItem(2,3,997,5,1,8);
 		item12.Bind(1);
-		local item13 = me.AddItem(2,8,495,5,1,4);
+		local item13 = me.AddItem(2,8,495,5,1,8);
 		item13.Bind(1);
-		local item14 = me.AddItem(2,10,397,5,1,4);
+		local item14 = me.AddItem(2,10,397,5,1,8);
 		item14.Bind(1);
-		local item15 = me.AddItem(2,7,497,5,1,4);
+		local item15 = me.AddItem(2,7,497,5,1,8);
 		item15.Bind(1);
-		local item16 = me.AddItem(2,5,335,5,1,4);
+		local item16 = me.AddItem(2,5,335,5,1,8);
 		item16.Bind(1);
-		local item17 = me.AddItem(2,4,245,5,1,4);
+		local item17 = me.AddItem(2,4,245,5,1,8);
 		item17.Bind(1);
-		local item18 = me.AddItem(2,11,495,5,1,4);
+		local item18 = me.AddItem(2,11,495,5,1,8);
 		item18.Bind(1);
-		local item19 = me.AddItem(2,6,246,5,1,4);
+		local item19 = me.AddItem(2,6,246,5,1,8);
 		item19.Bind(1);
-		local item20 = me.AddItem(2,1,686,5,1,4);
+		local item20 = me.AddItem(2,1,686,5,1,8);
 		item20.Bind(1);
 		me.AddItem(1,14,19,1);
 		me.SetTask(3022,1,1);
@@ -1972,11 +1921,11 @@ function tbGift:NhanTichLuy()
 		{"<color=wheat>Quà Tích Lũy Nạp Thẻ 18.000 Vạn Đồng<color>",self.tichluy9000v,self};
 		{"<color=wheat>Quà Tích Lũy Nạp Thẻ 22.000 Vạn Đồng<color>",self.tichluy12000v,self};
 		{"<color=wheat>Quà Tích Lũy Nạp Thẻ 25.000 Vạn Đồng<color>",self.tichluy15000v,self};
-		-- {"Quà Tích Lũy Nạp Thẻ 20.000 Vạn Đồng",self.tichluy20000v,self};
-		-- {"Quà Tích Lũy Nạp Thẻ 25.000 Vạn Đồng",self.tichluy25000v,self};
-		-- {"Quà Tích Lũy Nạp Thẻ 30.000 Vạn Đồng",self.tichluy30000v,self};
-		-- {"Quà Tích Lũy Nạp Thẻ 35.000 Vạn Đồng",self.tichluy35000v,self};
-		-- {"Quà Tích Lũy Nạp Thẻ 40.000 Vạn Đồng",self.tichluy40000v,self};
+		{"<color=wheat>Quà Tích Lũy Nạp Thẻ 20.000 Vạn Đồng<color>",self.tichluy20000v,self};
+		{"<color=wheat>Quà Tích Lũy Nạp Thẻ 25.000 Vạn Đồng<color>",self.tichluy25000v,self};
+		{"<color=wheat>Quà Tích Lũy Nạp Thẻ 30.000 Vạn Đồng<color>",self.tichluy30000v,self};
+		{"<color=wheat>Quà Tích Lũy Nạp Thẻ 35.000 Vạn Đồng<color>",self.tichluy35000v,self};
+		{"<color=wheat>Quà Tích Lũy Nạp Thẻ 40.000 Vạn Đồng<color>",self.tichluy40000v,self};
 		{"Hiện tại ta chưa muốn"},
 	};
 	Dialog:Say(szMsg, tbOpt);

@@ -229,7 +229,9 @@ func (s *gameSession) run() error {
 				}
 				// Hết thời gian chờ đọc là bình thường: server chỉ gửi khi có
 				// việc. Dùng nhịp này để chạy các quyết định theo thời gian.
-				s.bot.Tick(now)
+				if err := s.tickBot(now); err != nil {
+					return err
+				}
 				lastBrain = now
 				continue
 			}
@@ -252,10 +254,20 @@ func (s *gameSession) run() error {
 			urgent = urgent || urgentBrainPacket(packet)
 		}
 		if urgent || lastBrain.IsZero() || now.Sub(lastBrain) >= minBrainInterval {
-			s.bot.Tick(now)
+			if err := s.tickBot(now); err != nil {
+				return err
+			}
 			lastBrain = now
 		}
 	}
+}
+
+func (s *gameSession) tickBot(now time.Time) error {
+	s.bot.Tick(now)
+	if reason, requested := s.bot.TakeSessionRecoveryRequest(); requested {
+		return fmt.Errorf("BOT_SESSION_RECOVERY: %s", reason)
+	}
+	return nil
 }
 
 func (s *gameSession) observeLifecycleState() {

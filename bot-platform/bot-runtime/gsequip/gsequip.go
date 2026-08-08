@@ -7,11 +7,10 @@
 // (s2c_switchitem chỉ có bSuccess), nên mỗi lần lên cấp lại phải rà lại toàn bộ
 // túi bằng gói tin thật.
 //
-// Xếp hạng "tốt hơn" cố tình đơn giản và đứng vững được: YÊU CẦU CẤP là thước đo
-// chính. Trong game này, món đòi cấp cao hơn thì mạnh hơn — đó là cách các mốc
-// trang bị 4x, 5x, 8x được thiết kế. Package KHÔNG cố đọc chỉ số cụ thể: chỉ số
-// nằm rải trong hàng chục cột BasicProp/MagicProp và phụ thuộc cả cường hoá lẫn
-// ngọc, so sánh chúng cho đúng là một bài toán khác hẳn.
+// Xếp hạng "tốt hơn" cố tình đơn giản và đứng vững được: trang bị thường lấy
+// YÊU CẦU CẤP làm thước đo chính. Riêng ngựa dùng ItemValue vì nhiều ngựa cùng
+// cấp template nhưng tài phú khác nhau rất lớn. Package KHÔNG cố đọc toàn bộ chỉ
+// số BasicProp/MagicProp vì chúng còn phụ thuộc cường hoá, ngọc và bộ.
 package gsequip
 
 import (
@@ -21,7 +20,7 @@ import (
 )
 
 // recordSize phải khớp với tools/equipgen.
-const recordSize = 15
+const recordSize = 19
 
 // sexAny đánh dấu món đồ không kén giới tính.
 const sexAny = 0xFF
@@ -37,6 +36,7 @@ type Requirement struct {
 	Route          byte
 	WeaponCategory byte
 	BaseSeries     byte
+	ItemValue      uint32
 }
 
 // SexAny là giá trị Sex khi món đồ không kén giới tính.
@@ -92,7 +92,7 @@ func init() {
 	table = decodeTable(encodedTable)
 }
 
-// decodeTable giải mã bảng đã đóng gói. Bố cục một bản ghi 15 byte:
+// decodeTable giải mã bảng đã đóng gói. Bố cục một bản ghi 19 byte:
 //
 //	[0..7]  khoá big-endian: genre<<48 | detail<<32 | particular<<16 | level
 //	[8]     cấp yêu cầu
@@ -102,9 +102,10 @@ func init() {
 //	[12]    hệ phái, 0 = không đòi
 //	[13]    loại vũ khí, 0 = không phải vũ khí/không biết
 //	[14]    ngũ hành gốc của template, 0 = không có/không biết
+//	[15..18] ItemValue big-endian, dùng làm tài phú cơ bản của template
 func decodeTable(encoded string) []entry {
 	blob, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || len(blob) < recordSize {
+	if err != nil || len(blob) != EncodedCount*recordSize {
 		return nil
 	}
 	result := make([]entry, 0, len(blob)/recordSize)
@@ -119,6 +120,7 @@ func decodeTable(encoded string) []entry {
 				Route:          blob[offset+12],
 				WeaponCategory: blob[offset+13],
 				BaseSeries:     blob[offset+14],
+				ItemValue:      binary.BigEndian.Uint32(blob[offset+15 : offset+19]),
 			},
 		})
 	}

@@ -47,6 +47,7 @@ tb.nMaxAgeSeconds = 300;    -- yêu cầu cũ hơn mức này bị bỏ
 tb.nPerRoleCd     = 60;     -- giãn cách tối thiểu giữa hai lần cấp cho một nhân vật
 tb.nRosterReload  = 60;     -- chu kỳ nạp lại danh bạ bot
 tb.nHeartbeatMax  = 20;     -- nhịp tim cũ hơn mức này coi như phiên bot đã chết
+tb.nHeartbeatFutureSkew = 5;
 
 -- Danh sách trắng vật phẩm được phép cấp. Khoá là "genre,detail,particular,level".
 -- Hiện chỉ có Càn Khôn Phù loại 10 lần và 100 lần.
@@ -75,15 +76,53 @@ tb.tbLastGrant   = tb.tbLastGrant or {};   -- thời điểm cấp gần nhất 
 tb.tbRoster      = tb.tbRoster or {};      -- danh bạ tên nhân vật bot
 tb.tbOnline      = tb.tbOnline or {};      -- nhịp tim phiên game do Go ghi ra
 tb.nRosterLoaded = 0;
+tb.nRuntimeRevision = 2;
+tb.nLogItem = tb.nLogItem or 0;
+tb.nLogCash = tb.nLogCash or 0;
+tb.nLogSummaryAt = tb.nLogSummaryAt or 0;
+
+function tb:BridgeTime()
+	local nNow = GetCurServerTime();
+	if (not nNow or nNow <= 0) then
+		return GetTime();
+	end
+	return nNow;
+end
+
+function tb:LogSummary(nNow)
+	if (self.nLogSummaryAt <= 0) then
+		self.nLogSummaryAt = nNow;
+		return;
+	end
+	if (nNow - self.nLogSummaryAt < 60) then
+		return;
+	end
+	if (self.nLogItem > 0 or self.nLogCash > 0) then
+		print(string.format("[BotItemGrant] summary item=%d cash=%d",
+			self.nLogItem, self.nLogCash));
+	end
+	self.nLogItem = 0;
+	self.nLogCash = 0;
+	self.nLogSummaryAt = nNow;
+end
 
 -- Start bật bộ đếm giờ quét file yêu cầu. Gọi một lần lúc GameServer khởi động.
 function tb:Start()
-	if (self.nTimerId) then
+	if (self.nTimerId and self.nStartedRevision == self.nRuntimeRevision) then
 		return 1;
+	end
+	if (self.nTimerId) then
+		Timer:Close(self.nTimerId);
+		self.nTimerId = nil;
 	end
 	self:LoadRoster();
 	self:LoadProcessed();
 	self.nTimerId = Timer:Register(self.nPollSeconds * Env.GAME_FPS, self.OnTimer, self);
+	self.nStartedRevision = self.nRuntimeRevision;
+	local nClockDelta = self:BridgeTime() - GetTime();
+	if (math.abs(nClockDelta) > self.nHeartbeatFutureSkew) then
+		print(string.format("[BotItemGrant] clock_domain_warning delta=%d", nClockDelta));
+	end
 	print("[BotItemGrant] da bat, quet moi "..self.nPollSeconds.."s");
 	return 1;
 end
@@ -163,7 +202,7 @@ function tb:IsBotSessionAlive(szRoleName, nNow)
 	if (not nSeen) then
 		return 0;
 	end
-	if (nNow - nSeen > self.nHeartbeatMax) then
+	if (nNow - nSeen > self.nHeartbeatMax or nSeen - nNow > self.nHeartbeatFutureSkew) then
 		return 0;
 	end
 	return 1;
@@ -171,8 +210,10 @@ end
 
 -- OnTimer đọc file yêu cầu và xử lý những dòng chưa từng xử lý.
 function tb:OnTimer()
-	local nNow = GetTime();
-	if (nNow - self.nRosterLoaded >= self.nRosterReload) then
+	local nGameNow = GetTime();
+	local nBridgeNow = self:BridgeTime();
+	self:LogSummary(nGameNow);
+	if (nGameNow - self.nRosterLoaded >= self.nRosterReload) then
 		self:LoadRoster();
 	end
 
@@ -186,7 +227,7 @@ function tb:OnTimer()
 		return 1;
 	end
 	for nRow = 1, #tbFile do
-		self:ProcessRow(tbFile[nRow], nNow);
+		self:ProcessRow(tbFile[nRow], nGameNow, nBridgeNow);
 	end
 	return 1;
 end
@@ -198,7 +239,7 @@ end
 --   v1  requestId  roleName  genre detail particular level  count  issuedAt   (9 cột)
 --   v2  requestId  roleName  ITEM  genre detail particular level count issuedAt (10 cột)
 --   v2  requestId  roleName  CASH  targetCash  issuedAt                        (6 cột)
-function tb:ProcessRow(tbRow, nNow)
+function tb:ProcessRow(tbRow, nGameNow, nBridgeNow)
 	if (not tbRow or #tbRow < 6) then
 		return 0;
 	end
@@ -238,7 +279,8 @@ function tb:ProcessRow(tbRow, nNow)
 	end
 
 	-- Yêu cầu quá cũ: bỏ hẳn và đánh dấu đã xử lý để khỏi xét lại mỗi vòng.
-	if (nNow - nIssuedAt > self.nMaxAgeSeconds or nIssuedAt - nNow > self.nMaxAgeSeconds) then
+	if (nBridgeNow - nIssuedAt > self.nMaxAgeSeconds or
+		nIssuedAt - nBridgeNow > self.nMaxAgeSeconds) then
 		self.tbProcessed[szRequestId] = 1;
 		return 0;
 	end
@@ -253,13 +295,13 @@ function tb:ProcessRow(tbRow, nNow)
 	-- Lớp 3: tiến trình Go phải đang giữ phiên game của nhân vật này.
 	-- Không đánh dấu đã xử lý: nhịp tim có thể tươi lại ở vòng sau, còn nếu
 	-- người thật đang đăng nhập thì yêu cầu sẽ hết hạn theo nMaxAgeSeconds.
-	if (self:IsBotSessionAlive(szRoleName, nNow) ~= 1) then
+	if (self:IsBotSessionAlive(szRoleName, nBridgeNow) ~= 1) then
 		return 0;
 	end
 
 	-- Lớp 4: nhịp cấp cho mỗi nhân vật.
 	local nLast = self.tbLastGrant[szRoleName] or 0;
-	if (nNow - nLast < self.nPerRoleCd) then
+	if (nGameNow - nLast < self.nPerRoleCd) then
 		return 0;   -- chưa đánh dấu xử lý, để vòng sau xét lại
 	end
 
@@ -276,9 +318,9 @@ function tb:ProcessRow(tbRow, nNow)
 	end
 
 	if (szKind == "CASH") then
-		return self:ProcessCash(tbRow, szVersion, szRequestId, szRoleName, pPlayer, nNow);
+		return self:ProcessCash(tbRow, szVersion, szRequestId, szRoleName, pPlayer, nGameNow);
 	end
-	return self:ProcessItem(tbRow, szVersion, szRequestId, szRoleName, pPlayer, nNow);
+	return self:ProcessItem(tbRow, szVersion, szRequestId, szRoleName, pPlayer, nGameNow);
 end
 
 -- ProcessItem cấp vật phẩm. Cột đầu của phần dữ liệu lệch một ô giữa v1 và v2.
@@ -321,8 +363,7 @@ function tb:ProcessItem(tbRow, szVersion, szRequestId, szRoleName, pPlayer, nNow
 	self.tbProcessed[szRequestId] = 1;
 	self.tbLastGrant[szRoleName]  = nNow;
 	self:AppendDone(szRequestId, szRoleName, "ITEM", szKey, nGiven);
-	print(string.format("[BotItemGrant] da cap %d/%d [%s] cho %s (req=%s)",
-		nGiven, nCount, szKey, szRoleName, szRequestId));
+	self.nLogItem = self.nLogItem + 1;
 	return 1;
 end
 
@@ -359,8 +400,7 @@ function tb:ProcessCash(tbRow, szVersion, szRequestId, szRoleName, pPlayer, nNow
 	self.tbProcessed[szRequestId] = 1;
 	self.tbLastGrant[szRoleName]  = nNow;
 	self:AppendDone(szRequestId, szRoleName, "CASH", tostring(nTarget), nDelta);
-	print(string.format("[BotItemGrant] bac cua %s: cu=%d moc=%d delta=%d moi=%d (req=%s)",
-		szRoleName, nOldCash, nTarget, nDelta, nNewCash, szRequestId));
+	self.nLogCash = self.nLogCash + 1;
 	return 1;
 end
 
@@ -381,4 +421,7 @@ end
 
 -- Tự đăng ký chạy khi GameServer khởi động, theo đúng cách các module khác của
 -- server đang dùng. Nhờ vậy việc cài chỉ còn chép file và thêm một dòng Require.
+if (tb.nTimerId) then
+	tb:Start();
+end
 ServerEvent:RegisterServerStartFunc(tb.Start, tb);

@@ -23,7 +23,8 @@ type Plan struct {
 	// Packets là các gói phải gửi, theo đúng thứ tự.
 	Packets [][]byte
 	// Travel yêu cầu phiên giành quyền di chuyển và đi tới chỗ NPC Đặc sứ.
-	Travel bool
+	Travel      bool
+	TravelMapID int32
 	// Hold yêu cầu phiên đứng yên: đã tới nơi rồi, đi lang thang tiếp chỉ làm
 	// hỏng điều kiện tập kết.
 	Hold bool
@@ -140,10 +141,12 @@ type Coordinator struct {
 	teamDismissals map[uint32]*teamDismissRuntime
 	kins           map[string]*kinRuntime
 	tongs          map[string]*tongRuntime
-	// friendRetries is shared by configured-team and Kin friendship scans so an
-	// overlapping roster uses one bounded retry budget for each directed pair.
+	// friendRetries is shared by persistent-team and ritual friendship stars so
+	// an overlapping edge uses one bounded retry budget per direction.
 	friendRetries    map[string]map[string]friendRetry
 	lastFriendAction map[string]time.Time
+	friendTokens     float64
+	friendRefillAt   time.Time
 	events           []Event
 }
 
@@ -159,6 +162,7 @@ func New(config Config, catalog *Catalog) *Coordinator {
 		tongs:            make(map[string]*tongRuntime),
 		friendRetries:    make(map[string]map[string]friendRetry),
 		lastFriendAction: make(map[string]time.Time),
+		friendTokens:     float64(config.FriendshipPacketBurst),
 	}
 	for _, number := range catalog.TeamNumbers() {
 		spec, _ := catalog.Team(number)
@@ -181,9 +185,10 @@ func New(config Config, catalog *Catalog) *Coordinator {
 	for _, name := range catalog.TongNames() {
 		spec, _ := catalog.Tong(name)
 		coordinator.tongs[strings.ToLower(name)] = &tongRuntime{
-			spec:    spec,
-			state:   tongWaitKins,
-			invited: make(map[string]time.Time),
+			spec:       spec,
+			state:      tongWaitKins,
+			invited:    make(map[string]time.Time),
+			friendDone: make(map[string]bool),
 		}
 	}
 	return coordinator
@@ -250,7 +255,7 @@ func (c *Coordinator) Unregister(role string, generation uint64) {
 	// Nhân vật rớt mạng giữa lúc đang lập tộc thì đội hình đã đóng băng không
 	// còn đủ người; huỷ để lượt sau chọn lại thay vì chờ hết deadline.
 	c.dropIntentsFor(strings.ToLower(role))
-	c.finalizeReleasedRitualParties()
+	c.finalizeReleasedRitualParties(time.Now())
 }
 
 // Plan cập nhật trạng thái của một nhân vật rồi trả về việc phải làm.
@@ -280,7 +285,7 @@ func (c *Coordinator) Plan(role string, snapshot Snapshot, now time.Time) Plan {
 		state.friendReadyAt = now
 	}
 	c.finishTeamDismissals(now)
-	c.finalizeReleasedRitualParties()
+	c.finalizeReleasedRitualParties(now)
 
 	// Trả lời lời mời luôn đi trước mọi việc khác: lời mời tộc hết hạn sau 5
 	// phút và lời mời PT còn ngắn hơn.
@@ -426,16 +431,19 @@ func (c *Coordinator) ConfirmPlanSent(role string, generation uint64, plan Plan,
 	case RitualMutationResetKinParty:
 		if kin := c.kins[strings.ToLower(plan.RitualMutation.Name)]; kin != nil {
 			kin.party = nil
+			clear(kin.friendDone)
 			c.setKinState(kin, kinWaitParty, now, plan.RitualMutation.Reason)
 		}
 	case RitualMutationResetTongParty:
 		if tong := c.tongs[strings.ToLower(plan.RitualMutation.Name)]; tong != nil {
 			tong.party = nil
+			clear(tong.friendDone)
 			c.setTongState(tong, tongWaitKins, now, plan.RitualMutation.Reason)
 		}
 	case RitualMutationBeginKinParty:
 		if kin := c.kins[strings.ToLower(plan.RitualMutation.Name)]; kin != nil && len(plan.RitualMutation.Party) != 0 {
 			kin.party = append([]string(nil), plan.RitualMutation.Party...)
+			clear(kin.friendDone)
 			members := ""
 			if len(kin.party) > 1 {
 				members = strings.Join(kin.party[1:], ",")
@@ -558,20 +566,26 @@ func (c *Coordinator) leaveUnexpectedCaptaincy(state *roleState, now time.Time) 
 // kể cả ở những nhịp không có việc mới.
 func (c *Coordinator) holdingPlan(state *roleState) Plan {
 	kin := c.activeKinIntentFor(state.info.RoleName)
-	if kin != nil && strings.EqualFold(kin.spec.LeaderName, state.info.RoleName) {
+	if kin != nil {
 		if kin.state == kinTravel {
-			return Plan{Travel: true, State: kin.state.String()}
+			return Plan{Travel: true, TravelMapID: c.config.YangzhouMapID, State: kin.state.String()}
 		}
-		if kin.state >= kinEnsureCash && kin.state <= kinCreateReconcile {
+		if kin.state == kinReturnTravel {
+			return Plan{Travel: true, TravelMapID: kin.returnMapID, State: kin.state.String()}
+		}
+		if (strings.EqualFold(kin.spec.LeaderName, state.info.RoleName) &&
+			(kin.state >= kinEnsureCash && kin.state <= kinCreateReconcile)) ||
+			kin.state == kinBuildParty || kin.state == kinReturnBuildParty || kin.state == kinReturnRelease {
 			return Plan{Hold: true, State: kin.state.String()}
 		}
 	}
 	tong := c.activeTongIntentFor(state.info.RoleName)
-	if tong != nil && c.isTongKey(tong, state.info.RoleName) {
+	if tong != nil {
 		if tong.state == tongTravel {
-			return Plan{Travel: true, State: tong.state.String()}
+			return Plan{Travel: true, TravelMapID: c.config.YangzhouMapID, State: tong.state.String()}
 		}
-		if tong.state >= tongEnsureCash && tong.state <= tongCreateReconcile {
+		if (c.isTongKey(tong, state.info.RoleName) &&
+			(tong.state >= tongEnsureCash && tong.state <= tongCreateReconcile)) || tong.state == tongBuildParty {
 			return Plan{Hold: true, State: tong.state.String()}
 		}
 	}
@@ -1229,7 +1243,7 @@ func (c *Coordinator) KinSummaries() []KinSummary {
 			roster = len(leader.snapshot.KinRoster.Members)
 		}
 		friendDone := 0
-		for _, name := range kin.spec.MemberNames {
+		for _, name := range kin.party {
 			if kin.friendDone[strings.ToLower(name)] {
 				friendDone++
 			}
@@ -1260,7 +1274,7 @@ func (c *Coordinator) KinSummaries() []KinSummary {
 			RosterCount:     roster,
 			ConfiguredCount: len(kin.spec.MemberNames),
 			FriendDone:      friendDone,
-			FriendTotal:     len(kin.spec.MemberNames),
+			FriendTotal:     len(kin.party),
 			InviteStatus:    inviteStatus,
 		})
 	}

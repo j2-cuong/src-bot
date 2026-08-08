@@ -41,6 +41,23 @@ type Logger struct {
 var consoleMutex sync.Mutex
 var loggerSequence atomic.Uint64
 
+type consoleLineFilter struct {
+	allow func(string) bool
+}
+
+var activeConsoleFilter atomic.Pointer[consoleLineFilter]
+
+// SetConsoleFilter lets the executable reject botlog lines before they take
+// the stdout mutex and traverse the process-wide console pipe. File logging is
+// unaffected, and stderr errors always bypass the filter.
+func SetConsoleFilter(filter func(string) bool) {
+	if filter == nil {
+		activeConsoleFilter.Store(nil)
+		return
+	}
+	activeConsoleFilter.Store(&consoleLineFilter{allow: filter})
+}
+
 // New creates a logger for one live bot session. Sampling is claimed only when
 // this session reaches a configured runtime state.
 func New(verbose bool) *Logger {
@@ -131,6 +148,13 @@ func (l *Logger) BeginTaskScope(taskID string, generation uint64) func() {
 // Event writes a normal event when its group level permits it.
 func (l *Logger) Event(event string, keyValues ...any) {
 	l.observeSamplingState(event, keyValues)
+	if event == "TASK_STATE_CHANGE" {
+		keep, compact := filterTaskTransition(activeConfig().taskTransitions, keyValues)
+		if !keep {
+			return
+		}
+		keyValues = compact
+	}
 	group := groupForEvent(event)
 	required := levelSummary
 	level := "summary"
@@ -182,7 +206,11 @@ func (l *Logger) Close() {
 		activeSampler().release(l.identity.sessionID)
 	}
 	l.identity.sampleMu.Unlock()
-	l.Flush()
+	if sink := activeSink(); sink != nil {
+		if err := sink.flush(); err != nil {
+			reportSinkError(err)
+		}
+	}
 }
 
 func (l *Logger) enabled(group logGroup, required logLevel) bool {
@@ -308,10 +336,73 @@ func (l *Logger) write(target *os.File, level string, group logGroup, event stri
 			reportSinkError(err)
 		}
 	}
+	if target == os.Stdout {
+		if filter := activeConsoleFilter.Load(); filter != nil && !filter.allow(line) {
+			return
+		}
+	}
 
 	consoleMutex.Lock()
 	_, _ = fmt.Fprint(target, line)
 	consoleMutex.Unlock()
+}
+
+func filterTaskTransition(mode taskTransitionMode, keyValues []any) (bool, []any) {
+	if mode == taskTransitionsOff {
+		return false, nil
+	}
+	if mode == taskTransitionsDetail {
+		return true, keyValues
+	}
+	oldStatus := strings.ToUpper(logValue(keyValues, "old_status"))
+	newStatus := strings.ToUpper(logValue(keyValues, "new_status"))
+	// Minimal mode reports lifecycle edges, not controller poll heartbeats.
+	// WAITING_RECEIPT -> WAITING_RECEIPT was the main craft log amplifier:
+	// only NextEligibleAt changed every 500 ms while the operation itself did not.
+	if oldStatus == newStatus && newStatus != "FAILED_SAFE" && newStatus != "FAILED_RETRYABLE" {
+		return false, nil
+	}
+	keep := false
+	switch newStatus {
+	case "FAILED_SAFE", "FAILED_RETRYABLE":
+		keep = true
+	case "WAITING_RECEIPT":
+		keep = true
+	case "DONE_FOR_PERIOD", "WAITING_DATA", "WAITING_EXTERNAL", "PARKED":
+		keep = oldStatus != newStatus
+	case "READY", "COOLDOWN", "NOT_APPLICABLE":
+		keep = oldStatus == "FAILED_SAFE" || oldStatus == "FAILED_RETRYABLE" ||
+			oldStatus == "WAITING_DATA" || oldStatus == "WAITING_EXTERNAL" ||
+			oldStatus == "WAITING_RECEIPT"
+	}
+	if !keep {
+		return false, nil
+	}
+	keys := [...]string{
+		"task_id", "old_status", "new_status", "trigger_reason", "block_reason",
+		"generation", "lease_owner", "pending_operation", "receipt", "result",
+	}
+	compact := make([]any, 0, len(keys)*2)
+	for _, key := range keys {
+		if value, exists := findLogValue(keyValues, key); exists && fmt.Sprint(value) != "" {
+			compact = append(compact, key, value)
+		}
+	}
+	return true, compact
+}
+
+func logValue(keyValues []any, key string) string {
+	value, _ := findLogValue(keyValues, key)
+	return fmt.Sprint(value)
+}
+
+func findLogValue(keyValues []any, key string) (any, bool) {
+	for index := 0; index+1 < len(keyValues); index += 2 {
+		if fmt.Sprint(keyValues[index]) == key {
+			return keyValues[index+1], true
+		}
+	}
+	return nil, false
 }
 
 func redactedLogValue(key string, value any) any {

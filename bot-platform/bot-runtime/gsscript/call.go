@@ -56,10 +56,20 @@ func ParseCall(payload []byte) (Value, error) {
 // -----------------------------------------------------------------------------
 
 const (
-	commandKin      = "KinCmd"
-	commandTong     = "TongCmd"
-	commandRelation = "RelationCmd"
+	commandKin            = "KinCmd"
+	commandTong           = "TongCmd"
+	commandRelation       = "RelationCmd"
+	commandUnlimitedTrans = "UseUnlimitedTrans"
 )
+
+// BuildUseUnlimitedTrans builds the official client call used by the unlimited
+// teleport talisman. The GS validates both the destination and item ownership.
+func BuildUseUnlimitedTrans(mapID int32) ([]byte, error) {
+	if mapID <= 0 {
+		return nil, fmt.Errorf("gsscript: teleport map id must be positive, got %d", mapID)
+	}
+	return BuildCall(Table(Str(commandUnlimitedTrans), Int(mapID)))
+}
 
 // relationTypeTmpFriend là Player.emKPLAYERRELATION_TYPE_TMPFRIEND của server
 // ($GS\script\player\define.lua): quan hệ MỘT CHIỀU, A thêm B làm hảo hữu.

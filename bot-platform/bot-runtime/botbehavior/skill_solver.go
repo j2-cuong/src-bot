@@ -83,6 +83,10 @@ type legalItem struct {
 // giữa chừng (một số kỹ năng đã có điểm).
 func SolveSkillPlan(data *gsfightplan.Data, faction, route uint8, playerLevel uint8,
 	quest110Done bool, currentLevels map[int32]int32, currentPoints int32) SkillPlan {
+	// TODO(SKILL-MATRIX-USER-REVIEW): The current allocation matrix is known to
+	// need revision. Before changing targets, priorities, slot ordering, or the
+	// generated Builds/Catalog inputs used here, stop and ask the user for the
+	// replacement skill matrix. Do not infer or redesign that matrix locally.
 
 	plan := SkillPlan{
 		Faction:     faction,

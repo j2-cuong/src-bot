@@ -15,21 +15,31 @@ type friendRetry struct {
 	nextAt   time.Time
 }
 
-// AllowFriendship limits automatic acceptance to pairs explicitly configured
-// in the same persistent PT or Kin.
+type friendshipScope struct {
+	kind    string
+	name    string
+	targets []string
+	done    map[string]bool
+}
+
+// AllowFriendship accepts only the bounded star edges that the coordinator can
+// itself emit: persistent team leader/member pairs and active ritual parties.
 func (c *Coordinator) AllowFriendship(role, requester string) bool {
 	if c == nil {
 		return false
 	}
-	self, selfOK := c.catalog.Role(role)
-	other, otherOK := c.catalog.Role(requester)
-	if !selfOK || !otherOK {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.roleSnapshot(role)
+	if state == nil {
 		return false
 	}
-	if self.TeamNumber != 0 && self.TeamNumber == other.TeamNumber {
-		return true
+	for _, scope := range c.friendshipScopes(state) {
+		if containsFold(scope.targets, requester) {
+			return true
+		}
 	}
-	return self.KinName != "" && strings.EqualFold(self.KinName, other.KinName)
+	return false
 }
 
 // ConfirmFriendship consumes the authoritative s2c_chataddfriend result so a
@@ -78,35 +88,25 @@ func (c *Coordinator) ForgetFriendship(role string, generation uint64, friend st
 			delete(c.friendRetries, friendKey)
 		}
 	}
-	delete(c.lastFriendAction, roleKey)
-	delete(c.lastFriendAction, friendKey)
 	for _, team := range c.teams {
-		if containsFold(team.spec.MemberNames, roleKey) && containsFold(team.spec.MemberNames, friendKey) {
+		if friendshipStarPair(team.spec.LeaderName, team.spec.MemberNames, roleKey, friendKey) {
 			delete(team.friendDone, roleKey)
 			delete(team.friendDone, friendKey)
 		}
 	}
 	for _, kin := range c.kins {
-		if containsFold(kin.spec.MemberNames, roleKey) && containsFold(kin.spec.MemberNames, friendKey) {
+		if friendshipStarPair(kin.spec.LeaderName, kin.party, roleKey, friendKey) {
 			delete(kin.friendDone, roleKey)
 			delete(kin.friendDone, friendKey)
 		}
 	}
+	for _, tong := range c.tongs {
+		if len(tong.party) != 0 && friendshipStarPair(tong.party[0], tong.party, roleKey, friendKey) {
+			delete(tong.friendDone, roleKey)
+			delete(tong.friendDone, friendKey)
+		}
+	}
 	c.log("ORG_FRIEND_REMOVED", "role", role, "friend", friend)
-}
-
-// stepTeamFriendship covers the configured PT roster even before a Kin exists.
-func (c *Coordinator) stepTeamFriendship(team *teamRuntime, state *roleState, now time.Time) (Plan, bool) {
-	return c.stepFriendship("team", fmt.Sprint(team.spec.Number), team.spec.MemberNames,
-		team.friendDone, state, now)
-}
-
-// stepKinFriendship adds configured Kin members outside the role's PT as well.
-// Actual Kin membership is deliberately not required: the requested policy is
-// based on the configuration, and otherwise late Kin creation blocks friendship.
-func (c *Coordinator) stepKinFriendship(kin *kinRuntime, state *roleState, now time.Time) (Plan, bool) {
-	return c.stepFriendship("kin", kin.spec.Name, kin.spec.MemberNames,
-		kin.friendDone, state, now)
 }
 
 // appendFriendship adds at most one relation packet without replacing the
@@ -119,32 +119,83 @@ func (c *Coordinator) appendFriendship(primary Plan, state *roleState, now time.
 	if len(primary.Packets) != 0 {
 		return primary
 	}
-	friend := Plan{}
-	sent := false
-	if team := c.configuredTeamFor(state); team != nil {
-		friend, sent = c.stepTeamFriendship(team, state, now)
-	}
-	if !sent && state.info.KinName != "" {
-		if kin := c.kins[strings.ToLower(state.info.KinName)]; kin != nil {
-			friend, sent = c.stepKinFriendship(kin, state, now)
+	for _, scope := range c.friendshipScopes(state) {
+		friend, sent := c.stepFriendship(scope.kind, scope.name, scope.targets,
+			scope.done, state, now)
+		if !sent {
+			continue
 		}
-	}
-	if !sent {
+		primary.Packets = append(primary.Packets, friend.Packets...)
+		primary.FriendMutation = friend.FriendMutation
+		if primary.State == "" {
+			primary.State = friend.State
+			primary.Reason = friend.Reason
+		}
 		return primary
 	}
-	primary.Packets = append(primary.Packets, friend.Packets...)
-	primary.FriendMutation = friend.FriendMutation
-	if primary.State == "" {
-		primary.State = friend.State
-		primary.Reason = friend.Reason
-	}
 	return primary
+}
+
+func (c *Coordinator) friendshipScopes(state *roleState) []friendshipScope {
+	if state == nil {
+		return nil
+	}
+	role := state.info.RoleName
+	scopes := make([]friendshipScope, 0, 3)
+	if team := c.configuredTeamFor(state); team != nil {
+		scopes = append(scopes, friendshipScope{
+			kind: "team", name: fmt.Sprint(team.spec.Number),
+			targets: friendshipStarTargets(team.spec.LeaderName, team.spec.MemberNames, role),
+			done:    team.friendDone,
+		})
+	}
+	if kin := c.activeKinIntentFor(role); kin != nil && len(kin.party) != 0 {
+		scopes = append(scopes, friendshipScope{
+			kind: "kin_ritual", name: kin.spec.Name,
+			targets: friendshipStarTargets(kin.party[0], kin.party, role),
+			done:    kin.friendDone,
+		})
+	}
+	if tong := c.activeTongIntentFor(role); tong != nil && len(tong.party) != 0 {
+		scopes = append(scopes, friendshipScope{
+			kind: "tong_ritual", name: tong.spec.Name,
+			targets: friendshipStarTargets(tong.party[0], tong.party, role),
+			done:    tong.friendDone,
+		})
+	}
+	return scopes
+}
+
+func friendshipStarTargets(leader string, members []string, role string) []string {
+	if len(members) < 2 || strings.TrimSpace(leader) == "" {
+		return nil
+	}
+	if strings.EqualFold(role, leader) {
+		targets := make([]string, 0, len(members)-1)
+		for _, member := range members {
+			if !strings.EqualFold(member, leader) {
+				targets = append(targets, member)
+			}
+		}
+		return targets
+	}
+	if containsFold(members, role) {
+		return []string{leader}
+	}
+	return nil
+}
+
+func friendshipStarPair(leader string, members []string, left, right string) bool {
+	if strings.EqualFold(left, right) || !containsFold(members, left) || !containsFold(members, right) {
+		return false
+	}
+	return strings.EqualFold(left, leader) || strings.EqualFold(right, leader)
 }
 
 // stepFriendship sends at most one RelationCmd request per role and tick. Both
 // configured bots send the one-way TMPFRIEND request, which the server promotes
 // to BIDFRIEND after seeing the reverse direction.
-func (c *Coordinator) stepFriendship(scope, scopeName string, members []string,
+func (c *Coordinator) stepFriendship(scope, scopeName string, targets []string,
 	done map[string]bool, state *roleState, now time.Time) (Plan, bool) {
 
 	roleKey := friendshipKey(state.info.RoleName)
@@ -161,10 +212,7 @@ func (c *Coordinator) stepFriendship(scope, scopeName string, members []string,
 	retries := c.friendRetries[roleKey]
 
 	allComplete := true
-	for _, name := range members {
-		if strings.EqualFold(name, state.info.RoleName) {
-			continue
-		}
+	for _, name := range targets {
 		targetKey := friendshipKey(name)
 		retry := retries[targetKey]
 		if retry.attempts >= friendshipMaxAttempts {
@@ -181,6 +229,9 @@ func (c *Coordinator) stepFriendship(scope, scopeName string, members []string,
 				"from", state.info.RoleName, "to", name, "error", err)
 			continue
 		}
+		if !c.takeFriendshipToken(now) {
+			return Plan{}, false
+		}
 		attempt := retry.attempts + 1
 		nextAt := now.Add(c.friendshipRetryDelay(attempt))
 		return Plan{Packets: [][]byte{packet}, State: "friendship",
@@ -194,6 +245,33 @@ func (c *Coordinator) stepFriendship(scope, scopeName string, members []string,
 		done[roleKey] = true
 	}
 	return Plan{}, false
+}
+
+func (c *Coordinator) takeFriendshipToken(now time.Time) bool {
+	rate := c.config.FriendshipPacketsPerSecond
+	if rate <= 0 {
+		return true
+	}
+	burst := float64(c.config.FriendshipPacketBurst)
+	if burst < 1 {
+		return false
+	}
+	if c.friendRefillAt.IsZero() {
+		c.friendRefillAt = now
+	} else if now.After(c.friendRefillAt) {
+		c.friendTokens += now.Sub(c.friendRefillAt).Seconds() * rate
+		if c.friendTokens > burst {
+			c.friendTokens = burst
+		}
+		c.friendRefillAt = now
+	} else if now.Before(c.friendRefillAt) {
+		c.friendRefillAt = now
+	}
+	if c.friendTokens < 1 {
+		return false
+	}
+	c.friendTokens--
+	return true
 }
 
 func (c *Coordinator) friendshipRetryDelay(attempt int) time.Duration {
@@ -223,8 +301,13 @@ func (c *Coordinator) resetFriendshipGeneration(roleKey string) {
 		}
 	}
 	for _, kin := range c.kins {
-		if containsFold(kin.spec.MemberNames, roleKey) {
-			clearFriendshipDone(kin.friendDone, kin.spec.MemberNames)
+		if containsFold(kin.party, roleKey) {
+			clearFriendshipDone(kin.friendDone, kin.party)
+		}
+	}
+	for _, tong := range c.tongs {
+		if containsFold(tong.party, roleKey) {
+			clearFriendshipDone(tong.friendDone, tong.party)
 		}
 	}
 }
