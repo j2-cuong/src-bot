@@ -13,6 +13,7 @@ import (
 type Guard struct {
 	paths             filePaths
 	issuerPublicKey   ed25519.PublicKey
+	embeddedIssuerKey bool
 	appVersion        uint32
 	checkInterval     time.Duration
 	rollbackTolerance time.Duration
@@ -60,6 +61,7 @@ func Open(config Config) (*Guard, error) {
 	guard := &Guard{
 		paths:             paths,
 		issuerPublicKey:   issuerPublicKey,
+		embeddedIssuerKey: config.IssuerPublicKey == nil,
 		appVersion:        config.AppVersion,
 		checkInterval:     checkInterval,
 		rollbackTolerance: rollbackTolerance,
@@ -108,11 +110,22 @@ func (guard *Guard) Check() error {
 	}
 	checkedAt := guard.now().UTC()
 	var snapshot Snapshot
-	unlock, err := acquireInstallationLock(guard.paths.directory)
+	var err error
+	if guard.embeddedIssuerKey {
+		var current ed25519.PublicKey
+		current, err = embeddedIssuerPublicKey()
+		if err == nil && !guard.issuerPublicKey.Equal(current) {
+			err = ErrIssuerKeyIntegrity
+		}
+	}
 	if err == nil {
-		snapshot, err = guard.verifyAt(checkedAt)
-		if unlockErr := unlock(); err == nil && unlockErr != nil {
-			err = unlockErr
+		var unlock func() error
+		unlock, err = acquireInstallationLock(guard.paths.directory)
+		if err == nil {
+			snapshot, err = guard.verifyAt(checkedAt)
+			if unlockErr := unlock(); err == nil && unlockErr != nil {
+				err = unlockErr
+			}
 		}
 	}
 	guard.mu.Lock()
@@ -152,33 +165,69 @@ func (guard *Guard) verifyAt(now time.Time) (Snapshot, error) {
 	if installation.Activated && !stateExists {
 		return Snapshot{}, ErrLicenseStateMissing
 	}
-	licenseTime := now
-	if installation.Activated && installation.LastSeenAt > licenseTime.Unix() {
-		licenseTime = time.Unix(installation.LastSeenAt, 0).UTC()
-	}
-	if stateExists && state.LastSeenAt > licenseTime.Unix() {
-		licenseTime = time.Unix(state.LastSeenAt, 0).UTC()
-	}
 	license, err := verifyLicenseFile(guard.paths.license, guard.issuerPublicKey, publicKey,
-		signals, guard.appVersion, licenseTime, licenseFutureTolerance)
+		signals, guard.appVersion)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if _, err := acceptLicense(guard.paths, installation, publicKey, state, stateExists,
-		license, now, guard.rollbackTolerance); err != nil {
+	if err := guard.acceptVerifiedLicense(installation, publicKey, state, stateExists, license, now); err != nil {
 		return Snapshot{}, err
 	}
 	return Snapshot{
-		LicenseID:     license.payload.LicenseID,
-		Customer:      license.payload.Customer,
-		Generation:    license.payload.Generation,
-		IssuedAt:      time.Unix(license.payload.IssuedAt, 0).UTC(),
-		ExpiresAt:     time.Unix(license.payload.ExpiresAt, 0).UTC(),
-		Features:      normalizedFeatures(license.payload.Features),
-		MachineCode:   license.machineCode,
-		IssuerKeyID:   license.issuerKeyID,
-		PayloadSHA256: license.payloadHash,
+		LicenseID:       license.payload.LicenseID,
+		Customer:        license.payload.Customer,
+		Generation:      license.payload.Generation,
+		IssuedAt:        time.Unix(license.payload.IssuedAt, 0).UTC(),
+		ExpiresAt:       time.Unix(license.payload.ExpiresAt, 0).UTC(),
+		MaxBots:         license.payload.MaxBots,
+		QuotaScope:      license.payload.QuotaScope,
+		QuotaGeneration: license.payload.QuotaGeneration,
+		Features:        normalizedFeatures(license.payload.Features),
+		MachineCode:     license.machineCode,
+		IssuerKeyID:     license.issuerKeyID,
+		PayloadSHA256:   license.payloadHash,
 	}, nil
+}
+
+func (guard *Guard) acceptVerifiedLicense(installation installationRecord, publicKey ed25519.PublicKey,
+	state stateRecord, stateExists bool, license verifiedLicense, now time.Time) error {
+
+	anchorPath, err := resolveQuotaAnchorPath(license.payload.QuotaScope)
+	if err != nil {
+		return fmt.Errorf("resolve machine-wide quota anchor: %w", err)
+	}
+	unlock, err := acquireQuotaAnchorLock(license.payload.QuotaScope)
+	if err != nil {
+		return fmt.Errorf("lock machine-wide quota anchor: %w", err)
+	}
+	operationErr := func() error {
+		anchor, anchorExists, err := loadQuotaAnchor(anchorPath, license.payload.QuotaScope)
+		if err != nil {
+			return fmt.Errorf("load machine-wide quota anchor: %w", err)
+		}
+		clockSample, err := sampleMachineClock()
+		if err != nil {
+			return fmt.Errorf("read machine clock anchor: %w", err)
+		}
+		anchorLastSeen := maximumLastSeen(installation, state, stateExists, anchor, anchorExists)
+		acceptedLastSeen, uptimeMilliseconds, err := projectLastSeen(now.Unix(), anchorLastSeen,
+			anchor, anchorExists, clockSample, guard.checkInterval)
+		if err != nil {
+			return err
+		}
+		licenseTime := time.Unix(acceptedLastSeen, 0).UTC()
+		if err := validateLicenseTime(license.payload, licenseTime, licenseFutureTolerance); err != nil {
+			return err
+		}
+		_, err = acceptLicense(guard.paths, anchorPath, installation, publicKey, state,
+			stateExists, anchor, anchorExists, license, now, guard.rollbackTolerance,
+			acceptedLastSeen, clockSample.BootIdentifier, uptimeMilliseconds)
+		return err
+	}()
+	if unlockErr := unlock(); operationErr == nil && unlockErr != nil {
+		operationErr = unlockErr
+	}
+	return operationErr
 }
 
 // Current returns the last successful periodic or explicit verification. It
@@ -195,12 +244,19 @@ func (guard *Guard) Current() (Snapshot, error) {
 	if guard.lastErr != nil {
 		return Snapshot{}, guard.lastErr
 	}
+	if verificationIsStale(guard.now().UTC(), guard.checked, guard.checkInterval+15*time.Second) {
+		return Snapshot{}, ErrLicenseCheckStale
+	}
 	if !guard.snapshot.ExpiresAt.IsZero() && !guard.now().UTC().Before(guard.snapshot.ExpiresAt) {
 		return Snapshot{}, ErrLicenseExpired
 	}
 	result := guard.snapshot
 	result.Features = append([]string(nil), guard.snapshot.Features...)
 	return result, nil
+}
+
+func verificationIsStale(now, checked time.Time, maxAge time.Duration) bool {
+	return checked.IsZero() || now.Before(checked) || now.Sub(checked) > maxAge
 }
 
 // LastCheck reports when the most recent periodic or explicit check finished.
@@ -236,11 +292,58 @@ func (guard *Guard) AllowsAnyFeature(features ...string) error {
 	}
 	guard.mu.RLock()
 	defer guard.mu.RUnlock()
+	return guard.allowsCachedLocked(features...)
+}
+
+// BotQuota returns the signed fleet limit and stable machine scope after
+// applying the same freshness, expiry, and feature checks as protected paths.
+func (guard *Guard) BotQuota(features ...string) (string, uint32, error) {
+	if guard == nil {
+		return "", 0, ErrGuardClosed
+	}
+	guard.mu.RLock()
+	defer guard.mu.RUnlock()
+	if err := guard.allowsCachedLocked(features...); err != nil {
+		return "", 0, err
+	}
+	if !validBotLimit(guard.snapshot.MaxBots) {
+		return "", 0, ErrBotLimitExceeded
+	}
+	if guard.snapshot.QuotaScope == "" {
+		return "", 0, ErrBotLimitExceeded
+	}
+	return guard.snapshot.QuotaScope, guard.snapshot.MaxBots, nil
+}
+
+// AllowsBotSlot keeps an admitted bot bound to the current signed machine
+// quota. Downgrades revoke slots above the new limit on hot paths.
+func (guard *Guard) AllowsBotSlot(quotaScope string, slot uint32, features ...string) error {
+	if guard == nil {
+		return ErrGuardClosed
+	}
+	guard.mu.RLock()
+	defer guard.mu.RUnlock()
+	if err := guard.allowsCachedLocked(features...); err != nil {
+		return err
+	}
+	if guard.snapshot.QuotaScope != quotaScope {
+		return ErrLicenseChanged
+	}
+	if !validBotLimit(guard.snapshot.MaxBots) || slot >= guard.snapshot.MaxBots {
+		return ErrBotLimitExceeded
+	}
+	return nil
+}
+
+func (guard *Guard) allowsCachedLocked(features ...string) error {
 	if guard.closed {
 		return ErrGuardClosed
 	}
 	if guard.lastErr != nil {
 		return guard.lastErr
+	}
+	if verificationIsStale(guard.now().UTC(), guard.checked, guard.checkInterval+15*time.Second) {
+		return ErrLicenseCheckStale
 	}
 	if !guard.snapshot.ExpiresAt.IsZero() && !guard.now().UTC().Before(guard.snapshot.ExpiresAt) {
 		return ErrLicenseExpired

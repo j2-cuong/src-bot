@@ -5,6 +5,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+
+	"kiemthe/bot-platform/bot-runtime/rolename"
 )
 
 // CreateRoleResult is the decoded result of a Bishop create-role request.
@@ -27,8 +29,8 @@ const (
 
 // BuildCreateRolePacket builds the fixed-size legacy create-role request.
 func BuildCreateRolePacket(roleName string, gender byte, nativePlace uint16) ([]byte, error) {
-	if len(roleName) < 6 || len(roleName) > 31 || bytes.IndexByte([]byte(roleName), 0) >= 0 {
-		return nil, errors.New("ROLE_NAME_LENGTH_INVALID")
+	if err := rolename.ValidateCreate(roleName); err != nil {
+		return nil, err
 	}
 	if gender > 1 {
 		return nil, errors.New("ROLE_GENDER_INVALID")

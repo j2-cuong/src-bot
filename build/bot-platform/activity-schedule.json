@@ -1,0 +1,57 @@
+{
+  "revision": 1,
+  "timezone": "Asia/Bangkok",
+  "activities": [
+    {
+      "activity": "TONG_KIM",
+      "enabled": false,
+      "priority": 90,
+      "occurrences": [
+        {"id": "morning", "days": ["DAILY"], "start": "11:00", "drain_lead": "12m", "reserve_lead": "10m", "duration": "55m"},
+        {"id": "afternoon", "days": ["DAILY"], "start": "17:00", "drain_lead": "12m", "reserve_lead": "10m", "duration": "55m"},
+        {"id": "evening", "days": ["DAILY"], "start": "21:00", "drain_lead": "12m", "reserve_lead": "10m", "duration": "55m"},
+        {"id": "late", "days": ["DAILY"], "start": "23:00", "drain_lead": "12m", "reserve_lead": "10m", "duration": "55m"}
+      ]
+    },
+    {
+      "activity": "SIEGE",
+      "enabled": false,
+      "priority": 100,
+      "occurrences": [
+        {"id": "thursday-20", "days": ["THU"], "start": "20:00", "drain_lead": "20m", "reserve_lead": "15m", "duration": "2h"}
+      ]
+    },
+    {
+      "activity": "TERRITORY",
+      "enabled": false,
+      "priority": 95,
+      "occurrences": [
+        {"id": "weekend-20", "days": ["SAT", "SUN"], "start": "20:00", "drain_lead": "20m", "reserve_lead": "15m", "duration": "2h"}
+      ]
+    },
+    {
+      "activity": "WORLD_BOSS",
+      "enabled": false,
+      "priority": 70,
+      "occurrences": [
+        {"id": "night", "days": ["DAILY"], "start": "22:30", "drain_lead": "8m", "reserve_lead": "5m", "duration": "25m"}
+      ]
+    },
+    {
+      "activity": "QIN",
+      "enabled": false,
+      "priority": 80,
+      "occurrences": [
+        {"id": "daily", "days": ["DAILY"], "start": "14:15", "drain_lead": "8m", "reserve_lead": "5m", "duration": "90m"}
+      ]
+    },
+    {
+      "activity": "BHD",
+      "enabled": false,
+      "priority": 100,
+      "occurrences": [
+        {"id": "evening", "days": ["DAILY"], "start": "21:30", "drain_lead": "12m", "reserve_lead": "10m", "duration": "1h"}
+      ]
+    }
+  ]
+}

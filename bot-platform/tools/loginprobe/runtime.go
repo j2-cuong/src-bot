@@ -121,16 +121,10 @@ func organizationConfigFromEnvironment() organization.Config {
 	return config
 }
 
-// mapDataFileName là tên file dữ liệu địa hình nằm cạnh executable, do
-// tools/mapdb sinh ra lúc build.
-const mapDataFileName = "mapdata.db"
-
-// initRuntime nạp cấu hình hành vi và dữ liệu địa hình lúc khởi động.
-//
-// Thiếu file địa hình KHÔNG phải lỗi chết người: bot vẫn đăng nhập, giữ phiên,
-// nhận tổ đội và vẫn bám theo đội trưởng được bằng cách đi thẳng — chỉ là không
-// né được vật cản. Ghi log rõ ràng rồi chạy tiếp.
-func initRuntime() {
+// initRuntime loads runtime behavior and the protected terrain database.
+// Missing or invalid mapdata is fatal because release builds must never fall
+// back to a plaintext database supplied by the client.
+func initRuntime() error {
 	runtimeBehavior = behaviorConfigFromEnvironment()
 	gameEnterTimeoutSeconds := envInt("BOT_GAME_ENTER_TIMEOUT_SECONDS", 60)
 	if gameEnterTimeoutSeconds < 10 || gameEnterTimeoutSeconds > 120 {
@@ -238,25 +232,20 @@ func initRuntime() {
 	fmt.Printf("PROTOCOL_TABLE_OK entries=%d fixed=%d dynamic=%d verified_overrides=%v\n",
 		runtimeProtocolTable.Len(), fixed, dynamic, runtimeProtocolTable.VerifiedIDs())
 
-	path, err := mapDataPath()
+	executable, err := os.Executable()
 	if err != nil {
-		fmt.Fprintf(stderrTarget, "MAPDATA_PATH_ERROR error=%q\n", clean(err))
-		return
+		return fmt.Errorf("resolve executable for protected mapdata: %w", err)
 	}
-	if _, err := os.Stat(path); err != nil {
-		fmt.Fprintf(stderrTarget, "MAPDATA_MISSING path=%q hint=%q\n", path,
-			"chạy tools/mapdb để sinh file; bot vẫn chạy nhưng di chuyển sẽ đi thẳng, không né vật cản")
-		return
-	}
-	library, stats, err := mapdata.OpenLibrary(path, envInt("BOT_MAP_CACHE", 20))
+	library, stats, mapInfo, err := mapdata.OpenProtectedLibrary(executable, envInt("BOT_MAP_CACHE", 20))
 	if err != nil {
-		fmt.Fprintf(stderrTarget, "MAPDATA_OPEN_ERROR path=%q error=%q\n", path, clean(err))
-		return
+		return fmt.Errorf("open protected mapdata: %w", err)
 	}
 	runtimeMapLibrary = library
 	runtimeRouter = library
-	fmt.Printf("MAPDATA_OK path=%q maps=%d resources=%d traps=%d manifest=%s\n",
-		path, stats.Maps, stats.Resources, stats.Traps, stats.Manifest)
+	fmt.Printf("MAPDATA_OK source=%s maps=%d resources=%d traps=%d manifest=%s\n",
+		fmt.Sprintf("embedded_memory sha256=%x", mapInfo.SHA256),
+		stats.Maps, stats.Resources, stats.Traps, stats.Manifest)
+	return nil
 }
 
 func initOrganizationDriverSpots() {
@@ -441,23 +430,12 @@ func initRemoteAdminOperations(queueDirectory string, records []accounts.Account
 		len(records), runtimeCraftCatalog != nil)
 }
 
-// closeRuntime đóng file dữ liệu địa hình khi tiến trình kết thúc.
+// closeRuntime giải phóng bản SQLite chỉ tồn tại trong RAM.
 func closeRuntime() {
 	if runtimeMapLibrary != nil {
 		_ = runtimeMapLibrary.Close()
+		runtimeMapLibrary = nil
 	}
-}
-
-// mapDataPath trả về đường dẫn file dữ liệu địa hình, mặc định nằm cạnh executable.
-func mapDataPath() (string, error) {
-	if override := strings.TrimSpace(os.Getenv("BOT_MAPDATA_PATH")); override != "" {
-		return override, nil
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(filepath.Dir(executable), mapDataFileName), nil
 }
 
 // behaviorConfigFromEnvironment dựng cấu hình hành vi từ biến môi trường.
@@ -855,6 +833,8 @@ func behaviorForAccount(record accounts.Account) botbehavior.Config {
 	config := runtimeBehavior
 	config.OnboardFaction = record.Faction
 	config.OnboardRoute = record.Route
+	config.HomeMapID = record.HomeMapID
+	config.HomeMapName = record.HomeMapName
 	// STT là chỗ của bot này trong đội hình tản. Nó phải liên tục và duy nhất —
 	// đúng thứ accounts.ValidateCatalog đã bảo đảm — nên hai bot không bao giờ
 	// đứng chồng lên nhau.

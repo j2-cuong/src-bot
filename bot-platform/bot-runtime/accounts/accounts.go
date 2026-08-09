@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"kiemthe/bot-platform/bot-runtime/gsfaction"
+	"kiemthe/bot-platform/bot-runtime/rolename"
 )
 
 const (
@@ -89,8 +90,9 @@ func Parse(reader io.Reader) ([]Account, error) {
 				return nil, fmt.Errorf("line %d: expected 9 columns, got %d", lineNumber, len(columns))
 			}
 			columnsLayout = accountColumns{
-				sequence: -1, team: -1, tong: -1, kin: -1, kinLeader: -1, kinAssistant: -1,
-				username: 5, password: 6, role: 7, gender: 8, faction: -1, route: -1,
+				sequence: -1, team: -1, tong: -1, tongKimCamp: -1,
+				kin: -1, kinLeader: -1, kinAssistant: -1,
+				username: 5, password: 6, role: 7, gender: 8, faction: -1, route: -1, homeMap: -1,
 			}
 			hasLayout = true
 		}
@@ -133,6 +135,12 @@ func Parse(reader io.Reader) ([]Account, error) {
 			account.TeamNumber = team
 			account.TeamPosition = byte((sequence-1)%6 + 1)
 			account.TongName = columns[columnsLayout.tong]
+			if columnsLayout.tongKimCamp >= 0 && columnsLayout.tongKimCamp < len(columns) {
+				account.TongKimCamp, parseErr = ParseTongKimCamp(columns[columnsLayout.tongKimCamp])
+				if parseErr != nil {
+					return nil, fmt.Errorf("line %d: %w", lineNumber, parseErr)
+				}
+			}
 			account.KinName = columns[columnsLayout.kin]
 			account.KinLeaderName = leaderName
 			account.KinLeaderOffice = leaderOffice
@@ -152,6 +160,12 @@ func Parse(reader io.Reader) ([]Account, error) {
 		}
 		if columnsLayout.route >= 0 && columnsLayout.route < len(columns) {
 			account.Route, err = gsfaction.ParseRoute(account.Faction, columns[columnsLayout.route])
+			if err != nil {
+				return nil, fmt.Errorf("line %d: %w", lineNumber, err)
+			}
+		}
+		if columnsLayout.homeMap >= 0 && columnsLayout.homeMap < len(columns) {
+			account.HomeMapID, account.HomeMapName, err = ParseHomeMap(columns[columnsLayout.homeMap])
 			if err != nil {
 				return nil, fmt.Errorf("line %d: %w", lineNumber, err)
 			}
@@ -190,6 +204,7 @@ type accountColumns struct {
 	sequence     int
 	team         int
 	tong         int
+	tongKimCamp  int
 	kin          int
 	kinLeader    int
 	kinAssistant int
@@ -199,14 +214,15 @@ type accountColumns struct {
 	gender       int
 	faction      int
 	route        int
+	homeMap      int
 }
 
 func (columns accountColumns) fits(columnCount int) bool {
 	indexes := []int{
-		columns.sequence, columns.team, columns.tong, columns.kin, columns.kinLeader,
+		columns.sequence, columns.team, columns.tong, columns.tongKimCamp, columns.kin, columns.kinLeader,
 		columns.kinAssistant,
 		columns.username, columns.password, columns.role, columns.gender,
-		columns.faction, columns.route,
+		columns.faction, columns.route, columns.homeMap,
 	}
 	for _, index := range indexes {
 		if index >= columnCount {
@@ -223,8 +239,8 @@ func (columns accountColumns) hasOrganizationColumns() bool {
 
 func detectAccountColumns(columns []string) (accountColumns, bool, error) {
 	detected := accountColumns{
-		sequence: -1, team: -1, tong: -1, kin: -1, kinLeader: -1, kinAssistant: -1,
-		username: -1, password: -1, role: -1, gender: -1, faction: -1, route: -1,
+		sequence: -1, team: -1, tong: -1, tongKimCamp: -1, kin: -1, kinLeader: -1, kinAssistant: -1,
+		username: -1, password: -1, role: -1, gender: -1, faction: -1, route: -1, homeMap: -1,
 	}
 	isHeader := false
 	for index, value := range columns {
@@ -235,6 +251,8 @@ func detectAccountColumns(columns []string) (accountColumns, bool, error) {
 			detected.team = index
 		case "tong":
 			detected.tong = index
+		case "tong_kim_camp":
+			detected.tongKimCamp = index
 		case "kin":
 			detected.kin = index
 		case "kin_leader":
@@ -255,6 +273,8 @@ func detectAccountColumns(columns []string) (accountColumns, bool, error) {
 			detected.faction = index
 		case "route":
 			detected.route = index
+		case "home_map":
+			detected.homeMap = index
 		}
 	}
 	if !isHeader {
@@ -277,6 +297,8 @@ func canonicalColumnName(value string) string {
 		return "team"
 	case "bang hoi", "bang h\u1ed9i", "tong", "guild":
 		return "tong"
+	case "phe", "ph\u00eda", "tong kim camp", "battle camp":
+		return "tong_kim_camp"
 	case "gia toc", "gia t\u1ed9c", "kin", "clan":
 		return "kin"
 	case "toc truong", "t\u1ed9c tr\u01b0\u1edfng", "kin leader", "clan leader":
@@ -295,6 +317,8 @@ func canonicalColumnName(value string) string {
 		return "faction"
 	case "route", "he phai", "h\u1ec7 ph\u00e1i":
 		return "route"
+	case "khu vuc thuong tru", "khu v\u1ef1c th\u01b0\u1eddng tr\u00fa", "home map", "residence":
+		return "home_map"
 	default:
 		return ""
 	}
@@ -333,14 +357,9 @@ func Validate(account Account) error {
 	if err := ValidateCredentials(account.Username, account.Password); err != nil {
 		return err
 	}
-	if len(account.RoleName) < 6 || len(account.RoleName) > 31 || strings.IndexByte(account.RoleName, 0) >= 0 {
-		return fmt.Errorf("role name for account %q must be 6..31 bytes", account.Username)
-	}
-	// Tên nhân vật trong game không chứa chữ số. Chặn ở đây để một dòng gõ nhầm
-	// không đi tới tận Bishop rồi bị từ chối lúc tạo nhân vật.
-	if index := strings.IndexAny(account.RoleName, "0123456789"); index >= 0 {
-		return fmt.Errorf("role name %q for account %q must not contain digits",
-			account.RoleName, account.Username)
+	if err := rolename.ValidateCreate(account.RoleName); err != nil {
+		return fmt.Errorf("invalid role name %q for account %q: %w",
+			account.RoleName, account.Username, err)
 	}
 	if account.Gender > GenderFemale {
 		return fmt.Errorf("invalid gender %d for account %q", account.Gender, account.Username)

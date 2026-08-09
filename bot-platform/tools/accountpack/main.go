@@ -19,11 +19,16 @@ const generatedPackage = "accountvault"
 func main() {
 	input := flag.String("input", filepath.FromSlash("data_account/data.txt"), "source account table")
 	output := flag.String("output", filepath.FromSlash("bot-runtime/accountvault/embedded_data_generated.go"), "generated Go source")
+	checkOnly := flag.Bool("check-only", false, "validate the source catalog without reading build secrets or writing output")
 	flag.Parse()
 
 	records, err := accounts.LoadFile(*input)
 	if err != nil {
 		fail("load account data", err)
+	}
+	if *checkOnly {
+		fmt.Printf("ACCOUNTPACK_CHECK_OK records=%d input=%q\n", len(records), *input)
+		return
 	}
 	protected, err := accountvault.PackEmbedded(records)
 	if err != nil {

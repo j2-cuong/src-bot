@@ -3,6 +3,7 @@ package accounts
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -16,6 +17,15 @@ const (
 	TongOfficeMaster
 )
 
+// TongKimCamp is the guild-wide side used when registering for Tong Kim.
+type TongKimCamp byte
+
+const (
+	TongKimCampUnspecified TongKimCamp = iota
+	TongKimCampSong
+	TongKimCampJin
+)
+
 // CharacterData contains the per-character configuration attached to an
 // account. TeamPosition is one-based; position 1 is always the team leader.
 type CharacterData struct {
@@ -23,6 +33,7 @@ type CharacterData struct {
 	TeamNumber    uint16
 	TeamPosition  byte
 	TongName      string
+	TongKimCamp   TongKimCamp
 	KinName       string
 	KinLeaderName string
 	// KinLeaderOffice là chức vụ trong BANG của tộc trưởng, không phải chức vụ
@@ -36,6 +47,60 @@ type CharacterData struct {
 	Gender           byte
 	Faction          byte
 	Route            byte
+	HomeMapID        int32
+	HomeMapName      string
+}
+
+var homeMapNames = map[int32]string{
+	1:  "V\u00e2n Trung Tr\u1ea5n",
+	2:  "Long M\u00f4n Tr\u1ea5n",
+	3:  "V\u0129nh L\u1ea1c Tr\u1ea5n",
+	4:  "\u0110\u1ea1o H\u01b0\u01a1ng Th\u00f4n",
+	5:  "Giang T\u00e2n Th\u00f4n",
+	6:  "Th\u1ea1ch C\u1ed5 Tr\u1ea5n",
+	7:  "Long Tuy\u1ec1n Th\u00f4n",
+	8:  "Ba L\u0103ng Huy\u1ec7n",
+	23: "Bi\u1ec7n Kinh",
+	24: "Ph\u01b0\u1ee3ng T\u01b0\u1eddng",
+	25: "T\u01b0\u01a1ng D\u01b0\u01a1ng",
+	26: "D\u01b0\u01a1ng Ch\u00e2u",
+	27: "Th\u00e0nh \u0110\u00f4",
+	28: "\u0110\u1ea1i L\u00fd",
+	29: "L\u00e2m An",
+}
+
+// ParseHomeMap accepts an account-table value in the form "map ID - map name" and
+// normalizes the display name from the supported city/newbie-village list.
+func ParseHomeMap(value string) (int32, string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, "", nil
+	}
+	fields := strings.Fields(value)
+	if len(fields) == 0 {
+		return 0, "", nil
+	}
+	parsed, err := strconv.ParseInt(fields[0], 10, 32)
+	if err != nil || parsed <= 0 {
+		return 0, "", fmt.Errorf("home map must start with a supported numeric map ID")
+	}
+	id := int32(parsed)
+	expected, ok := homeMapNames[id]
+	if !ok {
+		return 0, "", fmt.Errorf("unsupported home map ID %d", id)
+	}
+	remainder := strings.TrimSpace(value[len(fields[0]):])
+	remainder = strings.TrimSpace(strings.TrimLeft(remainder, "-:"))
+	if remainder != "" && !strings.EqualFold(remainder, expected) {
+		return 0, "", fmt.Errorf("home map %d must be named %q, got %q", id, expected, remainder)
+	}
+	return id, expected, nil
+}
+
+// HomeMapName returns the canonical server map name for a supported home map.
+func HomeMapName(id int32) (string, bool) {
+	name, ok := homeMapNames[id]
+	return name, ok
 }
 
 // IsKinAssistant reports whether this character is the configured Kin assistant.
@@ -77,6 +142,20 @@ func ParseKinLeaderMetadata(value string) (string, TongOffice, error) {
 	return name, office, nil
 }
 
+// ParseTongKimCamp converts the source-table Phe column to the server camp ID.
+func ParseTongKimCamp(value string) (TongKimCamp, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "":
+		return TongKimCampUnspecified, nil
+	case "t\u1ed1ng", "tong", "song", "1":
+		return TongKimCampSong, nil
+	case "kim", "jin", "2":
+		return TongKimCampJin, nil
+	default:
+		return TongKimCampUnspecified, fmt.Errorf("unsupported Tong Kim camp %q", value)
+	}
+}
+
 // FormatKinLeaderMetadata formats a Kin leader using the source-table syntax.
 func FormatKinLeaderMetadata(name string, office TongOffice) (string, error) {
 	name = strings.TrimSpace(name)
@@ -105,12 +184,16 @@ func ValidateCatalog(records []Account) error {
 	}
 
 	hasOrganization := !characterOrganizationEmpty(records[0].CharacterData)
+	hasHomeMap := characterHomeMapConfigured(records[0].CharacterData)
 	for index, record := range records {
 		if err := Validate(record); err != nil {
 			return fmt.Errorf("record %d: %w", index+1, err)
 		}
 		if characterOrganizationEmpty(record.CharacterData) == hasOrganization {
 			return fmt.Errorf("record %d mixes legacy and organization-aware character data", index+1)
+		}
+		if characterHomeMapConfigured(record.CharacterData) != hasHomeMap {
+			return fmt.Errorf("record %d mixes home-map-aware and legacy character data", index+1)
 		}
 	}
 	if !hasOrganization {
@@ -127,6 +210,7 @@ func ValidateCatalog(records []Account) error {
 	}
 	kinAssignments := make(map[string]kinAssignment)
 	roles := make(map[string]Account, len(records))
+	tongCamps := make(map[string]TongKimCamp)
 	for index, record := range records {
 		expectedSequence := uint16(index + 1)
 		if record.Sequence != expectedSequence {
@@ -144,6 +228,13 @@ func ValidateCatalog(records []Account) error {
 			return fmt.Errorf("duplicate role %q in account catalog", record.RoleName)
 		}
 		roles[roleKey] = record
+
+		tongKey := strings.ToLower(record.TongName)
+		if existing, exists := tongCamps[tongKey]; exists && existing != record.TongKimCamp {
+			return fmt.Errorf("Tong %q mixes Tong Kim camps %d and %d",
+				record.TongName, existing, record.TongKimCamp)
+		}
+		tongCamps[tongKey] = record.TongKimCamp
 
 		kinKey := organizationKey(record.TongName, record.KinName)
 		assignment := kinAssignment{
@@ -166,6 +257,10 @@ func ValidateCatalog(records []Account) error {
 			member := records[start+offset]
 			if member.TongName != leader.TongName || member.KinName != leader.KinName {
 				return fmt.Errorf("team %d crosses Tong or Kin boundaries", leader.TeamNumber)
+			}
+			if member.HomeMapID != leader.HomeMapID ||
+				!strings.EqualFold(member.HomeMapName, leader.HomeMapName) {
+				return fmt.Errorf("team %d mixes home maps", leader.TeamNumber)
 			}
 		}
 	}
@@ -202,6 +297,9 @@ func ValidateCatalog(records []Account) error {
 }
 
 func validateCharacterOrganization(data CharacterData) error {
+	if err := validateHomeMap(data); err != nil {
+		return err
+	}
 	if characterOrganizationEmpty(data) {
 		return nil
 	}
@@ -232,12 +330,38 @@ func validateCharacterOrganization(data CharacterData) error {
 	if data.KinLeaderOffice > TongOfficeMaster {
 		return fmt.Errorf("invalid Tong office %d", data.KinLeaderOffice)
 	}
+	if data.TongKimCamp > TongKimCampJin {
+		return fmt.Errorf("invalid Tong Kim camp %d", data.TongKimCamp)
+	}
 	return nil
+}
+
+func validateHomeMap(data CharacterData) error {
+	configured := characterHomeMapConfigured(data)
+	if !configured {
+		return nil
+	}
+	name, ok := HomeMapName(data.HomeMapID)
+	if !ok {
+		return fmt.Errorf("unsupported home map ID %d", data.HomeMapID)
+	}
+	if strings.TrimSpace(data.HomeMapName) == "" {
+		return fmt.Errorf("home map %d is missing its name", data.HomeMapID)
+	}
+	if !strings.EqualFold(strings.TrimSpace(data.HomeMapName), name) {
+		return fmt.Errorf("home map %d must be named %q", data.HomeMapID, name)
+	}
+	return nil
+}
+
+func characterHomeMapConfigured(data CharacterData) bool {
+	return data.HomeMapID != 0 || strings.TrimSpace(data.HomeMapName) != ""
 }
 
 func characterOrganizationEmpty(data CharacterData) bool {
 	return data.Sequence == 0 && data.TeamNumber == 0 && data.TeamPosition == 0 &&
-		strings.TrimSpace(data.TongName) == "" && strings.TrimSpace(data.KinName) == "" &&
+		strings.TrimSpace(data.TongName) == "" && data.TongKimCamp == TongKimCampUnspecified &&
+		strings.TrimSpace(data.KinName) == "" &&
 		strings.TrimSpace(data.KinLeaderName) == "" && data.KinLeaderOffice == TongOfficeNone &&
 		strings.TrimSpace(data.KinAssistantName) == ""
 }

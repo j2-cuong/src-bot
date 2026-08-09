@@ -19,7 +19,7 @@ type verifiedLicense struct {
 }
 
 func verifyLicenseFile(path string, issuerPublicKey, installationPublicKey ed25519.PublicKey,
-	signals map[string]string, appVersion uint32, now time.Time, futureTolerance time.Duration) (verifiedLicense, error) {
+	signals map[string]string, appVersion uint32) (verifiedLicense, error) {
 
 	encoded, err := readLimited(path, maximumEnvelopeSize)
 	if errors.Is(err, os.ErrNotExist) {
@@ -54,7 +54,7 @@ func verifyLicenseFile(path string, issuerPublicKey, installationPublicKey ed255
 	if err := decodeStrict(rawPayload, &payload); err != nil {
 		return verifiedLicense{}, fmt.Errorf("%w: decode payload: %v", ErrInvalidEnvelope, err)
 	}
-	if err := validateLicensePayload(payload, installationPublicKey, signals, appVersion, now, futureTolerance); err != nil {
+	if err := validateLicensePayload(payload, installationPublicKey, signals, appVersion); err != nil {
 		return verifiedLicense{}, err
 	}
 	return verifiedLicense{
@@ -66,9 +66,9 @@ func verifyLicenseFile(path string, issuerPublicKey, installationPublicKey ed255
 }
 
 func validateLicensePayload(payload LicensePayload, installationPublicKey ed25519.PublicKey,
-	signals map[string]string, appVersion uint32, now time.Time, futureTolerance time.Duration) error {
+	signals map[string]string, appVersion uint32) error {
 
-	if payload.FormatVersion != CurrentFormatVersion {
+	if payload.FormatVersion != CurrentLicenseVersion {
 		return fmt.Errorf("%w: unsupported payload version %d", ErrInvalidEnvelope, payload.FormatVersion)
 	}
 	if payload.ProductID != ProductID {
@@ -83,16 +83,14 @@ func validateLicensePayload(payload LicensePayload, installationPublicKey ed2551
 	if payload.Generation == 0 {
 		return fmt.Errorf("%w: generation must be positive", ErrInvalidEnvelope)
 	}
+	if !validBotLimit(payload.MaxBots) {
+		return fmt.Errorf("%w: max_bots must be one of 60, 120, 240, 480, or 960", ErrInvalidEnvelope)
+	}
+	if payload.QuotaGeneration == 0 {
+		return fmt.Errorf("%w: quota_generation must be positive", ErrInvalidEnvelope)
+	}
 	if payload.IssuedAt <= 0 || payload.ExpiresAt <= payload.IssuedAt {
 		return fmt.Errorf("%w: invalid license time range", ErrInvalidEnvelope)
-	}
-	nowUnix := now.UTC().Unix()
-	toleranceSeconds := int64(futureTolerance / time.Second)
-	if nowUnix < payload.IssuedAt-toleranceSeconds {
-		return ErrLicenseNotYetValid
-	}
-	if nowUnix > payload.ExpiresAt {
-		return ErrLicenseExpired
 	}
 	if payload.MaxAppVersion != 0 && payload.MinAppVersion > payload.MaxAppVersion {
 		return fmt.Errorf("%w: minimum version exceeds maximum", ErrInvalidEnvelope)
@@ -116,6 +114,9 @@ func validateLicensePayload(payload LicensePayload, installationPublicKey ed2551
 	if err := validateSignals(payload.Signals); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidEnvelope, err)
 	}
+	if payload.QuotaScope != machineQuotaScope(payload.Signals) {
+		return fmt.Errorf("%w: quota_scope does not match the licensed machine signals", ErrInvalidEnvelope)
+	}
 	if !machineSignalsMatch(payload.Signals, signals) {
 		return ErrMachineMismatch
 	}
@@ -127,6 +128,27 @@ func validateLicensePayload(payload LicensePayload, installationPublicKey ed2551
 		return fmt.Errorf("%w: %v", ErrInvalidEnvelope, err)
 	}
 	return nil
+}
+
+func validateLicenseTime(payload LicensePayload, now time.Time, futureTolerance time.Duration) error {
+	nowUnix := now.UTC().Unix()
+	toleranceSeconds := int64(futureTolerance / time.Second)
+	if nowUnix < payload.IssuedAt-toleranceSeconds {
+		return ErrLicenseNotYetValid
+	}
+	if nowUnix > payload.ExpiresAt {
+		return ErrLicenseExpired
+	}
+	return nil
+}
+
+func validBotLimit(maxBots uint32) bool {
+	switch maxBots {
+	case 60, 120, 240, 480, 960:
+		return true
+	default:
+		return false
+	}
 }
 
 func validateFeatures(features []string) error {

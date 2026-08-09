@@ -97,18 +97,26 @@ func parseGameServerExchange(payload []byte) (*gameServerExchange, error) {
 // secureSender bọc luồng đã mã hoá thành interface gửi gói cho botbehavior,
 // đồng thời khoá ghi để nhiều goroutine không xen kẽ gói vào nhau.
 type secureSender struct {
-	mu          sync.Mutex
-	stream      *securityStream
-	conn        net.Conn
-	limiter     *botbehavior.PacketLimiter
-	gsLimiter   *botbehavior.PacketLimiter
-	metrics     *gsNetworkMetrics
-	sentPackets atomic.Uint64
-	failed      atomic.Bool
-	writeUntil  time.Time
-	capture     *gscapture.Recorder
-	captureErr  func(error)
-	throttled   func(uint8)
+	mu           sync.Mutex
+	stream       *securityStream
+	conn         net.Conn
+	limiter      *botbehavior.PacketLimiter
+	gsLimiter    *botbehavior.PacketLimiter
+	metrics      *gsNetworkMetrics
+	sentPackets  atomic.Uint64
+	failed       atomic.Bool
+	writeUntil   time.Time
+	capture      *gscapture.Recorder
+	captureErr   func(error)
+	throttled    func(uint8)
+	licenseCheck func() error
+}
+
+func (s *secureSender) allowsLicensedAction() error {
+	if s.licenseCheck != nil {
+		return s.licenseCheck()
+	}
+	return runtimeLicenseAllowed()
 }
 
 // Send gửi một gói đã dựng sẵn ra GameServer.
@@ -126,7 +134,7 @@ func (s *secureSender) Send(packet []byte) error {
 		return errSecurityStreamClosed
 	}
 	if !licenseTransportReply(packet[0]) {
-		if err := runtimeLicenseAllowed(); err != nil {
+		if err := s.allowsLicensedAction(); err != nil {
 			if s.metrics != nil {
 				s.metrics.sendRejected.Add(1)
 			}
@@ -169,7 +177,7 @@ func (s *secureSender) Send(packet []byte) error {
 		return errSecurityStreamClosed
 	}
 	if !licenseTransportReply(packet[0]) {
-		if err := runtimeLicenseAllowed(); err != nil {
+		if err := s.allowsLicensedAction(); err != nil {
 			s.mu.Unlock()
 			if s.metrics != nil {
 				s.metrics.sendRejected.Add(1)
@@ -273,6 +281,7 @@ type gameSession struct {
 	protocolAnomalies   []time.Time
 	lastProtocolDesyncs int
 	licenseDrainUntil   time.Time
+	licenseCheck        func() error
 }
 
 // newGameSession dựng một phiên trên kết nối GameServer đã bắt tay xong.
@@ -283,7 +292,7 @@ type gameSession struct {
 func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 	table *gsprotocol.Table, router botbehavior.Router, granter botbehavior.ItemGranter,
 	config botbehavior.Config, log *botlog.Logger, roleCreated bool,
-	organization botbehavior.OrganizationHooks, onLoggedIn func()) *gameSession {
+	organization botbehavior.OrganizationHooks, onLoggedIn func(), licenseCheck func() error) *gameSession {
 	if conn != nil && conn.RemoteAddr() != nil && config.Phase7ClockEnabled {
 		config.Phase7ClockScope = strings.ToLower(conn.RemoteAddr().Network() + ":" + conn.RemoteAddr().String() +
 			"|" + config.Phase7ScheduleTimezone)
@@ -301,6 +310,7 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 	}
 	sender := &secureSender{
 		stream: stream, conn: conn, limiter: runtimePacketLimiter, capture: capture,
+		licenseCheck: licenseCheck,
 	}
 	if budget != nil {
 		sender.gsLimiter = budget.limiter
@@ -328,6 +338,7 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 		gsEndpoint:        endpoint,
 		metrics:           sender.metrics,
 		accountHash:       accountHash,
+		licenseCheck:      licenseCheck,
 		onLoggedIn:        onLoggedIn,
 		initialReadWake:   initialSessionReadWake(accountHash),
 		packetBatch:       make([]gsprotocol.Packet, 0, 8),
@@ -496,7 +507,11 @@ func (s *gameSession) observeProtocolAnomalies(now time.Time, unknownCount, tota
 }
 
 func (s *gameSession) tickBot(now time.Time) error {
-	if err := runtimeLicenseAllowed(); err != nil {
+	licenseCheck := s.licenseCheck
+	if licenseCheck == nil {
+		licenseCheck = runtimeLicenseAllowed
+	}
+	if err := licenseCheck(); err != nil {
 		if s.licenseDrainUntil.IsZero() {
 			delay := licenseSessionDisconnectDelay(s.accountHash)
 			s.licenseDrainUntil = now.Add(delay)

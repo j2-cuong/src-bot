@@ -153,6 +153,10 @@ type Config struct {
 	// TeamNumber là số tổ đội ổn định trong bảng tài khoản. Nó được dùng làm
 	// khóa sổ nhận tinh lực/hoạt lực theo ngày, không dùng TeamID tạm của server.
 	TeamNumber uint16
+	// HomeMapID/HomeMapName identify this team's idle residence. Account data
+	// supplies both values; zero leaves automatic home return disabled.
+	HomeMapID   int32
+	HomeMapName string
 	// FollowRecheck là chu kỳ xem xét lại tình hình đội trưởng. Xem xét không
 	// tốn gói tin nào, chỉ khi quyết định thay đổi mới có lệnh gửi đi.
 	FollowRecheck time.Duration

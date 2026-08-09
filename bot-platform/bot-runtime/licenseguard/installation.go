@@ -12,14 +12,16 @@ import (
 )
 
 type installationRecord struct {
-	FormatVersion        int    `json:"format_version"`
-	PrivateKey           string `json:"private_key"`
-	Activated            bool   `json:"activated"`
-	HighestGeneration    uint64 `json:"highest_generation"`
-	LicenseID            string `json:"license_id,omitempty"`
-	LicensePayloadSHA256 string `json:"license_payload_sha256,omitempty"`
-	AcceptedExpiresAt    int64  `json:"accepted_expires_at,omitempty"`
-	LastSeenAt           int64  `json:"last_seen_at,omitempty"`
+	FormatVersion          int    `json:"format_version"`
+	PrivateKey             string `json:"private_key"`
+	Activated              bool   `json:"activated"`
+	HighestGeneration      uint64 `json:"highest_generation"`
+	HighestQuotaGeneration uint64 `json:"highest_quota_generation,omitempty"`
+	QuotaScope             string `json:"quota_scope,omitempty"`
+	LicenseID              string `json:"license_id,omitempty"`
+	LicensePayloadSHA256   string `json:"license_payload_sha256,omitempty"`
+	AcceptedExpiresAt      int64  `json:"accepted_expires_at,omitempty"`
+	LastSeenAt             int64  `json:"last_seen_at,omitempty"`
 }
 
 func loadOrCreateInstallation(path string) (installationRecord, ed25519.PrivateKey, bool, error) {
@@ -79,10 +81,15 @@ func loadInstallation(path string) (installationRecord, ed25519.PrivateKey, erro
 			clear(privateKey)
 			return installationRecord{}, nil, errors.New("activated installation time anchor is incomplete")
 		}
+		if err := validateLocalQuotaAnchor(record.QuotaScope, record.HighestQuotaGeneration); err != nil {
+			clear(privateKey)
+			return installationRecord{}, nil, fmt.Errorf("activated installation quota anchor: %w", err)
+		}
 	} else if record.HighestGeneration != 0 || strings.TrimSpace(record.LicenseID) != "" || strings.TrimSpace(record.LicensePayloadSHA256) != "" {
 		clear(privateKey)
 		return installationRecord{}, nil, errors.New("inactive installation contains a rollback anchor")
-	} else if record.AcceptedExpiresAt != 0 || record.LastSeenAt != 0 {
+	} else if record.AcceptedExpiresAt != 0 || record.LastSeenAt != 0 ||
+		record.HighestQuotaGeneration != 0 || strings.TrimSpace(record.QuotaScope) != "" {
 		clear(privateKey)
 		return installationRecord{}, nil, errors.New("inactive installation contains a time anchor")
 	}

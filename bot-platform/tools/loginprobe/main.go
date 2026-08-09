@@ -115,8 +115,20 @@ type accountRunResult struct {
 }
 
 func runAccount(record accounts.Account, port int, gameVersion int32, nativePlace uint16,
+	licenseCheck func() error,
 	onLoggedIn func(), acquireHandoff func() bool, releaseHandoff func()) accountRunResult {
-	return runBot(record, port, gameVersion, nativePlace, onLoggedIn, acquireHandoff, releaseHandoff)
+	return runBot(record, port, gameVersion, nativePlace, licenseCheck,
+		onLoggedIn, acquireHandoff, releaseHandoff)
+}
+
+func sendLicensedSecurityFrame(stream *securityStream, payload []byte, licenseCheck func() error) error {
+	if licenseCheck == nil {
+		licenseCheck = runtimeLicenseAllowed
+	}
+	if err := licenseCheck(); err != nil {
+		return fmt.Errorf("LICENSE_GUARD: %w", err)
+	}
+	return stream.send(payload)
 }
 
 func runHandshake(port int) {
@@ -139,6 +151,7 @@ func runHandshake(port int) {
 }
 
 func runBot(record accounts.Account, port int, gameVersion int32, nativePlace uint16,
+	licenseCheck func() error,
 	onLoggedIn func(), acquireHandoff func() bool, releaseHandoff func()) (result accountRunResult) {
 	started := time.Now()
 	result.Reason = "connection_ended"
@@ -168,7 +181,7 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 		return
 	}
 	_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
-	if err = secure.send(packet); err != nil {
+	if err = sendLicensedSecurityFrame(secure, packet, licenseCheck); err != nil {
 		logBishopLoginError(account, "send", err)
 		return
 	}
@@ -246,7 +259,7 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 			return
 		}
 		_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
-		if err := secure.send(createRequest); err != nil {
+		if err := sendLicensedSecurityFrame(secure, createRequest, licenseCheck); err != nil {
 			logRoleCreateError(account, record.RoleName, "send", err)
 			return
 		}
@@ -294,7 +307,7 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 		return
 	}
 	_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
-	if err := secure.send(request); err != nil {
+	if err := sendLicensedSecurityFrame(secure, request, licenseCheck); err != nil {
 		logRoleSelectError(account, roleName, "send", err)
 		return
 	}
@@ -349,7 +362,8 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 			}
 		}
 		exchange, connectedHost, loggedIn, sessionErr := runGameServerTarget(
-			record, roleName, target, gameVersion, currentRoleCreated, onLoggedIn, releaseStarted)
+			record, roleName, target, gameVersion, currentRoleCreated, licenseCheck,
+			onLoggedIn, releaseStarted)
 		if handoffSlotHeld && releaseHandoff != nil {
 			releaseHandoff()
 			handoffSlotHeld = false
@@ -459,7 +473,8 @@ func buildLogicLogin(guid [16]byte, gameVersion int32) []byte {
 }
 
 func runGameServerTarget(record accounts.Account, roleName string, target gameServerTarget,
-	gameVersion int32, roleCreated bool, onLoggedIn func(), onTargetReady func()) (*gameServerExchange, string, bool, error) {
+	gameVersion int32, roleCreated bool, licenseCheck func() error,
+	onLoggedIn func(), onTargetReady func()) (*gameServerExchange, string, bool, error) {
 
 	gsConn, gsSecure, connectedHost, err := connectGameServer(target)
 	if err != nil {
@@ -467,7 +482,7 @@ func runGameServerTarget(record accounts.Account, roleName string, target gameSe
 	}
 	defer gsConn.Close()
 
-	if err := gsSecure.send(buildLogicLogin(target.GUID, gameVersion)); err != nil {
+	if err := sendLicensedSecurityFrame(gsSecure, buildLogicLogin(target.GUID, gameVersion), licenseCheck); err != nil {
 		return nil, connectedHost, false, &gameServerStageError{
 			Stage: "send",
 			Err:   fmt.Errorf("send logic login: %w", err),
@@ -488,7 +503,7 @@ func runGameServerTarget(record accounts.Account, roleName string, target gameSe
 	session := newGameSession(record.Username, roleName, gsConn, gsSecure, runtimeProtocolTable,
 		runtimeRouter, runtimeGranter, behaviorForAccount(record),
 		botlog.New(runtimeVerboseLog), roleCreated,
-		organizationHooks(), markTargetReady)
+		organizationHooks(), markTargetReady, licenseCheck)
 	defer session.log.Close()
 	err = session.run()
 	session.finish(err)

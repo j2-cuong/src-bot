@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/botlog"
+	"kiemthe/bot-platform/bot-runtime/grantqueue"
 	"kiemthe/bot-platform/bot-runtime/gsdialog"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gsscript"
@@ -53,6 +54,8 @@ type Traveler struct {
 	world     *gsworld.World
 	inventory *gsitem.Inventory
 	mover     *Mover
+	granter   ItemGranter
+	role      string
 
 	phase                   travelPhase
 	phaseSince              time.Time
@@ -60,6 +63,8 @@ type Traveler struct {
 	waitMode                string
 	talismanMissingSince    time.Time
 	lastTalismanMissingLog  time.Time
+	lastTalismanGrant       time.Time
+	talismanGrantRequestID  string
 	driverID                uint32
 	attempts                int
 	lastSendError           error
@@ -77,9 +82,9 @@ type Traveler struct {
 
 // NewTraveler tạo bộ điều khiển chuyến đi.
 func NewTraveler(config Config, log *botlog.Logger, send Sender, world *gsworld.World,
-	inventory *gsitem.Inventory, mover *Mover) *Traveler {
+	inventory *gsitem.Inventory, mover *Mover, granter ItemGranter, role string) *Traveler {
 	return &Traveler{config: config, log: log, send: send, world: world,
-		inventory: inventory, mover: mover, slot: config.SpreadSlot}
+		inventory: inventory, mover: mover, granter: granter, role: role, slot: config.SpreadSlot}
 }
 
 // Arrived cho biết bot đã đứng đúng chỗ tập kết chưa.
@@ -106,6 +111,7 @@ func (t *Traveler) Reset(now time.Time, reason string) {
 	t.waitMode = ""
 	t.talismanMissingSince = time.Time{}
 	t.lastTalismanMissingLog = time.Time{}
+	t.talismanGrantRequestID = ""
 	t.driverID = 0
 	t.attempts = 0
 	t.lastDriverMissingLog = time.Time{}
@@ -230,6 +236,7 @@ func (t *Traveler) tryUnlimitedTeleport(now time.Time) bool {
 		return t.waitForTalisman(now)
 	}
 	t.talismanMissingSince = time.Time{}
+	t.talismanGrantRequestID = ""
 	packet, err := gsscript.BuildUseUnlimitedTrans(t.targetMapID)
 	if err != nil {
 		t.lastSendError = err
@@ -252,17 +259,51 @@ func (t *Traveler) tryUnlimitedTeleport(now time.Time) bool {
 func (t *Traveler) waitForTalisman(now time.Time) bool {
 	if t.talismanMissingSince.IsZero() {
 		t.talismanMissingSince = now
-		return true
 	}
+	t.requestUnlimitedTalisman(now)
 	if now.Sub(t.talismanMissingSince) < t.config.OrganizationTravelStepTimeout {
 		return true
 	}
 	if t.lastTalismanMissingLog.IsZero() || now.Sub(t.lastTalismanMissingLog) >= 30*time.Second {
 		t.lastTalismanMissingLog = now
-		t.log.Event("ORG_TRAVEL_TALISMAN_MISSING", "target_map_id", t.targetMapID)
-		t.lastSendError = fmt.Errorf("unlimited teleport talisman missing for map %d", t.targetMapID)
+		if t.talismanGrantRequestID != "" {
+			t.log.Event("ORG_TRAVEL_TALISMAN_PENDING", "target_map_id", t.targetMapID,
+				"request", t.talismanGrantRequestID)
+		} else {
+			t.log.Event("ORG_TRAVEL_TALISMAN_MISSING", "target_map_id", t.targetMapID)
+			t.lastSendError = fmt.Errorf("unlimited teleport talisman missing for map %d", t.targetMapID)
+		}
 	}
 	return true
+}
+
+func (t *Traveler) requestUnlimitedTalisman(now time.Time) {
+	if t.granter == nil || strings.TrimSpace(t.role) == "" {
+		return
+	}
+	cooldown := t.config.GrantCooldown
+	if cooldown <= 0 {
+		cooldown = time.Minute
+	}
+	if !t.lastTalismanGrant.IsZero() && now.Sub(t.lastTalismanGrant) < cooldown {
+		return
+	}
+	t.lastTalismanGrant = now
+	template := grantqueue.Template{
+		Genre:      int(gsitem.UnlimitedTeleport235.Genre),
+		Detail:     int(gsitem.UnlimitedTeleport235.Detail),
+		Particular: int(gsitem.UnlimitedTeleport235.Particular),
+		Level:      int(gsitem.UnlimitedTeleport235.Level),
+	}
+	requestID, err := t.granter.RequestItem(t.role, template, 1, now)
+	if err != nil {
+		t.lastSendError = fmt.Errorf("request unlimited teleport talisman: %w", err)
+		t.log.Error("ORG_TRAVEL_TALISMAN_GRANT_FAIL", "target_map_id", t.targetMapID, "error", err)
+		return
+	}
+	t.talismanGrantRequestID = requestID
+	t.log.Event("ORG_TRAVEL_TALISMAN_GRANT_REQUESTED",
+		"target_map_id", t.targetMapID, "request", requestID, "item", template.String())
 }
 
 // seekDriver walks to a static Xa Phu spawn from the server's map_info data.

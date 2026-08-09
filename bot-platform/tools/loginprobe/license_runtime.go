@@ -16,21 +16,26 @@ import (
 const licenseAppVersion uint32 = 1
 
 const (
-	licenseVerdictPollInterval = 500 * time.Millisecond
-	licenseTransientRetry      = 2 * time.Second
-	licenseTransientGrace      = 30 * time.Second
+	runtimeLicenseCheckInterval = 30 * time.Second
+	licenseVerdictPollInterval  = 500 * time.Millisecond
+	licenseTransientRetry       = 2 * time.Second
+	licenseTransientGrace       = 30 * time.Second
 )
 
 type runtimeLicenseVerdict struct {
-	err error
+	err        error
+	quotaScope string
+	maxBots    uint32
+	expiresAt  time.Time
+	published  time.Time
+	validUntil time.Time
 }
 
 var (
-	runtimeLicense              *licenseguard.Guard
+	runtimeLicenseState         atomic.Pointer[licenseguard.Guard]
 	runtimeLicenseMonitorCancel context.CancelFunc
 	runtimeLicenseMonitorDone   chan struct{}
 	runtimeLicenseVerdictState  atomic.Pointer[runtimeLicenseVerdict]
-	runtimeLicenseAllowedState  = &runtimeLicenseVerdict{}
 )
 
 func handleLicenseCommand(arguments []string) (bool, error) {
@@ -71,16 +76,15 @@ func openRuntimeLicense() error {
 	if err != nil {
 		return err
 	}
-	checkSeconds, err := configuredInt("BOT_LICENSE_CHECK_SECONDS", 300, 60, 3600)
-	if err != nil {
-		return err
-	}
 	guard, err := licenseguard.Open(licenseguard.Config{
 		Directory:     directory,
 		AppVersion:    licenseAppVersion,
-		CheckInterval: time.Duration(checkSeconds) * time.Second,
+		CheckInterval: runtimeLicenseCheckInterval,
 	})
 	if err != nil {
+		if errors.Is(err, licenseguard.ErrIssuerKeyNotConfigured) {
+			return fmt.Errorf("license runtime is not provisioned: %w; use the offline issuer to pin its trusted public key into trusted_key_generated.go, then rebuild loginprobe.exe", err)
+		}
 		request, requestErr := licenseguard.EnsureActivationRequest(directory)
 		if requestErr == nil {
 			licensePath := filepath.Join(directory, licenseguard.LicenseFileName)
@@ -89,22 +93,26 @@ func openRuntimeLicense() error {
 		}
 		return fmt.Errorf("license verification failed: %w; activation request also failed: %v", err, requestErr)
 	}
-	runtimeLicense = guard
+	runtimeLicenseState.Store(guard)
 	snapshot, err := guard.Current()
 	if err != nil {
 		_ = guard.Close()
-		runtimeLicense = nil
+		runtimeLicenseState.Store(nil)
 		return err
 	}
-	if err := guard.AllowsAnyFeature("FULL", "BOT_RUNTIME"); err != nil {
+	initialVerdict, err := runtimeLicenseVerdictFromSnapshot(snapshot, time.Now().UTC())
+	if err != nil {
 		_ = guard.Close()
-		runtimeLicense = nil
-		return errors.New("license does not grant the BOT_RUNTIME feature")
+		runtimeLicenseState.Store(nil)
+		if errors.Is(err, licenseguard.ErrFeatureMissing) {
+			return errors.New("license does not grant the BOT_RUNTIME feature")
+		}
+		return fmt.Errorf("license runtime capability validation failed: %w", err)
 	}
-	fmt.Printf("LICENSE_OK customer=%q license_id=%s generation=%d expires_at=%s machine_code=%s issuer_key_id=%s\n",
+	fmt.Printf("LICENSE_OK customer=%q license_id=%s generation=%d max_bots=%d quota_scope=%s expires_at=%s machine_code=%s issuer_key_id=%s\n",
 		snapshot.Customer, snapshot.LicenseID, snapshot.Generation,
-		snapshot.ExpiresAt.Format(time.RFC3339), snapshot.MachineCode, snapshot.IssuerKeyID)
-	startRuntimeLicenseMonitor(guard)
+		snapshot.MaxBots, snapshot.QuotaScope, snapshot.ExpiresAt.Format(time.RFC3339), snapshot.MachineCode, snapshot.IssuerKeyID)
+	startRuntimeLicenseMonitor(guard, initialVerdict)
 	return nil
 }
 
@@ -116,26 +124,122 @@ func closeRuntimeLicense() {
 		runtimeLicenseMonitorDone = nil
 	}
 	runtimeLicenseVerdictState.Store(&runtimeLicenseVerdict{err: licenseguard.ErrGuardClosed})
-	if runtimeLicense != nil {
-		_ = runtimeLicense.Close()
-		runtimeLicense = nil
+	if guard := runtimeLicenseState.Swap(nil); guard != nil {
+		_ = guard.Close()
 	}
 }
 
 func runtimeLicenseAllowed() error {
-	verdict := runtimeLicenseVerdictState.Load()
-	if verdict == nil {
-		return licenseguard.ErrGuardClosed
-	}
-	return verdict.err
+	_, err := currentRuntimeLicenseVerdict(time.Now().UTC())
+	return err
 }
 
-func startRuntimeLicenseMonitor(guard *licenseguard.Guard) {
+func runtimeLicenseBotQuota() (string, uint32, error) {
+	verdict, err := currentRuntimeLicenseVerdict(time.Now().UTC())
+	if err != nil {
+		return "", 0, err
+	}
+	return verdict.quotaScope, verdict.maxBots, nil
+}
+
+func runtimeLicenseAllowsBotSlot(quotaScope string, slot uint32) error {
+	verdict, err := currentRuntimeLicenseVerdict(time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if verdict.quotaScope != quotaScope {
+		return licenseguard.ErrLicenseChanged
+	}
+	if slot >= verdict.maxBots {
+		return licenseguard.ErrBotLimitExceeded
+	}
+	return nil
+}
+
+func currentRuntimeLicenseVerdict(now time.Time) (*runtimeLicenseVerdict, error) {
+	verdict := runtimeLicenseVerdictState.Load()
+	if verdict == nil {
+		return nil, licenseguard.ErrGuardClosed
+	}
+	if verdict.err != nil {
+		return nil, verdict.err
+	}
+	if verdict.published.IsZero() || now.Before(verdict.published) ||
+		verdict.validUntil.IsZero() || !now.Before(verdict.validUntil) {
+		return nil, licenseguard.ErrLicenseCheckStale
+	}
+	if verdict.expiresAt.IsZero() || !now.Before(verdict.expiresAt) {
+		return nil, licenseguard.ErrLicenseExpired
+	}
+	if verdict.quotaScope == "" || !validRuntimeBotLimit(verdict.maxBots) {
+		return nil, licenseguard.ErrBotLimitExceeded
+	}
+	return verdict, nil
+}
+
+func runtimeLicenseVerdictFromSnapshot(snapshot licenseguard.Snapshot, now time.Time) (*runtimeLicenseVerdict, error) {
+	allowed := false
+	for _, feature := range snapshot.Features {
+		if feature == "FULL" || feature == "BOT_RUNTIME" {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return nil, licenseguard.ErrFeatureMissing
+	}
+	if snapshot.QuotaScope == "" || !validRuntimeBotLimit(snapshot.MaxBots) {
+		return nil, licenseguard.ErrBotLimitExceeded
+	}
+	if snapshot.ExpiresAt.IsZero() || !now.Before(snapshot.ExpiresAt) {
+		return nil, licenseguard.ErrLicenseExpired
+	}
+	return &runtimeLicenseVerdict{
+		quotaScope: snapshot.QuotaScope,
+		maxBots:    snapshot.MaxBots,
+		expiresAt:  snapshot.ExpiresAt,
+		published:  now,
+		validUntil: now.Add(licenseTransientGrace),
+	}, nil
+}
+
+func validRuntimeBotLimit(maxBots uint32) bool {
+	switch maxBots {
+	case 60, 120, 240, 480, 960:
+		return true
+	default:
+		return false
+	}
+}
+
+func runtimeLicenseVerdictFromGuard(guard *licenseguard.Guard, now time.Time) (*runtimeLicenseVerdict, error) {
+	snapshot, err := guard.Current()
+	if err != nil {
+		return nil, err
+	}
+	return runtimeLicenseVerdictFromSnapshot(snapshot, now)
+}
+
+func extendRuntimeLicenseGrace(now time.Time) {
+	current := runtimeLicenseVerdictState.Load()
+	if current == nil || current.err != nil {
+		return
+	}
+	if _, err := currentRuntimeLicenseVerdict(now); err != nil {
+		return
+	}
+	grace := *current
+	grace.published = now
+	grace.validUntil = now.Add(licenseTransientGrace)
+	runtimeLicenseVerdictState.Store(&grace)
+}
+
+func startRuntimeLicenseMonitor(guard *licenseguard.Guard, initial *runtimeLicenseVerdict) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	runtimeLicenseMonitorCancel = cancel
 	runtimeLicenseMonitorDone = done
-	runtimeLicenseVerdictState.Store(runtimeLicenseAllowedState)
+	runtimeLicenseVerdictState.Store(initial)
 	go monitorRuntimeLicense(ctx, done, guard)
 }
 
@@ -154,17 +258,18 @@ func monitorRuntimeLicense(ctx context.Context, done chan<- struct{}, guard *lic
 		case <-ticker.C:
 		}
 
-		now := time.Now()
-		err := guard.AllowsAnyFeature("FULL", "BOT_RUNTIME")
+		now := time.Now().UTC()
+		candidate, err := runtimeLicenseVerdictFromGuard(guard, now)
 		if err != nil && (nextRetry.IsZero() || !now.Before(nextRetry)) {
 			// Confirm failures outside bot goroutines. This absorbs one-off DPAPI,
 			// file-system, or hardware-query faults without stalling combat ticks.
 			if checkErr := guard.Check(); checkErr != nil {
 				err = checkErr
 			} else {
-				err = guard.AllowsAnyFeature("FULL", "BOT_RUNTIME")
+				now = time.Now().UTC()
+				candidate, err = runtimeLicenseVerdictFromGuard(guard, now)
 			}
-			now = time.Now()
+			now = time.Now().UTC()
 			nextRetry = now.Add(licenseTransientRetry)
 		}
 		if err == nil {
@@ -177,10 +282,8 @@ func monitorRuntimeLicense(ctx context.Context, done chan<- struct{}, guard *lic
 			}
 			transientSince = time.Time{}
 			nextRetry = time.Time{}
-			if denied {
-				runtimeLicenseVerdictState.Store(runtimeLicenseAllowedState)
-				denied = false
-			}
+			runtimeLicenseVerdictState.Store(candidate)
+			denied = false
 			continue
 		}
 		if definitiveLicenseFailure(err) {
@@ -194,6 +297,7 @@ func monitorRuntimeLicense(ctx context.Context, done chan<- struct{}, guard *lic
 		}
 		if transientSince.IsZero() {
 			transientSince = now
+			extendRuntimeLicenseGrace(now)
 			fmt.Fprintf(os.Stderr,
 				"LICENSE_RUNTIME_RECHECK_PENDING grace_seconds=%.0f error=%q\n",
 				licenseTransientGrace.Seconds(), clean(err))
@@ -209,13 +313,17 @@ func monitorRuntimeLicense(ctx context.Context, done chan<- struct{}, guard *lic
 }
 
 func definitiveLicenseFailure(err error) bool {
-	// A previously valid runtime may observe a missing, partial, or invalid
-	// envelope while an operator replaces license.lic. Those errors
-	// use the bounded retry grace; persistent corruption still fails closed.
+	// Signed-policy failures fail closed immediately. Only unclassified
+	// infrastructure faults receive the bounded last-good grace window.
 	definitive := []error{
 		licenseguard.ErrActivationRequired,
 		licenseguard.ErrLicenseStateMissing,
+		licenseguard.ErrQuotaAnchorMissing,
+		licenseguard.ErrLicenseMissing,
 		licenseguard.ErrIssuerKeyNotConfigured,
+		licenseguard.ErrIssuerKeyIntegrity,
+		licenseguard.ErrInvalidEnvelope,
+		licenseguard.ErrInvalidSignature,
 		licenseguard.ErrWrongProduct,
 		licenseguard.ErrInstallationMismatch,
 		licenseguard.ErrMachineMismatch,
@@ -226,6 +334,9 @@ func definitiveLicenseFailure(err error) bool {
 		licenseguard.ErrClockRollback,
 		licenseguard.ErrAppVersion,
 		licenseguard.ErrFeatureMissing,
+		licenseguard.ErrBotLimitExceeded,
+		licenseguard.ErrLicenseChanged,
+		licenseguard.ErrLicenseCheckStale,
 		licenseguard.ErrGuardClosed,
 	}
 	for _, target := range definitive {

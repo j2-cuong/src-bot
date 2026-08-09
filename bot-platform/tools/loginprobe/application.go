@@ -34,6 +34,10 @@ func runApplication() error {
 		runHandshake(port)
 		return nil
 	}
+	_, licensedMaxBots, err := runtimeLicenseBotQuota()
+	if err != nil {
+		return err
+	}
 	gameVersion, err := configuredInt("BOT_GAME_PROTOCOL_VERSION", 79, 0, 255)
 	if err != nil {
 		return err
@@ -102,7 +106,9 @@ func runApplication() error {
 	if err := configureShardProcessRuntime(partition); err != nil {
 		return err
 	}
-	initRuntime()
+	if err := initRuntime(); err != nil {
+		return err
+	}
 	defer closeRuntime()
 	if err := reconcilePasswordChanges(registrar, vault); err != nil {
 		return err
@@ -250,7 +256,8 @@ func runApplication() error {
 	fmt.Printf("BOT_SHARD_OK index=%d count=%d affinity=%s domains=%d accounts=%d distribution=%s restored=%d\n",
 		partition.config.Index, partition.config.Count, partition.config.Affinity,
 		partition.domains, partition.ownedCount, partition.distribution(), restored)
-	fmt.Printf("BOT_START_MODE mode=gm_command_only catalog=%d batch_options=10,20,100,200,all\n", len(vault.List()))
+	fmt.Printf("BOT_START_MODE mode=gm_command_only catalog=%d licensed_max_bots=%d batch_options=10,20,60,100,120,200,240,480,960,all\n",
+		len(vault.List()), licensedMaxBots)
 	fmt.Printf("ADMIN_API_OK address=http://%s auth=db_credentials\n", adminAddress)
 	fmt.Printf("BOT_COMMAND_QUEUE_OK directory=%q checkpoint=%q\n", queueDirectory, checkpointStore.Path())
 
@@ -329,6 +336,7 @@ func botCharacterRecords(vault *accountvault.Vault) []accounts.Account {
 				TeamNumber:       account.TeamNumber,
 				TeamPosition:     account.TeamPosition,
 				TongName:         account.TongName,
+				TongKimCamp:      account.TongKimCamp,
 				KinName:          account.KinName,
 				KinLeaderName:    account.KinLeaderName,
 				KinLeaderOffice:  account.KinLeaderOffice,
@@ -337,6 +345,8 @@ func botCharacterRecords(vault *accountvault.Vault) []accounts.Account {
 				Gender:           account.Gender,
 				Faction:          account.Faction,
 				Route:            account.Route,
+				HomeMapID:        account.HomeMapID,
+				HomeMapName:      account.HomeMapName,
 			},
 		})
 	}

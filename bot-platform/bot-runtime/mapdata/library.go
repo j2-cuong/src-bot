@@ -58,11 +58,25 @@ type LibraryStats struct {
 
 // OpenLibrary mở file dữ liệu địa hình và đọc danh sách map được phép.
 func OpenLibrary(path string, maxLoadedMaps int) (*Library, LibraryStats, error) {
-	stats := LibraryStats{}
 	db, err := OpenDB(path)
 	if err != nil {
-		return nil, stats, err
+		return nil, LibraryStats{}, err
 	}
+	return openLibraryDB(db, path, maxLoadedMaps)
+}
+
+// OpenLibraryBytes nạp ảnh SQLite đã xác thực thẳng vào RAM. SQLite tự sao
+// chép dữ liệu, nên caller có thể xóa slice đầu vào ngay khi hàm trả về.
+func OpenLibraryBytes(database []byte, maxLoadedMaps int) (*Library, LibraryStats, error) {
+	db, err := openMemoryDB(database)
+	if err != nil {
+		return nil, LibraryStats{}, err
+	}
+	return openLibraryDB(db, "embedded protected mapdata", maxLoadedMaps)
+}
+
+func openLibraryDB(db *DB, source string, maxLoadedMaps int) (*Library, LibraryStats, error) {
+	stats := LibraryStats{}
 	maps, err := db.LoadMaps()
 	if err != nil {
 		db.Close()
@@ -70,7 +84,7 @@ func OpenLibrary(path string, maxLoadedMaps int) (*Library, LibraryStats, error)
 	}
 	if len(maps) == 0 {
 		db.Close()
-		return nil, stats, fmt.Errorf("%s chưa có map nào; chạy tools/mapdb để dựng lại", path)
+		return nil, stats, fmt.Errorf("%s chưa có map nào; chạy tools/mapdb để dựng lại", source)
 	}
 	mapCount, resourceCount, trapCount, err := db.Counts()
 	if err != nil {

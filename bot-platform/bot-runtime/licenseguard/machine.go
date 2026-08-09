@@ -5,11 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/binary"
+	"errors"
 	"sort"
 	"strings"
 )
 
 const signalHashDomain = "kiemthe-license-signal-v1\x00"
+
+const machineQuotaScopeDomain = "kiemthe-machine-quota-scope-v1\x00"
 
 func hashMachineSignal(name, normalizedValue string) string {
 	hash := sha256.New()
@@ -46,4 +49,22 @@ func machineCode(publicKey ed25519.PublicKey, signals map[string]string) string 
 		groups = append(groups, encoded[start:start+4])
 	}
 	return "KT-" + strings.Join(groups, "-")
+}
+
+// machineQuotaScope uses the required MachineGuid anchor and excludes the
+// installation key, so optional signals and license directories cannot split
+// one machine into independent bot quotas.
+func machineQuotaScope(signals map[string]string) string {
+	hash := sha256.New()
+	_, _ = hash.Write([]byte(machineQuotaScopeDomain))
+	_, _ = hash.Write([]byte(signals["machine_guid"]))
+	return "KTQ1-" + rawBase64.EncodeToString(hash.Sum(nil))
+}
+
+func validateQuotaScope(scope string) error {
+	if !strings.HasPrefix(scope, "KTQ1-") {
+		return errors.New("machine quota scope has an invalid prefix")
+	}
+	_, err := decodeBase64Field("machine quota scope", strings.TrimPrefix(scope, "KTQ1-"), sha256.Size)
+	return err
 }

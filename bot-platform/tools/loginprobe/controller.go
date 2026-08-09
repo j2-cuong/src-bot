@@ -46,7 +46,7 @@ type botController struct {
 	handoff     *loginAdmission
 
 	mu      sync.RWMutex
-	active  map[string]*processLease
+	active  map[string]*botWorkerLease
 	blocked map[string]credentialBlock
 	panics  map[string]int
 }
@@ -60,6 +60,27 @@ type adminRoutingConfig struct {
 type credentialBlock struct {
 	Permanent bool
 	Until     time.Time
+}
+
+type botWorkerLease struct {
+	account *processLease
+	quota   *botQuotaLease
+}
+
+func (lease *botWorkerLease) Close() error {
+	if lease == nil {
+		return nil
+	}
+	var first error
+	if lease.quota != nil {
+		first = lease.quota.Close()
+	}
+	if lease.account != nil {
+		if err := lease.account.Close(); first == nil {
+			first = err
+		}
+	}
+	return first
 }
 
 func newBotController(vault *accountvault.Vault, registrar *registration.Registrar,
@@ -85,7 +106,7 @@ func newBotController(vault *accountvault.Vault, registrar *registration.Registr
 		handoff: newLoginAdmission(runtimeGSHandoffConcurrent, runtimeGSHandoffInterval,
 			(runtimeGSHandoffInterval/time.Duration(runtimeShardBudgetCount))*
 				time.Duration(runtimeShardBudgetIndex)),
-		active:  make(map[string]*processLease),
+		active:  make(map[string]*botWorkerLease),
 		blocked: make(map[string]credentialBlock),
 		panics:  make(map[string]int),
 	}
@@ -401,7 +422,9 @@ type batchStartResult struct {
 // batchSizes là các mốc số lượng cố định được phép cho StartBatch, khớp
 // danh sách trắng ở controlqueue.ParseLine. Danh sách trắng thay vì một
 // khoảng số: Thẻ Admin không nên gọi lên một số bot tuỳ ý ngoài dự kiến.
-var batchSizes = map[int]struct{}{10: {}, 20: {}, 100: {}, 200: {}}
+var batchSizes = map[int]struct{}{
+	10: {}, 20: {}, 60: {}, 100: {}, 120: {}, 200: {}, 240: {}, 480: {}, 960: {},
+}
 
 func (controller *botController) StartBatch(ctx context.Context, count int) (batchStartResult, error) {
 	if err := ctx.Err(); err != nil {
@@ -424,9 +447,16 @@ func (controller *botController) StartAll(ctx context.Context) (batchStartResult
 
 func (controller *botController) startSelection(ctx context.Context, count int, mode string) (batchStartResult, error) {
 	metadata := controller.vault.List()
+	_, maxBots, err := runtimeLicenseBotQuota()
+	if err != nil {
+		return batchStartResult{}, err
+	}
 	selected := count
 	if selected > len(metadata) {
 		selected = len(metadata)
+	}
+	if selected > int(maxBots) {
+		selected = int(maxBots)
 	}
 	result := batchStartResult{Requested: count, Selected: selected}
 	credentials := make([]accountvault.Credential, 0, selected)
@@ -480,6 +510,7 @@ func accountFromCredential(credential accountvault.Credential) accounts.Account 
 			TeamNumber:       credential.TeamNumber,
 			TeamPosition:     credential.TeamPosition,
 			TongName:         credential.TongName,
+			TongKimCamp:      credential.TongKimCamp,
 			KinName:          credential.KinName,
 			KinLeaderName:    credential.KinLeaderName,
 			KinLeaderOffice:  credential.KinLeaderOffice,
@@ -488,6 +519,8 @@ func accountFromCredential(credential accountvault.Credential) accounts.Account 
 			Gender:           credential.Gender,
 			Faction:          credential.Faction,
 			Route:            credential.Route,
+			HomeMapID:        credential.HomeMapID,
+			HomeMapName:      credential.HomeMapName,
 		},
 	}
 }
@@ -522,7 +555,7 @@ func (controller *botController) startCredential(credential accountvault.Credent
 		}
 		delete(controller.blocked, usernameKey)
 	}
-	lease, acquired, leaseErr := acquireProcessLease(controller.leaseScope, "account:"+usernameKey)
+	accountLease, acquired, leaseErr := acquireProcessLease(controller.leaseScope, "account:"+usernameKey)
 	if leaseErr != nil || !acquired {
 		controller.mu.Unlock()
 		if leaseErr != nil {
@@ -532,7 +565,16 @@ func (controller *botController) startCredential(credential accountvault.Credent
 		}
 		return false
 	}
-	controller.active[usernameKey] = lease
+	quotaLease, quotaErr := acquireBotQuotaLease()
+	if quotaErr != nil {
+		_ = accountLease.Close()
+		controller.mu.Unlock()
+		fmt.Fprintf(os.Stderr, "LOGIN_LICENSE_QUOTA_BLOCK account=%s mode=%s error=%q\n",
+			credential.Username, mode, clean(quotaErr))
+		return false
+	}
+	workerLease := &botWorkerLease{account: accountLease, quota: quotaLease}
+	controller.active[usernameKey] = workerLease
 	controller.mu.Unlock()
 
 	record := accountFromCredential(credential)
@@ -541,7 +583,7 @@ func (controller *botController) startCredential(credential accountvault.Credent
 			controller.mu.Lock()
 			delete(controller.active, usernameKey)
 			controller.mu.Unlock()
-			_ = lease.Close()
+			_ = workerLease.Close()
 		}()
 		defer func() {
 			if recovered := recover(); recovered != nil {
@@ -558,7 +600,7 @@ func (controller *botController) startCredential(credential accountvault.Credent
 		}()
 		failureStreak := 0
 		for attempt := 1; ; attempt++ {
-			if err := runtimeLicenseAllowed(); err != nil {
+			if err := workerLease.quota.Allowed(); err != nil {
 				fmt.Fprintf(os.Stderr,
 					"RECONNECT_STOPPED account=%s attempt=%d reason=license_guard permanent=true error=%q\n",
 					record.Username, attempt, clean(err))
@@ -573,6 +615,7 @@ func (controller *botController) startCredential(credential accountvault.Credent
 			}
 			fmt.Printf("ACCOUNT_CONNECT_START account=%s attempt=%d mode=%s\n", record.Username, attempt, mode)
 			result := runAccount(record, controller.port, controller.gameVersion, controller.nativePlace,
+				workerLease.quota.Allowed,
 				releaseAdmission,
 				func() bool { return controller.handoff.Acquire(controller.workerCtx) },
 				controller.handoff.Release)

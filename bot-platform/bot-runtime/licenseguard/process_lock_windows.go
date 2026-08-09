@@ -4,6 +4,7 @@ package licenseguard
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"runtime"
@@ -19,13 +20,23 @@ const licenseMutexWaitMilliseconds = 30_000
 func acquireInstallationLock(directory string) (func() error, error) {
 	canonical := strings.ToLower(filepath.Clean(directory))
 	digest := sha256.Sum256([]byte(canonical))
-	name, err := windows.UTF16PtrFromString(fmt.Sprintf(`Local\KiemTheBotLicense-%x`, digest[:16]))
+	return acquireNamedLicenseMutex(fmt.Sprintf(`Local\KiemTheBotLicense-%x`, digest[:16]))
+}
+
+func acquireNamedLicenseMutex(name string) (func() error, error) {
+	encodedName, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return nil, fmt.Errorf("encode license mutex name: %w", err)
 	}
-	handle, err := windows.CreateMutex(nil, false, name)
-	if err != nil {
+	handle, err := windows.CreateMutex(nil, false, encodedName)
+	if err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		if handle != 0 {
+			_ = windows.CloseHandle(handle)
+		}
 		return nil, fmt.Errorf("create license mutex: %w", err)
+	}
+	if handle == 0 {
+		return nil, errors.New("create license mutex returned an invalid handle")
 	}
 
 	// A Win32 mutex is owned by an OS thread, so the goroutine must not migrate

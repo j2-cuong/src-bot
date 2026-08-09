@@ -269,6 +269,25 @@ func (t *TeamState) Purpose() TeamPurpose {
 	return t.purpose
 }
 
+// ReservedPurpose includes a pre-team binding, so low-priority idle work does
+// not start while an event, boss, train, or organization party is assembling.
+func (t *TeamState) ReservedPurpose() TeamPurpose {
+	if t == nil {
+		return TeamPurposeNone
+	}
+	if t.binding.Purpose != TeamPurposeNone {
+		return t.binding.Purpose
+	}
+	return t.Purpose()
+}
+
+// RequestPending reports invitations and join mutations that have not reached
+// an authoritative team snapshot yet.
+func (t *TeamState) RequestPending() bool {
+	return t != nil && (t.pendingInvite.LeaderID != 0 || len(t.pendingJoins) != 0 ||
+		t.pendingMemberMutation.Valid())
+}
+
 // SetSelfPlayerID nạp PlayerID của chính bot sau khi world tracker đã nhận
 // đủ gói đồng bộ NPC. PlayerID không đổi trong suốt phiên nhân vật.
 func (t *TeamState) SetSelfPlayerID(playerID uint32) {

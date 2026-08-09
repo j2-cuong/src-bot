@@ -10,6 +10,7 @@ const (
 	ActivationEnvelopeFormat  = "KTACT1"
 	LicenseEnvelopeFormat     = "KTLIC1"
 	CurrentFormatVersion      = 1
+	CurrentLicenseVersion     = 4
 	InstallationFileName      = "license.install"
 	ActivationRequestFileName = "activation-request.ktact"
 	LicenseFileName           = "license.lic"
@@ -69,6 +70,9 @@ type LicensePayload struct {
 	ExpiresAt             int64             `json:"expires_at"`
 	MinAppVersion         uint32            `json:"min_app_version"`
 	MaxAppVersion         uint32            `json:"max_app_version"`
+	MaxBots               uint32            `json:"max_bots"`
+	QuotaScope            string            `json:"quota_scope"`
+	QuotaGeneration       uint64            `json:"quota_generation"`
 	Features              []string          `json:"features"`
 	InstallationPublicKey string            `json:"installation_public_key"`
 	MachineCode           string            `json:"machine_code"`
@@ -90,13 +94,16 @@ type Config struct {
 // Snapshot is the last successfully verified license context. Callers should
 // use Check before starting a protected operation and Current for cached reads.
 type Snapshot struct {
-	LicenseID     string
-	Customer      string
-	Generation    uint64
-	IssuedAt      time.Time
-	ExpiresAt     time.Time
-	Features      []string
-	MachineCode   string
-	IssuerKeyID   string
-	PayloadSHA256 [32]byte
+	LicenseID       string
+	Customer        string
+	Generation      uint64
+	IssuedAt        time.Time
+	ExpiresAt       time.Time
+	MaxBots         uint32
+	QuotaScope      string
+	QuotaGeneration uint64
+	Features        []string
+	MachineCode     string
+	IssuerKeyID     string
+	PayloadSHA256   [32]byte
 }

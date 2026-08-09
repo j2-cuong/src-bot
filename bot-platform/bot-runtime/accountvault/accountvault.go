@@ -1,5 +1,5 @@
-// Package accountvault loads the machine-bound account catalog embedded in the
-// bot and manages durable password changes without storing plaintext on disk.
+// Package accountvault loads the encrypted account catalog embedded in the bot
+// and manages durable password changes without storing plaintext on disk.
 package accountvault
 
 import (
@@ -25,10 +25,13 @@ import (
 )
 
 const (
-	embeddedDataPurpose = "kiemthe/bot-platform/account-seed/v2"
-	journalPurpose      = "kiemthe/bot-platform/account-journal/v1"
-	journalVersion      = 1
-	maximumSeedJSONSize = 4 << 20
+	embeddedDataPurpose         = "kiemthe/bot-platform/account-seed/v3"
+	journalStablePurpose        = "kiemthe/bot-platform/account-journal/v2"
+	journalLegacyCatalogPurpose = "kiemthe/bot-platform/account-journal/v1"
+	legacyCatalog960DigestHex   = "8c9465eccc5fbb53253bdf9b8ddf1538b2a899f13f8a19eef047ba59324dced3"
+	legacyCatalog300DigestHex   = "a0b7bde09156255a31bbd90470d3f6c1371447eaab7dc807ff9ded583a877ee8"
+	journalVersion              = 1
+	maximumSeedJSONSize         = 4 << 20
 )
 
 var (
@@ -47,20 +50,23 @@ var (
 // Account is safe to expose from a management list. It intentionally contains
 // no password or password hash.
 type Account struct {
-	Username           string              `json:"username"`
-	Sequence           uint16              `json:"sequence"`
-	TeamNumber         uint16              `json:"team_number"`
-	TeamPosition       byte                `json:"team_position"`
-	TongName           string              `json:"tong_name"`
-	KinName            string              `json:"kin_name"`
-	KinLeaderName      string              `json:"kin_leader_name"`
-	KinLeaderOffice    accounts.TongOffice `json:"kin_leader_office"`
-	KinAssistantName   string              `json:"kin_assistant_name,omitempty"`
-	RoleName           string              `json:"role_name"`
-	Gender             byte                `json:"gender"`
-	Faction            byte                `json:"faction,omitempty"`
-	Route              byte                `json:"route,omitempty"`
-	PasswordOverridden bool                `json:"password_overridden"`
+	Username           string               `json:"username"`
+	Sequence           uint16               `json:"sequence"`
+	TeamNumber         uint16               `json:"team_number"`
+	TeamPosition       byte                 `json:"team_position"`
+	TongName           string               `json:"tong_name"`
+	TongKimCamp        accounts.TongKimCamp `json:"tong_kim_camp,omitempty"`
+	KinName            string               `json:"kin_name"`
+	KinLeaderName      string               `json:"kin_leader_name"`
+	KinLeaderOffice    accounts.TongOffice  `json:"kin_leader_office"`
+	KinAssistantName   string               `json:"kin_assistant_name,omitempty"`
+	RoleName           string               `json:"role_name"`
+	Gender             byte                 `json:"gender"`
+	Faction            byte                 `json:"faction,omitempty"`
+	Route              byte                 `json:"route,omitempty"`
+	HomeMapID          int32                `json:"home_map_id,omitempty"`
+	HomeMapName        string               `json:"home_map_name,omitempty"`
+	PasswordOverridden bool                 `json:"password_overridden"`
 }
 
 // Credential is returned only to the internal login flow. Password is omitted
@@ -86,21 +92,24 @@ type PendingCredential struct {
 }
 
 type seedRecord struct {
-	Username         string              `json:"u"`
-	Password         string              `json:"p"`
-	Sequence         uint16              `json:"s"`
-	TeamNumber       uint16              `json:"n"`
-	TeamPosition     byte                `json:"o"`
-	TongName         string              `json:"b"`
-	KinName          string              `json:"k"`
-	KinLeaderName    string              `json:"l"`
-	KinLeaderOffice  accounts.TongOffice `json:"i,omitempty"`
-	KinAssistantName string              `json:"a,omitempty"`
-	RoleName         string              `json:"r"`
-	Gender           byte                `json:"g"`
+	Username         string               `json:"u"`
+	Password         string               `json:"p"`
+	Sequence         uint16               `json:"s"`
+	TeamNumber       uint16               `json:"n"`
+	TeamPosition     byte                 `json:"o"`
+	TongName         string               `json:"b"`
+	TongKimCamp      accounts.TongKimCamp `json:"c,omitempty"`
+	KinName          string               `json:"k"`
+	KinLeaderName    string               `json:"l"`
+	KinLeaderOffice  accounts.TongOffice  `json:"i,omitempty"`
+	KinAssistantName string               `json:"a,omitempty"`
+	RoleName         string               `json:"r"`
+	Gender           byte                 `json:"g"`
 	// Optional numeric values are omitted to keep the protected catalog compact.
-	Faction byte `json:"f,omitempty"`
-	Route   byte `json:"t,omitempty"`
+	Faction     byte   `json:"f,omitempty"`
+	Route       byte   `json:"t,omitempty"`
+	HomeMapID   int32  `json:"m,omitempty"`
+	HomeMapName string `json:"h,omitempty"`
 }
 
 type journalState struct {
@@ -143,6 +152,7 @@ type Vault struct {
 	journalPath     string
 	protector       protector
 	journalEntropy  []byte
+	legacyEntropies [][]byte
 	catalogID       string
 	records         []seedRecord
 	usernameIndexes map[string]int
@@ -150,20 +160,29 @@ type Vault struct {
 	journal         journalState
 }
 
-// Open decrypts the generated account catalog and loads a machine-bound
+// Open decrypts the portable generated catalog and loads a machine-bound
 // password override journal. journalPath must identify a writable local file.
 func Open(journalPath string) (*Vault, error) {
 	if len(embeddedAccountData) == 0 || embeddedAccountCount == 0 {
 		return nil, ErrEmbeddedDataMissing
 	}
-	return openEmbedded(embeddedAccountData, embeddedAccountCount, journalPath, machineProtector{})
+	embedded, err := newEmbeddedProtector()
+	if err != nil {
+		return nil, fmt.Errorf("load account catalog build key: %w", err)
+	}
+	defer embedded.Clear()
+	return openEmbedded(embeddedAccountData, embeddedAccountCount, journalPath, embedded, machineProtector{})
 }
 
 // PackEmbedded converts validated account records to compact JSON, compresses
-// it, and protects it for the current Windows machine. It is intended for the
-// accountpack build tool.
+// it, and protects it with the per-build key shared by the release executable.
 func PackEmbedded(records []accounts.Account) ([]byte, error) {
-	return packEmbedded(records, machineProtector{})
+	embedded, err := newEmbeddedProtector()
+	if err != nil {
+		return nil, fmt.Errorf("load account catalog build key: %w", err)
+	}
+	defer embedded.Clear()
+	return packEmbedded(records, embedded)
 }
 
 // List returns account metadata in source order and never includes passwords.
@@ -180,6 +199,7 @@ func (vault *Vault) List() []Account {
 			TeamNumber:         record.TeamNumber,
 			TeamPosition:       record.TeamPosition,
 			TongName:           record.TongName,
+			TongKimCamp:        record.TongKimCamp,
 			KinName:            record.KinName,
 			KinLeaderName:      record.KinLeaderName,
 			KinLeaderOffice:    record.KinLeaderOffice,
@@ -188,6 +208,8 @@ func (vault *Vault) List() []Account {
 			Gender:             record.Gender,
 			Faction:            record.Faction,
 			Route:              record.Route,
+			HomeMapID:          record.HomeMapID,
+			HomeMapName:        record.HomeMapName,
 			PasswordOverridden: overridden,
 		})
 	}
@@ -374,7 +396,7 @@ func (vault *Vault) FindPending(changeID string) (PendingCredential, bool) {
 	}, true
 }
 
-func openEmbedded(blob []byte, expectedCount int, journalPath string, dataProtector protector) (*Vault, error) {
+func openEmbedded(blob []byte, expectedCount int, journalPath string, dataProtector, journalProtector protector) (*Vault, error) {
 	if strings.TrimSpace(journalPath) == "" {
 		return nil, errors.New("password journal path is required")
 	}
@@ -389,8 +411,9 @@ func openEmbedded(blob []byte, expectedCount int, journalPath string, dataProtec
 
 	vault := &Vault{
 		journalPath:     absolutePath,
-		protector:       dataProtector,
-		journalEntropy:  catalogJournalPurpose(records),
+		protector:       journalProtector,
+		journalEntropy:  []byte(journalStablePurpose),
+		legacyEntropies: legacyJournalEntropies(records),
 		catalogID:       catalogFingerprint(records),
 		records:         records,
 		usernameIndexes: make(map[string]int, len(records)),
@@ -424,6 +447,10 @@ func catalogFingerprint(records []seedRecord) string {
 		binary.LittleEndian.PutUint16(number[:], value)
 		_, _ = hash.Write(number[:])
 	}
+	writeInt32 := func(value int32) {
+		binary.LittleEndian.PutUint32(length[:], uint32(value))
+		_, _ = hash.Write(length[:])
+	}
 	for _, record := range records {
 		writeField(record.Username)
 		writeField(record.Password)
@@ -431,12 +458,15 @@ func catalogFingerprint(records []seedRecord) string {
 		writeUint16(record.TeamNumber)
 		_, _ = hash.Write([]byte{record.TeamPosition})
 		writeField(record.TongName)
+		_, _ = hash.Write([]byte{byte(record.TongKimCamp)})
 		writeField(record.KinName)
 		writeField(record.KinLeaderName)
 		_, _ = hash.Write([]byte{byte(record.KinLeaderOffice)})
 		writeField(record.KinAssistantName)
 		writeField(record.RoleName)
 		_, _ = hash.Write([]byte{record.Gender, record.Faction, record.Route})
+		writeInt32(record.HomeMapID)
+		writeField(record.HomeMapName)
 	}
 	return hex.EncodeToString(hash.Sum(nil))
 }
@@ -472,6 +502,7 @@ func packEmbedded(records []accounts.Account, dataProtector protector) ([]byte, 
 			TeamNumber:       record.TeamNumber,
 			TeamPosition:     record.TeamPosition,
 			TongName:         record.TongName,
+			TongKimCamp:      record.TongKimCamp,
 			KinName:          record.KinName,
 			KinLeaderName:    record.KinLeaderName,
 			KinLeaderOffice:  record.KinLeaderOffice,
@@ -480,6 +511,8 @@ func packEmbedded(records []accounts.Account, dataProtector protector) ([]byte, 
 			Gender:           record.Gender,
 			Faction:          record.Faction,
 			Route:            record.Route,
+			HomeMapID:        record.HomeMapID,
+			HomeMapName:      record.HomeMapName,
 		})
 	}
 
@@ -563,6 +596,7 @@ func validateSeedRecords(records []seedRecord) error {
 				TeamNumber:       record.TeamNumber,
 				TeamPosition:     record.TeamPosition,
 				TongName:         record.TongName,
+				TongKimCamp:      record.TongKimCamp,
 				KinName:          record.KinName,
 				KinLeaderName:    record.KinLeaderName,
 				KinLeaderOffice:  record.KinLeaderOffice,
@@ -571,6 +605,8 @@ func validateSeedRecords(records []seedRecord) error {
 				Gender:           record.Gender,
 				Faction:          record.Faction,
 				Route:            record.Route,
+				HomeMapID:        record.HomeMapID,
+				HomeMapName:      record.HomeMapName,
 			},
 		}
 		if err := accounts.Validate(account); err != nil {
@@ -603,6 +639,7 @@ func (vault *Vault) credentialLocked(index int) Credential {
 			TeamNumber:         record.TeamNumber,
 			TeamPosition:       record.TeamPosition,
 			TongName:           record.TongName,
+			TongKimCamp:        record.TongKimCamp,
 			KinName:            record.KinName,
 			KinLeaderName:      record.KinLeaderName,
 			KinLeaderOffice:    record.KinLeaderOffice,
@@ -611,6 +648,8 @@ func (vault *Vault) credentialLocked(index int) Credential {
 			Gender:             record.Gender,
 			Faction:            record.Faction,
 			Route:              record.Route,
+			HomeMapID:          record.HomeMapID,
+			HomeMapName:        record.HomeMapName,
 			PasswordOverridden: vault.hasOverrideLocked(record.Username),
 		},
 		Password: vault.effectivePasswordLocked(record.Username, index),
@@ -646,12 +685,41 @@ func (vault *Vault) readJournalAt(path string) (journalState, error) {
 	if err != nil {
 		return journalState{}, fmt.Errorf("read password journal: %w", err)
 	}
-	plaintext, err := vault.protector.Unprotect(protected, vault.journalEntropy)
+	plaintext, legacy, err := vault.unprotectJournal(protected)
 	if err != nil {
 		return journalState{}, fmt.Errorf("unprotect password journal: %w", err)
 	}
 	defer clear(plaintext)
 
+	stored, err := vault.decodeJournal(plaintext)
+	if err != nil {
+		return journalState{}, err
+	}
+	if legacy {
+		if err := vault.writeJournalAt(path, stored); err != nil {
+			return journalState{}, fmt.Errorf("migrate password journal protection: %w", err)
+		}
+	}
+	return stored, nil
+}
+
+func (vault *Vault) unprotectJournal(protected []byte) ([]byte, bool, error) {
+	plaintext, err := vault.protector.Unprotect(protected, vault.journalEntropy)
+	if err == nil {
+		return plaintext, false, nil
+	}
+	currentErr := err
+	for _, entropy := range vault.legacyEntropies {
+		plaintext, err = vault.protector.Unprotect(protected, entropy)
+		if err == nil {
+			return plaintext, true, nil
+		}
+	}
+	return nil, false, fmt.Errorf("current and %d legacy purposes failed: %w",
+		len(vault.legacyEntropies), currentErr)
+}
+
+func (vault *Vault) decodeJournal(plaintext []byte) (journalState, error) {
 	var stored journalState
 	decoder := json.NewDecoder(bytes.NewReader(plaintext))
 	decoder.DisallowUnknownFields()
@@ -938,7 +1006,29 @@ func (vault *Vault) writeJournalAt(path string, journal journalState) error {
 	return nil
 }
 
-func catalogJournalPurpose(records []seedRecord) []byte {
+func legacyJournalEntropies(records []seedRecord) [][]byte {
+	candidates := [][]byte{
+		legacyCatalogJournalPurpose(records),
+		legacyCatalogJournalPurposeFromHex(legacyCatalog960DigestHex),
+		legacyCatalogJournalPurposeFromHex(legacyCatalog300DigestHex),
+	}
+	unique := make([][]byte, 0, len(candidates))
+	for _, candidate := range candidates {
+		duplicate := false
+		for _, existing := range unique {
+			if bytes.Equal(candidate, existing) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			unique = append(unique, candidate)
+		}
+	}
+	return unique
+}
+
+func legacyCatalogJournalPurpose(records []seedRecord) []byte {
 	hash := sha256.New()
 	for _, record := range records {
 		_, _ = io.WriteString(hash, record.Username)
@@ -946,8 +1036,20 @@ func catalogJournalPurpose(records []seedRecord) []byte {
 		_, _ = io.WriteString(hash, record.RoleName)
 		_, _ = hash.Write([]byte{0, record.Gender})
 	}
-	result := append([]byte(journalPurpose), 0)
-	return append(result, hash.Sum(nil)...)
+	return legacyCatalogJournalPurposeFromDigest(hash.Sum(nil))
+}
+
+func legacyCatalogJournalPurposeFromHex(encoded string) []byte {
+	digest, err := hex.DecodeString(encoded)
+	if err != nil || len(digest) != sha256.Size {
+		panic("invalid legacy password journal catalog digest")
+	}
+	return legacyCatalogJournalPurposeFromDigest(digest)
+}
+
+func legacyCatalogJournalPurposeFromDigest(digest []byte) []byte {
+	result := append([]byte(journalLegacyCatalogPurpose), 0)
+	return append(result, digest...)
 }
 
 func newChangeID() (string, error) {

@@ -231,7 +231,7 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	team := NewTeamState(config, log, governedSend, random)
 	team.SetSelfName(role)
 	mover := NewMover(config, log, governedSend, world, router, random)
-	traveler := NewTraveler(config, log, governedSend, world, inventory, mover)
+	traveler := NewTraveler(config, log, governedSend, world, inventory, mover, granter, role)
 	arbiter := &ItemOperationArbiter{log: log}
 	bot := &Bot{
 		config:          config,
@@ -766,6 +766,7 @@ func (b *Bot) refreshPhase7Activity(now time.Time) {
 	if b == nil || !b.config.Phase7Enabled || b.activityDirector == nil {
 		return
 	}
+	b.cancelHomeReturnForPhase7(b.activityDirector.Snapshot(), now)
 	input := gsactivity.TickInput{}
 	if b.serverClock != nil {
 		clock := b.serverClock.Snapshot(now)
@@ -787,11 +788,11 @@ func (b *Bot) refreshPhase7Activity(now time.Time) {
 	input.ReserveReady = b.phase7ReserveReady()
 	input.AcceptUnscheduledEvidence = b.config.Phase7AcceptUnscheduledEvidence
 	state, decision := b.activityDirector.Tick(input)
+	b.cancelHomeReturnForPhase7(state, now)
 	b.watchPhase7Binding(state, now)
 	b.syncPhase7DrainPolicy(state)
-	// PRE_EVENT_DRAIN is cooperative: existing work keeps its resources until
-	// ReserveReady. Releasing bindings here can strand the very FSM that the
-	// director is waiting to drain.
+	// PRE_EVENT_DRAIN is cooperative for committed workflows. Interruptible home
+	// travel is cancelled above so it cannot delay the selected event role.
 	if state.Gate != gsactivity.GateNormal && state.Gate != gsactivity.GatePreEventDrain {
 		b.releaseNormalTeamBinding()
 		if b.organizer != nil {
@@ -861,9 +862,17 @@ func (b *Bot) ObservePhase7Evidence(evidence gsactivity.Evidence, now time.Time)
 		input.TimeKnown = clock.Known
 	}
 	state, decision := b.activityDirector.Tick(input)
+	b.cancelHomeReturnForPhase7(state, now)
 	b.watchPhase7Binding(state, now)
 	b.syncPhase7DrainPolicy(state)
 	return state, decision.EvidenceAccepted
+}
+
+func (b *Bot) cancelHomeReturnForPhase7(state gsactivity.State, now time.Time) {
+	if b == nil || !state.HasBinding || state.Gate == gsactivity.GateNormal {
+		return
+	}
+	b.cancelHomeReturn(now, "phase7_activity:"+string(state.Gate))
 }
 
 func (b *Bot) syncPhase7DrainPolicy(state gsactivity.State) {
@@ -1039,6 +1048,8 @@ func (b *Bot) Tick(now time.Time) {
 			"graph_ok", b.scheduler.GraphOK(),
 			"map_id", b.world.MapTemplateID(),
 			"map", b.world.MapName(),
+			"home_map_id", b.config.HomeMapID,
+			"home_map", b.config.HomeMapName,
 			"entities", b.world.EntityCount(),
 			"items", b.inventory.Count(),
 			"in_team", b.team.InTeam(),

@@ -421,6 +421,8 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 			return taskReady("validated_team_request_due")
 		}
 		return taskNotApplicable("no_team_request_due")
+	case TaskIDReturnHome:
+		return b.reconcileHomeReturn(context)
 	case TaskIDMove:
 		if b.team != nil && b.team.InTeam() || b.spreader != nil && b.spreader.armed {
 			return taskNotApplicable("specialized_movement_has_priority")
@@ -1040,6 +1042,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "team_reply_step_complete",
 			NextEligibleAt: context.Now.Add(taskPollInterval), Result: "observed_or_sent"}
+	case TaskIDReturnHome:
+		return b.stepHomeReturn(context)
 	case TaskIDMove:
 		if b.mover.Busy() {
 			b.mover.Tick(context.Now)

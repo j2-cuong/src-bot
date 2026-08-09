@@ -3,6 +3,7 @@ package mapdata
 import (
 	"bytes"
 	"compress/zlib"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -62,7 +63,8 @@ CREATE INDEX IF NOT EXISTS traps_by_info_file ON traps (info_file);
 
 // DB là file dữ liệu địa hình.
 type DB struct {
-	db *sql.DB
+	db       *sql.DB
+	readConn *sql.Conn
 }
 
 // ResourceRecord là dữ liệu vật lý của một tài nguyên map.
@@ -87,8 +89,38 @@ func OpenDB(path string) (*DB, error) {
 	return &DB{db: handle}, nil
 }
 
-// Close đóng file dữ liệu địa hình.
-func (d *DB) Close() error { return d.db.Close() }
+// Close đóng file dữ liệu địa hình hoặc bản SQLite chỉ tồn tại trong RAM.
+func (d *DB) Close() error {
+	if d == nil {
+		return nil
+	}
+	var first error
+	if d.readConn != nil {
+		first = d.readConn.Close()
+		d.readConn = nil
+	}
+	if d.db != nil {
+		if err := d.db.Close(); first == nil {
+			first = err
+		}
+		d.db = nil
+	}
+	return first
+}
+
+func (d *DB) query(query string, arguments ...any) (*sql.Rows, error) {
+	if d.readConn != nil {
+		return d.readConn.QueryContext(context.Background(), query, arguments...)
+	}
+	return d.db.Query(query, arguments...)
+}
+
+func (d *DB) queryRow(query string, arguments ...any) *sql.Row {
+	if d.readConn != nil {
+		return d.readConn.QueryRowContext(context.Background(), query, arguments...)
+	}
+	return d.db.QueryRow(query, arguments...)
+}
 
 // Reset xoá sạch dữ liệu cũ trước khi dựng lại, để một lần chạy công cụ luôn
 // cho ra nội dung xác định thay vì trộn với lần trước.
@@ -110,7 +142,7 @@ func (d *DB) SetMeta(key, value string) error {
 // Meta đọc lại một dòng thông tin chung; chuỗi rỗng khi chưa có.
 func (d *DB) Meta(key string) (string, error) {
 	var value string
-	err := d.db.QueryRow("SELECT value FROM meta WHERE key = ?", key).Scan(&value)
+	err := d.queryRow("SELECT value FROM meta WHERE key = ?", key).Scan(&value)
 	if err == sql.ErrNoRows {
 		return "", nil
 	}
@@ -188,7 +220,7 @@ func (d *DB) HasResource(resource string) (bool, error) {
 
 // LoadMaps đọc toàn bộ danh sách map được phép.
 func (d *DB) LoadMaps() ([]MapInfo, error) {
-	rows, err := d.db.Query("SELECT map_id, name, resource, info_file, map_type FROM maps ORDER BY map_id")
+	rows, err := d.query("SELECT map_id, name, resource, info_file, map_type FROM maps ORDER BY map_id")
 	if err != nil {
 		return nil, err
 	}
@@ -207,7 +239,7 @@ func (d *DB) LoadMaps() ([]MapInfo, error) {
 // LoadNativePath nạp và giải nén lưới tìm đường của một tài nguyên.
 func (d *DB) LoadNativePath(resource string) (*NativePath, error) {
 	var blob []byte
-	err := d.db.QueryRow("SELECT path_blob FROM resources WHERE resource = ?", resource).Scan(&blob)
+	err := d.queryRow("SELECT path_blob FROM resources WHERE resource = ?", resource).Scan(&blob)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("tài nguyên %q không có trong dữ liệu địa hình", resource)
 	}
@@ -225,7 +257,7 @@ func (d *DB) LoadNativePath(resource string) (*NativePath, error) {
 // khi tài nguyên không kèm dữ liệu vật cản; đó không phải lỗi.
 func (d *DB) LoadObstacles(resource string) (*ObstacleSet, error) {
 	var blob []byte
-	err := d.db.QueryRow("SELECT obstacle_blob FROM resources WHERE resource = ?", resource).Scan(&blob)
+	err := d.queryRow("SELECT obstacle_blob FROM resources WHERE resource = ?", resource).Scan(&blob)
 	if err == sql.ErrNoRows || len(blob) == 0 {
 		return nil, nil
 	}
@@ -241,7 +273,7 @@ func (d *DB) LoadObstacles(resource string) (*ObstacleSet, error) {
 
 // LoadTraps đọc danh sách ô bẫy của một thư mục info_file.
 func (d *DB) LoadTraps(infoFile string) ([]TrapPoint, error) {
-	rows, err := d.db.Query("SELECT destination, x, y FROM traps WHERE info_file = ?", infoFile)
+	rows, err := d.query("SELECT destination, x, y FROM traps WHERE info_file = ?", infoFile)
 	if err != nil {
 		return nil, err
 	}
@@ -259,13 +291,13 @@ func (d *DB) LoadTraps(infoFile string) ([]TrapPoint, error) {
 
 // Counts đếm số map, số tài nguyên và số ô bẫy, dùng để in log lúc khởi động.
 func (d *DB) Counts() (maps int, resources int, traps int, err error) {
-	if err = d.db.QueryRow("SELECT COUNT(*) FROM maps").Scan(&maps); err != nil {
+	if err = d.queryRow("SELECT COUNT(*) FROM maps").Scan(&maps); err != nil {
 		return
 	}
-	if err = d.db.QueryRow("SELECT COUNT(*) FROM resources").Scan(&resources); err != nil {
+	if err = d.queryRow("SELECT COUNT(*) FROM resources").Scan(&resources); err != nil {
 		return
 	}
-	err = d.db.QueryRow("SELECT COUNT(*) FROM traps").Scan(&traps)
+	err = d.queryRow("SELECT COUNT(*) FROM traps").Scan(&traps)
 	return
 }
 

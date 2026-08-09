@@ -51,15 +51,16 @@ func IssuerKeyID(publicKey ed25519.PublicKey) string {
 }
 
 func embeddedIssuerPublicKey() (ed25519.PublicKey, error) {
+	material := trustedIssuerPublicKeyMaterial()
 	configured := false
-	for _, value := range trustedIssuerPublicKeyBytes {
+	for _, value := range material {
 		configured = configured || value != 0
 	}
 	if !configured {
 		return nil, ErrIssuerKeyNotConfigured
 	}
 	result := make(ed25519.PublicKey, ed25519.PublicKeySize)
-	copy(result, trustedIssuerPublicKeyBytes[:])
+	copy(result, material[:])
 	return result, nil
 }
 
@@ -74,6 +75,9 @@ func cloneSignals(signals map[string]string) map[string]string {
 func validateSignals(signals map[string]string) error {
 	if len(signals) < 2 || len(signals) > 3 {
 		return errors.New("two or three stable machine signals are required")
+	}
+	if signals["machine_guid"] == "" {
+		return errors.New("machine_guid is required for the stable machine quota scope")
 	}
 	allowed := map[string]struct{}{
 		"machine_guid":         {},

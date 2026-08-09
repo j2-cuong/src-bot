@@ -142,6 +142,7 @@ const (
 	TaskIDUseQianKunTalisman   TaskID = "USE_QIANKUN_TALISMAN"
 	TaskIDFriendship           TaskID = "FRIENDSHIP"
 	TaskIDTradeShell           TaskID = "TRADE_SHELL"
+	TaskIDReturnHome           TaskID = "RETURN_TO_HOME_MAP"
 )
 
 // Priorities are ordered from highest to lowest inside each requested group.
@@ -187,6 +188,7 @@ const (
 	TaskPriorityCraftShell            = 900
 
 	TaskPriorityAutoAcceptNormalTeam = 500
+	TaskPriorityReturnHome           = 495
 	TaskPriorityMove                 = 490
 	TaskPriorityFormation            = 480
 	TaskPriorityFollowLeader         = 470
@@ -568,6 +570,10 @@ var CurrentTaskDefinitions = []TaskDefinition{
 	currentTask(TaskIDAutoAcceptNormalTeam, TaskGroupNormal, TaskPriorityAutoAcceptNormalTeam,
 		[]SnapshotKind{SnapshotTeam, SnapshotInventory}, nil, TeamPurposeNormalGroup, false, EventConflictAllow,
 		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, "Accept a normal party invite"),
+	currentTask(TaskIDReturnHome, TaskGroupNormal, TaskPriorityReturnHome,
+		[]SnapshotKind{SnapshotCharacter, SnapshotWorld, SnapshotTeam, SnapshotInventory}, nil,
+		TeamPurposeNone, false, EventConflictParkWhenActive,
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, "Return an idle character to its configured home map"),
 	currentTask(TaskIDMove, TaskGroupNormal, TaskPriorityMove,
 		[]SnapshotKind{SnapshotCharacter, SnapshotWorld}, nil, TeamPurposeNone, false, EventConflictAllow,
 		[]LeaseKind{LeaseAction, LeaseMovement}, "Execute requested movement"),

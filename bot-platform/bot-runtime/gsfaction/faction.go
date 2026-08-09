@@ -8,8 +8,7 @@
 //   - Id skill đầu tiên của mỗi hệ, dùng để chốt hệ phái.
 //
 // Nguồn và cách kiểm lại: docs/phase2/data/mon-phai-he-phai.csv (sinh tự động
-// từ $GS) và docs/phase2/04-tui-tan-thu-do-ho-tro.md §4. File table_test.go đối
-// chiếu bảng này với CSV đó khi chạy test trên máy có thư mục docs.
+// từ GameServer). Giữ bảng này đồng bộ với cấu hình môn phái của server.
 package gsfaction
 
 import (

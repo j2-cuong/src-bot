@@ -971,6 +971,56 @@ func (scheduler *TaskScheduler) releaseOwner(owner TaskID) {
 	}
 }
 
+// cancelTask releases every local lease and clears an interruptible task. It
+// does not revoke an already-sent server mutation, so callers must tolerate a
+// late receipt after the higher-level owner takes over.
+func (scheduler *TaskScheduler) cancelTask(id TaskID, now time.Time, reason string) bool {
+	if scheduler == nil || id == "" {
+		return false
+	}
+	oldState, exists := scheduler.states[id]
+	if !exists {
+		return false
+	}
+	oldState = cloneTaskRuntimeState(oldState)
+	active := oldState.PendingOperation != "" || taskStatusMayHoldLeases(oldState.Status)
+	for _, lease := range []TaskLease{
+		scheduler.leases.ActionLease,
+		scheduler.leases.MovementLease,
+		scheduler.leases.ItemLease,
+		scheduler.leases.DialogLease,
+	} {
+		if lease.Owner == id {
+			active = true
+			break
+		}
+	}
+	if !active {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	scheduler.releaseOwner(id)
+	state := cloneTaskRuntimeState(scheduler.states[id])
+	state.Status = TaskStatusParked
+	state.TriggerReason = "cancelled"
+	state.BlockReason = reason
+	state.NextEligibleAt = time.Time{}
+	state.PendingOperation = ""
+	state.Receipt = ""
+	state.Result = "cancelled"
+	state.WaitingSince = time.Time{}
+	if registration, registered := scheduler.registrations[id]; registered {
+		state.RequiredLeases = cloneLeaseKinds(registration.Definition.RequiredLeases)
+	}
+	scheduler.syncTaskLeases(&state)
+	scheduler.states[id] = cloneTaskRuntimeState(state)
+	scheduler.logTransition(oldState, state, now)
+	return true
+}
+
 func (scheduler *TaskScheduler) preemptOwner(holder, candidate TaskID, now time.Time) {
 	oldState, exists := scheduler.states[holder]
 	oldState = cloneTaskRuntimeState(oldState)
