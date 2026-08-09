@@ -93,7 +93,6 @@ type PartyRegistrySnapshot struct {
 	HasOwner            bool
 	Target              TargetLease
 	HasTarget           bool
-	LiveMembers         []PartyMemberRef
 }
 
 func (snapshot PartyRegistrySnapshot) IsScanOwner(member PartyMemberRef) bool {
@@ -485,20 +484,7 @@ func snapshotPartyLocked(party *partyRegistryState, now time.Time) PartyRegistry
 		RosterRevision: party.rosterRevision, ObservedAt: party.observedAt, UpdatedAt: party.updatedAt,
 		Owner: party.owner, HasOwner: party.hasOwner,
 		Target: party.target, HasTarget: party.hasTarget && (now.IsZero() || party.target.ValidAt(now)),
-		LiveMembers: make([]PartyMemberRef, 0, len(party.participants)),
 	}
-	for _, participant := range party.participants {
-		if participant.Online && party.teamID != 0 && party.hasRoster && participant.Roster.Known &&
-			participant.Roster.TeamID == party.teamID && rosterContains(party.roster.Members, participant.Member.PlayerID) {
-			snapshot.LiveMembers = append(snapshot.LiveMembers, participant.Member)
-		}
-	}
-	sort.Slice(snapshot.LiveMembers, func(left, right int) bool {
-		if snapshot.LiveMembers[left].PlayerID != snapshot.LiveMembers[right].PlayerID {
-			return snapshot.LiveMembers[left].PlayerID < snapshot.LiveMembers[right].PlayerID
-		}
-		return snapshot.LiveMembers[left].Generation < snapshot.LiveMembers[right].Generation
-	})
 	return snapshot
 }
 

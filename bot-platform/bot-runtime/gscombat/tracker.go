@@ -3,9 +3,16 @@ package gscombat
 import (
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+)
+
+const (
+	maximumTrackedStateEntries = 512
+	stateTombstoneRetention    = 30 * time.Second
+	statePruneInterval         = 10 * time.Second
 )
 
 type StateKnowledge uint8
@@ -94,11 +101,13 @@ type Snapshot struct {
 type Tracker struct {
 	mu sync.RWMutex
 
+	generation           atomic.Uint64
 	snapshot             Snapshot
 	states               map[StateKey]TrackedState
 	statesRevision       uint64
 	cachedStatesRevision uint64
 	cachedStates         []TrackedState
+	nextStatePruneAt     time.Time
 }
 
 func NewTracker() *Tracker {
@@ -109,9 +118,13 @@ func (tracker *Tracker) SetGeneration(generation uint64, observedAt time.Time) {
 	if tracker == nil || generation == 0 {
 		return
 	}
+	if tracker.generation.Load() == generation {
+		return
+	}
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
 	if tracker.snapshot.Generation == generation {
+		tracker.generation.Store(generation)
 		return
 	}
 	observationRevision := tracker.snapshot.ObservationRevision + 1
@@ -131,14 +144,25 @@ func (tracker *Tracker) SetGeneration(generation uint64, observedAt time.Time) {
 	if len(tracker.states) > 0 {
 		tracker.statesRevision++
 	}
+	tracker.generation.Store(generation)
 }
 
 func (tracker *Tracker) ApplyAt(packet gsprotocol.Packet, observedAt time.Time) (bool, error) {
 	if tracker == nil {
 		return false, nil
 	}
+	switch packet.Protocol {
+	case ProtocolNetCommandS2C, ProtocolDeathS2C, ProtocolSkillCastS2C,
+		ProtocolDirectCastS2C, ProtocolSkillLevelS2C, ProtocolStateEffectS2C,
+		ProtocolPlayerReviveS2C, ProtocolNpcRemoveS2C:
+	default:
+		return false, nil
+	}
 	tracker.mu.Lock()
 	defer tracker.mu.Unlock()
+	if tracker.pruneStaleStatesLocked(observedAt) {
+		tracker.snapshot.ContentRevision++
+	}
 
 	nextObservation := func() uint64 {
 		tracker.snapshot.ObservationRevision++
@@ -236,8 +260,20 @@ func (tracker *Tracker) ApplyAt(packet gsprotocol.Packet, observedAt time.Time) 
 		tracker.snapshot.Revive = ReviveObservation{Revive: revive, ObservedAt: observedAt, Revision: revision, Generation: tracker.snapshot.Generation}
 		tracker.snapshot.HasRevive = true
 		markContentChanged(changed)
-	default:
-		return false, nil
+	case ProtocolNpcRemoveS2C:
+		if err := validateFixed(packet.Payload, ProtocolNpcRemoveS2C, npcRemovePacketSize); err != nil {
+			return true, err
+		}
+		actorID := gsprotocol.U32(packet.Payload, 1)
+		if actorID == 0 || !tracker.hasActorStatesLocked(actorID) {
+			return true, nil
+		}
+		revision := nextObservation()
+		changed, touched := tracker.invalidateActorStatesLocked(actorID, revision, observedAt)
+		if touched {
+			tracker.statesRevision++
+		}
+		markContentChanged(changed)
 	}
 	tracker.snapshot.Known = true
 	return true, nil
@@ -248,8 +284,11 @@ func (tracker *Tracker) applyStateEffectLocked(effect StateEffect, revision uint
 		key := StateKey{AffectedID: effect.AffectedID, SkillID: effect.SkillID, StateType: effect.StateType}
 		previous, existed := tracker.states[key]
 		changed := !existed || previous.Knowledge != StatePresent || !equalStateEffect(previous.Effect, effect)
+		if !existed {
+			tracker.makeStateRoomLocked(key)
+		}
 		tracker.states[key] = TrackedState{
-			Key: key, Knowledge: StatePresent, Effect: cloneStateEffect(effect),
+			Key: key, Knowledge: StatePresent, Effect: effect,
 			ObservationRevision: revision, ObservedAt: observedAt, Generation: tracker.snapshot.Generation,
 		}
 		return changed
@@ -262,7 +301,7 @@ func (tracker *Tracker) applyStateEffectLocked(effect StateEffect, revision uint
 			continue
 		}
 		matched = true
-		removed := cloneStateEffect(effect)
+		removed := effect
 		removed.StateType = key.StateType
 		changed = changed || previous.Knowledge != StateRemoved || !equalStateEffect(previous.Effect, removed)
 		tracker.states[key] = TrackedState{
@@ -275,11 +314,77 @@ func (tracker *Tracker) applyStateEffectLocked(effect StateEffect, revision uint
 	}
 
 	key := StateKey{AffectedID: effect.AffectedID, SkillID: effect.SkillID, StateType: effect.StateType}
+	tracker.makeStateRoomLocked(key)
 	tracker.states[key] = TrackedState{
-		Key: key, Knowledge: StateRemoved, Effect: cloneStateEffect(effect),
+		Key: key, Knowledge: StateRemoved, Effect: effect,
 		ObservationRevision: revision, ObservedAt: observedAt, Generation: tracker.snapshot.Generation,
 	}
 	return true
+}
+
+func (tracker *Tracker) hasActorStatesLocked(actorID uint32) bool {
+	for key := range tracker.states {
+		if key.AffectedID == actorID {
+			return true
+		}
+	}
+	return false
+}
+
+func (tracker *Tracker) pruneStaleStatesLocked(now time.Time) bool {
+	if now.IsZero() || !tracker.nextStatePruneAt.IsZero() && now.Before(tracker.nextStatePruneAt) {
+		return false
+	}
+	tracker.nextStatePruneAt = now.Add(statePruneInterval)
+	changed := false
+	for key, state := range tracker.states {
+		if state.Knowledge == StatePresent || state.ObservedAt.IsZero() ||
+			now.Before(state.ObservedAt.Add(stateTombstoneRetention)) {
+			continue
+		}
+		delete(tracker.states, key)
+		changed = true
+	}
+	if changed {
+		tracker.statesRevision++
+	}
+	return changed
+}
+
+func (tracker *Tracker) makeStateRoomLocked(incoming StateKey) {
+	if _, exists := tracker.states[incoming]; exists || len(tracker.states) < maximumTrackedStateEntries {
+		return
+	}
+	var victim StateKey
+	var victimState TrackedState
+	found := false
+	for key, state := range tracker.states {
+		if !found || stateEvictionWorse(state, key, victimState, victim) {
+			victim, victimState, found = key, state, true
+		}
+	}
+	if found {
+		delete(tracker.states, victim)
+	}
+}
+
+func stateEvictionWorse(candidate TrackedState, candidateKey StateKey,
+	current TrackedState, currentKey StateKey) bool {
+	candidateDisposable := candidate.Knowledge != StatePresent
+	currentDisposable := current.Knowledge != StatePresent
+	if candidateDisposable != currentDisposable {
+		return candidateDisposable
+	}
+	if !candidate.ObservedAt.Equal(current.ObservedAt) {
+		return candidate.ObservedAt.Before(current.ObservedAt)
+	}
+	if candidateKey.AffectedID != currentKey.AffectedID {
+		return candidateKey.AffectedID < currentKey.AffectedID
+	}
+	if candidateKey.SkillID != currentKey.SkillID {
+		return candidateKey.SkillID < currentKey.SkillID
+	}
+	return candidateKey.StateType < currentKey.StateType
 }
 
 func (tracker *Tracker) invalidateActorStatesLocked(actorID uint32, revision uint64,
@@ -308,7 +413,8 @@ func (tracker *Tracker) Snapshot() Snapshot {
 	if tracker.cachedStatesRevision != tracker.statesRevision {
 		tracker.cachedStates = make([]TrackedState, 0, len(tracker.states))
 		for _, state := range tracker.states {
-			state.Effect = cloneStateEffect(state.Effect)
+			// State effects are replaced, never mutated, so cached snapshots can
+			// share their immutable magic backing arrays without per-tick copies.
 			tracker.cachedStates = append(tracker.cachedStates, state)
 		}
 		sort.Slice(tracker.cachedStates, func(left, right int) bool {
@@ -325,11 +431,6 @@ func (tracker *Tracker) Snapshot() Snapshot {
 	snapshot := tracker.snapshot
 	snapshot.States = tracker.cachedStates
 	return snapshot
-}
-
-func cloneStateEffect(effect StateEffect) StateEffect {
-	effect.Magic = append([]MagicAttribute(nil), effect.Magic...)
-	return effect
 }
 
 func equalStateEffect(left, right StateEffect) bool {

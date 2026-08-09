@@ -12,15 +12,24 @@ type CastSignature struct {
 	LauncherID  uint32
 	SkillID     uint32
 	TargetNpcID uint32
+	MpsX        int32
+	MpsY        int32
 }
 
 type castWireSignature struct {
 	LauncherID uint32
 	SkillID    uint32
+	MpsX       int32
+	MpsY       int32
 }
 
 func (signature CastSignature) wireSignature() castWireSignature {
-	return castWireSignature{LauncherID: signature.LauncherID, SkillID: signature.SkillID}
+	return castWireSignature{
+		LauncherID: signature.LauncherID,
+		SkillID:    signature.SkillID,
+		MpsX:       signature.MpsX,
+		MpsY:       signature.MpsY,
+	}
 }
 
 type CastAttempt struct {
@@ -95,8 +104,15 @@ func (fsm *CastFSM) Begin(signature CastSignature, packetSize int, now, deadline
 	if fsm.attempt != nil || fsm.terminal != nil {
 		return CastAttempt{}, fmt.Errorf("cast attempt already pending")
 	}
-	if signature.Generation == 0 || signature.LauncherID == 0 || signature.SkillID == 0 || signature.TargetNpcID == 0 {
+	if signature.Generation == 0 || signature.LauncherID == 0 || signature.SkillID == 0 {
 		return CastAttempt{}, fmt.Errorf("cast signature is incomplete")
+	}
+	if signature.MpsX == -1 {
+		if signature.MpsY <= 0 || signature.TargetNpcID != uint32(signature.MpsY) {
+			return CastAttempt{}, fmt.Errorf("targeted cast wire signature is invalid")
+		}
+	} else if signature.MpsX < 0 || signature.MpsY < 0 || signature.TargetNpcID != 0 {
+		return CastAttempt{}, fmt.Errorf("coordinate cast wire signature is invalid")
 	}
 	if deadline.IsZero() || !deadline.After(now) {
 		return CastAttempt{}, fmt.Errorf("cast deadline is invalid")
@@ -128,7 +144,8 @@ func (fsm *CastFSM) ObservePacket(packet gsprotocol.Packet, observedAt time.Time
 	switch packet.Protocol {
 	case ProtocolSkillCastS2C:
 		cast, err := ParseSkillCast(packet.Payload)
-		if err != nil || cast.LauncherID != signature.LauncherID || cast.SkillID != signature.SkillID {
+		if err != nil || cast.LauncherID != signature.LauncherID || cast.SkillID != signature.SkillID ||
+			cast.MpsX != signature.MpsX || cast.MpsY != signature.MpsY {
 			return false
 		}
 		fsm.finish(attempt, CastTerminalReceipt, "opcode_93", observedAt, SkillFailureNone)

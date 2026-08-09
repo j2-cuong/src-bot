@@ -630,16 +630,25 @@ func (vault *Vault) hasOverrideLocked(username string) bool {
 }
 
 func (vault *Vault) loadJournal() error {
-	protected, err := os.ReadFile(vault.journalPath)
+	stored, err := vault.readJournalAt(vault.journalPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("read password journal: %w", err)
+		return err
+	}
+	vault.journal = stored
+	return nil
+}
+
+func (vault *Vault) readJournalAt(path string) (journalState, error) {
+	protected, err := os.ReadFile(path)
+	if err != nil {
+		return journalState{}, fmt.Errorf("read password journal: %w", err)
 	}
 	plaintext, err := vault.protector.Unprotect(protected, vault.journalEntropy)
 	if err != nil {
-		return fmt.Errorf("unprotect password journal: %w", err)
+		return journalState{}, fmt.Errorf("unprotect password journal: %w", err)
 	}
 	defer clear(plaintext)
 
@@ -647,13 +656,13 @@ func (vault *Vault) loadJournal() error {
 	decoder := json.NewDecoder(bytes.NewReader(plaintext))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&stored); err != nil {
-		return fmt.Errorf("decode password journal: %w", err)
+		return journalState{}, fmt.Errorf("decode password journal: %w", err)
 	}
 	if err := ensureJSONEnd(decoder); err != nil {
-		return err
+		return journalState{}, err
 	}
 	if stored.Version != journalVersion {
-		return fmt.Errorf("unsupported password journal version %d", stored.Version)
+		return journalState{}, fmt.Errorf("unsupported password journal version %d", stored.Version)
 	}
 	if stored.Overrides == nil {
 		stored.Overrides = make(map[string]passwordRecord)
@@ -662,10 +671,188 @@ func (vault *Vault) loadJournal() error {
 		stored.Pending = make(map[string]pendingPassword)
 	}
 	if err := vault.validateJournal(stored); err != nil {
+		return journalState{}, err
+	}
+	return stored, nil
+}
+
+// PrepareJournalFleet migrates machine-protected password state before shard
+// workers start. Conflicting records fail closed; passwords are never selected
+// by timestamp or file order. Superseded shard layouts are archived only after
+// every current target has been durably replaced.
+func (vault *Vault) PrepareJournalFleet(basePath string, shardCount int,
+	owner func(string) (int, bool)) error {
+	if vault == nil || shardCount < 1 || owner == nil {
+		return errors.New("invalid password journal fleet migration")
+	}
+	targets := make([]string, shardCount)
+	targetSet := make(map[string]struct{}, shardCount)
+	for index := range targets {
+		targets[index] = journalPathForShard(basePath, index, shardCount)
+		targetSet[filepath.Clean(targets[index])] = struct{}{}
+	}
+	ready, err := vault.journalFleetReady(targets, owner)
+	if err != nil {
 		return err
 	}
-	vault.journal = stored
+	sources, err := exactJournalFleetPaths(basePath)
+	if err != nil {
+		return err
+	}
+	if ready {
+		return archiveSupersededJournals(sources, targetSet)
+	}
+
+	merged := journalState{
+		Version: journalVersion, Overrides: make(map[string]passwordRecord),
+		Pending: make(map[string]pendingPassword),
+	}
+	pendingByUsername := make(map[string]string)
+	for _, path := range sources {
+		stored, readErr := vault.readJournalAt(path)
+		if readErr != nil {
+			return fmt.Errorf("read password journal migration source %q: %w", path, readErr)
+		}
+		for username, candidate := range stored.Overrides {
+			if existing, found := merged.Overrides[username]; found && !samePasswordRecord(existing, candidate) {
+				return fmt.Errorf("conflicting password overrides for account %q", username)
+			}
+			merged.Overrides[username] = candidate
+		}
+		for id, candidate := range stored.Pending {
+			if existing, found := merged.Pending[id]; found && !samePendingPassword(existing, candidate) {
+				return fmt.Errorf("conflicting pending password change %q", id)
+			}
+			if previousID, found := pendingByUsername[candidate.Username]; found && previousID != id {
+				return fmt.Errorf("conflicting pending password changes for account %q", candidate.Username)
+			}
+			pendingByUsername[candidate.Username] = id
+			merged.Pending[id] = candidate
+		}
+	}
+
+	partitions := make([]journalState, shardCount)
+	for index := range partitions {
+		partitions[index] = journalState{
+			Version: journalVersion, Overrides: make(map[string]passwordRecord),
+			Pending: make(map[string]pendingPassword),
+		}
+	}
+	for username, record := range merged.Overrides {
+		index, found := owner(username)
+		if !found || index < 0 || index >= shardCount {
+			continue
+		}
+		partitions[index].Overrides[username] = record
+	}
+	for id, record := range merged.Pending {
+		index, found := owner(record.Username)
+		if !found || index < 0 || index >= shardCount {
+			continue
+		}
+		partitions[index].Pending[id] = record
+	}
+	for index, target := range targets {
+		if err := vault.writeJournalAt(target, partitions[index]); err != nil {
+			return fmt.Errorf("write password journal shard %d/%d: %w", index, shardCount, err)
+		}
+	}
+	return archiveSupersededJournals(sources, targetSet)
+}
+
+func (vault *Vault) journalFleetReady(targets []string, owner func(string) (int, bool)) (bool, error) {
+	for index, path := range targets {
+		stored, err := vault.readJournalAt(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("validate password journal shard %d/%d: %w", index, len(targets), err)
+		}
+		for username := range stored.Overrides {
+			actual, found := owner(username)
+			if !found || actual != index {
+				return false, nil
+			}
+		}
+		for _, pending := range stored.Pending {
+			actual, found := owner(pending.Username)
+			if !found || actual != index {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
+func exactJournalFleetPaths(basePath string) ([]string, error) {
+	directory := filepath.Dir(basePath)
+	baseName := filepath.Base(basePath)
+	entries, err := os.ReadDir(directory)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, 8)
+	for _, entry := range entries {
+		if entry.IsDir() || !exactJournalFleetName(entry.Name(), baseName) {
+			continue
+		}
+		paths = append(paths, filepath.Join(directory, entry.Name()))
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+func exactJournalFleetName(name, baseName string) bool {
+	if name == baseName {
+		return true
+	}
+	suffix := strings.TrimPrefix(name, baseName+".shard-")
+	if suffix == name {
+		return false
+	}
+	left, right, found := strings.Cut(suffix, "-of-")
+	if !found || len(left) != 2 || len(right) != 2 {
+		return false
+	}
+	for _, value := range left + right {
+		if value < '0' || value > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func journalPathForShard(basePath string, index, count int) string {
+	if count <= 1 {
+		return basePath
+	}
+	return fmt.Sprintf("%s.shard-%02d-of-%02d", basePath, index, count)
+}
+
+func archiveSupersededJournals(paths []string, targets map[string]struct{}) error {
+	stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
+	for _, path := range paths {
+		if _, current := targets[filepath.Clean(path)]; current {
+			continue
+		}
+		archive := path + ".migrated-" + stamp
+		if err := os.Rename(path, archive); err != nil {
+			return fmt.Errorf("archive superseded password journal %q: %w", path, err)
+		}
+	}
 	return nil
+}
+
+func samePasswordRecord(left, right passwordRecord) bool {
+	return left.Password == right.Password && left.ChangeID == right.ChangeID && left.UpdatedAt.Equal(right.UpdatedAt)
+}
+
+func samePendingPassword(left, right pendingPassword) bool {
+	return left.Username == right.Username && left.Password == right.Password && left.CreatedAt.Equal(right.CreatedAt)
 }
 
 func (vault *Vault) validateJournal(stored journalState) error {
@@ -702,7 +889,11 @@ func (vault *Vault) validateJournal(stored journalState) error {
 }
 
 func (vault *Vault) saveJournalLocked() error {
-	plaintext, err := json.Marshal(vault.journal)
+	return vault.writeJournalAt(vault.journalPath, vault.journal)
+}
+
+func (vault *Vault) writeJournalAt(path string, journal journalState) error {
+	plaintext, err := json.Marshal(journal)
 	if err != nil {
 		return fmt.Errorf("encode password journal: %w", err)
 	}
@@ -712,11 +903,11 @@ func (vault *Vault) saveJournalLocked() error {
 		return fmt.Errorf("protect password journal: %w", err)
 	}
 
-	directory := filepath.Dir(vault.journalPath)
+	directory := filepath.Dir(path)
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		return fmt.Errorf("create password journal directory: %w", err)
 	}
-	temporary, err := os.CreateTemp(directory, "."+filepath.Base(vault.journalPath)+"-*.tmp")
+	temporary, err := os.CreateTemp(directory, "."+filepath.Base(path)+"-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create password journal temp file: %w", err)
 	}
@@ -740,7 +931,7 @@ func (vault *Vault) saveJournalLocked() error {
 	if err := temporary.Close(); err != nil {
 		return fmt.Errorf("close password journal: %w", err)
 	}
-	if err := os.Rename(temporaryPath, vault.journalPath); err != nil {
+	if err := os.Rename(temporaryPath, path); err != nil {
 		return fmt.Errorf("replace password journal: %w", err)
 	}
 	keepTemporary = false

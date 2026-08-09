@@ -40,8 +40,12 @@ type logConfig struct {
 	directory       string
 	maxFileBytes    int64
 	maxTotalBytes   int64
+	queueLines      int
+	runID           string
+	shardIndex      int
 	levels          map[logGroup]logLevel
 	taskTransitions taskTransitionMode
+	console         consoleMode
 	sampleSize      int
 	sampleStates    map[string]struct{}
 }
@@ -51,8 +55,28 @@ type taskTransitionMode uint8
 const (
 	taskTransitionsOff taskTransitionMode = iota
 	taskTransitionsMinimal
+	taskTransitionsAudit
 	taskTransitionsDetail
 )
+
+type consoleMode uint8
+
+const (
+	consoleOff consoleMode = iota
+	consoleSummary
+	consoleAll
+)
+
+func (mode consoleMode) allows(level string) bool {
+	switch mode {
+	case consoleAll:
+		return true
+	case consoleSummary:
+		return level != "detail"
+	default:
+		return false
+	}
+}
 
 func (config logConfig) level(group logGroup) logLevel {
 	if level, exists := config.levels[group]; exists {
@@ -134,8 +158,13 @@ func configFromEnvironment() logConfig {
 	}
 	return logConfig{
 		directory: directory, maxFileBytes: maxFileBytes,
-		maxTotalBytes: maxTotalBytes, levels: levels,
+		maxTotalBytes:   maxTotalBytes,
+		queueLines:      envInteger("BOT_LOG_QUEUE_LINES", 32768, 1024, 262144),
+		runID:           envSafeToken("BOT_SOAK_RUN_ID", 80),
+		shardIndex:      envInteger("BOT_SHARD_INDEX", -1, 0, 1023),
+		levels:          levels,
 		taskTransitions: envTaskTransitionMode("BOT_LOG_TASK_TRANSITIONS", taskTransitionsMinimal),
+		console:         envConsoleMode("BOT_LOG_CONSOLE", consoleSummary),
 		sampleSize:      envInteger("BOT_LOG_SAMPLE_SIZE", 2, 0, 32),
 		sampleStates:    envStringSet("BOT_LOG_SAMPLE_STATES", "TASK:RUNNING,TASK:FAILED_SAFE"),
 	}
@@ -208,6 +237,8 @@ func envTaskTransitionMode(name string, fallback taskTransitionMode) taskTransit
 		return taskTransitionsOff
 	case "minimal", "summary", "1":
 		return taskTransitionsMinimal
+	case "audit", "soak":
+		return taskTransitionsAudit
 	case "detail", "debug", "2", "true":
 		return taskTransitionsDetail
 	default:
@@ -215,18 +246,56 @@ func envTaskTransitionMode(name string, fallback taskTransitionMode) taskTransit
 	}
 }
 
+func envConsoleMode(name string, fallback consoleMode) consoleMode {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "off", "0", "false", "error", "errors":
+		return consoleOff
+	case "summary", "1":
+		return consoleSummary
+	case "all", "detail", "debug", "2", "true":
+		return consoleAll
+	default:
+		return fallback
+	}
+}
+
+func envSafeToken(name string, maximum int) string {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" || len(value) > maximum || strings.Contains(value, "..") {
+		return ""
+	}
+	for _, character := range value {
+		if character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' ||
+			character >= '0' && character <= '9' || character == '.' || character == '-' || character == '_' {
+			continue
+		}
+		return ""
+	}
+	return value
+}
+
 const (
 	logBufferBytes   = 64 * 1024
 	logFlushInterval = time.Second
+	logStatsInterval = time.Minute
+	logWriteBatch    = 256
 )
 
-type rotatingSink struct {
-	mu sync.Mutex
+type sinkRecord struct {
+	now    time.Time
+	line   string
+	flush  bool
+	sync   bool
+	result chan error
+}
 
+type rotatingSink struct {
 	directory     string
 	path          string
 	maxFileBytes  int64
 	maxTotalBytes int64
+	queue         chan sinkRecord
+	contextFields string
 
 	file       *os.File
 	writer     *bufio.Writer
@@ -234,6 +303,13 @@ type rotatingSink struct {
 	day        string
 	lastFlush  time.Time
 	rotationID uint64
+
+	enqueued     atomic.Uint64
+	dropped      atomic.Uint64
+	droppedError atomic.Uint64
+	queuePeak    atomic.Uint64
+	reportedDrop uint64
+	reportedErr  uint64
 }
 
 func openRotatingSink(config logConfig) (*rotatingSink, error) {
@@ -244,6 +320,8 @@ func openRotatingSink(config logConfig) (*rotatingSink, error) {
 		directory:    config.directory,
 		path:         filepath.Join(config.directory, "bots.log"),
 		maxFileBytes: config.maxFileBytes, maxTotalBytes: config.maxTotalBytes,
+		queue:         make(chan sinkRecord, config.queueLines),
+		contextFields: processLogContext(config),
 	}
 	now := time.Now()
 	if info, err := os.Stat(sink.path); err == nil {
@@ -265,9 +343,25 @@ func openRotatingSink(config logConfig) (*rotatingSink, error) {
 	return sink, nil
 }
 
-func (sink *rotatingSink) write(now time.Time, line string) error {
-	sink.mu.Lock()
-	defer sink.mu.Unlock()
+func (sink *rotatingSink) write(now time.Time, line string, important bool) error {
+	if sink == nil {
+		return nil
+	}
+	record := sinkRecord{now: now, line: line}
+	select {
+	case sink.queue <- record:
+		sink.enqueued.Add(1)
+		sink.observeQueuePeak()
+	default:
+		sink.dropped.Add(1)
+		if important {
+			sink.droppedError.Add(1)
+		}
+	}
+	return nil
+}
+
+func (sink *rotatingSink) writeDirect(now time.Time, line string) error {
 	if sink.file == nil {
 		if err := sink.openCurrentLocked(now); err != nil {
 			return err
@@ -294,33 +388,20 @@ func (sink *rotatingSink) write(now time.Time, line string) error {
 }
 
 func (sink *rotatingSink) sync() error {
-	if sink == nil {
-		return nil
-	}
-	sink.mu.Lock()
-	defer sink.mu.Unlock()
-	if sink.file == nil {
-		return nil
-	}
-	if err := sink.flushLocked(time.Now()); err != nil {
-		return err
-	}
-	if err := sink.file.Sync(); err != nil {
-		return fmt.Errorf("sync log file: %w", err)
-	}
-	return nil
+	return sink.requestFlush(true)
 }
 
 func (sink *rotatingSink) flush() error {
+	return sink.requestFlush(false)
+}
+
+func (sink *rotatingSink) requestFlush(syncFile bool) error {
 	if sink == nil {
 		return nil
 	}
-	sink.mu.Lock()
-	defer sink.mu.Unlock()
-	if sink.file == nil {
-		return nil
-	}
-	return sink.flushLocked(time.Now())
+	result := make(chan error, 1)
+	sink.queue <- sinkRecord{now: time.Now(), flush: true, sync: syncFile, result: result}
+	return <-result
 }
 
 func (sink *rotatingSink) openCurrentLocked(now time.Time) error {
@@ -376,19 +457,141 @@ func (sink *rotatingSink) flushLocked(now time.Time) error {
 }
 
 func (sink *rotatingSink) flushLoop() {
-	ticker := time.NewTicker(logFlushInterval)
-	defer ticker.Stop()
-	for now := range ticker.C {
-		sink.mu.Lock()
-		err := sink.flushLocked(now)
-		if err != nil {
-			sink.closeCurrentLocked()
-		}
-		sink.mu.Unlock()
-		if err != nil {
-			reportSinkError(err)
+	flushTicker := time.NewTicker(logFlushInterval)
+	statsTicker := time.NewTicker(logStatsInterval)
+	defer flushTicker.Stop()
+	defer statsTicker.Stop()
+
+	var lastEnqueued uint64
+	var lastDropped uint64
+	var lastDroppedErrors uint64
+	var windowWritten uint64
+	var windowBytes uint64
+	var windowErrors uint64
+	for {
+		select {
+		case record := <-sink.queue:
+			written, bytes, errors := sink.processRecord(record)
+			windowWritten += written
+			windowBytes += bytes
+			windowErrors += errors
+			for batch := 1; batch < logWriteBatch; batch++ {
+				select {
+				case record = <-sink.queue:
+					written, bytes, errors = sink.processRecord(record)
+					windowWritten += written
+					windowBytes += bytes
+					windowErrors += errors
+				default:
+					batch = logWriteBatch
+				}
+			}
+		case now := <-flushTicker.C:
+			if err := sink.flushLocked(now); err != nil {
+				sink.closeCurrentLocked()
+				windowErrors++
+				reportSinkError(err)
+			}
+			sink.writeBackpressureSummary(now)
+		case now := <-statsTicker.C:
+			enqueuedTotal := sink.enqueued.Load()
+			enqueuedWindow := enqueuedTotal - lastEnqueued
+			droppedTotal := sink.dropped.Load()
+			droppedWindow := droppedTotal - lastDropped
+			droppedErrorsTotal := sink.droppedError.Load()
+			droppedErrorsWindow := droppedErrorsTotal - lastDroppedErrors
+			line := fmt.Sprintf(
+				"ts=%s BOT_LOG_PIPELINE_SUMMARY bot_id=process group=task level=summary%s window_seconds=%d enqueued=%d written=%d bytes=%d dropped=%d dropped_errors=%d dropped_total=%d queue_depth=%d queue_capacity=%d queue_peak=%d write_errors=%d\n",
+				formatLogTimestamp(now), sink.contextFields, int(logStatsInterval/time.Second), enqueuedWindow,
+				windowWritten, windowBytes, droppedWindow, droppedErrorsWindow, droppedTotal,
+				len(sink.queue), cap(sink.queue), sink.queuePeak.Swap(0), windowErrors,
+			)
+			if err := sink.writeDirect(now, line); err != nil {
+				sink.closeCurrentLocked()
+				reportSinkError(err)
+			}
+			lastEnqueued = enqueuedTotal
+			lastDropped = droppedTotal
+			lastDroppedErrors = droppedErrorsTotal
+			windowWritten = 0
+			windowBytes = 0
+			windowErrors = 0
 		}
 	}
+}
+
+func (sink *rotatingSink) processRecord(record sinkRecord) (uint64, uint64, uint64) {
+	if record.flush {
+		err := sink.flushLocked(record.now)
+		if err == nil && record.sync && sink.file != nil {
+			if syncErr := sink.file.Sync(); syncErr != nil {
+				err = fmt.Errorf("sync log file: %w", syncErr)
+			}
+		}
+		if err != nil {
+			sink.closeCurrentLocked()
+			reportSinkError(err)
+		}
+		record.result <- err
+		return 0, 0, boolCount(err != nil)
+	}
+	// Rotation follows disk-write time, while the line keeps its enqueue
+	// timestamp. This prevents midnight backlog from rotating old/new days back
+	// and forth when the queue drains after a temporary disk stall.
+	if err := sink.writeDirect(time.Now(), record.line); err != nil {
+		sink.closeCurrentLocked()
+		reportSinkError(err)
+		return 0, 0, 1
+	}
+	return 1, uint64(len(record.line)), 0
+}
+
+func (sink *rotatingSink) writeBackpressureSummary(now time.Time) {
+	droppedTotal := sink.dropped.Load()
+	dropped := droppedTotal - sink.reportedDrop
+	if dropped == 0 {
+		return
+	}
+	droppedErrorsTotal := sink.droppedError.Load()
+	droppedErrors := droppedErrorsTotal - sink.reportedErr
+	sink.reportedDrop = droppedTotal
+	sink.reportedErr = droppedErrorsTotal
+	line := fmt.Sprintf(
+		"ts=%s BOT_LOG_BACKPRESSURE bot_id=process group=task level=error%s dropped=%d dropped_errors=%d dropped_total=%d queue_depth=%d queue_capacity=%d\n",
+		formatLogTimestamp(now), sink.contextFields, dropped, droppedErrors, droppedTotal, len(sink.queue), cap(sink.queue),
+	)
+	if err := sink.writeDirect(now, line); err != nil {
+		sink.closeCurrentLocked()
+		reportSinkError(err)
+	}
+}
+
+func (sink *rotatingSink) observeQueuePeak() {
+	depth := uint64(len(sink.queue))
+	for current := sink.queuePeak.Load(); depth > current; current = sink.queuePeak.Load() {
+		if sink.queuePeak.CompareAndSwap(current, depth) {
+			return
+		}
+	}
+}
+
+func boolCount(value bool) uint64 {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+func processLogContext(config logConfig) string {
+	var builder strings.Builder
+	if config.runID != "" {
+		builder.WriteString(" run_id=")
+		builder.WriteString(config.runID)
+	}
+	if config.shardIndex >= 0 {
+		fmt.Fprintf(&builder, " shard=%d", config.shardIndex)
+	}
+	return builder.String()
 }
 
 func (sink *rotatingSink) closeCurrentLocked() {

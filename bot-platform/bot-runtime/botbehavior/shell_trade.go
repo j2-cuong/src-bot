@@ -20,6 +20,7 @@ const (
 	shellTradeRetryDelay    = 3 * time.Second
 	shellTradeRequestTTL    = 30 * time.Second
 	shellTradeMaxDistance   = 1200.0
+	shellTradeRequestLimit  = 16
 )
 
 var shellTradeTemplates = map[gsitem.Template]struct{}{
@@ -41,6 +42,25 @@ const (
 	shellTradeInventorySync
 	shellTradeCancelling
 )
+
+func (state shellTradeState) name() string {
+	switch state {
+	case shellTradeWaiting:
+		return "waiting"
+	case shellTradePeerLock:
+		return "peer_lock"
+	case shellTradeConfirmDelay:
+		return "confirm_delay"
+	case shellTradeResult:
+		return "result"
+	case shellTradeInventorySync:
+		return "inventory_sync"
+	case shellTradeCancelling:
+		return "cancelling"
+	default:
+		return "idle"
+	}
+}
 
 type pendingShellTradeSend struct {
 	packet  []byte
@@ -71,9 +91,10 @@ type ShellTradeController struct {
 	limiter    *OperationLimiter
 	generation uint64
 
-	state       shellTradeState
-	deadline    time.Time
-	nextAttempt time.Time
+	state          shellTradeState
+	stateEnteredAt time.Time
+	deadline       time.Time
+	nextAttempt    time.Time
 
 	initiator       bool
 	leaderSide      bool
@@ -224,11 +245,17 @@ func (controller *ShellTradeController) enqueueRequest(event gstrade.Event, now 
 		controller.logDebug("SHELL_TRADE_REQUEST_DUPLICATE", "peer_npc_id", event.NPCID)
 		return
 	}
+	controller.prunePendingRequests(now)
 	for _, pending := range controller.pendingRequests {
 		if pending.event.NPCID == event.NPCID {
 			controller.logDebug("SHELL_TRADE_REQUEST_DUPLICATE", "peer_npc_id", event.NPCID)
 			return
 		}
+	}
+	if len(controller.pendingRequests) >= shellTradeRequestLimit {
+		controller.logEvent("SHELL_TRADE_REQUEST_DROPPED", "peer_npc_id", event.NPCID,
+			"reason", "queue_full", "queue_depth", len(controller.pendingRequests))
+		return
 	}
 	controller.pendingRequests = append(controller.pendingRequests, pendingShellTradeRequest{
 		event: event, receivedAt: now, generation: controller.generation,
@@ -236,6 +263,24 @@ func (controller *ShellTradeController) enqueueRequest(event gstrade.Event, now 
 	})
 	controller.logEvent("SHELL_TRADE_REQUEST_QUEUED", "peer_npc_id", event.NPCID,
 		"queue_depth", len(controller.pendingRequests))
+}
+
+func (controller *ShellTradeController) prunePendingRequests(now time.Time) {
+	if len(controller.pendingRequests) == 0 || controller.world == nil {
+		return
+	}
+	mapGeneration := controller.world.MapGeneration()
+	mapID := controller.world.MapTemplateID()
+	kept := controller.pendingRequests[:0]
+	for _, pending := range controller.pendingRequests {
+		if pending.generation == controller.generation &&
+			now.Sub(pending.receivedAt) <= shellTradeRequestTTL &&
+			pending.mapGeneration == mapGeneration && pending.mapID == mapID {
+			kept = append(kept, pending)
+		}
+	}
+	clear(controller.pendingRequests[len(kept):])
+	controller.pendingRequests = kept
 }
 
 // Tick starts member transfers and advances timeout/confirmation timers.
@@ -260,8 +305,8 @@ func (controller *ShellTradeController) Tick(now time.Time) bool {
 		if !now.Before(controller.confirmAt) {
 			controller.queueTradeSend(now, gstrade.BuildConfirm(controller.confirmCode),
 				func(sentAt time.Time) {
-					controller.state = shellTradeResult
 					controller.deadline = sentAt.Add(shellTradeResultTimeout)
+					controller.setState(sentAt, shellTradeResult, "confirm_sent")
 					controller.logEvent("SHELL_TRADE_CONFIRM_SENT", "peer_npc_id", controller.peerNPCID)
 				},
 				func(failedAt time.Time, err error) {
@@ -311,13 +356,13 @@ func (controller *ShellTradeController) startMemberTransfer(now time.Time) {
 		controller.finish(now, true)
 		return
 	}
-	controller.state = shellTradeWaiting
 	controller.initiator = true
 	controller.leaderSide = false
 	controller.peerNPCID = leader.ID
 	controller.peerPlayerID = leaderPlayerID
 	controller.batch = batch
 	controller.batchIDs = itemIDs(batch)
+	controller.setState(now, shellTradeWaiting, "member_request_started")
 	controller.queueTradeSend(now, packet,
 		func(sentAt time.Time) {
 			controller.requestSent = true
@@ -384,11 +429,11 @@ func (controller *ShellTradeController) handleRequest(event gstrade.Event, now t
 		return true
 	}
 
-	controller.state = shellTradeWaiting
 	controller.initiator = false
 	controller.leaderSide = true
 	controller.peerNPCID = event.NPCID
 	controller.peerPlayerID = requester.PlayerID
+	controller.setState(now, shellTradeWaiting, "leader_request_accepted")
 	controller.queueTradeSend(now, response,
 		func(sentAt time.Time) {
 			controller.requestSent = true
@@ -469,7 +514,7 @@ func (controller *ShellTradeController) handleTrading(event gstrade.Event, now t
 		return
 	}
 	controller.trading = true
-	controller.state = shellTradePeerLock
+	controller.setState(now, shellTradePeerLock, "trade_opened")
 	controller.queueTradeSend(now, packet,
 		func(sentAt time.Time) {
 			controller.ownLockSent = sentAt
@@ -521,7 +566,7 @@ func (controller *ShellTradeController) processPeerLock(event gstrade.Event, now
 	if ownReady := controller.ownLockSent.Add(gstrade.ConfirmWait); ownReady.After(controller.confirmAt) {
 		controller.confirmAt = ownReady
 	}
-	controller.state = shellTradeConfirmDelay
+	controller.setState(now, shellTradeConfirmDelay, "both_sides_locked")
 	controller.deadline = controller.confirmAt.Add(shellTradeResultTimeout)
 	controller.logEvent("SHELL_TRADE_BOTH_LOCKED", "confirm_at", controller.confirmAt,
 		"peer_stacks", len(event.Items))
@@ -540,7 +585,7 @@ func (controller *ShellTradeController) handleEnd(success bool, now time.Time) {
 		controller.finish(now, false)
 		return
 	}
-	controller.state = shellTradeInventorySync
+	controller.setState(now, shellTradeInventorySync, "server_end_confirmed")
 	controller.deadline = now.Add(shellTradeSyncTimeout)
 	controller.logEvent("SHELL_TRADE_SEND_COMPLETE", "stacks", len(controller.batchIDs))
 }
@@ -650,6 +695,25 @@ func (controller *ShellTradeController) acquire(now time.Time) bool {
 	return controller.arbiter == nil || controller.arbiter.Acquire(shellTradeOwner, now)
 }
 
+func (controller *ShellTradeController) setState(now time.Time, state shellTradeState, reason string) {
+	if controller == nil || controller.state == state {
+		return
+	}
+	previous := controller.state
+	enteredAt := controller.stateEnteredAt
+	controller.state = state
+	controller.stateEnteredAt = now
+	logFSMTransition(controller.log, "shell_trade", previous.name(), state.name(), reason,
+		now, enteredAt,
+		"peer_npc_id", controller.peerNPCID,
+		"peer_player_id", controller.peerPlayerID,
+		"leader_side", controller.leaderSide,
+		"initiator", controller.initiator,
+		"request_sent", controller.requestSent,
+		"deadline", formatTaskTime(controller.deadline),
+		"batch_stacks", len(controller.batchIDs))
+}
+
 func (controller *ShellTradeController) abort(now time.Time, reason string, notifyServer bool) {
 	controller.logEvent("SHELL_TRADE_ABORT", "reason", reason, "peer_npc_id", controller.peerNPCID)
 	controller.outbox = nil
@@ -661,7 +725,7 @@ func (controller *ShellTradeController) abort(now time.Time, reason string, noti
 			packet = gstrade.BuildEnd()
 		}
 		if len(packet) != 0 {
-			controller.state = shellTradeCancelling
+			controller.setState(now, shellTradeCancelling, "abort_notify_server")
 			controller.deadline = time.Time{}
 			controller.queueTradeSend(now, packet,
 				func(sentAt time.Time) { controller.finish(sentAt, true) },
@@ -680,7 +744,7 @@ func (controller *ShellTradeController) finish(now time.Time, retryDelay bool) {
 	if controller.arbiter != nil {
 		controller.arbiter.Release(shellTradeOwner)
 	}
-	controller.state = shellTradeIdle
+	controller.setState(now, shellTradeIdle, "finish")
 	controller.deadline = time.Time{}
 	controller.initiator = false
 	controller.leaderSide = false
@@ -722,7 +786,6 @@ func (controller *ShellTradeController) flushTradeSend(now time.Time) bool {
 		return false
 	}
 	pending := controller.outbox[0]
-	controller.outbox = controller.outbox[1:]
 	controller.flushing = true
 	var err error
 	if controller.send == nil {
@@ -732,15 +795,20 @@ func (controller *ShellTradeController) flushTradeSend(now time.Time) bool {
 	}
 	if err != nil {
 		if SendThrottled(err) {
-			controller.outbox = append([]pendingShellTradeSend{pending}, controller.outbox...)
 			controller.flushing = false
 			return false
 		}
+		controller.outbox[0] = pendingShellTradeSend{}
+		controller.outbox = controller.outbox[1:]
 		if pending.onError != nil {
 			pending.onError(now, err)
 		}
-	} else if pending.onSent != nil {
-		pending.onSent(now)
+	} else {
+		controller.outbox[0] = pendingShellTradeSend{}
+		controller.outbox = controller.outbox[1:]
+		if pending.onSent != nil {
+			pending.onSent(now)
+		}
 	}
 	controller.flushing = false
 	return true

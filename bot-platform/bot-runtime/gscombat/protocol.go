@@ -19,6 +19,7 @@ const (
 	ProtocolSkillLevelS2C   uint8 = gsprotocol.S2CPlayerskilllevel
 	ProtocolStateEffectS2C  uint8 = gsprotocol.S2CSyncstateeffect
 	ProtocolPlayerReviveS2C uint8 = gsprotocol.S2CPlayerrevive
+	ProtocolNpcRemoveS2C    uint8 = gsprotocol.S2CNpcremove
 	CommandSkill            uint8 = 5
 	MaxStateMagicAttributes       = 20
 )
@@ -31,6 +32,7 @@ const (
 	skillLevelPacketSize = 11
 	stateEffectBaseSize  = 19
 	revivePacketSize     = 6
+	npcRemovePacketSize  = 5
 	magicAttributeSize   = 16
 )
 

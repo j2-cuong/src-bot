@@ -263,8 +263,29 @@ func FutureTaskDefinition(id TaskID) (TaskDefinition, bool) {
 
 func futureEventTask(id TaskID, group TaskGroup, priority int, snapshots []SnapshotKind,
 	dependencies []TaskID, purpose TeamPurpose, leases []LeaseKind, description string) TaskDefinition {
-	return futureTask(id, group, priority, snapshots, dependencies, purpose, false,
+	definition := futureTask(id, group, priority, snapshots, dependencies, purpose, false,
 		EventConflictRequireActive, leases, true, description)
+	definition.RequiredActivityType = activityTypeForTaskGroup(group)
+	return definition
+}
+
+func activityTypeForTaskGroup(group TaskGroup) ActivityType {
+	switch group {
+	case TaskGroupFutureBoss:
+		return ActivityWorldBoss
+	case TaskGroupFutureTongKim:
+		return ActivityTongKim
+	case TaskGroupFutureTanThuyHoang:
+		return ActivityQin
+	case TaskGroupFutureBachHoDuong:
+		return ActivityBHD
+	case TaskGroupFutureTerritory:
+		return ActivityTerritory
+	case TaskGroupFutureSiege:
+		return ActivitySiege
+	default:
+		return ActivityNone
+	}
 }
 
 func futurePhase6Task(id TaskID, priority int, snapshots []SnapshotKind, dependencies []TaskID,

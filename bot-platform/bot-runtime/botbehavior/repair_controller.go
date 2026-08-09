@@ -21,6 +21,21 @@ const (
 	repairWaitDurability
 )
 
+func (wait repairWait) name() string {
+	switch wait {
+	case repairWaitGrant:
+		return "grant_receipt"
+	case repairWaitPrepare:
+		return "prepare_receipt"
+	case repairWaitCommit:
+		return "commit_ready"
+	case repairWaitDurability:
+		return "durability_receipt"
+	default:
+		return "none"
+	}
+}
+
 const (
 	repairDurabilityMax = 1000
 	repairPacketTimeout = 15 * time.Second
@@ -132,8 +147,7 @@ func (r *RepairController) Handle(packet gsprotocol.Packet, now time.Time) bool 
 		if !ok || prepare.UseItemID != r.useItemID {
 			return false
 		}
-		r.waiting = repairWaitCommit
-		r.waitSince = now
+		r.setWait(now, repairWaitCommit, "prepare_confirmed")
 		r.event("REPAIR_PREPARED", "equipment", r.equipmentID, "kimte", r.useItemID)
 		return true
 	case gsrepair.ProtocolItemDurability:
@@ -247,8 +261,7 @@ func (r *RepairController) Tick(now time.Time) bool {
 		}
 		r.equipmentID = equipment.ID
 		r.pendingID = requestID
-		r.waiting = repairWaitGrant
-		r.waitSince = now
+		r.setWait(now, repairWaitGrant, "kimte_requested")
 		r.event("REPAIR_KIMTE_REQUESTED", "equipment", equipment.ID, "request", requestID)
 		return true
 	}
@@ -266,8 +279,7 @@ func (r *RepairController) Tick(now time.Time) bool {
 	r.equipmentID = equipment.ID
 	r.useItemID = useItem.ID
 	r.useItemPoints = useItem.GenInfo[0]
-	r.waiting = repairWaitPrepare
-	r.waitSince = now
+	r.setWait(now, repairWaitPrepare, "kimte_use_sent")
 	r.event("REPAIR_USE_SENT", "equipment", equipment.ID, "kimte", useItem.ID,
 		"level", useItem.Template.Level, "points", useItem.GenInfo[0])
 	return true
@@ -435,8 +447,7 @@ func (r *RepairController) reconcileWait(snapshot []gsitem.Item, now time.Time) 
 			r.skipCurrent("repair_send_failed", 0, 0)
 			return
 		}
-		r.waiting = repairWaitDurability
-		r.waitSince = now
+		r.setWait(now, repairWaitDurability, "repair_sent")
 		r.event("REPAIR_SENT", "equipment", r.equipmentID, "kimte", r.useItemID)
 		return
 	case repairWaitDurability:
@@ -547,12 +558,29 @@ func (r *RepairController) clearRejectedEquipment(equipmentID uint32) {
 }
 
 func (r *RepairController) clearItemWait() {
-	r.waiting = repairWaitNone
+	r.setWait(time.Now(), repairWaitNone, "operation_cleared")
 	r.waitSince = time.Time{}
 	r.pendingID = ""
 	r.equipmentID = 0
 	r.useItemID = 0
 	r.useItemPoints = 0
+}
+
+func (r *RepairController) setWait(now time.Time, wait repairWait, reason string) {
+	if r == nil {
+		return
+	}
+	previous := r.waiting
+	enteredAt := r.waitSince
+	r.waiting = wait
+	r.waitSince = now
+	logFSMTransition(r.log, "repair", previous.name(), wait.name(), reason,
+		now, enteredAt,
+		"request", r.pendingID,
+		"equipment", r.equipmentID,
+		"consumable", r.useItemID,
+		"target_index", r.target,
+		"target_total", len(r.targets))
 }
 
 func (r *RepairController) skipCurrent(reason string, durability, maxDurability uint16) {

@@ -4,13 +4,17 @@ package botlog
 import (
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 var vietnamLogLocation = time.FixedZone("UTC+7", 7*60*60)
+
+const maxLogLineBytes = 8 * 1024
 
 func formatLogTimestamp(value time.Time) string {
 	return value.In(vietnamLogLocation).Format("2006-01-02T15:04:05.000Z07:00")
@@ -49,7 +53,7 @@ var activeConsoleFilter atomic.Pointer[consoleLineFilter]
 
 // SetConsoleFilter lets the executable reject botlog lines before they take
 // the stdout mutex and traverse the process-wide console pipe. File logging is
-// unaffected, and stderr errors always bypass the filter.
+// unaffected. Sink failures always bypass the structured-console setting.
 func SetConsoleFilter(filter func(string) bool) {
 	if filter == nil {
 		activeConsoleFilter.Store(nil)
@@ -177,7 +181,7 @@ func (l *Logger) Debug(event string, keyValues ...any) {
 	l.write(os.Stdout, "detail", group, event, keyValues...)
 }
 
-// Error always writes an error, even when its group is disabled.
+// Error always writes an error to the file sink, even when its group is disabled.
 func (l *Logger) Error(event string, keyValues ...any) {
 	l.write(os.Stderr, "error", groupForEvent(event), event, keyValues...)
 }
@@ -311,6 +315,14 @@ func (l *Logger) write(target *os.File, level string, group logGroup, event stri
 	builder.WriteString(string(group))
 	builder.WriteString(" level=")
 	builder.WriteString(level)
+	configuration := activeConfig()
+	if configuration.runID != "" {
+		builder.WriteString(" run_id=")
+		builder.WriteString(configuration.runID)
+	}
+	if configuration.shardIndex >= 0 {
+		fmt.Fprintf(&builder, " shard=%d", configuration.shardIndex)
+	}
 
 	if scope := l.identity.scope.Load(); scope != nil {
 		if scope.taskID != "" && !hasLogKey(keyValues, "task_id") {
@@ -326,25 +338,50 @@ func (l *Logger) write(target *os.File, level string, group logGroup, event stri
 	}
 	for index := 0; index+1 < len(keyValues); index += 2 {
 		key := fmt.Sprint(keyValues[index])
-		fmt.Fprintf(&builder, " %s=%v", key, redactedLogValue(key, keyValues[index+1]))
+		builder.WriteByte(' ')
+		builder.WriteString(key)
+		builder.WriteByte('=')
+		appendLogValue(&builder, redactedLogValue(key, keyValues[index+1]))
 	}
 	builder.WriteByte('\n')
 	line := builder.String()
+	if len(line) > maxLogLineBytes {
+		const suffix = " log_truncated=true\n"
+		limit := maxLogLineBytes - len(suffix)
+		for limit > 0 && !utf8.RuneStart(line[limit]) {
+			limit--
+		}
+		line = line[:limit] + suffix
+	}
 
 	if sink := activeSink(); sink != nil {
-		if err := sink.write(now, line); err != nil {
+		if err := sink.write(now, line, level == "error"); err != nil {
 			reportSinkError(err)
 		}
 	}
 	if target == os.Stdout {
+		if !configuration.console.allows(level) {
+			return
+		}
 		if filter := activeConsoleFilter.Load(); filter != nil && !filter.allow(line) {
 			return
 		}
+	} else if target == os.Stderr && configuration.console == consoleOff {
+		return
 	}
 
 	consoleMutex.Lock()
 	_, _ = fmt.Fprint(target, line)
 	consoleMutex.Unlock()
+}
+
+func appendLogValue(builder *strings.Builder, value any) {
+	text := fmt.Sprint(value)
+	if strings.ContainsAny(text, " \t\r\n=\"\\") {
+		builder.WriteString(strconv.Quote(text))
+		return
+	}
+	builder.WriteString(text)
 }
 
 func filterTaskTransition(mode taskTransitionMode, keyValues []any) (bool, []any) {
@@ -356,6 +393,10 @@ func filterTaskTransition(mode taskTransitionMode, keyValues []any) (bool, []any
 	}
 	oldStatus := strings.ToUpper(logValue(keyValues, "old_status"))
 	newStatus := strings.ToUpper(logValue(keyValues, "new_status"))
+	if mode == taskTransitionsAudit {
+		// Soak audit keeps every real edge while rejecting controller heartbeats.
+		return oldStatus != newStatus || newStatus == "FAILED_SAFE" || newStatus == "FAILED_RETRYABLE", keyValues
+	}
 	// Minimal mode reports lifecycle edges, not controller poll heartbeats.
 	// WAITING_RECEIPT -> WAITING_RECEIPT was the main craft log amplifier:
 	// only NextEligibleAt changed every 500 ms while the operation itself did not.

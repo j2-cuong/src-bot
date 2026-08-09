@@ -71,6 +71,33 @@ const (
 	forgeWaitRollback
 )
 
+func (state forgeState) name() string {
+	switch state {
+	case forgeSubmitEnhance:
+		return "submit_enhance"
+	case forgeWaitEnhanceReceipt:
+		return "wait_enhance_receipt"
+	case forgeWaitEnhanceSync:
+		return "wait_enhance_sync"
+	case forgeSwitchNew:
+		return "switch_new"
+	case forgeWaitSwitch:
+		return "wait_switch"
+	case forgeSubmitTransfer:
+		return "submit_transfer"
+	case forgeWaitTransferReceipt:
+		return "wait_transfer_receipt"
+	case forgeWaitTransferSync:
+		return "wait_transfer_sync"
+	case forgeRollbackOld:
+		return "rollback_old"
+	case forgeWaitRollback:
+		return "wait_rollback"
+	default:
+		return "idle"
+	}
+}
+
 // ForgeController serializes matrix enhancement, equipment replacement, and
 // standalone crystal exchange. Replacement equips the candidate first, then
 // asks the internal GameServer bridge to transfer the old enhancement.
@@ -509,7 +536,9 @@ func (c *ForgeController) findReplacement(now time.Time, state gschar.State) (gs
 	who := characterFor(state)
 	worn := make(map[uint8]candidate)
 	best := make(map[uint8]candidate)
-	for _, item := range c.inventory.Snapshot() {
+	snapshot := c.inventory.Snapshot()
+	c.pruneReplacementState(snapshot, now)
+	for _, item := range snapshot {
 		if !gsitem.IsEquipGenre(item.Template.Genre) || !item.HasSyncFields(gsitem.SyncEquipmentFields) {
 			continue
 		}
@@ -554,6 +583,26 @@ func (c *ForgeController) findReplacement(now time.Time, state gschar.State) (gs
 		return oldEntry.item, newEntry.item, slot, true
 	}
 	return gsitem.Item{}, gsitem.Item{}, 0, false
+}
+
+func (c *ForgeController) pruneReplacementState(snapshot []gsitem.Item, now time.Time) {
+	for itemID, until := range c.skippedUntil {
+		if !now.Before(until) {
+			delete(c.skippedUntil, itemID)
+		}
+	}
+	if len(c.qualityRejected) == 0 {
+		return
+	}
+	present := make(map[uint32]struct{}, len(snapshot))
+	for _, item := range snapshot {
+		present[item.ID] = struct{}{}
+	}
+	for itemID := range c.qualityRejected {
+		if _, exists := present[itemID]; !exists {
+			delete(c.qualityRejected, itemID)
+		}
+	}
 }
 
 func (c *ForgeController) sendSwitchNew(now time.Time) {
@@ -838,6 +887,8 @@ func (c *ForgeController) block(now time.Time, reason string) {
 }
 
 func (c *ForgeController) reset() {
+	previous := c.state
+	enteredAt := c.stateSince
 	c.state = forgeIdle
 	c.stateSince = time.Time{}
 	c.blockedBy = ""
@@ -856,11 +907,22 @@ func (c *ForgeController) reset() {
 	c.exchangeFlight = nil
 	c.enhancePlan = equipmentEnhancePlan{}
 	c.enhanceRequest = ""
+	logFSMTransition(c.log, "forge", previous.name(), forgeIdle.name(), "reset",
+		time.Now(), enteredAt)
 }
 
 func (c *ForgeController) setState(state forgeState, now time.Time) {
+	previous := c.state
+	enteredAt := c.stateSince
 	c.state = state
 	c.stateSince = now
+	logFSMTransition(c.log, "forge", previous.name(), state.name(), "advance",
+		now, enteredAt,
+		"slot", gsitem.SlotName(c.slot),
+		"old_item", c.oldID,
+		"new_item", c.newID,
+		"transfer_request", c.transferRequest,
+		"enhance_request", c.enhanceRequest)
 }
 
 func (c *ForgeController) expired(now time.Time) bool {

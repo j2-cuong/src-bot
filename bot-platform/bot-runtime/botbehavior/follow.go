@@ -102,6 +102,7 @@ type Follower struct {
 	dialogSelectPacket   []byte
 	dialogSelectOption   int
 	dialogSelectDeadline time.Time
+	dialogSelectThrottle time.Time
 	lastTeleport         time.Time
 	lastRepath           time.Time
 
@@ -671,12 +672,20 @@ func (f *Follower) flushTeleportDialogSelect(now time.Time) bool {
 	if len(f.dialogSelectPacket) == 0 {
 		return false
 	}
+	if !f.dialogSelectThrottle.IsZero() {
+		paused := now.Sub(f.dialogSelectThrottle)
+		if paused > 0 && !f.dialogSelectDeadline.IsZero() {
+			f.dialogSelectDeadline = f.dialogSelectDeadline.Add(paused)
+		}
+		f.dialogSelectThrottle = time.Time{}
+	}
 	if !f.dialogSelectDeadline.IsZero() && !now.Before(f.dialogSelectDeadline) {
 		f.clearTeleportDialogSelect()
 		return false
 	}
 	if err := f.send.Send(f.dialogSelectPacket); err != nil {
 		if SendThrottled(err) {
+			f.dialogSelectThrottle = now
 			return true
 		}
 		f.log.Error("TELEPORT_TARGET_SELECT_FAIL", "leader", f.dialogLeader, "error", err)
@@ -694,6 +703,7 @@ func (f *Follower) clearTeleportDialogSelect() {
 	f.dialogSelectPacket = nil
 	f.dialogSelectOption = 0
 	f.dialogSelectDeadline = time.Time{}
+	f.dialogSelectThrottle = time.Time{}
 }
 
 func dialogMemberName(option string) string {
@@ -868,9 +878,16 @@ func (f *Follower) setPhase(now time.Time, phase followPhase, reason string) {
 		f.phaseSince = now
 		return
 	}
-	f.log.Debug("FOLLOW_PHASE", "from", f.phase.name(), "to", phase.name(), "reason", reason)
+	previous := f.phase
+	enteredAt := f.phaseSince
 	f.phase = phase
 	f.phaseSince = now
+	logFSMTransition(f.log, "follow", previous.name(), phase.name(), reason,
+		now, enteredAt,
+		"grant_request", f.grantRequestID,
+		"teleports", f.teleports,
+		"teleport_failures", f.teleportFail,
+		"team_revision", f.teamRevision)
 }
 
 // Stats trả về các bộ đếm để in ra định kỳ.

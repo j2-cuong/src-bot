@@ -91,9 +91,6 @@ const (
 	// skillPlannerMaxResetAttempts là số lần tối đa xin tẩy tủy cho một
 	// generation. Biên nhận bridge là idempotent nên xin lại không hại.
 	skillPlannerMaxResetAttempts = 3
-	// skillPlannerMaxPointResends là số lần gửi lại tối đa cho CÙNG MỘT step
-	// khi 217 không tới — server bỏ gói thừa im lặng nên gửi lại là an toàn.
-	skillPlannerMaxPointResends = 2
 	// Lua represents integers exactly only up to 2^53. This scale lets the
 	// character level dominate clock movement while staying below that limit.
 	skillPlannerGenerationLevelScale uint64 = 10_000_000_000_000
@@ -215,7 +212,6 @@ type SkillPlanner struct {
 	expectedLevel   int32
 	sawLevelEvent   bool
 	sawPointEvent   bool
-	pointResends    int
 	lastPointSentAt time.Time
 	firstPointSent  bool
 	routeDeadline   time.Time
@@ -609,7 +605,6 @@ func (p *SkillPlanner) beginRun(now time.Time, reason string, state gschar.State
 	p.failureCode = ""
 	p.resetRequestID = ""
 	p.resetAttempts = 0
-	p.pointResends = 0
 	p.pauseStart = time.Time{}
 	p.stateReason = reason
 	p.setState(now, SkillPlannerTriggered)
@@ -889,7 +884,6 @@ func (p *SkillPlanner) tickPlan(now time.Time, snapshot gsskill.Snapshot) {
 	}
 	p.planStep = 0
 	p.firstPointSent = false
-	p.pointResends = 0
 	if len(p.plan.Steps) == 0 {
 		p.setState(now, SkillPlannerVerifyDigest)
 		return
@@ -931,7 +925,7 @@ func (p *SkillPlanner) tickSendPoint(now time.Time, snapshot gsskill.Snapshot) {
 		return
 	}
 	packet := gsskill.BuildAddSkillPoint(int32(p.route), step.SkillID)
-	if !p.sendPacket(packet, "alloc_point") {
+	if !p.sendAllocationPoint(packet, step.SkillID, now) {
 		return
 	}
 	p.pointsBefore = snapshot.RemainingPoints
@@ -983,7 +977,6 @@ func (p *SkillPlanner) tickWaitPointState(now time.Time, snapshot gsskill.Snapsh
 		p.sawPointEvent = true
 	}
 	if p.sawLevelEvent && p.sawPointEvent {
-		p.pointResends = 0
 		if !p.firstPointSent {
 			p.setState(now, SkillPlannerWaitRouteCommit)
 			p.routeDeadline = now.Add(skillPlannerRouteTimeout)
@@ -1001,17 +994,36 @@ func (p *SkillPlanner) tickWaitPointState(now time.Time, snapshot gsskill.Snapsh
 					snapshot.RemainingPoints), true)
 			return
 		}
-		if p.pointResends >= skillPlannerMaxPointResends {
-			p.failSafe(now, "ALLOC_POINT_UNCONFIRMED",
-				fmt.Sprintf("skill=%d level=%d points=%d", step.SkillID, currentLevel,
-					snapshot.RemainingPoints), true)
-			return
-		}
-		p.pointResends++
-		p.log.Event("SKILL_ALLOC_POINT_RESEND", "step", p.planStep, "skill", step.SkillID,
-			"resend", p.pointResends, "outbound", true)
-		p.setState(now, SkillPlannerSendPoint)
+		// AddSkillPoint has no request id or expected level. The old GameServer
+		// increments the skill and consumes another point for every accepted
+		// duplicate, so silence is ambiguous and must never trigger a resend.
+		// Reconnect and rebuild from the authoritative login snapshot instead.
+		p.failSafe(now, "ALLOC_POINT_RECEIPT_AMBIGUOUS",
+			fmt.Sprintf("skill=%d level=%d points=%d", step.SkillID, currentLevel,
+				snapshot.RemainingPoints), true)
+		p.requestDangerousRecovery(now)
 	}
+}
+
+func (p *SkillPlanner) sendAllocationPoint(packet []byte, skillID int32, now time.Time) bool {
+	if p.send == nil {
+		p.failSafe(now, "ALLOC_POINT_SENDER_UNAVAILABLE",
+			fmt.Sprintf("skill=%d", skillID), true)
+		return false
+	}
+	if err := p.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return false
+		}
+		// A transport error may be reported after bytes reached the socket. Treat
+		// it exactly like a missing receipt: do not risk a second mutation.
+		p.log.Error("SKILL_ALLOC_SEND_ERROR", "operation", "alloc_point",
+			"skill", skillID, "error", err.Error(), "outbound", true)
+		p.failSafe(now, "ALLOC_POINT_SEND_AMBIGUOUS", err.Error(), true)
+		p.requestDangerousRecovery(now)
+		return false
+	}
+	return true
 }
 
 // tickWaitRouteCommit — bước duy nhất không có đường lùi (spec 03 §3.7):
@@ -1509,14 +1521,7 @@ func (p *SkillPlanner) tickFailedSafe(now time.Time) {
 		// Keep the bot still after a reset/partial allocation, then rebuild the
 		// session from authoritative state instead of parking forever.
 		if !p.recoveryRequested && now.Sub(p.stateEnteredAt) >= skillPlannerRecoveryDelay {
-			p.recoveryRequested = true
-			p.log.Event("SKILL_ALLOC_RECOVERY_RESULT", "status", "requested",
-				"code", p.failureCode, "plan_step", p.planStep,
-				"state_age_seconds", int(now.Sub(p.stateEnteredAt).Seconds()),
-				"outbound", false)
-			if p.quiesce != nil {
-				p.quiesce.SkillPlannerRequestRecovery(p.failureCode)
-			}
+			p.requestDangerousRecovery(now)
 		}
 		if now.Sub(p.lastFormationLog) > time.Minute {
 			p.lastFormationLog = now
@@ -1530,6 +1535,20 @@ func (p *SkillPlanner) tickFailedSafe(now time.Time) {
 	p.nextEvalAt = now.Add(skillPlannerSafeBackoff)
 	p.recoveryRequested = false
 	p.setState(now, SkillPlannerIDLE)
+}
+
+func (p *SkillPlanner) requestDangerousRecovery(now time.Time) {
+	if p == nil || p.recoveryRequested {
+		return
+	}
+	p.recoveryRequested = true
+	p.log.Event("SKILL_ALLOC_RECOVERY_RESULT", "status", "requested",
+		"code", p.failureCode, "plan_step", p.planStep,
+		"state_age_seconds", int(now.Sub(p.stateEnteredAt).Seconds()),
+		"outbound", false)
+	if p.quiesce != nil {
+		p.quiesce.SkillPlannerRequestRecovery(p.failureCode)
+	}
 }
 
 // abortRun bỏ cuộc chạy đang dở (đứt phiên, hỏng tracker).
@@ -1614,22 +1633,20 @@ func (p *SkillPlanner) Diagnostics(now time.Time) (state, reason string, ageSeco
 
 func (p *SkillPlanner) setState(now time.Time, state SkillPlannerState) {
 	previous := p.state
-	elapsed := int64(0)
-	if !p.stateEnteredAt.IsZero() && now.After(p.stateEnteredAt) {
-		elapsed = now.Sub(p.stateEnteredAt).Milliseconds()
-	}
+	enteredAt := p.stateEnteredAt
 	p.state = state
 	p.stateEnteredAt = now
 	if state != SkillPlannerIDLE {
 		p.clearGuard()
 	}
-	highFrequencyPointTransition := previous == SkillPlannerSendPoint && state == SkillPlannerWaitPointState ||
-		previous == SkillPlannerWaitPointState && state == SkillPlannerSendPoint
-	if previous != state && !highFrequencyPointTransition && p.log != nil {
-		p.log.Event("SKILL_ALLOC_STATE_CHANGE", "from", previous, "to", state,
-			"elapsed_ms", elapsed, "reason", p.stateReason, "dangerous", p.dangerous,
-			"failure", p.failureCode, "outbound", false)
-	}
+	logFSMTransition(p.log, "skill_planner", string(previous), string(state), p.stateReason,
+		now, enteredAt,
+		"dangerous", p.dangerous,
+		"failure", p.failureCode,
+		"plan_step", p.planStep,
+		"reset_request", p.resetRequestID,
+		"allocation_token", p.allocationToken,
+		"outbound", false)
 }
 
 func (p *SkillPlanner) guardSummary(now time.Time, reason string, fields ...any) {

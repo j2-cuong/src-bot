@@ -129,6 +129,16 @@ func (q *Queue) PublishRoster(roles []string) error {
 // Dòng `v1` cũ (9 cột, không có từ khoá ITEM) vẫn được script Lua hiểu để bản
 // script cũ và bản mới cùng chạy được trong lúc nâng cấp.
 func (q *Queue) RequestItem(role string, template Template, count int, now time.Time) (string, error) {
+	return q.requestItemWithID("", role, template, count, now)
+}
+
+// RequestItemWithID lets a trusted local relay keep one request identity
+// across an ambiguous IPC retry.
+func (q *Queue) RequestItemWithID(requestID, role string, template Template, count int, now time.Time) (string, error) {
+	return q.requestItemWithID(requestID, role, template, count, now)
+}
+
+func (q *Queue) requestItemWithID(requestID, role string, template Template, count int, now time.Time) (string, error) {
 	if err := validateRole(role); err != nil {
 		return "", err
 	}
@@ -136,9 +146,14 @@ func (q *Queue) RequestItem(role string, template Template, count int, now time.
 		return "", fmt.Errorf("số lượng phải trong khoảng 1..%d", MaxCountPerRequest)
 	}
 
+	if requestID != "" && !validRequestID(requestID) {
+		return "", fmt.Errorf("request id is invalid")
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	requestID := q.nextRequestIDLocked(role, now)
+	if requestID == "" {
+		requestID = q.nextRequestIDLocked(role, now)
+	}
 	line := fmt.Sprintf("v2\t%s\t%s\tITEM\t%d\t%d\t%d\t%d\t%d\t%d\n",
 		requestID, strings.TrimSpace(role),
 		template.Genre, template.Detail, template.Particular, template.Level,
@@ -158,6 +173,15 @@ func (q *Queue) RequestItem(role string, template Template, count int, now time.
 //
 // target phải là một trong hai mốc CashCreateKin / CashCreateTong.
 func (q *Queue) RequestCash(role string, target uint64, now time.Time) (string, error) {
+	return q.requestCashWithID("", role, target, now)
+}
+
+// RequestCashWithID is the idempotent relay form of RequestCash.
+func (q *Queue) RequestCashWithID(requestID, role string, target uint64, now time.Time) (string, error) {
+	return q.requestCashWithID(requestID, role, target, now)
+}
+
+func (q *Queue) requestCashWithID(requestID, role string, target uint64, now time.Time) (string, error) {
 	if err := validateRole(role); err != nil {
 		return "", err
 	}
@@ -165,9 +189,14 @@ func (q *Queue) RequestCash(role string, target uint64, now time.Time) (string, 
 		return "", fmt.Errorf("mốc bạc %d không nằm trong danh sách cho phép", target)
 	}
 
+	if requestID != "" && !validRequestID(requestID) {
+		return "", fmt.Errorf("request id is invalid")
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	requestID := q.nextRequestIDLocked(role, now)
+	if requestID == "" {
+		requestID = q.nextRequestIDLocked(role, now)
+	}
 	line := fmt.Sprintf("v2\t%s\t%s\tCASH\t%d\t%d\n",
 		requestID, strings.TrimSpace(role), target, now.Unix())
 	if err := q.appendLocked(line); err != nil {
@@ -210,6 +239,21 @@ func validateRole(role string) error {
 		return fmt.Errorf("tên nhân vật không hợp lệ")
 	}
 	return nil
+}
+
+func validRequestID(value string) bool {
+	if len(value) < 1 || len(value) > 128 {
+		return false
+	}
+	for index := 0; index < len(value); index++ {
+		character := value[index]
+		if character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' ||
+			character >= '0' && character <= '9' || strings.ContainsRune("._:-", rune(character)) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // Completed cho biết một yêu cầu đã được GameServer xử lý hay chưa, bằng cách
@@ -321,13 +365,29 @@ func (q *Queue) MarkOnline(role string, now time.Time) {
 // MarkOffline xoá nhịp tim của một nhân vật ngay khi phiên game kết thúc, để
 // khoảng thời gian "còn tươi nhưng thật ra đã thoát" ngắn nhất có thể.
 func (q *Queue) MarkOffline(role string, now time.Time) {
-	role = strings.TrimSpace(role)
-	if role == "" {
+	q.MarkOfflineBatch([]string{role}, now)
+}
+
+// MarkOfflineBatch collapses a mass disconnect into one heartbeat rewrite.
+func (q *Queue) MarkOfflineBatch(roles []string, now time.Time) {
+	if len(roles) == 0 {
+		return
+	}
+	valid := make([]string, 0, len(roles))
+	for _, role := range roles {
+		role = strings.TrimSpace(role)
+		if role != "" {
+			valid = append(valid, role)
+		}
+	}
+	if len(valid) == 0 {
 		return
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	delete(q.online, role)
+	for _, role := range valid {
+		delete(q.online, role)
+	}
 	q.lastHeartbeat = now
 	q.flushHeartbeatLocked(now)
 }

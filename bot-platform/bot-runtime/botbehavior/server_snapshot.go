@@ -1,7 +1,6 @@
 package botbehavior
 
 import (
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -9,6 +8,7 @@ import (
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/adminqueue"
+	"kiemthe/bot-platform/bot-runtime/gsactivity"
 	"kiemthe/bot-platform/bot-runtime/gscombat"
 	"kiemthe/bot-platform/bot-runtime/gsenhance"
 	"kiemthe/bot-platform/bot-runtime/gsequip"
@@ -324,15 +324,20 @@ type EventWindowSnapshot struct {
 type EventSnapshot struct {
 	Meta SnapshotMeta
 
-	ServerTime      time.Time
-	ServerTimeKnown bool
-	PeriodKey       string
-	PeriodKeyKnown  bool
-	Active          bool
-	Window          EventWindowSnapshot
-	WindowKnown     bool
-	TeamPurpose     TeamPurpose
-	PurposeKnown    bool
+	ServerTime         time.Time
+	ServerTimeKnown    bool
+	ServerTimeRevision uint64
+	PeriodKey          string
+	PeriodKeyKnown     bool
+	Active             bool
+	Window             EventWindowSnapshot
+	WindowKnown        bool
+	TeamPurpose        TeamPurpose
+	PurposeKnown       bool
+	ActivityKnown      bool
+	ActivityType       ActivityType
+	ActivityGate       ActivityGate
+	ActivityBinding    ActivityBinding
 }
 
 type snapshotObservation struct {
@@ -374,6 +379,16 @@ type craftingSnapshotCacheKey struct {
 	operationsReady   bool
 }
 
+type organizationStaticCacheKey struct {
+	organizer         *Organizer
+	stateRevision     uint64
+	kinRosterRevision uint64
+	tongBaseRevision  uint64
+	active            bool
+	friendsKnown      bool
+	membershipKnown   bool
+}
+
 // ServerSnapshotBuilder preserves revisions across captures without mixing
 // task runtime state into the server snapshot.
 type ServerSnapshotBuilder struct {
@@ -392,12 +407,15 @@ type ServerSnapshotBuilder struct {
 	inventoryCacheValid   bool
 	inventoryCacheSettled bool
 
-	equipmentCacheKey   equipmentSnapshotCacheKey
-	equipmentSnapshot   EquipmentSnapshot
-	equipmentCacheValid bool
-	craftingCacheKey    craftingSnapshotCacheKey
-	craftingSnapshot    CraftingSnapshot
-	craftingCacheValid  bool
+	equipmentCacheKey      equipmentSnapshotCacheKey
+	equipmentSnapshot      EquipmentSnapshot
+	equipmentCacheValid    bool
+	craftingCacheKey       craftingSnapshotCacheKey
+	craftingSnapshot       CraftingSnapshot
+	craftingCacheValid     bool
+	organizationCacheKey   organizationStaticCacheKey
+	organizationSnapshot   OrganizationSnapshot
+	organizationCacheValid bool
 }
 
 func NewServerSnapshotBuilder() *ServerSnapshotBuilder {
@@ -498,7 +516,16 @@ func (builder *ServerSnapshotBuilder) Capture(bot *Bot, now time.Time, generatio
 	snapshot.Crafting.Meta = builder.observe("crafting", snapshot.Crafting.Meta.Known,
 		generation, withoutCraftingMeta(snapshot.Crafting), now)
 
-	snapshot.Organization = buildOrganizationSnapshot(bot)
+	organizationKey := organizationStaticSnapshotKey(bot)
+	if !builder.organizationCacheValid || builder.organizationCacheKey != organizationKey {
+		builder.organizationSnapshot = buildOrganizationStaticSnapshot(bot, organizationKey.membershipKnown)
+		builder.organizationCacheKey = organizationKey
+		builder.organizationCacheValid = true
+	}
+	snapshot.Organization = builder.organizationSnapshot
+	snapshot.Organization.Team = buildTeamSnapshot(bot)
+	snapshot.Organization.Meta.Known = snapshot.Organization.Team.Meta.Known &&
+		snapshot.Organization.Kin.Meta.Known && snapshot.Organization.Tong.Meta.Known
 	snapshot.Organization.Team.Meta = builder.observe("organization.team",
 		snapshot.Organization.Team.Meta.Known, generation,
 		withoutTeamMeta(snapshot.Organization.Team), now)
@@ -521,13 +548,8 @@ func (builder *ServerSnapshotBuilder) Capture(bot *Bot, now time.Time, generatio
 		snapshot.Organization.Meta.Known, generation,
 		withoutOrganizationMeta(snapshot.Organization), now)
 
-	// Compatibility fallback until an authoritative event provider exists.
-	// Server time remains unknown, but an unknown window would permanently block
-	// every maintenance task configured to park only during an active event.
-	snapshot.Event = EventSnapshot{WindowKnown: true}
-	// The broader event group stays unknown because server time, period and
-	// purpose are still unavailable; only EventWindowState uses the fallback.
-	snapshot.Event.Meta = builder.observe("event", false, generation,
+	snapshot.Event = buildEventSnapshot(bot, now)
+	snapshot.Event.Meta = builder.observe("event", snapshot.Event.ActivityKnown, generation,
 		withoutEventMeta(snapshot.Event), now)
 	return snapshot
 }
@@ -556,18 +578,82 @@ func (builder *ServerSnapshotBuilder) observe(key string, known bool, generation
 
 func snapshotValueEqual(left, right any) bool {
 	switch previous := left.(type) {
+	case CharacterSnapshot:
+		current, ok := right.(CharacterSnapshot)
+		return ok && previous == current
 	case InventorySnapshot:
 		current, ok := right.(InventorySnapshot)
 		return ok && inventorySnapshotEqual(previous, current)
 	case EquipmentSnapshot:
 		current, ok := right.(EquipmentSnapshot)
 		return ok && equipmentSnapshotEqual(previous, current)
+	case ResourcesSnapshot:
+		current, ok := right.(ResourcesSnapshot)
+		return ok && previous == current
 	case CraftingSnapshot:
 		current, ok := right.(CraftingSnapshot)
 		return ok && craftingSnapshotEqual(previous, current)
+	case TeamSnapshot:
+		current, ok := right.(TeamSnapshot)
+		return ok && teamSnapshotEqual(previous, current)
+	case KinSnapshot:
+		current, ok := right.(KinSnapshot)
+		return ok && kinSnapshotEqual(previous, current)
+	case TongSnapshot:
+		current, ok := right.(TongSnapshot)
+		return ok && tongSnapshotEqual(previous, current)
+	case []FriendSnapshot:
+		current, ok := right.([]FriendSnapshot)
+		return ok && equalComparableSlice(previous, current)
+	case OrganizationSnapshot:
+		current, ok := right.(OrganizationSnapshot)
+		return ok && organizationSnapshotEqual(previous, current)
+	case EventSnapshot:
+		current, ok := right.(EventSnapshot)
+		return ok && previous == current
 	default:
-		return reflect.DeepEqual(left, right)
+		// Every observation currently has an explicit comparator above. Failing
+		// closed keeps a future shape from adding reflection to the per-bot tick.
+		return false
 	}
+}
+
+func teamSnapshotEqual(left, right TeamSnapshot) bool {
+	return left.Meta == right.Meta && left.TeamID == right.TeamID && left.InTeam == right.InTeam &&
+		left.LeaderID == right.LeaderID && left.Purpose == right.Purpose &&
+		left.PurposeKnown == right.PurposeKnown && equalComparableSlice(left.Members, right.Members)
+}
+
+func kinSnapshotEqual(left, right KinSnapshot) bool {
+	return left.Meta == right.Meta && left.RosterMeta == right.RosterMeta &&
+		left.HasKin == right.HasKin && left.KinID == right.KinID && left.Name == right.Name &&
+		left.MemberID == right.MemberID && left.Office == right.Office &&
+		equalComparableSlice(left.Members, right.Members)
+}
+
+func tongSnapshotEqual(left, right TongSnapshot) bool {
+	if left.Meta != right.Meta || left.RosterMeta != right.RosterMeta || left.HasTong != right.HasTong ||
+		left.TongID != right.TongID || left.Name != right.Name || left.Office != right.Office ||
+		len(left.Kins) != len(right.Kins) {
+		return false
+	}
+	for index := range left.Kins {
+		leftKin := left.Kins[index]
+		rightKin := right.Kins[index]
+		if leftKin.KinID != rightKin.KinID || leftKin.Name != rightKin.Name ||
+			leftKin.Office != rightKin.Office || leftKin.MemberCount != rightKin.MemberCount ||
+			!equalComparableSlice(leftKin.Members, rightKin.Members) {
+			return false
+		}
+	}
+	return true
+}
+
+func organizationSnapshotEqual(left, right OrganizationSnapshot) bool {
+	return left.Meta == right.Meta && teamSnapshotEqual(left.Team, right.Team) &&
+		kinSnapshotEqual(left.Kin, right.Kin) && tongSnapshotEqual(left.Tong, right.Tong) &&
+		left.Friends.Meta == right.Friends.Meta &&
+		equalComparableSlice(left.Friends.Friends, right.Friends.Friends)
 }
 
 func inventorySnapshotEqual(left, right InventorySnapshot) bool {
@@ -1186,22 +1272,39 @@ func buildCraftingSnapshot(bot *Bot, items []gsitem.Item, loginReady bool,
 	return snapshot
 }
 
-func buildOrganizationSnapshot(bot *Bot) OrganizationSnapshot {
-	snapshot := OrganizationSnapshot{}
+func organizationStaticSnapshotKey(bot *Bot) organizationStaticCacheKey {
+	if bot == nil || bot.organizer == nil {
+		return organizationStaticCacheKey{friendsKnown: true, membershipKnown: true}
+	}
+	organizer := bot.organizer
+	membershipKnown := organizer.MembershipKnown()
+	return organizationStaticCacheKey{
+		organizer:         organizer,
+		stateRevision:     organizer.stateRevision,
+		kinRosterRevision: organizer.kinRosterRevision,
+		tongBaseRevision:  organizer.tongBaseRevision,
+		active:            organizer.Active(),
+		friendsKnown:      organizer.friendsKnown,
+		membershipKnown:   membershipKnown,
+	}
+}
+
+func buildTeamSnapshot(bot *Bot) TeamSnapshot {
+	snapshot := TeamSnapshot{}
 	if bot == nil {
 		return snapshot
 	}
 	teamKnown := bot.team != nil && bot.team.SnapshotKnown()
-	snapshot.Team.Meta.Known = teamKnown
+	snapshot.Meta.Known = teamKnown
 	if bot.team != nil {
-		snapshot.Team.TeamID = bot.team.teamID
-		snapshot.Team.InTeam = bot.team.InTeam()
-		snapshot.Team.LeaderID = bot.team.leaderID
-		snapshot.Team.Purpose = bot.team.Purpose()
-		snapshot.Team.PurposeKnown = teamKnown
+		snapshot.TeamID = bot.team.teamID
+		snapshot.InTeam = bot.team.InTeam()
+		snapshot.LeaderID = bot.team.leaderID
+		snapshot.Purpose = bot.team.Purpose()
+		snapshot.PurposeKnown = teamKnown
 		memberCount := len(bot.team.members)
 		if memberCount > 0 {
-			snapshot.Team.Members = make([]TeamMemberSnapshot, memberCount)
+			snapshot.Members = make([]TeamMemberSnapshot, memberCount)
 			var stackPlayerIDs [6]uint32
 			var stackEntities [6]gsworld.Entity
 			var stackKnown [6]bool
@@ -1218,7 +1321,7 @@ func buildOrganizationSnapshot(bot *Bot) OrganizationSnapshot {
 				known = known[:memberCount]
 			}
 			for index, member := range bot.team.members {
-				snapshot.Team.Members[index] = TeamMemberSnapshot{
+				snapshot.Members[index] = TeamMemberSnapshot{
 					PlayerID: member.PlayerID, Name: member.Name, Level: member.Level,
 					Online: member.Online, MapID: member.MapID,
 				}
@@ -1230,14 +1333,20 @@ func buildOrganizationSnapshot(bot *Bot) OrganizationSnapshot {
 					if !known[index] {
 						continue
 					}
-					snapshot.Team.Members[index].Position = entity.Position
-					snapshot.Team.Members[index].PositionKnown = true
+					snapshot.Members[index].Position = entity.Position
+					snapshot.Members[index].PositionKnown = true
 				}
 			}
 		}
 	}
+	return snapshot
+}
 
-	membershipKnown := bot.organizer == nil || bot.organizer.MembershipKnown()
+func buildOrganizationStaticSnapshot(bot *Bot, membershipKnown bool) OrganizationSnapshot {
+	snapshot := OrganizationSnapshot{}
+	if bot == nil {
+		return snapshot
+	}
 	snapshot.Kin.Meta.Known = membershipKnown
 	snapshot.Tong.Meta.Known = membershipKnown
 	if bot.organizer != nil {
@@ -1311,7 +1420,7 @@ func buildOrganizationSnapshot(bot *Bot) OrganizationSnapshot {
 			return snapshot.Friends.Friends[i].Name < snapshot.Friends.Friends[j].Name
 		})
 	}
-	snapshot.Meta.Known = teamKnown && snapshot.Kin.Meta.Known && snapshot.Tong.Meta.Known
+	snapshot.Meta.Known = snapshot.Kin.Meta.Known && snapshot.Tong.Meta.Known
 	return snapshot
 }
 
@@ -1439,6 +1548,103 @@ func (snapshot ServerSnapshot) SafeZoneState() (safe, known bool) {
 
 func (snapshot ServerSnapshot) EventWindowState() (active, known bool) {
 	return snapshot.Event.Active, snapshot.Event.WindowKnown
+}
+
+func (snapshot ServerSnapshot) ActivityState() ActivityRuntimeState {
+	gate := snapshot.Event.ActivityGate
+	if gate == "" {
+		gate = ActivityGateNormal
+	}
+	return ActivityRuntimeState{
+		Known:   snapshot.Event.ActivityKnown,
+		Gate:    gate,
+		Binding: snapshot.Event.ActivityBinding,
+	}
+}
+
+func buildEventSnapshot(bot *Bot, now time.Time) EventSnapshot {
+	// With Phase 7 disabled the local gate is explicitly NORMAL. This preserves
+	// existing maintenance behavior while keeping the provider contract known.
+	event := EventSnapshot{
+		ActivityKnown: true,
+		WindowKnown:   true,
+		ActivityGate:  ActivityGateNormal,
+	}
+	if bot == nil {
+		return event
+	}
+	if bot.serverClock != nil {
+		clock := bot.serverClock.Snapshot(now)
+		event.ServerTime = clock.ServerTime
+		event.ServerTimeKnown = clock.Known
+		event.ServerTimeRevision = clock.Revision
+		if clock.Known {
+			event.PeriodKey = clock.ServerTime.Format("2006-01-02")
+			event.PeriodKeyKnown = true
+		}
+	}
+	if !bot.config.Phase7Enabled || bot.activityDirector == nil {
+		return event
+	}
+	state := bot.activityDirector.Snapshot()
+	// The role-local gate remains authoritative even while the shared calendar
+	// clock is warming up or stale. Clock uncertainty blocks candidate planning
+	// and admission; it must not pause normal work for an unselected role.
+	event.ActivityKnown = true
+	event.WindowKnown = state.TimeKnown || state.HasCandidate || state.HasBinding
+	event.ActivityType = activityTypeFromProvider(state.Activity)
+	event.ActivityGate = ActivityGate(state.Gate)
+	event.Active = state.Gate != gsactivity.GateNormal && (state.HasCandidate || state.HasBinding)
+	if state.HasCandidate {
+		event.Window = EventWindowSnapshot{
+			ID: state.Candidate.OccurrenceID, Active: event.Active,
+			StartsAt: state.Candidate.ReserveAt, EndsAt: state.Candidate.EndAt,
+			TeamPurpose: activityTeamPurpose(event.ActivityType),
+		}
+	}
+	if state.HasBinding {
+		event.ActivityBinding = ActivityBinding{
+			Type: activityTypeFromProvider(state.Binding.Activity), RunID: state.Binding.RunID,
+			Epoch: state.Binding.Epoch, ParticipationRevision: state.BindingRevision,
+		}
+		event.PurposeKnown = true
+		event.TeamPurpose = activityTeamPurpose(event.ActivityType)
+	}
+	if event.ActivityType != ActivityNone {
+		event.PurposeKnown = true
+		event.TeamPurpose = activityTeamPurpose(event.ActivityType)
+	}
+	return event
+}
+
+func activityTypeFromProvider(activity gsactivity.ActivityID) ActivityType {
+	switch activity {
+	case gsactivity.ActivityWorldBoss, gsactivity.ActivityWorldBoss55,
+		gsactivity.ActivityWorldBoss75, gsactivity.ActivityWorldBoss95:
+		return ActivityWorldBoss
+	case gsactivity.ActivityTongKim:
+		return ActivityTongKim
+	case gsactivity.ActivityQin:
+		return ActivityQin
+	case gsactivity.ActivityBachHoDuong:
+		return ActivityBHD
+	case gsactivity.ActivityTerritory:
+		return ActivityTerritory
+	case gsactivity.ActivitySiege:
+		return ActivitySiege
+	default:
+		return ActivityNone
+	}
+}
+
+func activityTeamPurpose(activity ActivityType) TeamPurpose {
+	if activity == ActivityWorldBoss {
+		return TeamPurposeBoss
+	}
+	if activity != ActivityNone {
+		return TeamPurposeEvent
+	}
+	return TeamPurposeNone
 }
 
 func computeEnhancementMatrixSnapshot() []EnhancementMatrixRowSnapshot {
@@ -1582,5 +1788,8 @@ func withoutOrganizationMeta(value OrganizationSnapshot) OrganizationSnapshot {
 
 func withoutEventMeta(value EventSnapshot) EventSnapshot {
 	value.Meta = SnapshotMeta{}
+	// Projected server time advances every bot tick; authoritative clock
+	// revision and the derived period key carry the meaningful changes.
+	value.ServerTime = time.Time{}
 	return value
 }

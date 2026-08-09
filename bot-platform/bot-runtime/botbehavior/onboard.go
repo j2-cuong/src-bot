@@ -270,8 +270,10 @@ type Onboarder struct {
 
 	state      onboardState
 	stateSince time.Time
-	// stateDeadline is reset only on real phase progress, never on throttled sends.
+	// stateDeadline advances only while the FSM can actually attempt work.
+	// Time spent waiting behind the outbound circuit breaker is paused below.
 	stateDeadline time.Time
+	throttleAt    time.Time
 	// lastAction là lúc gửi gói gần nhất, dùng để giãn nhịp cho giống người thật.
 	lastAction time.Time
 	// pendingUI retains a one-shot reply only for the FSM state that observed it.
@@ -427,6 +429,7 @@ func (o *Onboarder) Tick(now time.Time) bool {
 	if o == nil || !o.state.active() {
 		return false
 	}
+	o.resumeThrottleClock(now)
 	if o.stateSince.IsZero() {
 		o.resetStateClock(now)
 	}
@@ -560,6 +563,7 @@ func (o *Onboarder) tickExtBags(character gschar.State, now time.Time) {
 	}
 	if err := o.send.Send(gsitem.BuildAttachExtBag(item.Room, item.X, item.Y, slot)); err != nil {
 		if SendThrottled(err) {
+			o.pauseThrottleClock(now)
 			return
 		}
 		o.fail(now, "extbag_send_failed", "error", err.Error())
@@ -763,6 +767,7 @@ func (o *Onboarder) startHorse(now time.Time) {
 	}
 	if err := o.send.Send(gsitem.BuildUseItem(reins.Room, reins.X, reins.Y)); err != nil {
 		if SendThrottled(err) {
+			o.pauseThrottleClock(now)
 			return
 		}
 		o.abandonHorse(now, false, "reins_use_failed", "error", err.Error())
@@ -980,6 +985,7 @@ func (o *Onboarder) tickEquip(now time.Time) {
 	packet := gsitem.BuildEquip(current.Room, current.X, current.Y, slot)
 	if err := o.send.Send(packet); err != nil {
 		if SendThrottled(err) {
+			o.pauseThrottleClock(now)
 			return
 		}
 		o.fail(now, "equip_send_failed", "error", err.Error())
@@ -1236,6 +1242,7 @@ func (o *Onboarder) sendUI(now time.Time, op *pendingUIOperation) error {
 	if !SendThrottled(err) {
 		return err
 	}
+	o.pauseThrottleClock(now)
 
 	pending := *op
 	pending.packet = append([]byte(nil), op.packet...)
@@ -1277,6 +1284,7 @@ func (o *Onboarder) retryPendingUI(now time.Time) {
 
 	err := o.send.Send(op.packet)
 	if SendThrottled(err) {
+		o.pauseThrottleClock(now)
 		return
 	}
 	o.pendingUI = pendingUIOperation{}
@@ -1389,6 +1397,7 @@ func (o *Onboarder) openBag(now time.Time, next onboardState) {
 	}
 	if err := o.send.Send(gsitem.BuildUseItem(bag.Room, bag.X, bag.Y)); err != nil {
 		if SendThrottled(err) {
+			o.pauseThrottleClock(now)
 			return
 		}
 		o.fail(now, "use_item_failed", "error", err.Error())
@@ -1408,6 +1417,7 @@ func (o *Onboarder) sendAddSkillPoint(now time.Time, points int32, source string
 	packet := gsskill.BuildAddSkillPoint(int32(o.route.ID), o.route.FirstSkillID)
 	if err := o.send.Send(packet); err != nil {
 		if SendThrottled(err) {
+			o.pauseThrottleClock(now)
 			firstDeferred := o.routeRetryAt.IsZero()
 			o.routeRetryAt = now.Add(o.config.OnboardRetryDelay)
 			if firstDeferred {
@@ -1485,10 +1495,52 @@ func (o *Onboarder) advance(now time.Time, next onboardState) {
 	if o.state == next {
 		return
 	}
+	previous := o.state
+	enteredAt := o.stateSince
 	o.pendingUI = pendingUIOperation{}
-	o.log.Debug("ONBOARD_STATE", "from", o.state.name(), "to", next.name())
+	o.throttleAt = time.Time{}
 	o.state = next
 	o.resetStateClock(now)
+	logFSMTransition(o.log, "onboard", previous.name(), next.name(), "advance",
+		now, enteredAt,
+		"deadline", formatTaskTime(o.stateDeadline),
+		"equip_index", o.equipIndex,
+		"equip_total", len(o.equipQueue),
+		"bag_retries", o.bagRetries,
+		"route_tries", o.routeTries)
+}
+
+func (o *Onboarder) pauseThrottleClock(now time.Time) {
+	if o == nil || !o.throttleAt.IsZero() {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	o.throttleAt = now
+}
+
+func (o *Onboarder) resumeThrottleClock(now time.Time) {
+	if o == nil || o.throttleAt.IsZero() {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	paused := now.Sub(o.throttleAt)
+	o.throttleAt = time.Time{}
+	if paused <= 0 {
+		return
+	}
+	if !o.stateSince.IsZero() {
+		o.stateSince = o.stateSince.Add(paused)
+	}
+	if !o.stateDeadline.IsZero() {
+		o.stateDeadline = o.stateDeadline.Add(paused)
+	}
+	if o.pendingUI.active() && !o.pendingUI.deadline.IsZero() {
+		o.pendingUI.deadline = o.pendingUI.deadline.Add(paused)
+	}
 }
 
 func (o *Onboarder) resetStateClock(now time.Time) {

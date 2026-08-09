@@ -101,11 +101,7 @@ func (t *Traveler) TakeSendError() error {
 func (t *Traveler) Reset(now time.Time, reason string) {
 	t.lastSendError = nil
 	t.clearPendingDestinationSelect()
-	if t.phase != travelIdle || t.targetMapID != 0 {
-		t.log.Debug("ORG_TRAVEL_RESET", "from", t.phase.name(), "reason", reason)
-	}
-	t.phase = travelIdle
-	t.phaseSince = now
+	t.setPhase(now, travelIdle, reason)
 	t.targetMapID = 0
 	t.waitMode = ""
 	t.talismanMissingSince = time.Time{}
@@ -475,7 +471,13 @@ func (t *Traveler) setPhase(now time.Time, phase travelPhase, reason string) {
 		t.phaseSince = now
 		return
 	}
-	t.log.Debug("ORG_TRAVEL_PHASE", "from", t.phase.name(), "to", phase.name(), "reason", reason)
+	previous := t.phase
+	enteredAt := t.phaseSince
 	t.phase = phase
 	t.phaseSince = now
+	logFSMTransition(t.log, "organization_travel", previous.name(), phase.name(), reason,
+		now, enteredAt,
+		"target_map", t.targetMapID,
+		"driver_id", t.driverID,
+		"attempts", t.attempts)
 }

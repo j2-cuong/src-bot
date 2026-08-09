@@ -47,6 +47,21 @@ const (
 	shopTriggerReady
 )
 
+func (state shopTriggerState) name() string {
+	switch state {
+	case shopTriggerWaitDialog:
+		return "wait_dialog"
+	case shopTriggerAnswerReady:
+		return "answer_ready"
+	case shopTriggerWaitSale:
+		return "wait_sale"
+	case shopTriggerReady:
+		return "ready"
+	default:
+		return "idle"
+	}
+}
+
 type shopTriggerPacket uint8
 
 const (
@@ -110,7 +125,7 @@ func (t *NPCShopTrigger) NextPacket(shopID int, now time.Time) ([]byte, bool, er
 		if now.Sub(t.stateSince) < 10*time.Second {
 			return nil, false, nil
 		}
-		t.state = shopTriggerIdle
+		t.setState(now, shopTriggerIdle, "receipt_timeout")
 		t.vendorID = 0
 		t.answerPacket = nil
 	}
@@ -156,11 +171,9 @@ func (t *NPCShopTrigger) MarkPacketSent(now time.Time) {
 	}
 	switch t.nextPacket {
 	case shopPacketOpen:
-		t.state = shopTriggerWaitDialog
-		t.stateSince = now
+		t.setState(now, shopTriggerWaitDialog, "open_sent")
 	case shopPacketAnswer:
-		t.state = shopTriggerWaitSale
-		t.stateSince = now
+		t.setState(now, shopTriggerWaitSale, "answer_sent")
 		t.answerPacket = nil
 	}
 	t.nextPacket = shopPacketNone
@@ -176,8 +189,7 @@ func (t *NPCShopTrigger) HandleDialog(script gsitem.UIScript, now time.Time) boo
 		return false
 	}
 	t.answerPacket = gsitem.BuildSelectUI(int32(index), 0, 0, 0)
-	t.state = shopTriggerAnswerReady
-	t.stateSince = now
+	t.setState(now, shopTriggerAnswerReady, "dialog_matched")
 	return true
 }
 
@@ -188,10 +200,17 @@ func (t *NPCShopTrigger) HandleSaleBox(sale gsshop.SaleBox, now time.Time) bool 
 	if sale.Scale != 100 || sale.CurrencyType != 1 {
 		t.terminalErr = fmt.Errorf("material shop %d has scale=%d currency=%d, want 100/1",
 			t.shopID, sale.Scale, sale.CurrencyType)
+		if t.log != nil {
+			t.log.Error("CRAFT_SHOP_RECEIPT_REJECTED",
+				"shop", t.shopID,
+				"vendor_id", t.vendorID,
+				"scale", sale.Scale,
+				"currency", sale.CurrencyType,
+				"error", t.terminalErr)
+		}
 		return true
 	}
-	t.state = shopTriggerReady
-	t.stateSince = now
+	t.setState(now, shopTriggerReady, "sale_box_confirmed")
 	if t.log != nil {
 		t.log.Event("CRAFT_SHOP_READY", "shop", t.shopID, "vendor_id", t.vendorID)
 	}
@@ -202,13 +221,28 @@ func (t *NPCShopTrigger) Reset() {
 	if t == nil {
 		return
 	}
+	t.setState(time.Now(), shopTriggerIdle, "reset")
 	t.shopID = 0
-	t.state = shopTriggerIdle
 	t.stateSince = time.Time{}
 	t.vendorID = 0
 	t.answerPacket = nil
 	t.nextPacket = shopPacketNone
 	t.terminalErr = nil
+}
+
+func (t *NPCShopTrigger) setState(now time.Time, state shopTriggerState, reason string) {
+	if t == nil || t.state == state {
+		return
+	}
+	previous := t.state
+	enteredAt := t.stateSince
+	t.state = state
+	t.stateSince = now
+	logFSMTransition(t.log, "craft_shop", previous.name(), state.name(), reason,
+		now, enteredAt,
+		"shop", t.shopID,
+		"vendor_id", t.vendorID,
+		"terminal_error", t.terminalErr)
 }
 
 func nearestShopSpot(spots []mapdata.Point, from gsworld.Position) (mapdata.Point, bool) {

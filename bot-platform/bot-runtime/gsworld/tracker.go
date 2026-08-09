@@ -7,7 +7,6 @@
 package gsworld
 
 import (
-	"container/heap"
 	"sort"
 	"sync"
 	"time"
@@ -18,17 +17,19 @@ import (
 
 // Id các protocol mà tracker quan tâm.
 const (
-	ProtocolSyncWorld        uint8 = 73  // s2c_syncworld: map hiện tại
-	ProtocolSyncNpc          uint8 = 78  // s2c_syncnpc: vị trí đầy đủ của một NPC
-	ProtocolSyncNpcMin       uint8 = 79  // s2c_syncnpcmin: đồng bộ vị trí định kỳ
-	ProtocolSyncNpcMin2      uint8 = 80  // s2c_syncnpcmin2: bản đầy đủ hơn, cùng phần đầu
-	ProtocolSyncCurPlayer    uint8 = 68  // s2c_synccurplayer: cho biết npc id của chính bot
-	ProtocolNpcRemove        uint8 = 82  // s2c_npcremove: đối tượng rời khỏi tầm nhìn
-	ProtocolNpcDeath         uint8 = 90  // s2c_npcdeath: đối tượng chết
-	ProtocolPlayerRevive     uint8 = 137 // s2c_playerrevive: người chơi bắt đầu hồi sinh
-	ProtocolNpcPos           uint8 = 193 // s2c_npcpos: dịch chuyển tại chỗ, không đi bộ
-	npcSyncFixedPrefixSize         = 54
-	MaximumNearbyEntityLimit       = 64
+	ProtocolSyncWorld            uint8 = 73  // s2c_syncworld: map hiện tại
+	ProtocolSyncNpc              uint8 = 78  // s2c_syncnpc: vị trí đầy đủ của một NPC
+	ProtocolSyncNpcMin           uint8 = 79  // s2c_syncnpcmin: đồng bộ vị trí định kỳ
+	ProtocolSyncNpcMin2          uint8 = 80  // s2c_syncnpcmin2: bản đầy đủ hơn, cùng phần đầu
+	ProtocolSyncCurPlayer        uint8 = 68  // s2c_synccurplayer: cho biết npc id của chính bot
+	ProtocolNpcRemove            uint8 = 82  // s2c_npcremove: đối tượng rời khỏi tầm nhìn
+	ProtocolNpcDeath             uint8 = 90  // s2c_npcdeath: đối tượng chết
+	ProtocolPlayerRevive         uint8 = 137 // s2c_playerrevive: người chơi bắt đầu hồi sinh
+	ProtocolNpcPos               uint8 = 193 // s2c_npcpos: dịch chuyển tại chỗ, không đi bộ
+	npcSyncFixedPrefixSize             = 54
+	MaximumNearbyEntityLimit           = 64
+	maximumInvisiblePlayerCache        = 128
+	invisiblePlayerCacheLowWater       = 96
 )
 
 // Position là một vị trí trong hệ toạ độ MPS.
@@ -41,7 +42,12 @@ type Position struct {
 type Entity struct {
 	ID       uint32
 	PlayerID uint32
-	Position Position
+	// Visible means the position is current enough for player/team tracking.
+	// RegionVisible is stricter: only entities present in the local GS region
+	// may participate in NPC lookup, nearby scans, or combat targeting.
+	Visible       bool
+	RegionVisible bool
+	Position      Position
 	// TemplateID là wTemplateId trong KNPC_SYNC — id BẢN MẪU của NPC, tra được
 	// trong $GS\setting\map\map_info\<map>\info.txt. Đây là cách duy nhất nhận ra
 	// một NPC cụ thể (Xa Phu 2597, Đặc sứ 2606) mà không hard-code dwID, vì dwID
@@ -114,27 +120,49 @@ type NearbyEntityQuery struct {
 }
 
 type nearbyEntity struct {
-	entity          Entity
+	id              uint32
 	distanceSquared uint64
 }
 
 type nearbyEntityMaxHeap []nearbyEntity
 
 func (h nearbyEntityMaxHeap) Len() int { return len(h) }
-func (h nearbyEntityMaxHeap) Less(left, right int) bool {
-	if h[left].distanceSquared != h[right].distanceSquared {
-		return h[left].distanceSquared > h[right].distanceSquared
+func nearbyEntityWorse(left, right nearbyEntity) bool {
+	if left.distanceSquared != right.distanceSquared {
+		return left.distanceSquared > right.distanceSquared
 	}
-	return h[left].entity.ID > h[right].entity.ID
+	return left.id > right.id
 }
-func (h nearbyEntityMaxHeap) Swap(left, right int) { h[left], h[right] = h[right], h[left] }
-func (h *nearbyEntityMaxHeap) Push(value any)      { *h = append(*h, value.(nearbyEntity)) }
-func (h *nearbyEntityMaxHeap) Pop() any {
-	old := *h
-	last := len(old) - 1
-	value := old[last]
-	*h = old[:last]
-	return value
+
+func (h *nearbyEntityMaxHeap) Push(value nearbyEntity) {
+	*h = append(*h, value)
+	for child := len(*h) - 1; child > 0; {
+		parent := (child - 1) / 2
+		if !nearbyEntityWorse((*h)[child], (*h)[parent]) {
+			break
+		}
+		(*h)[parent], (*h)[child] = (*h)[child], (*h)[parent]
+		child = parent
+	}
+}
+
+func (h *nearbyEntityMaxHeap) FixRoot() {
+	for parent := 0; ; {
+		left := parent*2 + 1
+		if left >= len(*h) {
+			return
+		}
+		worst := left
+		right := left + 1
+		if right < len(*h) && nearbyEntityWorse((*h)[right], (*h)[left]) {
+			worst = right
+		}
+		if !nearbyEntityWorse((*h)[worst], (*h)[parent]) {
+			return
+		}
+		(*h)[parent], (*h)[worst] = (*h)[worst], (*h)[parent]
+		parent = worst
+	}
 }
 
 // Moving cho biết đối tượng có đang di chuyển hay không.
@@ -161,6 +189,10 @@ type World struct {
 	// quyết định cả tính năng bám theo đội trưởng — xem removeEntity.
 	players map[uint32]uint32
 	owners  map[uint32]uint32
+	// Out-of-region player identities prevent team mini-sync from causing
+	// repeated full-sync requests. Bound them because long-lived bots may
+	// otherwise retain every player seen on a busy map.
+	outOfRegionPlayers int
 	// mapChanges đếm số lần bot thực sự đổi map. Phần bám theo đội trưởng dùng
 	// nó để biết cú dịch chuyển bằng Càn Khôn Phù đã tới nơi.
 	mapChanges uint64
@@ -173,6 +205,7 @@ type World struct {
 	// Combat generation changes when map or self lifecycle invalidates combat.
 	revision         uint64
 	combatGeneration uint64
+	nearbyScratch    [MaximumNearbyEntityLimit]nearbyEntity
 }
 
 // SnapshotHeader returns map metadata and the self entity under one read lock.
@@ -251,7 +284,7 @@ func (w *World) ApplyAt(packet gsprotocol.Packet, observedAt time.Time) bool {
 		if len(packet.Payload) < 5 {
 			return false
 		}
-		return w.removeEntity(gsprotocol.U32(packet.Payload, 1))
+		return w.removeEntity(gsprotocol.U32(packet.Payload, 1), observedAt)
 	}
 	return false
 }
@@ -280,6 +313,7 @@ func (w *World) applyMoveSync(protocol uint8, payload []byte, observedAt time.Ti
 	entity := w.entities[move.NpcID]
 	entity.ID = move.NpcID
 	entity.PlayerID = w.owners[move.NpcID]
+	w.markEntityRegionVisibleLocked(move.NpcID, &entity)
 	if entity.PositionRevision != 0 {
 		entity.DeltaX = clampMoveDelta(move.MpsX - entity.Position.X)
 		entity.DeltaY = clampMoveDelta(move.MpsY - entity.Position.Y)
@@ -375,6 +409,7 @@ func (w *World) applyWorldSync(payload []byte) bool {
 	clear(w.fullSynced)
 	clear(w.players)
 	clear(w.owners)
+	w.outOfRegionPlayers = 0
 	w.hasSelf = false
 	w.mapChanges++
 	w.combatGeneration++
@@ -413,6 +448,7 @@ func (w *World) applyNpcSync(payload []byte, observedAt time.Time) bool {
 	entity := w.entities[id]
 	previousKind := entity.Kind
 	previousPlayerID := entity.PlayerID
+	w.markEntityRegionVisibleLocked(id, &entity)
 	if previous, bound := w.owners[id]; bound && previous != playerID {
 		if w.players[previous] == id {
 			delete(w.players, previous)
@@ -567,6 +603,7 @@ func (w *World) applyNpcNormal(payload []byte, observedAt time.Time) {
 	revision := w.nextRevisionLocked()
 	entity := w.entities[id]
 	w.applyMiniPrefixLocked(&entity, id, first, second, payload, revision, observedAt, ProtocolSyncNpcMin2)
+	w.markEntityRegionVisibleLocked(id, &entity)
 	entity.LifePermille = uint16(gsprotocol.Bits(combat, 12, 10))
 	entity.ManaPermille = uint16(gsprotocol.Bits(combat, 22, 10))
 	entity.HasVitals = maxLife > 0 && entity.LifePermille <= 1000 && entity.ManaPermille <= 1000
@@ -600,6 +637,7 @@ func (w *World) applyNpcNormal(payload []byte, observedAt time.Time) {
 func (w *World) applyMiniPrefixLocked(entity *Entity, id uint32, first, second uint32, payload []byte, revision uint64, observedAt time.Time, protocol uint8) {
 	entity.ID = id
 	entity.PlayerID = w.owners[id]
+	w.markEntityTrackableLocked(entity)
 	entity.CurrentCamp = uint8(gsprotocol.Bits(first, 0, 4))
 	entity.HasCurrentCamp = true
 	entity.Position = Position{
@@ -655,6 +693,7 @@ func (w *World) applyNpcDeath(payload []byte, observedAt time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	entity := w.entities[id]
+	w.markEntityRegionVisibleLocked(id, &entity)
 	wasReviving := entity.Reviving
 	lifecycleChanged := !entity.DeathEpochActive || wasReviving
 	if id == w.selfID && lifecycleChanged {
@@ -699,6 +738,7 @@ func (w *World) applyPlayerRevive(payload []byte, observedAt time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	entity := w.entities[id]
+	w.markEntityRegionVisibleLocked(id, &entity)
 	wasReviving := entity.Reviving
 	lifecycleChanged := !wasReviving
 	if id == w.selfID && lifecycleChanged {
@@ -763,6 +803,7 @@ func (w *World) applyNpcPos(payload []byte, observedAt time.Time) {
 	entity := w.entities[id]
 	entity.ID = id
 	entity.PlayerID = w.owners[id]
+	w.markEntityRegionVisibleLocked(id, &entity)
 	entity.Position = position
 	// Bị dời chỗ thì vector di chuyển cũ hết nghĩa; giữ lại là nơi gọi tưởng
 	// nhân vật vẫn đang chạy về đích cũ.
@@ -791,22 +832,46 @@ func (w *World) applyNpcPos(payload []byte, observedAt time.Time) {
 //	danh, bot không nhận ra đội trưởng nữa và đứng im vĩnh viễn — trong khi
 //	toạ độ vẫn đang chảy về đều đặn.
 //
-// Liên kết chỉ hết hạn khi đổi map (applyWorldSync) hoặc khi chính npc id đó
-// được gói 78 gán cho một người khác.
-func (w *World) removeEntity(id uint32) bool {
+// Liên kết ưu tiên sống tới khi đổi map hoặc npc id được gán cho người khác.
+// Một cache LRU thô có trần chỉ loại identity ngoài region cũ nhất khi bản đồ
+// quá đông; thành viên đội đang gửi mini-sync liên tục luôn là nhóm mới nhất.
+func (w *World) removeEntity(id uint32, observedAt time.Time) bool {
 	if id == 0 {
 		return false
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	changed := false
-	if id != w.selfID {
-		if _, exists := w.entities[id]; exists {
-			delete(w.entities, id)
-			changed = true
-		}
+	if id == w.selfID {
+		return true
 	}
-	if _, exists := w.fullSynced[id]; exists {
+	entity, exists := w.entities[id]
+	_, playerIdentity := w.owners[id]
+	playerIdentity = playerIdentity || entity.Kind == 1 || entity.PlayerID != 0
+	changed := false
+	if exists && playerIdentity {
+		if entity.RegionVisible || entity.Visible {
+			revision := w.nextRevisionLocked()
+			if entity.RegionVisible {
+				w.outOfRegionPlayers++
+			}
+			entity.Visible = false
+			entity.RegionVisible = false
+			entity.DeltaX, entity.DeltaY = 0, 0
+			entity.Revision = revision
+			entity.ObservedAt = observedAt
+			w.entities[id] = entity
+			w.pruneOutOfRegionPlayersLocked()
+		}
+		// Keep both identity maps and full-sync knowledge. Old GS continues to
+		// send team mini-sync outside the visual region; deleting these fields
+		// would make every mini-sync trigger another expensive c2s_requestnpc.
+		return true
+	}
+	if exists {
+		delete(w.entities, id)
+		changed = true
+	}
+	if _, full := w.fullSynced[id]; full {
 		delete(w.fullSynced, id)
 		changed = true
 	}
@@ -814,6 +879,66 @@ func (w *World) removeEntity(id uint32) bool {
 		w.nextRevisionLocked()
 	}
 	return true
+}
+
+type outOfRegionPlayerCandidate struct {
+	id         uint32
+	observedAt time.Time
+}
+
+func (w *World) markEntityTrackableLocked(entity *Entity) {
+	if entity != nil {
+		entity.Visible = true
+	}
+}
+
+func (w *World) markEntityRegionVisibleLocked(id uint32, entity *Entity) {
+	if w == nil || entity == nil {
+		return
+	}
+	if !entity.RegionVisible && w.isPlayerIdentityLocked(id, *entity) && w.outOfRegionPlayers > 0 {
+		w.outOfRegionPlayers--
+	}
+	entity.Visible = true
+	entity.RegionVisible = true
+}
+
+func (w *World) isPlayerIdentityLocked(id uint32, entity Entity) bool {
+	return entity.Kind == 1 || entity.PlayerID != 0 || w.owners[id] != 0
+}
+
+func (w *World) pruneOutOfRegionPlayersLocked() {
+	if w == nil || w.outOfRegionPlayers <= maximumInvisiblePlayerCache {
+		return
+	}
+	candidates := make([]outOfRegionPlayerCandidate, 0, w.outOfRegionPlayers)
+	for id, entity := range w.entities {
+		if entity.RegionVisible || !w.isPlayerIdentityLocked(id, entity) {
+			continue
+		}
+		candidates = append(candidates, outOfRegionPlayerCandidate{id: id, observedAt: entity.ObservedAt})
+	}
+	w.outOfRegionPlayers = len(candidates)
+	if len(candidates) <= maximumInvisiblePlayerCache {
+		return
+	}
+	sort.Slice(candidates, func(left, right int) bool {
+		if candidates[left].observedAt.Equal(candidates[right].observedAt) {
+			return candidates[left].id < candidates[right].id
+		}
+		return candidates[left].observedAt.Before(candidates[right].observedAt)
+	})
+	removeCount := len(candidates) - invisiblePlayerCacheLowWater
+	for _, candidate := range candidates[:removeCount] {
+		playerID := w.owners[candidate.id]
+		if playerID != 0 && w.players[playerID] == candidate.id {
+			delete(w.players, playerID)
+		}
+		delete(w.owners, candidate.id)
+		delete(w.fullSynced, candidate.id)
+		delete(w.entities, candidate.id)
+	}
+	w.outOfRegionPlayers -= removeCount
 }
 
 // Self trả về trạng thái của chính bot. Kết quả thứ hai là false khi chưa nhận
@@ -866,7 +991,7 @@ func (w *World) Entity(id uint32) (Entity, bool) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	entity, ok := w.entities[id]
-	return entity, ok
+	return entity, ok && entity.RegionVisible
 }
 
 // HasFullNpc reports whether protocol 78 supplied the identity fields for an
@@ -888,7 +1013,7 @@ func (w *World) EntityByPlayerID(playerID uint32) (Entity, bool) {
 		return Entity{}, false
 	}
 	entity, ok := w.entities[npcID]
-	return entity, ok
+	return entity, ok && entity.Visible
 }
 
 // EntitiesByPlayerIDs resolves several team members while holding one read
@@ -913,7 +1038,10 @@ func (w *World) EntitiesByPlayerIDs(playerIDs []uint32, out []Entity, known []bo
 		if !playerKnown {
 			continue
 		}
-		out[index], known[index] = w.entities[npcID]
+		entity, visible := w.entities[npcID]
+		if visible && entity.Visible {
+			out[index], known[index] = entity, true
+		}
 	}
 }
 
@@ -991,7 +1119,7 @@ func (w *World) NearestByTemplate(templateID uint16, from Position) (Entity, boo
 	var bestDistance float64
 	found := false
 	for _, entity := range w.entities {
-		if entity.TemplateID != templateID || entity.ID == w.selfID {
+		if !entity.RegionVisible || entity.TemplateID != templateID || entity.ID == w.selfID {
 			continue
 		}
 		deltaX := float64(entity.Position.X - from.X)
@@ -1008,7 +1136,13 @@ func (w *World) NearestByTemplate(templateID uint16, from Position) (Entity, boo
 func (w *World) EntityCount() int {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	return len(w.entities)
+	count := 0
+	for _, entity := range w.entities {
+		if entity.RegionVisible {
+			count++
+		}
+	}
+	return count
 }
 
 // NearbyEntities returns at most 64 nearest matching entities. It scans the
@@ -1026,12 +1160,10 @@ func (w *World) NearbyEntities(query NearbyEntityQuery) []Entity {
 		limit = MaximumNearbyEntityLimit
 	}
 	radiusSquared := uint64(query.Radius) * uint64(query.Radius)
-	bounded := make(nearbyEntityMaxHeap, 0, limit)
-	heap.Init(&bounded)
-
-	w.mu.RLock()
+	w.mu.Lock()
+	bounded := nearbyEntityMaxHeap(w.nearbyScratch[:0:limit])
 	for id, entity := range w.entities {
-		if id == 0 {
+		if id == 0 || !entity.RegionVisible {
 			continue
 		}
 		if nearbyExcluded(query.ExcludeIDs, id) {
@@ -1052,53 +1184,53 @@ func (w *World) NearbyEntities(query NearbyEntityQuery) []Entity {
 		if distanceSquared > radiusSquared {
 			continue
 		}
-		entry := nearbyEntity{entity: entity, distanceSquared: distanceSquared}
+		entry := nearbyEntity{id: id, distanceSquared: distanceSquared}
 		if bounded.Len() < limit {
-			heap.Push(&bounded, entry)
+			bounded.Push(entry)
 			continue
 		}
 		if nearbyEntityCloser(entry, bounded[0]) {
 			bounded[0] = entry
-			heap.Fix(&bounded, 0)
+			bounded.FixRoot()
 		}
 	}
-	w.mu.RUnlock()
-
-	sort.Slice(bounded, func(left, right int) bool {
-		return nearbyEntityCloser(bounded[left], bounded[right])
-	})
+	sortNearbyEntities(bounded)
 	entities := make([]Entity, len(bounded))
 	for index := range bounded {
-		entities[index] = bounded[index].entity
+		entities[index] = w.entities[bounded[index].id]
 	}
+	w.mu.Unlock()
 	return entities
 }
 
 // NearbyEntitiesByKindPair returns the nearest bounded set for two kinds in a
 // single world scan. Combat normally asks for NPCs and players separately;
 // sharing the read lock and traversal halves the hot-path work in a crowded
-// map while preserving the per-kind candidate cap.
+// map while preserving one total candidate cap across both kinds.
 func (w *World) NearbyEntitiesByKindPair(query NearbyEntityQuery, firstKind, secondKind uint8) ([]Entity, []Entity) {
-	if w == nil || query.Limit <= 0 {
-		return nil, nil
+	entities := w.NearbyEntitiesByKindPairInto(query, firstKind, secondKind, nil)
+	firstCount := 0
+	for firstCount < len(entities) && entities[firstCount].Kind == firstKind {
+		firstCount++
 	}
-	if firstKind == secondKind {
-		query.MatchKind = true
-		query.Kind = firstKind
-		return w.NearbyEntities(query), nil
+	return entities[:firstCount:firstCount], entities[firstCount:]
+}
+
+// NearbyEntitiesByKindPairInto is the allocation-reuse form used by combat.
+// The returned slice is grouped by firstKind then secondKind and aliases reuse.
+func (w *World) NearbyEntitiesByKindPairInto(query NearbyEntityQuery, firstKind, secondKind uint8, reuse []Entity) []Entity {
+	if w == nil || query.Limit <= 0 {
+		return reuse[:0]
 	}
 	limit := query.Limit
 	if limit > MaximumNearbyEntityLimit {
 		limit = MaximumNearbyEntityLimit
 	}
 	radiusSquared := uint64(query.Radius) * uint64(query.Radius)
-	first := make(nearbyEntityMaxHeap, 0, limit)
-	second := make(nearbyEntityMaxHeap, 0, limit)
-	heap.Init(&first)
-	heap.Init(&second)
-	w.mu.RLock()
+	w.mu.Lock()
+	bounded := nearbyEntityMaxHeap(w.nearbyScratch[:0:limit])
 	for id, entity := range w.entities {
-		if id == 0 || nearbyExcluded(query.ExcludeIDs, id) ||
+		if id == 0 || !entity.RegionVisible || nearbyExcluded(query.ExcludeIDs, id) ||
 			query.Generation != 0 && entity.Generation != query.Generation {
 			continue
 		}
@@ -1114,31 +1246,40 @@ func (w *World) NearbyEntitiesByKindPair(query NearbyEntityQuery, firstKind, sec
 		if distanceSquared > radiusSquared {
 			continue
 		}
-		entry := nearbyEntity{entity: entity, distanceSquared: distanceSquared}
-		target := &first
-		if entity.Kind == secondKind {
-			target = &second
-		}
-		if target.Len() < limit {
-			heap.Push(target, entry)
-		} else if nearbyEntityCloser(entry, (*target)[0]) {
-			(*target)[0] = entry
-			heap.Fix(target, 0)
+		entry := nearbyEntity{id: id, distanceSquared: distanceSquared}
+		if bounded.Len() < limit {
+			bounded.Push(entry)
+		} else if nearbyEntityCloser(entry, bounded[0]) {
+			bounded[0] = entry
+			bounded.FixRoot()
 		}
 	}
-	w.mu.RUnlock()
-	return nearbyEntitiesFromHeap(first), nearbyEntitiesFromHeap(second)
-}
-
-func nearbyEntitiesFromHeap(bounded nearbyEntityMaxHeap) []Entity {
-	sort.Slice(bounded, func(left, right int) bool {
-		return nearbyEntityCloser(bounded[left], bounded[right])
-	})
-	entities := make([]Entity, len(bounded))
+	sortNearbyEntities(bounded)
+	firstCount := 0
 	for index := range bounded {
-		entities[index] = bounded[index].entity
+		if w.entities[bounded[index].id].Kind == firstKind {
+			firstCount++
+		}
 	}
-	return entities
+	if cap(reuse) < len(bounded) {
+		reuse = make([]Entity, len(bounded))
+	} else {
+		reuse = reuse[:len(bounded)]
+	}
+	firstIndex := 0
+	secondIndex := firstCount
+	for index := range bounded {
+		entity := w.entities[bounded[index].id]
+		if entity.Kind == firstKind {
+			reuse[firstIndex] = entity
+			firstIndex++
+		} else {
+			reuse[secondIndex] = entity
+			secondIndex++
+		}
+	}
+	w.mu.Unlock()
+	return reuse
 }
 
 // nearbyExcluded avoids a short-lived map allocation on every combat scan.
@@ -1158,7 +1299,19 @@ func nearbyEntityCloser(left, right nearbyEntity) bool {
 	if left.distanceSquared != right.distanceSquared {
 		return left.distanceSquared < right.distanceSquared
 	}
-	return left.entity.ID < right.entity.ID
+	return left.id < right.id
+}
+
+func sortNearbyEntities(values []nearbyEntity) {
+	for index := 1; index < len(values); index++ {
+		value := values[index]
+		position := index
+		for position > 0 && nearbyEntityCloser(value, values[position-1]) {
+			values[position] = values[position-1]
+			position--
+		}
+		values[position] = value
+	}
 }
 
 func positionDistanceSquared(left, right Position) uint64 {
@@ -1188,7 +1341,9 @@ func (w *World) Entities() []Entity {
 	w.mu.RLock()
 	entities := make([]Entity, 0, len(w.entities))
 	for _, entity := range w.entities {
-		entities = append(entities, entity)
+		if entity.RegionVisible {
+			entities = append(entities, entity)
+		}
 	}
 	w.mu.RUnlock()
 	sort.Slice(entities, func(left, right int) bool { return entities[left].ID < entities[right].ID })

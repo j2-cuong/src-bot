@@ -5,16 +5,18 @@ import (
 	"fmt"
 )
 
-// maxPacketSize chặn kích thước packet phi lý do đọc nhầm wLength.
 const maxPacketSize = 1 << 20
 
-// Packet là một gói GameServer đã tách trọn vẹn khỏi luồng byte.
+// Avoid retaining a rare huge frame in every long-lived bot session.
+const maxRetainedStreamBuffer = 32 * 1024
+
+// Packet is one complete GameServer packet, including the protocol byte.
 type Packet struct {
 	Protocol uint8
-	Payload  []byte // gồm cả byte protocol ở vị trí 0
+	Payload  []byte
 }
 
-// Body trả về phần dữ liệu sau header, bỏ byte protocol.
+// Body returns the packet bytes after the protocol byte.
 func (p Packet) Body() []byte {
 	if len(p.Payload) < 1 {
 		return nil
@@ -22,99 +24,115 @@ func (p Packet) Body() []byte {
 	return p.Payload[1:]
 }
 
-// Stream ghép các frame bảo mật thành packet hoàn chỉnh.
-//
-// Ranh giới frame KHÔNG trùng ranh giới packet: một frame có thể chứa nhiều
-// packet, và một packet có thể bị cắt qua nhiều frame. Vì vậy phải có buffer.
+// Stream joins encrypted frames into complete packets. A frame can contain
+// multiple packets and a packet can span frames, so the stream owns a buffer.
 type Stream struct {
-	table  *Table
-	buffer []byte
-
-	// unknown đếm số lần gặp protocol lạ theo id, để log gọn thay vì spam.
-	unknown map[uint8]int
-	// desyncs đếm số lần buộc phải bỏ buffer vì không đóng khung được.
-	desyncs int
+	table    *Table
+	buffer   []byte
+	consumed int
+	unknown  map[uint8]int
+	desyncs  int
 }
 
-// NewStream tạo bộ ghép packet dùng bảng kích thước đã cho.
 func NewStream(table *Table) *Stream {
 	return &Stream{table: table, unknown: make(map[uint8]int)}
 }
 
-// UnknownProtocol mô tả một protocol không có trong bảng, kèm ít byte đầu để
-// đối chiếu với server thật hoặc tra Ghidra sau này.
+// UnknownProtocol describes an unknown or malformed packet prefix.
 type UnknownProtocol struct {
 	Protocol uint8
 	Head     []byte
 	Count    int
 }
 
-// Feed nạp payload của một frame đã giải mã và trả về mọi packet hoàn chỉnh đọc được.
-//
-// Khi gặp protocol không có trong bảng, hàm KHÔNG giữ nguyên buffer (giữ nguyên
-// sẽ khiến parser lặp lỗi vĩnh viễn và bot thành "điếc"). Nó bỏ phần buffer còn
-// lại, báo lại protocol lạ để ghi log, rồi tiếp tục với frame sau.
+// Feed parses a frame and returns fresh result slices for callers that may
+// retain them. Long-lived sessions should use FeedInto to reuse result storage.
 func (s *Stream) Feed(payload []byte) ([]Packet, []UnknownProtocol) {
-	s.buffer = append(s.buffer, payload...)
-	packets := make([]Packet, 0, 8)
-	var unknowns []UnknownProtocol
+	packets, unknowns := s.feed(payload, make([]Packet, 0, 8), nil)
+	for index := range packets {
+		packets[index].Payload = append([]byte(nil), packets[index].Payload...)
+	}
+	return packets, unknowns
+}
 
-	for len(s.buffer) > 0 {
-		protocol := s.buffer[0]
+// FeedInto reuses caller-owned result slices and returns packet views backed by
+// Stream's receive buffer. The caller must finish consuming packets before the
+// next call; this removes one allocation and copy per S2C packet in sessions.
+func (s *Stream) FeedInto(payload []byte, packets []Packet, unknowns []UnknownProtocol) ([]Packet, []UnknownProtocol) {
+	clear(packets)
+	clear(unknowns)
+	return s.feed(payload, packets[:0], unknowns[:0])
+}
+
+func (s *Stream) feed(payload []byte, packets []Packet, unknowns []UnknownProtocol) ([]Packet, []UnknownProtocol) {
+	s.prepareBuffer()
+	s.buffer = append(s.buffer, payload...)
+	consumed := 0
+	for consumed < len(s.buffer) {
+		remaining := s.buffer[consumed:]
+		protocol := remaining[0]
 		size, known := s.table.Size(protocol)
 		if !known {
 			s.unknown[protocol]++
-			head := make([]byte, 0, 8)
-			head = append(head, s.buffer[:minInt(8, len(s.buffer))]...)
+			head := append([]byte(nil), remaining[:minInt(8, len(remaining))]...)
 			unknowns = append(unknowns, UnknownProtocol{
 				Protocol: protocol,
 				Head:     head,
 				Count:    s.unknown[protocol],
 			})
-			s.dropBuffer()
+			s.desyncs++
+			consumed = len(s.buffer)
 			break
 		}
 		if size == DynamicSize {
-			if len(s.buffer) < 3 {
-				break // chưa đủ byte để đọc wLength
+			if len(remaining) < 3 {
+				break
 			}
-			size = 1 + int(binary.LittleEndian.Uint16(s.buffer[1:3]))
+			size = 1 + int(binary.LittleEndian.Uint16(remaining[1:3]))
 		}
 		if size < 1 || size > maxPacketSize {
-			s.desyncs++
 			unknowns = append(unknowns, UnknownProtocol{
 				Protocol: protocol,
-				Head:     append([]byte(nil), s.buffer[:minInt(8, len(s.buffer))]...),
+				Head:     append([]byte(nil), remaining[:minInt(8, len(remaining))]...),
 				Count:    s.unknown[protocol],
 			})
-			s.dropBuffer()
+			s.desyncs++
+			consumed = len(s.buffer)
 			break
 		}
-		if len(s.buffer) < size {
-			break // packet bị cắt qua frame, chờ frame sau
+		if len(remaining) < size {
+			break
 		}
-		packet := make([]byte, size)
-		copy(packet, s.buffer[:size])
-		packets = append(packets, Packet{Protocol: protocol, Payload: packet})
-		s.buffer = s.buffer[size:]
+		packets = append(packets, Packet{Protocol: protocol, Payload: remaining[:size]})
+		consumed += size
 	}
+	s.consumed = consumed
 	return packets, unknowns
 }
 
-// dropBuffer vứt toàn bộ buffer đang giữ sau khi mất đồng bộ, để lần Feed sau
-// bắt đầu lại từ đầu frame mới thay vì lặp lại đúng lỗi cũ.
-func (s *Stream) dropBuffer() {
-	s.buffer = s.buffer[:0]
-	s.desyncs++
+// prepareBuffer compacts bytes consumed by the previous Feed call. Deferring
+// compaction until here keeps the previously returned packet views valid for
+// the whole dispatch pass, including when a packet is followed by a fragment.
+func (s *Stream) prepareBuffer() {
+	if s.consumed <= 0 {
+		return
+	}
+	remaining := len(s.buffer) - s.consumed
+	if remaining > 0 {
+		copy(s.buffer, s.buffer[s.consumed:])
+		s.buffer = s.buffer[:remaining]
+	} else if cap(s.buffer) > maxRetainedStreamBuffer {
+		s.buffer = nil
+	} else {
+		s.buffer = s.buffer[:0]
+	}
+	s.consumed = 0
 }
 
-// Desyncs trả về số lần luồng đã phải vứt buffer, dùng để theo dõi sức khoẻ parser.
 func (s *Stream) Desyncs() int {
 	return s.desyncs
 }
 
-// UnknownSummary tóm tắt các protocol lạ đã gặp, dạng "id=số_lần" để in ra log
-// định kỳ. Đây chính là danh sách cần đối chiếu Ghidra khi nghi ngờ bảng sai.
 func (s *Stream) UnknownSummary() string {
 	if len(s.unknown) == 0 {
 		return "none"
@@ -129,7 +147,6 @@ func (s *Stream) UnknownSummary() string {
 	return summary
 }
 
-// minInt trả về số nhỏ hơn trong hai số nguyên.
 func minInt(a, b int) int {
 	if a < b {
 		return a

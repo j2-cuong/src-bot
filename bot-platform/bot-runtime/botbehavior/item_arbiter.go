@@ -9,6 +9,7 @@ import (
 // ItemOperationArbiter gives one workflow exclusive ownership of item slots.
 // The bot event loop is single-threaded, so ownership does not need a mutex.
 type ItemOperationArbiter struct {
+	log         *botlog.Logger
 	owner       string
 	since       time.Time
 	lastWarning time.Time
@@ -25,6 +26,11 @@ func (arbiter *ItemOperationArbiter) Acquire(owner string, now time.Time) bool {
 		arbiter.owner = owner
 		arbiter.since = now
 		arbiter.lastWarning = time.Time{}
+		if arbiter.log != nil {
+			arbiter.log.Event("TASK_ITEM_LEASE_CHANGE",
+				"action", "acquired", "new_owner", owner,
+				"acquired_at", now.Format(time.RFC3339Nano))
+		}
 	}
 	return true
 }
@@ -32,6 +38,15 @@ func (arbiter *ItemOperationArbiter) Acquire(owner string, now time.Time) bool {
 func (arbiter *ItemOperationArbiter) Release(owner string) {
 	if arbiter.owner != owner {
 		return
+	}
+	now := time.Now()
+	heldMS := int64(0)
+	if !arbiter.since.IsZero() && now.After(arbiter.since) {
+		heldMS = now.Sub(arbiter.since).Milliseconds()
+	}
+	if arbiter.log != nil {
+		arbiter.log.Event("TASK_ITEM_LEASE_CHANGE",
+			"action", "released", "old_owner", owner, "held_ms", heldMS)
 	}
 	arbiter.owner = ""
 	arbiter.since = time.Time{}

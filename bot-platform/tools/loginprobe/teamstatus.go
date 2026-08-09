@@ -66,12 +66,7 @@ func writeTeamStatus(queueDirectory string) {
 	}
 
 	path := filepath.Join(queueDirectory, teamStatusFileName)
-	temporary := path + ".tmp"
-	if err := os.WriteFile(temporary, []byte(builder.String()), 0o600); err != nil {
-		fmt.Fprintf(stderrTarget, "TEAM_STATUS_WRITE_ERROR path=%q error=%q\n", path, clean(err))
-		return
-	}
-	if err := os.Rename(temporary, path); err != nil {
+	if err := publishShardStatus(path, "Target\tDescription\n", builder.String()); err != nil {
 		fmt.Fprintf(stderrTarget, "TEAM_STATUS_WRITE_ERROR path=%q error=%q\n", path, clean(err))
 	}
 }
@@ -93,12 +88,63 @@ func writeKinStatus(queueDirectory string) {
 	}
 
 	path := filepath.Join(queueDirectory, kinStatusFileName)
-	temporary := path + ".tmp"
-	if err := os.WriteFile(temporary, []byte(builder.String()), 0o600); err != nil {
-		fmt.Fprintf(stderrTarget, "TEAM_STATUS_WRITE_ERROR path=%q error=%q\n", path, clean(err))
-		return
-	}
-	if err := os.Rename(temporary, path); err != nil {
+	if err := publishShardStatus(path, "Description\n", builder.String()); err != nil {
 		fmt.Fprintf(stderrTarget, "TEAM_STATUS_WRITE_ERROR path=%q error=%q\n", path, clean(err))
 	}
+}
+
+func publishShardStatus(path, header, content string) error {
+	if runtimeShardConfig.Count <= 1 {
+		return writeStatusAtomic(path, content)
+	}
+	fragment := fmt.Sprintf("%s.shard-%02d-of-%02d", path,
+		runtimeShardConfig.Index, runtimeShardConfig.Count)
+	if err := writeStatusAtomic(fragment, content); err != nil {
+		return err
+	}
+	lease, acquired, err := acquireProcessLease(path, "status-merge")
+	if err != nil || !acquired {
+		return err
+	}
+	defer lease.Close()
+
+	var merged strings.Builder
+	merged.WriteString(header)
+	now := time.Now()
+	for index := 0; index < runtimeShardConfig.Count; index++ {
+		candidate := fmt.Sprintf("%s.shard-%02d-of-%02d", path, index, runtimeShardConfig.Count)
+		info, statErr := os.Stat(candidate)
+		if statErr != nil || now.Sub(info.ModTime()) > 3*teamStatusInterval {
+			continue
+		}
+		data, readErr := os.ReadFile(candidate)
+		if readErr != nil {
+			continue
+		}
+		body := strings.TrimPrefix(string(data), header)
+		merged.WriteString(body)
+	}
+	return writeStatusAtomic(path, merged.String())
+}
+
+func writeStatusAtomic(path, content string) error {
+	directory := filepath.Dir(path)
+	temporary, err := os.CreateTemp(directory, ".loginprobe-status-*.tmp")
+	if err != nil {
+		return err
+	}
+	temporaryPath := temporary.Name()
+	defer os.Remove(temporaryPath)
+	if _, err := temporary.WriteString(content); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if err := temporary.Sync(); err != nil {
+		_ = temporary.Close()
+		return err
+	}
+	if err := temporary.Close(); err != nil {
+		return err
+	}
+	return replaceDesiredStateFile(temporaryPath, path)
 }

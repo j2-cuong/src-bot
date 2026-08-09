@@ -66,6 +66,8 @@ func consoleLineAllowed(line string) bool {
 	switch {
 	case strings.HasPrefix(name, "ORG_"),
 		strings.HasPrefix(name, "ORGANIZATION"),
+		strings.HasPrefix(name, "ACTIVATION_"),
+		strings.HasPrefix(name, "LICENSE_"),
 		strings.HasPrefix(name, "BOT_TEAM_DISMISS"),
 		strings.HasPrefix(name, "BOT_OPERATIONS"),
 		strings.HasPrefix(name, "CRAFT_"),
@@ -80,6 +82,8 @@ func consoleLineAllowed(line string) bool {
 		return true
 	}
 	switch name {
+	case "Usage:", "loginprobe.exe":
+		return true
 	case "LOGIN_OK", "GAME_ENTER_OK", "ADMIN_API_OK", "BOT_COMMAND_QUEUE_OK", "BOT_COMMAND_OK",
 		"CRAFT_CATALOG_OK", "CRAFT_VENDOR_SETTING_OK":
 		return true

@@ -186,6 +186,9 @@ func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation 
 	if !ok {
 		return taskWaitingData("server_snapshot_unavailable")
 	}
+	if b.onboarder != nil && b.onboarder.Active() && context.State.Status != TaskStatusWaitingReceipt {
+		return taskParked("onboarding_active")
+	}
 	state, reason := b.phase6CombatControllerState(snapshot, context.Now)
 	if state != phase6CombatEngaged {
 		return TaskEvaluation{Status: TaskStatusNotApplicable, TriggerReason: "combat_state_standby",
@@ -242,6 +245,10 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 			BlockReason: "server_snapshot_unavailable"}
 	}
 	now := context.Now
+	if b.onboarder != nil && b.onboarder.Active() && context.State.PendingOperation == "" {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",
+			BlockReason: "onboarding_owns_combat_admission"}
+	}
 	state, reason := b.phase6CombatControllerState(snapshot, now)
 	if state != phase6CombatEngaged {
 		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "combat_state_standby",

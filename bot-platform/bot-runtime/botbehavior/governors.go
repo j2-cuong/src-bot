@@ -2,6 +2,7 @@ package botbehavior
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -37,12 +38,15 @@ func (kind GovernorKind) String() string {
 
 // governorBucket là một thùng token theo nhóm hành động.
 type governorBucket struct {
-	mu        sync.Mutex
-	perSecond float64
-	burst     float64
-	tokens    float64
-	last      time.Time
+	configureMu sync.Mutex
+	perSecond   float64
+	burst       float64
+	interval    atomic.Int64
+	tolerance   atomic.Int64
+	next        atomic.Int64
 }
+
+var processGovernorEpoch = time.Now()
 
 // Governors là bộ 4 thùng token theo nhóm hành động (spec 09 §3.4). Đây là
 // lớp hạn mức RIÊNG cho từng nhóm; lớp tổng toàn tiến trình vẫn do
@@ -73,16 +77,18 @@ func (governors *Governors) configure(combatPerSecond, movementPerSecond, dialog
 	}
 	for index, rate := range rates {
 		bucket := &governors.buckets[index]
-		bucket.mu.Lock()
+		bucket.configureMu.Lock()
 		if bucket.perSecond == rate && bucket.burst == burst {
-			bucket.mu.Unlock()
+			bucket.configureMu.Unlock()
 			continue
 		}
 		bucket.perSecond = rate
 		bucket.burst = burst
-		bucket.tokens = burst
-		bucket.last = time.Time{}
-		bucket.mu.Unlock()
+		interval := limiterInterval(rate)
+		bucket.next.Store(0)
+		bucket.tolerance.Store(limiterTolerance(interval, burst))
+		bucket.interval.Store(interval)
+		bucket.configureMu.Unlock()
 	}
 }
 
@@ -197,28 +203,18 @@ func (governors *Governors) Allow(kind GovernorKind, now time.Time) bool {
 		return true
 	}
 	bucket := &governors.buckets[kind]
-	bucket.mu.Lock()
-	defer bucket.mu.Unlock()
-	if bucket.perSecond <= 0 {
+	interval := bucket.interval.Load()
+	if interval <= 0 {
 		return true
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if bucket.last.IsZero() {
-		bucket.last = now
-	} else if now.After(bucket.last) {
-		bucket.tokens += now.Sub(bucket.last).Seconds() * bucket.perSecond
-		if bucket.tokens > bucket.burst {
-			bucket.tokens = bucket.burst
-		}
-		bucket.last = now
+	elapsed := now.Sub(processGovernorEpoch).Nanoseconds()
+	if elapsed < 0 {
+		elapsed = 0
 	}
-	if bucket.tokens < 1 {
-		return false
-	}
-	bucket.tokens--
-	return true
+	return allowGCRA(&bucket.next, interval, bucket.tolerance.Load(), elapsed)
 }
 
 // Các hằng số quota chuyên dụng (spec 09 §3.5, §3.6).

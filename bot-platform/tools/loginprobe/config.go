@@ -34,6 +34,14 @@ func registrationConfigFromEnvironment() (registration.Config, error) {
 }
 
 func credentialStatePath() (string, error) {
+	base, err := credentialStateBasePath()
+	if err != nil {
+		return "", err
+	}
+	return base + runtimeShardStateSuffix(), nil
+}
+
+func credentialStateBasePath() (string, error) {
 	executable, err := os.Executable()
 	if err != nil {
 		return "", err
@@ -46,7 +54,30 @@ func queueCheckpointPath() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(filepath.Dir(executable), "loginprobe.queue-state.bin"), nil
+	return filepath.Join(filepath.Dir(executable), "loginprobe.queue-state.bin"+runtimeShardStateSuffix()), nil
+}
+
+func desiredActiveStatePath() (string, error) {
+	base, err := desiredActiveStateBasePath()
+	if err != nil {
+		return "", err
+	}
+	return base + runtimeShardStateSuffix(), nil
+}
+
+func desiredActiveStateBasePath() (string, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(executable), "loginprobe.desired-active.bin"), nil
+}
+
+func runtimeShardStateSuffix() string {
+	if runtimeShardConfig.Count <= 1 {
+		return ""
+	}
+	return fmt.Sprintf(".shard-%02d-of-%02d", runtimeShardConfig.Index, runtimeShardConfig.Count)
 }
 
 func resolveLuaCommandDirectory() (string, error) {

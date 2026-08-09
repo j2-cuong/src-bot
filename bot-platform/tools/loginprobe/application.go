@@ -8,17 +8,18 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/accounts"
 	"kiemthe/bot-platform/bot-runtime/accountvault"
 	"kiemthe/bot-platform/bot-runtime/adminapi"
+	"kiemthe/bot-platform/bot-runtime/adminqueue"
 	"kiemthe/bot-platform/bot-runtime/controlqueue"
+	"kiemthe/bot-platform/bot-runtime/grantqueue"
 	"kiemthe/bot-platform/bot-runtime/registration"
 )
-
-const adminAPIAddress = "127.0.0.1:18080"
 
 func runApplication() error {
 	port, err := configuredInt("BOT_BISHOP_PORT", 3517, 1, 65535)
@@ -33,9 +34,6 @@ func runApplication() error {
 		runHandshake(port)
 		return nil
 	}
-	initRuntime()
-	defer closeRuntime()
-
 	gameVersion, err := configuredInt("BOT_GAME_PROTOCOL_VERSION", 79, 0, 255)
 	if err != nil {
 		return err
@@ -63,14 +61,81 @@ func runApplication() error {
 	if err != nil {
 		return fmt.Errorf("open embedded account catalog: %w", err)
 	}
+	partition := newShardPartition(vault.List(), runtimeShardConfig)
+	leaseScope := deploymentLeaseScope(databaseConfig, port)
+	shardLease, acquired, err := acquireProcessLease(leaseScope,
+		fmt.Sprintf("shard:%s:%d-of-%d", runtimeShardConfig.Affinity,
+			runtimeShardConfig.Index, runtimeShardConfig.Count))
+	if err != nil {
+		return fmt.Errorf("acquire shard process lease: %w", err)
+	}
+	if !acquired {
+		return fmt.Errorf("shard %d/%d is already running for this account catalog",
+			runtimeShardConfig.Index, runtimeShardConfig.Count)
+	}
+	defer shardLease.Close()
+	if partition.config.Index == 0 {
+		journalBasePath, pathErr := credentialStateBasePath()
+		if pathErr != nil {
+			return fmt.Errorf("resolve password journal fleet path: %w", pathErr)
+		}
+		if err := vault.PrepareJournalFleet(journalBasePath, partition.config.Count,
+			partition.ownerUsername); err != nil {
+			return fmt.Errorf("prepare password journal fleet state: %w", err)
+		}
+		vault, err = accountvault.Open(journalPath)
+		if err != nil {
+			return fmt.Errorf("reload migrated password journal: %w", err)
+		}
+	} else if partition.config.Count > 1 {
+		if _, statErr := os.Stat(journalPath); statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				return errors.New("password journal shard state is not initialized; start shard 0 first")
+			}
+			return fmt.Errorf("validate password journal shard state: %w", statErr)
+		}
+	}
+	configureShardBudgetPartition(partition)
+	if err := validateShardFleetCeilings(partition); err != nil {
+		return err
+	}
+	if err := configureShardProcessRuntime(partition); err != nil {
+		return err
+	}
+	initRuntime()
+	defer closeRuntime()
 	if err := reconcilePasswordChanges(registrar, vault); err != nil {
 		return err
 	}
-	if err := ensureAccountCatalog(registrar, vault); err != nil {
+	if err := ensureAccountCatalogForShard(registrar, vault, partition.config); err != nil {
 		return err
 	}
 
-	controller := newBotController(vault, registrar, port, int32(gameVersion), uint16(nativePlace))
+	desiredBasePath, err := desiredActiveStateBasePath()
+	if err != nil {
+		return fmt.Errorf("resolve desired-active state: %w", err)
+	}
+	if err := prepareDesiredStateFleet(desiredBasePath, vault.Fingerprint(), partition); err != nil {
+		return fmt.Errorf("prepare desired-active fleet state: %w", err)
+	}
+	desiredPath := desiredBasePath + runtimeShardStateSuffix()
+	desired, err := openDesiredStateStore(desiredPath, vault.Fingerprint(), partition)
+	if err != nil {
+		return err
+	}
+	adminBasePort, err := configuredInt("BOT_ADMIN_BASE_PORT", 18080, 1024, 65472)
+	if err != nil {
+		return err
+	}
+	if runtimeAdminBasePortOverride != 0 {
+		adminBasePort = runtimeAdminBasePortOverride
+	}
+	adminAddress := fmt.Sprintf("127.0.0.1:%d", adminBasePort+partition.config.Index)
+	controller := newBotController(vault, registrar, partition, desired, adminRoutingConfig{
+		BasePort: adminBasePort,
+		Username: databaseConfig.User,
+		Password: databaseConfig.Password,
+	}, leaseScope, port, int32(gameVersion), uint16(nativePlace))
 	defer controller.Close()
 	handler, err := adminapi.New(adminapi.Config{
 		Username: databaseConfig.User,
@@ -79,9 +144,9 @@ func runApplication() error {
 	if err != nil {
 		return fmt.Errorf("configure admin API: %w", err)
 	}
-	listener, err := net.Listen("tcp", adminAPIAddress)
+	listener, err := net.Listen("tcp", adminAddress)
 	if err != nil {
-		return fmt.Errorf("listen admin API on %s: %w", adminAPIAddress, err)
+		return fmt.Errorf("listen admin API on %s: %w", adminAddress, err)
 	}
 
 	queueDirectory, err := resolveLuaCommandDirectory()
@@ -89,17 +154,41 @@ func runApplication() error {
 		_ = listener.Close()
 		return err
 	}
-	records := botCharacterRecords(vault)
-	initItemGrant(queueDirectory, botRoleNames(vault))
-	initAdminOperations(queueDirectory, records)
-	creationEnabled := initOrganization(records)
-	creatorCount, creatorErr := publishKinCreatorRoster(queueDirectory, records, creationEnabled)
-	if creatorErr != nil {
-		_ = listener.Close()
-		return fmt.Errorf("publish Kin creator roster in %q: %w", queueDirectory, creatorErr)
+	allRecords := botCharacterRecords(vault)
+	records := partition.filterRecords(allRecords)
+	var bridgeClient *shardBridgeClient
+	if partition.config.Index == 0 {
+		initItemGrant(queueDirectory, botRoleNames(vault))
+		initAdminOperations(queueDirectory, allRecords)
+		grantBridge, grantOK := runtimeGranter.(*grantqueue.Queue)
+		adminBridge, adminOK := runtimeAdminQueue.(*adminqueue.Queue)
+		if !grantOK || !adminOK {
+			_ = listener.Close()
+			return errors.New("shard 0 could not initialize the single-writer GameServer bridge")
+		}
+		handler = newShardBridgeBroker(grantBridge, adminBridge,
+			databaseConfig.User, databaseConfig.Password).Wrap(handler)
+		fmt.Printf("SHARD_BRIDGE_OK mode=broker address=http://%s%s\n", adminAddress, shardBridgePath)
+	} else {
+		bridgeClient = newShardBridgeClient(adminBasePort, databaseConfig.User, databaseConfig.Password)
+		runtimeGranter = bridgeClient
+		runtimeCashGranter = bridgeClient
+		initRemoteAdminOperations(queueDirectory, allRecords, bridgeClient)
+		fmt.Printf("SHARD_BRIDGE_OK mode=proxy owner_shard=0 address=http://127.0.0.1:%d%s\n",
+			adminBasePort, shardBridgePath)
 	}
-	fmt.Printf("KIN_CREATOR_ROSTER_OK path=%q creators=%d source=embedded_catalog\n",
-		queueDirectory, creatorCount)
+	creationEnabled := initOrganization(records)
+	creatorCount := 0
+	if partition.config.Index == 0 {
+		var creatorErr error
+		creatorCount, creatorErr = publishKinCreatorRoster(queueDirectory, allRecords, creationEnabled)
+		if creatorErr != nil {
+			_ = listener.Close()
+			return fmt.Errorf("publish Kin creator roster in %q: %w", queueDirectory, creatorErr)
+		}
+		fmt.Printf("KIN_CREATOR_ROSTER_OK path=%q creators=%d source=embedded_catalog\n",
+			queueDirectory, creatorCount)
+	}
 
 	checkpointPath, err := queueCheckpointPath()
 	if err != nil {
@@ -150,10 +239,19 @@ func runApplication() error {
 		}
 	}()
 	go runTeamStatusWriter(ctx, queueDirectory)
+	go runDesiredReconciler(ctx, controller)
+	if bridgeClient != nil {
+		go bridgeClient.Run(ctx)
+	}
+	restored := controller.RestoreDesired()
 
-	fmt.Printf("ACCOUNT_CATALOG_OK records=%d encrypted_journal=%q\n", len(vault.List()), journalPath)
-	fmt.Printf("BOT_START_MODE mode=gm_command_only catalog=%d batch_options=10,20\n", len(vault.List()))
-	fmt.Printf("ADMIN_API_OK address=http://%s auth=db_credentials\n", adminAPIAddress)
+	fmt.Printf("ACCOUNT_CATALOG_OK records=%d shard_records=%d encrypted_journal=%q desired_state=%q\n",
+		len(vault.List()), partition.ownedCount, journalPath, desiredPath)
+	fmt.Printf("BOT_SHARD_OK index=%d count=%d affinity=%s domains=%d accounts=%d distribution=%s restored=%d\n",
+		partition.config.Index, partition.config.Count, partition.config.Affinity,
+		partition.domains, partition.ownedCount, partition.distribution(), restored)
+	fmt.Printf("BOT_START_MODE mode=gm_command_only catalog=%d batch_options=10,20,100,200,all\n", len(vault.List()))
+	fmt.Printf("ADMIN_API_OK address=http://%s auth=db_credentials\n", adminAddress)
 	fmt.Printf("BOT_COMMAND_QUEUE_OK directory=%q checkpoint=%q\n", queueDirectory, checkpointStore.Path())
 
 	select {
@@ -169,6 +267,37 @@ func runApplication() error {
 		return fmt.Errorf("shutdown admin API: %w", err)
 	}
 	return nil
+}
+
+func deploymentLeaseScope(config registration.Config, bishopPort int) string {
+	return fmt.Sprintf("db=%s:%d/%s;bishop=127.0.0.1:%d",
+		strings.ToLower(strings.TrimSpace(config.Host)), config.Port,
+		strings.ToLower(strings.TrimSpace(config.Database)), bishopPort)
+}
+
+func ensureAccountCatalogForShard(registrar *registration.Registrar, vault *accountvault.Vault,
+	config shardConfig) error {
+	if config.Count == 1 || config.Index == 0 {
+		return ensureAccountCatalog(registrar, vault)
+	}
+	deadline := time.Now().Add(10 * time.Minute)
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ready, err := registrar.CatalogFingerprintMatches(ctx, vault.Fingerprint())
+		cancel()
+		if err == nil && ready {
+			fmt.Printf("REGISTER_CATALOG_SKIP fingerprint=%s reason=provisioned_by_shard_0\n",
+				vault.Fingerprint())
+			return nil
+		}
+		if time.Now().After(deadline) {
+			if err != nil {
+				return fmt.Errorf("wait for shard 0 account provisioning: %w", err)
+			}
+			return errors.New("wait for shard 0 account provisioning timed out")
+		}
+		time.Sleep(2 * time.Second)
+	}
 }
 
 // botRoleNames liệt kê tên nhân vật của mọi bot trong catalog, dùng làm danh bạ

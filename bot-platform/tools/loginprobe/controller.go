@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"net/http"
 	"os"
 	"runtime/debug"
 	"strconv"
@@ -29,6 +32,10 @@ var luaAdminRoles = map[string]struct{}{
 type botController struct {
 	vault       *accountvault.Vault
 	registrar   *registration.Registrar
+	partition   *shardPartition
+	desired     *desiredStateStore
+	adminRoute  adminRoutingConfig
+	leaseScope  string
 	port        int
 	gameVersion int32
 	nativePlace uint16
@@ -36,31 +43,58 @@ type botController struct {
 	stopWorkers context.CancelFunc
 	policy      loginPolicy
 	admission   *loginAdmission
+	handoff     *loginAdmission
 
-	mu     sync.RWMutex
-	active map[string]struct{}
+	mu      sync.RWMutex
+	active  map[string]*processLease
+	blocked map[string]credentialBlock
+	panics  map[string]int
 }
 
-func newBotController(vault *accountvault.Vault, registrar *registration.Registrar, port int, gameVersion int32, nativePlace uint16) *botController {
+type adminRoutingConfig struct {
+	BasePort int
+	Username string
+	Password string
+}
+
+type credentialBlock struct {
+	Permanent bool
+	Until     time.Time
+}
+
+func newBotController(vault *accountvault.Vault, registrar *registration.Registrar,
+	partition *shardPartition, desired *desiredStateStore, adminRoute adminRoutingConfig,
+	leaseScope string, port int, gameVersion int32, nativePlace uint16) *botController {
 	workerCtx, stopWorkers := context.WithCancel(context.Background())
 	policy := loginPolicyFromEnvironment()
 	return &botController{
 		vault:       vault,
 		registrar:   registrar,
+		partition:   partition,
+		desired:     desired,
+		adminRoute:  adminRoute,
+		leaseScope:  leaseScope,
 		port:        port,
 		gameVersion: gameVersion,
 		nativePlace: nativePlace,
 		workerCtx:   workerCtx,
 		stopWorkers: stopWorkers,
 		policy:      policy,
-		admission:   newLoginAdmission(policy.MaxConcurrent, policy.StartInterval),
-		active:      make(map[string]struct{}),
+		admission: newLoginAdmission(policy.MaxConcurrent, policy.StartInterval,
+			policy.InitialDelay),
+		handoff: newLoginAdmission(runtimeGSHandoffConcurrent, runtimeGSHandoffInterval,
+			(runtimeGSHandoffInterval/time.Duration(runtimeShardBudgetCount))*
+				time.Duration(runtimeShardBudgetIndex)),
+		active:  make(map[string]*processLease),
+		blocked: make(map[string]credentialBlock),
+		panics:  make(map[string]int),
 	}
 }
 
 type loginPolicy struct {
 	MaxConcurrent int
 	StartInterval time.Duration
+	InitialDelay  time.Duration
 	BackoffMin    time.Duration
 	BackoffMax    time.Duration
 	StableAfter   time.Duration
@@ -92,6 +126,10 @@ func loginPolicyFromEnvironment() loginPolicy {
 	if value := envInt("BOT_RECONNECT_STABLE_SECONDS", int(policy.StableAfter/time.Second)); value >= 1 {
 		policy.StableAfter = time.Duration(value) * time.Second
 	}
+	baseInterval := policy.StartInterval
+	policy.MaxConcurrent = shardFleetInt(policy.MaxConcurrent)
+	policy.StartInterval = shardFleetInterval(policy.StartInterval)
+	policy.InitialDelay = baseInterval * time.Duration(runtimeShardBudgetIndex)
 	return policy
 }
 
@@ -102,8 +140,12 @@ type loginAdmission struct {
 	next     time.Time
 }
 
-func newLoginAdmission(maxConcurrent int, interval time.Duration) *loginAdmission {
-	return &loginAdmission{slots: make(chan struct{}, maxConcurrent), interval: interval}
+func newLoginAdmission(maxConcurrent int, interval time.Duration, initialDelay ...time.Duration) *loginAdmission {
+	admission := &loginAdmission{slots: make(chan struct{}, maxConcurrent), interval: interval}
+	if len(initialDelay) > 0 && initialDelay[0] > 0 {
+		admission.next = time.Now().Add(initialDelay[0])
+	}
+	return admission
 }
 
 func (admission *loginAdmission) Acquire(ctx context.Context) bool {
@@ -153,12 +195,20 @@ func (policy loginPolicy) retryDelay(failures int, username string) time.Duratio
 		}
 		delay *= 2
 	}
-	if delay >= policy.BackoffMax {
-		return policy.BackoffMax
-	}
 	hash := fnv.New32a()
 	_, _ = fmt.Fprintf(hash, "%s:%d", strings.ToLower(username), failures)
 	spread := delay / 4
+	if delay >= policy.BackoffMax {
+		// Saturated retries must remain spread out. Returning the exact maximum
+		// synchronized every disconnected worker into a five-minute reconnect wave.
+		delay = policy.BackoffMax
+		spread = delay / 4
+		if spread > 0 {
+			delay -= spread
+			delay += time.Duration(uint64(hash.Sum32()) % uint64(spread+1))
+		}
+		return delay
+	}
 	if spread > 0 {
 		delay += time.Duration(uint64(hash.Sum32()) % uint64(spread+1))
 	}
@@ -181,10 +231,16 @@ func (controller *botController) ListAccounts(ctx context.Context) ([]adminapi.A
 	metadata := controller.vault.List()
 	result := make([]adminapi.Account, 0, len(metadata))
 	controller.mu.RLock()
-	defer controller.mu.RUnlock()
+	active := make(map[string]struct{}, len(controller.active))
+	for username := range controller.active {
+		active[username] = struct{}{}
+	}
+	controller.mu.RUnlock()
 	for _, account := range metadata {
 		state := "idle"
-		if _, found := controller.active[strings.ToLower(account.Username)]; found {
+		usernameKey := strings.ToLower(account.Username)
+		if _, found := active[usernameKey]; found ||
+			processLeaseInUse(controller.leaseScope, "account:"+usernameKey) {
 			state = "active"
 		}
 		result = append(result, adminapi.Account{
@@ -206,6 +262,9 @@ func (controller *botController) LoginRole(ctx context.Context, role string) err
 	if !found || !strings.EqualFold(credential.RoleName, role) {
 		return adminapi.ErrNotFound
 	}
+	if owner, _ := controller.partition.ownerUsername(credential.Username); owner != controller.partition.config.Index {
+		return controller.forwardAdmin(ctx, owner, "/v1/bots/login", map[string]string{"role": credential.RoleName})
+	}
 	return controller.startResolvedCredential(credential, "manual_role")
 }
 
@@ -221,6 +280,9 @@ func (controller *botController) LoginAccount(ctx context.Context, username stri
 	credential, found := controller.vault.FindUsername(resolved)
 	if !found {
 		return adminapi.ErrNotFound
+	}
+	if owner, _ := controller.partition.ownerUsername(credential.Username); owner != controller.partition.config.Index {
+		return controller.forwardAdmin(ctx, owner, "/v1/bots/login", map[string]string{"role": credential.RoleName})
 	}
 	return controller.startResolvedCredential(credential, "manual_account")
 }
@@ -322,6 +384,9 @@ func (controller *botController) LoginTarget(ctx context.Context, target string)
 	if !found {
 		return adminapi.ErrNotFound
 	}
+	if owner, _ := controller.partition.ownerUsername(credential.Username); owner != controller.partition.config.Index {
+		return controller.forwardAdmin(ctx, owner, "/v1/bots/login", map[string]string{"role": credential.RoleName})
+	}
 	return controller.startResolvedCredential(credential, "manual_target")
 }
 
@@ -364,15 +429,30 @@ func (controller *botController) startSelection(ctx context.Context, count int, 
 		selected = len(metadata)
 	}
 	result := batchStartResult{Requested: count, Selected: selected}
+	credentials := make([]accountvault.Credential, 0, selected)
+	desiredUsernames := make([]string, 0, selected)
 	for index := 0; index < selected; index++ {
+		if err := ctx.Err(); err != nil {
+			return result, err
+		}
 		account := metadata[index]
+		if !controller.partition.ownsUsername(account.Username) {
+			continue
+		}
 		credential, found := controller.vault.FindUsername(account.Username)
 		if !found {
 			result.Missing++
 			logLoginError(account.Username, account.RoleName, "catalog_lookup", accountvault.ErrAccountNotFound)
 			continue
 		}
-		if controller.startCredential(credential, mode, loginStartDelay(index)) {
+		credentials = append(credentials, credential)
+		desiredUsernames = append(desiredUsernames, credential.Username)
+	}
+	if err := controller.desired.MarkMany(desiredUsernames); err != nil {
+		return result, fmt.Errorf("persist batch desired-active set: %w", err)
+	}
+	for _, credential := range credentials {
+		if controller.startCredential(credential, mode, false) {
 			result.Started++
 		} else {
 			result.AlreadyActive++
@@ -384,7 +464,7 @@ func (controller *botController) startSelection(ctx context.Context, count int, 
 }
 
 func (controller *botController) startResolvedCredential(credential accountvault.Credential, mode string) error {
-	if !controller.startCredential(credential, mode, 0) {
+	if !controller.startCredential(credential, mode, false) {
 		return adminapi.ErrConflict
 	}
 	fmt.Printf("BOT_LOGIN_ACCEPTED account=%s role=%s mode=%s\n", credential.Username, credential.RoleName, mode)
@@ -412,39 +492,47 @@ func accountFromCredential(credential accountvault.Credential) accounts.Account 
 	}
 }
 
-// loginBatchChunkSize / loginBatchChunkPause chia một đợt gọi hàng loạt thành
-// từng lô: mỗi lô loginBatchChunkSize tài khoản quay số Bishop gần như cùng
-// lúc, rồi nghỉ loginBatchChunkPause trước khi lô kế tiếp bắt đầu.
-//
-// Không có giãn cách này, "Gọi Toàn Bộ Bot" (300 tài khoản) bắn hết goroutine
-// gần như cùng một khắc: Bishop/Goddess không chịu nổi hàng trăm phiên bắt tay
-// cùng lúc và trả về lỗi CHUNG CHUNG hàng loạt — cả đăng nhập lẫn tạo nhân vật
-// (result=4 = ROLE_LOGIN_RESULT_UNKNOWN, "thường do dịch vụ dữ liệu nhân vật
-// lỗi/quá tải", theo old_src/base/include/protocol/bishopclientprotocol.h:193),
-// không liên quan gì tới tài khoản cụ thể nào — thậm chí quá tải tới mức
-// GameServer tự thoát và khởi động lại giữa chừng (xem log
-// $GS\log\<ngày>\script_*=E.log). Giãn theo LÔ khớp đúng nhịp 10 tài
-// khoản/batch đã biết là chạy ổn trước đó, thay vì rải đều từng tài khoản một.
-const (
-	loginBatchChunkSize  = 10
-	loginBatchChunkPause = 1 * time.Second
-)
-
-// loginStartDelay tính độ trễ khởi động của tài khoản thứ index (đếm từ 0)
-// trong một đợt gọi hàng loạt.
-func loginStartDelay(index int) time.Duration {
-	return time.Duration(index/loginBatchChunkSize) * loginBatchChunkPause
-}
-
-func (controller *botController) startCredential(credential accountvault.Credential, mode string, startDelay time.Duration) bool {
+// The shared admission gate paces and bounds every Bishop/GS handshake. Batch
+// workers join that gate directly instead of allocating hundreds of start timers.
+func (controller *botController) startCredential(credential accountvault.Credential, mode string, automatic bool) bool {
+	if !controller.partition.ownsCredential(credential) {
+		return false
+	}
 	usernameKey := strings.ToLower(credential.Username)
+	if err := controller.desired.Mark(usernameKey); err != nil {
+		fmt.Fprintf(os.Stderr, "DESIRED_ACTIVE_SAVE_ERROR account=%s mode=%s error=%q\n",
+			credential.Username, mode, clean(err))
+		return false
+	}
+	if err := runtimeLicenseAllowed(); err != nil {
+		fmt.Fprintf(os.Stderr, "LOGIN_LICENSE_BLOCK account=%s mode=%s error=%q\n",
+			credential.Username, mode, clean(err))
+		return false
+	}
 
 	controller.mu.Lock()
 	if _, active := controller.active[usernameKey]; active {
 		controller.mu.Unlock()
 		return false
 	}
-	controller.active[usernameKey] = struct{}{}
+	if block, blocked := controller.blocked[usernameKey]; blocked {
+		if automatic && (block.Permanent || time.Now().Before(block.Until)) {
+			controller.mu.Unlock()
+			return false
+		}
+		delete(controller.blocked, usernameKey)
+	}
+	lease, acquired, leaseErr := acquireProcessLease(controller.leaseScope, "account:"+usernameKey)
+	if leaseErr != nil || !acquired {
+		controller.mu.Unlock()
+		if leaseErr != nil {
+			fmt.Fprintf(os.Stderr, "ACCOUNT_LEASE_ERROR account=%s error=%q\n", credential.Username, clean(leaseErr))
+		} else {
+			fmt.Printf("ACCOUNT_LEASE_SKIP account=%s reason=owned_by_another_process\n", credential.Username)
+		}
+		return false
+	}
+	controller.active[usernameKey] = lease
 	controller.mu.Unlock()
 
 	record := accountFromCredential(credential)
@@ -453,25 +541,29 @@ func (controller *botController) startCredential(credential accountvault.Credent
 			controller.mu.Lock()
 			delete(controller.active, usernameKey)
 			controller.mu.Unlock()
+			_ = lease.Close()
 		}()
 		defer func() {
 			if recovered := recover(); recovered != nil {
+				controller.mu.Lock()
+				controller.panics[usernameKey]++
+				failures := controller.panics[usernameKey]
+				delay := controller.policy.retryDelay(failures, usernameKey)
+				controller.blocked[usernameKey] = credentialBlock{Until: time.Now().Add(delay)}
+				controller.mu.Unlock()
 				fmt.Fprintf(os.Stderr,
-					"BOT_WORKER_PANIC account=%s role=%s mode=%s panic=%q\n%s",
-					record.Username, record.RoleName, mode, recovered, debug.Stack())
+					"BOT_WORKER_PANIC account=%s role=%s mode=%s retry_seconds=%.3f panic=%q\n%s",
+					record.Username, record.RoleName, mode, delay.Seconds(), recovered, debug.Stack())
 			}
 		}()
-		if startDelay > 0 {
-			timer := time.NewTimer(startDelay)
-			select {
-			case <-controller.workerCtx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		}
 		failureStreak := 0
 		for attempt := 1; ; attempt++ {
+			if err := runtimeLicenseAllowed(); err != nil {
+				fmt.Fprintf(os.Stderr,
+					"RECONNECT_STOPPED account=%s attempt=%d reason=license_guard permanent=true error=%q\n",
+					record.Username, attempt, clean(err))
+				return
+			}
 			if !controller.admission.Acquire(controller.workerCtx) {
 				return
 			}
@@ -480,7 +572,10 @@ func (controller *botController) startCredential(credential accountvault.Credent
 				releaseOnce.Do(controller.admission.Release)
 			}
 			fmt.Printf("ACCOUNT_CONNECT_START account=%s attempt=%d mode=%s\n", record.Username, attempt, mode)
-			result := runAccount(record, controller.port, controller.gameVersion, controller.nativePlace, releaseAdmission)
+			result := runAccount(record, controller.port, controller.gameVersion, controller.nativePlace,
+				releaseAdmission,
+				func() bool { return controller.handoff.Acquire(controller.workerCtx) },
+				controller.handoff.Release)
 			releaseAdmission()
 			select {
 			case <-controller.workerCtx.Done():
@@ -488,6 +583,9 @@ func (controller *botController) startCredential(credential accountvault.Credent
 			default:
 			}
 			if result.Permanent {
+				controller.mu.Lock()
+				controller.blocked[usernameKey] = credentialBlock{Permanent: true}
+				controller.mu.Unlock()
 				fmt.Fprintf(os.Stderr,
 					"RECONNECT_STOPPED account=%s attempt=%d reason=%s permanent=true\n",
 					record.Username, attempt, result.Reason)
@@ -495,6 +593,9 @@ func (controller *botController) startCredential(credential accountvault.Credent
 			}
 			if result.LoggedIn && result.Duration >= controller.policy.StableAfter {
 				failureStreak = 0
+				controller.mu.Lock()
+				controller.panics[usernameKey] = 0
+				controller.mu.Unlock()
 			}
 			failureStreak++
 			delay := controller.policy.retryDelay(failureStreak, record.Username)
@@ -555,6 +656,11 @@ func (controller *botController) ChangeAccountPassword(ctx context.Context, user
 	if !found || !strings.EqualFold(credential.Username, username) {
 		return adminapi.ErrNotFound
 	}
+	if owner, _ := controller.partition.ownerUsername(credential.Username); owner != controller.partition.config.Index {
+		return controller.forwardAdmin(ctx, owner, "/v1/accounts/password", map[string]string{
+			"username": credential.Username, "new_password": newPassword,
+		})
+	}
 
 	change, err := controller.vault.Begin(credential.Username, newPassword)
 	if err != nil {
@@ -606,6 +712,103 @@ func (controller *botController) ChangeAccountPassword(ctx context.Context, user
 	return nil
 }
 
+func (controller *botController) RestoreDesired() int {
+	if err := runtimeLicenseAllowed(); err != nil {
+		fmt.Fprintf(os.Stderr, "DESIRED_ACTIVE_LICENSE_BLOCK error=%q\n", clean(err))
+		return 0
+	}
+	started := 0
+	for _, username := range controller.desired.List() {
+		credential, found := controller.vault.FindUsername(username)
+		if !found || !controller.partition.ownsCredential(credential) {
+			continue
+		}
+		if controller.startCredential(credential, "desired_restore", true) {
+			started++
+		}
+	}
+	return started
+}
+
+func runDesiredReconciler(ctx context.Context, controller *botController) {
+	if controller == nil {
+		return
+	}
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if started := controller.RestoreDesired(); started > 0 {
+				fmt.Printf("DESIRED_ACTIVE_RECONCILE started=%d shard=%d/%d\n", started,
+					controller.partition.config.Index, controller.partition.config.Count)
+			}
+		}
+	}
+}
+
+func (controller *botController) forwardAdmin(ctx context.Context, owner int, path string, payload any) error {
+	if owner < 0 || owner >= controller.partition.config.Count || owner == controller.partition.config.Index {
+		return adminapi.ErrNotFound
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	address := fmt.Sprintf("http://127.0.0.1:%d%s", controller.adminRoute.BasePort+owner, path)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, address, bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	if path == "/v1/accounts/password" {
+		request.Method = http.MethodPut
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.SetBasicAuth(controller.adminRoute.Username, controller.adminRoute.Password)
+	client := http.Client{Timeout: 5 * time.Second}
+	response, err := client.Do(request)
+	if err != nil {
+		return fmt.Errorf("route admin request to shard %d: %w", owner, err)
+	}
+	defer response.Body.Close()
+	switch response.StatusCode {
+	case http.StatusOK, http.StatusAccepted:
+		fmt.Printf("ADMIN_ROUTE_OK from_shard=%d to_shard=%d path=%s\n",
+			controller.partition.config.Index, owner, path)
+		return nil
+	case http.StatusNotFound:
+		return adminapi.ErrNotFound
+	case http.StatusConflict:
+		return adminapi.ErrConflict
+	default:
+		return fmt.Errorf("route admin request to shard %d returned HTTP %d", owner, response.StatusCode)
+	}
+}
+
+func (controller *botController) ownsCommandTarget(action, target string) bool {
+	var credential accountvault.Credential
+	var found bool
+	switch action {
+	case controlqueue.ActionLoginAccount:
+		resolved, _ := resolveLoginAccountUsername(target, controller.vault.List())
+		if resolved != "" {
+			credential, found = controller.vault.FindUsername(resolved)
+		}
+	case controlqueue.ActionLoginRole:
+		credential, found = controller.vault.FindRole(target)
+	case controlqueue.ActionLogin:
+		credential, found = controller.vault.Find(target)
+	default:
+		return true
+	}
+	if !found {
+		return controller.partition.config.Index == 0
+	}
+	return controller.partition.ownsCredential(credential)
+}
+
 type luaCommandProcessor struct {
 	controller *botController
 }
@@ -614,6 +817,12 @@ func (processor luaCommandProcessor) Process(ctx context.Context, command contro
 	if err := validateLuaCommand(command, time.Now()); err != nil {
 		fmt.Fprintf(os.Stderr, "BOT_COMMAND_REJECT request=%s action=%s target=%s admin_account=%s admin_role=%s server_id=%d error=%q\n",
 			command.RequestID, command.Action, command.Target, command.AdminAccount, command.AdminRole, command.ServerID, clean(err))
+		return nil
+	}
+	if !processor.controller.ownsCommandTarget(command.Action, command.Target) {
+		fmt.Printf("BOT_COMMAND_SHARD_SKIP request=%s action=%s target=%s shard=%d/%d\n",
+			command.RequestID, command.Action, command.Target,
+			processor.controller.partition.config.Index, processor.controller.partition.config.Count)
 		return nil
 	}
 	var err error
@@ -637,6 +846,9 @@ func (processor luaCommandProcessor) Process(ctx context.Context, command contro
 		_, err = processor.controller.StartBatch(ctx, count)
 	case controlqueue.ActionTeamDismiss:
 		err = processor.controller.DismissTeam(ctx, command.Target)
+		if errors.Is(err, adminapi.ErrNotFound) && processor.controller.partition.config.Count > 1 {
+			return nil
+		}
 	default:
 		err = adminapi.ErrConflict
 	}

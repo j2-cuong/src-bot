@@ -31,6 +31,8 @@ type TeamState struct {
 	// identity from an incomplete SELF_INFO for a team led by somebody else.
 	selfCreatedTeam bool
 	purpose         TeamPurpose
+	binding         TeamBinding
+	bindingRevision uint64
 	// selfPlayerID cho phép phân biệt "chính bot rời PT" với "một đồng
 	// đội rời PT". Server chỉ gửi một SyncLeave mang PlayerID của chính
 	// client khi giải tán, nên không thể suy ra việc rời nhóm từ số member còn lại.
@@ -41,9 +43,11 @@ type TeamState struct {
 	pendingInvite           gsteam.Invite
 	pendingInviteReceivedAt time.Time
 	pendingJoins            []pendingTeamJoin
+	pendingMemberMutation   pendingTeamMemberMutation
 	// repliedTo nhớ những lời mời đã trả lời để không gửi lại lần nữa; gửi lại
 	// vừa vô ích vừa tạo dấu hiệu bot.
-	repliedTo map[uint32]time.Time
+	repliedTo     map[uint32]time.Time
+	replyPrunedAt time.Time
 
 	// revision tăng mỗi khi có thay đổi ĐÁNG PHẢN ỨNG NGAY: đổi đội, đổi đội
 	// trưởng, hoặc đồng đội sang map khác. Phần bám theo so hai lần đọc để bỏ
@@ -67,9 +71,56 @@ type pendingTeamJoin struct {
 	retryAt    time.Time
 }
 
+type pendingTeamMemberMutation struct {
+	playerID        uint32
+	bindingRevision uint64
+	ownerToken      string
+	sentAt          time.Time
+	deadline        time.Time
+}
+
+func (pending pendingTeamMemberMutation) Valid() bool {
+	return pending.playerID != 0 && pending.bindingRevision != 0 &&
+		pending.ownerToken != "" && !pending.deadline.IsZero()
+}
+
+// TeamBinding is the authoritative local owner of the shared party protocol.
+// Activity fields are all-or-nothing so a stale run cannot retain a party.
+type TeamBinding struct {
+	Purpose       TeamPurpose
+	ActivityType  ActivityType
+	RunID         string
+	ActivityEpoch uint64
+	PartyID       uint32
+	OwnerToken    string
+	Revision      uint64
+}
+
+type TeamBindingRequest struct {
+	Purpose       TeamPurpose
+	ActivityType  ActivityType
+	RunID         string
+	ActivityEpoch uint64
+	PartyID       uint32
+	OwnerToken    string
+}
+
+type TeamBindingToken struct {
+	OwnerToken string
+	Revision   uint64
+}
+
+func (token TeamBindingToken) Valid() bool {
+	return token.OwnerToken != "" && token.Revision != 0
+}
+
 const teamRequestTTL = 5 * time.Minute
 const teamSendRetry = 2 * time.Second
 const teamMembershipSnapshotGrace = 30 * time.Second
+const teamMemberMutationTimeout = 5 * time.Second
+const teamReplyHistoryTTL = 30 * time.Second
+const teamReplyPruneInterval = 30 * time.Second
+const teamPendingJoinLimit = 16
 
 // SetInviteGate cài thêm một điều kiện nhận lời mời vào đội. nil để gỡ bỏ.
 func (t *TeamState) SetInviteGate(gate func(inviter string) bool) {
@@ -88,14 +139,129 @@ func (t *TeamState) SetWorkflowGate(gate func() bool) {
 }
 
 func (t *TeamState) SetPurpose(purpose TeamPurpose) {
-	if t != nil {
-		t.purpose = purpose
+	if t == nil {
+		return
+	}
+	const legacyOwner = "legacy-purpose"
+	if purpose == TeamPurposeNone {
+		if t.binding.OwnerToken == legacyOwner {
+			t.ReleaseBinding(TeamBindingToken{OwnerToken: legacyOwner, Revision: t.binding.Revision})
+		}
+		return
+	}
+	_, _ = t.AcquireBinding(TeamBindingRequest{Purpose: purpose, PartyID: t.teamID, OwnerToken: legacyOwner})
+}
+
+// AcquireBinding is a compare-and-swap claim. Only an empty binding or an
+// idempotent reacquire by the same owner may succeed.
+func (t *TeamState) AcquireBinding(request TeamBindingRequest) (TeamBindingToken, bool) {
+	if t == nil || request.Purpose == TeamPurposeNone || strings.TrimSpace(request.OwnerToken) == "" {
+		return TeamBindingToken{}, false
+	}
+	if request.PartyID != t.teamID && (request.PartyID != 0 || t.teamID != 0) {
+		return TeamBindingToken{}, false
+	}
+	if request.ActivityType == ActivityNone {
+		if request.RunID != "" || request.ActivityEpoch != 0 {
+			return TeamBindingToken{}, false
+		}
+	} else if !knownActivityType(request.ActivityType) || request.RunID == "" || request.ActivityEpoch == 0 {
+		return TeamBindingToken{}, false
+	}
+	if t.binding.OwnerToken != "" {
+		if t.binding.OwnerToken != request.OwnerToken || t.binding.Purpose != request.Purpose ||
+			t.binding.ActivityType != request.ActivityType || t.binding.RunID != request.RunID ||
+			t.binding.ActivityEpoch != request.ActivityEpoch {
+			return TeamBindingToken{}, false
+		}
+		if request.PartyID != 0 && t.binding.PartyID != 0 && t.binding.PartyID != request.PartyID {
+			return TeamBindingToken{}, false
+		}
+		if t.binding.PartyID == 0 && request.PartyID != 0 {
+			// Server-assigned PartyID refines the same ownership incarnation.
+			// Keeping the revision stable preserves the exact release token.
+			t.binding.PartyID = request.PartyID
+		}
+		t.purpose = request.Purpose
+		return TeamBindingToken{OwnerToken: request.OwnerToken, Revision: t.binding.Revision}, true
+	}
+	t.bindingRevision++
+	t.binding = TeamBinding{
+		Purpose: request.Purpose, ActivityType: request.ActivityType, RunID: request.RunID,
+		ActivityEpoch: request.ActivityEpoch, PartyID: request.PartyID,
+		OwnerToken: request.OwnerToken, Revision: t.bindingRevision,
+	}
+	t.purpose = request.Purpose
+	return TeamBindingToken{OwnerToken: request.OwnerToken, Revision: t.binding.Revision}, true
+}
+
+func (t *TeamState) ReleaseBinding(token TeamBindingToken) bool {
+	if t == nil || !token.Valid() || t.binding.OwnerToken != token.OwnerToken ||
+		t.binding.Revision != token.Revision {
+		return false
+	}
+	if t.pendingMemberMutation.Valid() &&
+		t.pendingMemberMutation.bindingRevision == token.Revision &&
+		t.pendingMemberMutation.ownerToken == token.OwnerToken {
+		return false
+	}
+	t.binding = TeamBinding{}
+	t.purpose = TeamPurposeNone
+	return true
+}
+
+func (t *TeamState) Binding() TeamBinding {
+	if t == nil {
+		return TeamBinding{}
+	}
+	return t.binding
+}
+
+func (t *TeamState) clearBindingAuthoritative() {
+	if t == nil {
+		return
+	}
+	if t.binding.OwnerToken != "" {
+		t.bindingRevision++
+	}
+	t.binding = TeamBinding{}
+	t.purpose = TeamPurposeNone
+}
+
+func (t *TeamState) reconcileBindingPartyID(teamID uint32) {
+	if t == nil {
+		return
+	}
+	if teamID == 0 {
+		if t.binding.OwnerToken != "" && t.binding.PartyID == 0 {
+			// A no-team snapshot can race ahead of the create/join response that
+			// completes this claim. Only the owner or explicit membership loss may
+			// release an unassigned-party ownership incarnation.
+			return
+		}
+		t.clearBindingAuthoritative()
+		return
+	}
+	if t.binding.OwnerToken == "" {
+		return
+	}
+	if t.binding.PartyID == 0 {
+		// Joining/creating the server team completes the pre-team claim without
+		// changing its owner token or revision.
+		t.binding.PartyID = teamID
+		return
+	}
+	if t.binding.PartyID != teamID {
+		t.clearBindingAuthoritative()
 	}
 }
 
 func (t *TeamState) Purpose() TeamPurpose {
 	if t == nil || t.teamID == 0 {
 		return TeamPurposeNone
+	}
+	if t.binding.Purpose != TeamPurposeNone {
+		return t.binding.Purpose
 	}
 	if t.purpose == TeamPurposeNone {
 		return TeamPurposeNormalGroup
@@ -161,7 +327,7 @@ func (t *TeamState) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	case gsteam.SyncGetApply:
 		t.onJoinRequest(packet.Payload, now)
 	case gsteam.SyncSelfInfo:
-		t.onSelfInfo(packet.Payload)
+		t.onSelfInfo(packet.Payload, now)
 	case gsteam.SyncCreateOK:
 		t.onCreateOK(packet.Payload)
 	case gsteam.SyncSelfAdd:
@@ -170,7 +336,7 @@ func (t *TeamState) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	case gsteam.SyncAddMember:
 		t.onAddMember(packet.Payload, now)
 	case gsteam.SyncLeave:
-		t.onLeave(packet.Payload)
+		t.onLeave(packet.Payload, now)
 	case gsteam.SyncMemberState:
 		t.onMemberState(packet.Payload)
 	case gsteam.SyncChangeLeader:
@@ -192,6 +358,7 @@ func (t *TeamState) onCreateOK(payload []byte) {
 	}
 	previous := t.teamID
 	t.teamID = result.TeamID
+	t.reconcileBindingPartyID(t.teamID)
 	if t.purpose == TeamPurposeNone {
 		t.purpose = TeamPurposeNormalGroup
 	}
@@ -237,7 +404,8 @@ func (t *TeamState) onInvite(payload []byte, now time.Time) {
 		t.log.Event("TEAM_INVITE_SKIP", "reason", "organization_gate", "leader", invite.Name)
 		return
 	}
-	if repliedAt, seen := t.repliedTo[invite.LeaderID]; seen && now.Sub(repliedAt) < 30*time.Second {
+	t.pruneReplyHistory(now)
+	if repliedAt, seen := t.repliedTo[invite.LeaderID]; seen && now.Sub(repliedAt) < teamReplyHistoryTTL {
 		t.log.Event("TEAM_INVITE_SKIP", "reason", "already_replied", "leader", invite.Name)
 		return
 	}
@@ -274,10 +442,17 @@ func (t *TeamState) onJoinRequest(payload []byte, now time.Time) {
 		t.log.Event("TEAM_JOIN_REQUEST_SKIP", "player", request.Name, "reason", "organization_gate")
 		return
 	}
+	t.prunePendingJoins(now)
 	for _, pending := range t.pendingJoins {
 		if pending.request.PlayerID == request.PlayerID {
 			return
 		}
+	}
+	if len(t.pendingJoins) >= teamPendingJoinLimit {
+		t.log.Event("TEAM_JOIN_REQUEST_SKIP", "player", request.Name,
+			"player_id", request.PlayerID, "reason", "queue_full",
+			"queue_depth", len(t.pendingJoins))
+		return
 	}
 	t.pendingJoins = append(t.pendingJoins, pendingTeamJoin{request: request, receivedAt: now})
 	t.log.Event("TEAM_ACCEPT_MEMBER_QUEUED", "player", request.Name, "player_id", request.PlayerID)
@@ -285,7 +460,7 @@ func (t *TeamState) onJoinRequest(payload []byte, now time.Time) {
 
 // onSelfInfo cập nhật trạng thái đội của chính bot. Đây là bằng chứng duy nhất
 // đáng tin cho biết bot đã ở trong đội.
-func (t *TeamState) onSelfInfo(payload []byte) {
+func (t *TeamState) onSelfInfo(payload []byte, now time.Time) {
 	info, ok := gsteam.ParseSelfInfo(payload)
 	if !ok {
 		t.log.Error("TEAM_SELF_INFO_PARSE_FAIL", "bytes", len(payload))
@@ -296,8 +471,15 @@ func (t *TeamState) onSelfInfo(payload []byte) {
 	t.membershipPendingAt = time.Time{}
 	t.membershipObserved = false
 	t.teamID = info.TeamID
+	previousPurpose := t.binding.Purpose
+	t.reconcileBindingPartyID(t.teamID)
+	t.resolvePendingMemberMutation(memberListContains(info.Members, t.pendingMemberMutation.playerID),
+		"self_info", now)
 	if t.teamID == 0 {
-		t.purpose = TeamPurposeNone
+		// Assigned-party ownership was cleared; an in-flight pre-party claim is
+		// deliberately retained until its exact owner or explicit leave releases it.
+	} else if previousPurpose != TeamPurposeNone && t.binding.Purpose == TeamPurposeNone {
+		t.purpose = TeamPurposeNormalGroup
 	} else if t.purpose == TeamPurposeNone {
 		t.purpose = TeamPurposeNormalGroup
 	}
@@ -343,6 +525,9 @@ func (t *TeamState) onAddMember(payload []byte, now time.Time) {
 	if t.teamID == 0 {
 		t.expectMembershipSnapshot(now, true)
 	}
+	if t.pendingMemberMutation.Valid() && member.PlayerID == t.pendingMemberMutation.playerID {
+		t.resolvePendingMemberMutation(true, "add_member", now)
+	}
 	for index := range t.members {
 		if t.members[index].PlayerID == member.PlayerID {
 			t.members[index] = member
@@ -361,16 +546,20 @@ func (t *TeamState) onAddMember(payload []byte, now time.Time) {
 }
 
 // onLeave xử lý việc một thành viên rời đội, kể cả chính bot.
-func (t *TeamState) onLeave(payload []byte) {
+func (t *TeamState) onLeave(payload []byte, now time.Time) {
 	playerID, ok := gsteam.ParseLeave(payload)
 	if !ok {
 		return
 	}
 	t.log.Event("TEAM_MEMBER_LEFT", "player_id", playerID)
+	if t.pendingMemberMutation.Valid() && t.pendingMemberMutation.playerID == playerID {
+		t.resolvePendingMemberMutation(false, "member_left", now)
+	}
 	if t.selfPlayerID != 0 && playerID == t.selfPlayerID {
+		t.resolvePendingMemberMutation(false, "self_left", now)
 		t.log.Event("TEAM_LEFT", "team_id", t.teamID)
 		t.teamID, t.leaderID, t.members = 0, 0, nil
-		t.purpose = TeamPurposeNone
+		t.clearBindingAuthoritative()
 		t.selfCreatedTeam = false
 		t.snapshotKnown = true
 		t.membershipPendingAt = time.Time{}
@@ -391,8 +580,10 @@ func (t *TeamState) onLeave(payload []byte) {
 	t.members = remaining
 	t.revision++
 	if len(t.members) <= 1 {
+		t.resolvePendingMemberMutation(false, "team_disbanded", now)
 		t.log.Event("TEAM_DISBANDED", "team_id", t.teamID)
 		t.teamID, t.leaderID, t.members = 0, 0, nil
+		t.clearBindingAuthoritative()
 		t.selfCreatedTeam = false
 		clear(t.repliedTo)
 	}
@@ -481,6 +672,7 @@ func (t *TeamState) onChangeLeader(payload []byte) {
 // Tick gửi gói trả lời lời mời khi đã tới hẹn. Gọi định kỳ từ vòng lặp chính.
 func (t *TeamState) Tick(now time.Time) bool {
 	t.lastStepError = nil
+	t.pruneReplyHistory(now)
 	if t.tickJoinRequest(now) {
 		return true
 	}
@@ -532,43 +724,90 @@ func (t *TeamState) Tick(now time.Time) bool {
 }
 
 func (t *TeamState) tickJoinRequest(now time.Time) bool {
+	if t.pendingMemberMutation.Valid() {
+		return false
+	}
 	for len(t.pendingJoins) != 0 {
-		pending := t.pendingJoins[0]
+		pending := &t.pendingJoins[0]
 		if !pending.retryAt.IsZero() && now.Before(pending.retryAt) {
 			return false
 		}
-		t.pendingJoins[0] = pendingTeamJoin{}
-		t.pendingJoins = t.pendingJoins[1:]
 		if now.Sub(pending.receivedAt) > teamRequestTTL || pending.request.PlayerID == 0 ||
 			!t.allowed(pending.request.Name) || t.workflowGate != nil && !t.workflowGate() ||
 			t.joinGate != nil && !t.joinGate(pending.request.Name) {
 			t.log.Event("TEAM_JOIN_REQUEST_DROP", "player", pending.request.Name,
 				"player_id", pending.request.PlayerID, "reason", "expired_or_policy_changed")
+			t.popPendingJoin()
 			continue
+		}
+		binding := t.binding
+		if binding.OwnerToken == "" || binding.Revision == 0 {
+			return false
+		}
+		t.pendingMemberMutation = pendingTeamMemberMutation{
+			playerID: pending.request.PlayerID, bindingRevision: binding.Revision,
+			ownerToken: binding.OwnerToken, sentAt: now,
+			deadline: now.Add(teamMemberMutationTimeout),
 		}
 		if err := t.send.Send(gsteam.BuildAcceptMember(pending.request.PlayerID, true)); err != nil {
 			if SendThrottled(err) {
+				t.pendingMemberMutation = pendingTeamMemberMutation{}
 				pending.retryAt = now.Add(teamSendRetry)
-				t.pendingJoins = append([]pendingTeamJoin{pending}, t.pendingJoins...)
 				return true
 			}
 			t.log.Error("TEAM_ACCEPT_MEMBER_SEND_FAIL", "player", pending.request.Name, "error", err)
 			t.lastStepError = err
-			pending.retryAt = now.Add(teamSendRetry)
-			t.pendingJoins = append([]pendingTeamJoin{pending}, t.pendingJoins...)
+			// A transport error may happen after the packet reached the socket. Drop
+			// the queue entry and reconcile authoritatively instead of resending it.
+			t.popPendingJoin()
 			return true
 		}
-		t.log.Event("TEAM_ACCEPT_MEMBER_SENT", "player", pending.request.Name)
+		t.log.Event("TEAM_ACCEPT_MEMBER_SENT", "player", pending.request.Name,
+			"player_id", pending.request.PlayerID, "binding_revision", binding.Revision,
+			"deadline", t.pendingMemberMutation.deadline.Unix())
+		t.popPendingJoin()
 		return true
 	}
 	return false
+}
+
+func (t *TeamState) pruneReplyHistory(now time.Time) {
+	if len(t.repliedTo) == 0 || !t.replyPrunedAt.IsZero() &&
+		now.Sub(t.replyPrunedAt) < teamReplyPruneInterval {
+		return
+	}
+	t.replyPrunedAt = now
+	for playerID, repliedAt := range t.repliedTo {
+		if repliedAt.IsZero() || now.Sub(repliedAt) >= teamReplyHistoryTTL {
+			delete(t.repliedTo, playerID)
+		}
+	}
+}
+
+func (t *TeamState) prunePendingJoins(now time.Time) {
+	if len(t.pendingJoins) == 0 {
+		return
+	}
+	kept := t.pendingJoins[:0]
+	for _, pending := range t.pendingJoins {
+		if pending.request.PlayerID != 0 && now.Sub(pending.receivedAt) <= teamRequestTTL {
+			kept = append(kept, pending)
+		}
+	}
+	clear(t.pendingJoins[len(kept):])
+	t.pendingJoins = kept
+}
+
+func (t *TeamState) popPendingJoin() {
+	t.pendingJoins[0] = pendingTeamJoin{}
+	t.pendingJoins = t.pendingJoins[1:]
 }
 
 func (t *TeamState) ActionReady(now time.Time) bool {
 	if t == nil {
 		return false
 	}
-	joinReady := len(t.pendingJoins) != 0 &&
+	joinReady := !t.pendingMemberMutation.Valid() && len(t.pendingJoins) != 0 &&
 		(t.pendingJoins[0].retryAt.IsZero() || !now.Before(t.pendingJoins[0].retryAt))
 	return joinReady || !t.pendingReplyAt.IsZero() && !now.Before(t.pendingReplyAt)
 }
@@ -617,6 +856,71 @@ func (t *TeamState) SnapshotKnown() bool {
 	return t != nil && (t.snapshotKnown || t.teamID != 0)
 }
 
+// MembershipPending stays true until SELF_INFO or the bounded solo fallback
+// clears the request. Reserving an activity before that point would let a late
+// normal-team receipt overwrite the event team binding.
+func (t *TeamState) MembershipPending() bool {
+	return t != nil && !t.membershipPendingAt.IsZero()
+}
+
+func (t *TeamState) MembershipObservedPending() bool {
+	return t != nil && t.membershipObserved && !t.membershipPendingAt.IsZero()
+}
+
+func (t *TeamState) MemberMutationPending() bool {
+	return t != nil && t.pendingMemberMutation.Valid()
+}
+
+func (t *TeamState) MemberMutationDeadline() time.Time {
+	if t == nil || !t.pendingMemberMutation.Valid() {
+		return time.Time{}
+	}
+	return t.pendingMemberMutation.deadline
+}
+
+func (t *TeamState) MemberMutationNeedsReconcile(now time.Time) bool {
+	return t != nil && t.pendingMemberMutation.Valid() &&
+		!now.Before(t.pendingMemberMutation.deadline)
+}
+
+func (t *TeamState) resolvePendingMemberMutation(memberPresent bool, source string, now time.Time) {
+	if t == nil || !t.pendingMemberMutation.Valid() {
+		return
+	}
+	pending := t.pendingMemberMutation
+	t.pendingMemberMutation = pendingTeamMemberMutation{}
+	ownerCurrent := t.binding.OwnerToken == pending.ownerToken &&
+		t.binding.Revision == pending.bindingRevision
+	if memberPresent && !ownerCurrent && t.binding.OwnerToken != "" {
+		// The packet is still authoritative roster truth, but it belongs to an old
+		// owner incarnation and must not be allowed to advance a newer party owner.
+		t.clearBindingAuthoritative()
+	}
+	t.log.Event("TEAM_MEMBER_MUTATION_RECONCILED",
+		"player_id", pending.playerID, "member_present", memberPresent,
+		"source", source, "binding_revision", pending.bindingRevision,
+		"owner_current", ownerCurrent, "wait_ms", elapsedSince(now, pending.sentAt).Milliseconds())
+}
+
+func elapsedSince(now, since time.Time) time.Duration {
+	if now.IsZero() || since.IsZero() || now.Before(since) {
+		return 0
+	}
+	return now.Sub(since)
+}
+
+func memberListContains(members []gsteam.Member, playerID uint32) bool {
+	if playerID == 0 {
+		return false
+	}
+	for _, member := range members {
+		if member.PlayerID == playerID {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *TeamState) canAssumeNoTeamSnapshot(now time.Time) bool {
 	if t == nil || t.teamID != 0 {
 		return false
@@ -633,7 +937,7 @@ func (t *TeamState) assumeNoTeamSnapshot(now time.Time) bool {
 		return false
 	}
 	t.teamID, t.leaderID, t.members = 0, 0, nil
-	t.purpose = TeamPurposeNone
+	t.reconcileBindingPartyID(0)
 	t.selfCreatedTeam = false
 	t.snapshotKnown = true
 	t.membershipPendingAt = time.Time{}

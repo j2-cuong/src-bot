@@ -5,9 +5,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/botbehavior"
@@ -40,9 +42,29 @@ const (
 
 const playerExchangePacketSize = 23
 
-const gameLoginTimeout = 30 * time.Second
-
 const minBrainInterval = 150 * time.Millisecond
+
+const licenseSessionDisconnectSpread = 10 * time.Second
+
+const (
+	sessionReadWakeInterval = 2 * time.Second
+	securityFrameStallLimit = 8 * time.Second
+	writeDeadlineWindow     = 3 * time.Second
+	writeDeadlineMinimum    = 2 * time.Second
+	sendThrottleLogInterval = 30 * time.Second
+)
+
+type reconnectClass uint8
+
+const (
+	reconnectNone reconnectClass = iota
+	reconnectNetwork
+	reconnectTimeout
+	reconnectProtocol
+	reconnectRecovery
+	reconnectLicense
+	reconnectOther
+)
 
 // gameServerExchange là tín hiệu điều khiển transport, không phải lỗi phiên.
 // Server gửi GUID mới cùng cổng GS đích; client phải nối thẳng sang GS đó thay
@@ -79,7 +101,11 @@ type secureSender struct {
 	stream      *securityStream
 	conn        net.Conn
 	limiter     *botbehavior.PacketLimiter
-	sentPackets uint64
+	gsLimiter   *botbehavior.PacketLimiter
+	metrics     *gsNetworkMetrics
+	sentPackets atomic.Uint64
+	failed      atomic.Bool
+	writeUntil  time.Time
 	capture     *gscapture.Recorder
 	captureErr  func(error)
 	throttled   func(uint8)
@@ -88,31 +114,111 @@ type secureSender struct {
 // Send gửi một gói đã dựng sẵn ra GameServer.
 func (s *secureSender) Send(packet []byte) error {
 	if len(packet) == 0 {
+		if s.metrics != nil {
+			s.metrics.sendRejected.Add(1)
+		}
 		return errors.New("cannot send an empty packet")
 	}
-	if !packetLimiterExempt(packet[0]) && !s.limiter.Allow(time.Now()) {
-		if s.throttled != nil {
-			s.throttled(packet[0])
+	if s.failed.Load() {
+		if s.metrics != nil {
+			s.metrics.sendRejected.Add(1)
 		}
-		return botbehavior.ErrSendThrottled
+		return errSecurityStreamClosed
+	}
+	if !licenseTransportReply(packet[0]) {
+		if err := runtimeLicenseAllowed(); err != nil {
+			if s.metrics != nil {
+				s.metrics.sendRejected.Add(1)
+			}
+			return err
+		}
+	}
+	now := time.Now()
+	lane := botbehavior.OutboundProtocolLane(packet[0])
+	if !packetLimiterExempt(packet[0]) {
+		if !s.gsLimiter.AllowPacket(packet, now) {
+			if s.metrics != nil {
+				s.metrics.packetThrottled(lane, true)
+			}
+			if s.throttled != nil {
+				s.throttled(packet[0])
+			}
+			return botbehavior.ErrSendThrottled
+		}
+		if !s.limiter.AllowPacket(packet, now) {
+			if s.metrics != nil {
+				s.metrics.packetThrottled(lane, false)
+			}
+			if s.throttled != nil {
+				s.throttled(packet[0])
+			}
+			return botbehavior.ErrSendThrottled
+		}
+		if s.metrics != nil {
+			s.metrics.packetAllowed(lane)
+		}
+	} else if s.metrics != nil {
+		s.metrics.exemptPackets.Add(1)
 	}
 	s.mu.Lock()
-	_ = s.conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-	err := s.stream.send(packet)
-	_ = s.conn.SetWriteDeadline(time.Time{})
+	if s.failed.Load() {
+		s.mu.Unlock()
+		if s.metrics != nil {
+			s.metrics.sendRejected.Add(1)
+		}
+		return errSecurityStreamClosed
+	}
+	if !licenseTransportReply(packet[0]) {
+		if err := runtimeLicenseAllowed(); err != nil {
+			s.mu.Unlock()
+			if s.metrics != nil {
+				s.metrics.sendRejected.Add(1)
+			}
+			return err
+		}
+	}
+	var err error
+	if s.writeUntil.Sub(now) < writeDeadlineMinimum {
+		s.writeUntil = now.Add(writeDeadlineWindow)
+		err = s.conn.SetWriteDeadline(s.writeUntil)
+	}
 	if err == nil {
-		s.sentPackets++
+		err = s.stream.send(packet)
+	}
+	if err == nil {
+		s.sentPackets.Add(1)
+		if s.metrics != nil {
+			s.metrics.sent(len(packet))
+		}
+	} else {
+		// A failed framed write has uncertain delivery. Fence the stream and
+		// force a reconnect so the bot first rebuilds authoritative GS state
+		// instead of retrying another action on a damaged cipher stream.
+		s.failed.Store(true)
+		if s.metrics != nil {
+			s.metrics.sendFailures.Add(1)
+		}
+		_ = s.conn.Close()
 	}
 	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	if s.capture != nil {
-		if err := s.capture.Record(gscapture.DirectionC2S, packet, time.Now()); err != nil && s.captureErr != nil {
+		if err := s.capture.Record(gscapture.DirectionC2S, packet, now); err != nil && s.captureErr != nil {
 			s.captureErr(err)
 		}
 	}
 	return nil
+}
+
+func licenseTransportReply(protocol uint8) bool {
+	switch protocol {
+	case replyLockCode, replyPing, replyGameCode:
+		return true
+	default:
+		return false
+	}
 }
 
 func packetLimiterExempt(protocol uint8) bool {
@@ -125,40 +231,48 @@ func packetLimiterExempt(protocol uint8) bool {
 }
 
 func (s *secureSender) SentPackets() uint64 {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.sentPackets
+	return s.sentPackets.Load()
 }
 
 func (s *secureSender) PacketBudgetEnabled() bool {
-	return s != nil && s.limiter != nil
+	return s != nil && (s.limiter != nil || s.gsLimiter != nil)
 }
 
 // gameSession là một phiên đã vào game: đọc luồng packet, tự trả lời các gói
 // giữ kết nối và đẩy phần còn lại cho hành vi bot.
 type gameSession struct {
-	account    string
-	role       string
-	conn       net.Conn
-	stream     *securityStream
-	table      *gsprotocol.Table
-	packets    *gsprotocol.Stream
-	sender     *secureSender
-	bot        *botbehavior.Bot
-	log        *botlog.Logger
-	started    time.Time
-	playerID   uint32
-	onLoggedIn func()
+	account     string
+	role        string
+	conn        net.Conn
+	stream      *securityStream
+	table       *gsprotocol.Table
+	packets     *gsprotocol.Stream
+	sender      *secureSender
+	bot         *botbehavior.Bot
+	log         *botlog.Logger
+	started     time.Time
+	gsEndpoint  string
+	metrics     *gsNetworkMetrics
+	accountHash [16]byte
+	playerID    uint32
+	onLoggedIn  func()
 
-	syncAckSent      bool
-	loginCompletedAt time.Time
-	lastUnknownLog   time.Time
-	capture          *gscapture.Recorder
-	lastCaptureError time.Time
-	throttleMu       sync.Mutex
-	lastThrottleLog  time.Time
-	lastLifeState    botbehavior.CharacterLifeState
-	sawReviving      bool
+	syncAckSent         bool
+	syncAckSentAt       time.Time
+	loginCompletedAt    time.Time
+	lastUnknownLog      time.Time
+	capture             *gscapture.Recorder
+	lastCaptureError    atomic.Int64
+	lastThrottleLog     atomic.Int64
+	finished            atomic.Bool
+	lastLifeState       botbehavior.CharacterLifeState
+	sawReviving         bool
+	initialReadWake     time.Duration
+	packetBatch         []gsprotocol.Packet
+	unknownBatch        []gsprotocol.UnknownProtocol
+	protocolAnomalies   []time.Time
+	lastProtocolDesyncs int
+	licenseDrainUntil   time.Time
 }
 
 // newGameSession dựng một phiên trên kết nối GameServer đã bắt tay xong.
@@ -170,15 +284,32 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 	table *gsprotocol.Table, router botbehavior.Router, granter botbehavior.ItemGranter,
 	config botbehavior.Config, log *botlog.Logger, roleCreated bool,
 	organization botbehavior.OrganizationHooks, onLoggedIn func()) *gameSession {
+	if conn != nil && conn.RemoteAddr() != nil && config.Phase7ClockEnabled {
+		config.Phase7ClockScope = strings.ToLower(conn.RemoteAddr().Network() + ":" + conn.RemoteAddr().String() +
+			"|" + config.Phase7ScheduleTimezone)
+	}
 
 	capture := gscapture.New(log.BotID())
 	if capture != nil {
 		log.SetStateObserver(capture.ObserveState)
 	}
-	sender := &secureSender{stream: stream, conn: conn, limiter: runtimePacketLimiter, capture: capture}
+	var endpoint string
+	var budget *gsPacketBudget
+	if conn != nil && conn.RemoteAddr() != nil {
+		endpoint = conn.RemoteAddr().String()
+		budget = runtimeGSPacketBudgets.For(conn.RemoteAddr())
+	}
+	sender := &secureSender{
+		stream: stream, conn: conn, limiter: runtimePacketLimiter, capture: capture,
+	}
+	if budget != nil {
+		sender.gsLimiter = budget.limiter
+		sender.metrics = budget.metrics
+	}
 	// Mỗi tài khoản một seed riêng để đàn bot không đồng pha: nếu tất cả cùng
 	// chọn đích và cùng đổi region một lúc thì tải dồn vào GameServer theo đợt.
-	seed := int64(binary.LittleEndian.Uint32(md5Sum(strings.ToLower(account))[:4]))
+	accountHash := md5Sum(strings.ToLower(account))
+	seed := int64(binary.LittleEndian.Uint32(accountHash[:4]))
 	session := &gameSession{
 		account: account,
 		role:    role,
@@ -192,9 +323,19 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 			runtimeItemLimiter, runtimeCraftCatalog,
 			role, seed, roleCreated,
 			organization),
-		log:        log,
-		started:    time.Now(),
-		onLoggedIn: onLoggedIn,
+		log:               log,
+		started:           time.Now(),
+		gsEndpoint:        endpoint,
+		metrics:           sender.metrics,
+		accountHash:       accountHash,
+		onLoggedIn:        onLoggedIn,
+		initialReadWake:   initialSessionReadWake(accountHash),
+		packetBatch:       make([]gsprotocol.Packet, 0, 8),
+		unknownBatch:      make([]gsprotocol.UnknownProtocol, 0, 2),
+		protocolAnomalies: make([]time.Time, 0, runtimeProtocolAnomalyLimit),
+	}
+	if session.metrics != nil {
+		session.metrics.sessionStarted()
 	}
 	sender.captureErr = session.reportCaptureError
 	sender.throttled = session.reportSendThrottled
@@ -203,7 +344,6 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 
 // run chạy vòng lặp đọc cho tới khi mất kết nối hoặc gặp lỗi không phục hồi được.
 func (s *gameSession) run() error {
-	defer s.log.Close()
 	defer func() {
 		if s.capture != nil {
 			s.reportCaptureError(s.capture.Close())
@@ -212,35 +352,80 @@ func (s *gameSession) run() error {
 	fixed, dynamic := s.table.Counts()
 	s.log.ObserveState("LIFECYCLE:LOGIN_SYNC", "LOGIN_SYNC")
 	s.log.Event("GS_SESSION_START",
+		"gs_endpoint", s.gsEndpoint,
 		"protocol_table", s.table.Len(), "fixed", fixed, "dynamic", dynamic,
 		"verified_overrides", fmt.Sprint(s.table.VerifiedIDs()))
 
 	defer s.bot.Close(time.Now())
 
 	lastBrain := time.Time{}
+	readWakeAt := time.Now().Add(s.initialReadWake)
+	if err := s.conn.SetReadDeadline(readWakeAt); err != nil {
+		return fmt.Errorf("set GS read deadline: %w", err)
+	}
 	for {
-		_ = s.conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 		payload, err := s.stream.recv()
 		now := time.Now()
 		if err != nil {
 			if networkError, ok := err.(net.Error); ok && networkError.Timeout() {
-				if s.loginCompletedAt.IsZero() && now.Sub(s.started) >= gameLoginTimeout {
-					return errors.New("GAME_ENTER_TIMEOUT")
+				partialFrameAge := s.stream.partialFrameAge(now)
+				if s.metrics != nil {
+					s.metrics.readWakes.Add(1)
+					if partialFrameAge > 0 {
+						s.metrics.partialReadWakes.Add(1)
+					}
+					s.metrics.maybeReport(s.log, now)
+				}
+				if partialFrameAge >= securityFrameStallLimit {
+					return fmt.Errorf("SECURITY_FRAME_STALLED: age=%s", partialFrameAge.Round(time.Millisecond))
+				}
+				if s.loginCompletedAt.IsZero() {
+					if s.syncAckSent && !s.syncAckSentAt.IsZero() {
+						if now.Sub(s.syncAckSentAt) >= runtimeGameEnterTimeout {
+							return errors.New("GAME_READY_TIMEOUT")
+						}
+					} else if now.Sub(s.started) >= runtimeGameEnterTimeout {
+						return errors.New("GAME_ENTER_TIMEOUT")
+					}
 				}
 				// Hết thời gian chờ đọc là bình thường: server chỉ gửi khi có
 				// việc. Dùng nhịp này để chạy các quyết định theo thời gian.
-				if err := s.tickBot(now); err != nil {
-					return err
+				if partialFrameAge == 0 && (lastBrain.IsZero() || now.Sub(lastBrain) >= minBrainInterval) {
+					if err := s.tickBot(now); err != nil {
+						return err
+					}
+					lastBrain = now
 				}
-				lastBrain = now
+				readWakeAt = now.Add(sessionReadWakeInterval)
+				if err := s.conn.SetReadDeadline(readWakeAt); err != nil {
+					return fmt.Errorf("refresh GS read deadline: %w", err)
+				}
 				continue
 			}
 			return err
 		}
 
-		packets, unknowns := s.packets.Feed(payload)
+		packets, unknowns := s.packets.FeedInto(payload, s.packetBatch, s.unknownBatch)
+		s.packetBatch, s.unknownBatch = packets, unknowns
+		if s.metrics != nil {
+			s.metrics.received(len(payload), len(packets))
+		}
 		for _, unknown := range unknowns {
 			s.reportUnknown(unknown, now)
+		}
+		if anomalies, tripped := s.observeProtocolAnomalies(now, len(unknowns), s.packets.Desyncs()); tripped {
+			s.log.Error("GS_PROTOCOL_FAIL_CLOSED",
+				"anomalies", anomalies,
+				"threshold", runtimeProtocolAnomalyLimit,
+				"window", runtimeProtocolAnomalyWindow,
+				"desyncs", s.packets.Desyncs(),
+				"seen", s.packets.UnknownSummary(),
+				"action", "reconnect")
+			return fmt.Errorf("GS_PROTOCOL_FAIL_CLOSED: anomalies=%d threshold=%d window=%s desyncs=%d",
+				anomalies, runtimeProtocolAnomalyLimit, runtimeProtocolAnomalyWindow, s.packets.Desyncs())
+		}
+		if s.metrics != nil {
+			s.metrics.maybeReport(s.log, now)
 		}
 		urgent := false
 		for _, packet := range packets {
@@ -262,12 +447,88 @@ func (s *gameSession) run() error {
 	}
 }
 
+// observeProtocolAnomalies counts dropped/misaligned protocol buffers in a
+// bounded sliding window. Reaching the limit is checked before dispatch and
+// Tick, so the session cannot act on a threshold-crossing partial snapshot.
+func (s *gameSession) observeProtocolAnomalies(now time.Time, unknownCount, totalDesyncs int) (int, bool) {
+	if s == nil {
+		return 0, false
+	}
+	desyncDelta := totalDesyncs - s.lastProtocolDesyncs
+	if desyncDelta < 0 {
+		desyncDelta = totalDesyncs
+	}
+	s.lastProtocolDesyncs = totalDesyncs
+	anomalyCount := unknownCount
+	if desyncDelta > anomalyCount {
+		anomalyCount = desyncDelta
+	}
+	if anomalyCount <= 0 {
+		return len(s.protocolAnomalies), false
+	}
+
+	limit := runtimeProtocolAnomalyLimit
+	if limit < 1 {
+		limit = 1
+	}
+	window := runtimeProtocolAnomalyWindow
+	if window <= 0 {
+		window = 30 * time.Second
+	}
+	cutoff := now.Add(-window)
+	kept := 0
+	for _, observedAt := range s.protocolAnomalies {
+		if observedAt.Before(cutoff) {
+			continue
+		}
+		s.protocolAnomalies[kept] = observedAt
+		kept++
+	}
+	s.protocolAnomalies = s.protocolAnomalies[:kept]
+	for i := 0; i < anomalyCount && len(s.protocolAnomalies) < limit; i++ {
+		s.protocolAnomalies = append(s.protocolAnomalies, now)
+	}
+	tripped := len(s.protocolAnomalies) >= limit
+	if s.metrics != nil {
+		s.metrics.protocolAnomaly(unknownCount, desyncDelta, anomalyCount, tripped)
+	}
+	return len(s.protocolAnomalies), tripped
+}
+
 func (s *gameSession) tickBot(now time.Time) error {
+	if err := runtimeLicenseAllowed(); err != nil {
+		if s.licenseDrainUntil.IsZero() {
+			delay := licenseSessionDisconnectDelay(s.accountHash)
+			s.licenseDrainUntil = now.Add(delay)
+			s.log.Event("LICENSE_SESSION_QUIESCE",
+				"disconnect_delay_ms", delay.Milliseconds(),
+				"error", clean(err))
+		}
+		// The sender already rejects gameplay packets. Keeping only transport
+		// replies alive for a bounded, deterministic delay avoids 300 sockets
+		// closing on the same scheduler tick without extending licensed actions.
+		if now.Before(s.licenseDrainUntil) {
+			return nil
+		}
+		return fmt.Errorf("LICENSE_GUARD: %w", err)
+	}
+	if !s.licenseDrainUntil.IsZero() {
+		s.log.Event("LICENSE_SESSION_RESUMED")
+		s.licenseDrainUntil = time.Time{}
+	}
 	s.bot.Tick(now)
 	if reason, requested := s.bot.TakeSessionRecoveryRequest(); requested {
 		return fmt.Errorf("BOT_SESSION_RECOVERY: %s", reason)
 	}
 	return nil
+}
+
+func licenseSessionDisconnectDelay(accountHash [16]byte) time.Duration {
+	spreadMilliseconds := uint64(licenseSessionDisconnectSpread / time.Millisecond)
+	if spreadMilliseconds == 0 {
+		return 0
+	}
+	return time.Duration(binary.LittleEndian.Uint64(accountHash[8:])%spreadMilliseconds) * time.Millisecond
 }
 
 func (s *gameSession) observeLifecycleState() {
@@ -301,24 +562,33 @@ func (s *gameSession) reportCaptureError(err error) {
 		return
 	}
 	now := time.Now()
-	if !s.lastCaptureError.IsZero() && now.Sub(s.lastCaptureError) < time.Minute {
+	if !claimRateLimitedLog(&s.lastCaptureError, now, time.Minute) {
 		return
 	}
-	s.lastCaptureError = now
 	s.log.Error("PHASE6_CAPTURE_ERROR", "error", err)
 }
 
 func (s *gameSession) reportSendThrottled(protocol uint8) {
 	now := time.Now()
-	s.throttleMu.Lock()
-	if !s.lastThrottleLog.IsZero() && now.Sub(s.lastThrottleLog) < time.Second {
-		s.throttleMu.Unlock()
+	if !claimRateLimitedLog(&s.lastThrottleLog, now, sendThrottleLogInterval) {
 		return
 	}
-	s.lastThrottleLog = now
-	s.throttleMu.Unlock()
 	s.log.Error("PACKET_CIRCUIT_BREAKER_OPEN", "protocol", protocol,
+		"lane", botbehavior.OutboundProtocolLane(protocol),
 		"sent", false, "retry", true)
+}
+
+func claimRateLimitedLog(last *atomic.Int64, now time.Time, interval time.Duration) bool {
+	current := now.UnixNano()
+	for {
+		previous := last.Load()
+		if previous != 0 && current-previous < interval.Nanoseconds() {
+			return false
+		}
+		if last.CompareAndSwap(previous, current) {
+			return true
+		}
+	}
 }
 
 func urgentBrainPacket(packet gsprotocol.Packet) bool {
@@ -432,14 +702,14 @@ func (s *gameSession) sendSyncAck(now time.Time) error {
 		s.log.Error("GS_SYNC_ACK_SKIP", "reason", "chưa biết player id")
 		return errors.New("PLAYER_ID_MISSING")
 	}
-	accountHash := md5Sum(strings.ToLower(s.account))
-	hardwareID := binary.LittleEndian.Uint32(accountHash[:4])
-	seed := binary.LittleEndian.Uint32(accountHash[4:8])
+	hardwareID := binary.LittleEndian.Uint32(s.accountHash[:4])
+	seed := binary.LittleEndian.Uint32(s.accountHash[4:8])
 	if err := s.sender.Send(buildSyncEnd(s.playerID, hardwareID, 0, seed)); err != nil {
 		return fmt.Errorf("gửi sync ack: %w", err)
 	}
 	s.syncAckSent = true
-	s.markLoggedIn(now, "sync_ack")
+	s.syncAckSentAt = now
+	s.log.Event("GS_SYNC_ACK_SENT")
 	return nil
 }
 
@@ -479,10 +749,94 @@ func (s *gameSession) loggedIn() bool {
 	return !s.loginCompletedAt.IsZero()
 }
 
+func (s *gameSession) finish(err error) string {
+	reason, class := classifyReconnect(err)
+	if s == nil {
+		return reason
+	}
+	if !s.finished.CompareAndSwap(false, true) {
+		return reason
+	}
+	if s.metrics != nil {
+		s.metrics.sessionEnded(class)
+		s.metrics.maybeReport(s.log, time.Now())
+	}
+	if s.log != nil {
+		s.log.Event("SOAK_SESSION_END",
+			"scope", "gs_session",
+			"gs_endpoint", s.gsEndpoint,
+			"duration_ms", time.Since(s.started).Milliseconds(),
+			"logged_in", s.loggedIn(),
+			"reason", reason,
+			"reconnect", class != reconnectNone)
+	}
+	return reason
+}
+
+func classifyReconnect(err error) (string, reconnectClass) {
+	if err == nil {
+		return "session_complete", reconnectNone
+	}
+	var exchange *gameServerExchange
+	if errors.As(err, &exchange) {
+		return "gs_exchange", reconnectNone
+	}
+	var stageErr *gameServerStageError
+	if errors.As(err, &stageErr) {
+		switch strings.ToLower(strings.TrimSpace(stageErr.Stage)) {
+		case "connect":
+			return "gs_connect", reconnectNetwork
+		case "security":
+			return "gs_security", reconnectProtocol
+		case "send":
+			return "gs_send", reconnectNetwork
+		default:
+			return "gs_" + strings.ToLower(strings.TrimSpace(stageErr.Stage)), reconnectNetwork
+		}
+	}
+	upper := strings.ToUpper(err.Error())
+	switch {
+	case strings.Contains(upper, "BOT_SESSION_RECOVERY"):
+		return "bot_session_recovery", reconnectRecovery
+	case strings.Contains(upper, "GS_PROTOCOL_FAIL_CLOSED"):
+		return "protocol_fail_closed", reconnectProtocol
+	case strings.Contains(upper, "SECURITY_FRAME_STALLED"):
+		return "security_frame_stalled", reconnectTimeout
+	case strings.Contains(upper, "GAME_READY_TIMEOUT"):
+		return "game_ready_timeout", reconnectTimeout
+	case strings.Contains(upper, "GAME_ENTER_TIMEOUT"):
+		return "game_enter_timeout", reconnectTimeout
+	case strings.Contains(upper, "LICENSE_GUARD"):
+		return "license_guard", reconnectLicense
+	case strings.Contains(upper, "PLAYER_ID_MISSING"):
+		return "player_id_missing", reconnectProtocol
+	case errors.Is(err, errSecurityStreamClosed):
+		return "security_stream_closed", reconnectNetwork
+	case errors.Is(err, io.EOF):
+		return "network_eof", reconnectNetwork
+	case errors.Is(err, net.ErrClosed):
+		return "network_closed", reconnectNetwork
+	}
+	var networkErr net.Error
+	if errors.As(err, &networkErr) {
+		if networkErr.Timeout() {
+			return "network_timeout", reconnectTimeout
+		}
+		return "network_error", reconnectNetwork
+	}
+	return "session_error", reconnectOther
+}
+
 // md5Sum tính MD5 của một chuỗi, dùng để sinh hardware id và seed ngẫu nhiên.
-func md5Sum(value string) []byte {
-	sum := md5.Sum([]byte(value))
-	return sum[:]
+func md5Sum(value string) [16]byte {
+	return md5.Sum([]byte(value))
+}
+
+func initialSessionReadWake(accountHash [16]byte) time.Duration {
+	const minimum = 1500 * time.Millisecond
+	const spreadMilliseconds = 500
+	offset := binary.LittleEndian.Uint16(accountHash[8:10]) % (spreadMilliseconds + 1)
+	return minimum + time.Duration(offset)*time.Millisecond
 }
 
 // hexString đổi một dãy byte thành chuỗi hex để in ra log.

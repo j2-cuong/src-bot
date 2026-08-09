@@ -47,6 +47,7 @@ type Organizer struct {
 	lastCashRequest   time.Time
 	cashRequestID     string
 	lastState         string
+	lastStateAt       time.Time
 	pendingFriends    []pendingFriendRequest
 	friends           map[uint32]gsfriend.State
 	friendsKnown      bool
@@ -63,6 +64,7 @@ type Organizer struct {
 	loginReadyAt      time.Time
 	membershipProbeAt time.Time
 	membershipRetryAt time.Time
+	teamBindingToken  TeamBindingToken
 
 	// Keep organization packets in the session as well as the shared
 	// coordinator. snapshot() is rebuilt every Tick, so omitting these fields
@@ -152,15 +154,40 @@ func (o *Organizer) RitualActive() bool {
 	return o.Active() && o.coordinator.RoleInRitual(o.role)
 }
 
-func (o *Organizer) syncRitualTeamPurpose() {
+func (o *Organizer) syncRitualTeamPurpose() bool {
 	if o == nil || o.team == nil || !o.RitualActive() {
-		return
+		return false
 	}
 	purpose := TeamPurposeCreateClan
 	if o.hasKinState && o.kinState.KinID != 0 {
 		purpose = TeamPurposeCreateGuild
 	}
-	o.team.SetPurpose(purpose)
+	current := o.team.Binding()
+	if current.OwnerToken == "organization:"+o.role && current.Purpose != purpose {
+		// The ritual legitimately changes ownership purpose after Kin creation.
+		// Preserve CAS semantics by releasing the exact old revision before the
+		// same owner claims the Guild phase; never overwrite another owner.
+		if !o.team.ReleaseBinding(o.teamBindingToken) {
+			return false
+		}
+		o.teamBindingToken = TeamBindingToken{}
+	}
+	token, acquired := o.team.AcquireBinding(TeamBindingRequest{
+		Purpose: purpose, PartyID: o.team.TeamID(), OwnerToken: "organization:" + o.role,
+	})
+	if acquired {
+		o.teamBindingToken = token
+	}
+	return acquired
+}
+
+func (o *Organizer) releaseRitualTeamBinding() {
+	if o == nil || o.team == nil || !o.teamBindingToken.Valid() {
+		return
+	}
+	if o.team.ReleaseBinding(o.teamBindingToken) {
+		o.teamBindingToken = TeamBindingToken{}
+	}
 }
 
 // MembershipKnown prevents the login-time zero value from being mistaken for
@@ -257,10 +284,7 @@ func (o *Organizer) TaskPending(now time.Time) (bool, string) {
 		if !pending {
 			o.holding = false
 		}
-		if o.team != nil &&
-			(o.team.purpose == TeamPurposeCreateClan || o.team.purpose == TeamPurposeCreateGuild) {
-			o.team.SetPurpose(TeamPurposeNone)
-		}
+		o.releaseRitualTeamBinding()
 	}
 	return o.cacheTaskPending(now, pending, reason)
 }
@@ -302,7 +326,11 @@ func (o *Organizer) TakeStepError() (string, bool) {
 
 // Close gỡ phiên khỏi bộ điều phối.
 func (o *Organizer) Close() {
-	if o == nil || !o.registered {
+	if o == nil {
+		return
+	}
+	o.releaseRitualTeamBinding()
+	if !o.registered {
 		return
 	}
 	o.coordinator.Unregister(o.role, o.generation)
@@ -737,8 +765,19 @@ func (o *Organizer) TickForTask(taskID TaskID, now time.Time) bool {
 	plan := &o.pendingPlan.plan
 
 	if plan.State != "" && plan.State != o.lastState {
+		previous := o.lastState
+		enteredAt := o.lastStateAt
 		o.lastState = plan.State
-		o.log.Event("ORG_STATE", "state", plan.State, "reason", plan.Reason)
+		o.lastStateAt = now
+		logFSMTransition(o.log, "organization", previous, plan.State, plan.Reason,
+			now, enteredAt,
+			"task_id", taskID,
+			"generation", o.generation,
+			"hold", plan.Hold,
+			"packet_count", len(plan.Packets),
+			"travel", plan.Travel,
+			"travel_map", plan.TravelMapID,
+			"cash_target", plan.CashTarget)
 	}
 	if len(plan.Packets) > 0 {
 		packet := plan.Packets[0]

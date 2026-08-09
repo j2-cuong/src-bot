@@ -258,6 +258,7 @@ func (e *Equipper) Tick(now time.Time) {
 func (e *Equipper) scan(now time.Time, state gschar.State) {
 	who := characterFor(state)
 	snapshot := e.inventory.Snapshot()
+	e.pruneItemState(snapshot)
 
 	worn := make(map[uint8]candidate)
 	best := make(map[uint8]candidate)
@@ -361,6 +362,31 @@ func (e *Equipper) scan(now time.Time, state gschar.State) {
 	// ngắn hơn chu kỳ đó thì giữ đúng mốc thử lại, không bỏ quên nó thêm 60 giây.
 	if !earliestRetry.IsZero() && earliestRetry.Before(e.nextScan) {
 		e.nextScan = earliestRetry
+	}
+}
+
+func (e *Equipper) pruneItemState(snapshot []gsitem.Item) {
+	if len(e.retryAt) == 0 && len(e.failures) == 0 && len(e.qualityRejected) == 0 {
+		return
+	}
+	present := make(map[uint32]struct{}, len(snapshot))
+	for _, item := range snapshot {
+		present[item.ID] = struct{}{}
+	}
+	for itemID := range e.retryAt {
+		if _, exists := present[itemID]; !exists {
+			delete(e.retryAt, itemID)
+		}
+	}
+	for itemID := range e.failures {
+		if _, exists := present[itemID]; !exists {
+			delete(e.failures, itemID)
+		}
+	}
+	for itemID := range e.qualityRejected {
+		if _, exists := present[itemID]; !exists {
+			delete(e.qualityRejected, itemID)
+		}
 	}
 }
 

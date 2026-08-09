@@ -1,8 +1,6 @@
 package gscombat
 
 import (
-	"container/heap"
-	"sort"
 	"time"
 )
 
@@ -150,6 +148,7 @@ type TargetSelectionInput struct {
 	Freshness        TargetFreshnessPolicy
 	ResolveHostility HostilityResolver
 	Candidates       []TargetCandidate
+	Workspace        *TargetSelectionWorkspace
 }
 
 type TargetKey struct {
@@ -187,6 +186,24 @@ type rankedTarget struct {
 	key                   TargetKey
 }
 
+// TargetSelectionWorkspace keeps all bounded scratch storage on the owning
+// bot. One workspace must not be used concurrently by multiple selectors.
+type TargetSelectionWorkspace struct {
+	bounded         [MaximumTargetCandidateCap]rankedTarget
+	mantleKnown     [MaximumTargetCandidateCap]uint64
+	absoluteKnown   [MaximumTargetCandidateCap]uint64
+	medianOrder     [MaximumTargetCandidateCap]uint64
+	lifeValues      [MaximumTargetCandidateCap]tieValue
+	mantleValues    [MaximumTargetCandidateCap]tieValue
+	absoluteValues  [MaximumTargetCandidateCap]tieValue
+	approachValues  [MaximumTargetCandidateCap]tieValue
+	tieOrder        [MaximumTargetCandidateCap]tieValue
+	lifeClasses     [MaximumTargetCandidateCap]uint16
+	mantleClasses   [MaximumTargetCandidateCap]uint16
+	absoluteClasses [MaximumTargetCandidateCap]uint16
+	approachClasses [MaximumTargetCandidateCap]uint16
+}
+
 // SelectTarget filters into a bounded nearest set before median and ranking
 // work. The caller remains responsible for supplying a spatially bounded query.
 func SelectTarget(input TargetSelectionInput) (TargetSelectionResult, bool) {
@@ -200,13 +217,16 @@ func SelectTarget(input TargetSelectionInput) (TargetSelectionResult, bool) {
 	policy := normalizeFreshnessPolicy(input.Freshness)
 	capLimit := normalizeCandidateCap(input.CandidateCap)
 	lockedID := input.LeaderLockNpcID
+	workspace := input.Workspace
+	if workspace == nil {
+		workspace = &TargetSelectionWorkspace{}
+	}
 
 	bounded := &targetMaxHeap{
 		lockedNpcID: lockedID,
 		heldNpcID:   input.HoldNpcID,
-		targets:     make([]rankedTarget, 0, capLimit),
+		targets:     workspace.bounded[:0:capLimit],
 	}
-	heap.Init(bounded)
 	for _, candidate := range input.Candidates {
 		distanceSquared, leaderDistanceSquared, valid := validTargetCandidate(input, policy, candidate, candidate.NpcID == lockedID)
 		if !valid {
@@ -218,12 +238,12 @@ func SelectTarget(input TargetSelectionInput) (TargetSelectionResult, bool) {
 			leaderDistanceSquared: leaderDistanceSquared,
 		}
 		if bounded.Len() < capLimit {
-			heap.Push(bounded, entry)
+			bounded.Push(entry)
 			continue
 		}
 		if proximityLess(entry, bounded.targets[0], lockedID, input.HoldNpcID) {
 			bounded.targets[0] = entry
-			heap.Fix(bounded, 0)
+			bounded.FixRoot()
 		}
 	}
 	if bounded.Len() == 0 {
@@ -232,12 +252,9 @@ func SelectTarget(input TargetSelectionInput) (TargetSelectionResult, bool) {
 	result.Capped = result.Eligible > bounded.Len()
 	result.Ranked = bounded.Len()
 
-	ranked := make([]rankedTarget, bounded.Len())
-	copy(ranked, bounded.targets)
-	prepareTargetKeys(ranked, input)
-	sort.Slice(ranked, func(left, right int) bool {
-		return CompareTargetKeys(ranked[left].key, ranked[right].key) < 0
-	})
+	ranked := bounded.targets
+	prepareTargetKeys(ranked, input, workspace)
+	sortRankedTargets(ranked)
 	winner := ranked[0]
 	result.Candidate = winner.candidate
 	result.Key = winner.key
@@ -364,9 +381,9 @@ func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPoli
 	return selfDistanceSquared, leashDistanceSquared, true
 }
 
-func prepareTargetKeys(targets []rankedTarget, input TargetSelectionInput) {
-	mantleKnown := make([]uint64, 0, len(targets))
-	absoluteKnown := make([]uint64, 0, len(targets))
+func prepareTargetKeys(targets []rankedTarget, input TargetSelectionInput, workspace *TargetSelectionWorkspace) {
+	mantleKnown := workspace.mantleKnown[:0]
+	absoluteKnown := workspace.absoluteKnown[:0]
 	policy := normalizeFreshnessPolicy(input.Freshness)
 	for index := range targets {
 		candidate := &targets[index].candidate
@@ -377,19 +394,19 @@ func prepareTargetKeys(targets []rankedTarget, input TargetSelectionInput) {
 			absoluteKnown = append(absoluteKnown, uint64(candidate.Vitals.CurrentLife))
 		}
 	}
-	mantleMedian, hasMantle := integerMedian(mantleKnown)
+	mantleMedian, hasMantle := integerMedian(mantleKnown, workspace.medianOrder[:0])
 	if !hasMantle {
 		mantleMedian = uint64(NeutralMantleRank)
 	}
-	absoluteMedian, hasAbsolute := integerMedian(absoluteKnown)
+	absoluteMedian, hasAbsolute := integerMedian(absoluteKnown, workspace.medianOrder[:0])
 	if !hasAbsolute {
 		absoluteMedian = 0
 	}
 
-	lifeValues := make([]tieValue, len(targets))
-	mantleValues := make([]tieValue, len(targets))
-	absoluteValues := make([]tieValue, len(targets))
-	approachValues := make([]tieValue, len(targets))
+	lifeValues := workspace.lifeValues[:len(targets)]
+	mantleValues := workspace.mantleValues[:len(targets)]
+	absoluteValues := workspace.absoluteValues[:len(targets)]
+	approachValues := workspace.approachValues[:len(targets)]
 	for index := range targets {
 		target := &targets[index]
 		candidate := target.candidate
@@ -415,10 +432,14 @@ func prepareTargetKeys(targets []rankedTarget, input TargetSelectionInput) {
 		absoluteValues[index] = tieValue{value: uint64(target.absoluteEffective), npcID: candidate.NpcID, index: index}
 		approachValues[index] = tieValue{value: uint64(target.approachCost), npcID: candidate.NpcID, index: index}
 	}
-	lifeClasses := assignAnchoredTieClasses(lifeValues, uint64(input.HPTieBand))
-	mantleClasses := assignAnchoredTieClasses(mantleValues, uint64(input.MantleTieBand))
-	absoluteClasses := assignAnchoredTieClasses(absoluteValues, uint64(input.LifeAbsTieBand))
-	approachClasses := assignAnchoredTieClasses(approachValues, uint64(input.ApproachTieBand))
+	lifeClasses := assignAnchoredTieClasses(lifeValues, uint64(input.HPTieBand),
+		workspace.tieOrder[:0], workspace.lifeClasses[:len(targets)])
+	mantleClasses := assignAnchoredTieClasses(mantleValues, uint64(input.MantleTieBand),
+		workspace.tieOrder[:0], workspace.mantleClasses[:len(targets)])
+	absoluteClasses := assignAnchoredTieClasses(absoluteValues, uint64(input.LifeAbsTieBand),
+		workspace.tieOrder[:0], workspace.absoluteClasses[:len(targets)])
+	approachClasses := assignAnchoredTieClasses(approachValues, uint64(input.ApproachTieBand),
+		workspace.tieOrder[:0], workspace.approachClasses[:len(targets)])
 	for index := range targets {
 		candidate := targets[index].candidate
 		matchup := NeutralMatchupRank
@@ -448,15 +469,11 @@ type tieValue struct {
 // Anchored classes preserve transitivity without origin-based buckets. Each
 // class is anchored at its lowest frozen value; a new class starts only after
 // that anchor's band is exceeded.
-func assignAnchoredTieClasses(values []tieValue, band uint64) []uint16 {
-	ordered := append([]tieValue(nil), values...)
-	sort.Slice(ordered, func(left, right int) bool {
-		if ordered[left].value != ordered[right].value {
-			return ordered[left].value < ordered[right].value
-		}
-		return ordered[left].npcID < ordered[right].npcID
-	})
-	classes := make([]uint16, len(values))
+func assignAnchoredTieClasses(values []tieValue, band uint64, ordered []tieValue, classes []uint16) []uint16 {
+	ordered = append(ordered[:0], values...)
+	sortTieValues(ordered)
+	classes = classes[:len(values)]
+	clear(classes)
 	if len(ordered) == 0 {
 		return classes
 	}
@@ -482,25 +499,39 @@ type targetMaxHeap struct {
 
 func (targets targetMaxHeap) Len() int { return len(targets.targets) }
 
-func (targets targetMaxHeap) Less(left, right int) bool {
+func (targets *targetMaxHeap) Push(value rankedTarget) {
+	targets.targets = append(targets.targets, value)
+	for child := len(targets.targets) - 1; child > 0; {
+		parent := (child - 1) / 2
+		if !targets.worse(child, parent) {
+			break
+		}
+		targets.targets[parent], targets.targets[child] = targets.targets[child], targets.targets[parent]
+		child = parent
+	}
+}
+
+func (targets *targetMaxHeap) FixRoot() {
+	for parent := 0; ; {
+		left := parent*2 + 1
+		if left >= len(targets.targets) {
+			return
+		}
+		worst := left
+		right := left + 1
+		if right < len(targets.targets) && targets.worse(right, left) {
+			worst = right
+		}
+		if !targets.worse(worst, parent) {
+			return
+		}
+		targets.targets[parent], targets.targets[worst] = targets.targets[worst], targets.targets[parent]
+		parent = worst
+	}
+}
+
+func (targets *targetMaxHeap) worse(left, right int) bool {
 	return proximityLess(targets.targets[right], targets.targets[left], targets.lockedNpcID, targets.heldNpcID)
-}
-
-func (targets targetMaxHeap) Swap(left, right int) {
-	targets.targets[left], targets.targets[right] = targets.targets[right], targets.targets[left]
-}
-
-func (targets *targetMaxHeap) Push(value any) {
-	targets.targets = append(targets.targets, value.(rankedTarget))
-}
-
-func (targets *targetMaxHeap) Pop() any {
-	old := targets.targets
-	last := len(old) - 1
-	value := old[last]
-	old[last] = rankedTarget{}
-	targets.targets = old[:last]
-	return value
 }
 
 func proximityLess(left, right rankedTarget, lockedNpcID, heldNpcID uint32) bool {
@@ -597,18 +628,61 @@ func excludedNpcID(excludedIDs []uint32, npcID uint32) bool {
 	return false
 }
 
-func integerMedian(values []uint64) (uint64, bool) {
+func integerMedian(values []uint64, ordered []uint64) (uint64, bool) {
 	if len(values) == 0 {
 		return 0, false
 	}
-	ordered := append([]uint64(nil), values...)
-	sort.Slice(ordered, func(left, right int) bool { return ordered[left] < ordered[right] })
+	ordered = append(ordered[:0], values...)
+	sortUint64s(ordered)
 	middle := len(ordered) / 2
 	if len(ordered)%2 != 0 {
 		return ordered[middle], true
 	}
 	lower := ordered[middle-1]
 	return lower + (ordered[middle]-lower)/2, true
+}
+
+func sortRankedTargets(values []rankedTarget) {
+	for index := 1; index < len(values); index++ {
+		value := values[index]
+		position := index
+		for position > 0 && CompareTargetKeys(value.key, values[position-1].key) < 0 {
+			values[position] = values[position-1]
+			position--
+		}
+		values[position] = value
+	}
+}
+
+func sortTieValues(values []tieValue) {
+	for index := 1; index < len(values); index++ {
+		value := values[index]
+		position := index
+		for position > 0 && tieValueLess(value, values[position-1]) {
+			values[position] = values[position-1]
+			position--
+		}
+		values[position] = value
+	}
+}
+
+func tieValueLess(left, right tieValue) bool {
+	if left.value != right.value {
+		return left.value < right.value
+	}
+	return left.npcID < right.npcID
+}
+
+func sortUint64s(values []uint64) {
+	for index := 1; index < len(values); index++ {
+		value := values[index]
+		position := index
+		for position > 0 && value < values[position-1] {
+			values[position] = values[position-1]
+			position--
+		}
+		values[position] = value
+	}
 }
 
 func squaredDistance(leftX, leftY, rightX, rightY int32) uint64 {

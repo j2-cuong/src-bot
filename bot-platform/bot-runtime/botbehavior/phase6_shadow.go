@@ -31,21 +31,16 @@ type phase6PartyStateKey struct {
 }
 
 type phase6PostReviveStableKey struct {
-	characterRevision        uint64
-	skillGeneration          uint64
-	skillObservationRevision uint64
-	skillContentRevision     uint64
-	combatGeneration         uint64
-	lifecycleGeneration      uint64
-	currentLife              uint32
-	lifeKnown                bool
-	mapID                    int32
-	subWorldID               int32
-	regionID                 int32
-	position                 gsworld.Position
-	positionKnown            bool
-	doing                    uint8
-	doingKnown               bool
+	skillGeneration      uint64
+	skillContentRevision uint64
+	combatGeneration     uint64
+	lifecycleGeneration  uint64
+	mapID                int32
+	subWorldID           int32
+	regionID             int32
+	position             gsworld.Position
+	doing                uint8
+	recoveryAttempts     uint8
 }
 
 var phase6LifecycleShadowTasks = []TaskID{
@@ -78,6 +73,11 @@ func (b *Bot) registerPhase6ShadowTasks() error {
 			definition.RequiredSnapshots = []SnapshotKind{SnapshotCharacter, SnapshotWorld, SnapshotTeam}
 		}
 		taskID := id
+		var recover TaskRecoverFunc
+		if id == TaskIDFutureReviveRecovery {
+			definition.WatchdogTimeout = b.phase6ReviveWatchdogTimeout()
+			recover = b.recoverPhase6Revive
+		}
 		if err := b.scheduler.Register(TaskRegistration{
 			Definition: definition,
 			Reconcile: func(context TaskContext) TaskEvaluation {
@@ -86,6 +86,7 @@ func (b *Bot) registerPhase6ShadowTasks() error {
 			Step: func(context TaskStepContext) TaskStepResult {
 				return b.stepPhase6LifecycleShadow(taskID, context)
 			},
+			Recover: recover,
 		}); err != nil {
 			return err
 		}
@@ -128,13 +129,15 @@ func (b *Bot) reconcilePhase6LifecycleShadow(id TaskID, context TaskContext) Tas
 			return taskWaitingExternal("waiting_authoritative_revive")
 		}
 		if snapshot.Character.LifeState == CharacterLifeReviving {
-			return taskWaitingData("revive_hp_position_pending")
+			return TaskEvaluation{Status: TaskStatusWaitingData,
+				TriggerReason: "revive_hp_position_pending", PendingOperation: "post_revive_sync"}
 		}
 		if !b.postRevivePending {
 			return taskNotApplicable("no_post_revive_recovery")
 		}
 		if !b.postReviveStable(context.Now, snapshot) {
-			return taskWaitingData("post_revive_snapshot_not_stable")
+			return TaskEvaluation{Status: TaskStatusWaitingData,
+				TriggerReason: "post_revive_snapshot_not_stable", PendingOperation: "post_revive_sync"}
 		}
 		if generation != 0 && b.reviveShadowGeneration == generation {
 			return taskDone(period, "revive_snapshot_stable")
@@ -180,7 +183,7 @@ func (b *Bot) stepPhase6LifecycleShadow(id TaskID, context TaskStepContext) Task
 	case TaskIDFutureReviveRecovery:
 		if !b.postReviveStable(context.Now, snapshot) {
 			return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "snapshot_pending",
-				BlockReason: "post_revive_snapshot_not_stable"}
+				BlockReason: "post_revive_snapshot_not_stable", PendingOperation: "post_revive_sync"}
 		}
 		b.reviveShadowGeneration = generation
 		b.log.Event("COMBAT_SHADOW_REVIVE_STABLE", "lifecycle_generation", generation)
@@ -253,26 +256,24 @@ func (b *Bot) postReviveStable(now time.Time, snapshot ServerSnapshot) bool {
 	character := snapshot.Character
 	if character.LifeState != CharacterLifeAlive || !character.LifeKnown || character.CurrentLife == 0 ||
 		!character.PositionKnown || !character.DoingKnown || !snapshot.Skills.Known ||
-		character.Meta.Revision == 0 || character.CombatGeneration == 0 || character.LifecycleGeneration == 0 {
-		b.resetPostReviveStability()
+		character.Meta.Revision == 0 || character.Meta.Generation != snapshot.Generation ||
+		character.CombatGeneration == 0 || character.LifecycleGeneration == 0 ||
+		snapshot.Skills.Generation == 0 || snapshot.Skills.Generation != snapshot.Generation ||
+		snapshot.Skills.ContentRevision == 0 {
+		b.clearPostReviveObservation()
 		return false
 	}
 	key := phase6PostReviveStableKey{
-		characterRevision:        character.Meta.Revision,
-		skillGeneration:          snapshot.Skills.Generation,
-		skillObservationRevision: snapshot.Skills.ObservationRevision,
-		skillContentRevision:     snapshot.Skills.ContentRevision,
-		combatGeneration:         character.CombatGeneration,
-		lifecycleGeneration:      character.LifecycleGeneration,
-		currentLife:              character.CurrentLife,
-		lifeKnown:                character.LifeKnown,
-		mapID:                    character.MapID,
-		subWorldID:               character.SubWorldID,
-		regionID:                 character.RegionID,
-		position:                 character.Position,
-		positionKnown:            character.PositionKnown,
-		doing:                    character.Doing,
-		doingKnown:               character.DoingKnown,
+		skillGeneration:      snapshot.Skills.Generation,
+		skillContentRevision: snapshot.Skills.ContentRevision,
+		combatGeneration:     character.CombatGeneration,
+		lifecycleGeneration:  character.LifecycleGeneration,
+		mapID:                character.MapID,
+		subWorldID:           character.SubWorldID,
+		regionID:             character.RegionID,
+		position:             character.Position,
+		doing:                character.Doing,
+		recoveryAttempts:     b.postReviveStableKey.recoveryAttempts,
 	}
 	if b.postReviveStableAt.IsZero() || key != b.postReviveStableKey {
 		b.postReviveStableKey = key
@@ -286,9 +287,66 @@ func (b *Bot) postReviveStable(now time.Time, snapshot ServerSnapshot) bool {
 	return !now.Before(b.postReviveStableAt.Add(settle))
 }
 
+func (b *Bot) clearPostReviveObservation() {
+	attempts := b.postReviveStableKey.recoveryAttempts
+	b.postReviveStableAt = time.Time{}
+	b.postReviveStableKey = phase6PostReviveStableKey{recoveryAttempts: attempts}
+}
+
 func (b *Bot) resetPostReviveStability() {
 	b.postReviveStableAt = time.Time{}
 	b.postReviveStableKey = phase6PostReviveStableKey{}
+}
+
+func (b *Bot) phase6ReviveWatchdogTimeout() time.Duration {
+	settle := b.config.CombatReviveSettle
+	if settle <= 0 {
+		settle = 1500 * time.Millisecond
+	}
+	timeout := 4 * settle
+	if timeout < 6*time.Second {
+		return 6 * time.Second
+	}
+	if timeout > 15*time.Second {
+		return 15 * time.Second
+	}
+	return timeout
+}
+
+// recoverPhase6Revive uses one read-only refresh before escalating to a full
+// reconnect. The action gate remains closed throughout; timeout is never
+// interpreted as successful recovery.
+func (b *Bot) recoverPhase6Revive(context TaskRecoveryContext) TaskRecoveryResult {
+	if b == nil {
+		return TaskRecoveryResult{Action: TaskRecoveryReconnect, Detail: "bot_unavailable"}
+	}
+	if !b.postRevivePending || b.CharacterLifeState() == CharacterLifeDead {
+		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "revive_state_changed"}
+	}
+	if b.postReviveStableKey.recoveryAttempts == 0 {
+		b.postReviveStableKey.recoveryAttempts = 1
+		detail := "self_snapshot_refresh_unavailable"
+		if b.send != nil && b.world != nil {
+			if npcID := b.world.SelfID(); npcID != 0 {
+				if err := b.send.Send(buildRequestNpc(npcID)); err != nil {
+					detail = "self_snapshot_refresh_failed"
+					if b.log != nil {
+						b.log.Error("COMBAT_REVIVE_SNAPSHOT_REFRESH", "status", "send_failed",
+							"npc_id", npcID, "error", err)
+					}
+				} else {
+					detail = "self_snapshot_refresh_requested"
+					if b.log != nil {
+						b.log.Event("COMBAT_REVIVE_SNAPSHOT_REFRESH", "status", "requested",
+							"npc_id", npcID, "outbound", true)
+					}
+				}
+			}
+		}
+		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: detail}
+	}
+	b.requestSessionRecovery(TaskIDFutureReviveRecovery, context)
+	return TaskRecoveryResult{Action: TaskRecoveryReconnect, Detail: "post_revive_snapshot_unstable_after_refresh"}
 }
 
 func (b *Bot) reconcilePhase6TargetShadow(context TaskContext, snapshot ServerSnapshot) TaskEvaluation {
@@ -619,6 +677,7 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 		HPTieBand: phase6HPTieBand, MantleTieBand: phase6MantleTieBand,
 		LifeAbsTieBand: phase6LifeAbsTieBand, ApproachTieBand: phase6ApproachTieBand,
 		Freshness: gscombat.DefaultTargetFreshnessPolicy(), ResolveHostility: phase6CurrentCampHostility,
+		Workspace: &b.phase6TargetWork,
 	}
 	if b.config.LeaderMemory > 0 {
 		input.Freshness.LeaderPositionMaxAge = b.config.LeaderMemory
@@ -629,18 +688,23 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 		if candidateLimit <= 0 {
 			candidateLimit = gscombat.DefaultTargetCandidateCap
 		}
-		monsters, players := b.world.NearbyEntitiesByKindPair(gsworld.NearbyEntityQuery{
+		entities = b.world.NearbyEntitiesByKindPairInto(gsworld.NearbyEntityQuery{
 			Anchor: gsworld.Position{X: input.AnchorX, Y: input.AnchorY}, Radius: input.HardLeashRadius,
 			Limit: candidateLimit, Generation: generation, RequireFullSync: true,
 			ExcludeIDs: memberNpcIDs,
-		}, 0, 1)
-		entities = append(monsters, players...)
+		}, 0, 1, b.phase6EntityScratch[:0])
+		b.phase6EntityScratch = entities
 	}
-	input.Candidates = make([]gscombat.TargetCandidate, 0, len(entities))
+	candidates := b.phase6TargetScratch[:0]
+	if cap(candidates) < len(entities) {
+		candidates = make([]gscombat.TargetCandidate, 0, len(entities))
+	}
 	for _, entity := range entities {
-		input.Candidates = append(input.Candidates,
+		candidates = append(candidates,
 			b.phase6TargetCandidateWithFullSync(snapshot, entity, fullSyncGuaranteed))
 	}
+	b.phase6TargetScratch = candidates
+	input.Candidates = candidates
 	return input, true
 }
 

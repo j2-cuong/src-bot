@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"kiemthe/bot-platform/bot-runtime/gsclock"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 )
 
@@ -73,12 +74,20 @@ func (b *Bot) recoverTask(id TaskID, context TaskRecoveryContext) TaskRecoveryRe
 		return TaskRecoveryResult{Action: TaskRecoveryReconnect, Detail: "bot_unavailable"}
 	}
 	switch id {
+	case TaskIDRefreshServerTime:
+		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "retry_authoritative_clock"}
 	case TaskIDRefreshNPCSnapshot:
 		// Keep per-NPC timestamps. The normal read-only retry path already makes
 		// stale requests eligible without turning recovery into a packet burst.
 		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "retry_read_only_snapshot"}
 	case TaskIDRefreshTeamSnapshot:
-		// Keep request time and attempt count so retry/assume-solo stays bounded.
+		if b.team != nil && (b.team.MembershipObservedPending() ||
+			b.team.MemberMutationPending()) &&
+			b.teamSnapshotAttempts >= teamSnapshotMaxAttempts {
+			b.requestSessionRecovery(id, context)
+			return TaskRecoveryResult{Action: TaskRecoveryReconnect, Detail: "team_membership_sync_missing"}
+		}
+		// No membership evidence may use the bounded assume-solo fallback.
 		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "retry_read_only_snapshot"}
 	}
 	b.requestSessionRecovery(id, context)
@@ -91,6 +100,30 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		return taskWaitingData("server_snapshot_unavailable")
 	}
 	switch id {
+	case TaskIDRefreshServerTime:
+		if !b.config.Phase7ClockEnabled {
+			return taskNotApplicable("phase7_clock_disabled")
+		}
+		if b.serverClock == nil || b.serverClockHub == nil || b.send == nil || !b.loginReady || b.serverClockLocation == nil {
+			return taskWaitingData("clock_prerequisite_unknown")
+		}
+		clock := b.serverClock.Snapshot(context.Now)
+		if clock.Known && clock.Age < b.config.Phase7ClockRefreshInterval {
+			return taskNotApplicable("clock_fresh")
+		}
+		request := b.serverClockHub.requestState(b, context.Now, clockResponseTimeout)
+		if request.Pending {
+			status := TaskStatusWaitingExternal
+			reason := "clock_request_owned_by_peer"
+			if request.Owned {
+				status = TaskStatusWaitingReceipt
+				reason = "clock_request_pending"
+			}
+			return TaskEvaluation{Status: status,
+				TriggerReason: reason, BlockReason: "daytime_response_pending",
+				NextEligibleAt: request.Deadline, PendingOperation: "server_daytime"}
+		}
+		return taskReady("clock_refresh_due")
 	case TaskIDRefreshNPCSnapshot:
 		if context.Now.Before(b.npcSnapshotBudgetNextAt) {
 			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "npc_snapshot_budget",
@@ -100,7 +133,7 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if ready {
 			return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "npc_full_snapshot_required",
 				PendingOperation: context.State.PendingOperation, Receipt: context.State.Receipt,
-				Result: context.State.Result, RequiredLeases: []LeaseKind{LeaseAction}}
+				Result: context.State.Result, RequiredLeases: []LeaseKind{}}
 		}
 		if pending {
 			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
@@ -113,7 +146,9 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.team == nil || b.send == nil || !b.loginReady {
 			return taskWaitingData("team_snapshot_prerequisite_unknown")
 		}
-		forced := b.follower != nil && b.follower.teamRefreshPending()
+		followerForced := b.follower != nil && b.follower.teamRefreshPending()
+		mutationForced := b.team.MemberMutationNeedsReconcile(context.Now)
+		forced := followerForced || mutationForced
 		if b.team.SnapshotKnown() && !forced {
 			return taskNotApplicable("team_snapshot_known")
 		}
@@ -134,13 +169,22 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 					RequiredLeases: []LeaseKind{}}
 			}
 		}
+		if (b.team.MembershipObservedPending() || b.team.MemberMutationPending()) &&
+			b.teamSnapshotAttempts >= teamSnapshotMaxAttempts {
+			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "team_membership_sync_missing", BlockReason: "session_recovery_required",
+				NextEligibleAt: context.Now.Add(teamSnapshotRetry), PendingOperation: "team_snapshot",
+				RequiredLeases: []LeaseKind{}}
+		}
 		reason := "team_snapshot_required"
-		if forced {
+		if mutationForced {
+			reason = "team_member_mutation_reconcile"
+		} else if followerForced {
 			reason = "team_snapshot_refresh_requested:" + b.follower.teamRefreshReason
 		}
 		return TaskEvaluation{Status: TaskStatusReady, TriggerReason: reason,
 			PendingOperation: context.State.PendingOperation, Receipt: context.State.Receipt,
-			Result: context.State.Result, RequiredLeases: []LeaseKind{LeaseAction}}
+			Result: context.State.Result, RequiredLeases: []LeaseKind{}}
 	case TaskIDOnboardGrantItems, TaskIDOnboardInitializeCharacter, TaskIDOnboardHorse:
 		return b.reconcileOnboarding(id, context)
 	case TaskIDAutoEquip:
@@ -201,6 +245,9 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		TaskIDClanFriendship, TaskIDGuildCreateTeam, TaskIDGuildJoinCreateTeam,
 		TaskIDGuildCreate, TaskIDGuildReleaseCreateTeam, TaskIDGuildAppointOfficers,
 		TaskIDFriendship:
+		if b.team != nil && b.team.MemberMutationPending() {
+			return b.teamMemberMutationWaitEvaluation(context.Now)
+		}
 		return b.reconcileOrganizationTask(id, snapshot, context)
 	case TaskIDRepairEquipment:
 		if b.repairer != nil && b.repairer.Active() {
@@ -355,6 +402,9 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 	case TaskIDCraftShell:
 		return b.reconcileShellCraft(snapshot, context)
 	case TaskIDAutoAcceptNormalTeam:
+		if b.team != nil && b.team.MemberMutationPending() {
+			return b.teamMemberMutationWaitEvaluation(context.Now)
+		}
 		if b.organizer != nil && b.organizer.RitualActive() {
 			return taskParked("organization_team_purpose_active")
 		}
@@ -494,6 +544,31 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 	b.claimMovementLease(id, context)
 	switch id {
+	case TaskIDRefreshServerTime:
+		if b.serverClock == nil || b.serverClockHub == nil || b.send == nil {
+			return TaskStepResult{Status: TaskStatusWaitingData,
+				TriggerReason: "clock_sender_unavailable", BlockReason: "clock_prerequisite_unknown"}
+		}
+		clock := b.serverClock.Snapshot(context.Now)
+		if !b.serverClockHub.tryClaim(b, context.Now, clockResponseTimeout, clock.Revision) {
+			request := b.serverClockHub.requestState(b, context.Now, clockResponseTimeout)
+			return TaskStepResult{Status: TaskStatusWaitingExternal,
+				TriggerReason: "clock_request_owned_by_peer", BlockReason: "daytime_response_pending",
+				NextEligibleAt: request.Deadline, PendingOperation: "server_daytime"}
+		}
+		if err := b.send.Send(gsclock.BuildRequest()); err != nil {
+			b.serverClockHub.release(b)
+			if SendThrottled(err) {
+				return TaskStepResult{Status: TaskStatusCooldown,
+					TriggerReason: "clock_request_send_throttled", BlockReason: "packet_circuit_breaker",
+					NextEligibleAt: context.Now.Add(taskPollInterval), Result: "not_sent_retry"}
+			}
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "clock_request_failed", BlockReason: err.Error()}
+		}
+		return TaskStepResult{Status: TaskStatusWaitingReceipt,
+			TriggerReason: "clock_request_sent", NextEligibleAt: context.Now.Add(clockResponseTimeout),
+			PendingOperation: "server_daytime"}
 	case TaskIDRefreshNPCSnapshot:
 		requestID, _, ready, _ := b.nextNPCSnapshotRequest(context.Now)
 		if !ready || requestID == 0 {
@@ -594,16 +669,25 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		TaskIDClanFriendship, TaskIDGuildCreateTeam, TaskIDGuildJoinCreateTeam,
 		TaskIDGuildCreate, TaskIDGuildReleaseCreateTeam, TaskIDGuildAppointOfficers,
 		TaskIDFriendship:
+		if b.team != nil && b.team.MemberMutationPending() {
+			return b.teamMemberMutationWaitStep(context.Now)
+		}
 		if definition, exists := currentTaskDefinition(id); exists && definition.TeamPurpose != TeamPurposeNone {
-			b.team.SetPurpose(definition.TeamPurpose)
-		} else if b.organizer == nil || !b.organizer.RitualActive() {
-			b.team.SetPurpose(TeamPurposeNone)
+			b.releaseNormalTeamBinding()
+			if b.organizer == nil || !b.organizer.RitualActive() ||
+				!b.organizer.syncRitualTeamPurpose() {
+				return TaskStepResult{Status: TaskStatusParked,
+					TriggerReason: "team_binding_conflict", BlockReason: "organization_binding_unavailable"}
+			}
 		}
 		if b.team.ActionReady(context.Now) {
 			sent := b.team.Tick(context.Now)
 			if err := b.team.TakeStepError(); err != nil {
 				return TaskStepResult{Status: TaskStatusFailedRetryable,
 					TriggerReason: "team_send_failed", BlockReason: err.Error()}
+			}
+			if b.team.MemberMutationPending() {
+				return b.teamMemberMutationWaitStep(context.Now)
 			}
 			result := "team_action_observed"
 			if sent {
@@ -903,7 +987,23 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		return b.controllerStepResult(b.forge.Active(), "crystal_exchange", context.Now,
 			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 	case TaskIDAutoAcceptNormalTeam:
-		b.team.SetPurpose(TeamPurposeNormalGroup)
+		if b.team != nil && b.team.MemberMutationPending() {
+			return b.teamMemberMutationWaitStep(context.Now)
+		}
+		if b.organizer != nil && b.organizer.RitualActive() {
+			b.releaseNormalTeamBinding()
+			return TaskStepResult{Status: TaskStatusParked, TriggerReason: "organization_binding_active",
+				BlockReason: "organization_team_purpose_active"}
+		}
+		token, acquired := b.team.AcquireBinding(TeamBindingRequest{
+			Purpose: TeamPurposeNormalGroup, PartyID: b.team.TeamID(),
+			OwnerToken: "normal-team:" + b.role,
+		})
+		if !acquired {
+			return TaskStepResult{Status: TaskStatusParked, TriggerReason: "normal_team_binding_conflict",
+				BlockReason: "team_binding_owned"}
+		}
+		b.normalTeamBinding = token
 		organizationAction := false
 		if b.organizer != nil && b.organizer.Active() {
 			pending, reason := b.organizer.TaskPending(context.Now)
@@ -930,6 +1030,9 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			if err := b.team.TakeStepError(); err != nil {
 				return TaskStepResult{Status: TaskStatusFailedRetryable,
 					TriggerReason: "team_send_failed", BlockReason: err.Error()}
+			}
+			if b.team.MemberMutationPending() {
+				return b.teamMemberMutationWaitStep(context.Now)
 			}
 		} else {
 			return TaskStepResult{Status: TaskStatusNotApplicable,
@@ -1918,6 +2021,36 @@ func taskWaitingReceiptWithLeases(context TaskContext, operation string, leases 
 	return TaskEvaluation{Status: TaskStatusWaitingReceipt, TriggerReason: "receipt_pending",
 		BlockReason: operation, NextEligibleAt: next, PeriodKey: context.State.PeriodKey,
 		PendingOperation: pendingOperation, Receipt: context.State.Receipt, RequiredLeases: leases}
+}
+
+func (b *Bot) teamMemberMutationWaitEvaluation(now time.Time) TaskEvaluation {
+	next := now.Add(taskPollInterval)
+	if b != nil && b.team != nil {
+		deadline := b.team.MemberMutationDeadline()
+		if !deadline.IsZero() && now.Before(deadline) {
+			next = deadline
+		}
+	}
+	return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+		TriggerReason:  "team_member_mutation_pending",
+		BlockReason:    "authoritative_team_receipt_pending",
+		NextEligibleAt: next, PendingOperation: "team_add_member",
+		RequiredLeases: []LeaseKind{}}
+}
+
+func (b *Bot) teamMemberMutationWaitStep(now time.Time) TaskStepResult {
+	next := now.Add(taskPollInterval)
+	if b != nil && b.team != nil {
+		deadline := b.team.MemberMutationDeadline()
+		if !deadline.IsZero() && now.Before(deadline) {
+			next = deadline
+		}
+	}
+	return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		TriggerReason:  "team_member_mutation_pending",
+		BlockReason:    "authoritative_team_receipt_pending",
+		NextEligibleAt: next, PendingOperation: "team_add_member",
+		RetainLeases: []LeaseKind{}}
 }
 
 func taskWaitingExternal(reason string) TaskEvaluation {

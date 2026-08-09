@@ -100,6 +100,9 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 	if !ok {
 		return taskWaitingData("server_snapshot_unavailable")
 	}
+	if b.onboarder != nil && b.onboarder.Active() {
+		return taskParked("onboarding_active")
+	}
 	character := snapshot.Character
 	if !character.IdentityKnown || character.Faction == 0 || character.Route == 0 {
 		return taskWaitingData("aura_identity_unknown")
@@ -161,6 +164,10 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "aura_snapshot_pending",
 			BlockReason: "server_snapshot_unavailable"}
 	}
+	if b.onboarder != nil && b.onboarder.Active() {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",
+			BlockReason: "onboarding_owns_combat_admission"}
+	}
 	rule, exists := phase6AuraRule(snapshot.Character.Faction, snapshot.Character.Route)
 	if !exists || phase6BuffSkillLevel(snapshot, rule.SkillID) <= 0 {
 		b.releasePhase6AuraDamage()
@@ -193,7 +200,7 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 			"reason", err.Error(), "period", period, "outbound", true)
 		if SendThrottled(err) {
 			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "aura_send_throttled",
-				BlockReason: "packet_circuit_breaker", NextEligibleAt: context.Now.Add(phase6AuraSwitchInterval),
+				BlockReason: "packet_circuit_breaker", NextEligibleAt: b.phase6ThrottleRetryAt(context.Now),
 				PeriodKey: period, Result: "not_sent_retry"}
 		}
 		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "aura_send_failed",
@@ -246,6 +253,9 @@ func (b *Bot) reconcilePhase6Buff(id TaskID, context TaskContext) TaskEvaluation
 			PeriodKey:        phase6CastPeriod(attempt.Signature), Result: "outbound_pending",
 		}
 	}
+	if b.onboarder != nil && b.onboarder.Active() {
+		return taskParked("onboarding_active")
+	}
 	kind, label := gsfightplan.BuffSelf, "self"
 	if id == TaskIDFutureTeamBuff {
 		kind, label = gsfightplan.BuffTeam, "team"
@@ -257,6 +267,7 @@ func (b *Bot) reconcilePhase6Buff(id TaskID, context TaskContext) TaskEvaluation
 	signature := gscombat.CastSignature{
 		Generation: snapshot.Character.CombatGeneration, LauncherID: snapshot.Character.NpcID,
 		SkillID: uint32(rule.SkillID), TargetNpcID: snapshot.Character.NpcID,
+		MpsX: -1, MpsY: int32(snapshot.Character.NpcID),
 	}
 	if retryAt, blocked := b.phase6BuffFSM.RetryAt(signature, context.Now); blocked {
 		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "buff_signature_quarantined",
@@ -290,6 +301,10 @@ func (b *Bot) stepPhase6Buff(id TaskID, context TaskStepContext) TaskStepResult 
 	if terminal, exists := b.phase6BuffFSM.TakeTerminal(); exists {
 		return b.finishPhase6BuffTerminal(context.Now, terminal)
 	}
+	if b.onboarder != nil && b.onboarder.Active() {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",
+			BlockReason: "onboarding_owns_combat_admission"}
+	}
 	if context.Now.Before(b.phase6BuffNextAt) {
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "buff_global_floor",
 			NextEligibleAt: b.phase6BuffNextAt}
@@ -305,6 +320,7 @@ func (b *Bot) stepPhase6Buff(id TaskID, context TaskStepContext) TaskStepResult 
 	signature := gscombat.CastSignature{
 		Generation: snapshot.Character.CombatGeneration, LauncherID: snapshot.Character.NpcID,
 		SkillID: uint32(rule.SkillID), TargetNpcID: snapshot.Character.NpcID,
+		MpsX: -1, MpsY: int32(snapshot.Character.NpcID),
 	}
 	if retryAt, blocked := b.phase6BuffFSM.RetryAt(signature, context.Now); blocked {
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "buff_signature_quarantined",
@@ -332,7 +348,7 @@ func (b *Bot) stepPhase6Buff(id TaskID, context TaskStepContext) TaskStepResult 
 		if SendThrottled(err) {
 			b.phase6BuffFSM.CancelUnsent(attempt.ID)
 			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "buff_send_throttled",
-				BlockReason: "packet_circuit_breaker", NextEligibleAt: context.Now.Add(taskPollInterval),
+				BlockReason: "packet_circuit_breaker", NextEligibleAt: b.phase6ThrottleRetryAt(context.Now),
 				PeriodKey: phase6CastPeriod(signature), Result: "not_sent_retry"}
 		}
 		failedAt := time.Now()

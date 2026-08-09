@@ -85,6 +85,9 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 			PeriodKey:        phase6CastPeriod(attempt.Signature), Result: "outbound_pending",
 		}
 	}
+	if b.onboarder != nil && b.onboarder.Active() {
+		return taskParked("onboarding_active")
+	}
 	b.preparePhase6CastCadence(snapshot.Character.CombatGeneration, context.Now)
 	if context.Now.Before(b.phase6CastNextAt) {
 		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "cast_global_floor",
@@ -96,7 +99,7 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 	}
 	signature := gscombat.CastSignature{
 		Generation: snapshot.Character.CombatGeneration, LauncherID: snapshot.Character.NpcID,
-		SkillID: plan.SkillID, TargetNpcID: plan.Target.ID,
+		SkillID: plan.SkillID, TargetNpcID: plan.Target.ID, MpsX: -1, MpsY: int32(plan.Target.ID),
 	}
 	if retryAt, blocked := b.phase6CastFSM.RetryAt(signature, context.Now); blocked {
 		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "cast_signature_quarantined",
@@ -130,6 +133,10 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	if terminal, exists := b.phase6CastFSM.TakeTerminal(); exists {
 		return b.finishPhase6CastTerminal(context.Now, terminal)
 	}
+	if b.onboarder != nil && b.onboarder.Active() {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",
+			BlockReason: "onboarding_owns_combat_admission"}
+	}
 	b.preparePhase6CastCadence(snapshot.Character.CombatGeneration, context.Now)
 	if context.Now.Before(b.phase6CastNextAt) {
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "cast_global_floor",
@@ -147,7 +154,7 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	}
 	signature := gscombat.CastSignature{
 		Generation: snapshot.Character.CombatGeneration, LauncherID: snapshot.Character.NpcID,
-		SkillID: plan.SkillID, TargetNpcID: plan.Target.ID,
+		SkillID: plan.SkillID, TargetNpcID: plan.Target.ID, MpsX: -1, MpsY: int32(plan.Target.ID),
 	}
 	if retryAt, blocked := b.phase6CastFSM.RetryAt(signature, context.Now); blocked {
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "cast_signature_quarantined",
@@ -171,7 +178,7 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 		if SendThrottled(err) {
 			b.phase6CastFSM.CancelUnsent(attempt.ID)
 			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "cast_send_throttled",
-				BlockReason: "packet_circuit_breaker", NextEligibleAt: context.Now.Add(taskPollInterval),
+				BlockReason: "packet_circuit_breaker", NextEligibleAt: b.phase6ThrottleRetryAt(context.Now),
 				PeriodKey: phase6CastPeriod(signature), Result: "not_sent_retry"}
 		}
 		failedAt := time.Now()
@@ -499,6 +506,28 @@ func (b *Bot) preparePhase6CastCadence(generation uint64, now time.Time) {
 	if b.phase6CastNextAt.Before(next) {
 		b.phase6CastNextAt = next
 	}
+}
+
+// phase6ThrottleRetryAt spreads rejected combat sends deterministically per
+// bot and per attempt. It avoids a central queue/mutex while preventing the
+// same goroutines from repeatedly racing on every fixed 500 ms boundary.
+func (b *Bot) phase6ThrottleRetryAt(now time.Time) time.Time {
+	if b == nil {
+		return now.Add(taskPollInterval)
+	}
+	b.phase6ThrottleSequence++
+	hash := uint64(14695981039346656037)
+	for index := 0; index < len(b.role); index++ {
+		hash ^= uint64(b.role[index])
+		hash *= 1099511628211
+	}
+	hash ^= b.phase6ThrottleSequence * 0x9e3779b97f4a7c15
+	hash ^= b.phase6CastGeneration * 0xbf58476d1ce4e5b9
+	const (
+		base   = 250 * time.Millisecond
+		spread = 500 * time.Millisecond
+	)
+	return now.Add(base + time.Duration(hash%uint64(spread)))
 }
 
 func (b *Bot) castQuarantineDuration() time.Duration {

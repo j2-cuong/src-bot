@@ -52,6 +52,17 @@ const (
 	stateMoving                    // đang đi hết các chặng của đường đã tìm
 )
 
+func (state moveState) name() string {
+	switch state {
+	case stateMounting:
+		return "mounting"
+	case stateMoving:
+		return "moving"
+	default:
+		return "idle"
+	}
+}
+
 const (
 	protocolSyncPlayer     uint8 = 74
 	protocolSyncPlayerMin  uint8 = 75
@@ -86,6 +97,7 @@ type Mover struct {
 	random *rand.Rand
 
 	state            moveState
+	stateSince       time.Time
 	nextAction       time.Time
 	path             []mapdata.Point
 	legIndex         int
@@ -93,9 +105,9 @@ type Mover struct {
 	legAcked         bool
 	legAckedAt       time.Time
 	legProtocol      uint8
-	legFallback      bool
 	deferredLeg      bool
 	deferredLegSince time.Time
+	sendRetryAt      time.Time
 	lastSeen         gsworld.Position
 	lastPosRev       uint64
 	sameCount        int
@@ -540,19 +552,19 @@ func (m *Mover) goDirect(now time.Time, from, destination mapdata.Point, reason 
 func (m *Mover) beginJourney(now time.Time) {
 	if m.mounted && m.dismountRequestedAt.IsZero() {
 		m.mountDeadline = time.Time{}
-		m.state = stateMoving
+		m.setState(now, stateMoving, "already_mounted")
 		m.sendLeg(now)
 		return
 	}
 	// Nếu vừa yêu cầu xuống ngựa mà đội trưởng lại đi xa, không được tin cờ
 	// mounted cũ và chạy luôn. Chờ ACK xuống, rồi stateMounting sẽ lên lại.
 	if m.mounted && !m.dismountRequestedAt.IsZero() && m.requireMounted && !m.waitingMountAck {
-		m.state = stateMounting
+		m.setState(now, stateMounting, "wait_dismount_ack")
 		m.nextAction = m.dismountRequestedAt.Add(m.mountRetryDelay())
 		return
 	}
 	if m.mounted && !m.dismountRequestedAt.IsZero() && !m.requireMounted {
-		m.state = stateMoving
+		m.setState(now, stateMoving, "dismount_not_required")
 		m.sendLeg(now)
 		return
 	}
@@ -560,27 +572,27 @@ func (m *Mover) beginJourney(now time.Time) {
 	// chờ ACK đó thay vì phát thêm một lệnh ride.
 	if m.waitingMountAck {
 		m.startMountDeadline(m.mountRequestedAt, now)
-		m.state = stateMounting
+		m.setState(now, stateMounting, "mount_receipt_pending")
 		m.nextAction = m.mountRequestedAt.Add(m.config.MountWait)
 		return
 	}
 	if now.Before(m.mountRetryAt) {
 		if m.mountSendPending {
-			m.state = stateMounting
+			m.setState(now, stateMounting, "mount_send_throttled")
 			m.nextAction = m.mountRetryAt
 			return
 		}
 		if m.requireMounted {
 			m.startMountDeadline(now, now)
-			m.state = stateMounting
+			m.setState(now, stateMounting, "mount_retry_backoff")
 			m.nextAction = m.mountRetryAt
 			return
 		}
-		m.state = stateMoving
+		m.setState(now, stateMoving, "mount_optional_backoff")
 		m.sendLeg(now)
 		return
 	}
-	m.state = stateMounting
+	m.setState(now, stateMounting, "journey_mount_requested")
 	if !m.requestMount(now, "journey") {
 		if m.mountSendPending {
 			return
@@ -590,7 +602,7 @@ func (m *Mover) beginJourney(now time.Time) {
 			m.mountRetryAt = m.nextAction
 			return
 		}
-		m.state = stateMoving
+		m.setState(now, stateMoving, "mount_optional_failed")
 		m.deferredLeg = true
 	}
 }
@@ -609,7 +621,7 @@ func (m *Mover) continueAfterMount(now time.Time) {
 		m.waitingMountAck = false
 		m.mountRetryAt = time.Time{}
 		m.mountDeadline = time.Time{}
-		m.state = stateMoving
+		m.setState(now, stateMoving, "mount_confirmed")
 		m.sendLeg(now)
 		return
 	}
@@ -636,7 +648,7 @@ func (m *Mover) continueAfterMount(now time.Time) {
 			"hint", "nhân vật có thể chưa mặc ngựa")
 		if !m.requireMounted {
 			m.mountDeadline = time.Time{}
-			m.state = stateMoving
+			m.setState(now, stateMoving, "mount_optional_timeout")
 			m.sendLeg(now)
 			return
 		}
@@ -649,7 +661,7 @@ func (m *Mover) continueAfterMount(now time.Time) {
 			return
 		}
 		if !m.requireMounted {
-			m.state = stateMoving
+			m.setState(now, stateMoving, "mount_optional_retry_failed")
 			m.deferredLeg = true
 			return
 		}
@@ -691,11 +703,17 @@ func (m *Mover) EnsureMounted(now time.Time) {
 }
 
 func (m *Mover) requestMount(now time.Time, reason string) bool {
-	m.startMountDeadline(now, now)
+	if now.Before(m.sendRetryAt) {
+		m.mountSendPending = true
+		m.mountRetryAt = m.sendRetryAt
+		m.nextAction = m.sendRetryAt
+		return false
+	}
 	if err := m.send.Send(gsmove.BuildRide(true)); err != nil {
 		if SendThrottled(err) {
 			m.mountSendPending = true
-			m.mountRetryAt = now.Add(taskPollInterval)
+			m.mountRetryAt = m.movementThrottleRetryAt(now)
+			m.sendRetryAt = m.mountRetryAt
 			m.nextAction = m.mountRetryAt
 			return false
 		}
@@ -706,9 +724,13 @@ func (m *Mover) requestMount(now time.Time, reason string) bool {
 		return false
 	}
 	m.mountSendPending = false
+	m.sendRetryAt = time.Time{}
 	m.mountRetryAt = time.Time{}
 	m.mountRequestedAt = now
 	m.waitingMountAck = true
+	// The ACK watchdog starts only after bytes were accepted by the sender.
+	// Admission throttling is not an in-flight mount operation.
+	m.startMountDeadline(now, now)
 	m.nextAction = now.Add(m.config.MountWait)
 	m.log.Event("MOUNT_REQUEST", "ride", true, "reason", reason)
 	return true
@@ -782,6 +804,13 @@ func (m *Mover) sendLeg(now time.Time) {
 		return
 	}
 	target := m.path[m.legIndex]
+	if now.Before(m.sendRetryAt) {
+		m.deferredLeg = true
+		if m.deferredLegSince.IsZero() {
+			m.deferredLegSince = now
+		}
+		return
+	}
 	var originX, originY int32
 	if m.legIndex > 0 {
 		if self, ok := m.world.Self(); ok {
@@ -794,6 +823,7 @@ func (m *Mover) sendLeg(now time.Time) {
 			if m.deferredLegSince.IsZero() {
 				m.deferredLegSince = now
 			}
+			m.sendRetryAt = m.movementThrottleRetryAt(now)
 			return
 		}
 		m.log.Error("MOVE_SEND_FAIL", "error", err)
@@ -803,12 +833,12 @@ func (m *Mover) sendLeg(now time.Time) {
 	}
 	m.deferredLeg = false
 	m.deferredLegSince = time.Time{}
+	m.sendRetryAt = time.Time{}
 	m.legsSent++
 	m.legSentAt = now
 	m.legAcked = false
 	m.legAckedAt = time.Time{}
 	m.legProtocol = gsmove.ProtocolRun
-	m.legFallback = false
 	if self, ok := m.world.Self(); ok {
 		m.lastSeen = self.Position
 		m.lastPosRev = self.PositionRevision
@@ -822,34 +852,6 @@ func (m *Mover) sendLeg(now time.Time) {
 }
 
 // advance kiểm tra đã đi hết chặng chưa và chuyển sang chặng kế tiếp.
-const moveAckWait = 1500 * time.Millisecond
-
-func (m *Mover) fallbackToWalk(now time.Time, self gsworld.Entity, target mapdata.Point) bool {
-	if m.legFallback || now.Sub(m.legSentAt) < moveAckWait || self.Position != m.lastSeen {
-		return false
-	}
-	if err := m.send.Send(gsmove.BuildWalk(0, 0, target.X, target.Y)); err != nil {
-		if SendThrottled(err) {
-			return false
-		}
-		m.log.Error("MOVE_FALLBACK_SEND_FAIL", "error", err)
-		m.lastSendError = err
-		m.rest(now, "fallback_send_fail")
-		return true
-	}
-	m.legsSent++
-	m.legSentAt = now
-	m.legAcked = false
-	m.legAckedAt = time.Time{}
-	m.legProtocol = gsmove.ProtocolWalk
-	m.legFallback = true
-	m.log.Event("MOVE_WALK_FALLBACK",
-		"leg", m.legIndex+1, "of", len(m.path),
-		"x", target.X, "y", target.Y,
-		"reason", "run_ack_missing")
-	return true
-}
-
 func (m *Mover) advance(now time.Time, self gsworld.Entity) {
 	if m.legIndex >= len(m.path) {
 		m.finishJourney(now)
@@ -862,10 +864,6 @@ func (m *Mover) advance(now time.Time, self gsworld.Entity) {
 		m.sendLeg(now)
 		return
 	}
-	if !m.legAcked && m.fallbackToWalk(now, self, target) {
-		return
-	}
-
 	// Count only authoritative position observations. Scheduler ticks are not
 	// position samples and can make a quiet region look stuck.
 	if self.PositionRevision != 0 && self.PositionRevision != m.lastPosRev {
@@ -913,14 +911,19 @@ func (m *Mover) Dismount(now time.Time, reason string) {
 	if !m.dismountRequestedAt.IsZero() && now.Sub(m.dismountRequestedAt) < m.mountRetryDelay() {
 		return
 	}
+	if now.Before(m.sendRetryAt) {
+		return
+	}
 	if err := m.send.Send(gsmove.BuildRide(false)); err != nil {
 		if SendThrottled(err) {
+			m.sendRetryAt = m.movementThrottleRetryAt(now)
 			return
 		}
 		m.log.Error("MOUNT_SEND_FAIL", "ride", false, "error", err)
 		m.lastSendError = err
 		return
 	}
+	m.sendRetryAt = time.Time{}
 	m.dismountRequestedAt = now
 	if m.dismountDeadline.IsZero() {
 		m.dismountDeadline = now.Add(dismountAckHardTimeout)
@@ -930,15 +933,15 @@ func (m *Mover) Dismount(now time.Time, reason string) {
 
 // rest chuyển sang trạng thái nghỉ với thời gian ngẫu nhiên.
 func (m *Mover) rest(now time.Time, reason string) {
-	m.state = stateIdle
+	m.setState(now, stateIdle, reason)
 	m.path = nil
 	m.legIndex = 0
 	m.deferredLeg = false
 	m.deferredLegSince = time.Time{}
+	m.sendRetryAt = time.Time{}
 	m.legAcked = false
 	m.legAckedAt = time.Time{}
 	m.legProtocol = 0
-	m.legFallback = false
 	m.hasGoal = false
 	m.requireMounted = false
 	m.mountDeadline = time.Time{}
@@ -951,13 +954,17 @@ func (m *Mover) rest(now time.Time, reason string) {
 	m.log.Debug("MOVE_REST", "reason", reason, "seconds", int(delay.Seconds()))
 }
 
+func (m *Mover) movementThrottleRetryAt(now time.Time) time.Time {
+	return now.Add(randomDuration(m.random, 250*time.Millisecond, 750*time.Millisecond))
+}
+
 // Stop dừng hành trình ngay và cho phép nhận lệnh mới ở nhịp kế tiếp. Khác rest
 // ở chỗ không hẹn giờ nghỉ, dùng khi có việc gấp hơn (đội trưởng vừa đổi map).
 func (m *Mover) Stop(now time.Time, reason string) {
 	if m.state == stateIdle && len(m.path) == 0 {
 		return
 	}
-	m.state = stateIdle
+	m.setState(now, stateIdle, reason)
 	m.path = nil
 	m.legIndex = 0
 	m.deferredLeg = false
@@ -966,7 +973,6 @@ func (m *Mover) Stop(now time.Time, reason string) {
 	m.legAcked = false
 	m.legAckedAt = time.Time{}
 	m.legProtocol = 0
-	m.legFallback = false
 	m.hasGoal = false
 	m.requireMounted = false
 	m.mountDeadline = time.Time{}
@@ -993,6 +999,31 @@ func (m *Mover) Reset(now time.Time, reason string) {
 	m.deferredLegSince = time.Time{}
 	m.selfMissingSince = time.Time{}
 	m.nextAction = now
+}
+
+func (m *Mover) setState(now time.Time, state moveState, reason string) {
+	if m == nil || m.state == state {
+		return
+	}
+	previous := m.state
+	enteredAt := m.stateSince
+	m.state = state
+	m.stateSince = now
+	mapID := int32(0)
+	if m.world != nil {
+		mapID = m.world.MapTemplateID()
+	}
+	logFSMTransition(m.log, "mover", previous.name(), state.name(), reason,
+		now, enteredAt,
+		"map_id", mapID,
+		"goal_x", m.goal.X,
+		"goal_y", m.goal.Y,
+		"has_goal", m.hasGoal,
+		"leg_index", m.legIndex,
+		"leg_total", len(m.path),
+		"mounted", m.mounted,
+		"mount_known", m.mountedKnown,
+		"mount_pending", m.waitingMountAck)
 }
 
 // Busy cho biết bot có đang trên đường đi hay không.

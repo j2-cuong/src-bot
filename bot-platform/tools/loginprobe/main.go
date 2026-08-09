@@ -69,8 +69,38 @@ func loadLocalEnvironment() {
 }
 
 func main() {
+	shardConfigured := false
+	// License commands are short-lived. Run them before installing the
+	// asynchronous console filter so their instructions are flushed reliably.
+	if len(os.Args) > 1 {
+		loadLocalEnvironment()
+		handled, err := handleLicenseCommand(os.Args[1:])
+		if handled {
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "LICENSE_COMMAND_ERROR error=%q\n", clean(err))
+				os.Exit(2)
+			}
+			return
+		}
+		if err := configureRuntimeShard(os.Args[1:]); err != nil {
+			fmt.Fprintf(os.Stderr, "STARTUP_ERROR error=%q\n", clean(err))
+			os.Exit(2)
+		}
+		shardConfigured = true
+	}
 	installConsoleFilter()
 	loadLocalEnvironment()
+	if !shardConfigured {
+		if err := configureRuntimeShard(nil); err != nil {
+			fmt.Fprintf(os.Stderr, "STARTUP_ERROR error=%q\n", clean(err))
+			os.Exit(2)
+		}
+	}
+	if err := openRuntimeLicense(); err != nil {
+		fmt.Fprintf(os.Stderr, "STARTUP_ERROR error=%q\n", clean(err))
+		os.Exit(2)
+	}
+	defer closeRuntimeLicense()
 	if err := runApplication(); err != nil {
 		fmt.Fprintf(os.Stderr, "STARTUP_ERROR error=%q\n", clean(err))
 		os.Exit(2)
@@ -85,8 +115,8 @@ type accountRunResult struct {
 }
 
 func runAccount(record accounts.Account, port int, gameVersion int32, nativePlace uint16,
-	onLoggedIn func()) accountRunResult {
-	return runBot(record, port, gameVersion, nativePlace, onLoggedIn)
+	onLoggedIn func(), acquireHandoff func() bool, releaseHandoff func()) accountRunResult {
+	return runBot(record, port, gameVersion, nativePlace, onLoggedIn, acquireHandoff, releaseHandoff)
 }
 
 func runHandshake(port int) {
@@ -109,7 +139,7 @@ func runHandshake(port int) {
 }
 
 func runBot(record accounts.Account, port int, gameVersion int32, nativePlace uint16,
-	onLoggedIn func()) (result accountRunResult) {
+	onLoggedIn func(), acquireHandoff func() bool, releaseHandoff func()) (result accountRunResult) {
 	started := time.Now()
 	result.Reason = "connection_ended"
 	defer func() { result.Duration = time.Since(started) }()
@@ -270,7 +300,7 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 	}
 	_ = c.SetWriteDeadline(time.Time{})
 	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
-	gameNotice, err := secure.recv()
+	gameNotice, err := receiveRoleSelectResult(secure)
 	if err != nil {
 		logRoleSelectError(account, roleName, "response", err)
 		return
@@ -296,11 +326,44 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 	}
 	currentRoleCreated := roleCreated
 	handoffCount := 0
+	handoffStarted := time.Now()
+	handoffSlotHeld := false
 	for {
+		if time.Since(handoffStarted) >= runtimeGSHandoffTimeout {
+			if handoffSlotHeld && releaseHandoff != nil {
+				releaseHandoff()
+				handoffSlotHeld = false
+			}
+			result.Reason = "gs_handoff_guard"
+			fmt.Fprintf(os.Stderr, "GS_HANDOFF_STOP account=%s role=%s count=%d elapsed_seconds=%d\n",
+				account, roleName, handoffCount, int(time.Since(handoffStarted).Seconds()))
+			return
+		}
+		var releaseStarted func()
+		if handoffSlotHeld && releaseHandoff != nil {
+			releaseStarted = func() {
+				if handoffSlotHeld {
+					releaseHandoff()
+					handoffSlotHeld = false
+				}
+			}
+		}
 		exchange, connectedHost, loggedIn, sessionErr := runGameServerTarget(
-			record, roleName, target, gameVersion, currentRoleCreated, onLoggedIn)
+			record, roleName, target, gameVersion, currentRoleCreated, onLoggedIn, releaseStarted)
+		if handoffSlotHeld && releaseHandoff != nil {
+			releaseHandoff()
+			handoffSlotHeld = false
+		}
 		result.LoggedIn = result.LoggedIn || loggedIn
+		if loggedIn {
+			// A completed S2C 165 starts a new steady-state session. Bound only
+			// rapid pre-ready exchange chains; normal cross-GS travel may happen
+			// repeatedly over a long-lived character session.
+			handoffCount = 0
+			handoffStarted = time.Now()
+		}
 		if sessionErr != nil {
+			result.Reason, _ = classifyReconnect(sessionErr)
 			if handoffCount > 0 {
 				fmt.Fprintf(os.Stderr,
 					"GS_EXCHANGE_CONNECT_ERROR account=%s role=%s port=%d error=%q\n",
@@ -322,7 +385,17 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 			return
 		}
 
+		if handoffCount >= runtimeGSHandoffMax {
+			result.Reason = "gs_handoff_guard"
+			fmt.Fprintf(os.Stderr, "GS_HANDOFF_STOP account=%s role=%s count=%d elapsed_seconds=%d\n",
+				account, roleName, handoffCount, int(time.Since(handoffStarted).Seconds()))
+			return
+		}
 		handoffCount++
+		if acquireHandoff != nil && !acquireHandoff() {
+			result.Reason = "gs_handoff_admission_cancelled"
+			return
+		}
 		currentRoleCreated = false
 		target = gameServerTarget{
 			// Bản client đang chạy dùng host GS/login hiện tại với cổng mới.
@@ -333,6 +406,7 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 		}
 		fmt.Printf("GS_EXCHANGE_START account=%s role=%s hosts=%s port=%d handoff=%d\n",
 			account, roleName, strings.Join(target.Hosts, ","), target.Port, handoffCount)
+		handoffSlotHeld = acquireHandoff != nil
 	}
 }
 
@@ -385,7 +459,7 @@ func buildLogicLogin(guid [16]byte, gameVersion int32) []byte {
 }
 
 func runGameServerTarget(record accounts.Account, roleName string, target gameServerTarget,
-	gameVersion int32, roleCreated bool, onLoggedIn func()) (*gameServerExchange, string, bool, error) {
+	gameVersion int32, roleCreated bool, onLoggedIn func(), onTargetReady func()) (*gameServerExchange, string, bool, error) {
 
 	gsConn, gsSecure, connectedHost, err := connectGameServer(target)
 	if err != nil {
@@ -402,11 +476,22 @@ func runGameServerTarget(record accounts.Account, roleName string, target gameSe
 	// The handshake deadline must not remain as the write deadline for the
 	// server's later ping challenge, which normally arrives minutes later.
 	_ = gsConn.SetWriteDeadline(time.Time{})
+	markTargetReady := onLoggedIn
+	if onTargetReady != nil {
+		markTargetReady = func() {
+			onTargetReady()
+			if onLoggedIn != nil {
+				onLoggedIn()
+			}
+		}
+	}
 	session := newGameSession(record.Username, roleName, gsConn, gsSecure, runtimeProtocolTable,
 		runtimeRouter, runtimeGranter, behaviorForAccount(record),
 		botlog.New(runtimeVerboseLog), roleCreated,
-		organizationHooks(), onLoggedIn)
+		organizationHooks(), markTargetReady)
+	defer session.log.Close()
 	err = session.run()
+	session.finish(err)
 	if err == nil {
 		return nil, connectedHost, session.loggedIn(), nil
 	}
@@ -460,6 +545,23 @@ func receiveCreateRoleResult(secure *securityStream) (bishop.CreateRoleResult, e
 		}
 		return bishop.ParseCreateRoleResponse(payload)
 	}
+}
+
+func receiveRoleSelectResult(secure *securityStream) ([]byte, error) {
+	// Bishop can send version/hometown notifications before the game-server
+	// notice. Keep one absolute deadline while ignoring those unrelated frames.
+	const maxFrames = 16
+	for attempt := 0; attempt < maxFrames; attempt++ {
+		payload, err := secure.recv()
+		if err != nil {
+			return nil, err
+		}
+		if len(payload) == 0 || payload[0] != bishop.SelectRoleProtocol {
+			continue
+		}
+		return payload, nil
+	}
+	return nil, errors.New("ROLE_SELECT_RESULT_NOT_RECEIVED")
 }
 
 func bishopLoginFailurePermanent(result uint32) bool {

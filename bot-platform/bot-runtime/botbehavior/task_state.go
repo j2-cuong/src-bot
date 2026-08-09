@@ -28,11 +28,79 @@ const (
 	TaskGroupFuturePhase6       TaskGroup = "FUTURE_PHASE6"
 )
 
+// ActivityType identifies one Phase 7 activity family. Empty means that a
+// task is not scoped to an activity run.
+type ActivityType string
+
+const (
+	ActivityNone      ActivityType = ""
+	ActivityWorldBoss ActivityType = "WORLD_BOSS"
+	ActivityTongKim   ActivityType = "TONG_KIM"
+	ActivityQin       ActivityType = "QIN"
+	ActivityBHD       ActivityType = "BHD"
+	ActivityTerritory ActivityType = "TERRITORY"
+	ActivitySiege     ActivityType = "SIEGE"
+)
+
+// ActivityGate is role-local scheduler ownership. Server windows alone must
+// not park a role that was not selected to participate.
+type ActivityGate string
+
+const (
+	ActivityGateNormal          ActivityGate = "NORMAL"
+	ActivityGatePreEventDrain   ActivityGate = "PRE_EVENT_DRAIN"
+	ActivityGateEventReserved   ActivityGate = "EVENT_RESERVED"
+	ActivityGateEventAdmission  ActivityGate = "EVENT_ADMISSION"
+	ActivityGateEventActive     ActivityGate = "EVENT_ACTIVE"
+	ActivityGateEventClosing    ActivityGate = "EVENT_CLOSING"
+	ActivityGatePostEventSettle ActivityGate = "POST_EVENT_SETTLE"
+)
+
+// ActivityBinding fences a task to one exact role participation. RunID and
+// Epoch are both required; a type-only match is never enough for side effects.
+type ActivityBinding struct {
+	Type                  ActivityType
+	RunID                 string
+	Epoch                 uint64
+	ParticipationRevision uint64
+}
+
+func (binding ActivityBinding) Complete() bool {
+	return binding.Type != ActivityNone && binding.RunID != "" && binding.Epoch != 0 &&
+		binding.ParticipationRevision != 0
+}
+
+func (binding ActivityBinding) SameRun(other ActivityBinding) bool {
+	return binding.Type == other.Type && binding.RunID == other.RunID && binding.Epoch == other.Epoch
+}
+
+func (binding ActivityBinding) SameParticipation(other ActivityBinding) bool {
+	return binding.SameRun(other) &&
+		binding.ParticipationRevision == other.ParticipationRevision
+}
+
+// ActivityRuntimeState is the immutable role-local activity view exposed to
+// the scheduler by ServerSnapshot.
+type ActivityRuntimeState struct {
+	Known   bool
+	Gate    ActivityGate
+	Binding ActivityBinding
+}
+
+func (state ActivityRuntimeState) Normal() bool {
+	return state.Known && (state.Gate == "" || state.Gate == ActivityGateNormal)
+}
+
+type TaskActivitySnapshotView interface {
+	ActivityState() ActivityRuntimeState
+}
+
 // Current task IDs are deliberately finer grained than the legacy controller
 // FSMs. Adapters may keep using those controllers while exposing one runtime
 // state per business capability.
 const (
 	TaskIDRefreshNPCSnapshot  TaskID = "REFRESH_NPC_SNAPSHOT"
+	TaskIDRefreshServerTime   TaskID = "REFRESH_SERVER_TIME"
 	TaskIDRefreshTeamSnapshot TaskID = "REFRESH_TEAM_SNAPSHOT"
 
 	TaskIDOnboardGrantItems          TaskID = "ONBOARD_GRANT_ITEMS"
@@ -79,14 +147,18 @@ const (
 // Priorities are ordered from highest to lowest inside each requested group.
 // Large gaps leave room for deployment policy without changing task identity.
 const (
-	TaskPriorityRefreshNPCSnapshot  = 1600
-	TaskPriorityRefreshTeamSnapshot = 1590
+	// Snapshot requests stay below every combat step. They refresh read-only
+	// state and must never take a scheduler turn or lease ahead of live combat.
+	TaskPriorityRefreshServerTime   = 1530
+	TaskPriorityRefreshTeamSnapshot = 1510
 
 	TaskPriorityOnboardGrantItems          = 1500
 	TaskPriorityOnboardInitializeCharacter = 1490
 	TaskPriorityOnboardHorse               = 1480
 	TaskPriorityAutoEquip                  = 1470
 	TaskPriorityEnsureMounted              = 1460
+	// Full NPC discovery may burst at login, so onboarding gets the first turns.
+	TaskPriorityRefreshNPCSnapshot = 1450
 
 	TaskPriorityClanCreateTeam        = 1300
 	TaskPriorityClanJoinCreateTeam    = 1290
@@ -245,6 +317,7 @@ type TaskDefinition struct {
 	RecheckSnapshots          []SnapshotKind
 	Dependencies              []TaskID
 	TeamPurpose               TeamPurpose
+	RequiredActivityType      ActivityType
 	SafeZoneRequired          bool
 	EventConflictPolicy       EventConflictPolicy
 	RequiredLeases            []LeaseKind
@@ -257,31 +330,33 @@ type TaskDefinition struct {
 
 // TaskRuntimeState is the mutable progress record for exactly one task.
 type TaskRuntimeState struct {
-	TaskID              TaskID
-	TaskGroup           TaskGroup
-	Priority            int
-	Status              TaskStatus
-	TriggerReason       string
-	RequiredSnapshots   []SnapshotKind
-	Dependencies        []TaskID
-	RequiredLeases      []LeaseKind
-	TeamPurpose         TeamPurpose
-	SafeZoneRequired    bool
-	EventConflictPolicy EventConflictPolicy
-	LastAttemptAt       time.Time
-	LastSuccessAt       time.Time
-	WaitingSince        time.Time
-	NextEligibleAt      time.Time
-	PeriodKey           string
-	SnapshotRevision    uint64
-	Generation          uint64
-	RetryCount          int
-	BlockReason         string
-	PendingOperation    string
-	Receipt             string
-	ActionLease         TaskLease
-	HeldLeases          []LeaseKind
-	Result              string
+	TaskID               TaskID
+	TaskGroup            TaskGroup
+	Priority             int
+	Status               TaskStatus
+	TriggerReason        string
+	RequiredSnapshots    []SnapshotKind
+	Dependencies         []TaskID
+	RequiredLeases       []LeaseKind
+	TeamPurpose          TeamPurpose
+	RequiredActivityType ActivityType
+	ActivityBinding      ActivityBinding
+	SafeZoneRequired     bool
+	EventConflictPolicy  EventConflictPolicy
+	LastAttemptAt        time.Time
+	LastSuccessAt        time.Time
+	WaitingSince         time.Time
+	NextEligibleAt       time.Time
+	PeriodKey            string
+	SnapshotRevision     uint64
+	Generation           uint64
+	RetryCount           int
+	BlockReason          string
+	PendingOperation     string
+	Receipt              string
+	ActionLease          TaskLease
+	HeldLeases           []LeaseKind
+	Result               string
 }
 
 // TaskEvaluation is the complete desired state after reconciling authoritative
@@ -295,11 +370,14 @@ type TaskEvaluation struct {
 	RequiredSnapshots []SnapshotKind
 	Dependencies      []TaskID
 	RequiredLeases    []LeaseKind
-	NextEligibleAt    time.Time
-	PeriodKey         string
-	PendingOperation  string
-	Receipt           string
-	Result            string
+	// ActivityBinding is required for activity-scoped tasks. A nil pointer keeps
+	// the previous binding; a pointer to the zero value clears it.
+	ActivityBinding  *ActivityBinding
+	NextEligibleAt   time.Time
+	PeriodKey        string
+	PendingOperation string
+	Receipt          string
+	Result           string
 }
 
 // TaskStepResult is returned after one bounded task step. Its scalar fields
@@ -374,12 +452,15 @@ type TaskRegistration struct {
 // CurrentTaskDefinitions is a catalog, not an active registry. Wiring code
 // registers adapters explicitly so no definition can emit actions by itself.
 var CurrentTaskDefinitions = []TaskDefinition{
+	currentTask(TaskIDRefreshServerTime, TaskGroupSnapshot, TaskPriorityRefreshServerTime,
+		[]SnapshotKind{SnapshotLogin}, nil, TeamPurposeNone, false, EventConflictAllow,
+		nil, "Refresh authoritative GameServer daytime"),
 	currentTask(TaskIDRefreshNPCSnapshot, TaskGroupSnapshot, TaskPriorityRefreshNPCSnapshot,
 		[]SnapshotKind{SnapshotLogin}, nil, TeamPurposeNone, false, EventConflictAllow,
-		[]LeaseKind{LeaseAction}, "Request full NPC snapshots discovered through mini sync"),
+		nil, "Request full NPC snapshots discovered through mini sync"),
 	currentTask(TaskIDRefreshTeamSnapshot, TaskGroupSnapshot, TaskPriorityRefreshTeamSnapshot,
 		[]SnapshotKind{SnapshotLogin}, nil, TeamPurposeNone, false, EventConflictAllow,
-		[]LeaseKind{LeaseAction}, "Request the authoritative team snapshot"),
+		nil, "Request the authoritative team snapshot"),
 
 	currentTask(TaskIDOnboardGrantItems, TaskGroupOnboarding, TaskPriorityOnboardGrantItems,
 		[]SnapshotKind{SnapshotLogin, SnapshotInventory}, nil, TeamPurposeNone, true,
@@ -511,6 +592,13 @@ var CurrentTaskDefinitions = []TaskDefinition{
 func currentTask(id TaskID, group TaskGroup, priority int, snapshots []SnapshotKind,
 	dependencies []TaskID, purpose TeamPurpose, safeZone bool, eventPolicy EventConflictPolicy,
 	leases []LeaseKind, description string) TaskDefinition {
+	// Normal, onboarding, and organization work must drain before a role-local
+	// activity reservation. Snapshot refresh remains explicitly allowed.
+	if id != TaskIDEnsureMounted && eventPolicy == EventConflictAllow && group != TaskGroupSnapshot &&
+		(group == TaskGroupOnboarding || group == TaskGroupClan ||
+			group == TaskGroupGuild || group == TaskGroupNormal) {
+		eventPolicy = EventConflictParkWhenActive
+	}
 	definition := TaskDefinition{
 		TaskID: id, TaskGroup: group, Priority: priority,
 		RequiredSnapshots: cloneSnapshotKinds(snapshots), Dependencies: cloneTaskIDs(dependencies),

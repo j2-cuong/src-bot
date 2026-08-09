@@ -37,6 +37,7 @@ const (
 	requestColumnCount     = 6 + requestArgumentColumns
 	maxReceiptCache        = 16384
 	receiptCacheTrim       = 1024
+	dailyLedgerCheck       = time.Second
 )
 
 type Operation string
@@ -89,6 +90,11 @@ type Queue struct {
 	receiptMod     time.Time
 	receiptChecked time.Time
 	compactPending bool
+	dailyGranted   map[string]struct{}
+	dailyDay       string
+	dailySize      int64
+	dailyMod       time.Time
+	dailyChecked   time.Time
 }
 
 func Open(directory string) (*Queue, error) {
@@ -104,10 +110,11 @@ func Open(directory string) (*Queue, error) {
 		return nil, fmt.Errorf("create boot id: %w", err)
 	}
 	queue := &Queue{
-		directory: directory,
-		bootID:    hex.EncodeToString(boot[:]),
-		online:    make(map[string]time.Time),
-		receipts:  make(map[string]Receipt),
+		directory:    directory,
+		bootID:       hex.EncodeToString(boot[:]),
+		online:       make(map[string]time.Time),
+		receipts:     make(map[string]Receipt),
+		dailyGranted: make(map[string]struct{}),
 	}
 	if err := queue.normalizeRequestFile(); err != nil {
 		return nil, fmt.Errorf("normalize request queue: %w", err)
@@ -124,24 +131,57 @@ func (q *Queue) DailyResourceGranted(team uint16, role string, now time.Time) bo
 	if q == nil || team == 0 || strings.TrimSpace(role) == "" || now.IsZero() {
 		return false
 	}
-	data, err := os.ReadFile(filepath.Join(q.directory, DailyFileName))
-	if err != nil {
-		return false
-	}
 	day := now.Format("20060102")
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.refreshDailyLedgerLocked(day, now)
+	_, granted := q.dailyGranted[dailyGrantKey(day, team, role)]
+	return granted
+}
+
+func (q *Queue) refreshDailyLedgerLocked(day string, now time.Time) {
+	if q.dailyDay != day {
+		q.dailyGranted = make(map[string]struct{})
+		q.dailyDay = day
+		q.dailySize = 0
+		q.dailyMod = time.Time{}
+		q.dailyChecked = time.Time{}
+	}
+	if !q.dailyChecked.IsZero() && now.Sub(q.dailyChecked) < dailyLedgerCheck {
+		return
+	}
+	q.dailyChecked = now
+	path := filepath.Join(q.directory, DailyFileName)
+	info, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+	if info.Size() == q.dailySize && info.ModTime().Equal(q.dailyMod) {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	granted := make(map[string]struct{})
 	lines := strings.Split(string(data), "\n")
-	for index := len(lines) - 1; index >= 0; index-- {
-		fields := strings.Split(strings.TrimSpace(lines[index]), "\t")
-		if len(fields) < 4 || fields[0] != "MEMBER_DONE" || fields[1] != day ||
-			!strings.EqualFold(fields[3], role) {
+	for _, line := range lines {
+		fields := strings.Split(strings.TrimSpace(line), "\t")
+		if len(fields) < 4 || fields[0] != "MEMBER_DONE" || fields[1] != day {
 			continue
 		}
 		value, err := strconv.ParseUint(fields[2], 10, 16)
-		if err == nil && uint16(value) == team {
-			return true
+		if err == nil && value != 0 && strings.TrimSpace(fields[3]) != "" {
+			granted[dailyGrantKey(day, uint16(value), fields[3])] = struct{}{}
 		}
 	}
-	return false
+	q.dailyGranted = granted
+	q.dailySize = info.Size()
+	q.dailyMod = info.ModTime()
+}
+
+func dailyGrantKey(day string, team uint16, role string) string {
+	return day + ":" + strconv.FormatUint(uint64(team), 10) + ":" + strings.ToLower(strings.TrimSpace(role))
 }
 
 func (q *Queue) PublishRoster(entries []RosterEntry) error {
@@ -169,20 +209,44 @@ func (q *Queue) PublishPolicy(_ Policy) error {
 }
 
 func (q *Queue) RequestLifeSkillRecipe(role string, recipeID uint16, now time.Time) (string, error) {
+	return q.requestLifeSkillRecipe("", role, recipeID, now)
+}
+
+func (q *Queue) RequestLifeSkillRecipeWithID(requestID, role string, recipeID uint16, now time.Time) (string, error) {
+	return q.requestLifeSkillRecipe(requestID, role, recipeID, now)
+}
+
+func (q *Queue) requestLifeSkillRecipe(requestID, role string, recipeID uint16, now time.Time) (string, error) {
 	if recipeID == 0 {
 		return "", fmt.Errorf("recipe id must be positive")
 	}
-	return q.request(role, OpLifeSkillLevel, now, recipeID)
+	return q.requestWithID(requestID, role, OpLifeSkillLevel, now, recipeID)
 }
 
 func (q *Queue) RequestPartyDailyResource(role string, teamNumber uint16, now time.Time) (string, error) {
+	return q.requestPartyDailyResource("", role, teamNumber, now)
+}
+
+func (q *Queue) RequestPartyDailyResourceWithID(requestID, role string, teamNumber uint16, now time.Time) (string, error) {
+	return q.requestPartyDailyResource(requestID, role, teamNumber, now)
+}
+
+func (q *Queue) requestPartyDailyResource(requestID, role string, teamNumber uint16, now time.Time) (string, error) {
 	if teamNumber == 0 {
 		return "", fmt.Errorf("team number must be positive")
 	}
-	return q.request(role, OpPartyDailyResource, now, teamNumber)
+	return q.requestWithID(requestID, role, OpPartyDailyResource, now, teamNumber)
 }
 
 func (q *Queue) RequestCraftGoodsCash(role string, shopID, goodsID, count int, now time.Time) (string, error) {
+	return q.requestCraftGoodsCash("", role, shopID, goodsID, count, now)
+}
+
+func (q *Queue) RequestCraftGoodsCashWithID(requestID, role string, shopID, goodsID, count int, now time.Time) (string, error) {
+	return q.requestCraftGoodsCash(requestID, role, shopID, goodsID, count, now)
+}
+
+func (q *Queue) requestCraftGoodsCash(requestID, role string, shopID, goodsID, count int, now time.Time) (string, error) {
 	if shopID < 1 || shopID > 65535 {
 		return "", fmt.Errorf("shop id must be in 1..65535")
 	}
@@ -192,12 +256,20 @@ func (q *Queue) RequestCraftGoodsCash(role string, shopID, goodsID, count int, n
 	if count < 1 || count > 65535 {
 		return "", fmt.Errorf("goods count must be in 1..65535")
 	}
-	return q.request(role, OpCraftGoodsCash, now, shopID, goodsID, count)
+	return q.requestWithID(requestID, role, OpCraftGoodsCash, now, shopID, goodsID, count)
 }
 
 // RequestRecycleCraftItems asks the GameServer to validate exact bot-crafted
 // equipment IDs and apply the native aggregate conversion rounding once.
 func (q *Queue) RequestRecycleCraftItems(role string, itemIDs []uint32, now time.Time) (string, error) {
+	return q.requestRecycleCraftItems("", role, itemIDs, now)
+}
+
+func (q *Queue) RequestRecycleCraftItemsWithID(requestID, role string, itemIDs []uint32, now time.Time) (string, error) {
+	return q.requestRecycleCraftItems(requestID, role, itemIDs, now)
+}
+
+func (q *Queue) requestRecycleCraftItems(requestID, role string, itemIDs []uint32, now time.Time) (string, error) {
 	if len(itemIDs) < 1 || len(itemIDs) > MaxRecycleItems {
 		return "", fmt.Errorf("craft recycle item count must be in 1..%d", MaxRecycleItems)
 	}
@@ -213,14 +285,22 @@ func (q *Queue) RequestRecycleCraftItems(role string, itemIDs []uint32, now time
 		}
 		parts[index] = strconv.FormatUint(uint64(itemID), 10)
 	}
-	return q.request(role, OpRecycleCraftItems, now, strings.Join(parts, ","))
+	return q.requestWithID(requestID, role, OpRecycleCraftItems, now, strings.Join(parts, ","))
 }
 
 func (q *Queue) RequestKimTe(role string, equipmentID uint32, now time.Time) (string, error) {
+	return q.requestKimTe("", role, equipmentID, now)
+}
+
+func (q *Queue) RequestKimTeWithID(requestID, role string, equipmentID uint32, now time.Time) (string, error) {
+	return q.requestKimTe(requestID, role, equipmentID, now)
+}
+
+func (q *Queue) requestKimTe(requestID, role string, equipmentID uint32, now time.Time) (string, error) {
 	if equipmentID == 0 {
 		return "", fmt.Errorf("equipment id must be positive")
 	}
-	return q.request(role, OpRepairKimTe, now, equipmentID)
+	return q.requestWithID(requestID, role, OpRepairKimTe, now, equipmentID)
 }
 
 // RequestResetSkillPoint xin tẩy tủy kỹ năng. Đúng 5 cột tham số: level,
@@ -228,6 +308,16 @@ func (q *Queue) RequestKimTe(role string, equipmentID uint32, now time.Time) (st
 // expected_level/faction/route không khớp nhân vật hiện tại, và bỏ qua yêu
 // cầu có generation nhỏ hơn cái đã áp — idempotent qua restart (spec 03 §3.4).
 func (q *Queue) RequestResetSkillPoint(role string, level, faction, route uint8,
+	buildVersion string, generation uint64, now time.Time) (string, error) {
+	return q.requestResetSkillPoint("", role, level, faction, route, buildVersion, generation, now)
+}
+
+func (q *Queue) RequestResetSkillPointWithID(requestID, role string, level, faction, route uint8,
+	buildVersion string, generation uint64, now time.Time) (string, error) {
+	return q.requestResetSkillPoint(requestID, role, level, faction, route, buildVersion, generation, now)
+}
+
+func (q *Queue) requestResetSkillPoint(requestID, role string, level, faction, route uint8,
 	buildVersion string, generation uint64, now time.Time) (string, error) {
 	if level == 0 {
 		return "", fmt.Errorf("expected level must be positive")
@@ -241,46 +331,72 @@ func (q *Queue) RequestResetSkillPoint(role string, level, faction, route uint8,
 	if generation == 0 {
 		return "", fmt.Errorf("generation must be positive")
 	}
-	return q.request(role, OpResetSkillPoint, now, level, faction, route, buildVersion, generation)
+	return q.requestWithID(requestID, role, OpResetSkillPoint, now, level, faction, route, buildVersion, generation)
 }
 
 // RequestSkillBookPurchase xin phát đúng quyển mật tịch (môn phái, hệ phái)
 // và bậc cho cấp hiện tại. Server phải từ chối nếu cấp chưa đạt mốc bậc
 // (spec 03 §5.2).
 func (q *Queue) RequestSkillBookPurchase(role string, faction, route uint8, level byte, now time.Time) (string, error) {
+	return q.requestSkillBookPurchase("", role, faction, route, level, now)
+}
+
+func (q *Queue) RequestSkillBookPurchaseWithID(requestID, role string, faction, route uint8, level byte, now time.Time) (string, error) {
+	return q.requestSkillBookPurchase(requestID, role, faction, route, level, now)
+}
+
+func (q *Queue) requestSkillBookPurchase(requestID, role string, faction, route uint8, level byte, now time.Time) (string, error) {
 	if faction == 0 || route == 0 {
 		return "", fmt.Errorf("faction and route are required")
 	}
 	if level == 0 {
 		return "", fmt.Errorf("level must be positive")
 	}
-	return q.request(role, OpSkillBookPurchase, now, faction, route, level)
+	return q.requestWithID(requestID, role, OpSkillBookPurchase, now, faction, route, level)
 }
 
 // RequestSkillBookTrain asks the GameServer to run the bounded fast-training
 // flow against the currently equipped manual. The server owns every guard and
 // mutation, and the request carries no template that could select another book.
 func (q *Queue) RequestSkillBookTrain(role string, now time.Time) (string, error) {
-	return q.request(role, OpSkillBookTrain, now)
+	return q.requestWithID("", role, OpSkillBookTrain, now)
+}
+
+func (q *Queue) RequestSkillBookTrainWithID(requestID, role string, now time.Time) (string, error) {
+	return q.requestWithID(requestID, role, OpSkillBookTrain, now)
 }
 
 // RequestCrystalExchange exchanges adjacent levels and keeps the input binding
 // state on every produced crystal.
 func (q *Queue) RequestCrystalExchange(role string, fromLevel, toLevel, bind, batches int, now time.Time) (string, error) {
-	return q.requestCrystalExchange(role, fromLevel, toLevel, bind, batches, 0, now)
+	return q.requestCrystalExchange("", role, fromLevel, toLevel, bind, batches, 0, now)
+}
+
+func (q *Queue) RequestCrystalExchangeWithID(requestID, role string, fromLevel, toLevel, bind, batches int, now time.Time) (string, error) {
+	return q.requestCrystalExchange(requestID, role, fromLevel, toLevel, bind, batches, 0, now)
 }
 
 // RequestCrystalExchangeFrom targets one exact stack. It is used only to
 // normalize stacked crystals into singleton runtime IDs before enhancement.
 func (q *Queue) RequestCrystalExchangeFrom(role string, fromLevel, toLevel, bind, batches int,
 	sourceID uint32, now time.Time) (string, error) {
+	return q.requestCrystalExchangeFrom("", role, fromLevel, toLevel, bind, batches, sourceID, now)
+}
+
+func (q *Queue) RequestCrystalExchangeFromWithID(requestID, role string, fromLevel, toLevel, bind, batches int,
+	sourceID uint32, now time.Time) (string, error) {
+	return q.requestCrystalExchangeFrom(requestID, role, fromLevel, toLevel, bind, batches, sourceID, now)
+}
+
+func (q *Queue) requestCrystalExchangeFrom(requestID, role string, fromLevel, toLevel, bind, batches int,
+	sourceID uint32, now time.Time) (string, error) {
 	if sourceID == 0 {
 		return "", fmt.Errorf("source crystal id must be positive")
 	}
-	return q.requestCrystalExchange(role, fromLevel, toLevel, bind, batches, sourceID, now)
+	return q.requestCrystalExchange(requestID, role, fromLevel, toLevel, bind, batches, sourceID, now)
 }
 
-func (q *Queue) requestCrystalExchange(role string, fromLevel, toLevel, bind, batches int,
+func (q *Queue) requestCrystalExchange(requestID, role string, fromLevel, toLevel, bind, batches int,
 	sourceID uint32, now time.Time) (string, error) {
 	if fromLevel < 1 || fromLevel > 12 || toLevel < 1 || toLevel > 12 {
 		return "", fmt.Errorf("crystal levels must be in 1..12")
@@ -295,24 +411,42 @@ func (q *Queue) requestCrystalExchange(role string, fromLevel, toLevel, bind, ba
 		return "", fmt.Errorf("exchange batches must be in 1..%d", MaxExchangeBatches)
 	}
 	if sourceID != 0 {
-		return q.request(role, OpCrystalExchange, now, fromLevel, toLevel, bind, batches, sourceID)
+		return q.requestWithID(requestID, role, OpCrystalExchange, now, fromLevel, toLevel, bind, batches, sourceID)
 	}
-	return q.request(role, OpCrystalExchange, now, fromLevel, toLevel, bind, batches)
+	return q.requestWithID(requestID, role, OpCrystalExchange, now, fromLevel, toLevel, bind, batches)
 }
 
 func (q *Queue) RequestEnhanceTransferDirect(role string, oldID, newID uint32, expectedEnhance uint8, now time.Time) (string, error) {
+	return q.requestEnhanceTransferDirect("", role, oldID, newID, expectedEnhance, now)
+}
+
+func (q *Queue) RequestEnhanceTransferDirectWithID(requestID, role string, oldID, newID uint32, expectedEnhance uint8, now time.Time) (string, error) {
+	return q.requestEnhanceTransferDirect(requestID, role, oldID, newID, expectedEnhance, now)
+}
+
+func (q *Queue) requestEnhanceTransferDirect(requestID, role string, oldID, newID uint32, expectedEnhance uint8, now time.Time) (string, error) {
 	if oldID == 0 || newID == 0 || oldID == newID {
 		return "", fmt.Errorf("transfer equipment ids must be distinct and positive")
 	}
 	if expectedEnhance < 1 || expectedEnhance > 16 {
 		return "", fmt.Errorf("transfer enhancement must be in 1..16")
 	}
-	return q.request(role, OpEnhanceTransferDirect, now, oldID, newID, expectedEnhance)
+	return q.requestWithID(requestID, role, OpEnhanceTransferDirect, now, oldID, newID, expectedEnhance)
 }
 
 // RequestEnhanceEquipmentDirect asks the GameServer to consume the exact
 // singleton crystals and regenerate the equipped item at the next level.
 func (q *Queue) RequestEnhanceEquipmentDirect(role string, equipmentID uint32,
+	fromEnhance, targetEnhance uint8, crystalIDs []uint32, now time.Time) (string, error) {
+	return q.requestEnhanceEquipmentDirect("", role, equipmentID, fromEnhance, targetEnhance, crystalIDs, now)
+}
+
+func (q *Queue) RequestEnhanceEquipmentDirectWithID(requestID, role string, equipmentID uint32,
+	fromEnhance, targetEnhance uint8, crystalIDs []uint32, now time.Time) (string, error) {
+	return q.requestEnhanceEquipmentDirect(requestID, role, equipmentID, fromEnhance, targetEnhance, crystalIDs, now)
+}
+
+func (q *Queue) requestEnhanceEquipmentDirect(requestID, role string, equipmentID uint32,
 	fromEnhance, targetEnhance uint8, crystalIDs []uint32, now time.Time) (string, error) {
 	if equipmentID == 0 {
 		return "", fmt.Errorf("equipment id must be positive")
@@ -335,11 +469,15 @@ func (q *Queue) RequestEnhanceEquipmentDirect(role string, equipmentID uint32,
 		seen[id] = struct{}{}
 		parts[index] = strconv.FormatUint(uint64(id), 10)
 	}
-	return q.request(role, OpEnhanceEquipmentDirect, now, equipmentID, fromEnhance,
+	return q.requestWithID(requestID, role, OpEnhanceEquipmentDirect, now, equipmentID, fromEnhance,
 		targetEnhance, strings.Join(parts, ","))
 }
 
 func (q *Queue) request(role string, operation Operation, now time.Time, args ...any) (string, error) {
+	return q.requestWithID("", role, operation, now, args...)
+}
+
+func (q *Queue) requestWithID(requestID, role string, operation Operation, now time.Time, args ...any) (string, error) {
 	role = strings.TrimSpace(role)
 	if err := validateRole(role); err != nil {
 		return "", err
@@ -354,10 +492,15 @@ func (q *Queue) request(role string, operation Operation, now time.Time, args ..
 		return "", fmt.Errorf("too many admin operation arguments")
 	}
 
+	if requestID != "" && !validRequestID(requestID) {
+		return "", fmt.Errorf("request id is invalid")
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	q.sequence++
-	requestID := fmt.Sprintf("%s-%d-%s-%d", q.bootID, now.Unix(), sanitize(role), q.sequence)
+	if requestID == "" {
+		q.sequence++
+		requestID = fmt.Sprintf("%s-%d-%s-%d", q.bootID, now.Unix(), sanitize(role), q.sequence)
+	}
 
 	var builder strings.Builder
 	fmt.Fprintf(&builder, "v2\t%s\t%s\t%s\t%s", requestID, role, operation, q.bootID)
@@ -579,13 +722,29 @@ func (q *Queue) MarkOnline(role string, now time.Time) {
 }
 
 func (q *Queue) MarkOffline(role string, now time.Time) {
-	role = strings.TrimSpace(role)
-	if role == "" {
+	q.MarkOfflineBatch([]string{role}, now)
+}
+
+// MarkOfflineBatch collapses a mass disconnect into one durable heartbeat rewrite.
+func (q *Queue) MarkOfflineBatch(roles []string, now time.Time) {
+	if len(roles) == 0 {
+		return
+	}
+	valid := make([]string, 0, len(roles))
+	for _, role := range roles {
+		role = strings.TrimSpace(role)
+		if role != "" {
+			valid = append(valid, role)
+		}
+	}
+	if len(valid) == 0 {
 		return
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	delete(q.online, role)
+	for _, role := range valid {
+		delete(q.online, role)
+	}
 	q.lastHeartbeat = now
 	if err := q.flushHeartbeatLocked(now); err != nil {
 		q.lastHeartbeat = time.Time{}
@@ -663,6 +822,21 @@ func validateRole(role string) error {
 		return fmt.Errorf("invalid role name")
 	}
 	return nil
+}
+
+func validRequestID(value string) bool {
+	if len(value) < 1 || len(value) > 128 {
+		return false
+	}
+	for index := 0; index < len(value); index++ {
+		character := value[index]
+		if character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' ||
+			character >= '0' && character <= '9' || strings.ContainsRune("._:-", rune(character)) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func writeFileAtomic(path, content string) error {

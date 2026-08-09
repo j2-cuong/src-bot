@@ -1,17 +1,22 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
+	_ "time/tzdata"
 
 	"kiemthe/bot-platform/bot-runtime/accounts"
 	"kiemthe/bot-platform/bot-runtime/adminqueue"
 	"kiemthe/bot-platform/bot-runtime/botbehavior"
 	"kiemthe/bot-platform/bot-runtime/grantqueue"
+	"kiemthe/bot-platform/bot-runtime/gsactivity"
 	"kiemthe/bot-platform/bot-runtime/gsfightplan"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
@@ -21,20 +26,29 @@ import (
 // Trạng thái dùng chung cho mọi phiên bot trong tiến trình. Bảng protocol và
 // dữ liệu địa hình chỉ nạp một lần rồi dùng chung: chúng chỉ đọc, không đổi.
 var (
-	runtimeProtocolTable = gsprotocol.NewTable()
-	runtimeRouter        botbehavior.Router
-	runtimeBehavior      = botbehavior.DefaultConfig()
-	runtimeVerboseLog    bool
-	runtimeMapLibrary    *mapdata.Library
-	runtimeGranter       botbehavior.ItemGranter
-	runtimeCashGranter   botbehavior.CashGranter
+	runtimeProtocolTable          = gsprotocol.NewTable()
+	runtimeRouter                 botbehavior.Router
+	runtimeBehavior               = botbehavior.DefaultConfig()
+	runtimeVerboseLog             bool
+	runtimeGameEnterTimeout       = 60 * time.Second
+	runtimeGSHandoffMax           = 3
+	runtimeGSHandoffTimeout       = 45 * time.Second
+	runtimeGSHandoffConcurrent    = 16
+	runtimeGSHandoffInterval      = 20 * time.Millisecond
+	runtimeProtocolAnomalyLimit   = 3
+	runtimeProtocolAnomalyWindow  = 30 * time.Second
+	runtimeNetworkSummaryInterval = 60 * time.Second
+	runtimeMapLibrary             *mapdata.Library
+	runtimeGranter                botbehavior.ItemGranter
+	runtimeCashGranter            botbehavior.CashGranter
 	// Giữ dưới dạng interface để giá trị zero thực sự là nil khi các nghiệp vụ
 	// server chưa bật; con trỏ *adminqueue.Queue nil đặt trong interface vẫn khác nil.
-	runtimeAdminQueue    botbehavior.AdminOperations
-	runtimeItemLimiter   *botbehavior.OperationLimiter
-	runtimePacketLimiter *botbehavior.PacketLimiter
-	runtimeCraftCatalog  *botbehavior.CraftCatalog
-	runtimeFightPlan     *gsfightplan.Data
+	runtimeAdminQueue      botbehavior.AdminOperations
+	runtimeItemLimiter     *botbehavior.OperationLimiter
+	runtimePacketLimiter   *botbehavior.PacketLimiter
+	runtimeGSPacketBudgets = newGSPacketBudgetRegistry(0, 0)
+	runtimeCraftCatalog    *botbehavior.CraftCatalog
+	runtimeFightPlan       *gsfightplan.Data
 
 	// runtimeCoordinator là bộ điều phối tổ chức DÙNG CHUNG cho cả tiến trình.
 	// Đúng một cái: việc chọn đội hình lập tộc cần nhìn nhiều phiên cùng lúc.
@@ -102,6 +116,8 @@ func organizationConfigFromEnvironment() organization.Config {
 	if value := envInt("BOT_ORG_FRIEND_PACKET_BURST", config.FriendshipPacketBurst); value >= 1 && value <= 1000 {
 		config.FriendshipPacketBurst = value
 	}
+	config.FriendshipPacketsPerSecond = shardFleetFloat(config.FriendshipPacketsPerSecond)
+	config.FriendshipPacketBurst = shardFleetInt(config.FriendshipPacketBurst)
 	return config
 }
 
@@ -116,12 +132,94 @@ const mapDataFileName = "mapdata.db"
 // né được vật cản. Ghi log rõ ràng rồi chạy tiếp.
 func initRuntime() {
 	runtimeBehavior = behaviorConfigFromEnvironment()
+	gameEnterTimeoutSeconds := envInt("BOT_GAME_ENTER_TIMEOUT_SECONDS", 60)
+	if gameEnterTimeoutSeconds < 10 || gameEnterTimeoutSeconds > 120 {
+		gameEnterTimeoutSeconds = 60
+	}
+	runtimeGameEnterTimeout = time.Duration(gameEnterTimeoutSeconds) * time.Second
+	fmt.Printf("GAME_ENTER_TIMEOUT_OK seconds=%d source=runtime_config\n", gameEnterTimeoutSeconds)
+	runtimeGSHandoffMax = envInt("BOT_GS_MAX_HANDOFFS", 3)
+	if runtimeGSHandoffMax < 1 || runtimeGSHandoffMax > 8 {
+		runtimeGSHandoffMax = 3
+	}
+	handoffTimeoutSeconds := envInt("BOT_GS_HANDOFF_TIMEOUT_SECONDS", 45)
+	if handoffTimeoutSeconds < 10 || handoffTimeoutSeconds > 180 {
+		handoffTimeoutSeconds = 45
+	}
+	runtimeGSHandoffTimeout = time.Duration(handoffTimeoutSeconds) * time.Second
+	runtimeGSHandoffConcurrent = envInt("BOT_GS_HANDOFF_MAX_CONCURRENT", 16)
+	if runtimeGSHandoffConcurrent < 1 || runtimeGSHandoffConcurrent > 64 {
+		runtimeGSHandoffConcurrent = 16
+	}
+	handoffIntervalMs := envInt("BOT_GS_HANDOFF_START_INTERVAL_MS", 20)
+	if handoffIntervalMs < 10 || handoffIntervalMs > 1000 {
+		handoffIntervalMs = 20
+	}
+	runtimeGSHandoffConcurrent = shardFleetInt(runtimeGSHandoffConcurrent)
+	runtimeGSHandoffInterval = shardFleetInterval(time.Duration(handoffIntervalMs) * time.Millisecond)
+	fmt.Printf("GS_HANDOFF_GUARD_OK max=%d timeout_seconds=%d concurrent=%d interval_ms=%d\n",
+		runtimeGSHandoffMax, handoffTimeoutSeconds, runtimeGSHandoffConcurrent,
+		int(runtimeGSHandoffInterval/time.Millisecond))
+	runtimeProtocolAnomalyLimit = envInt("BOT_GS_PROTOCOL_ANOMALY_THRESHOLD", 3)
+	if runtimeProtocolAnomalyLimit < 1 || runtimeProtocolAnomalyLimit > 64 {
+		runtimeProtocolAnomalyLimit = 3
+	}
+	protocolAnomalyWindowSeconds := envInt("BOT_GS_PROTOCOL_ANOMALY_WINDOW_SECONDS", 30)
+	if protocolAnomalyWindowSeconds < 5 || protocolAnomalyWindowSeconds > 300 {
+		protocolAnomalyWindowSeconds = 30
+	}
+	runtimeProtocolAnomalyWindow = time.Duration(protocolAnomalyWindowSeconds) * time.Second
+	fmt.Printf("GS_PROTOCOL_GUARD_OK threshold=%d window_seconds=%d action=reconnect\n",
+		runtimeProtocolAnomalyLimit, protocolAnomalyWindowSeconds)
+	networkSummarySeconds := envInt("BOT_NETWORK_SUMMARY_SECONDS", 60)
+	if networkSummarySeconds < 10 || networkSummarySeconds > 3600 {
+		networkSummarySeconds = 60
+	}
+	runtimeNetworkSummaryInterval = time.Duration(networkSummarySeconds) * time.Second
 	botbehavior.ConfigureProcessSkillAllocationAdmission(
 		runtimeBehavior.SkillResetStartsPerSecond, runtimeBehavior.SkillResetStartBurst)
 	runtimeItemLimiter = botbehavior.NewOperationLimiter(
 		runtimeBehavior.ItemActionsPerSecond, runtimeBehavior.ItemActionBurst)
+	if (runtimeBehavior.PacketsPerSecond <= 0) != (runtimeBehavior.PacketBurst <= 0) {
+		fmt.Fprintf(stderrTarget,
+			"CONFIG_WARN name=BOT_PACKET_BUDGET error=%q action=%q\n",
+			"BOT_PACKETS_PER_SECOND và BOT_PACKET_BURST phải cùng bật hoặc cùng tắt",
+			"packet_budget_disabled")
+		runtimeBehavior.PacketsPerSecond = 0
+		runtimeBehavior.PacketBurst = 0
+	}
 	runtimePacketLimiter = botbehavior.NewPacketLimiter(
 		runtimeBehavior.PacketsPerSecond, runtimeBehavior.PacketBurst)
+	gsPacketRate := envInt("BOT_GS_PACKETS_PER_SECOND", 180)
+	gsPacketBurst := envInt("BOT_GS_PACKET_BURST", 16)
+	if gsPacketRate < 0 || gsPacketRate > 100000 {
+		gsPacketRate = 0
+	}
+	if gsPacketBurst < 0 || gsPacketBurst > 100000 {
+		gsPacketBurst = 0
+	}
+	if (gsPacketRate <= 0) != (gsPacketBurst <= 0) {
+		fmt.Fprintf(stderrTarget,
+			"CONFIG_WARN name=BOT_GS_PACKET_BUDGET error=%q action=%q\n",
+			"BOT_GS_PACKETS_PER_SECOND và BOT_GS_PACKET_BURST phải cùng bật hoặc cùng tắt",
+			"gs_packet_budget_disabled")
+		gsPacketRate = 0
+		gsPacketBurst = 0
+	}
+	gsPacketRate = shardFleetInt(gsPacketRate)
+	gsPacketBurst = shardFleetInt(gsPacketBurst)
+	runtimeGSPacketBudgets = newGSPacketBudgetRegistry(
+		gsPacketRate, gsPacketBurst, runtimeNetworkSummaryInterval)
+	fmt.Printf("SOAK_NETWORK_METRICS_OK summary_seconds=%d max_gs=%d scope=per_gs\n",
+		networkSummarySeconds, maxTrackedGameServers)
+	if runtimePacketLimiter != nil || gsPacketRate > 0 && gsPacketBurst > 0 {
+		fmt.Printf("PACKET_BUDGET_OK process_rate=%d process_burst=%d gs_rate=%d gs_burst=%d network_summary_seconds=%d\n",
+			runtimeBehavior.PacketsPerSecond, runtimeBehavior.PacketBurst, gsPacketRate, gsPacketBurst,
+			networkSummarySeconds)
+	} else {
+		fmt.Fprintln(stderrTarget,
+			"PACKET_BUDGET_WARN process=disabled gs=disabled risk=outbound_burst_unbounded")
+	}
 	runtimeVerboseLog = envBool("BOT_VERBOSE_LOG", false)
 	plan := gsfightplan.Canonical()
 	if err := gsfightplan.Validate(*plan); err != nil {
@@ -328,6 +426,21 @@ func initAdminOperations(queueDirectory string, records []accounts.Account) {
 		queueDirectory, len(roster), runtimeCraftCatalog != nil)
 }
 
+func initRemoteAdminOperations(queueDirectory string, records []accounts.Account,
+	operations botbehavior.AdminOperations) {
+	catalog, catalogErr := botbehavior.LoadCraftCatalog(filepath.Dir(queueDirectory))
+	if catalogErr != nil {
+		fmt.Fprintf(stderrTarget, "CRAFT_CATALOG_ERROR error=%q\n", clean(catalogErr))
+		runtimeCraftCatalog = nil
+	} else {
+		runtimeCraftCatalog = catalog
+		fmt.Printf("CRAFT_CATALOG_OK gameserver=%q\n", filepath.Dir(queueDirectory))
+	}
+	runtimeAdminQueue = operations
+	fmt.Printf("BOT_OPERATIONS_OK mode=shard_proxy roster=%d catalog=%v\n",
+		len(records), runtimeCraftCatalog != nil)
+}
+
 // closeRuntime đóng file dữ liệu địa hình khi tiến trình kết thúc.
 func closeRuntime() {
 	if runtimeMapLibrary != nil {
@@ -353,6 +466,7 @@ func mapDataPath() (string, error) {
 // build lại, để siết về gần 0 ngay khi thấy server có dấu hiệu quá tải.
 func behaviorConfigFromEnvironment() botbehavior.Config {
 	config := botbehavior.DefaultConfig()
+	configurePhase7FromEnvironment(&config)
 	config.CombatShadow = envBool("BOT_COMBAT_SHADOW", config.CombatShadow)
 	config.CombatCast = envBool("BOT_COMBAT_CAST", config.CombatCast)
 	config.CombatBuff = envBool("BOT_COMBAT_BUFF", config.CombatBuff)
@@ -498,7 +612,237 @@ func behaviorConfigFromEnvironment() botbehavior.Config {
 	if whitelist := strings.TrimSpace(os.Getenv("BOT_TEAM_WHITELIST")); whitelist != "" {
 		config.TeamWhitelist = splitAndTrim(whitelist)
 	}
+	applyShardFleetBehaviorBudget(&config)
 	return config
+}
+
+func applyShardFleetBehaviorBudget(config *botbehavior.Config) {
+	if config == nil || runtimeShardBudgetCount <= 1 {
+		return
+	}
+	config.SkillResetStartsPerSecond = shardFleetFloat(config.SkillResetStartsPerSecond)
+	config.SkillResetStartBurst = shardFleetInt(config.SkillResetStartBurst)
+	config.AuraDamageQuota = shardFleetInt(config.AuraDamageQuota)
+	if config.MaxConcurrentEngaged > 0 {
+		config.MaxConcurrentEngaged = shardFleetInt(config.MaxConcurrentEngaged)
+	}
+	config.CombatBudgetPerSecond = shardFleetFloat(config.CombatBudgetPerSecond)
+	config.MovementBudgetPerSecond = shardFleetFloat(config.MovementBudgetPerSecond)
+	config.DialogBudgetPerSecond = shardFleetFloat(config.DialogBudgetPerSecond)
+	config.ItemBudgetPerSecond = shardFleetFloat(config.ItemBudgetPerSecond)
+	config.SnapshotBudgetPerSecond = shardFleetFloat(config.SnapshotBudgetPerSecond)
+	config.GovernorBurst = shardFleetFloat(config.GovernorBurst)
+	config.PacketsPerSecond = shardFleetInt(config.PacketsPerSecond)
+	config.PacketBurst = shardFleetInt(config.PacketBurst)
+	config.ItemActionsPerSecond = shardFleetInt(config.ItemActionsPerSecond)
+	config.ItemActionBurst = shardFleetInt(config.ItemActionBurst)
+}
+
+func configurePhase7FromEnvironment(config *botbehavior.Config) {
+	if config == nil {
+		return
+	}
+	activityOverrides := map[gsactivity.ActivityID]phase7ActivityOverride{
+		gsactivity.ActivityWorldBoss:   readPhase7ActivityOverride("BOT_P7_WORLD_BOSS_ENABLED"),
+		gsactivity.ActivityTongKim:     readPhase7ActivityOverride("BOT_P7_TONG_KIM_ENABLED"),
+		gsactivity.ActivityQin:         readPhase7ActivityOverride("BOT_P7_QIN_ENABLED"),
+		gsactivity.ActivityBachHoDuong: readPhase7ActivityOverride("BOT_P7_BHD_ENABLED"),
+		gsactivity.ActivityTerritory:   readPhase7ActivityOverride("BOT_P7_TERRITORY_ENABLED"),
+		gsactivity.ActivitySiege:       readPhase7ActivityOverride("BOT_P7_SIEGE_ENABLED"),
+	}
+	config.Phase7ClockEnabled = envBool("BOT_P7_CLOCK_ENABLED", config.Phase7ClockEnabled)
+	config.Phase7AcceptUnscheduledEvidence = envBool("BOT_P7_ACCEPT_UNSCHEDULED_ROLE_EVIDENCE",
+		config.Phase7AcceptUnscheduledEvidence)
+	config.Phase7ScheduleFile = strings.TrimSpace(os.Getenv("BOT_P7_SCHEDULE_FILE"))
+	if config.Phase7ScheduleFile != "" && !filepath.IsAbs(config.Phase7ScheduleFile) {
+		executable, err := os.Executable()
+		if err != nil {
+			phase7ConfigError(config, fmt.Sprintf("resolve executable for schedule file: %v", err))
+			return
+		}
+		config.Phase7ScheduleFile = filepath.Join(filepath.Dir(executable), config.Phase7ScheduleFile)
+	}
+	if timezone := strings.TrimSpace(os.Getenv("BOT_P7_SCHEDULE_TIMEZONE")); timezone != "" {
+		config.Phase7ScheduleTimezone = timezone
+	}
+	if seconds := envInt("BOT_P7_CLOCK_REFRESH_SECONDS", int(config.Phase7ClockRefreshInterval.Seconds())); seconds >= 5 && seconds <= 3600 {
+		config.Phase7ClockRefreshInterval = durationSeconds(seconds)
+	}
+	if seconds := envInt("BOT_P7_CLOCK_STALE_SECONDS", int(config.Phase7ClockStaleAfter.Seconds())); seconds >= 30 && seconds <= 86400 {
+		config.Phase7ClockStaleAfter = durationSeconds(seconds)
+	}
+	if seconds := envInt("BOT_P7_CLOCK_DISCONTINUITY_SECONDS", int(config.Phase7ClockDiscontinuityLimit.Seconds())); seconds >= 0 && seconds <= 86400 {
+		config.Phase7ClockDiscontinuityLimit = durationSeconds(seconds)
+	}
+	setPhase7ActivityFlags(config, map[gsactivity.ActivityID]bool{
+		gsactivity.ActivityWorldBoss:   activityOverrides[gsactivity.ActivityWorldBoss].Value,
+		gsactivity.ActivityTongKim:     activityOverrides[gsactivity.ActivityTongKim].Value,
+		gsactivity.ActivityQin:         activityOverrides[gsactivity.ActivityQin].Value,
+		gsactivity.ActivityBachHoDuong: activityOverrides[gsactivity.ActivityBachHoDuong].Value,
+		gsactivity.ActivityTerritory:   activityOverrides[gsactivity.ActivityTerritory].Value,
+		gsactivity.ActivitySiege:       activityOverrides[gsactivity.ActivitySiege].Value,
+	})
+	config.Phase7ScheduleRevision = strings.TrimSpace(os.Getenv("BOT_P7_SCHEDULE_CONFIG_REVISION"))
+
+	if config.Phase7ScheduleFile == "" {
+		if config.Phase7ClockEnabled {
+			if strings.TrimSpace(config.Phase7ScheduleTimezone) == "" {
+				fmt.Fprintf(stderrTarget, "PHASE7_CLOCK_CONFIG_ERROR error=%q action=%q\n",
+					"BOT_P7_SCHEDULE_TIMEZONE is required without a schedule file", "clock_disabled")
+				config.Phase7ClockEnabled = false
+			} else if _, err := time.LoadLocation(config.Phase7ScheduleTimezone); err != nil {
+				fmt.Fprintf(stderrTarget, "PHASE7_CLOCK_CONFIG_ERROR error=%q action=%q\n",
+					clean(err), "clock_disabled")
+				config.Phase7ClockEnabled = false
+			}
+		}
+		if phase7RunnableRequested(*config) {
+			phase7ConfigError(config, "BOT_P7_SCHEDULE_FILE is required when a Phase 7 activity is enabled")
+		}
+		return
+	}
+	info, statErr := os.Stat(config.Phase7ScheduleFile)
+	if statErr != nil {
+		phase7ConfigError(config, fmt.Sprintf("schedule file: %v", statErr))
+		return
+	}
+	if info.Size() > 1<<20 {
+		phase7ConfigError(config, "schedule file exceeds 1 MiB")
+		return
+	}
+	data, readErr := os.ReadFile(config.Phase7ScheduleFile)
+	if readErr != nil {
+		phase7ConfigError(config, fmt.Sprintf("read schedule file: %v", readErr))
+		return
+	}
+	schedule, parseErr := gsactivity.ParseScheduleJSON(data)
+	if parseErr != nil {
+		phase7ConfigError(config, parseErr.Error())
+		return
+	}
+	if timezone := strings.TrimSpace(os.Getenv("BOT_P7_SCHEDULE_TIMEZONE")); timezone != "" {
+		schedule.Timezone = timezone
+	}
+	if config.Phase7ScheduleRevision != "" {
+		schedule.Revision = stableScheduleRevision(config.Phase7ScheduleRevision)
+	} else {
+		config.Phase7ScheduleRevision = strconv.FormatUint(schedule.Revision, 10)
+	}
+	if schedule.Timezone == "" {
+		schedule.Timezone = config.Phase7ScheduleTimezone
+	}
+	if config.Phase7ClockEnabled && strings.TrimSpace(schedule.Timezone) == "" {
+		phase7ConfigError(config, "schedule timezone is required when the Phase 7 server clock is enabled")
+		return
+	}
+	config.Phase7ScheduleTimezone = schedule.Timezone
+	if strings.TrimSpace(schedule.Timezone) == "" {
+		phase7ConfigError(config, "schedule timezone is required")
+		return
+	}
+	if _, err := time.LoadLocation(schedule.Timezone); err != nil {
+		phase7ConfigError(config, fmt.Sprintf("load schedule timezone %q: %v", schedule.Timezone, err))
+		return
+	}
+	presentGroups := make(map[gsactivity.ActivityID]bool, len(schedule.Activities))
+	enabledGroups := make(map[gsactivity.ActivityID]bool, len(schedule.Activities))
+	for index := range schedule.Activities {
+		group := phase7ScheduleGroup(schedule.Activities[index].Activity)
+		presentGroups[group] = true
+		if override := activityOverrides[group]; override.Set {
+			schedule.Activities[index].Enabled = override.Value
+		}
+		if schedule.Activities[index].Enabled {
+			enabledGroups[group] = true
+		}
+	}
+	setPhase7ActivityFlags(config, enabledGroups)
+	for group, override := range activityOverrides {
+		if override.Set && override.Value && !presentGroups[group] {
+			phase7ConfigError(config, fmt.Sprintf("enabled activity group %q is missing from schedule file", group))
+			return
+		}
+	}
+	if err := schedule.Validate(); err != nil {
+		phase7ConfigError(config, err.Error())
+		return
+	}
+	config.Phase7Schedule = schedule
+	config.Phase7Enabled = phase7RunnableRequested(*config)
+	if config.Phase7Enabled && !config.Phase7ClockEnabled {
+		phase7ConfigError(config, "BOT_P7_CLOCK_ENABLED must be true when a Phase 7 activity is enabled")
+		return
+	}
+	digest := sha256.Sum256(data)
+	fmt.Printf("PHASE7_SCHEDULE_OK file=%q revision=%d timezone=%q sha256=%x\n",
+		config.Phase7ScheduleFile, schedule.Revision, schedule.Timezone, digest[:])
+}
+
+func phase7RunnableRequested(config botbehavior.Config) bool {
+	return config.Phase7WorldBossEnabled || config.Phase7TongKimEnabled || config.Phase7QinEnabled ||
+		config.Phase7BHDEnabled || config.Phase7TerritoryEnabled || config.Phase7SiegeEnabled
+}
+
+func phase7ScheduleGroup(activity gsactivity.ActivityID) gsactivity.ActivityID {
+	switch activity {
+	case gsactivity.ActivityWorldBoss55, gsactivity.ActivityWorldBoss75, gsactivity.ActivityWorldBoss95:
+		return gsactivity.ActivityWorldBoss
+	default:
+		return activity
+	}
+}
+
+type phase7ActivityOverride struct {
+	Value bool
+	Set   bool
+}
+
+func readPhase7ActivityOverride(name string) phase7ActivityOverride {
+	value, exists := os.LookupEnv(name)
+	if !exists || strings.TrimSpace(value) == "" {
+		return phase7ActivityOverride{}
+	}
+	return phase7ActivityOverride{Value: envBool(name, false), Set: true}
+}
+
+func setPhase7ActivityFlags(config *botbehavior.Config, enabled map[gsactivity.ActivityID]bool) {
+	if config == nil {
+		return
+	}
+	config.Phase7WorldBossEnabled = enabled[gsactivity.ActivityWorldBoss]
+	config.Phase7TongKimEnabled = enabled[gsactivity.ActivityTongKim]
+	config.Phase7QinEnabled = enabled[gsactivity.ActivityQin]
+	config.Phase7BHDEnabled = enabled[gsactivity.ActivityBachHoDuong]
+	config.Phase7TerritoryEnabled = enabled[gsactivity.ActivityTerritory]
+	config.Phase7SiegeEnabled = enabled[gsactivity.ActivitySiege]
+}
+
+func phase7ConfigError(config *botbehavior.Config, reason string) {
+	if config == nil {
+		return
+	}
+	fmt.Fprintf(stderrTarget, "PHASE7_CONFIG_ERROR error=%q action=%q\n",
+		clean(fmt.Errorf("%s", reason)), "all_activity_disabled")
+	config.Phase7Enabled = false
+	config.Phase7WorldBossEnabled = false
+	config.Phase7TongKimEnabled = false
+	config.Phase7QinEnabled = false
+	config.Phase7BHDEnabled = false
+	config.Phase7TerritoryEnabled = false
+	config.Phase7SiegeEnabled = false
+	config.Phase7Schedule = gsactivity.ScheduleConfig{}
+}
+
+func stableScheduleRevision(value string) uint64 {
+	if parsed, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64); err == nil && parsed != 0 {
+		return parsed
+	}
+	digest := sha256.Sum256([]byte(value))
+	revision := binary.LittleEndian.Uint64(digest[:8])
+	if revision == 0 {
+		return 1
+	}
+	return revision
 }
 
 // behaviorForAccount ghép cấu hình toàn tiến trình với phần riêng của từng

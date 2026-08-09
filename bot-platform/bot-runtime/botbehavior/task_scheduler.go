@@ -36,12 +36,16 @@ type TaskScheduler struct {
 	states           map[TaskID]TaskRuntimeState
 	order            []TaskID
 	orderIndex       map[TaskID]int
+	priorityOrder    []TaskID
+	priorityDirty    bool
 	readyScratch     []TaskID
 	oldStateScratch  []TaskRuntimeState
 	stepCounts       map[TaskID]*atomic.Uint64
 	leases           SchedulerState
 	graphErr         error
 	lifecycleBlocked bool
+	drainBinding     uint64
+	drainOnboarding  bool
 }
 
 // Scheduler is the short public name used by runtime wiring.
@@ -61,6 +65,25 @@ func NewTaskScheduler(character string, log TaskTransitionLogger) *TaskScheduler
 
 func NewScheduler(character string, log TaskTransitionLogger) *TaskScheduler {
 	return NewTaskScheduler(character, log)
+}
+
+// SetActivityDrain captures whether onboarding was already active when one
+// exact role binding entered PRE_EVENT_DRAIN. Later onboarding starts cannot
+// borrow that continuation permission.
+func (scheduler *TaskScheduler) SetActivityDrain(bindingRevision uint64, onboardingActive bool) {
+	if scheduler == nil {
+		return
+	}
+	if bindingRevision == 0 {
+		scheduler.drainBinding = 0
+		scheduler.drainOnboarding = false
+		return
+	}
+	if scheduler.drainBinding == bindingRevision {
+		return
+	}
+	scheduler.drainBinding = bindingRevision
+	scheduler.drainOnboarding = onboardingActive
 }
 
 func (scheduler *TaskScheduler) Register(registration TaskRegistration) error {
@@ -88,6 +111,10 @@ func (scheduler *TaskScheduler) Register(registration TaskRegistration) error {
 			return fmt.Errorf("task %s has invalid lease kind %q", definition.TaskID, kind)
 		}
 	}
+	if definition.RequiredActivityType != ActivityNone && !knownActivityType(definition.RequiredActivityType) {
+		return fmt.Errorf("task %s has invalid activity type %q", definition.TaskID,
+			definition.RequiredActivityType)
+	}
 	if _, exists := scheduler.registrations[definition.TaskID]; exists {
 		return fmt.Errorf("task %s is already registered", definition.TaskID)
 	}
@@ -98,19 +125,22 @@ func (scheduler *TaskScheduler) Register(registration TaskRegistration) error {
 	scheduler.order = append(scheduler.order, definition.TaskID)
 	scheduler.stepCounts[definition.TaskID] = new(atomic.Uint64)
 	scheduler.states[definition.TaskID] = TaskRuntimeState{
-		TaskID:              definition.TaskID,
-		TaskGroup:           definition.TaskGroup,
-		Priority:            definition.Priority,
-		Status:              TaskStatusWaitingData,
-		TriggerReason:       "registered",
-		RequiredSnapshots:   definition.RequiredSnapshots,
-		Dependencies:        definition.Dependencies,
-		RequiredLeases:      definition.RequiredLeases,
-		TeamPurpose:         definition.TeamPurpose,
-		SafeZoneRequired:    definition.SafeZoneRequired,
-		EventConflictPolicy: definition.EventConflictPolicy,
-		BlockReason:         "snapshot_not_reconciled",
+		TaskID:               definition.TaskID,
+		TaskGroup:            definition.TaskGroup,
+		Priority:             definition.Priority,
+		Status:               TaskStatusWaitingData,
+		TriggerReason:        "registered",
+		RequiredSnapshots:    definition.RequiredSnapshots,
+		Dependencies:         definition.Dependencies,
+		RequiredLeases:       definition.RequiredLeases,
+		TeamPurpose:          definition.TeamPurpose,
+		RequiredActivityType: definition.RequiredActivityType,
+		SafeZoneRequired:     definition.SafeZoneRequired,
+		EventConflictPolicy:  definition.EventConflictPolicy,
+		BlockReason:          "snapshot_not_reconciled",
 	}
+	scheduler.priorityOrder = nil
+	scheduler.priorityDirty = true
 	scheduler.graphErr = fmt.Errorf("task graph not validated")
 	return nil
 }
@@ -173,8 +203,23 @@ func (scheduler *TaskScheduler) ValidateGraph() error {
 			return err
 		}
 	}
+	scheduler.rebuildPriorityOrder()
 	scheduler.graphErr = nil
 	return nil
+}
+
+func (scheduler *TaskScheduler) rebuildPriorityOrder() {
+	scheduler.priorityOrder = append(scheduler.priorityOrder[:0], scheduler.order...)
+	sort.SliceStable(scheduler.priorityOrder, func(left, right int) bool {
+		leftState := scheduler.states[scheduler.priorityOrder[left]]
+		rightState := scheduler.states[scheduler.priorityOrder[right]]
+		if leftState.Priority != rightState.Priority {
+			return leftState.Priority > rightState.Priority
+		}
+		return scheduler.orderIndex[scheduler.priorityOrder[left]] <
+			scheduler.orderIndex[scheduler.priorityOrder[right]]
+	})
+	scheduler.priorityDirty = false
 }
 
 // GraphOK reports whether the complete registered task graph passed validation.
@@ -241,11 +286,16 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 		state.Dependencies = registration.Definition.Dependencies
 		state.RequiredLeases = registration.Definition.RequiredLeases
 		state.TeamPurpose = registration.Definition.TeamPurpose
+		state.RequiredActivityType = registration.Definition.RequiredActivityType
 		state.SafeZoneRequired = registration.Definition.SafeZoneRequired
 		state.EventConflictPolicy = registration.Definition.EventConflictPolicy
-		if elapsed, expired := taskWatchdogExpired(registration.Definition, oldState, now); expired {
+		generationInvalidated := generationKnown && generation != state.Generation && state.Generation != 0
+		// A new session snapshot is already the authoritative recovery boundary.
+		// Fence the old operation below instead of letting its watchdog request a
+		// redundant reconnect from the freshly established session.
+		if elapsed, expired := taskWatchdogExpired(registration.Definition, oldState, now); !generationInvalidated && expired {
 			recovery, recovered := callTaskRecover(registration.Recover, TaskRecoveryContext{
-				Now: now, State: cloneTaskRuntimeStateForBoundary(oldState),
+				Now: now, State: scheduler.callbackState(oldState),
 				Timeout: registration.Definition.WatchdogTimeout,
 			})
 			switch {
@@ -280,9 +330,13 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 			if scheduler.log != nil {
 				scheduler.log.Event("TASK_WATCHDOG_TIMEOUT",
 					"task_id", id, "status", oldState.Status,
+					"generation", oldState.Generation,
+					"waiting_since", formatTaskTime(oldState.WaitingSince),
 					"elapsed_seconds", int(elapsed.Seconds()),
 					"timeout_seconds", int(registration.Definition.WatchdogTimeout.Seconds()),
 					"pending_operation", oldState.PendingOperation,
+					"receipt", oldState.Receipt,
+					"result", oldState.Result,
 					"lease_owner", taskLeaseSummary(oldState),
 					"recovery_action", recovery.Action, "recovery_detail", recovery.Detail)
 			}
@@ -290,10 +344,10 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 			continue
 		}
 
-		generationInvalidated := generationKnown && generation != state.Generation && state.Generation != 0
 		if generationKnown && generation != state.Generation {
 			if generationInvalidated {
 				scheduler.releaseOwner(id)
+				state.ActivityBinding = ActivityBinding{}
 				state.PendingOperation = ""
 				state.Receipt = ""
 				state.NextEligibleAt = time.Time{}
@@ -320,7 +374,7 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 			// Keep the last authoritative decision until its cadence expires. A
 			// relevant snapshot revision change bypasses this cache immediately.
 		default:
-			contextState := cloneTaskRuntimeStateForBoundary(state)
+			contextState := scheduler.callbackState(state)
 			if oldState.Status == TaskStatusWaitingReceipt &&
 				oldState.PendingOperation != "" && oldState.RequiredLeases != nil {
 				// Retained leases are part of an in-flight receipt workflow. Keep
@@ -356,7 +410,7 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 		normalizeTaskOutcome(oldState, &state, now,
 			scheduler.character+":"+string(state.TaskID))
 		if state.Status != TaskStatusFailedSafe && !watchdogTimedOut[id] {
-			if status, reason, blocked := scheduler.blockedBySchedulerPolicy(state, snapshot, now); blocked {
+			if status, reason, blocked := scheduler.blockedBySchedulerPolicy(oldState, state, snapshot, now); blocked {
 				state.Status = status
 				state.BlockReason = reason
 				state.TriggerReason = "scheduler_policy"
@@ -447,6 +501,7 @@ func (scheduler *TaskScheduler) runOneReconciled(snapshot TaskSnapshotView, now 
 		state.BlockReason = ""
 		state.LastAttemptAt = now
 		scheduler.syncTaskLeases(&state)
+		stepLeases := taskLeaseSummary(state)
 		scheduler.states[id] = cloneTaskRuntimeState(state)
 		finishLogScope := func() {}
 		if scopedLog, ok := scheduler.log.(taskScopeLogger); ok {
@@ -458,7 +513,7 @@ func (scheduler *TaskScheduler) runOneReconciled(snapshot TaskSnapshotView, now 
 		scheduler.stepCounts[id].Add(1)
 		result := callTaskStep(registration.Step, TaskStepContext{
 			TaskContext: TaskContext{
-				Now: now, Snapshot: snapshot, State: cloneTaskRuntimeStateForBoundary(state),
+				Now: now, Snapshot: snapshot, State: scheduler.callbackState(state),
 			},
 			Leases: scheduler.leases,
 		})
@@ -466,7 +521,9 @@ func (scheduler *TaskScheduler) runOneReconciled(snapshot TaskSnapshotView, now 
 		oldState := cloneTaskRuntimeState(state)
 		state = applyTaskStepResult(state, result)
 		if state.Status == TaskStatusWaitingReceipt && result.RetainLeases != nil {
-			state.RequiredLeases = cloneLeaseKinds(result.RetainLeases)
+			if !sameLeaseKinds(state.RequiredLeases, result.RetainLeases) {
+				state.RequiredLeases = cloneLeaseKinds(result.RetainLeases)
+			}
 		}
 		if state.Status == "" || state.Status == TaskStatusRunning {
 			state.Status = TaskStatusReady
@@ -489,6 +546,21 @@ func (scheduler *TaskScheduler) runOneReconciled(snapshot TaskSnapshotView, now 
 		// RUNNING remains an internal state and a sampling signal, but one bounded
 		// step now emits only its externally useful pre-step -> outcome transition.
 		scheduler.logTransition(preStepState, state, now)
+		if scheduler.log != nil && significantTaskChange(preStepState, state) {
+			scheduler.log.Event("TASK_STEP_OUTCOME",
+				"task_id", id,
+				"generation", state.Generation,
+				"old_status", preStepState.Status,
+				"new_status", state.Status,
+				"trigger_reason", state.TriggerReason,
+				"block_reason", state.BlockReason,
+				"executed_with_leases", stepLeases,
+				"retained_leases", taskLeaseSummary(state),
+				"pending_operation", state.PendingOperation,
+				"receipt", state.Receipt,
+				"result", state.Result,
+				"next_eligible_at", formatTaskTime(state.NextEligibleAt))
+		}
 		return id, true
 	}
 	return "", false
@@ -593,6 +665,9 @@ func (scheduler *TaskScheduler) HasPendingLease(kind LeaseKind) bool {
 }
 
 func (scheduler *TaskScheduler) finishReconcile(oldState, state TaskRuntimeState, now time.Time) {
+	if oldState.Priority != state.Priority {
+		scheduler.priorityDirty = true
+	}
 	if state.Status == TaskStatusWaitingReceipt {
 		scheduler.releaseExcept(state.TaskID, state.RequiredLeases)
 	} else if state.PendingOperation != "" && state.TriggerReason == "scheduler_policy" &&
@@ -619,7 +694,7 @@ func retainedTransactionLeases(leases []LeaseKind) []LeaseKind {
 	return retained
 }
 
-func (scheduler *TaskScheduler) blockedBySchedulerPolicy(state TaskRuntimeState,
+func (scheduler *TaskScheduler) blockedBySchedulerPolicy(oldState, state TaskRuntimeState,
 	snapshot TaskSnapshotView, now time.Time) (TaskStatus, string, bool) {
 
 	if snapshot == nil {
@@ -666,22 +741,72 @@ func (scheduler *TaskScheduler) blockedBySchedulerPolicy(state TaskRuntimeState,
 			return TaskStatusParked, "safe_zone_required", true
 		}
 	}
+	activityState, activityProvider := activityStateFromSnapshot(snapshot)
+	if state.RequiredActivityType != ActivityNone {
+		if !activityProvider || !activityState.Known {
+			return TaskStatusWaitingData, "activity_binding_unknown", true
+		}
+		if activityState.Binding.Type != state.RequiredActivityType {
+			return TaskStatusParked, "activity_type_mismatch", true
+		}
+		if !activityState.Binding.Complete() {
+			return TaskStatusWaitingData, "activity_binding_incomplete", true
+		}
+		if !state.ActivityBinding.Complete() {
+			return TaskStatusWaitingData, "task_activity_binding_unknown", true
+		}
+		if !state.ActivityBinding.SameRun(activityState.Binding) {
+			return TaskStatusParked, "activity_run_mismatch", true
+		}
+		if state.ActivityBinding.ParticipationRevision != activityState.Binding.ParticipationRevision {
+			return TaskStatusParked, "activity_participation_mismatch", true
+		}
+	}
 	if state.EventConflictPolicy != EventConflictAllow && state.EventConflictPolicy != "" {
-		active, known := snapshot.EventWindowState()
-		switch state.EventConflictPolicy {
-		case EventConflictParkWhenActive:
-			if !known {
-				return TaskStatusWaitingData, "event_window_unknown", true
+		if activityProvider {
+			if !activityState.Known {
+				return TaskStatusWaitingData, "activity_gate_unknown", true
 			}
-			if active {
-				return TaskStatusParked, "event_window_active", true
+			switch state.EventConflictPolicy {
+			case EventConflictParkWhenActive:
+				drainingCommittedWork := oldState.Status == TaskStatusWaitingReceipt ||
+					oldState.PendingOperation != "" || len(oldState.HeldLeases) != 0
+				drainingOnboarding := state.TaskGroup == TaskGroupOnboarding && scheduler.drainOnboarding
+				if activityState.Gate == ActivityGatePreEventDrain &&
+					state.Status == TaskStatusReady && !drainingCommittedWork && !drainingOnboarding {
+					// Receipt/operation waits keep their semantic status and may drain.
+					// A fresh READY task must not extend the no-start barrier. Onboarding
+					// is the bounded exception because ReserveReady explicitly waits for
+					// its already-active controller to finish.
+					return TaskStatusParked, "activity_drain_no_new_work", true
+				}
+				if !activityState.Normal() && activityState.Gate != ActivityGatePreEventDrain {
+					return TaskStatusParked, "activity_gate:" + string(activityState.Gate), true
+				}
+			case EventConflictRequireActive:
+				if !activityState.Binding.Complete() || !activityGateOwnsRun(activityState.Gate) {
+					return TaskStatusParked, "activity_not_owned", true
+				}
 			}
-		case EventConflictRequireActive:
-			if !known {
-				return TaskStatusWaitingData, "event_window_unknown", true
-			}
-			if !active {
-				return TaskStatusParked, "event_window_inactive", true
+		} else {
+			// Compatibility for external snapshots that have not adopted the
+			// role-local Phase 7 contract yet.
+			active, known := snapshot.EventWindowState()
+			switch state.EventConflictPolicy {
+			case EventConflictParkWhenActive:
+				if !known {
+					return TaskStatusWaitingData, "event_window_unknown", true
+				}
+				if active {
+					return TaskStatusParked, "event_window_active", true
+				}
+			case EventConflictRequireActive:
+				if !known {
+					return TaskStatusWaitingData, "event_window_unknown", true
+				}
+				if !active {
+					return TaskStatusParked, "event_window_inactive", true
+				}
 			}
 		}
 	}
@@ -710,31 +835,36 @@ func (scheduler *TaskScheduler) blockedByDependencies(state TaskRuntimeState) (s
 }
 
 func (scheduler *TaskScheduler) readyTasks(now time.Time) []TaskID {
+	if scheduler.priorityDirty {
+		scheduler.rebuildPriorityOrder()
+	}
 	ready := scheduler.readyScratch[:0]
-	if cap(ready) < len(scheduler.order) {
-		ready = make([]TaskID, 0, len(scheduler.order))
+	order := scheduler.priorityOrder
+	if len(order) != len(scheduler.order) {
+		order = scheduler.order
 	}
-	for _, id := range scheduler.order {
-		state := scheduler.states[id]
-		if scheduler.lifecycleBlocked && hasLifecycleGatedLease(state.RequiredLeases) {
-			continue
-		}
-		if (state.Status == TaskStatusReady || state.Status == TaskStatusWaitingReceipt) &&
-			(state.NextEligibleAt.IsZero() || !now.Before(state.NextEligibleAt)) {
-			ready = append(ready, id)
-		}
+	if cap(ready) < len(order) {
+		ready = make([]TaskID, 0, len(order))
 	}
-	sort.SliceStable(ready, func(left, right int) bool {
-		leftState := scheduler.states[ready[left]]
-		rightState := scheduler.states[ready[right]]
-		if leftState.Priority != rightState.Priority {
-			return leftState.Priority > rightState.Priority
+	for start := 0; start < len(order); {
+		priority := scheduler.states[order[start]].Priority
+		end := start + 1
+		for end < len(order) && scheduler.states[order[end]].Priority == priority {
+			end++
 		}
-		if leftState.Status != rightState.Status {
-			return leftState.Status == TaskStatusReady
+		for _, status := range [...]TaskStatus{TaskStatusReady, TaskStatusWaitingReceipt} {
+			for _, id := range order[start:end] {
+				state := scheduler.states[id]
+				if state.Status != status ||
+					scheduler.lifecycleBlocked && hasLifecycleGatedLease(state.RequiredLeases) ||
+					!state.NextEligibleAt.IsZero() && now.Before(state.NextEligibleAt) {
+					continue
+				}
+				ready = append(ready, id)
+			}
 		}
-		return scheduler.orderIndex[ready[left]] < scheduler.orderIndex[ready[right]]
-	})
+		start = end
+	}
 	scheduler.readyScratch = ready
 	return ready
 }
@@ -897,6 +1027,10 @@ func (scheduler *TaskScheduler) releaseStaleGeneration(generation uint64) {
 }
 
 func (scheduler *TaskScheduler) setLease(kind LeaseKind, lease TaskLease) {
+	previous := scheduler.leases.Lease(kind)
+	if sameTaskLease(previous, lease) {
+		return
+	}
 	switch kind {
 	case LeaseAction:
 		scheduler.leases.ActionLease = lease
@@ -907,6 +1041,34 @@ func (scheduler *TaskScheduler) setLease(kind LeaseKind, lease TaskLease) {
 	case LeaseDialog:
 		scheduler.leases.DialogLease = lease
 	}
+	if scheduler.log == nil {
+		return
+	}
+	now := lease.AcquiredAt
+	if now.IsZero() {
+		now = time.Now()
+	}
+	action := "released"
+	switch {
+	case !previous.Held() && lease.Held():
+		action = "acquired"
+	case previous.Held() && lease.Held():
+		action = "transferred"
+	}
+	heldMS := int64(0)
+	if previous.Held() && !previous.AcquiredAt.IsZero() && now.After(previous.AcquiredAt) {
+		heldMS = now.Sub(previous.AcquiredAt).Milliseconds()
+	}
+	scheduler.log.Event("TASK_SCHEDULER_LEASE_CHANGE",
+		"lease", kind,
+		"action", action,
+		"old_owner", previous.Owner,
+		"new_owner", lease.Owner,
+		"old_generation", previous.Generation,
+		"new_generation", lease.Generation,
+		"old_epoch", previous.Epoch,
+		"new_epoch", lease.Epoch,
+		"held_ms", heldMS)
 }
 
 func (scheduler *TaskScheduler) syncTaskLeases(state *TaskRuntimeState) {
@@ -942,12 +1104,53 @@ func (scheduler *TaskScheduler) logTransition(oldState, newState TaskRuntimeStat
 		"snapshot_revision", newState.SnapshotRevision,
 		"generation", newState.Generation,
 		"team_purpose", newState.TeamPurpose,
+		"activity_type", newState.RequiredActivityType,
+		"activity_run_id", newState.ActivityBinding.RunID,
+		"activity_epoch", newState.ActivityBinding.Epoch,
 		"lease_owner", taskLeaseSummary(newState),
 		"period_key", newState.PeriodKey,
 		"next_eligible_at", formatTaskTime(newState.NextEligibleAt),
 		"pending_operation", newState.PendingOperation,
 		"receipt", newState.Receipt,
 		"result", newState.Result)
+	if oldState.PendingOperation != newState.PendingOperation {
+		action := "started"
+		switch {
+		case newState.PendingOperation == "":
+			action = "cleared"
+		case oldState.PendingOperation != "":
+			action = "replaced"
+		}
+		scheduler.log.Event("TASK_PENDING_OPERATION_CHANGE",
+			"task_id", newState.TaskID,
+			"generation", newState.Generation,
+			"action", action,
+			"old_operation", oldState.PendingOperation,
+			"pending_operation", newState.PendingOperation,
+			"old_status", oldState.Status,
+			"new_status", newState.Status,
+			"trigger_reason", newState.TriggerReason,
+			"block_reason", newState.BlockReason,
+			"waiting_since", formatTaskTime(newState.WaitingSince),
+			"next_eligible_at", formatTaskTime(newState.NextEligibleAt),
+			"lease_owner", taskLeaseSummary(newState),
+			"receipt", newState.Receipt,
+			"result", newState.Result)
+	}
+	if oldState.Receipt != newState.Receipt {
+		scheduler.log.Event("TASK_RECEIPT_STATE_CHANGE",
+			"task_id", newState.TaskID,
+			"generation", newState.Generation,
+			"pending_operation", newState.PendingOperation,
+			"old_receipt", oldState.Receipt,
+			"receipt", newState.Receipt,
+			"old_result", oldState.Result,
+			"result", newState.Result,
+			"old_status", oldState.Status,
+			"new_status", newState.Status,
+			"trigger_reason", newState.TriggerReason,
+			"block_reason", newState.BlockReason)
+	}
 }
 
 func applyTaskEvaluation(state TaskRuntimeState, evaluation TaskEvaluation) TaskRuntimeState {
@@ -963,8 +1166,11 @@ func applyTaskEvaluation(state TaskRuntimeState, evaluation TaskEvaluation) Task
 	if evaluation.Dependencies != nil {
 		state.Dependencies = cloneTaskIDs(evaluation.Dependencies)
 	}
-	if evaluation.RequiredLeases != nil {
+	if evaluation.RequiredLeases != nil && !sameLeaseKinds(state.RequiredLeases, evaluation.RequiredLeases) {
 		state.RequiredLeases = cloneLeaseKinds(evaluation.RequiredLeases)
+	}
+	if evaluation.ActivityBinding != nil {
+		state.ActivityBinding = *evaluation.ActivityBinding
 	}
 	state.NextEligibleAt = evaluation.NextEligibleAt
 	state.PeriodKey = evaluation.PeriodKey
@@ -972,6 +1178,10 @@ func applyTaskEvaluation(state TaskRuntimeState, evaluation TaskEvaluation) Task
 	state.Receipt = evaluation.Receipt
 	state.Result = evaluation.Result
 	return state
+}
+
+func (scheduler *TaskScheduler) callbackState(state TaskRuntimeState) TaskRuntimeState {
+	return cloneTaskRuntimeStateForBoundary(state)
 }
 
 func applyTaskStepResult(state TaskRuntimeState, result TaskStepResult) TaskRuntimeState {
@@ -1241,10 +1451,40 @@ func significantTaskChange(oldState, newState TaskRuntimeState) bool {
 	if oldState.PendingOperation != newState.PendingOperation ||
 		oldState.Receipt != newState.Receipt ||
 		oldState.Result != newState.Result ||
+		!oldState.ActivityBinding.SameRun(newState.ActivityBinding) ||
+		oldState.ActivityBinding.ParticipationRevision != newState.ActivityBinding.ParticipationRevision ||
 		!sameLeaseKinds(oldState.HeldLeases, newState.HeldLeases) {
 		return true
 	}
 	return false
+}
+
+func knownActivityType(activity ActivityType) bool {
+	switch activity {
+	case ActivityWorldBoss, ActivityTongKim, ActivityQin, ActivityBHD,
+		ActivityTerritory, ActivitySiege:
+		return true
+	default:
+		return false
+	}
+}
+
+func activityStateFromSnapshot(snapshot TaskSnapshotView) (ActivityRuntimeState, bool) {
+	view, ok := snapshot.(TaskActivitySnapshotView)
+	if !ok || view == nil {
+		return ActivityRuntimeState{}, false
+	}
+	return view.ActivityState(), true
+}
+
+func activityGateOwnsRun(gate ActivityGate) bool {
+	switch gate {
+	case ActivityGateEventReserved, ActivityGateEventAdmission, ActivityGateEventActive,
+		ActivityGateEventClosing, ActivityGatePostEventSettle:
+		return true
+	default:
+		return false
+	}
 }
 
 func sameLeaseKinds(left, right []LeaseKind) bool {
@@ -1257,6 +1497,12 @@ func sameLeaseKinds(left, right []LeaseKind) bool {
 		}
 	}
 	return true
+}
+
+func sameTaskLease(left, right TaskLease) bool {
+	return left.Kind == right.Kind && left.Owner == right.Owner &&
+		left.AcquiredAt.Equal(right.AcquiredAt) && left.Generation == right.Generation &&
+		left.Epoch == right.Epoch
 }
 
 func taskLeaseSummary(state TaskRuntimeState) string {

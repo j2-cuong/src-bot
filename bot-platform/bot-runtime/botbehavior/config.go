@@ -14,12 +14,35 @@ package botbehavior
 import (
 	"time"
 
+	"kiemthe/bot-platform/bot-runtime/gsactivity"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
 
 // Config gom mọi tham số điều chỉnh hành vi. Tất cả đều sửa được ở một chỗ,
 // không rải hằng số trong thân hàm, để siết tải về gần 0 mà không phải sửa code.
 type Config struct {
+	// Phase 7 stays fail-closed until both the authoritative server clock and at
+	// least one validated external schedule are enabled for this deployment.
+	Phase7Enabled                   bool
+	Phase7ClockEnabled              bool
+	Phase7WorldBossEnabled          bool
+	Phase7TongKimEnabled            bool
+	Phase7QinEnabled                bool
+	Phase7BHDEnabled                bool
+	Phase7TerritoryEnabled          bool
+	Phase7SiegeEnabled              bool
+	Phase7AcceptUnscheduledEvidence bool
+	Phase7ScheduleFile              string
+	Phase7ScheduleTimezone          string
+	Phase7ScheduleRevision          string
+	Phase7Schedule                  gsactivity.ScheduleConfig
+	// Phase7ClockScope identifies one authoritative GS endpoint inside this
+	// process. Runtime code supplies it; it is not a user-facing setting.
+	Phase7ClockScope              string
+	Phase7ClockRefreshInterval    time.Duration
+	Phase7ClockStaleAfter         time.Duration
+	Phase7ClockDiscontinuityLimit time.Duration
+
 	// CombatShadow enables Phase 6 observation and planning only. The remaining
 	// combat switches permit specific outbound behavior and stay off by default.
 	CombatShadow    bool
@@ -59,7 +82,7 @@ type Config struct {
 	SnapshotBudgetPerSecond float64
 	GovernorBurst           float64
 	// PacketsPerSecond and PacketBurst configure the process-wide circuit
-	// breaker. Zero keeps it disabled until fleet peak rates are measured.
+	// breaker. Both values must be zero to disable it explicitly.
 	PacketsPerSecond int
 	PacketBurst      int
 
@@ -269,35 +292,48 @@ type Config struct {
 // nặng chứ không làm bot lần lượt nghỉ combat.
 func DefaultConfig() Config {
 	return Config{
-		CombatShadow:              false,
-		CombatCast:                false,
-		CombatBuff:                false,
-		CombatAllocate:            false,
-		CombatBook:                false,
-		CombatFormation:           false,
-		CombatViewEquip:           false,
-		SkillPointBudgetPerSecond: SkillPointBudgetPerSecondDefault,
-		SkillResetStartsPerSecond: 4,
-		SkillResetStartBurst:      2,
-		CombatCandidateCap:        64,
-		CombatProposalTTL:         2 * time.Second,
-		CombatReviveSettle:        1500 * time.Millisecond,
-		CombatCastTimeout:         2500 * time.Millisecond,
-		CombatCastQuarantine:      4 * time.Second,
-		CombatCastFloor:           time.Second,
-		CombatCanaryPartyMax:      3,
-		AuraDamageQuota:           60,
+		Phase7Enabled:                   false,
+		Phase7ClockEnabled:              false,
+		Phase7WorldBossEnabled:          false,
+		Phase7TongKimEnabled:            false,
+		Phase7QinEnabled:                false,
+		Phase7BHDEnabled:                false,
+		Phase7TerritoryEnabled:          false,
+		Phase7SiegeEnabled:              false,
+		Phase7AcceptUnscheduledEvidence: false,
+		Phase7ScheduleTimezone:          "",
+		Phase7ClockRefreshInterval:      5 * time.Minute,
+		Phase7ClockStaleAfter:           15 * time.Minute,
+		Phase7ClockDiscontinuityLimit:   2 * time.Minute,
+		CombatShadow:                    false,
+		CombatCast:                      false,
+		CombatBuff:                      false,
+		CombatAllocate:                  false,
+		CombatBook:                      false,
+		CombatFormation:                 false,
+		CombatViewEquip:                 false,
+		SkillPointBudgetPerSecond:       SkillPointBudgetPerSecondDefault,
+		SkillResetStartsPerSecond:       4,
+		SkillResetStartBurst:            2,
+		CombatCandidateCap:              64,
+		CombatProposalTTL:               2 * time.Second,
+		CombatReviveSettle:              1500 * time.Millisecond,
+		CombatCastTimeout:               2500 * time.Millisecond,
+		CombatCastQuarantine:            4 * time.Second,
+		CombatCastFloor:                 time.Second,
+		CombatCanaryPartyMax:            3,
+		AuraDamageQuota:                 60,
 		// All bots may participate in PK. Packet governors and the per-bot
 		// in-flight cast guard smooth load without parking whole combatants.
 		MaxConcurrentEngaged:    0,
-		CombatBudgetPerSecond:   600,
-		MovementBudgetPerSecond: 375,
-		DialogBudgetPerSecond:   0,
-		ItemBudgetPerSecond:     0,
-		SnapshotBudgetPerSecond: 50,
-		GovernorBurst:           5,
-		PacketsPerSecond:        0,
-		PacketBurst:             0,
+		CombatBudgetPerSecond:   300,
+		MovementBudgetPerSecond: 180,
+		DialogBudgetPerSecond:   24,
+		ItemBudgetPerSecond:     40,
+		SnapshotBudgetPerSecond: 24,
+		GovernorBurst:           6,
+		PacketsPerSecond:        600,
+		PacketBurst:             48,
 
 		TeamReplyDelayMin: 500 * time.Millisecond,
 		TeamReplyDelayMax: 2 * time.Second,

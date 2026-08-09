@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"kiemthe/bot-platform/bot-runtime/gsclock"
 	"kiemthe/bot-platform/bot-runtime/gscombat"
 	"kiemthe/bot-platform/bot-runtime/gsdialog"
 	"kiemthe/bot-platform/bot-runtime/gsenhance"
@@ -49,7 +50,11 @@ func outboundGovernorKind(packet []byte) (GovernorKind, bool) {
 	if len(packet) == 0 {
 		return 0, false
 	}
-	switch packet[0] {
+	return outboundProtocolGovernorKind(packet[0])
+}
+
+func outboundProtocolGovernorKind(protocol uint8) (GovernorKind, bool) {
+	switch protocol {
 	case gscombat.ProtocolCastC2S, gscombat.ProtocolAuraC2S:
 		return GovernorCombat, true
 	case gsmove.ProtocolWalk, gsmove.ProtocolRun, gsmove.ProtocolJump, gsmove.ProtocolRide:
@@ -62,9 +67,31 @@ func outboundGovernorKind(packet []byte) (GovernorKind, bool) {
 		gsenhance.ProtocolApplyEnhance,
 		gstrade.ProtocolC2S:
 		return GovernorItem, true
-	case protocolRequestNpc:
+	case protocolRequestNpc, gsclock.ProtocolRequest:
 		return GovernorSnapshot, true
 	default:
 		return 0, false
 	}
+}
+
+// OutboundPacketLane is shared by both process-wide and per-GS hard caps.
+// Unknown/new gameplay protocols fail into Other; they never borrow combat or
+// movement capacity until their wire contract and cost are classified.
+func OutboundPacketLane(packet []byte) PacketLane {
+	if len(packet) == 0 {
+		return PacketLaneOther
+	}
+	return OutboundProtocolLane(packet[0])
+}
+
+func OutboundProtocolLane(protocol uint8) PacketLane {
+	if kind, governed := outboundProtocolGovernorKind(protocol); governed {
+		switch kind {
+		case GovernorCombat:
+			return PacketLaneCombat
+		case GovernorMovement:
+			return PacketLaneMovement
+		}
+	}
+	return PacketLaneOther
 }

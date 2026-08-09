@@ -1,0 +1,914 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/adminqueue"
+	"kiemthe/bot-platform/bot-runtime/grantqueue"
+)
+
+const shardBridgePath = "/internal/shard-bridge"
+
+const (
+	shardBridgeMutationCapacity = 64
+	shardBridgeClientCacheMax   = 16384
+	shardBridgeClientCacheTrim  = 1024
+	shardBridgeMutationFence    = 6 * time.Minute
+	shardBridgeMutationWorkers  = 2
+	shardBridgeDailyRefresh     = 5 * time.Second
+)
+
+type shardBridgeRequest struct {
+	Action          string              `json:"action"`
+	IdempotencyKey  string              `json:"idempotency_key,omitempty"`
+	Role            string              `json:"role,omitempty"`
+	NowUnixNano     int64               `json:"now_unix_nano,omitempty"`
+	Online          []shardBridgeOnline `json:"online,omitempty"`
+	Offline         []shardBridgeOnline `json:"offline,omitempty"`
+	Template        grantqueue.Template `json:"template,omitempty"`
+	Count           int                 `json:"count,omitempty"`
+	Target          uint64              `json:"target,omitempty"`
+	RecipeID        uint16              `json:"recipe_id,omitempty"`
+	TeamNumber      uint16              `json:"team_number,omitempty"`
+	ShopID          int                 `json:"shop_id,omitempty"`
+	GoodsID         int                 `json:"goods_id,omitempty"`
+	ItemIDs         []uint32            `json:"item_ids,omitempty"`
+	EquipmentID     uint32              `json:"equipment_id,omitempty"`
+	OldID           uint32              `json:"old_id,omitempty"`
+	NewID           uint32              `json:"new_id,omitempty"`
+	SourceID        uint32              `json:"source_id,omitempty"`
+	FromLevel       int                 `json:"from_level,omitempty"`
+	ToLevel         int                 `json:"to_level,omitempty"`
+	Bind            int                 `json:"bind,omitempty"`
+	Batches         int                 `json:"batches,omitempty"`
+	FromEnhance     uint8               `json:"from_enhance,omitempty"`
+	TargetEnhance   uint8               `json:"target_enhance,omitempty"`
+	ExpectedEnhance uint8               `json:"expected_enhance,omitempty"`
+	Level           uint8               `json:"level,omitempty"`
+	Faction         uint8               `json:"faction,omitempty"`
+	Route           uint8               `json:"route,omitempty"`
+	BuildVersion    string              `json:"build_version,omitempty"`
+	Generation      uint64              `json:"generation,omitempty"`
+	RequestID       string              `json:"request_id,omitempty"`
+}
+
+type shardBridgeOnline struct {
+	Role        string `json:"role"`
+	NowUnixNano int64  `json:"now_unix_nano"`
+}
+
+type shardBridgeResponse struct {
+	RequestID string `json:"request_id,omitempty"`
+	Status    string `json:"status,omitempty"`
+	Detail    string `json:"detail,omitempty"`
+	Found     bool   `json:"found,omitempty"`
+	Granted   bool   `json:"granted,omitempty"`
+	Error     string `json:"error,omitempty"`
+}
+
+type shardBridgeBroker struct {
+	grant *grantqueue.Queue
+	admin *adminqueue.Queue
+
+	usernameHash [sha256.Size]byte
+	passwordHash [sha256.Size]byte
+	mu           sync.Mutex
+	presence     map[string]int64
+	mutationSlot chan struct{}
+	requestMu    sync.Mutex
+	requests     map[string]shardBridgeResponse
+	inflight     map[string]chan struct{}
+	requestOrder []string
+}
+
+func newShardBridgeBroker(grant *grantqueue.Queue, admin *adminqueue.Queue,
+	username, password string) *shardBridgeBroker {
+	return &shardBridgeBroker{
+		grant: grant, admin: admin,
+		usernameHash: sha256.Sum256([]byte(username)),
+		passwordHash: sha256.Sum256([]byte(password)),
+		presence:     make(map[string]int64),
+		mutationSlot: make(chan struct{}, shardBridgeMutationCapacity),
+		requests:     make(map[string]shardBridgeResponse),
+		inflight:     make(map[string]chan struct{}),
+	}
+}
+
+func (broker *shardBridgeBroker) Wrap(next http.Handler) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle(shardBridgePath, broker)
+	mux.Handle("/", next)
+	return mux
+}
+
+func (broker *shardBridgeBroker) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	username, password, ok := request.BasicAuth()
+	usernameHash := sha256.Sum256([]byte(username))
+	passwordHash := sha256.Sum256([]byte(password))
+	if !ok || subtle.ConstantTimeCompare(usernameHash[:], broker.usernameHash[:]) != 1 ||
+		subtle.ConstantTimeCompare(passwordHash[:], broker.passwordHash[:]) != 1 {
+		http.Error(writer, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	if request.Method != http.MethodPost {
+		http.Error(writer, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	decoder := json.NewDecoder(io.LimitReader(request.Body, 256*1024))
+	decoder.DisallowUnknownFields()
+	var input shardBridgeRequest
+	if err := decoder.Decode(&input); err != nil {
+		http.Error(writer, "invalid request", http.StatusBadRequest)
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		http.Error(writer, "invalid request", http.StatusBadRequest)
+		return
+	}
+	response := broker.process(input)
+	writer.Header().Set("Content-Type", "application/json; charset=utf-8")
+	writer.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(writer).Encode(response)
+}
+
+func (broker *shardBridgeBroker) process(input shardBridgeRequest) (response shardBridgeResponse) {
+	mutation := shardBridgeMutation(input.Action)
+	if mutation && strings.TrimSpace(input.IdempotencyKey) == "" {
+		response.Error = "idempotency key is required"
+		return response
+	}
+	if mutation {
+		select {
+		case broker.mutationSlot <- struct{}{}:
+			defer func() { <-broker.mutationSlot }()
+		default:
+			response.Error = "shard bridge mutation queue is full"
+			return response
+		}
+		broker.requestMu.Lock()
+		if cached, exists := broker.requests[input.IdempotencyKey]; exists {
+			broker.requestMu.Unlock()
+			return cached
+		}
+		if done := broker.inflight[input.IdempotencyKey]; done != nil {
+			broker.requestMu.Unlock()
+			<-done
+			broker.requestMu.Lock()
+			response = broker.requests[input.IdempotencyKey]
+			broker.requestMu.Unlock()
+			return response
+		}
+		done := make(chan struct{})
+		broker.inflight[input.IdempotencyKey] = done
+		broker.requestMu.Unlock()
+		defer broker.finishMutation(input.IdempotencyKey, done, &response)
+	}
+	now := time.Unix(0, input.NowUnixNano)
+	if input.NowUnixNano == 0 {
+		now = time.Now()
+	}
+	var requestID string
+	var err error
+	switch input.Action {
+	case "presence_sync":
+		broker.applyOnline(input.Online)
+		broker.applyOfflineBatch(input.Offline)
+		return response
+	case "presence_offline":
+		broker.applyOffline(input.Role, input.NowUnixNano)
+		return response
+	case "grant_item":
+		requestID, err = broker.grant.RequestItemWithID(input.IdempotencyKey, input.Role, input.Template, input.Count, now)
+	case "grant_cash":
+		requestID, err = broker.grant.RequestCashWithID(input.IdempotencyKey, input.Role, input.Target, now)
+	case "admin_lifeskill":
+		requestID, err = broker.admin.RequestLifeSkillRecipeWithID(input.IdempotencyKey, input.Role, input.RecipeID, now)
+	case "admin_daily":
+		requestID, err = broker.admin.RequestPartyDailyResourceWithID(input.IdempotencyKey, input.Role, input.TeamNumber, now)
+	case "admin_craft_cash":
+		requestID, err = broker.admin.RequestCraftGoodsCashWithID(input.IdempotencyKey, input.Role, input.ShopID, input.GoodsID, input.Count, now)
+	case "admin_recycle":
+		requestID, err = broker.admin.RequestRecycleCraftItemsWithID(input.IdempotencyKey, input.Role, input.ItemIDs, now)
+	case "admin_kimte":
+		requestID, err = broker.admin.RequestKimTeWithID(input.IdempotencyKey, input.Role, input.EquipmentID, now)
+	case "admin_exchange":
+		requestID, err = broker.admin.RequestCrystalExchangeWithID(input.IdempotencyKey, input.Role, input.FromLevel, input.ToLevel, input.Bind, input.Batches, now)
+	case "admin_exchange_from":
+		requestID, err = broker.admin.RequestCrystalExchangeFromWithID(input.IdempotencyKey, input.Role, input.FromLevel, input.ToLevel,
+			input.Bind, input.Batches, input.SourceID, now)
+	case "admin_enhance":
+		requestID, err = broker.admin.RequestEnhanceEquipmentDirectWithID(input.IdempotencyKey, input.Role, input.EquipmentID,
+			input.FromEnhance, input.TargetEnhance, input.ItemIDs, now)
+	case "admin_transfer":
+		requestID, err = broker.admin.RequestEnhanceTransferDirectWithID(input.IdempotencyKey, input.Role, input.OldID, input.NewID,
+			input.ExpectedEnhance, now)
+	case "admin_reset_skill":
+		requestID, err = broker.admin.RequestResetSkillPointWithID(input.IdempotencyKey, input.Role, input.Level, input.Faction,
+			input.Route, input.BuildVersion, input.Generation, now)
+	case "admin_book_purchase":
+		requestID, err = broker.admin.RequestSkillBookPurchaseWithID(input.IdempotencyKey, input.Role, input.Faction, input.Route, input.Level, now)
+	case "admin_book_train":
+		requestID, err = broker.admin.RequestSkillBookTrainWithID(input.IdempotencyKey, input.Role, now)
+	case "admin_status":
+		response.Status, response.Detail, response.Found = broker.admin.OperationStatus(input.RequestID)
+		return response
+	case "admin_daily_granted":
+		response.Granted = broker.admin.DailyResourceGranted(input.TeamNumber, input.Role, now)
+		return response
+	default:
+		err = errors.New("unsupported shard bridge action")
+	}
+	if err != nil {
+		response.Error = err.Error()
+		return response
+	}
+	response.RequestID = requestID
+	return response
+}
+
+func (broker *shardBridgeBroker) finishMutation(requestID string, done chan struct{}, response *shardBridgeResponse) {
+	broker.requestMu.Lock()
+	if response != nil {
+		broker.requests[requestID] = *response
+		broker.requestOrder = append(broker.requestOrder, requestID)
+		if len(broker.requestOrder) > 16384 {
+			drop := len(broker.requestOrder) - 15360
+			for _, expiredID := range broker.requestOrder[:drop] {
+				delete(broker.requests, expiredID)
+			}
+			broker.requestOrder = append([]string(nil), broker.requestOrder[drop:]...)
+		}
+	}
+	delete(broker.inflight, requestID)
+	close(done)
+	broker.requestMu.Unlock()
+}
+
+func shardBridgeMutation(action string) bool {
+	switch action {
+	case "grant_item", "grant_cash", "admin_lifeskill", "admin_daily", "admin_craft_cash",
+		"admin_recycle", "admin_kimte", "admin_exchange", "admin_exchange_from", "admin_enhance",
+		"admin_transfer", "admin_reset_skill", "admin_book_purchase", "admin_book_train":
+		return true
+	default:
+		return false
+	}
+}
+
+func (broker *shardBridgeBroker) applyOnline(entries []shardBridgeOnline) {
+	broker.mu.Lock()
+	defer broker.mu.Unlock()
+	for _, entry := range entries {
+		role := strings.TrimSpace(entry.Role)
+		if role == "" || entry.NowUnixNano <= broker.presence[strings.ToLower(role)] {
+			continue
+		}
+		broker.presence[strings.ToLower(role)] = entry.NowUnixNano
+		now := time.Unix(0, entry.NowUnixNano)
+		broker.grant.MarkOnline(role, now)
+		broker.admin.MarkOnline(role, now)
+	}
+}
+
+func (broker *shardBridgeBroker) applyOffline(role string, timestamp int64) {
+	broker.applyOfflineBatch([]shardBridgeOnline{{Role: role, NowUnixNano: timestamp}})
+}
+
+func (broker *shardBridgeBroker) applyOfflineBatch(entries []shardBridgeOnline) {
+	roles := make([]string, 0, len(entries))
+	latest := int64(0)
+	broker.mu.Lock()
+	defer broker.mu.Unlock()
+	for _, entry := range entries {
+		role := strings.TrimSpace(entry.Role)
+		if role == "" {
+			continue
+		}
+		timestamp := entry.NowUnixNano
+		if timestamp == 0 {
+			timestamp = time.Now().UnixNano()
+		}
+		key := strings.ToLower(role)
+		if timestamp <= broker.presence[key] {
+			continue
+		}
+		broker.presence[key] = timestamp
+		roles = append(roles, role)
+		if timestamp > latest {
+			latest = timestamp
+		}
+	}
+	if len(roles) == 0 {
+		return
+	}
+	now := time.Unix(0, latest)
+	broker.grant.MarkOfflineBatch(roles, now)
+	broker.admin.MarkOfflineBatch(roles, now)
+}
+
+type shardBridgeClient struct {
+	address  string
+	username string
+	password string
+	client   http.Client
+
+	mu           sync.Mutex
+	online       map[string]shardBridgeOnline
+	offline      map[string]shardBridgeOnline
+	statuses     map[string]shardBridgeLocalStatus
+	readCache    map[string]shardBridgeReadCache
+	readPending  map[string]struct{}
+	statusOrder  []string
+	readOrder    []string
+	mutationKeys map[string]string
+
+	mutationPrefix   string
+	mutationSequence atomic.Uint64
+	mutationQueue    chan shardBridgePending
+	mutationRetry    chan struct{}
+	readQueue        chan shardBridgeReadRequest
+	readSlots        chan struct{}
+}
+
+type shardBridgePending struct {
+	requestID string
+	input     shardBridgeRequest
+	backoff   time.Duration
+}
+
+type shardBridgeLocalStatus struct {
+	forwarded bool
+	status    string
+	detail    string
+	signature string
+	expiresAt time.Time
+	updatedAt time.Time
+}
+
+type shardBridgeReadRequest struct {
+	key   string
+	input shardBridgeRequest
+}
+
+type shardBridgeReadCache struct {
+	response  shardBridgeResponse
+	valid     bool
+	refreshAt time.Time
+	updatedAt time.Time
+}
+
+func newShardBridgeClient(basePort int, username, password string) *shardBridgeClient {
+	address := fmt.Sprintf("http://127.0.0.1:%d%s", basePort, shardBridgePath)
+	var random [12]byte
+	if _, err := rand.Read(random[:]); err != nil {
+		digest := sha256.Sum256([]byte(fmt.Sprintf("%s:%d", address, time.Now().UnixNano())))
+		copy(random[:], digest[:])
+	}
+	return &shardBridgeClient{
+		address:  address,
+		username: username, password: password,
+		client:         http.Client{},
+		online:         make(map[string]shardBridgeOnline),
+		offline:        make(map[string]shardBridgeOnline),
+		statuses:       make(map[string]shardBridgeLocalStatus),
+		readCache:      make(map[string]shardBridgeReadCache),
+		readPending:    make(map[string]struct{}),
+		mutationKeys:   make(map[string]string),
+		mutationPrefix: hex.EncodeToString(random[:]),
+		mutationQueue:  make(chan shardBridgePending, 1024),
+		mutationRetry:  make(chan struct{}, 1024),
+		readQueue:      make(chan shardBridgeReadRequest, 1024),
+		readSlots:      make(chan struct{}, 4),
+	}
+}
+
+func (client *shardBridgeClient) Run(ctx context.Context) {
+	for worker := 0; worker < shardBridgeMutationWorkers; worker++ {
+		go client.runMutationRelay(ctx)
+	}
+	for worker := 0; worker < 2; worker++ {
+		go client.runReadRelay(ctx)
+	}
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			client.flushOnline(ctx)
+			client.cleanupStatuses(time.Now())
+		}
+	}
+}
+
+func (client *shardBridgeClient) MarkOnline(role string, now time.Time) {
+	role = strings.TrimSpace(role)
+	if role == "" {
+		return
+	}
+	client.mu.Lock()
+	key := strings.ToLower(role)
+	client.online[key] = shardBridgeOnline{Role: role, NowUnixNano: now.UnixNano()}
+	delete(client.offline, key)
+	client.mu.Unlock()
+}
+
+func (client *shardBridgeClient) MarkOffline(role string, now time.Time) {
+	role = strings.TrimSpace(role)
+	if role == "" {
+		return
+	}
+	client.mu.Lock()
+	key := strings.ToLower(role)
+	delete(client.online, key)
+	client.offline[key] = shardBridgeOnline{Role: role, NowUnixNano: now.UnixNano()}
+	client.mu.Unlock()
+}
+
+func (client *shardBridgeClient) flushOnline(ctx context.Context) {
+	client.mu.Lock()
+	entries := make([]shardBridgeOnline, 0, len(client.online))
+	for _, entry := range client.online {
+		entries = append(entries, entry)
+	}
+	offline := make([]shardBridgeOnline, 0, len(client.offline))
+	for _, entry := range client.offline {
+		offline = append(offline, entry)
+	}
+	client.mu.Unlock()
+	if len(entries) == 0 && len(offline) == 0 {
+		return
+	}
+	if _, err := client.call(ctx, shardBridgeRequest{Action: "presence_sync", Online: entries, Offline: offline}); err != nil {
+		return
+	}
+	client.mu.Lock()
+	for _, entry := range offline {
+		key := strings.ToLower(entry.Role)
+		if current, exists := client.offline[key]; exists && current.NowUnixNano == entry.NowUnixNano {
+			delete(client.offline, key)
+		}
+	}
+	client.mu.Unlock()
+}
+
+func (client *shardBridgeClient) call(ctx context.Context, input shardBridgeRequest) (shardBridgeResponse, error) {
+	timeout := 750 * time.Millisecond
+	switch input.Action {
+	case "admin_status", "admin_daily_granted":
+		timeout = 250 * time.Millisecond
+		select {
+		case client.readSlots <- struct{}{}:
+			defer func() { <-client.readSlots }()
+		default:
+			return shardBridgeResponse{}, errors.New("shard bridge read admission is busy")
+		}
+	case "presence_sync", "presence_offline":
+		timeout = 500 * time.Millisecond
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	body, err := json.Marshal(input)
+	if err != nil {
+		return shardBridgeResponse{}, err
+	}
+	request, err := http.NewRequestWithContext(callCtx, http.MethodPost, client.address, bytes.NewReader(body))
+	if err != nil {
+		return shardBridgeResponse{}, err
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.SetBasicAuth(client.username, client.password)
+	response, err := client.client.Do(request)
+	if err != nil {
+		return shardBridgeResponse{}, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return shardBridgeResponse{}, fmt.Errorf("shard bridge returned HTTP %d", response.StatusCode)
+	}
+	var output shardBridgeResponse
+	if err := json.NewDecoder(io.LimitReader(response.Body, 64*1024)).Decode(&output); err != nil {
+		return shardBridgeResponse{}, err
+	}
+	if output.Error != "" {
+		return output, errors.New(output.Error)
+	}
+	return output, nil
+}
+
+func (client *shardBridgeClient) request(input shardBridgeRequest, now time.Time) (string, error) {
+	if now.IsZero() {
+		return "", errors.New("issued time is required")
+	}
+	input.ItemIDs = append([]uint32(nil), input.ItemIDs...)
+	input.Online = append([]shardBridgeOnline(nil), input.Online...)
+	input.Offline = append([]shardBridgeOnline(nil), input.Offline...)
+	signature, err := shardBridgeMutationSignature(input)
+	if err != nil {
+		return "", err
+	}
+	current := time.Now()
+	client.mu.Lock()
+	if existingID := client.mutationKeys[signature]; existingID != "" {
+		if existing, found := client.statuses[existingID]; found && current.Before(existing.expiresAt) {
+			client.mu.Unlock()
+			return existingID, nil
+		}
+		delete(client.mutationKeys, signature)
+	}
+	if !client.ensureStatusCapacityLocked(current) {
+		client.mu.Unlock()
+		return "", errors.New("shard bridge mutation status cache is full")
+	}
+	requestID := fmt.Sprintf("bridge-%s-%d", client.mutationPrefix, client.mutationSequence.Add(1))
+	input.NowUnixNano = now.UnixNano()
+	input.IdempotencyKey = requestID
+	pending := shardBridgePending{requestID: requestID, input: input}
+	client.statuses[requestID] = shardBridgeLocalStatus{
+		signature: signature, expiresAt: current.Add(shardBridgeMutationFence), updatedAt: current,
+	}
+	client.mutationKeys[signature] = requestID
+	client.statusOrder = append(client.statusOrder, requestID)
+	client.mu.Unlock()
+	select {
+	case client.mutationQueue <- pending:
+		return requestID, nil
+	default:
+		client.mu.Lock()
+		delete(client.statuses, requestID)
+		if client.mutationKeys[signature] == requestID {
+			delete(client.mutationKeys, signature)
+		}
+		client.compactStatusOrderLocked()
+		client.mu.Unlock()
+		return "", errors.New("shard bridge mutation queue is full")
+	}
+}
+
+func shardBridgeMutationSignature(input shardBridgeRequest) (string, error) {
+	input.IdempotencyKey = ""
+	input.NowUnixNano = 0
+	input.RequestID = ""
+	input.Role = strings.ToLower(strings.TrimSpace(input.Role))
+	input.ItemIDs = append([]uint32(nil), input.ItemIDs...)
+	sort.Slice(input.ItemIDs, func(left, right int) bool { return input.ItemIDs[left] < input.ItemIDs[right] })
+	payload, err := json.Marshal(input)
+	if err != nil {
+		return "", fmt.Errorf("encode shard bridge mutation signature: %w", err)
+	}
+	digest := sha256.Sum256(payload)
+	return hex.EncodeToString(digest[:]), nil
+}
+
+func (client *shardBridgeClient) runMutationRelay(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case pending := <-client.mutationQueue:
+			client.forwardMutation(ctx, pending)
+		}
+	}
+}
+
+func (client *shardBridgeClient) runReadRelay(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case pending := <-client.readQueue:
+			client.refreshRead(ctx, pending)
+		}
+	}
+}
+
+func (client *shardBridgeClient) refreshRead(ctx context.Context, pending shardBridgeReadRequest) {
+	output, err := client.call(ctx, pending.input)
+	now := time.Now()
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	delete(client.readPending, pending.key)
+	entry, exists := client.readCache[pending.key]
+	if !exists {
+		client.readOrder = append(client.readOrder, pending.key)
+	}
+	entry.updatedAt = now
+	if err != nil {
+		entry.refreshAt = now.Add(500 * time.Millisecond)
+		client.readCache[pending.key] = entry
+		client.trimReadCacheLocked()
+		return
+	}
+	entry.response = output
+	entry.valid = true
+	switch pending.input.Action {
+	case "admin_status":
+		if output.Found {
+			client.releaseMutationFenceLocked(pending.input.RequestID)
+			entry.refreshAt = now.Add(10 * time.Minute)
+		} else {
+			entry.refreshAt = now.Add(250 * time.Millisecond)
+		}
+	case "admin_daily_granted":
+		if output.Granted {
+			entry.refreshAt = now.Add(24 * time.Hour)
+		} else {
+			entry.refreshAt = now.Add(shardBridgeDailyRefresh)
+		}
+	default:
+		entry.refreshAt = now.Add(time.Second)
+	}
+	client.readCache[pending.key] = entry
+	client.trimReadCacheLocked()
+}
+
+func (client *shardBridgeClient) cachedRead(key string, input shardBridgeRequest) (shardBridgeResponse, bool) {
+	now := time.Now()
+	client.mu.Lock()
+	entry, exists := client.readCache[key]
+	_, pending := client.readPending[key]
+	enqueue := false
+	if !pending && (!exists || !now.Before(entry.refreshAt)) {
+		client.readPending[key] = struct{}{}
+		enqueue = true
+	}
+	client.mu.Unlock()
+	if enqueue {
+		select {
+		case client.readQueue <- shardBridgeReadRequest{key: key, input: input}:
+		default:
+			client.mu.Lock()
+			delete(client.readPending, key)
+			client.mu.Unlock()
+		}
+	}
+	return entry.response, exists && entry.valid
+}
+
+func (client *shardBridgeClient) forwardMutation(ctx context.Context, pending shardBridgePending) {
+	issuedAt := time.Unix(0, pending.input.NowUnixNano)
+	if time.Since(issuedAt) > shardBridgeMutationFence {
+		client.setLocalStatus(pending.requestID, "REJECTED", "bridge_unavailable_timeout", false)
+		return
+	}
+	output, err := client.call(ctx, pending.input)
+	if err == nil {
+		if output.RequestID != pending.requestID {
+			client.setLocalStatus(pending.requestID, "REJECTED", "bridge_request_id_mismatch", false)
+			return
+		}
+		client.setLocalStatus(pending.requestID, "", "", true)
+		return
+	}
+	if output.Error != "" && output.Error != "shard bridge mutation queue is full" {
+		client.setDefinitiveRejection(pending.requestID, output.Error)
+		return
+	}
+	if pending.backoff <= 0 {
+		pending.backoff = time.Second
+	} else if pending.backoff < 10*time.Second {
+		pending.backoff *= 2
+		if pending.backoff > 10*time.Second {
+			pending.backoff = 10 * time.Second
+		}
+	}
+	client.scheduleMutationRetry(ctx, pending)
+}
+
+// scheduleMutationRetry prevents one unavailable request from blocking every
+// later mutation in the shard. A fixed semaphore bounds outstanding timers.
+func (client *shardBridgeClient) scheduleMutationRetry(ctx context.Context, pending shardBridgePending) {
+	select {
+	case client.mutationRetry <- struct{}{}:
+	default:
+		client.setLocalStatus(pending.requestID, "REJECTED", "bridge_retry_capacity_full", false)
+		return
+	}
+	time.AfterFunc(pending.backoff, func() {
+		defer func() { <-client.mutationRetry }()
+		select {
+		case <-ctx.Done():
+			return
+		case client.mutationQueue <- pending:
+			return
+		default:
+			client.setLocalStatus(pending.requestID, "REJECTED", "bridge_retry_queue_full", false)
+		}
+	})
+}
+
+func (client *shardBridgeClient) setLocalStatus(requestID, status, detail string, forwarded bool) {
+	client.mu.Lock()
+	if existing, exists := client.statuses[requestID]; exists {
+		existing.forwarded = forwarded
+		existing.status = status
+		existing.detail = detail
+		existing.updatedAt = time.Now()
+		client.statuses[requestID] = existing
+	}
+	client.mu.Unlock()
+}
+
+func (client *shardBridgeClient) setDefinitiveRejection(requestID, detail string) {
+	client.mu.Lock()
+	if existing, exists := client.statuses[requestID]; exists {
+		existing.forwarded = false
+		existing.status = "REJECTED"
+		existing.detail = detail
+		existing.updatedAt = time.Now()
+		client.statuses[requestID] = existing
+		client.releaseMutationFenceLocked(requestID)
+	}
+	client.mu.Unlock()
+}
+
+func (client *shardBridgeClient) releaseMutationFenceLocked(requestID string) {
+	status, exists := client.statuses[requestID]
+	if !exists || status.signature == "" {
+		return
+	}
+	if client.mutationKeys[status.signature] == requestID {
+		delete(client.mutationKeys, status.signature)
+	}
+}
+
+func (client *shardBridgeClient) ensureStatusCapacityLocked(now time.Time) bool {
+	if len(client.statuses) < shardBridgeClientCacheMax {
+		client.compactStatusOrderLocked()
+		return true
+	}
+	kept := make([]string, 0, len(client.statusOrder))
+	for _, requestID := range client.statusOrder {
+		status, exists := client.statuses[requestID]
+		if !exists {
+			continue
+		}
+		activeFence := status.signature != "" && client.mutationKeys[status.signature] == requestID &&
+			now.Before(status.expiresAt)
+		if len(client.statuses) >= shardBridgeClientCacheMax && !activeFence {
+			delete(client.statuses, requestID)
+			continue
+		}
+		kept = append(kept, requestID)
+	}
+	client.statusOrder = kept
+	return len(client.statuses) < shardBridgeClientCacheMax
+}
+
+func (client *shardBridgeClient) compactStatusOrderLocked() {
+	if len(client.statusOrder) <= shardBridgeClientCacheMax+shardBridgeClientCacheTrim {
+		return
+	}
+	kept := make([]string, 0, len(client.statuses))
+	for _, requestID := range client.statusOrder {
+		if _, exists := client.statuses[requestID]; exists {
+			kept = append(kept, requestID)
+		}
+	}
+	client.statusOrder = kept
+}
+
+func (client *shardBridgeClient) trimReadCacheLocked() {
+	if len(client.readCache) <= shardBridgeClientCacheMax {
+		client.compactReadOrderLocked()
+		return
+	}
+	drop := len(client.readCache) - (shardBridgeClientCacheMax - shardBridgeClientCacheTrim)
+	for drop > 0 && len(client.readOrder) > 0 {
+		key := client.readOrder[0]
+		client.readOrder = client.readOrder[1:]
+		if _, exists := client.readCache[key]; !exists {
+			continue
+		}
+		delete(client.readCache, key)
+		drop--
+	}
+	client.readOrder = append([]string(nil), client.readOrder...)
+}
+
+func (client *shardBridgeClient) compactReadOrderLocked() {
+	if len(client.readOrder) <= shardBridgeClientCacheMax+shardBridgeClientCacheTrim {
+		return
+	}
+	kept := make([]string, 0, len(client.readCache))
+	for _, key := range client.readOrder {
+		if _, exists := client.readCache[key]; exists {
+			kept = append(kept, key)
+		}
+	}
+	client.readOrder = kept
+}
+
+func (client *shardBridgeClient) cleanupStatuses(now time.Time) {
+	client.mu.Lock()
+	for requestID, status := range client.statuses {
+		if now.Sub(status.updatedAt) > 2*time.Hour {
+			client.releaseMutationFenceLocked(requestID)
+			delete(client.statuses, requestID)
+		}
+	}
+	for key, entry := range client.readCache {
+		if now.Sub(entry.updatedAt) > 2*time.Hour {
+			delete(client.readCache, key)
+			delete(client.readPending, key)
+		}
+	}
+	for signature, requestID := range client.mutationKeys {
+		status, exists := client.statuses[requestID]
+		if !exists || !now.Before(status.expiresAt) {
+			delete(client.mutationKeys, signature)
+		}
+	}
+	client.compactStatusOrderLocked()
+	client.trimReadCacheLocked()
+	client.mu.Unlock()
+}
+
+func (client *shardBridgeClient) RequestItem(role string, template grantqueue.Template, count int, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "grant_item", Role: role, Template: template, Count: count}, now)
+}
+func (client *shardBridgeClient) RequestCash(role string, target uint64, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "grant_cash", Role: role, Target: target}, now)
+}
+func (client *shardBridgeClient) RequestLifeSkillRecipe(role string, recipeID uint16, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_lifeskill", Role: role, RecipeID: recipeID}, now)
+}
+func (client *shardBridgeClient) RequestPartyDailyResource(role string, team uint16, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_daily", Role: role, TeamNumber: team}, now)
+}
+func (client *shardBridgeClient) RequestCraftGoodsCash(role string, shopID, goodsID, count int, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_craft_cash", Role: role, ShopID: shopID, GoodsID: goodsID, Count: count}, now)
+}
+func (client *shardBridgeClient) RequestRecycleCraftItems(role string, itemIDs []uint32, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_recycle", Role: role, ItemIDs: itemIDs}, now)
+}
+func (client *shardBridgeClient) RequestKimTe(role string, equipmentID uint32, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_kimte", Role: role, EquipmentID: equipmentID}, now)
+}
+func (client *shardBridgeClient) RequestCrystalExchange(role string, fromLevel, toLevel, bind, batches int, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_exchange", Role: role, FromLevel: fromLevel, ToLevel: toLevel, Bind: bind, Batches: batches}, now)
+}
+func (client *shardBridgeClient) RequestCrystalExchangeFrom(role string, fromLevel, toLevel, bind, batches int, sourceID uint32, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_exchange_from", Role: role, FromLevel: fromLevel, ToLevel: toLevel, Bind: bind, Batches: batches, SourceID: sourceID}, now)
+}
+func (client *shardBridgeClient) RequestEnhanceEquipmentDirect(role string, equipmentID uint32, fromEnhance, targetEnhance uint8, crystalIDs []uint32, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_enhance", Role: role, EquipmentID: equipmentID, FromEnhance: fromEnhance, TargetEnhance: targetEnhance, ItemIDs: crystalIDs}, now)
+}
+func (client *shardBridgeClient) RequestEnhanceTransferDirect(role string, oldID, newID uint32, expectedEnhance uint8, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_transfer", Role: role, OldID: oldID, NewID: newID, ExpectedEnhance: expectedEnhance}, now)
+}
+func (client *shardBridgeClient) RequestResetSkillPoint(role string, level, faction, route uint8, buildVersion string, generation uint64, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_reset_skill", Role: role, Level: level, Faction: faction, Route: route, BuildVersion: buildVersion, Generation: generation}, now)
+}
+func (client *shardBridgeClient) RequestSkillBookPurchase(role string, faction, route uint8, level byte, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_book_purchase", Role: role, Faction: faction, Route: route, Level: level}, now)
+}
+func (client *shardBridgeClient) RequestSkillBookTrain(role string, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_book_train", Role: role}, now)
+}
+func (client *shardBridgeClient) OperationStatus(requestID string) (string, string, bool) {
+	client.mu.Lock()
+	local, localRequest := client.statuses[requestID]
+	client.mu.Unlock()
+	if localRequest {
+		if local.status != "" {
+			return local.status, local.detail, true
+		}
+		if !local.forwarded {
+			return "", "", false
+		}
+	}
+	output, valid := client.cachedRead("status:"+requestID,
+		shardBridgeRequest{Action: "admin_status", RequestID: requestID})
+	if !valid {
+		return "", "", false
+	}
+	return output.Status, output.Detail, output.Found
+}
+func (client *shardBridgeClient) DailyResourceGranted(team uint16, role string, now time.Time) bool {
+	if team == 0 || strings.TrimSpace(role) == "" || now.IsZero() {
+		return false
+	}
+	key := fmt.Sprintf("daily:%s:%d:%s", now.Format("20060102"), team,
+		strings.ToLower(strings.TrimSpace(role)))
+	output, valid := client.cachedRead(key, shardBridgeRequest{
+		Action: "admin_daily_granted", TeamNumber: team, Role: role, NowUnixNano: now.UnixNano(),
+	})
+	return valid && output.Granted
+}
