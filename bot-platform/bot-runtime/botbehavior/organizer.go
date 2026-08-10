@@ -576,7 +576,12 @@ func (o *Organizer) handleKin(payload []byte, now time.Time) {
 				"bytes", len(payload), "hex", hexPreview(payload, 96))
 			return
 		}
-		o.onCallback(value, "s2c_kin", now)
+		event, ok := gsscript.CallbackEventFromValue(value)
+		if !ok {
+			o.log.Debug("ORG_CALLBACK_UNSTRUCTURED", "source", "s2c_kin", "value", value.String())
+			return
+		}
+		o.onCallback(event, "s2c_kin", now)
 	}
 }
 
@@ -621,7 +626,7 @@ func (o *Organizer) handleTong(payload []byte) {
 }
 
 func (o *Organizer) handleScriptCall(payload []byte, now time.Time) {
-	value, err := gsscript.ParseCall(payload)
+	event, err := gsscript.ParseCallback(payload)
 	if err != nil {
 		// Bảng tag Lua là phần DUY NHẤT của phase này chưa kiểm chứng được từ mã
 		// nguồn. Ghi hex thô để một lần chạy thật là đủ đối chiếu.
@@ -629,7 +634,18 @@ func (o *Organizer) handleScriptCall(payload []byte, now time.Time) {
 			"bytes", len(payload), "hex", hexPreview(payload, 128))
 		return
 	}
-	o.onCallback(value, "s2c_scriptcall", now)
+	o.HandleScriptCallback(event, now)
+}
+
+// HandleScriptCallback consumes one already-decoded protocol-204 event. Bot
+// dispatches the same immutable event to every subscriber before returning.
+func (o *Organizer) HandleScriptCallback(event gsscript.CallbackEvent, now time.Time) bool {
+	if o == nil || !o.registered {
+		return false
+	}
+	o.invalidateTaskPendingMemo()
+	o.onCallback(event, "s2c_scriptcall", now)
+	return true
 }
 
 // onCallback định tuyến một lời gọi script từ server.
@@ -637,24 +653,21 @@ func (o *Organizer) handleScriptCall(payload []byte, now time.Time) {
 // Callback chỉ là GỢI Ý để đánh thức FSM; postcondition thật luôn là gói đồng bộ
 // đầy đủ. Riêng hai lời mời thì bắt buộc phải đọc ở đây vì chúng không xuất hiện
 // trong bất kỳ gói trạng thái nào.
-func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Time) {
-	callback, ok := gsscript.AsCallback(value)
-	if !ok {
-		o.log.Debug("ORG_CALLBACK_UNSTRUCTURED", "source", source, "value", value.String())
-		return
-	}
+func (o *Organizer) onCallback(callback gsscript.CallbackEvent, source string, now time.Time) {
+	name := callback.Name()
+	debug := callback.DebugString()
 	// Chỉ ghi mức Event cho callback của tộc/bang. `CallClientScript` là đường
 	// chung của rất nhiều thứ trong game, ghi hết ở mức Event là log ngập.
-	organizationCallback := strings.HasPrefix(callback.Name, "Kin:") ||
-		strings.HasPrefix(callback.Name, "Tong:")
+	organizationCallback := strings.HasPrefix(name, "Kin:") ||
+		strings.HasPrefix(name, "Tong:")
 	if organizationCallback {
 		o.stateRevision++
-		o.log.Event("ORG_CALLBACK", "source", source, "name", callback.Name, "args", value.String())
+		o.log.Event("ORG_CALLBACK", "source", source, "name", name, "args", debug)
 	} else {
-		o.log.Debug("ORG_CALLBACK", "source", source, "name", callback.Name, "args", value.String())
+		o.log.Debug("ORG_CALLBACK", "source", source, "name", name, "args", debug)
 	}
 
-	switch callback.Name {
+	switch name {
 	case "Kin:CreateKinResult_C2":
 		// Kin:CreateKinResult_C2(szKinName, nAttempt, nResult, szReason)
 		kinName, okName := callback.String(0)
@@ -662,7 +675,7 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 		result, okResult := callback.Int(2)
 		reason, okReason := callback.String(3)
 		if !okName || !okResult || !okReason || !okAttempt {
-			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", callback.Name, "args", value.String())
+			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", name, "args", debug)
 			return
 		}
 		o.coordinator.OnKinCreateResult(o.role, o.generation, kinName, result, attempt, reason, now)
@@ -670,7 +683,7 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 	case "Kin:CreateKin_C2":
 		kinName, ok := callback.String(0)
 		if !ok || strings.TrimSpace(kinName) == "" {
-			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", callback.Name, "args", value.String())
+			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", name, "args", debug)
 			return
 		}
 		o.coordinator.OnKinCreated(o.role, o.generation, kinName, now)
@@ -678,7 +691,7 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 	case "Tong:CreateTong_C2":
 		tongName, ok := callback.String(0)
 		if !ok || strings.TrimSpace(tongName) == "" {
-			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", callback.Name, "args", value.String())
+			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", name, "args", debug)
 			return
 		}
 		o.coordinator.OnTongCreated(o.role, o.generation, tongName, now)
@@ -690,7 +703,7 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 		kinName, okName := callback.String(2)
 		inviterName, okWho := callback.String(3)
 		if !okKin || !okInviter || !okName || !okWho {
-			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", callback.Name, "args", value.String())
+			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", name, "args", debug)
 			return
 		}
 		o.coordinator.OnKinInvite(o.role, o.generation,
@@ -699,7 +712,7 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 	case "Kin:MemberAdd_C2":
 		// The callback is emitted only after GC adds the member.
 		if _, ok := callback.Uint32(2); !ok {
-			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", callback.Name, "args", value.String())
+			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", name, "args", debug)
 			return
 		}
 		o.kinRoster = nil
@@ -709,7 +722,7 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 		// Kin:Member2Regular_C2(nMemberId, szPlayerName)
 		memberID, ok := callback.Uint32(0)
 		if !ok {
-			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", callback.Name, "args", value.String())
+			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", name, "args", debug)
 			return
 		}
 		o.kinRoster = nil
@@ -718,7 +731,7 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 	case "Kin:SetAssistant_C2":
 		// SetAssistant_C2 is a post-mutation callback; it has no result field.
 		if _, ok := callback.Uint32(1); !ok {
-			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", callback.Name, "args", value.String())
+			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", name, "args", debug)
 			return
 		}
 		o.kinRoster = nil
@@ -730,7 +743,7 @@ func (o *Organizer) onCallback(value gsscript.Value, source string, now time.Tim
 		tongName, okName := callback.String(1)
 		inviterName, okWho := callback.String(2)
 		if !okID || !okName || !okWho {
-			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", callback.Name, "args", value.String())
+			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", name, "args", debug)
 			return
 		}
 		o.coordinator.OnTongInvite(o.role, o.generation,

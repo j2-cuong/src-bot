@@ -592,21 +592,6 @@ func createRoleFailurePermanent(reason byte) bool {
 	return reason != bishop.CreateRoleFailureNone && reason != bishop.CreateRoleFailureUnknown
 }
 
-// loginGameCodeValue tính giá trị trả lời cho thử thách game code của server.
-// Công thức lấy từ client gốc: ghép tiền tố "tt" vào tên tài khoản viết thường
-// rồi tính trên hai ký tự cuối.
-func loginGameCodeValue(gameCodeType byte, account string) (int32, bool) {
-	if gameCodeType != 0 {
-		return 0, false
-	}
-	s := "tt" + strings.ToLower(account)
-	if len(s) < 2 {
-		return 0, false
-	}
-	value := int64(s[len(s)-2])*45678 + int64(s[len(s)-1])*56789*213 - int64(len(s))*110
-	return int32(value), true
-}
-
 func logLoginError(account, role, stage string, err error) {
 	fmt.Fprintf(os.Stderr, "LOGIN_ERROR account=%s role=%s stage=%s error=%q\n", account, role, stage, clean(err))
 }

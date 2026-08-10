@@ -26,6 +26,8 @@ type taskScopeLogger interface {
 	BeginTaskScope(taskID string, generation uint64) func()
 }
 
+type TaskFatalHandler func(TaskID, TaskRuntimeState)
+
 // TaskScheduler reconciles independently registered task states and executes
 // at most one bounded step per RunOne call.
 type TaskScheduler struct {
@@ -46,6 +48,7 @@ type TaskScheduler struct {
 	lifecycleBlocked bool
 	drainBinding     uint64
 	drainOnboarding  bool
+	fatalHandler     TaskFatalHandler
 }
 
 // Scheduler is the short public name used by runtime wiring.
@@ -65,6 +68,15 @@ func NewTaskScheduler(character string, log TaskTransitionLogger) *TaskScheduler
 
 func NewScheduler(character string, log TaskTransitionLogger) *TaskScheduler {
 	return NewTaskScheduler(character, log)
+}
+
+// SetFatalHandler installs the session-level escape hatch for callback panics
+// and watchdog recoveries that explicitly require a fresh authoritative login.
+func (scheduler *TaskScheduler) SetFatalHandler(handler TaskFatalHandler) {
+	if scheduler == nil {
+		return
+	}
+	scheduler.fatalHandler = handler
 }
 
 // SetActivityDrain captures whether onboarding was already active when one
@@ -341,6 +353,7 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 					"recovery_action", recovery.Action, "recovery_detail", recovery.Detail)
 			}
 			scheduler.states[id] = cloneTaskRuntimeState(state)
+			scheduler.notifyFatalTransition(oldState, state)
 			continue
 		}
 
@@ -546,6 +559,7 @@ func (scheduler *TaskScheduler) runOneReconciled(snapshot TaskSnapshotView, now 
 		// RUNNING remains an internal state and a sampling signal, but one bounded
 		// step now emits only its externally useful pre-step -> outcome transition.
 		scheduler.logTransition(preStepState, state, now)
+		scheduler.notifyFatalTransition(preStepState, state)
 		if scheduler.log != nil && significantTaskChange(preStepState, state) {
 			scheduler.log.Event("TASK_STEP_OUTCOME",
 				"task_id", id,
@@ -682,6 +696,21 @@ func (scheduler *TaskScheduler) finishReconcile(oldState, state TaskRuntimeState
 	updateTaskWaitingSince(oldState, &state, now)
 	scheduler.states[state.TaskID] = cloneTaskRuntimeState(state)
 	scheduler.logTransition(oldState, state, now)
+	scheduler.notifyFatalTransition(oldState, state)
+}
+
+func (scheduler *TaskScheduler) notifyFatalTransition(oldState, state TaskRuntimeState) {
+	if scheduler == nil || scheduler.fatalHandler == nil || !taskFatalSessionFailure(state) ||
+		(oldState.Status == state.Status && oldState.TriggerReason == state.TriggerReason &&
+			oldState.BlockReason == state.BlockReason) {
+		return
+	}
+	scheduler.fatalHandler(state.TaskID, scheduler.callbackState(state))
+}
+
+func taskFatalSessionFailure(state TaskRuntimeState) bool {
+	return taskCallbackPanicFailure(state) || state.Status == TaskStatusFailedSafe &&
+		state.TriggerReason == "watchdog_session_recovery"
 }
 
 func retainedTransactionLeases(leases []LeaseKind) []LeaseKind {
@@ -767,6 +796,9 @@ func (scheduler *TaskScheduler) blockedBySchedulerPolicy(oldState, state TaskRun
 			if !activityState.Known {
 				return TaskStatusWaitingData, "activity_gate_unknown", true
 			}
+			drainingTransaction := oldState.PendingOperation != "" &&
+				(hasLeaseKind(oldState.HeldLeases, LeaseItem) ||
+					hasLeaseKind(oldState.HeldLeases, LeaseDialog))
 			switch state.EventConflictPolicy {
 			case EventConflictParkWhenActive:
 				drainingCommittedWork := oldState.Status == TaskStatusWaitingReceipt ||
@@ -780,7 +812,8 @@ func (scheduler *TaskScheduler) blockedBySchedulerPolicy(oldState, state TaskRun
 					// its already-active controller to finish.
 					return TaskStatusParked, "activity_drain_no_new_work", true
 				}
-				if !activityState.Normal() && activityState.Gate != ActivityGatePreEventDrain {
+				if !activityState.Normal() && activityState.Gate != ActivityGatePreEventDrain &&
+					!drainingTransaction {
 					return TaskStatusParked, "activity_gate:" + string(activityState.Gate), true
 				}
 			case EventConflictRequireActive:
@@ -1159,6 +1192,7 @@ func (scheduler *TaskScheduler) logTransition(oldState, newState TaskRuntimeStat
 		"activity_epoch", newState.ActivityBinding.Epoch,
 		"lease_owner", taskLeaseSummary(newState),
 		"period_key", newState.PeriodKey,
+		"waiting_since", formatTaskTime(newState.WaitingSince),
 		"next_eligible_at", formatTaskTime(newState.NextEligibleAt),
 		"pending_operation", newState.PendingOperation,
 		"receipt", newState.Receipt,
@@ -1379,6 +1413,10 @@ func taskWatchdogWaitActive(state TaskRuntimeState) bool {
 	switch state.Status {
 	case TaskStatusWaitingReceipt:
 		return state.PendingOperation != "" || len(state.HeldLeases) != 0
+	case TaskStatusWaitingExternal:
+		// External coordination does not retain a scheduler lease, but a named
+		// operation still needs the same bounded recovery backstop as a receipt.
+		return state.PendingOperation != ""
 	case TaskStatusParked, TaskStatusWaitingData:
 		return state.PendingOperation != "" || len(state.HeldLeases) != 0
 	default:
@@ -1412,9 +1450,11 @@ func updateTaskWaitingSince(oldState TaskRuntimeState, state *TaskRuntimeState, 
 		state.WaitingSince = oldState.WaitingSince
 		return
 	}
-	progressed := oldState.WaitingSince.IsZero() || !sameOperation ||
-		oldState.Receipt != state.Receipt || oldState.Result != state.Result ||
-		!sameLeaseKinds(oldState.HeldLeases, state.HeldLeases)
+	progressed := oldState.WaitingSince.IsZero() || !sameOperation
+	if !absoluteTravelWatchdogOperation(state.PendingOperation) {
+		progressed = progressed || oldState.Receipt != state.Receipt || oldState.Result != state.Result ||
+			!sameLeaseKinds(oldState.HeldLeases, state.HeldLeases)
+	}
 	if progressed {
 		state.WaitingSince = now
 		return
@@ -1427,10 +1467,18 @@ func taskDependencySatisfied(status TaskStatus) bool {
 }
 
 func taskPanicFailureLatched(state TaskRuntimeState) bool {
+	return taskCallbackPanicFailure(state) || state.Status == TaskStatusFailedSafe &&
+		state.TriggerReason == "watchdog_session_recovery"
+}
+
+func taskCallbackPanicFailure(state TaskRuntimeState) bool {
 	return state.Status == TaskStatusFailedSafe &&
 		(state.TriggerReason == "reconcile_panic" || state.TriggerReason == "step_panic" ||
-			state.TriggerReason == "watchdog_recovery_panic" ||
-			state.TriggerReason == "watchdog_session_recovery")
+			state.TriggerReason == "watchdog_recovery_panic")
+}
+
+func absoluteTravelWatchdogOperation(operation string) bool {
+	return operation == "home_travel" || operation == "organization_travel"
 }
 
 func defaultTaskRetryDelay(attempt int, seed string) time.Duration {

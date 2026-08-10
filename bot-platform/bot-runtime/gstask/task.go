@@ -11,6 +11,8 @@ const (
 	ProtocolSyncTaskValue     uint8 = 163
 	ProtocolSyncAllTaskValues uint8 = 178
 
+	// BindCoinTaskID is MAKELONG(1, 2025), the task value backing bound coin.
+	BindCoinTaskID uint32 = 0x07e90001
 	// BindMoneyTaskID is MAKELONG(1, 2033), the task value backing bound silver.
 	BindMoneyTaskID         uint32 = 0x07f10001
 	maxTaskValues                  = 80

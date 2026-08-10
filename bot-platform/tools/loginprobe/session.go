@@ -16,6 +16,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/botlog"
 	"kiemthe/bot-platform/bot-runtime/gscapture"
 	"kiemthe/bot-platform/bot-runtime/gschar"
+	"kiemthe/bot-platform/bot-runtime/gscombat"
 	"kiemthe/bot-platform/bot-runtime/gsfriend"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -102,6 +103,8 @@ type secureSender struct {
 	conn         net.Conn
 	limiter      *botbehavior.PacketLimiter
 	gsLimiter    *botbehavior.PacketLimiter
+	gsCombat     *gsCombatCostBudget
+	combatOwner  [16]byte
 	metrics      *gsNetworkMetrics
 	sentPackets  atomic.Uint64
 	failed       atomic.Bool
@@ -144,6 +147,15 @@ func (s *secureSender) Send(packet []byte) error {
 	now := time.Now()
 	lane := botbehavior.OutboundProtocolLane(packet[0])
 	if !packetLimiterExempt(packet[0]) {
+		if !s.limiter.AllowPacket(packet, now) {
+			if s.metrics != nil {
+				s.metrics.packetThrottled(lane, false)
+			}
+			if s.throttled != nil {
+				s.throttled(packet[0])
+			}
+			return botbehavior.ErrSendThrottled
+		}
 		if !s.gsLimiter.AllowPacket(packet, now) {
 			if s.metrics != nil {
 				s.metrics.packetThrottled(lane, true)
@@ -153,14 +165,27 @@ func (s *secureSender) Send(packet []byte) error {
 			}
 			return botbehavior.ErrSendThrottled
 		}
-		if !s.limiter.AllowPacket(packet, now) {
+		// Combat admission commits a per-skill retry time. Run it only after both
+		// packet ceilings accept, otherwise a cast that never reached the socket
+		// can park its own rotation.
+		if packet[0] == gscombat.ProtocolCastC2S && s.gsCombat != nil {
+			profile, err := s.gsCombat.allow(s.combatOwner, packet, now)
+			if err != nil {
+				if throttle, matched := botbehavior.AsCombatCostThrottle(err); matched {
+					if s.metrics != nil {
+						s.metrics.combatCostResult(throttle.WorkUnits, throttle.ScheduleUnits, false)
+					}
+					if s.throttled != nil {
+						s.throttled(packet[0])
+					}
+				} else if s.metrics != nil {
+					s.metrics.sendRejected.Add(1)
+				}
+				return err
+			}
 			if s.metrics != nil {
-				s.metrics.packetThrottled(lane, false)
+				s.metrics.combatCostResult(profile.WorkUnits, profile.ScheduleUnits, true)
 			}
-			if s.throttled != nil {
-				s.throttled(packet[0])
-			}
-			return botbehavior.ErrSendThrottled
 		}
 		if s.metrics != nil {
 			s.metrics.packetAllowed(lane)
@@ -243,7 +268,7 @@ func (s *secureSender) SentPackets() uint64 {
 }
 
 func (s *secureSender) PacketBudgetEnabled() bool {
-	return s != nil && (s.limiter != nil || s.gsLimiter != nil)
+	return s != nil && (s.limiter != nil || s.gsLimiter != nil || s.gsCombat != nil)
 }
 
 // gameSession là một phiên đã vào game: đọc luồng packet, tự trả lời các gói
@@ -282,6 +307,8 @@ type gameSession struct {
 	lastProtocolDesyncs int
 	licenseDrainUntil   time.Time
 	licenseCheck        func() error
+	gameCodeReplies     [3]atomic.Uint64
+	gameCodeFailures    atomic.Uint64
 }
 
 // newGameSession dựng một phiên trên kết nối GameServer đã bắt tay xong.
@@ -293,9 +320,9 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 	table *gsprotocol.Table, router botbehavior.Router, granter botbehavior.ItemGranter,
 	config botbehavior.Config, log *botlog.Logger, roleCreated bool,
 	organization botbehavior.OrganizationHooks, onLoggedIn func(), licenseCheck func() error) *gameSession {
-	if conn != nil && conn.RemoteAddr() != nil && config.Phase7ClockEnabled {
-		config.Phase7ClockScope = strings.ToLower(conn.RemoteAddr().Network() + ":" + conn.RemoteAddr().String() +
-			"|" + config.Phase7ScheduleTimezone)
+	if conn != nil && conn.RemoteAddr() != nil && config.AuthoritativeClockEnabled() {
+		config.ServerClockScope = strings.ToLower(conn.RemoteAddr().Network() + ":" + conn.RemoteAddr().String() +
+			"|" + config.AuthoritativeClockTimezone())
 	}
 
 	capture := gscapture.New(log.BotID())
@@ -308,17 +335,18 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 		endpoint = conn.RemoteAddr().String()
 		budget = runtimeGSPacketBudgets.For(conn.RemoteAddr())
 	}
+	accountHash := md5Sum(strings.ToLower(account))
 	sender := &secureSender{
 		stream: stream, conn: conn, limiter: runtimePacketLimiter, capture: capture,
-		licenseCheck: licenseCheck,
+		licenseCheck: licenseCheck, combatOwner: accountHash,
 	}
 	if budget != nil {
 		sender.gsLimiter = budget.limiter
+		sender.gsCombat = budget.combat
 		sender.metrics = budget.metrics
 	}
 	// Mỗi tài khoản một seed riêng để đàn bot không đồng pha: nếu tất cả cùng
 	// chọn đích và cùng đổi region một lúc thì tải dồn vào GameServer theo đợt.
-	accountHash := md5Sum(strings.ToLower(account))
 	seed := int64(binary.LittleEndian.Uint32(accountHash[:4]))
 	session := &gameSession{
 		account: account,
@@ -350,6 +378,16 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 	}
 	sender.captureErr = session.reportCaptureError
 	sender.throttled = session.reportSendThrottled
+	if checkpoint, found := runtimePhase8Checkpoints.Take(role, time.Now()); found {
+		if err := session.bot.StagePhase8Checkpoint(checkpoint); err != nil {
+			log.Error("PHASE8_CHECKPOINT_STAGE_REJECTED", "error", err)
+		} else {
+			log.Event("PHASE8_CHECKPOINT_STAGED",
+				"prestige_phase", checkpoint.Prestige.Phase,
+				"buyback_phase", checkpoint.ActivityBuyback.Phase,
+				"youlong_phase", checkpoint.Youlong.Phase)
+		}
+	}
 	return session
 }
 
@@ -367,7 +405,11 @@ func (s *gameSession) run() error {
 		"protocol_table", s.table.Len(), "fixed", fixed, "dynamic", dynamic,
 		"verified_overrides", fmt.Sprint(s.table.VerifiedIDs()))
 
-	defer s.bot.Close(time.Now())
+	defer func() {
+		now := time.Now()
+		runtimePhase8Checkpoints.Save(s.role, s.bot.Phase8CheckpointSnapshot(now), now)
+		s.bot.Close(now)
+	}()
 
 	lastBrain := time.Time{}
 	readWakeAt := time.Now().Add(s.initialReadWake)
@@ -689,22 +731,54 @@ func (s *gameSession) replyPing(payload []byte) error {
 	return nil
 }
 
-// replyGameCode trả lời thử thách game code, giá trị tính từ tên tài khoản.
+// replyGameCode mirrors the three formulas in the deployed player/gamecode.lua.
 func (s *gameSession) replyGameCode(payload []byte) error {
+	if len(payload) < 4 {
+		s.gameCodeFailures.Add(1)
+		s.log.Error("GS_GAMECODE_PACKET_INVALID", "bytes", len(payload), "action", "reconnect")
+		return fmt.Errorf("GS_PROTOCOL_FAIL_CLOSED: gamecode packet bytes=%d", len(payload))
+	}
 	codeType := gsprotocol.U8(payload, 3)
-	value, ok := loginGameCodeValue(codeType, s.account)
+	state := botbehavior.GameCodeSnapshot{}
+	if s.bot != nil {
+		state = s.bot.GameCodeSnapshot()
+	}
+	// s2c_synccurplayer is the direct source for me.nId. It can arrive before
+	// the full NPC identity snapshot has populated the world tracker.
+	if !state.PlayerIDKnown && s.playerID != 0 {
+		state.PlayerID = s.playerID
+		state.PlayerIDKnown = true
+	}
+	value, missing, ok := gameCodeValue(codeType, s.account, state)
 	if !ok {
-		s.log.Error("GS_GAMECODE_UNSUPPORTED", "type", codeType)
-		return nil
+		event := "GS_GAMECODE_STATE_INCOMPLETE"
+		if missing == "unsupported_type" {
+			event = "GS_GAMECODE_UNSUPPORTED"
+		}
+		s.gameCodeFailures.Add(1)
+		s.log.Error(event, "type", codeType, "challenge", gameCodeTypeName(codeType),
+			"missing", missing, "action", "reconnect")
+		if missing == "unsupported_type" {
+			return fmt.Errorf("GS_PROTOCOL_FAIL_CLOSED: unsupported gamecode type=%d", codeType)
+		}
+		return fmt.Errorf("BOT_SESSION_RECOVERY: gamecode type=%d missing=%s", codeType, missing)
 	}
 	reply := make([]byte, 6)
 	reply[0] = replyGameCode
 	reply[1] = codeType
 	gsprotocol.PutU32(reply, 2, uint32(value))
 	if err := s.sender.Send(reply); err != nil {
+		s.gameCodeFailures.Add(1)
+		s.log.Error("GS_GAMECODE_REPLY_SEND_FAIL", "type", codeType,
+			"challenge", gameCodeTypeName(codeType), "bytes", len(reply), "action", "reconnect")
 		return fmt.Errorf("gửi phản hồi game code: %w", err)
 	}
-	s.log.Debug("GS_GAMECODE_REPLY", "type", codeType)
+	count := s.gameCodeReplies[codeType].Add(1)
+	if gameCodeReplyMilestone(count) {
+		s.log.Event("GS_GAMECODE_REPLY_OK", "type", codeType,
+			"challenge", gameCodeTypeName(codeType), "bytes", len(reply),
+			"count", count, "payload_logged", false)
+	}
 	return nil
 }
 
@@ -772,6 +846,7 @@ func (s *gameSession) finish(err error) string {
 	if !s.finished.CompareAndSwap(false, true) {
 		return reason
 	}
+	s.logGameCodeSummary()
 	if s.metrics != nil {
 		s.metrics.sessionEnded(class)
 		s.metrics.maybeReport(s.log, time.Now())
@@ -786,6 +861,26 @@ func (s *gameSession) finish(err error) string {
 			"reconnect", class != reconnectNone)
 	}
 	return reason
+}
+
+func (s *gameSession) logGameCodeSummary() {
+	if s == nil || s.log == nil {
+		return
+	}
+	login := s.gameCodeReplies[gameCodeLogin].Load()
+	ping := s.gameCodeReplies[gameCodePing].Load()
+	actionLock := s.gameCodeReplies[gameCodeActionLock].Load()
+	failures := s.gameCodeFailures.Load()
+	if login+ping+actionLock+failures == 0 {
+		return
+	}
+	s.log.Event("GS_GAMECODE_SESSION_SUMMARY",
+		"login_ok", login,
+		"ping_ok", ping,
+		"action_lock_ok", actionLock,
+		"failures", failures,
+		"reply_bytes", 6,
+		"payload_logged", false)
 }
 
 func classifyReconnect(err error) (string, reconnectClass) {

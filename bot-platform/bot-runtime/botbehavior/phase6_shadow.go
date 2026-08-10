@@ -16,6 +16,7 @@ const (
 	phase6MantleTieBand            = uint16(0)
 	phase6LifeAbsTieBand           = uint32(500)
 	phase6ApproachTieBand          = uint32(100)
+	phase6DeadRecoveryTimeout      = 90 * time.Second
 )
 
 type phase6PartyStateKey struct {
@@ -109,6 +110,9 @@ func (b *Bot) reconcilePhase6LifecycleShadow(id TaskID, context TaskContext) Tas
 	period := fmt.Sprintf("life:%d", generation)
 	switch id {
 	case TaskIDFutureCombatTargetSelect:
+		if reason := b.phase6ContextBlockReason(); reason != "" {
+			return taskParked(reason)
+		}
 		return b.reconcilePhase6TargetShadow(context, snapshot)
 	case TaskIDFutureDeathDetect:
 		if !snapshot.Character.LifeStateKnown {
@@ -214,6 +218,30 @@ func (b *Bot) observePhase6Lifecycle(now time.Time) {
 	}
 	state := b.CharacterLifeState()
 	previous := b.lastShadowLifeState
+	if state == CharacterLifeDead {
+		if b.phase6DeadSince.IsZero() {
+			b.phase6DeadSince = now
+		}
+		if b.sessionRecoveryReason == "" &&
+			!now.Before(b.phase6DeadSince.Add(phase6DeadRecoveryTimeout)) {
+			taskState, _ := b.scheduler.State(TaskIDFutureReviveRecovery)
+			taskState.TaskID = TaskIDFutureReviveRecovery
+			taskState.Status = TaskStatusWaitingExternal
+			taskState.TriggerReason = "waiting_authoritative_revive"
+			taskState.BlockReason = "dead_state_timeout"
+			if b.log != nil {
+				b.log.Error("COMBAT_DEAD_STATE_TIMEOUT",
+					"waited_seconds", int(now.Sub(b.phase6DeadSince).Seconds()),
+					"snapshot_generation", taskState.Generation,
+					"action", "connection_supervisor_rebuild")
+			}
+			b.requestSessionRecovery(TaskIDFutureReviveRecovery, TaskRecoveryContext{
+				Now: now, State: taskState, Timeout: phase6DeadRecoveryTimeout,
+			})
+		}
+	} else {
+		b.phase6DeadSince = time.Time{}
+	}
 	if state == previous {
 		return
 	}
@@ -599,6 +627,11 @@ func (b *Bot) phase6TargetLeaseValid(snapshot ServerSnapshot, lease gscombat.Tar
 
 func (b *Bot) phase6CombatLeaderAnchor(snapshot ServerSnapshot, now time.Time, self gsworld.Entity,
 	worldRevision uint64) (uint32, gsworld.Position, uint64, time.Time, bool) {
+	if b.selfDefense != nil {
+		if anchor, active := b.selfDefense.CombatAnchor(now); active {
+			return 0, anchor, worldRevision, now, true
+		}
+	}
 	team := snapshot.Organization.Team
 	if !team.Meta.Known {
 		if b.team != nil && b.team.InTeam() {

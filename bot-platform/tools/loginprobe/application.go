@@ -16,6 +16,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/accountvault"
 	"kiemthe/bot-platform/bot-runtime/adminapi"
 	"kiemthe/bot-platform/bot-runtime/adminqueue"
+	"kiemthe/bot-platform/bot-runtime/botbehavior"
 	"kiemthe/bot-platform/bot-runtime/controlqueue"
 	"kiemthe/bot-platform/bot-runtime/grantqueue"
 	"kiemthe/bot-platform/bot-runtime/registration"
@@ -65,7 +66,15 @@ func runApplication() error {
 	if err != nil {
 		return fmt.Errorf("open embedded account catalog: %w", err)
 	}
-	partition := newShardPartition(vault.List(), runtimeShardConfig)
+	catalog := vault.List()
+	partition := newShardPartition(catalog, runtimeShardConfig)
+	chatRoleOwners := make(map[string]int, len(catalog))
+	for _, account := range catalog {
+		if owner, found := partition.ownerUsername(account.Username); found {
+			chatRoleOwners[account.RoleName] = owner
+		}
+	}
+	botbehavior.ConfigureChatFleet(partition.config.Index, partition.config.Count, chatRoleOwners)
 	leaseScope := deploymentLeaseScope(databaseConfig, port)
 	shardLease, acquired, err := acquireProcessLease(leaseScope,
 		fmt.Sprintf("shard:%s:%d-of-%d", runtimeShardConfig.Affinity,
@@ -249,6 +258,7 @@ func runApplication() error {
 	if bridgeClient != nil {
 		go bridgeClient.Run(ctx)
 	}
+	go runDefenseReconciler(ctx, controller, runtimeAdminQueue)
 	restored := controller.RestoreDesired()
 
 	fmt.Printf("ACCOUNT_CATALOG_OK records=%d shard_records=%d encrypted_journal=%q desired_state=%q\n",
@@ -256,7 +266,7 @@ func runApplication() error {
 	fmt.Printf("BOT_SHARD_OK index=%d count=%d affinity=%s domains=%d accounts=%d distribution=%s restored=%d\n",
 		partition.config.Index, partition.config.Count, partition.config.Affinity,
 		partition.domains, partition.ownedCount, partition.distribution(), restored)
-	fmt.Printf("BOT_START_MODE mode=gm_command_only catalog=%d licensed_max_bots=%d batch_options=10,20,60,100,120,200,240,480,960,all\n",
+	fmt.Printf("BOT_START_MODE mode=gm_command_only catalog=%d licensed_max_bots=%d batch_options=10,20,60,100,120,200,240,300,480,960,all\n",
 		len(vault.List()), licensedMaxBots)
 	fmt.Printf("ADMIN_API_OK address=http://%s auth=db_credentials\n", adminAddress)
 	fmt.Printf("BOT_COMMAND_QUEUE_OK directory=%q checkpoint=%q\n", queueDirectory, checkpointStore.Path())

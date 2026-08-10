@@ -63,10 +63,16 @@ const (
 func (b *Bot) phase6CombatControllerState(snapshot ServerSnapshot, now time.Time) (phase6CombatState, string) {
 	state, reason := b.phase6CombatControllerStateUnbounded(snapshot, now)
 	if state != phase6CombatEngaged {
-		b.releasePhase6Engaged()
+		if b.phase6CombatAttemptPending() {
+			// Approach reconciliation still runs while cast/buff waits for its
+			// receipt. Keep accounting that in-flight GS work until terminal.
+			_ = b.phase6EngagedQuotaAllowed(now)
+		} else {
+			b.releasePhase6Engaged()
+		}
 		return state, reason
 	}
-	if !b.phase6EngagedQuotaAllowed() {
+	if !b.phase6EngagedQuotaAllowed(now) {
 		return phase6CombatIdle, phase6CombatReasonStandingBy
 	}
 	return state, reason
@@ -186,6 +192,11 @@ func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation 
 	if !ok {
 		return taskWaitingData("server_snapshot_unavailable")
 	}
+	if context.State.PendingOperation == "" {
+		if reason := b.phase6ContextBlockReason(); reason != "" {
+			return taskParked(reason)
+		}
+	}
 	if b.onboarder != nil && b.onboarder.Active() && context.State.Status != TaskStatusWaitingReceipt {
 		return taskParked("onboarding_active")
 	}
@@ -245,6 +256,12 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 			BlockReason: "server_snapshot_unavailable"}
 	}
 	now := context.Now
+	if context.State.PendingOperation == "" {
+		if reason := b.phase6ContextBlockReason(); reason != "" {
+			return TaskStepResult{Status: TaskStatusParked,
+				TriggerReason: "combat_approach_context_blocked", BlockReason: reason}
+		}
+	}
 	if b.onboarder != nil && b.onboarder.Active() && context.State.PendingOperation == "" {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",
 			BlockReason: "onboarding_owns_combat_admission"}

@@ -447,6 +447,22 @@ func (b *Bot) phase6RotationMarkCooldownError(skillID int32, now time.Time) {
 // phase6RotationTarget chọn mục tiêu cho rotation: ưu tiên lease dùng chung
 // của đội (đồng bộ với targeting), không có thì tự chọn qua bộ so sánh với
 // chính sách giữ mục tiêu cục bộ.
+// phase6RotationDeferSkill temporarily removes one expensive skill from the
+// candidate set. Other ready rules remain eligible, so GS pressure control does
+// not turn into a character-wide combat pause.
+func (b *Bot) phase6RotationDeferSkill(skillID int32, readyAt time.Time) {
+	if b == nil || skillID <= 0 || readyAt.IsZero() {
+		return
+	}
+	if previous, exists := b.phase6RotationReadyAt[skillID]; exists && previous.After(readyAt) {
+		return
+	}
+	if b.phase6RotationReadyAt == nil {
+		b.phase6RotationReadyAt = make(map[int32]time.Time)
+	}
+	b.phase6RotationReadyAt[skillID] = readyAt
+}
+
 func (b *Bot) phase6RotationTarget(snapshot ServerSnapshot, now time.Time) (gsworld.Entity, bool) {
 	if b == nil || b.world == nil {
 		return gsworld.Entity{}, false

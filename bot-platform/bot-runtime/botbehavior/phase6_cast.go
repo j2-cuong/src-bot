@@ -85,6 +85,9 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 			PeriodKey:        phase6CastPeriod(attempt.Signature), Result: "outbound_pending",
 		}
 	}
+	if reason := b.phase6ContextBlockReason(); reason != "" {
+		return taskParked(reason)
+	}
 	if b.onboarder != nil && b.onboarder.Active() {
 		return taskParked("onboarding_active")
 	}
@@ -133,6 +136,10 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	if terminal, exists := b.phase6CastFSM.TakeTerminal(); exists {
 		return b.finishPhase6CastTerminal(context.Now, terminal)
 	}
+	if reason := b.phase6ContextBlockReason(); reason != "" {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "combat_context_blocked",
+			BlockReason: reason}
+	}
 	if b.onboarder != nil && b.onboarder.Active() {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",
 			BlockReason: "onboarding_owns_combat_admission"}
@@ -167,16 +174,33 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	}
 	attempt, err := b.phase6CastFSM.Begin(signature, len(plan.Packet), context.Now, context.Now.Add(timeout))
 	if err != nil {
+		b.releasePhase6Engaged()
 		return TaskStepResult{Status: TaskStatusFailedSafe, TriggerReason: "cast_reserve_failed",
 			BlockReason: err.Error(), Result: "failed_safe"}
 	}
 	if b.send == nil {
 		b.phase6CastFSM.CancelUnsent(attempt.ID)
+		b.releasePhase6Engaged()
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "cast_sender_unavailable"}
 	}
 	if err := b.send.Send(plan.Packet); err != nil {
+		if throttle, matched := AsCombatCostThrottle(err); matched {
+			retryAt := b.phase6CostThrottleRetryAt(int32(plan.SkillID), throttle.RetryAt, context.Now)
+			b.phase6RotationDeferSkill(int32(plan.SkillID), retryAt)
+			b.phase6CastFSM.CancelUnsent(attempt.ID)
+			b.releasePhase6Engaged()
+			b.log.Debug("COMBAT_CAST_COST_THROTTLED",
+				"skill_id", plan.SkillID, "work_units", throttle.WorkUnits,
+				"schedule_units", throttle.ScheduleUnits, "scope", throttle.Scope,
+				"budget_retry_at", throttle.RetryAt.UTC().Format(time.RFC3339Nano),
+				"bot_retry_at", retryAt.UTC().Format(time.RFC3339Nano), "outbound", false)
+			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "cast_cost_throttled",
+				BlockReason: "gs_combat_cost_budget", NextEligibleAt: context.Now.Add(taskPollInterval),
+				PeriodKey: phase6CastPeriod(signature), Result: "skill_deferred_fallback"}
+		}
 		if SendThrottled(err) {
 			b.phase6CastFSM.CancelUnsent(attempt.ID)
+			b.releasePhase6Engaged()
 			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "cast_send_throttled",
 				BlockReason: "packet_circuit_breaker", NextEligibleAt: b.phase6ThrottleRetryAt(context.Now),
 				PeriodKey: phase6CastPeriod(signature), Result: "not_sent_retry"}
@@ -528,6 +552,27 @@ func (b *Bot) phase6ThrottleRetryAt(now time.Time) time.Time {
 		spread = 500 * time.Millisecond
 	)
 	return now.Add(base + time.Duration(hash%uint64(spread)))
+}
+
+// phase6CostThrottleRetryAt never retries before the shared GS budget says it
+// can, then adds a stable per-role offset. Without the offset every bot using
+// the same skill wakes on the exact shared RetryAt and recreates a CPU wave even
+// though the limiter eventually admits only one of them.
+func (b *Bot) phase6CostThrottleRetryAt(skillID int32, budgetRetryAt, now time.Time) time.Time {
+	if budgetRetryAt.IsZero() || !budgetRetryAt.After(now) {
+		budgetRetryAt = now.Add(taskPollInterval)
+	}
+	hash := uint64(14695981039346656037)
+	if b != nil {
+		for index := 0; index < len(b.role); index++ {
+			hash ^= uint64(b.role[index])
+			hash *= 1099511628211
+		}
+		hash ^= b.phase6CastGeneration * 0x9e3779b97f4a7c15
+	}
+	hash ^= uint64(uint32(skillID)) * 0xbf58476d1ce4e5b9
+	const spread = 500 * time.Millisecond
+	return budgetRetryAt.Add(time.Duration(hash % uint64(spread)))
 }
 
 func (b *Bot) castQuarantineDuration() time.Duration {

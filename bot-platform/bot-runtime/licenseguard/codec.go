@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -59,8 +60,33 @@ func embeddedIssuerPublicKey() (ed25519.PublicKey, error) {
 	if !configured {
 		return nil, ErrIssuerKeyNotConfigured
 	}
+	approvedDigest, err := approvedIssuerKeyDigest()
+	if err != nil {
+		return nil, err
+	}
+	materialDigest := sha256.Sum256(material[:])
+	if subtle.ConstantTimeCompare(materialDigest[:], approvedDigest[:]) != 1 {
+		return nil, ErrIssuerKeyIntegrity
+	}
 	result := make(ed25519.PublicKey, ed25519.PublicKeySize)
 	copy(result, material[:])
+	return result, nil
+}
+
+func approvedIssuerKeyDigest() ([sha256.Size]byte, error) {
+	var result [sha256.Size]byte
+	if approvedIssuerPublicKeySHA256 == "" {
+		return result, ErrIssuerKeyNotConfigured
+	}
+	if len(approvedIssuerPublicKeySHA256) != hex.EncodedLen(sha256.Size) ||
+		approvedIssuerPublicKeySHA256 != strings.ToLower(approvedIssuerPublicKeySHA256) {
+		return result, ErrIssuerKeyIntegrity
+	}
+	decoded, err := hex.DecodeString(approvedIssuerPublicKeySHA256)
+	if err != nil || len(decoded) != len(result) {
+		return result, ErrIssuerKeyIntegrity
+	}
+	copy(result[:], decoded)
 	return result, nil
 }
 

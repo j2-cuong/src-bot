@@ -448,12 +448,7 @@ func (t *Traveler) flushPendingDestinationSelect(now time.Time) bool {
 		return false
 	}
 	if !t.pendingSelectThrottleAt.IsZero() {
-		throttledFor := now.Sub(t.pendingSelectThrottleAt)
-		if throttledFor > 0 {
-			t.pendingSelectDeadline = t.pendingSelectDeadline.Add(throttledFor)
-			t.phaseSince = t.phaseSince.Add(throttledFor)
-		}
-		t.pendingSelectThrottleAt = now
+		t.pendingSelectThrottleAt = time.Time{}
 	}
 	if !t.pendingSelectDeadline.IsZero() && now.After(t.pendingSelectDeadline) {
 		t.clearPendingDestinationSelect()

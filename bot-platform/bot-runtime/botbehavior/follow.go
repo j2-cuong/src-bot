@@ -673,10 +673,6 @@ func (f *Follower) flushTeleportDialogSelect(now time.Time) bool {
 		return false
 	}
 	if !f.dialogSelectThrottle.IsZero() {
-		paused := now.Sub(f.dialogSelectThrottle)
-		if paused > 0 && !f.dialogSelectDeadline.IsZero() {
-			f.dialogSelectDeadline = f.dialogSelectDeadline.Add(paused)
-		}
 		f.dialogSelectThrottle = time.Time{}
 	}
 	if !f.dialogSelectDeadline.IsZero() && !now.Before(f.dialogSelectDeadline) {

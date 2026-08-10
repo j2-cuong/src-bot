@@ -54,44 +54,51 @@ func loadInstallation(path string) (installationRecord, ed25519.PrivateKey, erro
 		return installationRecord{}, nil, err
 	}
 	if record.FormatVersion != CurrentFormatVersion {
-		return installationRecord{}, nil, fmt.Errorf("unsupported installation format version %d", record.FormatVersion)
+		return installationRecord{}, nil, fmt.Errorf("%w: unsupported installation format version %d",
+			ErrProtectedStateInvalid, record.FormatVersion)
 	}
 	decoded, err := decodeBase64Field("installation private key", record.PrivateKey, ed25519.PrivateKeySize)
 	if err != nil {
-		return installationRecord{}, nil, err
+		return installationRecord{}, nil, fmt.Errorf("%w: %v", ErrProtectedStateInvalid, err)
 	}
 	privateKey := ed25519.PrivateKey(decoded)
 	derived := ed25519.NewKeyFromSeed(privateKey[:ed25519.SeedSize])
 	if subtle.ConstantTimeCompare(derived, privateKey) != 1 {
 		clear(derived)
 		clear(privateKey)
-		return installationRecord{}, nil, errors.New("installation private key is inconsistent")
+		return installationRecord{}, nil, fmt.Errorf("%w: installation private key is inconsistent",
+			ErrProtectedStateInvalid)
 	}
 	clear(derived)
 	if record.Activated {
 		if record.HighestGeneration == 0 || record.LicenseID == "" || record.LicensePayloadSHA256 == "" {
 			clear(privateKey)
-			return installationRecord{}, nil, errors.New("activated installation rollback anchor is incomplete")
+			return installationRecord{}, nil, fmt.Errorf("%w: activated installation rollback anchor is incomplete",
+				ErrProtectedStateInvalid)
 		}
 		if _, err := decodeBase64Field("installation license payload hash", record.LicensePayloadSHA256, sha256.Size); err != nil {
 			clear(privateKey)
-			return installationRecord{}, nil, err
+			return installationRecord{}, nil, fmt.Errorf("%w: %v", ErrProtectedStateInvalid, err)
 		}
 		if record.AcceptedExpiresAt <= 0 || record.LastSeenAt <= 0 {
 			clear(privateKey)
-			return installationRecord{}, nil, errors.New("activated installation time anchor is incomplete")
+			return installationRecord{}, nil, fmt.Errorf("%w: activated installation time anchor is incomplete",
+				ErrProtectedStateInvalid)
 		}
 		if err := validateLocalQuotaAnchor(record.QuotaScope, record.HighestQuotaGeneration); err != nil {
 			clear(privateKey)
-			return installationRecord{}, nil, fmt.Errorf("activated installation quota anchor: %w", err)
+			return installationRecord{}, nil, fmt.Errorf("%w: activated installation quota anchor: %v",
+				ErrProtectedStateInvalid, err)
 		}
 	} else if record.HighestGeneration != 0 || strings.TrimSpace(record.LicenseID) != "" || strings.TrimSpace(record.LicensePayloadSHA256) != "" {
 		clear(privateKey)
-		return installationRecord{}, nil, errors.New("inactive installation contains a rollback anchor")
+		return installationRecord{}, nil, fmt.Errorf("%w: inactive installation contains a rollback anchor",
+			ErrProtectedStateInvalid)
 	} else if record.AcceptedExpiresAt != 0 || record.LastSeenAt != 0 ||
 		record.HighestQuotaGeneration != 0 || strings.TrimSpace(record.QuotaScope) != "" {
 		clear(privateKey)
-		return installationRecord{}, nil, errors.New("inactive installation contains a time anchor")
+		return installationRecord{}, nil, fmt.Errorf("%w: inactive installation contains a time anchor",
+			ErrProtectedStateInvalid)
 	}
 	return record, privateKey, nil
 }

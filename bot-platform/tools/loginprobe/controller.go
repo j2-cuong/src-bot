@@ -423,7 +423,7 @@ type batchStartResult struct {
 // danh sách trắng ở controlqueue.ParseLine. Danh sách trắng thay vì một
 // khoảng số: Thẻ Admin không nên gọi lên một số bot tuỳ ý ngoài dự kiến.
 var batchSizes = map[int]struct{}{
-	10: {}, 20: {}, 60: {}, 100: {}, 120: {}, 200: {}, 240: {}, 480: {}, 960: {},
+	10: {}, 20: {}, 60: {}, 100: {}, 120: {}, 200: {}, 240: {}, 300: {}, 480: {}, 960: {},
 }
 
 func (controller *botController) StartBatch(ctx context.Context, count int) (batchStartResult, error) {

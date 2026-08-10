@@ -205,7 +205,6 @@ type World struct {
 	// Combat generation changes when map or self lifecycle invalidates combat.
 	revision         uint64
 	combatGeneration uint64
-	nearbyScratch    [MaximumNearbyEntityLimit]nearbyEntity
 }
 
 // SnapshotHeader returns map metadata and the self entity under one read lock.
@@ -1160,8 +1159,9 @@ func (w *World) NearbyEntities(query NearbyEntityQuery) []Entity {
 		limit = MaximumNearbyEntityLimit
 	}
 	radiusSquared := uint64(query.Radius) * uint64(query.Radius)
-	w.mu.Lock()
-	bounded := nearbyEntityMaxHeap(w.nearbyScratch[:0:limit])
+	var scratch [MaximumNearbyEntityLimit]nearbyEntity
+	w.mu.RLock()
+	bounded := nearbyEntityMaxHeap(scratch[:0:limit])
 	for id, entity := range w.entities {
 		if id == 0 || !entity.RegionVisible {
 			continue
@@ -1199,7 +1199,7 @@ func (w *World) NearbyEntities(query NearbyEntityQuery) []Entity {
 	for index := range bounded {
 		entities[index] = w.entities[bounded[index].id]
 	}
-	w.mu.Unlock()
+	w.mu.RUnlock()
 	return entities
 }
 
@@ -1227,8 +1227,9 @@ func (w *World) NearbyEntitiesByKindPairInto(query NearbyEntityQuery, firstKind,
 		limit = MaximumNearbyEntityLimit
 	}
 	radiusSquared := uint64(query.Radius) * uint64(query.Radius)
-	w.mu.Lock()
-	bounded := nearbyEntityMaxHeap(w.nearbyScratch[:0:limit])
+	var scratch [MaximumNearbyEntityLimit]nearbyEntity
+	w.mu.RLock()
+	bounded := nearbyEntityMaxHeap(scratch[:0:limit])
 	for id, entity := range w.entities {
 		if id == 0 || !entity.RegionVisible || nearbyExcluded(query.ExcludeIDs, id) ||
 			query.Generation != 0 && entity.Generation != query.Generation {
@@ -1278,7 +1279,7 @@ func (w *World) NearbyEntitiesByKindPairInto(query NearbyEntityQuery, firstKind,
 			secondIndex++
 		}
 	}
-	w.mu.Unlock()
+	w.mu.RUnlock()
 	return reuse
 }
 

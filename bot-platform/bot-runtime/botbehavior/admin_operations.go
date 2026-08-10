@@ -1,6 +1,10 @@
 package botbehavior
 
-import "time"
+import (
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/adminqueue"
+)
 
 // AdminOperations is the bot-only server bridge used for exact deficits and
 // idempotent daily grants. Implementations must validate every operation again
@@ -27,5 +31,19 @@ type AdminOperations interface {
 	// RequestSkillBookTrain runs the server-owned bounded fast-training flow on
 	// the currently equipped manual (spec 03 SS5.3).
 	RequestSkillBookTrain(role string, now time.Time) (string, error)
+	RequestResetPKValue(role string, expected int32, generation uint64, now time.Time) (string, error)
+	RequestDuLongReputeConvert(role, periodKey string, tokenLevel, camp, class uint8,
+		generation uint64, now time.Time) (string, error)
+	NextActivityBuyback(role string, now time.Time) (adminqueue.ActivityBuybackCandidate, bool, string)
+	RequestActivityBuybackDay(role string, candidate adminqueue.ActivityBuybackCandidate,
+		now time.Time) (string, error)
+	PublishDefenseIncident(incident adminqueue.DefenseIncident, now time.Time) (string, error)
+	ActiveDefenseIncident(now time.Time) (adminqueue.DefenseIncident, bool)
 	OperationStatus(requestID string) (status, detail string, found bool)
+}
+
+// ActivityBuybackEffectReader is optional so older bridge implementations fail
+// closed in WAITING_RECEIPT instead of weakening the AdminOperations contract.
+type ActivityBuybackEffectReader interface {
+	ActivityBuybackEffectPhase(role, requestID string, now time.Time) (phase int, found bool)
 }

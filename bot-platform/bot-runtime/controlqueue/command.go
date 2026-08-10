@@ -32,7 +32,7 @@ const (
 // ý từ Thẻ Admin không nên gọi lên một số bot bất kỳ ngoài dự kiến.
 var loginBatchSizes = map[string]struct{}{
 	"10": {}, "20": {}, "60": {}, "100": {}, "120": {}, "200": {},
-	"240": {}, "480": {}, "960": {},
+	"240": {}, "300": {}, "480": {}, "960": {},
 }
 
 var (
@@ -83,7 +83,7 @@ func ParseLine(line string) (Command, error) {
 		}
 	case ActionLoginBatch:
 		if _, ok := loginBatchSizes[fields[3]]; !ok && fields[3] != LoginBatchAll {
-			return Command{}, fmt.Errorf("batch target must be 10, 20, 60, 100, 120, 200, 240, 480, 960, or %s", LoginBatchAll)
+			return Command{}, fmt.Errorf("batch target must be 10, 20, 60, 100, 120, 200, 240, 300, 480, 960, or %s", LoginBatchAll)
 		}
 	case ActionTeamDismiss:
 		if err := validateTextField("target", fields[3], 1, MaxTargetBytes); err != nil {

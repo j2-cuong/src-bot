@@ -73,10 +73,13 @@ func readProtectedJSON(path string, purpose []byte, destination any) error {
 	}
 	plaintext, err := machineprotect.Unprotect(protected, purpose)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: decrypt protected data: %v", ErrProtectedStateInvalid, err)
 	}
 	defer clear(plaintext)
-	return decodeStrict(plaintext, destination)
+	if err := decodeStrict(plaintext, destination); err != nil {
+		return fmt.Errorf("%w: decode protected data: %v", ErrProtectedStateInvalid, err)
+	}
+	return nil
 }
 
 func writeProtectedJSON(path string, purpose []byte, value any) error {

@@ -257,6 +257,56 @@ type Callback struct {
 	Raw Value
 }
 
+// CallbackEvent is the immutable dispatch view of one decoded server script
+// callback. Consumers receive accessors rather than the decoded slices so one
+// subscriber cannot mutate data observed by another subscriber.
+type CallbackEvent struct {
+	callback Callback
+}
+
+// ParseCallback decodes protocol 204 exactly once and returns a fan-out-safe
+// event. A structurally valid Lua value that is not a callback is rejected.
+func ParseCallback(payload []byte) (CallbackEvent, error) {
+	value, err := ParseCall(payload)
+	if err != nil {
+		return CallbackEvent{}, err
+	}
+	event, ok := CallbackEventFromValue(value)
+	if !ok {
+		return CallbackEvent{}, fmt.Errorf("gsscript: decoded value is not a callback: %s", value.String())
+	}
+	return event, nil
+}
+
+// CallbackEventFromValue wraps an already-decoded callback, including the
+// script payload embedded in the Kin protocol, without decoding it again.
+func CallbackEventFromValue(value Value) (CallbackEvent, bool) {
+	callback, ok := AsCallback(value)
+	if !ok {
+		return CallbackEvent{}, false
+	}
+	return CallbackEvent{callback: callback}, true
+}
+
+func (event CallbackEvent) Name() string { return event.callback.Name }
+
+func (event CallbackEvent) Int(index int) (int32, bool) {
+	return event.callback.Int(index)
+}
+
+func (event CallbackEvent) Uint32(index int) (uint32, bool) {
+	return event.callback.Uint32(index)
+}
+
+func (event CallbackEvent) String(index int) (string, bool) {
+	return event.callback.String(index)
+}
+
+// DebugString is bounded by Value.String and is intended only for diagnostics.
+func (event CallbackEvent) DebugString() string {
+	return event.callback.Raw.String()
+}
+
 // Int đọc tham số thứ index (đếm từ 0) dưới dạng số nguyên.
 func (c Callback) Int(index int) (int32, bool) {
 	if index < 0 || index >= len(c.Args) {

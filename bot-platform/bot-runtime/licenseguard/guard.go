@@ -108,7 +108,8 @@ func (guard *Guard) Check() error {
 	if closed {
 		return ErrGuardClosed
 	}
-	checkedAt := guard.now().UTC()
+	// Keep the monotonic component for freshness checks; UTC is only for signed wall-clock policy.
+	checkedAt := guard.now()
 	var snapshot Snapshot
 	var err error
 	if guard.embeddedIssuerKey {
@@ -244,10 +245,11 @@ func (guard *Guard) Current() (Snapshot, error) {
 	if guard.lastErr != nil {
 		return Snapshot{}, guard.lastErr
 	}
-	if verificationIsStale(guard.now().UTC(), guard.checked, guard.checkInterval+15*time.Second) {
+	now := guard.now()
+	if verificationIsStale(now, guard.checked, guard.checkInterval+15*time.Second) {
 		return Snapshot{}, ErrLicenseCheckStale
 	}
-	if !guard.snapshot.ExpiresAt.IsZero() && !guard.now().UTC().Before(guard.snapshot.ExpiresAt) {
+	if !guard.snapshot.ExpiresAt.IsZero() && !now.UTC().Before(guard.snapshot.ExpiresAt) {
 		return Snapshot{}, ErrLicenseExpired
 	}
 	result := guard.snapshot
@@ -342,10 +344,11 @@ func (guard *Guard) allowsCachedLocked(features ...string) error {
 	if guard.lastErr != nil {
 		return guard.lastErr
 	}
-	if verificationIsStale(guard.now().UTC(), guard.checked, guard.checkInterval+15*time.Second) {
+	now := guard.now()
+	if verificationIsStale(now, guard.checked, guard.checkInterval+15*time.Second) {
 		return ErrLicenseCheckStale
 	}
-	if !guard.snapshot.ExpiresAt.IsZero() && !guard.now().UTC().Before(guard.snapshot.ExpiresAt) {
+	if !guard.snapshot.ExpiresAt.IsZero() && !now.UTC().Before(guard.snapshot.ExpiresAt) {
 		return ErrLicenseExpired
 	}
 	for _, current := range guard.snapshot.Features {

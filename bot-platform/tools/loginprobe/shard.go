@@ -268,54 +268,71 @@ func configureShardBudgetPartition(partition *shardPartition) {
 }
 
 func validateShardFleetCeilings(partition *shardPartition) error {
-	if partition == nil || partition.active <= 1 {
-		return nil
+	active := 1
+	if partition != nil && partition.active > 0 {
+		active = partition.active
 	}
-	active := partition.active
+	allowUnbounded, err := configuredBool("BOT_FLEET_ALLOW_UNBOUNDED", false)
+	if err != nil {
+		return err
+	}
+	if releaseBuild && allowUnbounded {
+		return fmt.Errorf("BOT_FLEET_ALLOW_UNBOUNDED is forbidden in release builds")
+	}
 	behavior := botbehavior.DefaultConfig()
-	organizationConfig := organization.DefaultConfig()
-	type ceiling struct {
-		name               string
-		fallback, min, max int
-	}
-	ceilings := []ceiling{
-		{name: "BOT_LOGIN_MAX_CONCURRENT", fallback: 4, min: 1, max: 32},
-		{name: "BOT_GS_HANDOFF_MAX_CONCURRENT", fallback: 16, min: 1, max: 64},
-		{name: "BOT_ORG_FRIEND_PACKET_BURST", fallback: organizationConfig.FriendshipPacketBurst, min: 1, max: 1000},
-		{name: "BOT_SKILL_RESET_START_BURST", fallback: behavior.SkillResetStartBurst, min: 1, max: 20},
-		{name: "BOT_ITEM_ACTIONS_PER_SECOND", fallback: behavior.ItemActionsPerSecond, min: 1, max: 100},
-		{name: "BOT_ITEM_ACTION_BURST", fallback: behavior.ItemActionBurst, min: 1, max: 500},
-	}
-	for _, item := range ceilings {
-		value := effectiveShardCeiling(item.name, item.fallback, item.min, item.max)
-		if value < active {
-			return fmt.Errorf("%s=%d is smaller than %d active shards; increase the fleet total or reduce shard count", item.name, value, active)
+	if active > 1 {
+		organizationConfig := organization.DefaultConfig()
+		type ceiling struct {
+			name               string
+			fallback, min, max int
 		}
-	}
-	optional := []ceiling{
-		{name: "BOT_COMBAT_AURA_DAMAGE_QUOTA", fallback: behavior.AuraDamageQuota, min: 0, max: 300},
-		{name: "BOT_COMBAT_MAX_CONCURRENT_ENGAGED", fallback: behavior.MaxConcurrentEngaged, min: 0, max: 1000},
-	}
-	for _, item := range optional {
-		value := effectiveShardCeiling(item.name, item.fallback, item.min, item.max)
-		if value > 0 && value < active {
-			return fmt.Errorf("%s=%d cannot be divided across %d active shards without exceeding the fleet ceiling", item.name, value, active)
+		ceilings := []ceiling{
+			{name: "BOT_LOGIN_MAX_CONCURRENT", fallback: 4, min: 1, max: 32},
+			{name: "BOT_GS_HANDOFF_MAX_CONCURRENT", fallback: 16, min: 1, max: 64},
+			{name: "BOT_ORG_FRIEND_PACKET_BURST", fallback: organizationConfig.FriendshipPacketBurst, min: 1, max: 1000},
+			{name: "BOT_SKILL_RESET_START_BURST", fallback: behavior.SkillResetStartBurst, min: 1, max: 20},
+			{name: "BOT_ITEM_ACTIONS_PER_SECOND", fallback: behavior.ItemActionsPerSecond, min: 1, max: 100},
+			{name: "BOT_ITEM_ACTION_BURST", fallback: behavior.ItemActionBurst, min: 1, max: 500},
+		}
+		for _, item := range ceilings {
+			value := effectiveShardCeiling(item.name, item.fallback, item.min, item.max)
+			if value < active {
+				return fmt.Errorf("%s=%d is smaller than %d active shards; increase the fleet total or reduce shard count", item.name, value, active)
+			}
+		}
+		optional := []ceiling{
+			{name: "BOT_COMBAT_AURA_DAMAGE_QUOTA", fallback: behavior.AuraDamageQuota, min: 0, max: 300},
+			{name: "BOT_COMBAT_MAX_CONCURRENT_ENGAGED", fallback: behavior.MaxConcurrentEngaged, min: 0, max: 1000},
+		}
+		for _, item := range optional {
+			value := effectiveShardCeiling(item.name, item.fallback, item.min, item.max)
+			if value > 0 && value < active {
+				return fmt.Errorf("%s=%d cannot be divided across %d active shards without exceeding the fleet ceiling", item.name, value, active)
+			}
 		}
 	}
 	if err := validateShardCeilingPair("BOT_PACKETS_PER_SECOND", behavior.PacketsPerSecond,
-		"BOT_PACKET_BURST", behavior.PacketBurst, 100000, active); err != nil {
+		"BOT_PACKET_BURST", behavior.PacketBurst, 100000, active, allowUnbounded); err != nil {
 		return err
 	}
-	return validateShardCeilingPair("BOT_GS_PACKETS_PER_SECOND", 180,
-		"BOT_GS_PACKET_BURST", 16, 100000, active)
+	if err := validateShardCeilingPair("BOT_GS_PACKETS_PER_SECOND", 72,
+		"BOT_GS_PACKET_BURST", 16, 100000, active, allowUnbounded); err != nil {
+		return err
+	}
+	return validateShardCeilingPair("BOT_GS_COMBAT_COST_PER_SECOND", 36,
+		"BOT_GS_COMBAT_COST_BURST", 16, 100000, active, allowUnbounded)
 }
 
 func validateShardCeilingPair(rateName string, rateFallback int, burstName string, burstFallback int,
-	maximum, active int) error {
+	maximum, active int, allowUnbounded bool) error {
 	rate := effectiveShardCeiling(rateName, rateFallback, 0, maximum)
 	burst := effectiveShardCeiling(burstName, burstFallback, 0, maximum)
 	if rate <= 0 || burst <= 0 {
-		return nil
+		if allowUnbounded && rate <= 0 && burst <= 0 {
+			return nil
+		}
+		return fmt.Errorf("%s=%d and %s=%d must both be positive for %d active shards; set BOT_FLEET_ALLOW_UNBOUNDED=true only for an intentional unbounded run",
+			rateName, rate, burstName, burst, active)
 	}
 	if rate < active {
 		return fmt.Errorf("%s=%d is smaller than %d active shards", rateName, rate, active)
@@ -380,16 +397,21 @@ func configureShardDiagnosticEnvironment() error {
 	if runtimeShardBudgetCount <= 1 {
 		return nil
 	}
+	logBudgetPerShard, err := configuredBool("BOT_SUPERVISOR_LOG_BUDGET_PER_SHARD", false)
+	if err != nil {
+		return err
+	}
 	type diagnosticLimit struct {
 		name         string
 		fallback     int
 		minimum      int
 		maximum      int
 		allowZeroOut bool
+		logBudget    bool
 	}
 	limits := []diagnosticLimit{
-		{name: "BOT_LOG_MAX_FILE_MB", fallback: 64, minimum: 1, maximum: 4096},
-		{name: "BOT_LOG_MAX_TOTAL_MB", fallback: 2048, minimum: 1, maximum: 1048576},
+		{name: "BOT_LOG_MAX_FILE_MB", fallback: 64, minimum: 1, maximum: 128, logBudget: true},
+		{name: "BOT_LOG_MAX_TOTAL_MB", fallback: 1024, minimum: 1, maximum: 1024, logBudget: true},
 		{name: "BOT_LOG_SAMPLE_SIZE", fallback: 2, minimum: 0, maximum: 32, allowZeroOut: true},
 		{name: "BOT_CAPTURE_SLOTS", fallback: 1, minimum: 0, maximum: 8, allowZeroOut: true},
 		{name: "BOT_CAPTURE_MAX_MB", fallback: 1, minimum: 1, maximum: 4},
@@ -400,7 +422,10 @@ func configureShardDiagnosticEnvironment() error {
 		if err != nil {
 			return err
 		}
-		if limit.allowZeroOut {
+		if limit.logBudget && logBudgetPerShard {
+			// The supervisor already assigned an exact per-process log quota.
+			// Sample/capture budgets remain fleet totals and still scale below.
+		} else if limit.allowZeroOut {
 			value = shardFleetIntAllowZero(value)
 		} else {
 			value = shardFleetInt(value)

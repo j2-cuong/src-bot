@@ -108,45 +108,206 @@ type AuraDamageQuota struct {
 var processAuraDamageQuota = &AuraDamageQuota{owners: make(map[*Bot]struct{})}
 
 // EngagedQuota limits the number of bots that keep a combat engagement lease
-// in one process. The lease persists across cast cooldowns.
+// in one process. Owners renew a bounded lease and contenders wait FIFO, so a
+// stopped bot cannot pin a slot and the same fast-ticking group cannot starve
+// the rest of a large fleet.
 type EngagedQuota struct {
-	mu     sync.Mutex
-	limit  int
-	owners map[*Bot]struct{}
+	mu         sync.Mutex
+	limit      int
+	owners     map[*Bot]engagedQuotaOwner
+	waiters    []*Bot
+	waiterSeen map[*Bot]engagedQuotaWaiter
 }
 
-var processEngagedQuota = &EngagedQuota{owners: make(map[*Bot]struct{})}
+type engagedQuotaOwner struct {
+	grantedAt time.Time
+	expiresAt time.Time
+}
+
+type engagedQuotaWaiter struct {
+	seenAt     time.Time
+	eligibleAt time.Time
+}
+
+type engagedQuotaDecision struct {
+	granted     bool
+	queueDepth  int
+	queuePlace  int
+	active      int
+	limit       int
+	leaseUntil  time.Time
+	leaseReaped int
+	yielded     bool
+	heldFor     time.Duration
+}
+
+var processEngagedQuota = &EngagedQuota{
+	owners:     make(map[*Bot]engagedQuotaOwner),
+	waiterSeen: make(map[*Bot]engagedQuotaWaiter),
+}
 
 func GetProcessEngagedQuota(limit int) *EngagedQuota {
+	if limit < 0 {
+		limit = 0
+	}
 	processEngagedQuota.mu.Lock()
-	processEngagedQuota.limit = limit
+	if processEngagedQuota.limit != limit {
+		processEngagedQuota.limit = limit
+		if limit == 0 {
+			clear(processEngagedQuota.owners)
+			clear(processEngagedQuota.waiterSeen)
+			for index := range processEngagedQuota.waiters {
+				processEngagedQuota.waiters[index] = nil
+			}
+			processEngagedQuota.waiters = processEngagedQuota.waiters[:0]
+		}
+	}
 	processEngagedQuota.mu.Unlock()
 	return processEngagedQuota
 }
 
-func (quota *EngagedQuota) Acquire(bot *Bot) bool {
+func (quota *EngagedQuota) Acquire(bot *Bot, now time.Time, canYield bool) engagedQuotaDecision {
 	if quota == nil || bot == nil {
-		return false
+		return engagedQuotaDecision{}
+	}
+	if now.IsZero() {
+		now = time.Now()
 	}
 	quota.mu.Lock()
 	defer quota.mu.Unlock()
-	if _, exists := quota.owners[bot]; exists {
-		return true
+
+	reaped := quota.pruneLocked(now)
+	decision := engagedQuotaDecision{
+		active: len(quota.owners), limit: quota.limit, leaseReaped: reaped,
 	}
-	if quota.limit <= 0 || len(quota.owners) >= quota.limit {
-		return false
+	if quota.limit <= 0 {
+		decision.granted = true
+		return decision
 	}
-	quota.owners[bot] = struct{}{}
-	return true
+	if owner, exists := quota.owners[bot]; exists {
+		decision.heldFor = now.Sub(owner.grantedAt)
+		if canYield && decision.heldFor >= phase6EngagedQuantum && len(quota.waiters) > 0 {
+			delete(quota.owners, bot)
+			quota.enqueueWaiterLocked(bot, now, now.Add(phase6EngagedYieldCooldown))
+			decision.active = len(quota.owners)
+			decision.queueDepth = len(quota.waiters)
+			decision.queuePlace = quota.waiterPlaceLocked(bot)
+			decision.yielded = true
+			return decision
+		}
+		decision.granted = true
+		decision.leaseUntil = now.Add(phase6EngagedLeaseTTL)
+		owner.expiresAt = decision.leaseUntil
+		quota.owners[bot] = owner
+		return decision
+	}
+
+	waiter, waiting := quota.waiterSeen[bot]
+	if !waiting {
+		quota.enqueueWaiterLocked(bot, now, time.Time{})
+		waiter = quota.waiterSeen[bot]
+	} else {
+		waiter.seenAt = now
+		quota.waiterSeen[bot] = waiter
+	}
+	decision.queueDepth = len(quota.waiters)
+	decision.queuePlace = quota.waiterPlaceLocked(bot)
+	if len(quota.owners) >= quota.limit || len(quota.waiters) == 0 || quota.waiters[0] != bot ||
+		!waiter.eligibleAt.IsZero() && now.Before(waiter.eligibleAt) {
+		return decision
+	}
+
+	quota.removeWaiterLocked(bot)
+	decision.granted = true
+	decision.queueDepth = len(quota.waiters)
+	decision.queuePlace = 0
+	decision.active = len(quota.owners) + 1
+	decision.leaseUntil = now.Add(phase6EngagedLeaseTTL)
+	quota.owners[bot] = engagedQuotaOwner{grantedAt: now, expiresAt: decision.leaseUntil}
+	return decision
 }
 
-func (quota *EngagedQuota) Release(bot *Bot) {
+func (quota *EngagedQuota) Release(bot *Bot) (releasedOwner, removedWaiter bool) {
 	if quota == nil || bot == nil {
-		return
+		return false, false
 	}
 	quota.mu.Lock()
-	delete(quota.owners, bot)
+	if _, exists := quota.owners[bot]; exists {
+		delete(quota.owners, bot)
+		releasedOwner = true
+	}
+	removedWaiter = quota.removeWaiterLocked(bot)
 	quota.mu.Unlock()
+	return releasedOwner, removedWaiter
+}
+
+func (quota *EngagedQuota) pruneLocked(now time.Time) int {
+	reaped := 0
+	for bot, owner := range quota.owners {
+		if !now.Before(owner.expiresAt) {
+			delete(quota.owners, bot)
+			reaped++
+		}
+	}
+	write := 0
+	for _, bot := range quota.waiters {
+		waiter, tracked := quota.waiterSeen[bot]
+		_, owner := quota.owners[bot]
+		if bot == nil || !tracked || owner || !now.Before(waiter.seenAt.Add(phase6EngagedWaiterTTL)) {
+			delete(quota.waiterSeen, bot)
+			continue
+		}
+		quota.waiters[write] = bot
+		write++
+	}
+	for index := write; index < len(quota.waiters); index++ {
+		quota.waiters[index] = nil
+	}
+	quota.waiters = quota.waiters[:write]
+	return reaped
+}
+
+func (quota *EngagedQuota) enqueueWaiterLocked(bot *Bot, now, eligibleAt time.Time) {
+	if bot == nil {
+		return
+	}
+	if waiter, exists := quota.waiterSeen[bot]; exists {
+		waiter.seenAt = now
+		if eligibleAt.After(waiter.eligibleAt) {
+			waiter.eligibleAt = eligibleAt
+		}
+		quota.waiterSeen[bot] = waiter
+		return
+	}
+	quota.waiters = append(quota.waiters, bot)
+	quota.waiterSeen[bot] = engagedQuotaWaiter{seenAt: now, eligibleAt: eligibleAt}
+}
+
+func (quota *EngagedQuota) waiterPlaceLocked(bot *Bot) int {
+	for index, waiter := range quota.waiters {
+		if waiter == bot {
+			return index + 1
+		}
+	}
+	return 0
+}
+
+func (quota *EngagedQuota) removeWaiterLocked(bot *Bot) bool {
+	if _, exists := quota.waiterSeen[bot]; !exists {
+		return false
+	}
+	delete(quota.waiterSeen, bot)
+	for index, waiter := range quota.waiters {
+		if waiter != bot {
+			continue
+		}
+		copy(quota.waiters[index:], quota.waiters[index+1:])
+		last := len(quota.waiters) - 1
+		quota.waiters[last] = nil
+		quota.waiters = quota.waiters[:last]
+		return true
+	}
+	return true
 }
 
 func GetProcessAuraDamageQuota(limit int) *AuraDamageQuota {
@@ -223,10 +384,13 @@ const (
 	// aura (AuraDamageQuota): đổi aura là thao tác chuyển mạch chiến thuật,
 	// spam đổi làm server tốn công mà không tăng sát thương.
 	phase6AuraSwitchInterval = 10 * time.Second
-	// phase6EngagedQuotaLimit là số mục tiêu tối đa một bot giữ đồng thời
-	// (EngagedQuota): rotation chỉ giữ một mục tiêu; buff đang treo thì không
-	// khởi động một cast chiến đấu mới (một thao tác tại một thời điểm).
-	phase6EngagedQuotaLimit = 1 // per-bot in-flight operation guard
+	// Every active bot reconciles at sub-second cadence. Fifteen seconds gives
+	// ample scheduler/GC headroom while still recovering a leaked slot quickly.
+	phase6EngagedLeaseTTL      = 15 * time.Second
+	phase6EngagedWaiterTTL     = 15 * time.Second
+	phase6EngagedQuantum       = 15 * time.Second
+	phase6EngagedYieldCooldown = time.Second
+	phase6EngagedLogInterval   = 30 * time.Second
 )
 
 // phase6AuraSwitchAllowed kiểm tra AuraDamageQuota trước khi gửi BuildAura.
@@ -277,39 +441,89 @@ func (b *Bot) phase6EngagedAllowed(now time.Time) bool {
 	if b == nil {
 		return false
 	}
-	if b.phase6BuffFSM != nil {
-		if _, pending := b.phase6BuffFSM.Pending(); pending {
-			return false
-		}
+	if b.phase6CombatAttemptPending() {
+		// The packet was already admitted under this slot. Refresh the lease
+		// until the FSM reaches a terminal instead of letting another bot cast
+		// concurrently while this receipt is still outstanding.
+		_ = b.phase6EngagedQuotaAllowed(now)
+		return false
+	}
+	return b.phase6EngagedQuotaAllowed(now)
+}
+
+func (b *Bot) phase6CombatAttemptPending() bool {
+	if b == nil {
+		return false
 	}
 	if b.phase6CastFSM != nil {
 		if _, pending := b.phase6CastFSM.Pending(); pending {
-			return false
+			return true
 		}
 	}
-	return b.phase6EngagedQuotaAllowed()
+	if b.phase6BuffFSM != nil {
+		if _, pending := b.phase6BuffFSM.Pending(); pending {
+			return true
+		}
+	}
+	return false
 }
 
-func (b *Bot) phase6EngagedQuotaAllowed() bool {
-	if b == nil || b.engagedQuota == nil || b.config.MaxConcurrentEngaged <= 0 {
-		return true
-	}
-	if b.phase6EngagedClaimed {
-		return true
-	}
-	if !b.engagedQuota.Acquire(b) {
+func (b *Bot) phase6EngagedQuotaAllowed(now time.Time) bool {
+	if b == nil {
 		return false
 	}
-	b.phase6EngagedClaimed = true
+	if b.engagedQuota == nil || b.config.MaxConcurrentEngaged <= 0 {
+		if b.phase6EngagedClaimed || !b.phase6EngagedQueuedAt.IsZero() {
+			b.releasePhase6Engaged()
+		}
+		return true
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	wasClaimed := b.phase6EngagedClaimed
+	canYield := !b.phase6CombatAttemptPending()
+	decision := b.engagedQuota.Acquire(b, now, canYield)
+	b.phase6EngagedClaimed = decision.granted
+	if !decision.granted {
+		if b.phase6EngagedQueuedAt.IsZero() {
+			b.phase6EngagedQueuedAt = now
+		}
+		if b.log != nil && (wasClaimed || b.phase6EngagedLogAt.IsZero() ||
+			now.Sub(b.phase6EngagedLogAt) >= phase6EngagedLogInterval) {
+			b.phase6EngagedLogAt = now
+			b.log.Debug("COMBAT_ENGAGEMENT_WAIT",
+				"queue_place", decision.queuePlace, "queue_depth", decision.queueDepth,
+				"active", decision.active, "limit", decision.limit,
+				"wait_ms", now.Sub(b.phase6EngagedQueuedAt).Milliseconds(),
+				"lease_reaped", decision.leaseReaped, "was_owner", wasClaimed,
+				"quantum_yield", decision.yielded, "held_ms", decision.heldFor.Milliseconds())
+		}
+		return false
+	}
+	waited := time.Duration(0)
+	if !b.phase6EngagedQueuedAt.IsZero() {
+		waited = now.Sub(b.phase6EngagedQueuedAt)
+	}
+	if b.log != nil && !wasClaimed && (b.phase6EngagedLogAt.IsZero() ||
+		now.Sub(b.phase6EngagedLogAt) >= phase6EngagedLogInterval || waited >= 5*time.Second) {
+		b.phase6EngagedLogAt = now
+		b.log.Debug("COMBAT_ENGAGEMENT_GRANTED",
+			"active", decision.active, "limit", decision.limit,
+			"wait_ms", waited.Milliseconds(), "lease_until", decision.leaseUntil.Format(time.RFC3339Nano),
+			"lease_reaped", decision.leaseReaped)
+	}
+	b.phase6EngagedQueuedAt = time.Time{}
 	return true
 }
 
 func (b *Bot) releasePhase6Engaged() {
-	if b == nil || !b.phase6EngagedClaimed {
+	if b == nil {
 		return
 	}
 	if b.engagedQuota != nil {
 		b.engagedQuota.Release(b)
 	}
 	b.phase6EngagedClaimed = false
+	b.phase6EngagedQueuedAt = time.Time{}
 }

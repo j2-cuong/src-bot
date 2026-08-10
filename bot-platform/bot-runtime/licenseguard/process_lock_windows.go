@@ -20,7 +20,7 @@ const licenseMutexWaitMilliseconds = 30_000
 func acquireInstallationLock(directory string) (func() error, error) {
 	canonical := strings.ToLower(filepath.Clean(directory))
 	digest := sha256.Sum256([]byte(canonical))
-	return acquireNamedLicenseMutex(fmt.Sprintf(`Local\KiemTheBotLicense-%x`, digest[:16]))
+	return acquireNamedLicenseMutex(fmt.Sprintf(`Global\KiemTheBotLicense-%x`, digest[:16]))
 }
 
 func acquireNamedLicenseMutex(name string) (func() error, error) {

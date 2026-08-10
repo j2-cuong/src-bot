@@ -8,6 +8,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/botlog"
 	"kiemthe/bot-platform/bot-runtime/gsactivity"
 	"kiemthe/bot-platform/bot-runtime/gschar"
+	"kiemthe/bot-platform/bot-runtime/gschat"
 	"kiemthe/bot-platform/bot-runtime/gsclock"
 	"kiemthe/bot-platform/bot-runtime/gscombat"
 	"kiemthe/bot-platform/bot-runtime/gsfightplan"
@@ -16,6 +17,8 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gskin"
 	"kiemthe/bot-platform/bot-runtime/gslifeskill"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+	"kiemthe/bot-platform/bot-runtime/gsrepute"
+	"kiemthe/bot-platform/bot-runtime/gsscript"
 	"kiemthe/bot-platform/bot-runtime/gsskill"
 	"kiemthe/bot-platform/bot-runtime/gstask"
 	"kiemthe/bot-platform/bot-runtime/gsteam"
@@ -39,12 +42,14 @@ type Bot struct {
 	combat              *gscombat.Tracker
 	skills              *gsskill.Tracker
 	tasks               *gstask.Tracker
+	repute              *gsrepute.Tracker
 	planner             *SkillPlanner
 	inventory           *gsitem.Inventory
 	team                *TeamState
 	mover               *Mover
 	follower            *Follower
 	spreader            *Spreader
+	chat                *ChatController
 	onboarder           *Onboarder
 	equipper            *Equipper
 	traveler            *Traveler
@@ -61,6 +66,12 @@ type Bot struct {
 	serverClock         *gsclock.Clock
 	serverClockHub      *phase7ClockHub
 	activityDirector    *gsactivity.Director
+	selfDefense         *selfDefenseController
+	prestige            *PrestigeController
+	activityBuyback     *ActivityBuybackController
+	youlong             *YoulongController
+	contextGate         *RuntimeContextGate
+	scriptCallbacks     []scriptCallbackSubscriber
 	serverClockLocation *time.Location
 	phase7Windows       []gsactivity.Window
 	phase7WindowsFrom   time.Time
@@ -75,17 +86,18 @@ type Bot struct {
 	phase6TargetWork    gscombat.TargetSelectionWorkspace
 	random              *rand.Rand
 
-	role              string
-	granter           ItemGranter
-	operations        AdminOperations
-	limiter           *OperationLimiter
-	generation        uint64
-	loginReady        bool
-	loginReadyAt      time.Time
-	snapshotQuietAt   time.Time
-	snapshotLogged    bool
-	movementLease     TaskLease
-	normalTeamBinding TeamBindingToken
+	role                      string
+	granter                   ItemGranter
+	operations                AdminOperations
+	limiter                   *OperationLimiter
+	generation                uint64
+	loginReady                bool
+	loginReadyAt              time.Time
+	snapshotQuietAt           time.Time
+	snapshotLogged            bool
+	movementLease             TaskLease
+	normalTeamBinding         TeamBindingToken
+	homeReturnSuppressedUntil time.Time
 
 	lastStats                     time.Time
 	lastSentPackets               uint64
@@ -107,7 +119,10 @@ type Bot struct {
 	lastCombatParseLog            time.Time
 	lastSkillParseLog             time.Time
 	lastSkillUnknownLog           time.Time
+	lastScriptParseLog            time.Time
+	lastReputeParseLog            time.Time
 	lastShadowLifeState           CharacterLifeState
+	phase6DeadSince               time.Time
 	lifecycleBlocked              bool
 	postRevivePending             bool
 	postReviveStableAt            time.Time
@@ -152,26 +167,34 @@ type Bot struct {
 	phase6AuraDamageClaimed       bool
 	engagedQuota                  *EngagedQuota
 	phase6EngagedClaimed          bool
+	phase6EngagedQueuedAt         time.Time
+	phase6EngagedLogAt            time.Time
 	phase6AuraSwitchAt            time.Time
 	phase6AuraRevision            uint64
 	phase6ThrottleSequence        uint64
+	phase6DefenseDedupe           phase6DefenseDedupeKey
+	phase6DefenseDedupeAt         time.Time
+	phase8CheckpointPending       Phase8Checkpoint
+	phase8CheckpointPendingSet    bool
+	phase8CheckpointRestored      bool
 }
 
 const (
-	protocolRequestNpc           uint8 = 73
-	protocolNpcRequestFail       uint8 = 138
-	protocolPlayerLoginEnd       uint8 = 165
-	npcRequestRetry                    = 5 * time.Second
-	maxNpcRequestAttempts              = 2
-	maxTrackedNpcRequests              = 64
-	moveSnapshotStaleAfter             = 3 * time.Second
-	moveSnapshotRequestInterval        = 5 * time.Second
-	teamSnapshotRetry                  = 5 * time.Second
-	teamSnapshotMaxAttempts            = 3
-	teamSnapshotForcedMinBackoff       = 10 * time.Second
-	teamSnapshotForcedMaxBackoff       = 30 * time.Second
-	clockResponseTimeout               = 10 * time.Second
-	maxNpcRequestsInFlight             = 4
+	protocolRequestNpc            uint8 = 73
+	protocolNpcRequestFail        uint8 = 138
+	protocolPlayerLoginEnd        uint8 = 165
+	npcRequestRetry                     = 5 * time.Second
+	maxNpcRequestAttempts               = 2
+	maxTrackedNpcRequests               = 64
+	moveSnapshotStaleAfter              = 3 * time.Second
+	moveSnapshotRequestInterval         = 5 * time.Second
+	teamSnapshotRetry                   = 5 * time.Second
+	teamSnapshotMaxAttempts             = 3
+	teamSnapshotForcedMinBackoff        = 10 * time.Second
+	teamSnapshotForcedMaxBackoff        = 30 * time.Second
+	clockResponseTimeout                = 10 * time.Second
+	loginCriticalSnapshotDeadline       = 60 * time.Second
+	maxNpcRequestsInFlight              = 4
 	// Queue heartbeats are process-wide files. Refreshing once per brain tick
 	// makes 300 sessions contend on the same mutex without improving liveness;
 	// keep a 2s cadence, well below the 10s stale-entry cutoff.
@@ -246,11 +269,13 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 		combat:          gscombat.NewTracker(),
 		skills:          skills,
 		tasks:           gstask.NewTracker(),
+		repute:          gsrepute.NewTracker(),
 		inventory:       inventory,
 		team:            team,
 		mover:           mover,
 		follower:        NewFollower(config, log, governedSend, world, team, inventory, mover, granter, role, random),
 		spreader:        NewSpreader(config, log, world, mover, random),
+		chat:            nil,
 		onboarder:       NewOnboarder(config, log, governedSend, character, skills, inventory, team, roleCreated),
 		equipper:        NewControlledEquipper(config, log, governedSend, character, inventory, arbiter, limiter),
 		traveler:        traveler,
@@ -265,18 +290,25 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 		phase6BuffFSM:   gscombat.NewCastFSM(config.CombatCastQuarantine),
 		auraDamageQuota: GetProcessAuraDamageQuota(config.AuraDamageQuota),
 		engagedQuota:    GetProcessEngagedQuota(config.MaxConcurrentEngaged),
+		contextGate:     NewRuntimeContextGate(log),
 	}
-	if config.Phase7ClockEnabled {
-		location, err := time.LoadLocation(config.Phase7ScheduleTimezone)
+	if config.AuthoritativeClockEnabled() {
+		location, err := time.LoadLocation(config.AuthoritativeClockTimezone())
 		if err == nil {
 			bot.serverClockLocation = location
-			bot.serverClockHub = processPhase7ClockHub(config.Phase7ClockScope, config.Phase7ClockStaleAfter)
+			bot.serverClockHub = processPhase7ClockHub(config.AuthoritativeClockScope(),
+				config.AuthoritativeClockStaleAfter())
 			bot.serverClock = bot.serverClockHub.clock
 		}
 	}
 	if config.Phase7Enabled {
 		bot.activityDirector = gsactivity.NewDirector()
 	}
+	if config.ChatEnabled {
+		bot.chat = NewChatController(log, governedSend, role, seed)
+	}
+	bot.selfDefense = newSelfDefenseController(bot)
+	bot.scheduler.SetFatalHandler(bot.requestTaskFatalRecovery)
 	bot.addPhase6CastDriver(newRotationCastDriver(bot))
 	bot.addPhase6CastDriver(newPhase6CanaryDriver(bot, config.CombatCanaryPartyMax))
 	bot.equipper.SetCraftCatalog(craftCatalog)
@@ -292,8 +324,28 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	}, log, governedSend, character, inventory, operations, arbiter, limiter, world, mover,
 		config.ForgeMasterSpots)
 	bot.forge.SetCraftCatalog(craftCatalog)
+	// Controllers exist even while admission flags are off so an in-flight
+	// checkpoint can still reconcile after a restart without reopening mutation.
+	bot.prestige = NewPrestigeController(PrestigeControllerConfig{
+		Role: role, ShadowEnabled: config.Phase8ShadowEnabled,
+		DirectEnabled:           config.Phase8PrestigeDirectEnabled,
+		SharedPeriodLedgerReady: config.Phase8PrestigeLedgerReady,
+	}, log, governedSend, operations, limiter, inventory, bot.repute, bot.serverClock,
+		bot.contextGate, arbiter)
+	bot.activityBuyback = NewActivityBuybackController(ActivityBuybackControllerConfig{
+		Role: role, ShadowEnabled: config.Phase8ShadowEnabled,
+		DirectEnabled:           config.Phase8BuybackDirectEnabled,
+		AuthoritativeHooksReady: config.Phase8BuybackHooksReady,
+		SharedPeriodLedgerReady: config.Phase8BuybackLedgerReady,
+	}, log, operations, limiter, bot.serverClock, bot.contextGate, arbiter)
+	bot.youlong = NewYoulongController(YoulongControllerConfig{
+		Role: role, Enabled: config.Phase8YoulongDirectEnabled,
+		HooksReady: config.Phase8YoulongHooksReady, Combat: config.CombatCast,
+	}, log, bot, governedSend, limiter, bot.contextGate, arbiter)
 	bot.organizer = NewOrganizer(config, log, governedSend, world, character, team, mover, traveler,
 		organization.Coordinator, organization.Cash, role, organization.Generation)
+	bot.addScriptCallbackSubscriber(bot.organizer)
+	bot.addScriptCallbackSubscriber(bot.youlong)
 	bot.registerTaskAdapters()
 	// SkillPlanner dựng sau cùng: nó cần Bot làm nguồn "đã yên cast chưa"
 	// (SkillCombatQuiesce) và arbiter để giữ khoá túi đồ khi chạy mật tịch /
@@ -331,17 +383,17 @@ type OrganizationHooks struct {
 func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 	if packet.Protocol == gsclock.ProtocolResponse && b.serverClock != nil {
 		snapshot, raw, accepted, err := b.serverClock.ObserveResponse(packet.Payload, now,
-			b.serverClockLocation, b.config.Phase7ClockDiscontinuityLimit)
+			b.serverClockLocation, b.config.AuthoritativeClockDiscontinuityLimit())
 		if err != nil {
 			if b.lastClockErrorAt.IsZero() || now.Sub(b.lastClockErrorAt) >= time.Minute {
-				b.log.Error("PHASE7_CLOCK_PACKET_REJECTED", "bytes", len(packet.Payload), "error", err)
+				b.log.Error("GS_CLOCK_PACKET_REJECTED", "bytes", len(packet.Payload), "error", err)
 				b.lastClockErrorAt = now
 			}
 		} else if accepted {
 			b.serverClockHub.complete(snapshot.Revision)
-			event := "PHASE7_CLOCK_SYNC"
+			event := "GS_CLOCK_SYNC"
 			if snapshot.Unstable {
-				event = "PHASE7_CLOCK_DISCONTINUITY"
+				event = "GS_CLOCK_DISCONTINUITY"
 			}
 			b.log.Event(event, "server_time", snapshot.ServerTime.Format(time.RFC3339),
 				"revision", snapshot.Revision, "correction_ms", snapshot.Correction.Milliseconds(),
@@ -349,6 +401,41 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 				"raw_year", raw.YearSince1900, "raw_month", raw.MonthZeroBased)
 		}
 		return
+	}
+	if packet.Protocol == gsprotocol.S2CChat && b.chat != nil {
+		// Most chat intents only need the stable role name. Self-state replies
+		// take a fresh gameplay snapshot when the queued reply is actually due.
+		chatState := gschat.Snapshot{Role: b.role}
+		if b.chat.Handle(packet, now, chatState) {
+			return
+		}
+	}
+	if packet.Protocol == gsscript.ProtocolS2C {
+		event, err := gsscript.ParseCallback(packet.Payload)
+		if err != nil {
+			if b.lastScriptParseLog.IsZero() || now.Sub(b.lastScriptParseLog) >= time.Minute {
+				b.lastScriptParseLog = now
+				b.log.Error("SCRIPTCALL_PACKET_REJECTED", "bytes", len(packet.Payload),
+					"error", err, "hex", hexPreview(packet.Payload, 128))
+			}
+			return
+		}
+		for _, subscriber := range b.scriptCallbacks {
+			if subscriber != nil {
+				subscriber.HandleScriptCallback(event, now)
+			}
+		}
+		return
+	}
+	if b.repute != nil {
+		_, handled, err := b.repute.Apply(packet)
+		if handled {
+			if err != nil && (b.lastReputeParseLog.IsZero() || now.Sub(b.lastReputeParseLog) >= time.Minute) {
+				b.lastReputeParseLog = now
+				b.log.Error("REPUTE_PACKET_REJECTED", "bytes", len(packet.Payload), "error", err)
+			}
+			return
+		}
 	}
 	if packet.Protocol == protocolPlayerLoginEnd {
 		if !b.loginReady {
@@ -435,6 +522,11 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 	if b.onboarder.Handle(packet, now) {
 		return
 	}
+	// Prestige owns its exact use-item receipt before generic repair/equip
+	// consumers can classify protocol 140 as their own transaction.
+	if b.prestige != nil && b.prestige.Handle(packet, now) {
+		return
+	}
 	itemHandled := b.handleItemPacket(packet, now)
 	// Hộp thoại phải đi qua onDialog để các workflow NPC đọc đúng nội dung menu.
 	if packet.Protocol == gsitem.ProtocolUIScript {
@@ -471,6 +563,9 @@ func (b *Bot) observePhase6Packet(packet gsprotocol.Packet, now time.Time) {
 			b.lastCombatParseLog = now
 			b.log.Error("COMBAT_PACKET_REJECTED", "protocol", packet.Protocol, "bytes", len(packet.Payload), "error", err)
 		}
+	}
+	if b.selfDefense != nil {
+		b.selfDefense.ObservePacket(packet, now)
 	}
 	b.observePhase6LeaderHit(packet, now)
 	if b.phase6CastFSM != nil {
@@ -872,6 +967,13 @@ func (b *Bot) cancelHomeReturnForPhase7(state gsactivity.State, now time.Time) {
 	if b == nil || !state.HasBinding || state.Gate == gsactivity.GateNormal {
 		return
 	}
+	if busy, owner := b.schedulerAtomicTransactionInFlight(); busy && owner == TaskIDReturnHome {
+		if b.log != nil {
+			b.log.Event("HOME_RETURN_CANCEL_DEFERRED", "reason", "transaction_in_flight",
+				"activity_gate", state.Gate, "outbound", false)
+		}
+		return
+	}
 	b.cancelHomeReturn(now, "phase7_activity:"+string(state.Gate))
 }
 
@@ -913,6 +1015,7 @@ func (b *Bot) phase7ActivityEnabled(activity gsactivity.ActivityID) bool {
 
 func (b *Bot) phase7ReserveReady() bool {
 	if b == nil || b.scheduler == nil || b.itemWorkflowInFlight() ||
+		b.phase8CheckpointPendingSet || b.youlong != nil && b.youlong.Active() ||
 		b.onboarder != nil && b.onboarder.Active() ||
 		b.planner != nil && b.planner.Blocking() ||
 		b.team != nil && (b.team.MembershipPending() || b.team.MemberMutationPending()) {
@@ -930,6 +1033,7 @@ func (b *Bot) Tick(now time.Time) {
 	if b.sessionRecoveryReason != "" {
 		return
 	}
+	sentAtTickStart := b.sentPackets()
 	if b.lastStats.IsZero() {
 		b.lastStats = now
 		b.lastSentPackets = b.sentPackets()
@@ -957,8 +1061,23 @@ func (b *Bot) Tick(now time.Time) {
 	if b.shouldLogLoginSnapshot(now) {
 		b.logLoginTaskSnapshot(now)
 	}
-
 	snapshot := b.snapshots.Capture(b, now, b.generation)
+	if b.requestCriticalSnapshotRecovery(snapshot, now) {
+		return
+	}
+	b.restorePhase8CheckpointIfReady(snapshot, now)
+	if b.phase8CheckpointPendingSet {
+		// Do not let a controller acquire a fresh context while an older owner is
+		// waiting for authoritative login/map evidence. Packet reducers continue
+		// through Handle and the critical-snapshot watchdog remains live above.
+		return
+	}
+	if b.youlong != nil && !b.phase8CheckpointPendingSet {
+		b.youlong.ObserveAuthoritativeWorld(snapshot, b.generation, now)
+	}
+	if b.requestPhase8ReconnectIfDue(now) {
+		return
+	}
 	b.settlePhase6CombatAttempts(snapshot, now)
 	if b.follower != nil {
 		b.follower.Observe(now, b.phase6FollowerCombatActive(now), phase6SafeCastMax)
@@ -970,6 +1089,7 @@ func (b *Bot) Tick(now time.Time) {
 	if b.sessionRecoveryReason != "" {
 		return
 	}
+	defensePriority := b.selfDefense != nil && b.selfDefense.OwnsScheduler(now)
 	// SkillPlanner giữ quyền: tẩy tủy + phân bổ điểm phải là hành động duy nhất
 	// của bot trong lúc chạy (spec 09 §7). Không chạy scheduler để không có
 	// workflow nào giành túi đồ hay giành chân giữa chừng; dừng luôn quãng
@@ -986,7 +1106,7 @@ func (b *Bot) Tick(now time.Time) {
 	schedulerTransactionBusy, schedulerTransactionOwner := b.schedulerTransactionInFlight()
 	plannerTicked := false
 	if b.planner != nil && (b.planner.Blocking() ||
-		!onboardingActive && !itemLaneBusy && !forgeActive &&
+		!defensePriority && !onboardingActive && !itemLaneBusy && !forgeActive &&
 			!schedulerTransactionBusy && castSettled) {
 		plannerTicked = true
 		skillBlocking = b.planner.Tick(now, b.sessionObserverGeneration())
@@ -994,6 +1114,8 @@ func (b *Bot) Tick(now time.Time) {
 	if b.planner != nil && b.config.CombatAllocate && !plannerTicked {
 		reason := "planner_gate_closed"
 		switch {
+		case defensePriority:
+			reason = "self_defense_active"
 		case onboardingActive:
 			reason = "onboarding_active"
 		case itemLaneBusy:
@@ -1008,7 +1130,7 @@ func (b *Bot) Tick(now time.Time) {
 		b.planner.guardSummary(now, reason, "item_owner", b.itemWorkflowOwner(),
 			"task_owner", schedulerTransactionOwner)
 	}
-	mandatoryPending := b.planner != nil && !onboardingActive && b.planner.MandatoryPending(now)
+	mandatoryPending := b.planner != nil && !defensePriority && !onboardingActive && b.planner.MandatoryPending(now)
 	if skillBlocking {
 		b.mover.Reset(now, "skill_alloc")
 	} else if mandatoryPending {
@@ -1016,8 +1138,20 @@ func (b *Bot) Tick(now time.Time) {
 	} else {
 		b.scheduler.RunOnePrepared(snapshot, now)
 	}
+	if b.sessionRecoveryReason != "" {
+		return
+	}
 	b.requestMovingSelfSnapshot(now)
 	b.syncMovementLease(now)
+	if b.chat != nil {
+		noPacketSent := b.sentPackets() == sentAtTickStart
+		allowChat := !skillBlocking && noPacketSent
+		chatState := gschat.Snapshot{}
+		if allowChat && b.chat.needsFreshSnapshot(now) {
+			chatState = b.chatSnapshot(now)
+		}
+		b.chat.Tick(now, snapshot.Character.RoleID, allowChat, chatState)
+	}
 
 	if now.Sub(b.lastStats) >= time.Minute {
 		statsWindow := now.Sub(b.lastStats)
@@ -1075,11 +1209,11 @@ func (b *Bot) Tick(now time.Time) {
 			"org_state", b.organizer.State(),
 			"org_pending", organizationPending,
 			"org_pending_reason", organizationReason,
-			"phase7_clock_known", clockSnapshot.Known,
-			"phase7_clock_stale", clockSnapshot.Stale,
-			"phase7_clock_unstable", clockSnapshot.Unstable,
-			"phase7_clock_revision", clockSnapshot.Revision,
-			"phase7_clock_discontinuity_revision", clockSnapshot.DiscontinuityRevision,
+			"server_clock_known", clockSnapshot.Known,
+			"server_clock_stale", clockSnapshot.Stale,
+			"server_clock_unstable", clockSnapshot.Unstable,
+			"server_clock_revision", clockSnapshot.Revision,
+			"server_clock_discontinuity_revision", clockSnapshot.DiscontinuityRevision,
 			"phase7_activity", activityState.Activity,
 			"phase7_phase", activityState.Phase,
 			"phase7_gate", activityState.Gate,
@@ -1123,6 +1257,60 @@ func (b *Bot) requestSessionRecovery(id TaskID, context TaskRecoveryContext) {
 			"result", context.State.Result,
 			"lease_owner", taskLeaseSummary(context.State))
 	}
+}
+
+func (b *Bot) requestTaskFatalRecovery(id TaskID, state TaskRuntimeState) {
+	if b == nil || b.sessionRecoveryReason != "" {
+		return
+	}
+	reason := "task_callback_panic"
+	prefix := "task_panic:"
+	if state.TriggerReason == "watchdog_session_recovery" {
+		reason = "task_watchdog_reconnect"
+		prefix = "task_watchdog:"
+	}
+	b.sessionRecoveryReason = prefix + string(id)
+	if b.log != nil {
+		b.log.Error("BOT_SESSION_RECOVERY_REQUESTED",
+			"reason", reason,
+			"task_id", id,
+			"generation", state.Generation,
+			"status", state.Status,
+			"trigger_reason", state.TriggerReason,
+			"block_reason", state.BlockReason,
+			"pending_operation", state.PendingOperation,
+			"receipt", state.Receipt,
+			"lease_owner", taskLeaseSummary(state))
+	}
+}
+
+func (b *Bot) requestCriticalSnapshotRecovery(snapshot ServerSnapshot, now time.Time) bool {
+	if b == nil || b.sessionRecoveryReason != "" || !b.loginReady || b.loginReadyAt.IsZero() ||
+		now.Before(b.loginReadyAt.Add(loginCriticalSnapshotDeadline)) {
+		return false
+	}
+	characterKnown := snapshot.Known(SnapshotCharacter)
+	worldKnown := snapshot.Known(SnapshotWorld)
+	if characterKnown && worldKnown {
+		return false
+	}
+	missing := "character"
+	if characterKnown {
+		missing = "world"
+	} else if !worldKnown {
+		missing = "character,world"
+	}
+	b.sessionRecoveryReason = "login_snapshot_timeout:" + missing
+	if b.log != nil {
+		b.log.Error("BOT_SESSION_RECOVERY_REQUESTED",
+			"reason", "critical_login_snapshot_timeout",
+			"missing", missing,
+			"generation", snapshot.Generation,
+			"character_known", characterKnown,
+			"world_known", worldKnown,
+			"elapsed_seconds", int(now.Sub(b.loginReadyAt).Seconds()))
+	}
+	return true
 }
 
 // TakeSessionRecoveryRequest lets the connection supervisor rebuild every FSM
@@ -1773,6 +1961,19 @@ func (b *Bot) schedulerTransactionInFlight() (bool, TaskID) {
 	return false, ""
 }
 
+func (b *Bot) schedulerAtomicTransactionInFlight() (bool, TaskID) {
+	if b == nil || b.scheduler == nil {
+		return false, ""
+	}
+	leases := b.scheduler.Leases()
+	for _, lease := range []TaskLease{leases.ItemLease, leases.DialogLease} {
+		if lease.Held() {
+			return true, lease.Owner
+		}
+	}
+	return false, ""
+}
+
 func (b *Bot) itemWorkflowOwner() string {
 	if b == nil {
 		return ""
@@ -1821,6 +2022,12 @@ func (b *Bot) releaseNormalTeamBinding() {
 // Close tắt nhịp tim khi phiên game kết thúc, thu hẹp khoảng thời gian mà một
 // yêu cầu cũ còn có thể được GameServer chấp nhận.
 func (b *Bot) Close(now time.Time) {
+	if b.chat != nil {
+		b.chat.Close(now)
+	}
+	if b.selfDefense != nil {
+		b.selfDefense.teardown(now, "session_close")
+	}
 	if b.serverClockHub != nil {
 		b.serverClockHub.release(b)
 	}

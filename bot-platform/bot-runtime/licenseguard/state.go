@@ -30,7 +30,7 @@ func loadState(path string) (stateRecord, bool, error) {
 		return stateRecord{}, false, err
 	}
 	if err := validateState(state); err != nil {
-		return stateRecord{}, false, err
+		return stateRecord{}, false, fmt.Errorf("%w: %v", ErrProtectedStateInvalid, err)
 	}
 	return state, true, nil
 }

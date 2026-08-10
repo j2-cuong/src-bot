@@ -19,6 +19,7 @@ const (
 	defaultCheckInterval     = 5 * time.Minute
 	defaultRollbackTolerance = 48 * time.Hour
 	licenseFutureTolerance   = 5 * time.Minute
+	maximumLicenseValidity   = 30 * 24 * time.Hour
 	maximumEnvelopeSize      = 64 * 1024
 	maximumProtectedFileSize = 64 * 1024
 )

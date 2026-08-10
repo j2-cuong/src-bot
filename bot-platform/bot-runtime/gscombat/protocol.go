@@ -56,6 +56,24 @@ func BuildCast(request CastRequest) []byte {
 	return packet
 }
 
+// ParseCastRequest parses the exact 17-byte native c2s_npcskill payload. It is
+// also used at the final socket boundary to classify server work by skill ID.
+func ParseCastRequest(payload []byte) (CastRequest, error) {
+	if err := validateFixed(payload, ProtocolCastC2S, castPacketSize); err != nil {
+		return CastRequest{}, err
+	}
+	request := CastRequest{
+		AntiBotKey: gsprotocol.I32(payload, 1),
+		MpsY:       gsprotocol.I32(payload, 5),
+		SkillID:    gsprotocol.I32(payload, 9),
+		MpsX:       gsprotocol.I32(payload, 13),
+	}
+	if request.SkillID <= 0 {
+		return CastRequest{}, fmt.Errorf("gscombat: cast skill id=%d is invalid", request.SkillID)
+	}
+	return request, nil
+}
+
 // BuildAura builds a 5-byte c2s_changeauraskill packet. A skill ID of zero
 // asks the server to disable the current aura.
 func BuildAura(skillID int32) []byte {

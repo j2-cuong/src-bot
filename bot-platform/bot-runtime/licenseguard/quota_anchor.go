@@ -37,7 +37,7 @@ func loadQuotaAnchor(path, expectedScope string) (quotaAnchorRecord, bool, error
 		return quotaAnchorRecord{}, false, err
 	}
 	if err := validateQuotaAnchor(anchor, expectedScope); err != nil {
-		return quotaAnchorRecord{}, false, err
+		return quotaAnchorRecord{}, false, fmt.Errorf("%w: %v", ErrProtectedStateInvalid, err)
 	}
 	return anchor, true, nil
 }

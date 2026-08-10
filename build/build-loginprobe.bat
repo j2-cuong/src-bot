@@ -1,12 +1,87 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-chcp 65001 >nul
+chcp 65001
 
-set "BUILD_DIR=%~dp0"
+rem Run the build as a subroutine so every exit path returns to the console
+rem wrapper and keeps its diagnostics visible when launched by double-click.
+set "SCRIPT_DIR=%~dp0"
+call :BUILD_ENTRY
+set "BUILD_RESULT=%ERRORLEVEL%"
+if not defined BUILD_RESULT set "BUILD_RESULT=1"
+echo.
+if "%BUILD_RESULT%"=="0" (
+    echo [BUILD] Completed successfully. The output above is retained.
+) else (
+    echo [BUILD] Failed with exit code %BUILD_RESULT%. The error output above is retained.
+)
+if /I not "%BOT_BUILD_NO_PAUSE%"=="1" pause
+endlocal & exit /b %BUILD_RESULT%
+
+:BUILD_ENTRY
+
+set "BUILD_DIR=%SCRIPT_DIR%"
+for %%I in ("%BUILD_DIR%.") do set "BUILD_ROOT=%%~fI"
 set "SOURCE_ROOT=%BUILD_DIR%.."
 set "BOT_PLATFORM=%SOURCE_ROOT%\bot-platform"
-set "OUTPUT_DIR=%BUILD_DIR%bot-platform"
-set "STAGE_DIR=%BUILD_DIR%.loginprobe-stage"
+set "BUILD_SECRET_SOURCE=%BOT_PLATFORM%\bot-runtime\buildsecret\secret_generated.go"
+if not defined SystemRoot (
+    echo [ERROR] SystemRoot is unavailable; trusted Windows PowerShell cannot be resolved.
+    exit /b 1
+)
+set "POWERSHELL_EXE=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%POWERSHELL_EXE%" (
+    echo [ERROR] Trusted Windows PowerShell was not found: "%POWERSHELL_EXE%"
+    exit /b 1
+)
+set "PATH=%SystemRoot%\System32\WindowsPowerShell\v1.0;%PATH%"
+set "REQUIRED_GO_VERSION=go1.26.4"
+set "REQUIRED_GO_MOD_VERSION=1.25.0"
+set "REQUIRED_GARBLE_VERSION=mvdan.cc/garble v0.17.0"
+set "TOOLCHAIN_LOCK=%BUILD_DIR%.tools\release-toolchain-lock.json"
+set "GARBLE_EXE=%BUILD_DIR%.tools\garble.exe"
+set "LOCAL_PYTHON_EXE="
+if defined LOCALAPPDATA set "LOCAL_PYTHON_EXE=%LOCALAPPDATA%\Python\bin\python.exe"
+set "BUILD_PROFILE=%BOT_BUILD_PROFILE%"
+if not defined BUILD_PROFILE set "BUILD_PROFILE=release"
+set "OUTPUT_BASENAME="
+set "STAGE_BASENAME="
+set "PREVIOUS_BASENAME="
+set "RUNTIME_ARCHIVE_BASENAME="
+set "BUILD_LOCK_BASENAME="
+if /I "%BUILD_PROFILE%"=="release" (
+    if defined BOT_HARDENED_BUILD if /I not "%BOT_HARDENED_BUILD%"=="1" (
+        echo [ERROR] Release is always hardened; BOT_HARDENED_BUILD cannot disable it.
+        exit /b 1
+    )
+    set "BOT_HARDENED_BUILD=1"
+    set "OUTPUT_BASENAME=bot-platform"
+    set "STAGE_BASENAME=.loginprobe-stage"
+    set "PREVIOUS_BASENAME=.loginprobe-previous"
+    set "RUNTIME_ARCHIVE_BASENAME=runtime-private"
+    set "BUILD_LOCK_BASENAME=.loginprobe-build.lock"
+)
+if /I "%BUILD_PROFILE%"=="diagnostic" (
+    if defined BOT_HARDENED_BUILD (
+        echo [ERROR] Diagnostic builds use BOT_BUILD_PROFILE=diagnostic only; clear BOT_HARDENED_BUILD.
+        exit /b 1
+    )
+    if /I not "%BOT_ALLOW_UNHARDENED_DIAGNOSTIC%"=="1" (
+        echo [ERROR] Unhardened diagnostics require BOT_ALLOW_UNHARDENED_DIAGNOSTIC=1.
+        exit /b 1
+    )
+    set "BOT_HARDENED_BUILD=0"
+    set "OUTPUT_BASENAME=bot-platform-diagnostic"
+    set "STAGE_BASENAME=.loginprobe-diagnostic-stage"
+    set "PREVIOUS_BASENAME=.loginprobe-diagnostic-previous"
+    set "RUNTIME_ARCHIVE_BASENAME=runtime-private-diagnostic"
+    set "BUILD_LOCK_BASENAME=.loginprobe-build.lock"
+)
+if not defined OUTPUT_BASENAME (
+    echo [ERROR] BOT_BUILD_PROFILE must be release or diagnostic.
+    exit /b 1
+)
+set "OUTPUT_DIR=%BUILD_DIR%%OUTPUT_BASENAME%"
+set "STAGE_DIR=%BUILD_DIR%%STAGE_BASENAME%"
 set "LOCAL_ENV=%OUTPUT_DIR%\loginprobe.env"
 set "ENV_TEMPLATE=%BUILD_DIR%loginprobe.env.example"
 set "LOCAL_SCHEDULE=%OUTPUT_DIR%\activity-schedule.json"
@@ -15,13 +90,31 @@ set "SUPERVISOR_TEMPLATE=%BUILD_DIR%loginprobe-supervisor.ps1"
 set "LAUNCHER_TEMPLATE=%BUILD_DIR%start-loginprobe.bat"
 set "ACCOUNT_INPUT=%BOT_PLATFORM%\data_account\data.txt"
 set "ASSET_VAULT=%SOURCE_ROOT%\..\private-assets"
-set "RUNTIME_ARCHIVE_DIR=%BUILD_DIR%runtime-private"
+set "RUNTIME_ARCHIVE_DIR=%BUILD_DIR%%RUNTIME_ARCHIVE_BASENAME%"
 set "MAPDATA_SOURCE=%ASSET_VAULT%\mapdata.db"
 set "LEGACY_PRIVATE_MAPDATA=%BUILD_DIR%private\mapdata.db"
 set "LEGACY_MAPDATA_SOURCE=%OUTPUT_DIR%\mapdata.db"
 set "SERVER_ROOT=%SOURCE_ROOT%\..\Sever"
 set "SERVER_PACKAGE=%STAGE_DIR%\Sever"
-set "PREVIOUS_OUTPUT=%BUILD_DIR%.loginprobe-previous"
+set "PREVIOUS_OUTPUT=%BUILD_DIR%%PREVIOUS_BASENAME%"
+set "BUILD_LOCK_DIR=%BUILD_DIR%%BUILD_LOCK_BASENAME%"
+set "GO_WORK_DIR=%BUILD_ROOT%\.loginprobe-go-work"
+set "GO_TEMP_DIR=%GO_WORK_DIR%\tmp"
+set "GO_CACHE_DIR=%GO_WORK_DIR%\cache"
+set "APPROVED_ISSUER_KEY_SOURCE=%BOT_PLATFORM%\bot-runtime\licenseguard\approved_issuer_key.go"
+set "TRUSTED_ISSUER_KEY_SOURCE=%BOT_PLATFORM%\bot-runtime\licenseguard\trusted_key_generated.go"
+set "RELEASE_MANIFEST_NAME=release-manifest.json"
+set "HARDENING_HELPER=%BUILD_DIR%release-package-hardening.ps1"
+set "ARCHIVE_MAX_ENTRIES=8"
+set "ARCHIVE_MAX_BYTES=1073741824"
+
+rem Parse the build-only helper before any generator or compiler can run.
+if not exist "%HARDENING_HELPER%" (
+    echo [ERROR] Release package hardening helper was not found: "%HARDENING_HELPER%"
+    exit /b 1
+)
+"%POWERSHELL_EXE%" -NoProfile -NonInteractive -Command "$tokens = $null; $errors = $null; [void][Management.Automation.Language.Parser]::ParseFile($env:HARDENING_HELPER, [ref]$tokens, [ref]$errors); if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error ('Release hardening helper syntax error at line ' + $_.Extent.StartLineNumber + ': ' + $_.Message) }; exit 1 }"
+if errorlevel 1 exit /b 1
 
 rem Thu muc GameServer chua setting item, dung de sinh bang dieu kien mac do.
 rem Dat BOT_GAMESERVER_DIR de tro sang cho khac.
@@ -58,7 +151,7 @@ if defined BOT_MAPDATA_SOURCE (
 )
 for %%I in ("%MAPDATA_SOURCE%") do set "MAPDATA_SOURCE=%%~fI"
 
-powershell -NoProfile -Command "$source = [IO.Path]::GetFullPath('%MAPDATA_SOURCE%'); $output = [IO.Path]::GetFullPath('%OUTPUT_DIR%').TrimEnd('\'); if ($source.Equals($output, [StringComparison]::OrdinalIgnoreCase) -or $source.StartsWith(($output + '\'), [StringComparison]::OrdinalIgnoreCase)) { Write-Error 'Mapdata source must be outside the client output directory.'; exit 1 }"
+"%POWERSHELL_EXE%" -NoProfile -Command "$source = [IO.Path]::GetFullPath('%MAPDATA_SOURCE%'); $output = [IO.Path]::GetFullPath('%OUTPUT_DIR%').TrimEnd('\'); if ($source.Equals($output, [StringComparison]::OrdinalIgnoreCase) -or $source.StartsWith(($output + '\'), [StringComparison]::OrdinalIgnoreCase)) { Write-Error 'Mapdata source must be outside the client output directory.'; exit 1 }"
 if errorlevel 1 exit /b 1
 
 if not exist "%MAPDATA_SOURCE%" (
@@ -67,7 +160,7 @@ if not exist "%MAPDATA_SOURCE%" (
     exit /b 1
 )
 
-powershell -NoProfile -Command "$source = [IO.Path]::GetFullPath('%MAPDATA_SOURCE%'); $vault = [IO.Path]::GetFullPath('%ASSET_VAULT%'); $backup = Join-Path $vault 'backup'; New-Item -ItemType Directory -Force -Path $backup | Out-Null; $candidates = @($source,'%LEGACY_PRIVATE_MAPDATA%','%LEGACY_MAPDATA_SOURCE%','%BOT_PLATFORM%\mapdata.db') | ForEach-Object { [IO.Path]::GetFullPath($_) } | Select-Object -Unique; foreach ($candidate in $candidates) { if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }; $candidateHash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant(); $copy = Join-Path $backup ('mapdata-' + $candidateHash + '.db'); if (-not (Test-Path -LiteralPath $copy)) { Copy-Item -LiteralPath $candidate -Destination $copy -ErrorAction Stop }; if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant() -ne $candidateHash) { Write-Error ('Mapdata backup checksum mismatch: ' + $candidate); exit 1 }; Write-Host ('[MAPDATA] Verified private backup: ' + $copy) }; $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant(); [IO.File]::WriteAllText((Join-Path $vault 'mapdata.sha256'), ($hash + '  mapdata.db' + [Environment]::NewLine), (New-Object Text.UTF8Encoding($false)))"
+"%POWERSHELL_EXE%" -NoProfile -Command "$source = [IO.Path]::GetFullPath('%MAPDATA_SOURCE%'); $vault = [IO.Path]::GetFullPath('%ASSET_VAULT%'); $backup = Join-Path $vault 'backup'; New-Item -ItemType Directory -Force -Path $backup | Out-Null; $candidates = @($source,'%LEGACY_PRIVATE_MAPDATA%','%LEGACY_MAPDATA_SOURCE%','%BOT_PLATFORM%\mapdata.db') | ForEach-Object { [IO.Path]::GetFullPath($_) } | Select-Object -Unique; foreach ($candidate in $candidates) { if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }; $candidateHash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant(); $copy = Join-Path $backup ('mapdata-' + $candidateHash + '.db'); if (-not (Test-Path -LiteralPath $copy)) { Copy-Item -LiteralPath $candidate -Destination $copy -ErrorAction Stop }; if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant() -ne $candidateHash) { Write-Error ('Mapdata backup checksum mismatch: ' + $candidate); exit 1 }; Write-Host ('[MAPDATA] Verified private backup: ' + $copy) }; $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant(); [IO.File]::WriteAllText((Join-Path $vault 'mapdata.sha256'), ($hash + '  mapdata.db' + [Environment]::NewLine), (New-Object Text.UTF8Encoding($false)))"
 if errorlevel 1 exit /b 1
 
 if not exist "%BOT_PLATFORM%\go.mod" (
@@ -94,25 +187,94 @@ if not exist "%LAUNCHER_TEMPLATE%" (
     echo [ERROR] Runtime launcher was not found: "%LAUNCHER_TEMPLATE%"
     exit /b 1
 )
-powershell -NoProfile -Command "$tokens = $null; $errors = $null; [void][Management.Automation.Language.Parser]::ParseFile('%SUPERVISOR_TEMPLATE%', [ref]$tokens, [ref]$errors); if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error ('Fleet supervisor syntax error at line ' + $_.Extent.StartLineNumber + ': ' + $_.Message) }; exit 1 }"
+"%POWERSHELL_EXE%" -NoProfile -Command "$tokens = $null; $errors = $null; [void][Management.Automation.Language.Parser]::ParseFile('%SUPERVISOR_TEMPLATE%', [ref]$tokens, [ref]$errors); if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error ('Fleet supervisor syntax error at line ' + $_.Extent.StartLineNumber + ': ' + $_.Message) }; exit 1 }"
 if errorlevel 1 exit /b 1
-where go >nul 2>&1
-if errorlevel 1 (
+if defined GOOS if /I not "%GOOS%"=="windows" (
+    echo [ERROR] GOOS must be unset or windows for this Windows release pipeline.
+    exit /b 1
+)
+if defined GOARCH if /I not "%GOARCH%"=="amd64" (
+    echo [ERROR] GOARCH must be unset or amd64; loginprobe is a 64-bit client tool.
+    exit /b 1
+)
+if defined GOAMD64 if /I not "%GOAMD64%"=="v1" (
+    echo [ERROR] GOAMD64 must be unset or v1 so the release keeps the documented CPU baseline.
+    exit /b 1
+)
+if defined GOTOOLCHAIN if /I not "%GOTOOLCHAIN%"=="local" (
+    echo [ERROR] GOTOOLCHAIN must be unset or local; release builds never auto-download another Go toolchain.
+    exit /b 1
+)
+if defined GOEXPERIMENT (
+    echo [ERROR] GOEXPERIMENT must be empty for a release build.
+    exit /b 1
+)
+if defined GOFLAGS (
+    echo [ERROR] GOFLAGS must be empty; inherited Go flags can change release tags, linker flags, or module resolution.
+    exit /b 1
+)
+if defined GOWORK if /I not "%GOWORK%"=="off" (
+    echo [ERROR] GOWORK must be unset or off; release builds cannot use an external Go workspace.
+    exit /b 1
+)
+if defined GOROOT (
+    echo [ERROR] GOROOT must be empty; an inherited Go root can replace compiler and standard-library inputs.
+    exit /b 1
+)
+if defined GOCACHEPROG (
+    echo [ERROR] GOCACHEPROG must be empty; external cache helpers are not allowed in release builds.
+    exit /b 1
+)
+set "GOENV=off"
+set "GOWORK=off"
+set "GOFLAGS="
+set "GOTOOLCHAIN=local"
+set "GOOS=windows"
+set "GOARCH=amd64"
+set "GOAMD64=v1"
+set "CGO_ENABLED=0"
+set "GOROOT="
+set "GOCACHEPROG="
+set "GO_EXE="
+for %%I in (go.exe) do set "GO_EXE=%%~$PATH:I"
+if not defined GO_EXE (
     echo [ERROR] Go was not found in PATH.
     exit /b 1
 )
-where python >nul 2>&1
-if errorlevel 1 (
-    where py >nul 2>&1
-    if errorlevel 1 (
-        echo [ERROR] Python was not found in PATH; account generator validation is required.
-        exit /b 1
-    )
-    set "PYTHON_CMD=py -3"
-) else (
-    set "PYTHON_CMD=python"
+for %%I in ("%GO_EXE%") do set "GO_EXE=%%~fI"
+for %%I in ("%GO_EXE%") do set "GO_BIN=%%~dpI"
+set "PATH=%SystemRoot%\System32\WindowsPowerShell\v1.0;%GO_BIN%;%PATH%"
+if not exist "%GO_TEMP_DIR%" mkdir "%GO_TEMP_DIR%"
+if errorlevel 1 exit /b 1
+if not exist "%GO_CACHE_DIR%" mkdir "%GO_CACHE_DIR%"
+if errorlevel 1 exit /b 1
+rem Keep compiler, Garble, and Go build-cache files off the system drive.
+set "TEMP=%GO_TEMP_DIR%"
+set "TMP=%GO_TEMP_DIR%"
+set "GOTMPDIR=%GO_TEMP_DIR%"
+set "GOCACHE=%GO_CACHE_DIR%"
+"%POWERSHELL_EXE%" -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $item = Get-Item -LiteralPath $env:GO_EXE; if (-not $item.PSIsContainer -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { $observed = ((@(& $env:GO_EXE env GOVERSION) -join '').Trim()); if ($LASTEXITCODE -ne 0 -or $observed -ne $env:REQUIRED_GO_VERSION) { Write-Error ('Expected Go ' + $env:REQUIRED_GO_VERSION + '; observed ' + $observed); exit 1 }; $module = Get-Content -Raw -LiteralPath (Join-Path $env:BOT_PLATFORM 'go.mod') -Encoding UTF8; if ($module -notmatch ('(?m)^go\s+' + [regex]::Escape($env:REQUIRED_GO_MOD_VERSION) + '\s*$')) { Write-Error ('go.mod must declare exactly go ' + $env:REQUIRED_GO_MOD_VERSION); exit 1 }; exit 0 }; Write-Error 'Resolved go.exe is not a regular non-reparse file.'; exit 1"
+if errorlevel 1 exit /b 1
+set "PYTHON_EXE="
+if defined LOCAL_PYTHON_EXE if exist "%LOCAL_PYTHON_EXE%" set "PYTHON_EXE=%LOCAL_PYTHON_EXE%"
+if not defined PYTHON_EXE for %%I in (python.exe) do set "PYTHON_EXE=%%~$PATH:I"
+if not defined PYTHON_EXE (
+    echo [ERROR] Python was not found at "%LOCAL_PYTHON_EXE%" or in PATH.
+    exit /b 1
 )
-
+for %%I in ("%PYTHON_EXE%") do set "PYTHON_EXE=%%~fI"
+if /I "%BUILD_PROFILE%"=="release" (
+    call :VERIFY_RELEASE_TOOLCHAIN
+    if errorlevel 1 exit /b 1
+)
+if /I "%BOT_HARDENED_BUILD%"=="1" if /I "%BOT_PACKAGE_KEEP_ENV%"=="1" (
+    echo [ERROR] Hardened releases never package the machine-specific ENV. Remove BOT_PACKAGE_KEEP_ENV=1.
+    exit /b 1
+)
+if /I "%BOT_HARDENED_BUILD%"=="1" (
+    "%POWERSHELL_EXE%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%HARDENING_HELPER%" -Action VerifyIssuer -TrustedIssuerSource "%TRUSTED_ISSUER_KEY_SOURCE%" -ApprovedIssuerSource "%APPROVED_ISSUER_KEY_SOURCE%"
+    if errorlevel 1 exit /b 1
+)
 if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%"
 if errorlevel 1 exit /b 1
 
@@ -129,43 +291,52 @@ if not exist "%LOCAL_SCHEDULE%" (
 
 rem Giữ nguyên giá trị và bí mật riêng của máy triển khai, đồng thời bổ sung
 rem cả khóa đang bật lẫn khóa tùy chọn được comment trong mẫu cấu hình mới.
-powershell -NoProfile -Command "$local = '%LOCAL_ENV%'; $template = '%ENV_TEMPLATE%'; $keys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase); foreach ($raw in Get-Content -LiteralPath $local -Encoding UTF8) { $line = $raw.Trim(); if (-not $line) { continue }; $candidate = $line; if ($candidate.StartsWith('#')) { $candidate = $candidate.Substring(1).Trim() }; if ($candidate -notmatch '^BOT_[A-Z0-9_]+\s*=') { continue }; [void]$keys.Add(($candidate -split '=', 2)[0].Trim()) }; $missing = New-Object 'System.Collections.Generic.List[string]'; $pending = New-Object 'System.Collections.Generic.List[string]'; foreach ($raw in Get-Content -LiteralPath $template -Encoding UTF8) { $line = $raw.Trim(); $candidate = $line; if ($candidate.StartsWith('#')) { $candidate = $candidate.Substring(1).Trim() }; if ($candidate -match '^BOT_[A-Z0-9_]+\s*=') { $key = ($candidate -split '=', 2)[0].Trim(); if ($keys.Add($key)) { foreach ($comment in $pending) { [void]$missing.Add($comment) }; [void]$missing.Add($raw) }; $pending.Clear(); continue }; if (-not $line -or $line.StartsWith('#')) { [void]$pending.Add($raw) } else { $pending.Clear() } }; if ($missing.Count -gt 0) { $utf8 = New-Object Text.UTF8Encoding($false); [IO.File]::AppendAllText($local, [Environment]::NewLine + '# --- Tự động bổ sung từ mẫu cấu hình hiện tại ---' + [Environment]::NewLine + ($missing -join [Environment]::NewLine) + [Environment]::NewLine, $utf8); Write-Host ('[NOTICE] Đã bổ sung các khóa ENV còn thiếu: ' + $missing.Count) }"
+"%POWERSHELL_EXE%" -NoProfile -Command "$local = '%LOCAL_ENV%'; $template = '%ENV_TEMPLATE%'; $keys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase); foreach ($raw in Get-Content -LiteralPath $local -Encoding UTF8) { $line = $raw.Trim(); if (-not $line) { continue }; $candidate = $line; if ($candidate.StartsWith('#')) { $candidate = $candidate.Substring(1).Trim() }; if ($candidate -notmatch '^BOT_[A-Z0-9_]+\s*=') { continue }; [void]$keys.Add(($candidate -split '=', 2)[0].Trim()) }; $missing = New-Object 'System.Collections.Generic.List[string]'; $pending = New-Object 'System.Collections.Generic.List[string]'; foreach ($raw in Get-Content -LiteralPath $template -Encoding UTF8) { $line = $raw.Trim(); $candidate = $line; if ($candidate.StartsWith('#')) { $candidate = $candidate.Substring(1).Trim() }; if ($candidate -match '^BOT_[A-Z0-9_]+\s*=') { $key = ($candidate -split '=', 2)[0].Trim(); if ($keys.Add($key)) { foreach ($comment in $pending) { [void]$missing.Add($comment) }; [void]$missing.Add($raw) }; $pending.Clear(); continue }; if (-not $line -or $line.StartsWith('#')) { [void]$pending.Add($raw) } else { $pending.Clear() } }; if ($missing.Count -gt 0) { $utf8 = New-Object Text.UTF8Encoding($false); [IO.File]::AppendAllText($local, [Environment]::NewLine + '# --- Tự động bổ sung từ mẫu cấu hình hiện tại ---' + [Environment]::NewLine + ($missing -join [Environment]::NewLine) + [Environment]::NewLine, $utf8); Write-Host ('[NOTICE] Đã bổ sung các khóa ENV còn thiếu: ' + $missing.Count) }"
 if errorlevel 1 exit /b 1
 
-powershell -NoProfile -Command "$root = [IO.Path]::GetFullPath('%SERVER_ROOT%'); $files = @('Gameserver\setting\lifeskill\recipe.txt','Gameserver\setting\lifeskill\skills_compose.txt','Gameserver\setting\shop\buysell.txt','Gameserver\setting\shop\goods.txt','Gameserver\setting\item\001\other\stuffitem.txt','Gameserver\script\preload\preload_gs.lua','Gameserver\script\botai\bot_item_grant.lua','Gameserver\script\botai\bot_operations.lua','Gameserver\script\event\minievent\newplayergift.lua','Gameserver\script\mission\battle\define.lua','Gameserver\script\mission\battle\battle.lua','Gameserver\script\mission\battle\npc\mubingxiaowei.lua','Gameserver\script\item\function\repairequip.lua','Gameserver\script\iDoctor\BuaCuongHoa\RutCuongHoa.lua','Gameserver\script\item\class\admincard.lua','Gameserver\script\kin\kindef.lua','Gameserver\script\kin\kinnpc.lua','Gameserver\script\kin\kinlogic_gs.lua','Gamecenter\script\kin\kindef.lua','Gamecenter\script\kin\kinlogic_gc.lua','Gamecenter\script\tong\tongdef.lua'); $missing = @($files | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root $_) -PathType Leaf) }); if ($missing) { Write-Error ('Missing server runtime file(s): ' + ($missing -join ', ')); exit 1 }"
+"%POWERSHELL_EXE%" -NoProfile -Command "$root = [IO.Path]::GetFullPath('%SERVER_ROOT%'); $files = @('Gameserver\setting\lifeskill\recipe.txt','Gameserver\setting\lifeskill\skills_compose.txt','Gameserver\setting\shop\buysell.txt','Gameserver\setting\shop\goods.txt','Gameserver\setting\item\001\other\stuffitem.txt','Gameserver\script\preload\preload_gs.lua','Gameserver\script\botai\bot_item_grant.lua','Gameserver\script\botai\bot_operations.lua','Gameserver\script\botai\bot_activity_ledger.lua','Gameserver\script\botai\bot_activity_buyback.lua','Gameserver\script\botai\bot_youlong.lua','Gameserver\script\event\minievent\newplayergift.lua','Gameserver\script\mission\battle\define.lua','Gameserver\script\mission\battle\battle.lua','Gameserver\script\mission\battle\npc\mubingxiaowei.lua','Gameserver\script\item\function\repairequip.lua','Gameserver\script\iDoctor\BuaCuongHoa\RutCuongHoa.lua','Gameserver\script\item\class\admincard.lua','Gameserver\script\kin\kindef.lua','Gameserver\script\kin\kinnpc.lua','Gameserver\script\kin\kinlogic_gs.lua','Gamecenter\script\kin\kindef.lua','Gamecenter\script\kin\kinlogic_gc.lua','Gamecenter\script\tong\tongdef.lua'); $missing = @($files | Where-Object { -not (Test-Path -LiteralPath (Join-Path $root $_) -PathType Leaf) }); if ($missing) { Write-Error ('Missing server runtime file(s): ' + ($missing -join ', ')); exit 1 }"
 if errorlevel 1 exit /b 1
 
-powershell -NoProfile -Command "$allowed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase); foreach ($raw in Get-Content -LiteralPath '%ENV_TEMPLATE%' -Encoding UTF8) { $line = $raw.Trim(); if ($line.StartsWith('#')) { $line = $line.Substring(1).Trim() }; if ($line -match '^BOT_[A-Z0-9_]+\s*=') { [void]$allowed.Add(($line -split '=', 2)[0].Trim()) } }; $unsupported = @(); $lineNumber = 0; foreach ($raw in Get-Content -LiteralPath '%LOCAL_ENV%' -Encoding UTF8) { $lineNumber++; $line = $raw.Trim(); if (-not $line -or $line.StartsWith('#')) { continue }; $key = ($line -split '=', 2)[0].Trim(); if (-not $allowed.Contains($key)) { $unsupported += $lineNumber } }; if ($unsupported.Count -gt 0) { Write-Error ('ENV contains unsupported entries at line(s): ' + ($unsupported -join ', ') + '. Values are suppressed.'); exit 1 }"
+"%POWERSHELL_EXE%" -NoProfile -Command "$allowed = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase); foreach ($raw in Get-Content -LiteralPath '%ENV_TEMPLATE%' -Encoding UTF8) { $line = $raw.Trim(); if ($line.StartsWith('#')) { $line = $line.Substring(1).Trim() }; if ($line -match '^BOT_[A-Z0-9_]+\s*=') { [void]$allowed.Add(($line -split '=', 2)[0].Trim()) } }; $unsupported = @(); $lineNumber = 0; foreach ($raw in Get-Content -LiteralPath '%LOCAL_ENV%' -Encoding UTF8) { $lineNumber++; $line = $raw.Trim(); if (-not $line -or $line.StartsWith('#')) { continue }; $key = ($line -split '=', 2)[0].Trim(); if (-not $allowed.Contains($key)) { $unsupported += $lineNumber } }; if ($unsupported.Count -gt 0) { Write-Error ('ENV contains unsupported entries at line(s): ' + ($unsupported -join ', ') + '. Values are suppressed.'); exit 1 }"
 if errorlevel 1 exit /b 1
 
-powershell -NoProfile -Command "$stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $build = [IO.Path]::GetFullPath('%BUILD_DIR%'); if (-not $stage.StartsWith($build, [StringComparison]::OrdinalIgnoreCase)) { Write-Error 'Unsafe staging path.'; exit 1 }; if (Test-Path -LiteralPath $stage) { Write-Error ('Another build is running, or a previous build left the lock directory: ' + $stage); exit 1 }"
+"%POWERSHELL_EXE%" -NoProfile -Command "$stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $lock = [IO.Path]::GetFullPath('%BUILD_LOCK_DIR%'); $build = [IO.Path]::GetFullPath('%BUILD_DIR%').TrimEnd('\'); foreach ($path in @($stage,$lock)) { if (-not [IO.Path]::GetDirectoryName($path).TrimEnd('\').Equals($build, [StringComparison]::OrdinalIgnoreCase)) { Write-Error ('Unsafe build lock/staging path: ' + $path); exit 1 }; if (Test-Path -LiteralPath $path) { Write-Error ('Another build is running, or an interrupted build left a lock path: ' + $path); exit 1 } }"
+if errorlevel 1 exit /b 1
+mkdir "%BUILD_LOCK_DIR%"
 if errorlevel 1 exit /b 1
 mkdir "%STAGE_DIR%"
-if errorlevel 1 exit /b 1
+if errorlevel 1 goto :FAILED_AFTER_POP
+rem The shared build lock serializes both profiles, so cleanup cannot race
+rem another build. Archive pruning is likewise serialized behind this lock.
+call :PRUNE_RUNTIME_ARCHIVE
+if errorlevel 1 goto :FAILED_AFTER_POP
+rem A fresh secret generated later remains through final published-map verify.
+call :CLEAN_BUILD_SECRET
+if errorlevel 1 goto :FAILED_AFTER_POP
 
-pushd "%BOT_PLATFORM%" || exit /b 1
+pushd "%BOT_PLATFORM%" || goto :FAILED_AFTER_POP
 
 echo [DATA] Validating the canonical 960-account generator and server constraints...
-%PYTHON_CMD% data_account/generate_accounts.py
+"%PYTHON_EXE%" -I -S data_account/generate_accounts.py
 if errorlevel 1 goto :FAILED
 
 echo [DATA] Validating the account parser without reading or replacing build secrets...
-go run ./tools/accountpack -check-only -input data_account/data.txt
+"%GO_EXE%" run ./tools/accountpack -check-only -input data_account/data.txt
 if errorlevel 1 goto :FAILED
 
 echo [SCHEDULE] Validating deployment-specific activity calendar...
-go run ./tools/schedulecheck -file "%LOCAL_SCHEDULE%"
+"%GO_EXE%" run ./tools/schedulecheck -file "%LOCAL_SCHEDULE%"
 if errorlevel 1 goto :FAILED
 
 echo [protocolgen] sinh lai bang kich thuoc protocol tu old_src
 rem Cong cu chay luc build: doc header trong old_src va xuat ra file .go.
 rem Khong file header nao duoc dong goi vao binary hay dua len server.
-go run ./tools/protocolgen -old-src ../old_src -out bot-runtime/gsprotocol/sizes_generated.go
+"%GO_EXE%" run ./tools/protocolgen -old-src ../old_src -out bot-runtime/gsprotocol/sizes_generated.go
 if errorlevel 1 goto :FAILED
 
 if exist "..\docs\phase6\data" (
     echo [fightplangen] validate and freeze canonical Phase 6 combat data
-    go run ./tools/fightplangen -data ../docs/phase6/data -out bot-runtime/gsfightplan/data_generated.go
+    "%GO_EXE%" run ./tools/fightplangen -data ../docs/phase6/data -out bot-runtime/gsfightplan/data_generated.go
     if errorlevel 1 goto :FAILED
 ) else (
     echo [NOTICE] Phase 6 source data was not found; using the committed generated combat table.
@@ -176,35 +347,44 @@ rem Chi sinh lai khi may build co san thu muc setting; may khong co thi dung
 rem bang da commit truoc do.
 if exist "%GAMESERVER_SETTING%\setting\item\001\equip" (
     echo [equipgen] sinh lai bang dieu kien mac trang bi tu setting GameServer
-    go run ./tools/equipgen -gs "%GAMESERVER_SETTING%" -output bot-runtime/gsequip/table_generated.go
+    "%GO_EXE%" run ./tools/equipgen -gs "%GAMESERVER_SETTING%" -output bot-runtime/gsequip/table_generated.go
     if errorlevel 1 goto :FAILED
 ) else (
     echo [NOTICE] Khong thay setting GameServer tai "%GAMESERVER_SETTING%"; dung bang trang bi da commit.
 )
 
 echo [MAPDATA] Validating the private terrain database...
-powershell -NoProfile -Command "$path = [IO.Path]::GetFullPath('%MAPDATA_SOURCE%'); $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); try { $header = New-Object byte[] 16; if ($stream.Read($header, 0, $header.Length) -lt 16 -or [Text.Encoding]::ASCII.GetString($header, 0, 15) -ne 'SQLite format 3') { Write-Error ('Invalid mapdata SQLite file: ' + $path); exit 1 } } finally { $stream.Dispose() }; foreach ($suffix in @('-wal','-shm')) { if (Test-Path -LiteralPath ($path + $suffix)) { Write-Error ('Refusing to pack mapdata while SQLite sidecar exists: ' + $path + $suffix); exit 1 } }"
+"%POWERSHELL_EXE%" -NoProfile -Command "$path = [IO.Path]::GetFullPath('%MAPDATA_SOURCE%'); $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); try { $header = New-Object byte[] 16; if ($stream.Read($header, 0, $header.Length) -lt 16 -or [Text.Encoding]::ASCII.GetString($header, 0, 15) -ne 'SQLite format 3') { Write-Error ('Invalid mapdata SQLite file: ' + $path); exit 1 } } finally { $stream.Dispose() }; foreach ($suffix in @('-wal','-shm')) { if (Test-Path -LiteralPath ($path + $suffix)) { Write-Error ('Refusing to pack mapdata while SQLite sidecar exists: ' + $path + $suffix); exit 1 } }"
 if errorlevel 1 goto :FAILED
 
 echo [KEY] Atomically generating the per-build protected-asset secret...
-go run ./tools/mapkeygen -output bot-runtime/buildsecret/secret_generated.go
+"%GO_EXE%" run ./tools/mapkeygen -output bot-runtime/buildsecret/secret_generated.go
 if errorlevel 1 goto :FAILED
 
 echo [PACK] Encrypting and embedding the validated portable account catalog...
-go run ./tools/accountpack -input data_account/data.txt -output bot-runtime/accountvault/embedded_data_generated.go
+"%GO_EXE%" run ./tools/accountpack -input data_account/data.txt -output bot-runtime/accountvault/embedded_data_generated.go
 if errorlevel 1 goto :FAILED
 
-set "CGO_ENABLED=0"
 rem The runtime license guard fails closed when the trusted issuer key is absent.
 rem Keep builds independent from deployment-time key and license provisioning.
-echo [BUILD] Stripped static Windows executable...
-go build -trimpath -buildvcs=false -ldflags "-s -w -buildid=" -o "%STAGE_DIR%\loginprobe.exe" ./tools/loginprobe
+if /I "%BOT_HARDENED_BUILD%"=="1" goto :BUILD_HARDENED_LOGINPROBE
+echo [BUILD] Explicit unhardened diagnostic executable; production output is not touched.
+"%GO_EXE%" build -trimpath -buildvcs=false -ldflags "-s -w -buildid=" -o "%STAGE_DIR%\loginprobe.exe" ./tools/loginprobe
+goto :BUILD_LOGINPROBE_DONE
+
+:BUILD_HARDENED_LOGINPROBE
+call :VERIFY_RELEASE_TOOLCHAIN
+if errorlevel 1 goto :FAILED
+echo [BUILD] Hardened Windows executable with identifier and literal obfuscation...
+"%GARBLE_EXE%" -literals -seed=random build -tags release -trimpath -buildvcs=false -ldflags "-s -w -buildid=" -o "%STAGE_DIR%\loginprobe.exe" ./tools/loginprobe
+
+:BUILD_LOGINPROBE_DONE
 if errorlevel 1 goto :FAILED
 
 echo [MAPDATA] Compressing and protecting mapdata inside loginprobe.exe...
-go run ./tools/mapdatapack -db "%MAPDATA_SOURCE%" -exe "%STAGE_DIR%\loginprobe.exe"
+"%GO_EXE%" run ./tools/mapdatapack -db "%MAPDATA_SOURCE%" -exe "%STAGE_DIR%\loginprobe.exe"
 if errorlevel 1 goto :FAILED
-go run ./tools/mapdatapack -verify -exe "%STAGE_DIR%\loginprobe.exe"
+"%GO_EXE%" run ./tools/mapdatapack -verify -exe "%STAGE_DIR%\loginprobe.exe"
 if errorlevel 1 goto :FAILED
 
 if /I "%BOT_PACKAGE_KEEP_ENV%"=="1" (
@@ -216,6 +396,8 @@ if /I "%BOT_PACKAGE_KEEP_ENV%"=="1" (
     if errorlevel 1 goto :FAILED
     echo [NOTICE] Packaging a sanitized ENV template; configure DB and local paths on the client.
 )
+"%POWERSHELL_EXE%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%HARDENING_HELPER%" -Action AssertSanitizedEnv -EnvironmentPath "%STAGE_DIR%\loginprobe.env"
+if errorlevel 1 goto :FAILED
 copy /Y "%LOCAL_SCHEDULE%" "%STAGE_DIR%\activity-schedule.json" >nul
 if errorlevel 1 goto :FAILED
 copy /Y "%SUPERVISOR_TEMPLATE%" "%STAGE_DIR%\loginprobe-supervisor.ps1" >nul
@@ -223,48 +405,62 @@ if errorlevel 1 goto :FAILED
 copy /Y "%LAUNCHER_TEMPLATE%" "%STAGE_DIR%\start-loginprobe.bat" >nul
 if errorlevel 1 goto :FAILED
 
-powershell -NoProfile -Command "$stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $package = [IO.Path]::GetFullPath('%SERVER_PACKAGE%'); if (-not $package.StartsWith(($stage.TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase)) { Write-Error 'Unsafe staged server package path.'; exit 1 }; $source = [IO.Path]::GetFullPath('%SERVER_ROOT%'); $files = @('Gameserver\setting\lifeskill\recipe.txt','Gameserver\setting\lifeskill\skills_compose.txt','Gameserver\setting\shop\buysell.txt','Gameserver\setting\shop\goods.txt','Gameserver\setting\item\001\other\stuffitem.txt','Gameserver\script\preload\preload_gs.lua','Gameserver\script\botai\bot_item_grant.lua','Gameserver\script\botai\bot_operations.lua','Gameserver\script\event\minievent\newplayergift.lua','Gameserver\script\mission\battle\define.lua','Gameserver\script\mission\battle\battle.lua','Gameserver\script\mission\battle\npc\mubingxiaowei.lua','Gameserver\script\item\function\repairequip.lua','Gameserver\script\iDoctor\BuaCuongHoa\RutCuongHoa.lua','Gameserver\script\item\class\admincard.lua','Gameserver\script\kin\kindef.lua','Gameserver\script\kin\kinnpc.lua','Gameserver\script\kin\kinlogic_gs.lua','Gamecenter\script\kin\kindef.lua','Gamecenter\script\kin\kinlogic_gc.lua','Gamecenter\script\tong\tongdef.lua'); foreach ($relative in $files) { $from = Join-Path $source $relative; $targetRelative = $relative -replace '^Gameserver\\setting\\lifeskill\\','Gameserver\bot-data\lifeskill\'; $targetRelative = $targetRelative -replace '^Gameserver\\setting\\shop\\','Gameserver\bot-data\shop\'; $targetRelative = $targetRelative -replace '^Gameserver\\setting\\item\\001\\other\\stuffitem\.txt$','Gameserver\bot-data\item\stuffitem.txt'; $to = Join-Path $package $targetRelative; New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($to)) | Out-Null; Copy-Item -LiteralPath $from -Destination $to -Force -ErrorAction Stop; if ((Get-FileHash -LiteralPath $from -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $to -Algorithm SHA256).Hash) { Write-Error ('Staged server file checksum mismatch: ' + $relative); exit 1 } }"
+"%POWERSHELL_EXE%" -NoProfile -Command "$stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $package = [IO.Path]::GetFullPath('%SERVER_PACKAGE%'); if (-not $package.StartsWith(($stage.TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase)) { Write-Error 'Unsafe staged server package path.'; exit 1 }; $source = [IO.Path]::GetFullPath('%SERVER_ROOT%'); $files = @('Gameserver\setting\lifeskill\recipe.txt','Gameserver\setting\lifeskill\skills_compose.txt','Gameserver\setting\shop\buysell.txt','Gameserver\setting\shop\goods.txt','Gameserver\setting\item\001\other\stuffitem.txt','Gameserver\script\preload\preload_gs.lua','Gameserver\script\botai\bot_item_grant.lua','Gameserver\script\botai\bot_operations.lua','Gameserver\script\botai\bot_activity_ledger.lua','Gameserver\script\botai\bot_activity_buyback.lua','Gameserver\script\botai\bot_youlong.lua','Gameserver\script\event\minievent\newplayergift.lua','Gameserver\script\mission\battle\define.lua','Gameserver\script\mission\battle\battle.lua','Gameserver\script\mission\battle\npc\mubingxiaowei.lua','Gameserver\script\item\function\repairequip.lua','Gameserver\script\iDoctor\BuaCuongHoa\RutCuongHoa.lua','Gameserver\script\item\class\admincard.lua','Gameserver\script\kin\kindef.lua','Gameserver\script\kin\kinnpc.lua','Gameserver\script\kin\kinlogic_gs.lua','Gamecenter\script\kin\kindef.lua','Gamecenter\script\kin\kinlogic_gc.lua','Gamecenter\script\tong\tongdef.lua'); foreach ($relative in $files) { $from = Join-Path $source $relative; $targetRelative = $relative -replace '^Gameserver\\setting\\lifeskill\\','Gameserver\bot-data\lifeskill\'; $targetRelative = $targetRelative -replace '^Gameserver\\setting\\shop\\','Gameserver\bot-data\shop\'; $targetRelative = $targetRelative -replace '^Gameserver\\setting\\item\\001\\other\\stuffitem\.txt$','Gameserver\bot-data\item\stuffitem.txt'; $to = Join-Path $package $targetRelative; New-Item -ItemType Directory -Force -Path ([IO.Path]::GetDirectoryName($to)) | Out-Null; Copy-Item -LiteralPath $from -Destination $to -Force -ErrorAction Stop; if ((Get-FileHash -LiteralPath $from -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $to -Algorithm SHA256).Hash) { Write-Error ('Staged server file checksum mismatch: ' + $relative); exit 1 } }"
 if errorlevel 1 goto :FAILED
 
-powershell -NoProfile -Command "$stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $files = @(Get-ChildItem -LiteralPath $stage -Force -File); $names = @($files.Name | Sort-Object); $expected = @('activity-schedule.json','loginprobe-supervisor.ps1','loginprobe.env','loginprobe.exe','start-loginprobe.bat') | Sort-Object; if (Compare-Object $names $expected) { Write-Error ('Unexpected build artifact(s): ' + ($names -join ', ') + '.'); exit 1 }; $forbiddenExtensions = @('.pdb','.lib','.dll','.txt','.go','.db'); $forbidden = $files | Where-Object { $forbiddenExtensions -contains $_.Extension.ToLowerInvariant() }; if ($forbidden) { $forbidden | ForEach-Object { Write-Error ('Forbidden artifact: ' + $_.FullName) }; exit 1 }; $directories = @(Get-ChildItem -LiteralPath $stage -Force -Directory); if ($directories.Count -ne 1 -or $directories[0].Name -ne 'Sever') { Write-Error ('Unexpected staged directories: ' + ($directories.Name -join ', ')); exit 1 }; $expectedScripts = @('Sever\Gameserver\bot-data\lifeskill\recipe.txt','Sever\Gameserver\bot-data\lifeskill\skills_compose.txt','Sever\Gameserver\bot-data\shop\buysell.txt','Sever\Gameserver\bot-data\shop\goods.txt','Sever\Gameserver\bot-data\item\stuffitem.txt','Sever\Gameserver\script\preload\preload_gs.lua','Sever\Gameserver\script\botai\bot_item_grant.lua','Sever\Gameserver\script\botai\bot_operations.lua','Sever\Gameserver\script\event\minievent\newplayergift.lua','Sever\Gameserver\script\mission\battle\define.lua','Sever\Gameserver\script\mission\battle\battle.lua','Sever\Gameserver\script\mission\battle\npc\mubingxiaowei.lua','Sever\Gameserver\script\item\function\repairequip.lua','Sever\Gameserver\script\iDoctor\BuaCuongHoa\RutCuongHoa.lua','Sever\Gameserver\script\item\class\admincard.lua','Sever\Gameserver\script\kin\kindef.lua','Sever\Gameserver\script\kin\kinnpc.lua','Sever\Gameserver\script\kin\kinlogic_gs.lua','Sever\Gamecenter\script\kin\kindef.lua','Sever\Gamecenter\script\kin\kinlogic_gc.lua','Sever\Gamecenter\script\tong\tongdef.lua') | Sort-Object; $actualScripts = @(Get-ChildItem -LiteralPath (Join-Path $stage 'Sever') -Recurse -Force -File | ForEach-Object { $_.FullName.Substring($stage.Length + 1) } | Sort-Object); if (Compare-Object $actualScripts $expectedScripts) { Write-Error ('Staged server package does not match the manifest. Actual: ' + ($actualScripts -join ', ') + '.'); exit 1 }; $reparse = @(Get-ChildItem -LiteralPath $stage -Recurse -Force | Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }); if ($reparse) { $reparse | ForEach-Object { Write-Error ('Deployment package must not contain reparse points: ' + $_.FullName) }; exit 1 }"
+"%POWERSHELL_EXE%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%HARDENING_HELPER%" -Action WriteManifest -StageDirectory "%STAGE_DIR%" -ManifestName "%RELEASE_MANIFEST_NAME%" -BuildProfile "%BUILD_PROFILE%" -TrustedIssuerSource "%TRUSTED_ISSUER_KEY_SOURCE%" -ApprovedIssuerSource "%APPROVED_ISSUER_KEY_SOURCE%" -ToolchainLock "%TOOLCHAIN_LOCK%" -GoExecutable "%GO_EXE%" -GarbleExecutable "%GARBLE_EXE%" -PythonExecutable "%PYTHON_EXE%" -GoVersion "%REQUIRED_GO_VERSION%" -GarbleVersion "%REQUIRED_GARBLE_VERSION%"
 if errorlevel 1 goto :FAILED
 
-set "BUILD_ID="
-for /f "usebackq delims=" %%I in (`go tool buildid "%STAGE_DIR%\loginprobe.exe"`) do set "BUILD_ID=%%I"
-if defined BUILD_ID (
-    echo [ERROR] Executable still has a Go build ID.
-    goto :FAILED
-)
+"%POWERSHELL_EXE%" -NoProfile -Command "$stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $files = @(Get-ChildItem -LiteralPath $stage -Force -File); $names = @($files.Name | Sort-Object); $expected = @('activity-schedule.json','loginprobe-supervisor.ps1','loginprobe.env','loginprobe.exe','release-manifest.json','start-loginprobe.bat') | Sort-Object; if (Compare-Object $names $expected) { Write-Error ('Unexpected build artifact(s): ' + ($names -join ', ') + '.'); exit 1 }; $forbiddenExtensions = @('.pdb','.lib','.dll','.txt','.go','.db'); $forbidden = $files | Where-Object { $forbiddenExtensions -contains $_.Extension.ToLowerInvariant() }; if ($forbidden) { $forbidden | ForEach-Object { Write-Error ('Forbidden artifact: ' + $_.FullName) }; exit 1 }; $directories = @(Get-ChildItem -LiteralPath $stage -Force -Directory); if ($directories.Count -ne 1 -or $directories[0].Name -ne 'Sever') { Write-Error ('Unexpected staged directories: ' + ($directories.Name -join ', ')); exit 1 }; $expectedScripts = @('Sever\Gameserver\bot-data\lifeskill\recipe.txt','Sever\Gameserver\bot-data\lifeskill\skills_compose.txt','Sever\Gameserver\bot-data\shop\buysell.txt','Sever\Gameserver\bot-data\shop\goods.txt','Sever\Gameserver\bot-data\item\stuffitem.txt','Sever\Gameserver\script\preload\preload_gs.lua','Sever\Gameserver\script\botai\bot_item_grant.lua','Sever\Gameserver\script\botai\bot_operations.lua','Sever\Gameserver\script\botai\bot_activity_ledger.lua','Sever\Gameserver\script\botai\bot_activity_buyback.lua','Sever\Gameserver\script\botai\bot_youlong.lua','Sever\Gameserver\script\event\minievent\newplayergift.lua','Sever\Gameserver\script\mission\battle\define.lua','Sever\Gameserver\script\mission\battle\battle.lua','Sever\Gameserver\script\mission\battle\npc\mubingxiaowei.lua','Sever\Gameserver\script\item\function\repairequip.lua','Sever\Gameserver\script\iDoctor\BuaCuongHoa\RutCuongHoa.lua','Sever\Gameserver\script\item\class\admincard.lua','Sever\Gameserver\script\kin\kindef.lua','Sever\Gameserver\script\kin\kinnpc.lua','Sever\Gameserver\script\kin\kinlogic_gs.lua','Sever\Gamecenter\script\kin\kindef.lua','Sever\Gamecenter\script\kin\kinlogic_gc.lua','Sever\Gamecenter\script\tong\tongdef.lua') | Sort-Object; $actualScripts = @(Get-ChildItem -LiteralPath (Join-Path $stage 'Sever') -Recurse -Force -File | ForEach-Object { $_.FullName.Substring($stage.Length + 1) } | Sort-Object); if (Compare-Object $actualScripts $expectedScripts) { Write-Error ('Staged server package does not match the manifest. Actual: ' + ($actualScripts -join ', ') + '.'); exit 1 }; $reparse = @(Get-ChildItem -LiteralPath $stage -Recurse -Force | Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }); if ($reparse) { $reparse | ForEach-Object { Write-Error ('Deployment package must not contain reparse points: ' + $_.FullName) }; exit 1 }"
+if errorlevel 1 goto :FAILED
 
-powershell -NoProfile -Command "$latin1 = [Text.Encoding]::GetEncoding(28591); $binary = $latin1.GetString([IO.File]::ReadAllBytes('%STAGE_DIR%\loginprobe.exe')); $hits = 0; Get-Content -LiteralPath '%ACCOUNT_INPUT%' -Encoding UTF8 | ForEach-Object { $line = $_.Trim(); if (-not $line.StartsWith('|')) { return }; $fields = @($line.Trim('|').Split('|') | ForEach-Object { $_.Trim() }); if ($fields.Count -lt 12 -or $fields[9] -eq 'Username') { return }; foreach ($index in 9..10) { $value = $fields[$index]; if ($value) { $needle = $latin1.GetString([Text.Encoding]::UTF8.GetBytes($value)); if ($binary.Contains($needle)) { $hits++ } } } }; if ($hits -gt 0) { Write-Error ('Plaintext account credentials detected in EXE (' + $hits + ' hit(s)); values are suppressed.'); exit 1 }"
+"%POWERSHELL_EXE%" -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $executable = Join-Path $env:STAGE_DIR 'loginprobe.exe'; $output = @(& $env:GO_EXE tool buildid $executable); if ($LASTEXITCODE -ne 0) { Write-Error 'Could not inspect the Go build ID.'; exit 1 }; if (-not [string]::IsNullOrWhiteSpace(($output -join '').Trim())) { Write-Error 'Executable still has a Go build ID.'; exit 1 }"
+if errorlevel 1 goto :FAILED
+
+"%POWERSHELL_EXE%" -NoProfile -Command "$latin1 = [Text.Encoding]::GetEncoding(28591); $binary = $latin1.GetString([IO.File]::ReadAllBytes('%STAGE_DIR%\loginprobe.exe')); $hits = 0; Get-Content -LiteralPath '%ACCOUNT_INPUT%' -Encoding UTF8 | ForEach-Object { $line = $_.Trim(); if (-not $line.StartsWith('|')) { return }; $fields = @($line.Trim('|').Split('|') | ForEach-Object { $_.Trim() }); if ($fields.Count -lt 12 -or $fields[9] -eq 'Username') { return }; foreach ($index in 9..10) { $value = $fields[$index]; if ($value) { $needle = $latin1.GetString([Text.Encoding]::UTF8.GetBytes($value)); if ($binary.Contains($needle)) { $hits++ } } } }; if ($hits -gt 0) { Write-Error ('Plaintext account credentials detected in EXE (' + $hits + ' hit(s)); values are suppressed.'); exit 1 }"
 if errorlevel 1 goto :FAILED
 
 popd
 goto :PUBLISH_ATOMIC
 
 :PUBLISH_ATOMIC
-powershell -NoProfile -Command "$build = [IO.Path]::GetFullPath('%BUILD_DIR%'); $stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $output = [IO.Path]::GetFullPath('%OUTPUT_DIR%'); $previous = [IO.Path]::GetFullPath('%PREVIOUS_OUTPUT%'); $archiveRoot = [IO.Path]::GetFullPath('%RUNTIME_ARCHIVE_DIR%'); foreach ($path in @($stage,$output,$previous)) { if (-not $path.StartsWith($build, [StringComparison]::OrdinalIgnoreCase)) { Write-Error ('Unsafe publish path: ' + $path); exit 1 } }; if (-not (Test-Path -LiteralPath $stage -PathType Container)) { Write-Error 'Staged package is missing.'; exit 1 }; if (Test-Path -LiteralPath $previous) { New-Item -ItemType Directory -Force -Path $archiveRoot | Out-Null; $stale = Join-Path $archiveRoot ('stale-package-' + [DateTime]::Now.ToString('yyyyMMdd-HHmmss-fffffff')); Move-Item -LiteralPath $previous -Destination $stale -ErrorAction Stop; Write-Warning ('Archived a previous interrupted deployment: ' + $stale) }; $hadOutput = Test-Path -LiteralPath $output; try { if ($hadOutput) { Move-Item -LiteralPath $output -Destination $previous -ErrorAction Stop }; try { Move-Item -LiteralPath $stage -Destination $output -ErrorAction Stop } catch { if ($hadOutput -and (Test-Path -LiteralPath $previous) -and -not (Test-Path -LiteralPath $output)) { Move-Item -LiteralPath $previous -Destination $output -ErrorAction Stop }; throw } } catch { Write-Error ('Atomic package publish failed: ' + $_.Exception.Message); exit 1 }"
+"%POWERSHELL_EXE%" -NoProfile -Command "$build = [IO.Path]::GetFullPath('%BUILD_DIR%'); $stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $output = [IO.Path]::GetFullPath('%OUTPUT_DIR%'); $previous = [IO.Path]::GetFullPath('%PREVIOUS_OUTPUT%'); $archiveRoot = [IO.Path]::GetFullPath('%RUNTIME_ARCHIVE_DIR%'); foreach ($path in @($stage,$output,$previous)) { if (-not $path.StartsWith($build, [StringComparison]::OrdinalIgnoreCase)) { Write-Error ('Unsafe publish path: ' + $path); exit 1 } }; if (-not (Test-Path -LiteralPath $stage -PathType Container)) { Write-Error 'Staged package is missing.'; exit 1 }; if (Test-Path -LiteralPath $previous) { New-Item -ItemType Directory -Force -Path $archiveRoot | Out-Null; $stale = Join-Path $archiveRoot ('stale-package-' + [DateTime]::Now.ToString('yyyyMMdd-HHmmss-fffffff')); Move-Item -LiteralPath $previous -Destination $stale -ErrorAction Stop; Write-Warning ('Archived a previous interrupted deployment: ' + $stale) }; $hadOutput = Test-Path -LiteralPath $output; try { if ($hadOutput) { Move-Item -LiteralPath $output -Destination $previous -ErrorAction Stop }; try { Move-Item -LiteralPath $stage -Destination $output -ErrorAction Stop } catch { if ($hadOutput -and (Test-Path -LiteralPath $previous) -and -not (Test-Path -LiteralPath $output)) { Move-Item -LiteralPath $previous -Destination $output -ErrorAction Stop }; throw } } catch { Write-Error ('Atomic package publish failed: ' + $_.Exception.Message); exit 1 }"
 if errorlevel 1 goto :FAILED_AFTER_POP
-
-go -C "%BOT_PLATFORM%" run ./tools/mapdatapack -verify -exe "%OUTPUT_DIR%\loginprobe.exe"
+call :PRUNE_RUNTIME_ARCHIVE
 if errorlevel 1 goto :ROLLBACK_PUBLISHED
 
-powershell -NoProfile -Command "$output = [IO.Path]::GetFullPath('%OUTPUT_DIR%'); $allowed = @('loginprobe.env','loginprobe.exe','activity-schedule.json','loginprobe-supervisor.ps1','start-loginprobe.bat'); $files = @(Get-ChildItem -LiteralPath $output -Force -File); $names = @($files.Name); $unexpected = @($files | Where-Object { $allowed -notcontains $_.Name }); $missing = @($allowed | Where-Object { $names -notcontains $_ }); $directories = @(Get-ChildItem -LiteralPath $output -Force -Directory); if ($unexpected.Count -gt 0 -or $missing.Count -gt 0 -or $directories.Count -ne 1 -or $directories[0].Name -ne 'Sever') { Write-Error 'Published package manifest changed during the atomic rename.'; exit 1 }; $artifact = $files | Sort-Object Name; Write-Output '[ARTIFACTS]'; $artifact | ForEach-Object { Write-Output ('ARTIFACT name={0} bytes={1}' -f $_.Name, $_.Length) }; $hash = (Get-FileHash -LiteralPath (Join-Path $output 'loginprobe.exe') -Algorithm SHA256).Hash.ToLowerInvariant(); Write-Output ('SHA256 loginprobe.exe=' + $hash)"
+"%GO_EXE%" -C "%BOT_PLATFORM%" run ./tools/mapdatapack -verify -exe "%OUTPUT_DIR%\loginprobe.exe"
+if errorlevel 1 goto :ROLLBACK_PUBLISHED
+call :CLEAN_BUILD_SECRET
+if errorlevel 1 goto :ROLLBACK_PUBLISHED
+
+"%POWERSHELL_EXE%" -NoProfile -Command "$output = [IO.Path]::GetFullPath('%OUTPUT_DIR%'); $allowed = @('loginprobe.env','loginprobe.exe','activity-schedule.json','loginprobe-supervisor.ps1','release-manifest.json','start-loginprobe.bat'); $files = @(Get-ChildItem -LiteralPath $output -Force -File); $names = @($files.Name); $unexpected = @($files | Where-Object { $allowed -notcontains $_.Name }); $missing = @($allowed | Where-Object { $names -notcontains $_ }); $directories = @(Get-ChildItem -LiteralPath $output -Force -Directory); if ($unexpected.Count -gt 0 -or $missing.Count -gt 0 -or $directories.Count -ne 1 -or $directories[0].Name -ne 'Sever') { Write-Error 'Published package manifest changed during the atomic rename.'; exit 1 }; $artifact = $files | Sort-Object Name; Write-Output '[ARTIFACTS]'; $artifact | ForEach-Object { Write-Output ('ARTIFACT name={0} bytes={1}' -f $_.Name, $_.Length) }; $hash = (Get-FileHash -LiteralPath (Join-Path $output 'loginprobe.exe') -Algorithm SHA256).Hash.ToLowerInvariant(); Write-Output ('SHA256 loginprobe.exe=' + $hash)"
 if errorlevel 1 goto :ROLLBACK_PUBLISHED
 
 echo [SERVER] Verifying every published server file against its source checksum...
-powershell -NoProfile -Command "$source = [IO.Path]::GetFullPath('%SERVER_ROOT%'); $output = [IO.Path]::GetFullPath('%OUTPUT_DIR%'); $package = Join-Path $output 'Sever'; if (-not (Test-Path -LiteralPath $package -PathType Container)) { Write-Error 'Published Sever directory is missing.'; exit 1 }; $files = @('Gameserver\setting\lifeskill\recipe.txt','Gameserver\setting\lifeskill\skills_compose.txt','Gameserver\setting\shop\buysell.txt','Gameserver\setting\shop\goods.txt','Gameserver\setting\item\001\other\stuffitem.txt','Gameserver\script\preload\preload_gs.lua','Gameserver\script\botai\bot_item_grant.lua','Gameserver\script\botai\bot_operations.lua','Gameserver\script\event\minievent\newplayergift.lua','Gameserver\script\mission\battle\define.lua','Gameserver\script\mission\battle\battle.lua','Gameserver\script\mission\battle\npc\mubingxiaowei.lua','Gameserver\script\item\function\repairequip.lua','Gameserver\script\iDoctor\BuaCuongHoa\RutCuongHoa.lua','Gameserver\script\item\class\admincard.lua','Gameserver\script\kin\kindef.lua','Gameserver\script\kin\kinnpc.lua','Gameserver\script\kin\kinlogic_gs.lua','Gamecenter\script\kin\kindef.lua','Gamecenter\script\kin\kinlogic_gc.lua','Gamecenter\script\tong\tongdef.lua'); $expectedTargets = New-Object 'System.Collections.Generic.List[string]'; foreach ($relative in $files) { $targetRelative = $relative -replace '^Gameserver\\setting\\lifeskill\\','Gameserver\bot-data\lifeskill\'; $targetRelative = $targetRelative -replace '^Gameserver\\setting\\shop\\','Gameserver\bot-data\shop\'; $targetRelative = $targetRelative -replace '^Gameserver\\setting\\item\\001\\other\\stuffitem\.txt$','Gameserver\bot-data\item\stuffitem.txt'; [void]$expectedTargets.Add($targetRelative); $from = Join-Path $source $relative; $to = Join-Path $package $targetRelative; if (-not (Test-Path -LiteralPath $from -PathType Leaf) -or -not (Test-Path -LiteralPath $to -PathType Leaf)) { Write-Error ('Published server checksum target is missing: ' + $relative); exit 1 }; try { $sourceHash = (Get-FileHash -LiteralPath $from -Algorithm SHA256 -ErrorAction Stop).Hash; $publishedHash = (Get-FileHash -LiteralPath $to -Algorithm SHA256 -ErrorAction Stop).Hash } catch { Write-Error ('Could not hash published server file ' + $relative + ': ' + $_.Exception.Message); exit 1 }; if ($sourceHash -ne $publishedHash) { Write-Error ('Published server checksum mismatch: ' + $relative); exit 1 } }; $expected = @($expectedTargets | Sort-Object); $actual = @(Get-ChildItem -LiteralPath $package -Recurse -Force -File | ForEach-Object { $_.FullName.Substring($package.Length + 1) } | Sort-Object); if (Compare-Object $actual $expected) { Write-Error ('Published server manifest changed after rename. Actual: ' + ($actual -join ', ')); exit 1 }; Write-Host ('[SERVER] Published checksums verified: ' + $files.Count + ' files')"
+"%POWERSHELL_EXE%" -NoProfile -Command "$source = [IO.Path]::GetFullPath('%SERVER_ROOT%'); $output = [IO.Path]::GetFullPath('%OUTPUT_DIR%'); $package = Join-Path $output 'Sever'; if (-not (Test-Path -LiteralPath $package -PathType Container)) { Write-Error 'Published Sever directory is missing.'; exit 1 }; $files = @('Gameserver\setting\lifeskill\recipe.txt','Gameserver\setting\lifeskill\skills_compose.txt','Gameserver\setting\shop\buysell.txt','Gameserver\setting\shop\goods.txt','Gameserver\setting\item\001\other\stuffitem.txt','Gameserver\script\preload\preload_gs.lua','Gameserver\script\botai\bot_item_grant.lua','Gameserver\script\botai\bot_operations.lua','Gameserver\script\botai\bot_activity_ledger.lua','Gameserver\script\botai\bot_activity_buyback.lua','Gameserver\script\botai\bot_youlong.lua','Gameserver\script\event\minievent\newplayergift.lua','Gameserver\script\mission\battle\define.lua','Gameserver\script\mission\battle\battle.lua','Gameserver\script\mission\battle\npc\mubingxiaowei.lua','Gameserver\script\item\function\repairequip.lua','Gameserver\script\iDoctor\BuaCuongHoa\RutCuongHoa.lua','Gameserver\script\item\class\admincard.lua','Gameserver\script\kin\kindef.lua','Gameserver\script\kin\kinnpc.lua','Gameserver\script\kin\kinlogic_gs.lua','Gamecenter\script\kin\kindef.lua','Gamecenter\script\kin\kinlogic_gc.lua','Gamecenter\script\tong\tongdef.lua'); $expectedTargets = New-Object 'System.Collections.Generic.List[string]'; foreach ($relative in $files) { $targetRelative = $relative -replace '^Gameserver\\setting\\lifeskill\\','Gameserver\bot-data\lifeskill\'; $targetRelative = $targetRelative -replace '^Gameserver\\setting\\shop\\','Gameserver\bot-data\shop\'; $targetRelative = $targetRelative -replace '^Gameserver\\setting\\item\\001\\other\\stuffitem\.txt$','Gameserver\bot-data\item\stuffitem.txt'; [void]$expectedTargets.Add($targetRelative); $from = Join-Path $source $relative; $to = Join-Path $package $targetRelative; if (-not (Test-Path -LiteralPath $from -PathType Leaf) -or -not (Test-Path -LiteralPath $to -PathType Leaf)) { Write-Error ('Published server checksum target is missing: ' + $relative); exit 1 }; try { $sourceHash = (Get-FileHash -LiteralPath $from -Algorithm SHA256 -ErrorAction Stop).Hash; $publishedHash = (Get-FileHash -LiteralPath $to -Algorithm SHA256 -ErrorAction Stop).Hash } catch { Write-Error ('Could not hash published server file ' + $relative + ': ' + $_.Exception.Message); exit 1 }; if ($sourceHash -ne $publishedHash) { Write-Error ('Published server checksum mismatch: ' + $relative); exit 1 } }; $expected = @($expectedTargets | Sort-Object); $actual = @(Get-ChildItem -LiteralPath $package -Recurse -Force -File | ForEach-Object { $_.FullName.Substring($package.Length + 1) } | Sort-Object); if (Compare-Object $actual $expected) { Write-Error ('Published server manifest changed after rename. Actual: ' + ($actual -join ', ')); exit 1 }; Write-Host ('[SERVER] Published checksums verified: ' + $files.Count + ' files')"
 if errorlevel 1 goto :ROLLBACK_PUBLISHED
 
-powershell -NoProfile -Command "$previous = [IO.Path]::GetFullPath('%PREVIOUS_OUTPUT%'); $archiveRoot = [IO.Path]::GetFullPath('%RUNTIME_ARCHIVE_DIR%'); if (-not (Test-Path -LiteralPath $previous)) { exit 0 }; $statePattern = '^loginprobe\.(?:credentials|queue-state\.bin|desired-active\.bin)(?:\.shard-\d{2}-of-\d{2})?$'; $privateNames = @('license.lic','license.install','license.state','activation-request.ktact','loginprobe.queue-state.json'); $files = @(Get-ChildItem -LiteralPath $previous -Force -File | Where-Object { $_.Name -match $statePattern -or $privateNames -contains $_.Name }); $directories = @('logs','captures','soak-runs') | ForEach-Object { Join-Path $previous $_ } | Where-Object { Test-Path -LiteralPath $_ }; $localEnv = Join-Path $previous 'loginprobe.env'; $template = [IO.Path]::GetFullPath('%ENV_TEMPLATE%'); $preserveEnv = '%BOT_PACKAGE_KEEP_ENV%' -ne '1' -and (Test-Path -LiteralPath $localEnv) -and ((Get-FileHash -LiteralPath $localEnv -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $template -Algorithm SHA256).Hash); if ($files.Count -gt 0 -or @($directories).Count -gt 0 -or $preserveEnv) { $backup = Join-Path $archiveRoot ('runtime-backup-' + [DateTime]::Now.ToString('yyyyMMdd-HHmmss-fffffff')); New-Item -ItemType Directory -Force -Path $backup | Out-Null; foreach ($file in $files) { Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $backup $file.Name) -Force -ErrorAction Stop }; foreach ($directory in $directories) { Copy-Item -LiteralPath $directory -Destination (Join-Path $backup ([IO.Path]::GetFileName($directory))) -Recurse -Force -ErrorAction Stop }; if ($preserveEnv) { Copy-Item -LiteralPath $localEnv -Destination (Join-Path $backup 'loginprobe.local.env') -Force -ErrorAction Stop }; Write-Host ('[CLEAN] Archived local runtime state/config: ' + $backup) }; for ($attempt = 1; $attempt -le 5; $attempt++) { try { Remove-Item -LiteralPath $previous -Recurse -Force -ErrorAction Stop; exit 0 } catch { if ($attempt -eq 5) { Write-Warning ('New package is valid, but the old package could not be removed: ' + $previous); exit 0 }; Start-Sleep -Milliseconds 250 } }"
+"%POWERSHELL_EXE%" -NoProfile -Command "$previous = [IO.Path]::GetFullPath('%PREVIOUS_OUTPUT%'); $archiveRoot = [IO.Path]::GetFullPath('%RUNTIME_ARCHIVE_DIR%'); if (-not (Test-Path -LiteralPath $previous)) { exit 0 }; $statePattern = '^loginprobe\.(?:credentials|queue-state\.bin|desired-active\.bin)(?:\.shard-\d{2}-of-\d{2})?$'; $privateNames = @('license.lic','license.install','license.state','activation-request.ktact','loginprobe.queue-state.json'); $files = @(Get-ChildItem -LiteralPath $previous -Force -File | Where-Object { $_.Name -match $statePattern -or $privateNames -contains $_.Name }); $directories = @('logs','captures','soak-runs') | ForEach-Object { Join-Path $previous $_ } | Where-Object { Test-Path -LiteralPath $_ }; $localEnv = Join-Path $previous 'loginprobe.env'; $template = [IO.Path]::GetFullPath('%ENV_TEMPLATE%'); $preserveEnv = '%BOT_PACKAGE_KEEP_ENV%' -ne '1' -and (Test-Path -LiteralPath $localEnv) -and ((Get-FileHash -LiteralPath $localEnv -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $template -Algorithm SHA256).Hash); if ($files.Count -gt 0 -or @($directories).Count -gt 0 -or $preserveEnv) { $backup = Join-Path $archiveRoot ('runtime-backup-' + [DateTime]::Now.ToString('yyyyMMdd-HHmmss-fffffff')); New-Item -ItemType Directory -Force -Path $backup | Out-Null; foreach ($file in $files) { Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $backup $file.Name) -Force -ErrorAction Stop }; foreach ($directory in $directories) { Copy-Item -LiteralPath $directory -Destination (Join-Path $backup ([IO.Path]::GetFileName($directory))) -Recurse -Force -ErrorAction Stop }; if ($preserveEnv) { Copy-Item -LiteralPath $localEnv -Destination (Join-Path $backup 'loginprobe.local.env') -Force -ErrorAction Stop }; Write-Host ('[CLEAN] Archived local runtime state/config: ' + $backup) }"
 if errorlevel 1 goto :ROLLBACK_PUBLISHED
-echo [OK] Atomically published a clean loginprobe client package; local state is under build\runtime-private.
+call :PRUNE_RUNTIME_ARCHIVE
+if errorlevel 1 goto :ROLLBACK_PUBLISHED
+"%POWERSHELL_EXE%" -NoProfile -Command "$previous = [IO.Path]::GetFullPath('%PREVIOUS_OUTPUT%'); if (-not (Test-Path -LiteralPath $previous)) { exit 0 }; for ($attempt = 1; $attempt -le 5; $attempt++) { try { Remove-Item -LiteralPath $previous -Recurse -Force -ErrorAction Stop; exit 0 } catch { if ($attempt -eq 5) { Write-Warning ('New package is valid, but the old package could not be removed: ' + $previous); exit 0 }; Start-Sleep -Milliseconds 250 } }"
+if errorlevel 1 goto :ROLLBACK_PUBLISHED
+call :RELEASE_BUILD_LOCK
+if errorlevel 1 exit /b 1
+call :CLEAN_GO_WORK
+echo [OK] Atomically published a clean loginprobe client package; local state is under build\%RUNTIME_ARCHIVE_BASENAME%.
 exit /b 0
 
 :ROLLBACK_PUBLISHED
 set "RESULT=%ERRORLEVEL%"
 if "%RESULT%"=="0" set "RESULT=1"
-powershell -NoProfile -Command "$build = [IO.Path]::GetFullPath('%BUILD_DIR%'); $output = [IO.Path]::GetFullPath('%OUTPUT_DIR%'); $previous = [IO.Path]::GetFullPath('%PREVIOUS_OUTPUT%'); $archiveRoot = [IO.Path]::GetFullPath('%RUNTIME_ARCHIVE_DIR%'); foreach ($path in @($output,$previous)) { if (-not $path.StartsWith($build, [StringComparison]::OrdinalIgnoreCase)) { Write-Error ('Unsafe rollback path: ' + $path); exit 1 } }; New-Item -ItemType Directory -Force -Path $archiveRoot | Out-Null; if (Test-Path -LiteralPath $output) { $failed = Join-Path $archiveRoot ('failed-package-' + [DateTime]::Now.ToString('yyyyMMdd-HHmmss-fffffff')); Move-Item -LiteralPath $output -Destination $failed -ErrorAction Stop }; if (Test-Path -LiteralPath $previous) { Move-Item -LiteralPath $previous -Destination $output -ErrorAction Stop }; Write-Error 'Published package verification failed; the prior deployment was restored when available.'"
+"%POWERSHELL_EXE%" -NoProfile -Command "$build = [IO.Path]::GetFullPath('%BUILD_DIR%'); $output = [IO.Path]::GetFullPath('%OUTPUT_DIR%'); $previous = [IO.Path]::GetFullPath('%PREVIOUS_OUTPUT%'); $archiveRoot = [IO.Path]::GetFullPath('%RUNTIME_ARCHIVE_DIR%'); foreach ($path in @($output,$previous)) { if (-not $path.StartsWith($build, [StringComparison]::OrdinalIgnoreCase)) { Write-Error ('Unsafe rollback path: ' + $path); exit 1 } }; New-Item -ItemType Directory -Force -Path $archiveRoot | Out-Null; if (Test-Path -LiteralPath $output) { $failed = Join-Path $archiveRoot ('failed-package-' + [DateTime]::Now.ToString('yyyyMMdd-HHmmss-fffffff')); Move-Item -LiteralPath $output -Destination $failed -ErrorAction Stop }; if (Test-Path -LiteralPath $previous) { Move-Item -LiteralPath $previous -Destination $output -ErrorAction Stop }; Write-Error 'Published package verification failed; the prior deployment was restored when available.'"
+call :CLEAN_BUILD_SECRET
+call :PRUNE_RUNTIME_ARCHIVE
+call :RELEASE_BUILD_LOCK
+call :CLEAN_GO_WORK
 echo [ERROR] Build failed after publish; rollback exit code %RESULT%.
 exit /b %RESULT%
 
@@ -275,6 +471,39 @@ popd
 :FAILED_AFTER_POP
 if not defined RESULT set "RESULT=%ERRORLEVEL%"
 if "%RESULT%"=="0" set "RESULT=1"
-powershell -NoProfile -Command "$stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $build = [IO.Path]::GetFullPath('%BUILD_DIR%'); if ($stage.StartsWith($build, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $stage)) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }"
+call :CLEAN_BUILD_SECRET
+call :PRUNE_RUNTIME_ARCHIVE
+"%POWERSHELL_EXE%" -NoProfile -Command "$stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $build = [IO.Path]::GetFullPath('%BUILD_DIR%'); if ($stage.StartsWith($build, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $stage)) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }"
+call :RELEASE_BUILD_LOCK
+call :CLEAN_GO_WORK
 echo [ERROR] Build failed with exit code %RESULT%.
 exit /b %RESULT%
+
+:VERIFY_RELEASE_TOOLCHAIN
+if not exist "%TOOLCHAIN_LOCK%" (
+    echo [ERROR] Release toolchain lock is missing: "%TOOLCHAIN_LOCK%"
+    echo [ERROR] Run build\install-hardening-tools.ps1 with the pinned Go toolchain first.
+    exit /b 1
+)
+if not exist "%GARBLE_EXE%" (
+    echo [ERROR] Pinned Garble executable is missing: "%GARBLE_EXE%"
+    exit /b 1
+)
+"%POWERSHELL_EXE%" -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $lockItem = Get-Item -LiteralPath $env:TOOLCHAIN_LOCK; $goItem = Get-Item -LiteralPath $env:GO_EXE; $garbleItem = Get-Item -LiteralPath $env:GARBLE_EXE; $pythonItem = Get-Item -LiteralPath $env:PYTHON_EXE; foreach ($item in @($lockItem,$goItem,$garbleItem,$pythonItem)) { if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { Write-Error ('Release toolchain path is not a regular non-reparse file: ' + $item.FullName); exit 1 } }; $lock = Get-Content -Raw -LiteralPath $lockItem.FullName -Encoding UTF8 | ConvertFrom-Json; if ($lock.format -ne 'KT_RELEASE_TOOLCHAIN2' -or $lock.go_version -ne $env:REQUIRED_GO_VERSION -or $lock.garble_version -ne $env:REQUIRED_GARBLE_VERSION -or [string]::IsNullOrWhiteSpace([string]$lock.python_identity)) { Write-Error 'Release toolchain lock has an unsupported format or version.'; exit 1 }; foreach ($value in @([string]$lock.go_sha256,[string]$lock.garble_sha256,[string]$lock.python_sha256)) { if ($value -notmatch '^[0-9a-f]{64}$') { Write-Error 'Release toolchain lock contains an invalid SHA-256 digest.'; exit 1 } }; $lockedGo = [IO.Path]::GetFullPath([string]$lock.go_executable); $lockedPython = [IO.Path]::GetFullPath([string]$lock.python_executable); if (-not $lockedGo.Equals($goItem.FullName, [StringComparison]::OrdinalIgnoreCase) -or -not $lockedPython.Equals($pythonItem.FullName, [StringComparison]::OrdinalIgnoreCase)) { Write-Error 'A release tool path differs from the approved toolchain lock.'; exit 1 }; $goHash = (Get-FileHash -LiteralPath $goItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant(); $garbleHash = (Get-FileHash -LiteralPath $garbleItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant(); $pythonHash = (Get-FileHash -LiteralPath $pythonItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant(); if ($goHash -ne $lock.go_sha256 -or $garbleHash -ne $lock.garble_sha256 -or $pythonHash -ne $lock.python_sha256) { Write-Error 'Release toolchain executable hash does not match the approved local lock.'; exit 1 }; $goOutput = @(& $goItem.FullName env GOVERSION); $goCode = $LASTEXITCODE; $garbleOutput = @(& $garbleItem.FullName version); $garbleCode = $LASTEXITCODE; $pythonOutput = @(& $pythonItem.FullName -I -S -c 'import platform,sys;print(sys.implementation.name+chr(32)+platform.python_version())'); $pythonCode = $LASTEXITCODE; $observedGo = (($goOutput -join '').Trim()); $observedGarble = ([string]($garbleOutput | Select-Object -First 1)).Trim(); $observedPython = (($pythonOutput -join '').Trim()); if ($goCode -ne 0 -or $observedGo -ne $env:REQUIRED_GO_VERSION) { Write-Error ('Pinned Go version mismatch: ' + $observedGo); exit 1 }; if ($garbleCode -ne 0 -or $observedGarble -ne $env:REQUIRED_GARBLE_VERSION) { Write-Error ('Pinned Garble version mismatch: ' + $observedGarble); exit 1 }; if ($pythonCode -ne 0 -or $observedPython -ne [string]$lock.python_identity -or $observedPython -notmatch '^cpython 3\.[0-9]+\.[0-9]+$') { Write-Error ('Pinned Python identity mismatch: ' + $observedPython); exit 1 }"
+exit /b %ERRORLEVEL%
+
+:PRUNE_RUNTIME_ARCHIVE
+"%POWERSHELL_EXE%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%HARDENING_HELPER%" -Action PruneArchive -BuildDirectory "%BUILD_ROOT%" -ArchiveDirectory "%RUNTIME_ARCHIVE_DIR%" -OutputDirectory "%OUTPUT_DIR%" -StageDirectory "%STAGE_DIR%" -PreviousOutput "%PREVIOUS_OUTPUT%" -ArchiveMaxEntries %ARCHIVE_MAX_ENTRIES% -ArchiveMaxBytes %ARCHIVE_MAX_BYTES%
+exit /b %ERRORLEVEL%
+
+:CLEAN_BUILD_SECRET
+"%POWERSHELL_EXE%" -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $platform = [IO.Path]::GetFullPath($env:BOT_PLATFORM).TrimEnd('\'); $expected = [IO.Path]::GetFullPath((Join-Path $platform 'bot-runtime\buildsecret\secret_generated.go')); $target = [IO.Path]::GetFullPath($env:BUILD_SECRET_SOURCE); if (-not $target.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) { Write-Error 'Refusing to clean an unexpected build-secret path.'; exit 1 }; if (-not (Test-Path -LiteralPath $target)) { exit 0 }; $item = Get-Item -LiteralPath $target -Force; if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { Write-Error 'Build secret source must be a regular non-reparse file.'; exit 1 }; Remove-Item -LiteralPath $target -Force -ErrorAction Stop; if (Test-Path -LiteralPath $target) { Write-Error 'Build secret source remained after cleanup.'; exit 1 }; Write-Host '[CLEAN] Removed transient build-secret source.'"
+exit /b %ERRORLEVEL%
+
+:CLEAN_GO_WORK
+"%POWERSHELL_EXE%" -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $build = [IO.Path]::GetFullPath($env:BUILD_ROOT).TrimEnd('\'); $expected = [IO.Path]::GetFullPath((Join-Path $build '.loginprobe-go-work')); $target = [IO.Path]::GetFullPath($env:GO_WORK_DIR); if (-not $target.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) { Write-Error 'Refusing to clean an unexpected Go work path.'; exit 1 }; if (-not (Test-Path -LiteralPath $target)) { exit 0 }; for ($attempt = 1; $attempt -le 5; $attempt++) { try { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop; break } catch { if ($attempt -eq 5) { Write-Warning ('Could not remove local Go work directory: ' + $_.Exception.Message); exit 0 }; Start-Sleep -Milliseconds 250 } }; if (-not (Test-Path -LiteralPath $target)) { Write-Host '[CLEAN] Removed local Go/Garble temporary workspace.' }"
+exit /b %ERRORLEVEL%
+
+:RELEASE_BUILD_LOCK
+"%POWERSHELL_EXE%" -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $build = [IO.Path]::GetFullPath($env:BUILD_DIR).TrimEnd('\'); $expected = [IO.Path]::GetFullPath((Join-Path $build $env:BUILD_LOCK_BASENAME)); $target = [IO.Path]::GetFullPath($env:BUILD_LOCK_DIR); if (-not $target.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) { Write-Error 'Refusing to release an unexpected build lock.'; exit 1 }; if (-not (Test-Path -LiteralPath $target)) { exit 0 }; $item = Get-Item -LiteralPath $target -Force; if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { Write-Error 'Build lock must be a regular non-reparse directory.'; exit 1 }; if (@(Get-ChildItem -LiteralPath $target -Force).Count -ne 0) { Write-Error 'Refusing to remove a non-empty build lock directory.'; exit 1 }; Remove-Item -LiteralPath $target -Force -ErrorAction Stop; if (Test-Path -LiteralPath $target) { Write-Error 'Build lock remained after release.'; exit 1 }"
+exit /b %ERRORLEVEL%

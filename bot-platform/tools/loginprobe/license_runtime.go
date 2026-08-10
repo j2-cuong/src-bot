@@ -27,6 +27,7 @@ type runtimeLicenseVerdict struct {
 	quotaScope string
 	maxBots    uint32
 	expiresAt  time.Time
+	// These deadlines retain time.Now's monotonic component so wall-clock rollback cannot extend grace.
 	published  time.Time
 	validUntil time.Time
 }
@@ -100,7 +101,7 @@ func openRuntimeLicense() error {
 		runtimeLicenseState.Store(nil)
 		return err
 	}
-	initialVerdict, err := runtimeLicenseVerdictFromSnapshot(snapshot, time.Now().UTC())
+	initialVerdict, err := runtimeLicenseVerdictFromSnapshot(snapshot, time.Now())
 	if err != nil {
 		_ = guard.Close()
 		runtimeLicenseState.Store(nil)
@@ -130,12 +131,12 @@ func closeRuntimeLicense() {
 }
 
 func runtimeLicenseAllowed() error {
-	_, err := currentRuntimeLicenseVerdict(time.Now().UTC())
+	_, err := currentRuntimeLicenseVerdict(time.Now())
 	return err
 }
 
 func runtimeLicenseBotQuota() (string, uint32, error) {
-	verdict, err := currentRuntimeLicenseVerdict(time.Now().UTC())
+	verdict, err := currentRuntimeLicenseVerdict(time.Now())
 	if err != nil {
 		return "", 0, err
 	}
@@ -143,7 +144,7 @@ func runtimeLicenseBotQuota() (string, uint32, error) {
 }
 
 func runtimeLicenseAllowsBotSlot(quotaScope string, slot uint32) error {
-	verdict, err := currentRuntimeLicenseVerdict(time.Now().UTC())
+	verdict, err := currentRuntimeLicenseVerdict(time.Now())
 	if err != nil {
 		return err
 	}
@@ -168,7 +169,7 @@ func currentRuntimeLicenseVerdict(now time.Time) (*runtimeLicenseVerdict, error)
 		verdict.validUntil.IsZero() || !now.Before(verdict.validUntil) {
 		return nil, licenseguard.ErrLicenseCheckStale
 	}
-	if verdict.expiresAt.IsZero() || !now.Before(verdict.expiresAt) {
+	if verdict.expiresAt.IsZero() || !now.UTC().Before(verdict.expiresAt) {
 		return nil, licenseguard.ErrLicenseExpired
 	}
 	if verdict.quotaScope == "" || !validRuntimeBotLimit(verdict.maxBots) {
@@ -191,7 +192,7 @@ func runtimeLicenseVerdictFromSnapshot(snapshot licenseguard.Snapshot, now time.
 	if snapshot.QuotaScope == "" || !validRuntimeBotLimit(snapshot.MaxBots) {
 		return nil, licenseguard.ErrBotLimitExceeded
 	}
-	if snapshot.ExpiresAt.IsZero() || !now.Before(snapshot.ExpiresAt) {
+	if snapshot.ExpiresAt.IsZero() || !now.UTC().Before(snapshot.ExpiresAt) {
 		return nil, licenseguard.ErrLicenseExpired
 	}
 	return &runtimeLicenseVerdict{
@@ -205,7 +206,7 @@ func runtimeLicenseVerdictFromSnapshot(snapshot licenseguard.Snapshot, now time.
 
 func validRuntimeBotLimit(maxBots uint32) bool {
 	switch maxBots {
-	case 60, 120, 240, 480, 960:
+	case 60, 120, 240, 300, 480, 960:
 		return true
 	default:
 		return false
@@ -258,7 +259,7 @@ func monitorRuntimeLicense(ctx context.Context, done chan<- struct{}, guard *lic
 		case <-ticker.C:
 		}
 
-		now := time.Now().UTC()
+		now := time.Now()
 		candidate, err := runtimeLicenseVerdictFromGuard(guard, now)
 		if err != nil && (nextRetry.IsZero() || !now.Before(nextRetry)) {
 			// Confirm failures outside bot goroutines. This absorbs one-off DPAPI,
@@ -266,10 +267,10 @@ func monitorRuntimeLicense(ctx context.Context, done chan<- struct{}, guard *lic
 			if checkErr := guard.Check(); checkErr != nil {
 				err = checkErr
 			} else {
-				now = time.Now().UTC()
+				now = time.Now()
 				candidate, err = runtimeLicenseVerdictFromGuard(guard, now)
 			}
-			now = time.Now().UTC()
+			now = time.Now()
 			nextRetry = now.Add(licenseTransientRetry)
 		}
 		if err == nil {
@@ -319,6 +320,7 @@ func definitiveLicenseFailure(err error) bool {
 		licenseguard.ErrActivationRequired,
 		licenseguard.ErrLicenseStateMissing,
 		licenseguard.ErrQuotaAnchorMissing,
+		licenseguard.ErrProtectedStateInvalid,
 		licenseguard.ErrLicenseMissing,
 		licenseguard.ErrIssuerKeyNotConfigured,
 		licenseguard.ErrIssuerKeyIntegrity,

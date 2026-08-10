@@ -17,6 +17,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/botbehavior"
 	"kiemthe/bot-platform/bot-runtime/grantqueue"
 	"kiemthe/bot-platform/bot-runtime/gsactivity"
+	"kiemthe/bot-platform/bot-runtime/gschat"
 	"kiemthe/bot-platform/bot-runtime/gsfightplan"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
@@ -46,7 +47,7 @@ var (
 	runtimeAdminQueue      botbehavior.AdminOperations
 	runtimeItemLimiter     *botbehavior.OperationLimiter
 	runtimePacketLimiter   *botbehavior.PacketLimiter
-	runtimeGSPacketBudgets = newGSPacketBudgetRegistry(0, 0)
+	runtimeGSPacketBudgets = newGSPacketBudgetRegistry(0, 0, 0, 0)
 	runtimeCraftCatalog    *botbehavior.CraftCatalog
 	runtimeFightPlan       *gsfightplan.Data
 
@@ -126,6 +127,13 @@ func organizationConfigFromEnvironment() organization.Config {
 // back to a plaintext database supplied by the client.
 func initRuntime() error {
 	runtimeBehavior = behaviorConfigFromEnvironment()
+	enforceReleaseBehaviorSafety(&runtimeBehavior)
+	applyShardFleetBehaviorBudget(&runtimeBehavior)
+	if runtimeBehavior.CombatCast {
+		if err := verifyCombatCostSources(); err != nil {
+			return err
+		}
+	}
 	gameEnterTimeoutSeconds := envInt("BOT_GAME_ENTER_TIMEOUT_SECONDS", 60)
 	if gameEnterTimeoutSeconds < 10 || gameEnterTimeoutSeconds > 120 {
 		gameEnterTimeoutSeconds = 60
@@ -184,7 +192,7 @@ func initRuntime() error {
 	}
 	runtimePacketLimiter = botbehavior.NewPacketLimiter(
 		runtimeBehavior.PacketsPerSecond, runtimeBehavior.PacketBurst)
-	gsPacketRate := envInt("BOT_GS_PACKETS_PER_SECOND", 180)
+	gsPacketRate := envInt("BOT_GS_PACKETS_PER_SECOND", 72)
 	gsPacketBurst := envInt("BOT_GS_PACKET_BURST", 16)
 	if gsPacketRate < 0 || gsPacketRate > 100000 {
 		gsPacketRate = 0
@@ -200,19 +208,44 @@ func initRuntime() error {
 		gsPacketRate = 0
 		gsPacketBurst = 0
 	}
+	gsCombatCostRate := envInt("BOT_GS_COMBAT_COST_PER_SECOND", 36)
+	gsCombatCostBurst := envInt("BOT_GS_COMBAT_COST_BURST", 16)
+	if gsCombatCostRate < 0 || gsCombatCostRate > 100000 {
+		gsCombatCostRate = 0
+	}
+	if gsCombatCostBurst < 0 || gsCombatCostBurst > 100000 {
+		gsCombatCostBurst = 0
+	}
+	if (gsCombatCostRate <= 0) != (gsCombatCostBurst <= 0) {
+		fmt.Fprintf(stderrTarget,
+			"CONFIG_WARN name=BOT_GS_COMBAT_COST_BUDGET error=%q action=%q\n",
+			"BOT_GS_COMBAT_COST_PER_SECOND và BOT_GS_COMBAT_COST_BURST phải cùng bật hoặc cùng tắt",
+			"gs_combat_cost_budget_disabled")
+		gsCombatCostRate = 0
+		gsCombatCostBurst = 0
+	}
+	if releaseBuild {
+		gsPacketRate, gsPacketBurst = releaseBudgetPair(
+			"BOT_GS_PACKET_BUDGET", gsPacketRate, gsPacketBurst, 72, 16)
+		gsCombatCostRate, gsCombatCostBurst = releaseBudgetPair(
+			"BOT_GS_COMBAT_COST_BUDGET", gsCombatCostRate, gsCombatCostBurst, 36, 16)
+	}
 	gsPacketRate = shardFleetInt(gsPacketRate)
 	gsPacketBurst = shardFleetInt(gsPacketBurst)
+	gsCombatCostRate = shardFleetInt(gsCombatCostRate)
+	gsCombatCostBurst = shardFleetInt(gsCombatCostBurst)
 	runtimeGSPacketBudgets = newGSPacketBudgetRegistry(
-		gsPacketRate, gsPacketBurst, runtimeNetworkSummaryInterval)
+		gsPacketRate, gsPacketBurst, gsCombatCostRate, gsCombatCostBurst, runtimeNetworkSummaryInterval)
 	fmt.Printf("SOAK_NETWORK_METRICS_OK summary_seconds=%d max_gs=%d scope=per_gs\n",
 		networkSummarySeconds, maxTrackedGameServers)
-	if runtimePacketLimiter != nil || gsPacketRate > 0 && gsPacketBurst > 0 {
-		fmt.Printf("PACKET_BUDGET_OK process_rate=%d process_burst=%d gs_rate=%d gs_burst=%d network_summary_seconds=%d\n",
+	if runtimePacketLimiter != nil || gsPacketRate > 0 && gsPacketBurst > 0 ||
+		gsCombatCostRate > 0 && gsCombatCostBurst > 0 {
+		fmt.Printf("PACKET_BUDGET_OK process_rate=%d process_burst=%d gs_rate=%d gs_burst=%d gs_combat_cost_rate=%d gs_combat_cost_burst=%d network_summary_seconds=%d\n",
 			runtimeBehavior.PacketsPerSecond, runtimeBehavior.PacketBurst, gsPacketRate, gsPacketBurst,
-			networkSummarySeconds)
+			gsCombatCostRate, gsCombatCostBurst, networkSummarySeconds)
 	} else {
 		fmt.Fprintln(stderrTarget,
-			"PACKET_BUDGET_WARN process=disabled gs=disabled risk=outbound_burst_unbounded")
+			"PACKET_BUDGET_WARN process=disabled gs=disabled gs_combat_cost=disabled risk=outbound_burst_unbounded")
 	}
 	runtimeVerboseLog = envBool("BOT_VERBOSE_LOG", false)
 	plan := gsfightplan.Canonical()
@@ -227,6 +260,7 @@ func initRuntime() error {
 	initMaterialVendorSpots()
 	initForgeMasterSpots()
 	initMoneyBankSpots()
+	initChatKnowledge()
 
 	fixed, dynamic := runtimeProtocolTable.Counts()
 	fmt.Printf("PROTOCOL_TABLE_OK entries=%d fixed=%d dynamic=%d verified_overrides=%v\n",
@@ -246,6 +280,79 @@ func initRuntime() error {
 		fmt.Sprintf("embedded_memory sha256=%x", mapInfo.SHA256),
 		stats.Maps, stats.Resources, stats.Traps, stats.Manifest)
 	return nil
+}
+
+func enforceReleaseBehaviorSafety(config *botbehavior.Config) {
+	if !releaseBuild || config == nil {
+		return
+	}
+	defaults := botbehavior.DefaultConfig()
+	adjusted := make([]string, 0, 9)
+	clampFloat := func(name string, current *float64, ceiling float64) {
+		if *current <= 0 || *current > ceiling {
+			*current = ceiling
+			adjusted = append(adjusted, name)
+		}
+	}
+	if config.MaxConcurrentEngaged <= 0 || config.MaxConcurrentEngaged > defaults.MaxConcurrentEngaged {
+		config.MaxConcurrentEngaged = defaults.MaxConcurrentEngaged
+		adjusted = append(adjusted, "BOT_COMBAT_MAX_CONCURRENT_ENGAGED")
+	}
+	clampFloat("BOT_COMBAT_BUDGET_PER_SECOND", &config.CombatBudgetPerSecond, defaults.CombatBudgetPerSecond)
+	clampFloat("BOT_MOVEMENT_BUDGET_PER_SECOND", &config.MovementBudgetPerSecond, defaults.MovementBudgetPerSecond)
+	clampFloat("BOT_DIALOG_BUDGET_PER_SECOND", &config.DialogBudgetPerSecond, defaults.DialogBudgetPerSecond)
+	clampFloat("BOT_ITEM_BUDGET_PER_SECOND", &config.ItemBudgetPerSecond, defaults.ItemBudgetPerSecond)
+	clampFloat("BOT_SNAPSHOT_BUDGET_PER_SECOND", &config.SnapshotBudgetPerSecond, defaults.SnapshotBudgetPerSecond)
+	clampFloat("BOT_GOVERNOR_BURST", &config.GovernorBurst, defaults.GovernorBurst)
+	config.PacketsPerSecond, config.PacketBurst = releaseBudgetPair(
+		"BOT_PACKET_BUDGET", config.PacketsPerSecond, config.PacketBurst,
+		defaults.PacketsPerSecond, defaults.PacketBurst)
+	if len(adjusted) > 0 {
+		fmt.Printf("RELEASE_FLEET_SAFETY_CLAMPED keys=%s reason=gs_x86_address_space\n",
+			strings.Join(adjusted, ","))
+	}
+}
+
+func releaseBudgetPair(name string, rate, burst, maxRate, maxBurst int) (int, int) {
+	adjusted := false
+	if rate <= 0 || rate > maxRate {
+		rate = maxRate
+		adjusted = true
+	}
+	if burst <= 0 || burst > maxBurst {
+		burst = maxBurst
+		adjusted = true
+	}
+	if adjusted {
+		fmt.Printf("RELEASE_BUDGET_CLAMPED name=%s rate=%d burst=%d reason=gs_x86_address_space\n",
+			name, rate, burst)
+	}
+	return rate, burst
+}
+
+func initChatKnowledge() {
+	checked := make([]string, 0, 8)
+	for _, gameServerRoot := range gameServerDirectories() {
+		if !isOperationalGameServerDirectory(gameServerRoot) {
+			continue
+		}
+		settingRoot := filepath.Join(gameServerRoot, "setting")
+		checked = append(checked, settingRoot)
+		index, stats, err := gschat.LoadKnowledge(settingRoot)
+		if err != nil {
+			fmt.Fprintf(stderrTarget, "CHAT_KNOWLEDGE_SETTING_ERROR path=%q error=%q\n",
+				settingRoot, clean(err))
+			continue
+		}
+		gschat.ConfigureKnowledge(index)
+		fmt.Printf("CHAT_KNOWLEDGE_OK path=%q maps=%d npc_aliases=%d npc_spawns=%d item_aliases=%d item_rows=%d items_truncated=%t skill_aliases=%d skill_rows=%d skills_truncated=%t source_sha256=%s\n",
+			settingRoot, stats.Maps, stats.NPCAliases, stats.NPCSpawns,
+			stats.ItemAliases, stats.ItemRows, stats.ItemsTruncated,
+			stats.SkillAliases, stats.SkillRows, stats.SkillsTruncated,
+			stats.SourceSHA256)
+		return
+	}
+	fmt.Fprintf(stderrTarget, "CHAT_KNOWLEDGE_MISSING checked=%q\n", strings.Join(checked, ","))
 }
 
 func initOrganizationDriverSpots() {
@@ -445,6 +552,8 @@ func closeRuntime() {
 func behaviorConfigFromEnvironment() botbehavior.Config {
 	config := botbehavior.DefaultConfig()
 	configurePhase7FromEnvironment(&config)
+	normalizePhase7ServerClock(&config)
+	config.ChatEnabled = envBool("BOT_CHAT_ENABLED", config.ChatEnabled)
 	config.CombatShadow = envBool("BOT_COMBAT_SHADOW", config.CombatShadow)
 	config.CombatCast = envBool("BOT_COMBAT_CAST", config.CombatCast)
 	config.CombatBuff = envBool("BOT_COMBAT_BUFF", config.CombatBuff)
@@ -452,6 +561,7 @@ func behaviorConfigFromEnvironment() botbehavior.Config {
 	config.CombatBook = envBool("BOT_COMBAT_BOOK", config.CombatBook)
 	config.CombatFormation = envBool("BOT_COMBAT_FORMATION", config.CombatFormation)
 	config.CombatViewEquip = envBool("BOT_COMBAT_VIEWEQUIP", config.CombatViewEquip)
+	configurePhase8FromEnvironment(&config)
 	if value := envFloat("BOT_SKILL_RESET_STARTS_PER_SECOND", config.SkillResetStartsPerSecond); value >= 0 && value <= 100 {
 		config.SkillResetStartsPerSecond = value
 	}
@@ -590,7 +700,6 @@ func behaviorConfigFromEnvironment() botbehavior.Config {
 	if whitelist := strings.TrimSpace(os.Getenv("BOT_TEAM_WHITELIST")); whitelist != "" {
 		config.TeamWhitelist = splitAndTrim(whitelist)
 	}
-	applyShardFleetBehaviorBudget(&config)
 	return config
 }
 
@@ -614,6 +723,130 @@ func applyShardFleetBehaviorBudget(config *botbehavior.Config) {
 	config.PacketBurst = shardFleetInt(config.PacketBurst)
 	config.ItemActionsPerSecond = shardFleetInt(config.ItemActionsPerSecond)
 	config.ItemActionBurst = shardFleetInt(config.ItemActionBurst)
+}
+
+func normalizePhase7ServerClock(config *botbehavior.Config) {
+	if config == nil || !config.Phase7ClockEnabled {
+		return
+	}
+	config.ServerClockEnabled = true
+	config.ServerClockTimezone = strings.TrimSpace(config.Phase7ScheduleTimezone)
+	config.ServerClockRefreshInterval = config.Phase7ClockRefreshInterval
+	config.ServerClockStaleAfter = config.Phase7ClockStaleAfter
+	config.ServerClockDiscontinuityLimit = config.Phase7ClockDiscontinuityLimit
+}
+
+func configurePhase8FromEnvironment(config *botbehavior.Config) {
+	if config == nil {
+		return
+	}
+	config.Phase8ClockEnabled = envBool("BOT_P8_CLOCK_ENABLED", config.Phase8ClockEnabled)
+	config.Phase8ClockTimezone = strings.TrimSpace(os.Getenv("BOT_P8_CLOCK_TIMEZONE"))
+	config.Phase8ShadowEnabled = envBool("BOT_P8_SHADOW_ENABLED", config.Phase8ShadowEnabled)
+	config.Phase8PrestigeDirectEnabled = envBool("BOT_P8_PRESTIGE_DIRECT_ENABLED",
+		config.Phase8PrestigeDirectEnabled)
+	config.Phase8PrestigeLedgerReady = envBool("BOT_P8_PRESTIGE_SHARED_LEDGER_READY",
+		config.Phase8PrestigeLedgerReady)
+	config.Phase8BuybackDirectEnabled = envBool("BOT_P8_BUYBACK_DIRECT_ENABLED",
+		config.Phase8BuybackDirectEnabled)
+	config.Phase8BuybackHooksReady = envBool("BOT_P8_BUYBACK_HOOKS_READY",
+		config.Phase8BuybackHooksReady)
+	config.Phase8BuybackLedgerReady = envBool("BOT_P8_BUYBACK_SHARED_LEDGER_READY",
+		config.Phase8BuybackLedgerReady)
+	config.Phase8YoulongDirectEnabled = envBool("BOT_P8_YOULONG_DIRECT_ENABLED",
+		config.Phase8YoulongDirectEnabled)
+	config.Phase8YoulongHooksReady = envBool("BOT_P8_YOULONG_HOOKS_READY",
+		config.Phase8YoulongHooksReady)
+	if config.Phase8YoulongDirectEnabled && !config.Phase8YoulongHooksReady {
+		fmt.Fprintf(stderrTarget, "PHASE8_YOULONG_CONFIG_ERROR error=%q action=%q\n",
+			"BOT_P8_YOULONG_HOOKS_READY must be true for direct mode",
+			"youlong_admission_disabled")
+		config.Phase8YoulongDirectEnabled = false
+	}
+	if config.Phase8YoulongDirectEnabled && !config.CombatCast {
+		fmt.Fprintf(stderrTarget, "PHASE8_YOULONG_CONFIG_ERROR error=%q action=%q\n",
+			"BOT_COMBAT_CAST must be true for Youlong direct mode",
+			"youlong_admission_disabled")
+		config.Phase8YoulongDirectEnabled = false
+	}
+
+	requested := config.Phase8ShadowEnabled || config.Phase8PrestigeDirectEnabled ||
+		config.Phase8BuybackDirectEnabled || config.Phase8YoulongDirectEnabled
+	if requested && !config.Phase8ClockEnabled {
+		fmt.Fprintf(stderrTarget, "PHASE8_CONFIG_ERROR error=%q action=%q\n",
+			"BOT_P8_CLOCK_ENABLED must be true when a Phase 8 controller is enabled",
+			"all_phase8_admission_disabled")
+		disablePhase8Admission(config)
+		return
+	}
+	if !config.Phase8ClockEnabled {
+		return
+	}
+	if config.Phase8ClockTimezone == "" {
+		fmt.Fprintf(stderrTarget, "PHASE8_CLOCK_CONFIG_ERROR error=%q action=%q\n",
+			"BOT_P8_CLOCK_TIMEZONE is required", "all_phase8_admission_disabled")
+		disablePhase8Admission(config)
+		config.Phase8ClockEnabled = false
+		return
+	}
+	if _, err := time.LoadLocation(config.Phase8ClockTimezone); err != nil {
+		fmt.Fprintf(stderrTarget, "PHASE8_CLOCK_CONFIG_ERROR error=%q action=%q\n",
+			clean(err), "all_phase8_admission_disabled")
+		disablePhase8Admission(config)
+		config.Phase8ClockEnabled = false
+		return
+	}
+	if config.ServerClockEnabled && !strings.EqualFold(strings.TrimSpace(config.ServerClockTimezone),
+		config.Phase8ClockTimezone) {
+		fmt.Fprintf(stderrTarget, "PHASE8_CLOCK_CONFIG_ERROR error=%q action=%q\n",
+			"Phase 7 and Phase 8 clock timezones must match", "all_phase8_admission_disabled")
+		disablePhase8Admission(config)
+		config.Phase8ClockEnabled = false
+		return
+	}
+
+	refresh := durationSeconds(envInt("BOT_P8_CLOCK_REFRESH_SECONDS", 300))
+	stale := durationSeconds(envInt("BOT_P8_CLOCK_STALE_SECONDS", 900))
+	discontinuity := durationSeconds(envInt("BOT_P8_CLOCK_DISCONTINUITY_SECONDS", 120))
+	if refresh < 5*time.Second || refresh > time.Hour {
+		refresh = 5 * time.Minute
+	}
+	if stale < 30*time.Second || stale > 24*time.Hour {
+		stale = 15 * time.Minute
+	}
+	if discontinuity < 0 || discontinuity > 24*time.Hour {
+		discontinuity = 2 * time.Minute
+	}
+	if !config.ServerClockEnabled {
+		config.ServerClockEnabled = true
+		config.ServerClockTimezone = config.Phase8ClockTimezone
+		config.ServerClockRefreshInterval = refresh
+		config.ServerClockStaleAfter = stale
+		config.ServerClockDiscontinuityLimit = discontinuity
+	} else {
+		if refresh < config.ServerClockRefreshInterval {
+			config.ServerClockRefreshInterval = refresh
+		}
+		if stale < config.ServerClockStaleAfter {
+			config.ServerClockStaleAfter = stale
+		}
+		if discontinuity < config.ServerClockDiscontinuityLimit {
+			config.ServerClockDiscontinuityLimit = discontinuity
+		}
+	}
+	fmt.Printf("PHASE8_CONFIG_OK shadow=%t prestige_direct=%t prestige_ledger=%t buyback_direct=%t buyback_hooks=%t buyback_ledger=%t youlong_direct=%t youlong_hooks=%t clock_timezone=%q\n",
+		config.Phase8ShadowEnabled, config.Phase8PrestigeDirectEnabled,
+		config.Phase8PrestigeLedgerReady, config.Phase8BuybackDirectEnabled,
+		config.Phase8BuybackHooksReady, config.Phase8BuybackLedgerReady,
+		config.Phase8YoulongDirectEnabled, config.Phase8YoulongHooksReady,
+		config.Phase8ClockTimezone)
+}
+
+func disablePhase8Admission(config *botbehavior.Config) {
+	config.Phase8ShadowEnabled = false
+	config.Phase8PrestigeDirectEnabled = false
+	config.Phase8BuybackDirectEnabled = false
+	config.Phase8YoulongDirectEnabled = false
 }
 
 func configurePhase7FromEnvironment(config *botbehavior.Config) {

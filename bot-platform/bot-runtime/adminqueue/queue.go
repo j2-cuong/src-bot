@@ -6,6 +6,7 @@ package adminqueue
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -25,6 +26,7 @@ const (
 	PolicyFileName  = "bot_ops_policy.tsv"
 	OnlineFileName  = "bot_ops_online.tsv"
 	DailyFileName   = "bot_ops_daily.tsv"
+	DefenseFileName = "bot_defense_active.json"
 
 	DailyResourceAmount = 22500
 	// One batch performs four item mutations (3->1 or 1->3). Eight batches
@@ -38,6 +40,12 @@ const (
 	maxReceiptCache        = 16384
 	receiptCacheTrim       = 1024
 	dailyLedgerCheck       = time.Second
+	defenseIncidentCheck   = 250 * time.Millisecond
+	// A single AOE can be observed by hundreds of bots before their shared
+	// incident cache catches up. Keep that publish burst on one generation.
+	DefenseIncidentDedupe = 5 * time.Second
+	DefenseIncidentTTL    = 12 * time.Minute
+	DefenseIncidentMaxTTL = 15 * time.Minute
 )
 
 type Operation string
@@ -54,7 +62,35 @@ const (
 	OpResetSkillPoint        Operation = "RESET_SKILL_POINT"
 	OpSkillBookPurchase      Operation = "SKILLBOOK_PURCHASE"
 	OpSkillBookTrain         Operation = "SKILLBOOK_TRAIN"
+	OpResetPKValue           Operation = "RESET_PK_VALUE"
+	OpDuLongReputeConvert    Operation = "DU_LONG_REPUTE_CONVERT"
 )
+
+// DefenseIncident is the bounded fleet-wide response to one verified hostile
+// player cast. Coordinates and map IDs are map-template/MPS values.
+type DefenseIncident struct {
+	RequestID        string `json:"request_id"`
+	Generation       uint64 `json:"generation"`
+	MapTemplateID    int32  `json:"map_template_id"`
+	X                int32  `json:"x"`
+	Y                int32  `json:"y"`
+	AttackerNPCID    uint32 `json:"attacker_npc_id"`
+	AttackerPlayerID uint32 `json:"attacker_player_id"`
+	TargetNPCID      uint32 `json:"target_npc_id"`
+	TargetPlayerID   uint32 `json:"target_player_id"`
+	SourceRole       string `json:"source_role"`
+	IssuedAtUnixNano int64  `json:"issued_at_unix_nano"`
+	DeadlineUnixNano int64  `json:"deadline_unix_nano"`
+}
+
+func (incident DefenseIncident) Active(now time.Time) bool {
+	nowUnixNano := now.UnixNano()
+	return incident.Generation != 0 && incident.MapTemplateID > 0 &&
+		incident.AttackerNPCID != 0 && incident.AttackerPlayerID != 0 &&
+		incident.TargetNPCID != 0 && incident.IssuedAtUnixNano > 0 &&
+		incident.DeadlineUnixNano > incident.IssuedAtUnixNano &&
+		nowUnixNano >= incident.IssuedAtUnixNano && nowUnixNano < incident.DeadlineUnixNano
+}
 
 type RosterEntry struct {
 	RoleName     string
@@ -95,6 +131,11 @@ type Queue struct {
 	dailySize      int64
 	dailyMod       time.Time
 	dailyChecked   time.Time
+	defense        DefenseIncident
+	defenseLoaded  bool
+	defenseSize    int64
+	defenseMod     time.Time
+	defenseChecked time.Time
 }
 
 func Open(directory string) (*Queue, error) {
@@ -366,6 +407,169 @@ func (q *Queue) RequestSkillBookTrainWithID(requestID, role string, now time.Tim
 	return q.requestWithID(requestID, role, OpSkillBookTrain, now)
 }
 
+// RequestResetPKValue asks the GameServer to atomically clear one authoritative
+// PK value observation. Generation makes retries idempotent across restarts.
+func (q *Queue) RequestResetPKValue(role string, expected int32, generation uint64, now time.Time) (string, error) {
+	return q.requestResetPKValue("", role, expected, generation, now)
+}
+
+func (q *Queue) RequestResetPKValueWithID(requestID, role string, expected int32,
+	generation uint64, now time.Time) (string, error) {
+	return q.requestResetPKValue(requestID, role, expected, generation, now)
+}
+
+func (q *Queue) requestResetPKValue(requestID, role string, expected int32,
+	generation uint64, now time.Time) (string, error) {
+	if expected <= 8 {
+		return "", fmt.Errorf("expected PK value must be greater than 8")
+	}
+	// Lua numbers preserve integers exactly only through 2^53-1.
+	if generation == 0 || generation > 9007199254740991 {
+		return "", fmt.Errorf("PK reset generation is invalid")
+	}
+	return q.requestWithID(requestID, role, OpResetPKValue, now, expected, generation)
+}
+
+func (q *Queue) PublishDefenseIncident(incident DefenseIncident, now time.Time) (string, error) {
+	return q.publishDefenseIncident("", incident, now)
+}
+
+func (q *Queue) PublishDefenseIncidentWithID(requestID string, incident DefenseIncident,
+	now time.Time) (string, error) {
+	return q.publishDefenseIncident(requestID, incident, now)
+}
+
+func (q *Queue) publishDefenseIncident(requestID string, incident DefenseIncident,
+	now time.Time) (string, error) {
+	if now.IsZero() {
+		return "", fmt.Errorf("issued time is required")
+	}
+	incident.SourceRole = strings.TrimSpace(incident.SourceRole)
+	if err := validateRole(incident.SourceRole); err != nil {
+		return "", err
+	}
+	if incident.MapTemplateID <= 0 || incident.AttackerNPCID == 0 ||
+		incident.AttackerPlayerID == 0 || incident.TargetNPCID == 0 {
+		return "", fmt.Errorf("defense incident identity is incomplete")
+	}
+	deadline := time.Unix(0, incident.DeadlineUnixNano)
+	if incident.DeadlineUnixNano == 0 {
+		deadline = now.Add(DefenseIncidentTTL)
+	}
+	if !deadline.After(now) || deadline.After(now.Add(DefenseIncidentMaxTTL)) {
+		return "", fmt.Errorf("defense incident deadline is invalid")
+	}
+	if requestID != "" && !validRequestID(requestID) {
+		return "", fmt.Errorf("request id is invalid")
+	}
+
+	releaseProcessLock, err := acquireDefenseIncidentProcessLock(q.directory)
+	if err != nil {
+		return "", fmt.Errorf("lock defense incident publisher: %w", err)
+	}
+	defer func() { _ = releaseProcessLock() }()
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.refreshDefenseIncidentLocked(now, true)
+	if requestID != "" && q.defense.RequestID == requestID {
+		return requestID, nil
+	}
+	if q.defense.Active(now) && sameDefenseIncidentBurst(q.defense, incident) &&
+		absInt64(q.defense.IssuedAtUnixNano-now.UnixNano()) <= DefenseIncidentDedupe.Nanoseconds() {
+		return q.defense.RequestID, nil
+	}
+	q.sequence++
+	if requestID == "" {
+		requestID = fmt.Sprintf("defense-%s-%d", q.bootID, q.sequence)
+	}
+	generation := uint64(now.Unix())*1000 + q.sequence%1000
+	if generation <= q.defense.Generation {
+		generation = q.defense.Generation + 1
+	}
+	incident.RequestID = requestID
+	incident.Generation = generation
+	incident.IssuedAtUnixNano = now.UnixNano()
+	incident.DeadlineUnixNano = deadline.UnixNano()
+	payload, err := json.Marshal(incident)
+	if err != nil {
+		return "", fmt.Errorf("encode defense incident: %w", err)
+	}
+	path := filepath.Join(q.directory, DefenseFileName)
+	if err := writeFileAtomic(path, string(payload)+"\n"); err != nil {
+		return "", fmt.Errorf("publish defense incident: %w", err)
+	}
+	q.defense = incident
+	q.defenseLoaded = true
+	q.defenseChecked = now
+	if info, statErr := os.Stat(path); statErr == nil {
+		q.defenseSize = info.Size()
+		q.defenseMod = info.ModTime()
+	}
+	return requestID, nil
+}
+
+func (q *Queue) ActiveDefenseIncident(now time.Time) (DefenseIncident, bool) {
+	if q == nil || now.IsZero() {
+		return DefenseIncident{}, false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.refreshDefenseIncidentLocked(now, false)
+	if !q.defense.Active(now) {
+		return DefenseIncident{}, false
+	}
+	return q.defense, true
+}
+
+func (q *Queue) refreshDefenseIncidentLocked(now time.Time, force bool) {
+	if !force && !q.defenseChecked.IsZero() {
+		elapsed := now.Sub(q.defenseChecked)
+		if elapsed >= 0 && elapsed < defenseIncidentCheck {
+			return
+		}
+	}
+	q.defenseChecked = now
+	path := filepath.Join(q.directory, DefenseFileName)
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			q.defense = DefenseIncident{}
+			q.defenseLoaded = true
+			q.defenseSize = 0
+			q.defenseMod = time.Time{}
+		}
+		return
+	}
+	if !force && q.defenseLoaded && info.Size() == q.defenseSize && info.ModTime().Equal(q.defenseMod) {
+		return
+	}
+	payload, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var incident DefenseIncident
+	if json.Unmarshal(payload, &incident) != nil {
+		return
+	}
+	q.defense = incident
+	q.defenseLoaded = true
+	q.defenseSize = info.Size()
+	q.defenseMod = info.ModTime()
+}
+
+func sameDefenseIncidentBurst(left, right DefenseIncident) bool {
+	return left.MapTemplateID == right.MapTemplateID &&
+		left.AttackerPlayerID == right.AttackerPlayerID
+}
+
+func absInt64(value int64) int64 {
+	if value < 0 {
+		return -value
+	}
+	return value
+}
+
 // RequestCrystalExchange exchanges adjacent levels and keeps the input binding
 // state on every produced crystal.
 func (q *Queue) RequestCrystalExchange(role string, fromLevel, toLevel, bind, batches int, now time.Time) (string, error) {
@@ -526,7 +730,7 @@ var allowedOperations = map[Operation]struct{}{
 	OpLifeSkillLevel: {}, OpPartyDailyResource: {}, OpCraftGoodsCash: {}, OpRecycleCraftItems: {},
 	OpRepairKimTe: {}, OpCrystalExchange: {}, OpEnhanceEquipmentDirect: {},
 	OpEnhanceTransferDirect: {}, OpResetSkillPoint: {}, OpSkillBookPurchase: {},
-	OpSkillBookTrain: {},
+	OpSkillBookTrain: {}, OpResetPKValue: {}, OpDuLongReputeConvert: {},
 }
 
 func (q *Queue) Receipt(requestID string) (Receipt, bool) {

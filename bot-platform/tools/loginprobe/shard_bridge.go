@@ -34,37 +34,44 @@ const (
 )
 
 type shardBridgeRequest struct {
-	Action          string              `json:"action"`
-	IdempotencyKey  string              `json:"idempotency_key,omitempty"`
-	Role            string              `json:"role,omitempty"`
-	NowUnixNano     int64               `json:"now_unix_nano,omitempty"`
-	Online          []shardBridgeOnline `json:"online,omitempty"`
-	Offline         []shardBridgeOnline `json:"offline,omitempty"`
-	Template        grantqueue.Template `json:"template,omitempty"`
-	Count           int                 `json:"count,omitempty"`
-	Target          uint64              `json:"target,omitempty"`
-	RecipeID        uint16              `json:"recipe_id,omitempty"`
-	TeamNumber      uint16              `json:"team_number,omitempty"`
-	ShopID          int                 `json:"shop_id,omitempty"`
-	GoodsID         int                 `json:"goods_id,omitempty"`
-	ItemIDs         []uint32            `json:"item_ids,omitempty"`
-	EquipmentID     uint32              `json:"equipment_id,omitempty"`
-	OldID           uint32              `json:"old_id,omitempty"`
-	NewID           uint32              `json:"new_id,omitempty"`
-	SourceID        uint32              `json:"source_id,omitempty"`
-	FromLevel       int                 `json:"from_level,omitempty"`
-	ToLevel         int                 `json:"to_level,omitempty"`
-	Bind            int                 `json:"bind,omitempty"`
-	Batches         int                 `json:"batches,omitempty"`
-	FromEnhance     uint8               `json:"from_enhance,omitempty"`
-	TargetEnhance   uint8               `json:"target_enhance,omitempty"`
-	ExpectedEnhance uint8               `json:"expected_enhance,omitempty"`
-	Level           uint8               `json:"level,omitempty"`
-	Faction         uint8               `json:"faction,omitempty"`
-	Route           uint8               `json:"route,omitempty"`
-	BuildVersion    string              `json:"build_version,omitempty"`
-	Generation      uint64              `json:"generation,omitempty"`
-	RequestID       string              `json:"request_id,omitempty"`
+	Action          string                              `json:"action"`
+	IdempotencyKey  string                              `json:"idempotency_key,omitempty"`
+	Role            string                              `json:"role,omitempty"`
+	NowUnixNano     int64                               `json:"now_unix_nano,omitempty"`
+	Online          []shardBridgeOnline                 `json:"online,omitempty"`
+	Offline         []shardBridgeOnline                 `json:"offline,omitempty"`
+	Template        grantqueue.Template                 `json:"template,omitempty"`
+	Count           int                                 `json:"count,omitempty"`
+	Target          uint64                              `json:"target,omitempty"`
+	RecipeID        uint16                              `json:"recipe_id,omitempty"`
+	TeamNumber      uint16                              `json:"team_number,omitempty"`
+	ShopID          int                                 `json:"shop_id,omitempty"`
+	GoodsID         int                                 `json:"goods_id,omitempty"`
+	ItemIDs         []uint32                            `json:"item_ids,omitempty"`
+	EquipmentID     uint32                              `json:"equipment_id,omitempty"`
+	OldID           uint32                              `json:"old_id,omitempty"`
+	NewID           uint32                              `json:"new_id,omitempty"`
+	SourceID        uint32                              `json:"source_id,omitempty"`
+	FromLevel       int                                 `json:"from_level,omitempty"`
+	ToLevel         int                                 `json:"to_level,omitempty"`
+	Bind            int                                 `json:"bind,omitempty"`
+	Batches         int                                 `json:"batches,omitempty"`
+	FromEnhance     uint8                               `json:"from_enhance,omitempty"`
+	TargetEnhance   uint8                               `json:"target_enhance,omitempty"`
+	ExpectedEnhance uint8                               `json:"expected_enhance,omitempty"`
+	Level           uint8                               `json:"level,omitempty"`
+	Faction         uint8                               `json:"faction,omitempty"`
+	Route           uint8                               `json:"route,omitempty"`
+	BuildVersion    string                              `json:"build_version,omitempty"`
+	Generation      uint64                              `json:"generation,omitempty"`
+	ExpectedPK      int32                               `json:"expected_pk,omitempty"`
+	PeriodKey       string                              `json:"period_key,omitempty"`
+	TokenLevel      uint8                               `json:"token_level,omitempty"`
+	ReputeCamp      uint8                               `json:"repute_camp,omitempty"`
+	ReputeClass     uint8                               `json:"repute_class,omitempty"`
+	Buyback         adminqueue.ActivityBuybackCandidate `json:"buyback,omitempty"`
+	Incident        adminqueue.DefenseIncident          `json:"incident,omitempty"`
+	RequestID       string                              `json:"request_id,omitempty"`
 }
 
 type shardBridgeOnline struct {
@@ -73,12 +80,16 @@ type shardBridgeOnline struct {
 }
 
 type shardBridgeResponse struct {
-	RequestID string `json:"request_id,omitempty"`
-	Status    string `json:"status,omitempty"`
-	Detail    string `json:"detail,omitempty"`
-	Found     bool   `json:"found,omitempty"`
-	Granted   bool   `json:"granted,omitempty"`
-	Error     string `json:"error,omitempty"`
+	RequestID   string                              `json:"request_id,omitempty"`
+	Status      string                              `json:"status,omitempty"`
+	Detail      string                              `json:"detail,omitempty"`
+	Found       bool                                `json:"found,omitempty"`
+	Granted     bool                                `json:"granted,omitempty"`
+	Incident    adminqueue.DefenseIncident          `json:"incident,omitempty"`
+	Buyback     adminqueue.ActivityBuybackCandidate `json:"buyback,omitempty"`
+	Reason      string                              `json:"reason,omitempty"`
+	EffectPhase int                                 `json:"effect_phase,omitempty"`
+	Error       string                              `json:"error,omitempty"`
 }
 
 type shardBridgeBroker struct {
@@ -224,6 +235,29 @@ func (broker *shardBridgeBroker) process(input shardBridgeRequest) (response sha
 		requestID, err = broker.admin.RequestSkillBookPurchaseWithID(input.IdempotencyKey, input.Role, input.Faction, input.Route, input.Level, now)
 	case "admin_book_train":
 		requestID, err = broker.admin.RequestSkillBookTrainWithID(input.IdempotencyKey, input.Role, now)
+	case "admin_reset_pk":
+		requestID, err = broker.admin.RequestResetPKValueWithID(input.IdempotencyKey, input.Role,
+			input.ExpectedPK, input.Generation, now)
+	case "admin_du_long_repute":
+		requestID, err = broker.admin.RequestDuLongReputeConvertWithID(input.IdempotencyKey,
+			input.Role, input.PeriodKey, input.TokenLevel, input.ReputeCamp, input.ReputeClass,
+			input.Generation, now)
+	case "activity_buyback_next":
+		response.Buyback, response.Found, response.Reason =
+			broker.admin.NextActivityBuyback(input.Role, now)
+		return response
+	case "activity_buyback_request":
+		requestID, err = broker.admin.RequestActivityBuybackDayWithID(
+			input.IdempotencyKey, input.Role, input.Buyback, now)
+	case "activity_buyback_effect":
+		response.EffectPhase, response.Found = broker.admin.ActivityBuybackEffectPhase(
+			input.Role, input.RequestID, now)
+		return response
+	case "defense_publish":
+		requestID, err = broker.admin.PublishDefenseIncidentWithID(input.IdempotencyKey, input.Incident, now)
+	case "defense_active":
+		response.Incident, response.Found = broker.admin.ActiveDefenseIncident(now)
+		return response
 	case "admin_status":
 		response.Status, response.Detail, response.Found = broker.admin.OperationStatus(input.RequestID)
 		return response
@@ -263,7 +297,8 @@ func shardBridgeMutation(action string) bool {
 	switch action {
 	case "grant_item", "grant_cash", "admin_lifeskill", "admin_daily", "admin_craft_cash",
 		"admin_recycle", "admin_kimte", "admin_exchange", "admin_exchange_from", "admin_enhance",
-		"admin_transfer", "admin_reset_skill", "admin_book_purchase", "admin_book_train":
+		"admin_transfer", "admin_reset_skill", "admin_book_purchase", "admin_book_train",
+		"admin_reset_pk", "activity_buyback_request", "defense_publish":
 		return true
 	default:
 		return false
@@ -471,7 +506,7 @@ func (client *shardBridgeClient) flushOnline(ctx context.Context) {
 func (client *shardBridgeClient) call(ctx context.Context, input shardBridgeRequest) (shardBridgeResponse, error) {
 	timeout := 750 * time.Millisecond
 	switch input.Action {
-	case "admin_status", "admin_daily_granted":
+	case "admin_status", "admin_daily_granted", "defense_active", "activity_buyback_effect":
 		timeout = 250 * time.Millisecond
 		select {
 		case client.readSlots <- struct{}{}:
@@ -513,6 +548,11 @@ func (client *shardBridgeClient) call(ctx context.Context, input shardBridgeRequ
 }
 
 func (client *shardBridgeClient) request(input shardBridgeRequest, now time.Time) (string, error) {
+	return client.requestWithID(input, now, "")
+}
+
+func (client *shardBridgeClient) requestWithID(input shardBridgeRequest, now time.Time,
+	explicitID string) (string, error) {
 	if now.IsZero() {
 		return "", errors.New("issued time is required")
 	}
@@ -525,6 +565,16 @@ func (client *shardBridgeClient) request(input shardBridgeRequest, now time.Time
 	}
 	current := time.Now()
 	client.mu.Lock()
+	if explicitID != "" {
+		if existing, found := client.statuses[explicitID]; found && current.Before(existing.expiresAt) {
+			if existing.signature != signature {
+				client.mu.Unlock()
+				return "", errors.New("shard bridge idempotency key signature mismatch")
+			}
+			client.mu.Unlock()
+			return explicitID, nil
+		}
+	}
 	if existingID := client.mutationKeys[signature]; existingID != "" {
 		if existing, found := client.statuses[existingID]; found && current.Before(existing.expiresAt) {
 			client.mu.Unlock()
@@ -536,7 +586,10 @@ func (client *shardBridgeClient) request(input shardBridgeRequest, now time.Time
 		client.mu.Unlock()
 		return "", errors.New("shard bridge mutation status cache is full")
 	}
-	requestID := fmt.Sprintf("bridge-%s-%d", client.mutationPrefix, client.mutationSequence.Add(1))
+	requestID := explicitID
+	if requestID == "" {
+		requestID = fmt.Sprintf("bridge-%s-%d", client.mutationPrefix, client.mutationSequence.Add(1))
+	}
 	input.NowUnixNano = now.UnixNano()
 	input.IdempotencyKey = requestID
 	pending := shardBridgePending{requestID: requestID, input: input}
@@ -630,6 +683,12 @@ func (client *shardBridgeClient) refreshRead(ctx context.Context, pending shardB
 			entry.refreshAt = now.Add(24 * time.Hour)
 		} else {
 			entry.refreshAt = now.Add(shardBridgeDailyRefresh)
+		}
+	case "activity_buyback_effect":
+		if output.Found && output.EffectPhase >= adminqueue.ActivityBuybackEffectDone {
+			entry.refreshAt = now.Add(10 * time.Minute)
+		} else {
+			entry.refreshAt = now.Add(time.Second)
 		}
 	default:
 		entry.refreshAt = now.Add(time.Second)
@@ -881,6 +940,61 @@ func (client *shardBridgeClient) RequestSkillBookPurchase(role string, faction, 
 }
 func (client *shardBridgeClient) RequestSkillBookTrain(role string, now time.Time) (string, error) {
 	return client.request(shardBridgeRequest{Action: "admin_book_train", Role: role}, now)
+}
+func (client *shardBridgeClient) RequestResetPKValue(role string, expected int32, generation uint64, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_reset_pk", Role: role, ExpectedPK: expected, Generation: generation}, now)
+}
+func (client *shardBridgeClient) RequestDuLongReputeConvert(role, periodKey string,
+	tokenLevel, camp, class uint8, generation uint64, now time.Time) (string, error) {
+
+	requestID := adminqueue.DuLongReputeRequestID(role, periodKey, tokenLevel, camp, class)
+	return client.requestWithID(shardBridgeRequest{
+		Action: "admin_du_long_repute", Role: role, PeriodKey: periodKey,
+		TokenLevel: tokenLevel, ReputeCamp: camp, ReputeClass: class, Generation: generation,
+	}, now, requestID)
+}
+func (client *shardBridgeClient) NextActivityBuyback(role string, now time.Time) (adminqueue.ActivityBuybackCandidate, bool, string) {
+	if now.IsZero() || strings.TrimSpace(role) == "" {
+		return adminqueue.ActivityBuybackCandidate{}, false, "invalid_candidate_query"
+	}
+	key := "buyback:next:" + strings.ToLower(strings.TrimSpace(role))
+	output, valid := client.cachedRead(key, shardBridgeRequest{
+		Action: "activity_buyback_next", Role: role, NowUnixNano: now.UnixNano(),
+	})
+	if !valid {
+		return adminqueue.ActivityBuybackCandidate{}, false, "candidate_snapshot_pending"
+	}
+	return output.Buyback, output.Found, output.Reason
+}
+func (client *shardBridgeClient) RequestActivityBuybackDay(role string,
+	candidate adminqueue.ActivityBuybackCandidate, now time.Time) (string, error) {
+	return client.requestWithID(shardBridgeRequest{
+		Action: "activity_buyback_request", Role: role, Buyback: candidate,
+	}, now, candidate.RequestID)
+}
+func (client *shardBridgeClient) ActivityBuybackEffectPhase(role, requestID string,
+	now time.Time) (int, bool) {
+	if now.IsZero() || strings.TrimSpace(role) == "" || strings.TrimSpace(requestID) == "" {
+		return 0, false
+	}
+	key := "buyback:effect:" + strings.ToLower(strings.TrimSpace(role)) + ":" + requestID
+	output, valid := client.cachedRead(key, shardBridgeRequest{
+		Action: "activity_buyback_effect", Role: role, RequestID: requestID,
+		NowUnixNano: now.UnixNano(),
+	})
+	return output.EffectPhase, valid && output.Found
+}
+func (client *shardBridgeClient) PublishDefenseIncident(incident adminqueue.DefenseIncident, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "defense_publish", Incident: incident}, now)
+}
+func (client *shardBridgeClient) ActiveDefenseIncident(now time.Time) (adminqueue.DefenseIncident, bool) {
+	if now.IsZero() {
+		return adminqueue.DefenseIncident{}, false
+	}
+	output, valid := client.cachedRead("defense:active", shardBridgeRequest{
+		Action: "defense_active", NowUnixNano: now.UnixNano(),
+	})
+	return output.Incident, valid && output.Found && output.Incident.Active(now)
 }
 func (client *shardBridgeClient) OperationStatus(requestID string) (string, string, bool) {
 	client.mu.Lock()

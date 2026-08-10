@@ -146,10 +146,13 @@ func configFromEnvironment() logConfig {
 			directory = "logs"
 		}
 	}
-	maxFileBytes := envMegabytes("BOT_LOG_MAX_FILE_MB", 64)
-	maxTotalBytes := envMegabytes("BOT_LOG_MAX_TOTAL_MB", 2048)
-	if maxTotalBytes < maxFileBytes {
-		maxTotalBytes = maxFileBytes
+	maxFileBytes := envMegabytes("BOT_LOG_MAX_FILE_MB", 64, 128)
+	maxTotalBytes := envMegabytes("BOT_LOG_MAX_TOTAL_MB", 1024, 1024)
+	// Keep several archives even when an operator configures a file size that
+	// is too close to the fleet cap. The supervisor partitions both values per
+	// shard before this process starts.
+	if maximumFileBytes := maxTotalBytes / 4; maxFileBytes > maximumFileBytes {
+		maxFileBytes = maximumFileBytes
 	}
 
 	levels := make(map[logGroup]logLevel, len(allGroups))
@@ -179,13 +182,13 @@ func defaultLogLevel(group logGroup) logLevel {
 	}
 }
 
-func envMegabytes(name string, fallback int64) int64 {
+func envMegabytes(name string, fallback, maximum int64) int64 {
 	value := strings.TrimSpace(os.Getenv(name))
 	if value == "" {
 		return fallback * 1024 * 1024
 	}
 	parsed, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || parsed < 1 || parsed > 1024*1024 {
+	if err != nil || parsed < 1 || parsed > maximum {
 		return fallback * 1024 * 1024
 	}
 	return parsed * 1024 * 1024
@@ -310,6 +313,7 @@ type rotatingSink struct {
 	queuePeak    atomic.Uint64
 	reportedDrop uint64
 	reportedErr  uint64
+	flushQueued  atomic.Bool
 }
 
 func openRotatingSink(config logConfig) (*rotatingSink, error) {
@@ -391,8 +395,19 @@ func (sink *rotatingSink) sync() error {
 	return sink.requestFlush(true)
 }
 
-func (sink *rotatingSink) flush() error {
-	return sink.requestFlush(false)
+// requestFlushAsync coalesces session-close flushes. Hundreds of bots can
+// disconnect together; making each worker wait on the shared sink turns a disk
+// stall into a reconnect convoy. The periodic flush remains the durability
+// backstop when the queue is full.
+func (sink *rotatingSink) requestFlushAsync() {
+	if sink == nil || !sink.flushQueued.CompareAndSwap(false, true) {
+		return
+	}
+	select {
+	case sink.queue <- sinkRecord{now: time.Now(), flush: true}:
+	default:
+		sink.flushQueued.Store(false)
+	}
 }
 
 func (sink *rotatingSink) requestFlush(syncFile bool) error {
@@ -532,7 +547,11 @@ func (sink *rotatingSink) processRecord(record sinkRecord) (uint64, uint64, uint
 			sink.closeCurrentLocked()
 			reportSinkError(err)
 		}
-		record.result <- err
+		if record.result != nil {
+			record.result <- err
+		} else {
+			sink.flushQueued.Store(false)
+		}
 		return 0, 0, boolCount(err != nil)
 	}
 	// Rotation follows disk-write time, while the line keeps its enqueue
@@ -663,8 +682,18 @@ func (sink *rotatingSink) enforceTotalCapLocked() error {
 		}
 		return files[left].name < files[right].name
 	})
+	// Reserve enough room for the active file to grow to its rotation limit;
+	// otherwise archives at exactly maxTotalBytes could let disk usage exceed
+	// the fleet cap by one whole file before the next rotation.
+	allowedTotal := sink.maxTotalBytes
+	if remainingCurrent := sink.maxFileBytes - sink.size; remainingCurrent > 0 {
+		allowedTotal -= remainingCurrent
+	}
+	if allowedTotal < 0 {
+		allowedTotal = 0
+	}
 	for _, file := range files {
-		if total <= sink.maxTotalBytes {
+		if total <= allowedTotal {
 			break
 		}
 		if err := os.Remove(file.path); err != nil && !os.IsNotExist(err) {
@@ -725,6 +754,10 @@ func groupForEvent(event string) logGroup {
 	switch {
 	case hasAnyPrefix(upper, "COMBAT_", "CAST_", "AURA_", "SKILL_", "TARGET_", "PARTY_BRAIN_"):
 		return groupCombat
+	case hasAnyPrefix(upper, "GS_GAMECODE_REPLY_OK", "GS_GAMECODE_SESSION_SUMMARY"):
+		// GameCode success is a bounded UAT/reconnect health signal. Keep its
+		// summary visible even when packet-detail logging is disabled.
+		return groupTask
 	case hasAnyPrefix(upper, "MOVE_", "FOLLOW_", "SPREAD_", "MOUNT_", "TELEPORT_", "WANDER_", "ORG_TRAVEL_"):
 		return groupMovement
 	case hasAnyPrefix(upper, "ORG_", "ORGANIZATION_", "TEAM_", "BOT_TEAM_"):

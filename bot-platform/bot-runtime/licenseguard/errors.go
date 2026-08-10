@@ -7,6 +7,7 @@ var (
 	ErrActivationRequired     = errors.New("activation is required")
 	ErrLicenseStateMissing    = errors.New("protected license state is missing")
 	ErrQuotaAnchorMissing     = errors.New("machine-wide quota anchor is missing")
+	ErrProtectedStateInvalid  = errors.New("protected license state is invalid")
 	ErrLicenseMissing         = errors.New("license file is missing")
 	ErrIssuerKeyNotConfigured = errors.New("trusted issuer public key is not pinned (embedded key is all zero)")
 	ErrIssuerKeyIntegrity     = errors.New("trusted issuer public key integrity check failed")

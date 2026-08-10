@@ -18,25 +18,29 @@ const maxTrackedGameServers = 64
 // endpoint. The existing process bucket remains the aggregate safety net;
 // this layer prevents one busy GS from consuming the whole process budget.
 type gsPacketBudgetRegistry struct {
-	mu       sync.Mutex
-	rate     int
-	burst    int
-	interval time.Duration
-	byServer map[string]*gsPacketBudget
+	mu          sync.Mutex
+	rate        int
+	burst       int
+	combatRate  int
+	combatBurst int
+	interval    time.Duration
+	byServer    map[string]*gsPacketBudget
 }
 
 type gsPacketBudget struct {
 	limiter *botbehavior.PacketLimiter
+	combat  *gsCombatCostBudget
 	metrics *gsNetworkMetrics
 }
 
-func newGSPacketBudgetRegistry(rate, burst int, intervals ...time.Duration) *gsPacketBudgetRegistry {
+func newGSPacketBudgetRegistry(rate, burst, combatRate, combatBurst int,
+	intervals ...time.Duration) *gsPacketBudgetRegistry {
 	interval := time.Minute
 	if len(intervals) > 0 && intervals[0] > 0 {
 		interval = intervals[0]
 	}
 	return &gsPacketBudgetRegistry{
-		rate: rate, burst: burst, interval: interval,
+		rate: rate, burst: burst, combatRate: combatRate, combatBurst: combatBurst, interval: interval,
 		byServer: make(map[string]*gsPacketBudget),
 	}
 }
@@ -59,6 +63,7 @@ func (registry *gsPacketBudgetRegistry) For(address net.Addr) *gsPacketBudget {
 	}
 	budget := &gsPacketBudget{
 		limiter: botbehavior.NewPacketLimiter(registry.rate, registry.burst),
+		combat:  newGSCombatCostBudget(registry.combatRate, registry.combatBurst),
 		metrics: newGSNetworkMetrics(key, registry.interval),
 	}
 	registry.byServer[key] = budget
@@ -77,9 +82,14 @@ type gsNetworkMetrics struct {
 	sessionsStarted atomic.Uint64
 	sessionsEnded   atomic.Uint64
 
-	allowed          [networkMetricLaneCount]atomic.Uint64
-	throttledGS      [networkMetricLaneCount]atomic.Uint64
-	throttledProcess [networkMetricLaneCount]atomic.Uint64
+	allowed                    [networkMetricLaneCount]atomic.Uint64
+	throttledGS                [networkMetricLaneCount]atomic.Uint64
+	throttledProcess           [networkMetricLaneCount]atomic.Uint64
+	combatCostAllowed          atomic.Uint64
+	combatCostThrottled        atomic.Uint64
+	combatWorkUnitsAllowed     atomic.Uint64
+	combatScheduleUnitsAllowed atomic.Uint64
+	combatWorkUnitsThrottled   atomic.Uint64
 
 	packetsIn  atomic.Uint64
 	bytesIn    atomic.Uint64
@@ -115,6 +125,10 @@ type gsNetworkWindow struct {
 	allowed                                  [networkMetricLaneCount]uint64
 	throttledGS                              [networkMetricLaneCount]uint64
 	throttledProcess                         [networkMetricLaneCount]uint64
+	combatCostAllowed, combatCostThrottled   uint64
+	combatWorkUnitsAllowed                   uint64
+	combatScheduleUnitsAllowed               uint64
+	combatWorkUnitsThrottled                 uint64
 	protocolUnknown, protocolDesync          uint64
 	protocolAnomalies, protocolFailClosed    uint64
 	reconnects, reconnectNetwork             uint64
@@ -195,6 +209,20 @@ func (metrics *gsNetworkMetrics) packetThrottled(lane botbehavior.PacketLane, pe
 	metrics.throttledProcess[index].Add(1)
 }
 
+func (metrics *gsNetworkMetrics) combatCostResult(workUnits uint32, scheduleUnits uint16, allowed bool) {
+	if metrics == nil {
+		return
+	}
+	if allowed {
+		metrics.combatCostAllowed.Add(1)
+		metrics.combatWorkUnitsAllowed.Add(uint64(workUnits))
+		metrics.combatScheduleUnitsAllowed.Add(uint64(scheduleUnits))
+		return
+	}
+	metrics.combatCostThrottled.Add(1)
+	metrics.combatWorkUnitsThrottled.Add(uint64(workUnits))
+}
+
 func (metrics *gsNetworkMetrics) received(frameBytes, packetCount int) {
 	if metrics == nil {
 		return
@@ -251,7 +279,12 @@ func (metrics *gsNetworkMetrics) windowSnapshot() gsNetworkWindow {
 		reconnects:         metrics.reconnects.Load(), reconnectNetwork: metrics.reconnectNetwork.Load(),
 		reconnectTimeout: metrics.reconnectTimeout.Load(), reconnectProtocol: metrics.reconnectProtocol.Load(),
 		reconnectRecovery: metrics.reconnectRecovery.Load(), reconnectLicense: metrics.reconnectLicense.Load(),
-		reconnectOther: metrics.reconnectOther.Load(),
+		reconnectOther:             metrics.reconnectOther.Load(),
+		combatCostAllowed:          metrics.combatCostAllowed.Load(),
+		combatCostThrottled:        metrics.combatCostThrottled.Load(),
+		combatWorkUnitsAllowed:     metrics.combatWorkUnitsAllowed.Load(),
+		combatScheduleUnitsAllowed: metrics.combatScheduleUnitsAllowed.Load(),
+		combatWorkUnitsThrottled:   metrics.combatWorkUnitsThrottled.Load(),
 	}
 	for index := 0; index < networkMetricLaneCount; index++ {
 		snapshot.allowed[index] = metrics.allowed[index].Load()
@@ -263,25 +296,30 @@ func (metrics *gsNetworkMetrics) windowSnapshot() gsNetworkWindow {
 
 func networkWindowDelta(current, previous gsNetworkWindow) gsNetworkWindow {
 	delta := gsNetworkWindow{
-		packetsIn:          current.packetsIn - previous.packetsIn,
-		bytesIn:            current.bytesIn - previous.bytesIn,
-		packetsOut:         current.packetsOut - previous.packetsOut,
-		bytesOut:           current.bytesOut - previous.bytesOut,
-		sendFailures:       current.sendFailures - previous.sendFailures,
-		sendRejected:       current.sendRejected - previous.sendRejected,
-		readWakes:          current.readWakes - previous.readWakes,
-		partialReadWakes:   current.partialReadWakes - previous.partialReadWakes,
-		protocolUnknown:    current.protocolUnknown - previous.protocolUnknown,
-		protocolDesync:     current.protocolDesync - previous.protocolDesync,
-		protocolAnomalies:  current.protocolAnomalies - previous.protocolAnomalies,
-		protocolFailClosed: current.protocolFailClosed - previous.protocolFailClosed,
-		reconnects:         current.reconnects - previous.reconnects,
-		reconnectNetwork:   current.reconnectNetwork - previous.reconnectNetwork,
-		reconnectTimeout:   current.reconnectTimeout - previous.reconnectTimeout,
-		reconnectProtocol:  current.reconnectProtocol - previous.reconnectProtocol,
-		reconnectRecovery:  current.reconnectRecovery - previous.reconnectRecovery,
-		reconnectLicense:   current.reconnectLicense - previous.reconnectLicense,
-		reconnectOther:     current.reconnectOther - previous.reconnectOther,
+		packetsIn:                  current.packetsIn - previous.packetsIn,
+		bytesIn:                    current.bytesIn - previous.bytesIn,
+		packetsOut:                 current.packetsOut - previous.packetsOut,
+		bytesOut:                   current.bytesOut - previous.bytesOut,
+		sendFailures:               current.sendFailures - previous.sendFailures,
+		sendRejected:               current.sendRejected - previous.sendRejected,
+		readWakes:                  current.readWakes - previous.readWakes,
+		partialReadWakes:           current.partialReadWakes - previous.partialReadWakes,
+		protocolUnknown:            current.protocolUnknown - previous.protocolUnknown,
+		protocolDesync:             current.protocolDesync - previous.protocolDesync,
+		protocolAnomalies:          current.protocolAnomalies - previous.protocolAnomalies,
+		protocolFailClosed:         current.protocolFailClosed - previous.protocolFailClosed,
+		reconnects:                 current.reconnects - previous.reconnects,
+		reconnectNetwork:           current.reconnectNetwork - previous.reconnectNetwork,
+		reconnectTimeout:           current.reconnectTimeout - previous.reconnectTimeout,
+		reconnectProtocol:          current.reconnectProtocol - previous.reconnectProtocol,
+		reconnectRecovery:          current.reconnectRecovery - previous.reconnectRecovery,
+		reconnectLicense:           current.reconnectLicense - previous.reconnectLicense,
+		reconnectOther:             current.reconnectOther - previous.reconnectOther,
+		combatCostAllowed:          current.combatCostAllowed - previous.combatCostAllowed,
+		combatCostThrottled:        current.combatCostThrottled - previous.combatCostThrottled,
+		combatWorkUnitsAllowed:     current.combatWorkUnitsAllowed - previous.combatWorkUnitsAllowed,
+		combatScheduleUnitsAllowed: current.combatScheduleUnitsAllowed - previous.combatScheduleUnitsAllowed,
+		combatWorkUnitsThrottled:   current.combatWorkUnitsThrottled - previous.combatWorkUnitsThrottled,
 	}
 	for index := 0; index < networkMetricLaneCount; index++ {
 		delta.allowed[index] = current.allowed[index] - previous.allowed[index]
@@ -334,6 +372,16 @@ func (metrics *gsNetworkMetrics) maybeReport(log *botlog.Logger, now time.Time) 
 		"partial_read_wakes_window", window.partialReadWakes,
 		"exempt_packets_total", metrics.exemptPackets.Load(),
 		"allowed_combat_total", total.allowed[0], "allowed_combat_window", window.allowed[0],
+		"combat_cost_allowed_total", total.combatCostAllowed,
+		"combat_cost_allowed_window", window.combatCostAllowed,
+		"combat_cost_throttled_total", total.combatCostThrottled,
+		"combat_cost_throttled_window", window.combatCostThrottled,
+		"combat_work_units_allowed_total", total.combatWorkUnitsAllowed,
+		"combat_work_units_allowed_window", window.combatWorkUnitsAllowed,
+		"combat_schedule_units_allowed_total", total.combatScheduleUnitsAllowed,
+		"combat_schedule_units_allowed_window", window.combatScheduleUnitsAllowed,
+		"combat_work_units_throttled_total", total.combatWorkUnitsThrottled,
+		"combat_work_units_throttled_window", window.combatWorkUnitsThrottled,
 		"allowed_movement_total", total.allowed[1], "allowed_movement_window", window.allowed[1],
 		"allowed_other_total", total.allowed[2], "allowed_other_window", window.allowed[2],
 		"throttled_gs_combat_total", total.throttledGS[0],

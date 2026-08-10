@@ -16,6 +16,47 @@ $script:FleetLogPath = ''
 $script:Utf8NoBom = New-Object Text.UTF8Encoding($false)
 $script:FleetLogMaxFileBytes = 16MB
 $script:FleetLogMaxTotalBytes = 64MB
+$script:FleetDiagnosticDiskCeilingMB = 1024
+$script:FleetDiagnosticHeadroomMB = 64
+$script:FleetAggregateLogMaxTotalMB = $script:FleetDiagnosticDiskCeilingMB - $script:FleetDiagnosticHeadroomMB
+$script:SupervisorMaxLineBytes = 256KB
+$script:FleetLogFailureReported = $false
+$script:SensitiveBotSettingNamePattern = '(?i)(?:PASSWORD|PASSPHRASE|PASS|SECRET|TOKEN|PRIVATE_KEY|API_KEY|AUTH|CREDENTIAL|COOKIE|DSN)'
+
+function Limit-Utf8Line {
+    param(
+        [AllowEmptyString()]
+        [string]$Line,
+        [long]$MaximumBytes
+    )
+
+    if ($null -eq $Line) {
+        return ''
+    }
+    if ($MaximumBytes -lt 64) {
+        throw 'MaximumBytes is too small for a diagnostic line.'
+    }
+    if ($script:Utf8NoBom.GetByteCount($Line) -le $MaximumBytes) {
+        return $Line
+    }
+
+    $suffix = ' diagnostic_line_truncated=true'
+    $budget = $MaximumBytes - $script:Utf8NoBom.GetByteCount($suffix)
+    $low = 0
+    $high = $Line.Length
+    while ($low -lt $high) {
+        $middle = [int][math]::Ceiling(($low + $high) / 2.0)
+        if ($script:Utf8NoBom.GetByteCount($Line.Substring(0, $middle)) -le $budget) {
+            $low = $middle
+        } else {
+            $high = $middle - 1
+        }
+    }
+    if ($low -gt 0 -and [char]::IsHighSurrogate($Line[$low - 1])) {
+        $low--
+    }
+    return $Line.Substring(0, $low) + $suffix
+}
 
 function Write-RotatingLines {
     param(
@@ -30,7 +71,15 @@ function Write-RotatingLines {
     }
     $directory = [IO.Path]::GetDirectoryName($Path)
     [void][IO.Directory]::CreateDirectory($directory)
-    $payload = ($Lines -join [Environment]::NewLine) + [Environment]::NewLine
+    $lineCount = [math]::Max(1, $Lines.Count)
+    $newlineBytes = $script:Utf8NoBom.GetByteCount([Environment]::NewLine)
+    $perLineBudget = [long][math]::Floor(($MaxFileBytes - ($lineCount * $newlineBytes)) / [double]$lineCount)
+    if ($perLineBudget -lt 64) {
+        throw "Batch log có quá nhiều dòng cho giới hạn file: $Path"
+    }
+    $maximumLineBytes = [math]::Min($script:SupervisorMaxLineBytes, $perLineBudget)
+    $boundedLines = @($Lines | ForEach-Object { Limit-Utf8Line -Line ([string]$_) -MaximumBytes $maximumLineBytes })
+    $payload = ($boundedLines -join [Environment]::NewLine) + [Environment]::NewLine
     $payloadBytes = $script:Utf8NoBom.GetByteCount($payload)
     $currentSize = 0L
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
@@ -40,12 +89,17 @@ function Write-RotatingLines {
         $baseName = [IO.Path]::GetFileNameWithoutExtension($Path)
         $extension = [IO.Path]::GetExtension($Path)
         $stamp = [DateTimeOffset]::Now.ToString('yyyyMMdd-HHmmss.fff')
+        $rotated = $false
         for ($sequence = 1; $sequence -le 9999; $sequence++) {
             $archive = Join-Path $directory ('{0}-{1}-{2:D3}{3}' -f $baseName, $stamp, $sequence, $extension)
             if (-not (Test-Path -LiteralPath $archive)) {
                 Move-Item -LiteralPath $Path -Destination $archive
+                $rotated = $true
                 break
             }
+        }
+        if (-not $rotated) {
+            throw "Không tìm được tên archive trống để xoay log: $Path"
         }
     }
     [IO.File]::AppendAllText($Path, $payload, $script:Utf8NoBom)
@@ -117,7 +171,10 @@ function Write-FleetLog {
         try {
             Write-RotatingLines -Path $script:FleetLogPath -Lines @($line) -MaxFileBytes $script:FleetLogMaxFileBytes -MaxTotalBytes $script:FleetLogMaxTotalBytes
         } catch {
-            # Console remains authoritative when the optional supervisor log is unavailable.
+            if (-not $script:FleetLogFailureReported) {
+                $script:FleetLogFailureReported = $true
+                Write-Host ("{0} [ERROR] FLEET_LOG_WRITE_FAILED path={1} error={2}" -f $timestamp, $script:FleetLogPath, $_.Exception.Message)
+            }
         }
     }
 }
@@ -217,6 +274,109 @@ function Resolve-ConfiguredDirectory {
     return [IO.Path]::GetFullPath($path)
 }
 
+function Get-VolumeSpace {
+    param([string]$Path)
+
+    $volumeRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($Path))
+    if ([string]::IsNullOrWhiteSpace($volumeRoot)) {
+        throw "Không xác định được volume chứa đường dẫn: $Path"
+    }
+    $drive = New-Object IO.DriveInfo($volumeRoot)
+    if (-not $drive.IsReady) {
+        throw "Volume chưa sẵn sàng: $volumeRoot"
+    }
+    return [pscustomobject]@{
+        Root = $volumeRoot
+        AvailableFreeBytes = [long]$drive.AvailableFreeSpace
+        TotalBytes = [long]$drive.TotalSize
+    }
+}
+
+function Assert-SoakSetting {
+    param(
+        [Collections.Generic.Dictionary[string,string]]$Values,
+        [string]$Name,
+        [string]$Expected
+    )
+
+    $actual = (Get-Setting -Values $Values -Name $Name).Trim().ToLowerInvariant()
+    if ($actual -ne $Expected.ToLowerInvariant()) {
+        throw ("Profile soak yêu cầu {0}={1}; giá trị hiện tại là '{2}'." -f $Name, $Expected, $actual)
+    }
+}
+
+function Assert-SoakProfile {
+    param(
+        [Collections.Generic.Dictionary[string,string]]$Values,
+        [string]$Profile,
+        [int]$ExpectedBots,
+        [int]$ShardCount
+    )
+
+    switch ($Profile) {
+        'phase1-10-fsm' {
+            if ($ExpectedBots -ne 10) {
+                throw 'Profile phase1-10-fsm yêu cầu BOT_SOAK_EXPECTED_BOTS=10.'
+            }
+            if ($ShardCount -gt 3) {
+                throw 'Profile phase1-10-fsm chỉ hỗ trợ tối đa 3 shard để BOT_LOG_SAMPLE_SIZE=32 bao phủ đủ cả 10 bot trong trường hợp phân bố lệch.'
+            }
+            foreach ($setting in @(
+                @('BOT_LOG_TASK_TRANSITIONS', 'audit'),
+                @('BOT_LOG_TASK', 'detail'),
+                @('BOT_LOG_COMBAT', 'detail'),
+                @('BOT_LOG_ORG', 'detail'),
+                @('BOT_LOG_ITEM', 'detail'),
+                @('BOT_LOG_MOVEMENT', 'detail'),
+                @('BOT_LOG_PACKET', 'off'),
+                @('BOT_LOG_CONSOLE', 'summary'),
+                @('BOT_LOG_QUEUE_LINES', '32768'),
+                @('BOT_FLEET_CONSOLE_QUEUE_LINES', '1024'),
+                @('BOT_LOG_SAMPLE_SIZE', '32'),
+                @('BOT_LOG_SAMPLE_STATES', 'any'),
+                @('BOT_CAPTURE_PHASE6', 'false')
+            )) {
+                Assert-SoakSetting -Values $Values -Name $setting[0] -Expected $setting[1]
+            }
+        }
+        'phase2-300-load-pk' {
+            if ($ExpectedBots -ne 300) {
+                throw 'Profile phase2-300-load-pk yêu cầu BOT_SOAK_EXPECTED_BOTS=300.'
+            }
+            foreach ($setting in @(
+                @('BOT_LOG_TASK_TRANSITIONS', 'minimal'),
+                @('BOT_LOG_TASK', 'summary'),
+                @('BOT_LOG_COMBAT', 'summary'),
+                @('BOT_LOG_ORG', 'summary'),
+                @('BOT_LOG_ITEM', 'summary'),
+                @('BOT_LOG_MOVEMENT', 'summary'),
+                @('BOT_LOG_PACKET', 'off'),
+                @('BOT_LOG_CONSOLE', 'summary'),
+                @('BOT_LOG_QUEUE_LINES', '8192'),
+                @('BOT_FLEET_CONSOLE_QUEUE_LINES', '1024'),
+                @('BOT_LOG_SAMPLE_SIZE', '8'),
+                @('BOT_CAPTURE_PHASE6', 'true'),
+                @('BOT_CAPTURE_SLOTS', '1'),
+                @('BOT_CAPTURE_STATES', 'task:self_defense:running,lifecycle:dead')
+            )) {
+                Assert-SoakSetting -Values $Values -Name $setting[0] -Expected $setting[1]
+            }
+            $sampleStates = ',' + (Get-Setting -Values $Values -Name 'BOT_LOG_SAMPLE_STATES').ToUpperInvariant().Replace(' ', '') + ','
+            foreach ($required in @('TASK:FAILED_SAFE', 'TASK:FAILED_RETRYABLE', 'LIFECYCLE:DEAD', 'LIFECYCLE:REVIVING')) {
+                if (-not $sampleStates.Contains(',' + $required + ',')) {
+                    throw "Profile phase2-300-load-pk thiếu state lấy mẫu bắt buộc: $required"
+                }
+            }
+            if ($sampleStates.Contains(',ANY,')) {
+                throw 'Profile phase2-300-load-pk không cho BOT_LOG_SAMPLE_STATES=ANY vì sẽ khuếch đại detail ở tải 300 bot.'
+            }
+        }
+        default {
+            throw "BOT_SOAK_PROFILE không hỗ trợ: $Profile. Dùng phase1-10-fsm hoặc phase2-300-load-pk."
+        }
+    }
+}
+
 function Assert-BoundedFleetBudgets {
     param(
         [Collections.Generic.Dictionary[string,string]]$Values,
@@ -229,7 +389,8 @@ function Assert-BoundedFleetBudgets {
     }
     $pairs = @(
         @('BOT_PACKETS_PER_SECOND', 'BOT_PACKET_BURST', 600, 48),
-        @('BOT_GS_PACKETS_PER_SECOND', 'BOT_GS_PACKET_BURST', 180, 16)
+        @('BOT_GS_PACKETS_PER_SECOND', 'BOT_GS_PACKET_BURST', 72, 16),
+        @('BOT_GS_COMBAT_COST_PER_SECOND', 'BOT_GS_COMBAT_COST_BURST', 36, 16)
     )
     foreach ($pair in $pairs) {
         $rate = Get-IntegerSetting -Values $Values -Name $pair[0] -DefaultValue $pair[2] -Minimum 0 -Maximum 100000
@@ -341,7 +502,7 @@ function Get-SafeManifestSettings {
 
     $result = [ordered]@{}
     foreach ($key in @($Values.Keys | Sort-Object)) {
-        if ($key -match '(?i)(PASSWORD|SECRET|TOKEN|CREDENTIAL|PRIVATE_KEY)') {
+        if ($key -match $script:SensitiveBotSettingNamePattern) {
             $result[$key] = '<redacted>'
         } else {
             $result[$key] = $Values[$key]
@@ -394,6 +555,8 @@ function Write-RunManifest {
     param(
         [string]$Path,
         [string]$RunId,
+        [string]$Profile,
+        [int]$ExpectedBots,
         [string]$Executable,
         [string]$EnvironmentFile,
         [Collections.Generic.Dictionary[string,string]]$EnvironmentValues,
@@ -410,8 +573,15 @@ function Write-RunManifest {
         [long]$SupervisorLogMaxTotalBytes,
         [long]$MetricsMaxFileBytes,
         [long]$MetricsMaxTotalBytes,
+        [long]$StdoutMaxFileBytes,
+        [long]$StdoutMaxTotalBytes,
         [long]$StderrMaxFileBytes,
-        [long]$StderrMaxTotalBytes
+        [long]$StderrMaxTotalBytes,
+        [long]$CaptureMaxFileBytes,
+        [long]$CaptureMaxTotalBytes,
+        [string]$VolumeRoot,
+        [long]$FreeDiskBytesAtStart,
+        [int]$DiskReserveMB
     )
 
     $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
@@ -419,6 +589,11 @@ function Write-RunManifest {
     $environmentItem = Get-Item -LiteralPath $EnvironmentFile -ErrorAction Stop
     $safeSettings = Get-SafeManifestSettings -Values $EnvironmentValues
     $settingsJson = $safeSettings | ConvertTo-Json -Depth 4 -Compress
+    $metricsStreamCount = $ShardCount + 2
+    $aggregateLogMaxTotalBytes = ($RuntimeLogMaxTotalBytes * $ShardCount) + $SupervisorLogMaxTotalBytes + `
+        ($MetricsMaxTotalBytes * $metricsStreamCount) + ($StdoutMaxTotalBytes * $ShardCount) + `
+        ($StderrMaxTotalBytes * $ShardCount) + `
+        $CaptureMaxTotalBytes
     $shards = @()
     for ($index = 0; $index -lt $ShardCount; $index++) {
         $tag = 'shard-{0:D2}-of-{1:D2}' -f $index, $ShardCount
@@ -427,13 +602,14 @@ function Write-RunManifest {
             admin_port = $AdminBasePort + $index
             log_directory = Join-Path $LogRoot $tag
             runtime_log = Join-Path (Join-Path $LogRoot $tag) 'bots.log'
+            stdout_log = Join-Path (Join-Path $LogRoot $tag) 'worker-stdout.log'
             stderr_log = Join-Path (Join-Path $LogRoot $tag) 'worker-stderr.log'
             resource_metrics = Join-Path (Join-Path $LogRoot $tag) 'resource-metrics.csv'
             capture_directory = Join-Path $CaptureRoot $tag
         }
     }
     $manifest = [ordered]@{
-        schema_version = 1
+        schema_version = 2
         run_id = $RunId
         created_at = [DateTimeOffset]::Now.ToString('o')
         supervisor_pid = $PID
@@ -462,6 +638,34 @@ function Write-RunManifest {
             monitor_seconds = $MonitorSeconds
             observed_processes = $ObservedProcesses
         }
+        uat = [ordered]@{
+            profile = $Profile
+            expected_bots = $ExpectedBots
+            logging = [ordered]@{
+                task_transitions = Get-Setting -Values $EnvironmentValues -Name 'BOT_LOG_TASK_TRANSITIONS'
+                task = Get-Setting -Values $EnvironmentValues -Name 'BOT_LOG_TASK'
+                packet = Get-Setting -Values $EnvironmentValues -Name 'BOT_LOG_PACKET'
+                combat = Get-Setting -Values $EnvironmentValues -Name 'BOT_LOG_COMBAT'
+                organization = Get-Setting -Values $EnvironmentValues -Name 'BOT_LOG_ORG'
+                item = Get-Setting -Values $EnvironmentValues -Name 'BOT_LOG_ITEM'
+                movement = Get-Setting -Values $EnvironmentValues -Name 'BOT_LOG_MOVEMENT'
+                console = Get-Setting -Values $EnvironmentValues -Name 'BOT_LOG_CONSOLE'
+                runtime_queue_lines_per_shard = Get-Setting -Values $EnvironmentValues -Name 'BOT_LOG_QUEUE_LINES'
+                supervisor_console_queue_lines_per_stream = Get-Setting -Values $EnvironmentValues -Name 'BOT_FLEET_CONSOLE_QUEUE_LINES'
+                sample_size_fleet = Get-Setting -Values $EnvironmentValues -Name 'BOT_LOG_SAMPLE_SIZE'
+                sample_states = Get-Setting -Values $EnvironmentValues -Name 'BOT_LOG_SAMPLE_STATES'
+                capture_enabled = Get-Setting -Values $EnvironmentValues -Name 'BOT_CAPTURE_PHASE6'
+                capture_slots_fleet = Get-Setting -Values $EnvironmentValues -Name 'BOT_CAPTURE_SLOTS'
+                capture_states = Get-Setting -Values $EnvironmentValues -Name 'BOT_CAPTURE_STATES'
+            }
+        }
+        storage = [ordered]@{
+            volume_root = $VolumeRoot
+            free_bytes_at_start = $FreeDiskBytesAtStart
+            free_mb_at_start = [math]::Round($FreeDiskBytesAtStart / 1MB, 1)
+            required_free_mb_at_start = $script:FleetDiagnosticDiskCeilingMB + $DiskReserveMB
+            post_run_reserve_mb = $DiskReserveMB
+        }
         paths = [ordered]@{
             root = [IO.Path]::GetDirectoryName($Path)
             fleet_supervisor_log = Join-Path $LogRoot 'fleet-supervisor.log'
@@ -470,18 +674,38 @@ function Write-RunManifest {
             capture_root = $CaptureRoot
         }
         rotation = [ordered]@{
+            aggregate_log_max_total_mb = [math]::Round($aggregateLogMaxTotalBytes / 1MB, 1)
+            aggregate_content_ceiling_mb = $script:FleetAggregateLogMaxTotalMB
+            diagnostic_disk_ceiling_mb = $script:FleetDiagnosticDiskCeilingMB
+            filesystem_overhead_headroom_mb = $script:FleetDiagnosticHeadroomMB
+            runtime_stream_count = $ShardCount
             runtime_log_max_file_mb = [math]::Round($RuntimeLogMaxFileBytes / 1MB, 1)
             runtime_log_max_total_mb = [math]::Round($RuntimeLogMaxTotalBytes / 1MB, 1)
             supervisor_log_max_file_mb = [math]::Round($SupervisorLogMaxFileBytes / 1MB, 1)
             supervisor_log_max_total_mb = [math]::Round($SupervisorLogMaxTotalBytes / 1MB, 1)
+            metrics_stream_count = $metricsStreamCount
             metrics_max_file_mb = [math]::Round($MetricsMaxFileBytes / 1MB, 1)
             metrics_max_total_mb = [math]::Round($MetricsMaxTotalBytes / 1MB, 1)
+            stdout_stream_count = $ShardCount
+            stdout_max_file_mb = [math]::Round($StdoutMaxFileBytes / 1MB, 1)
+            stdout_max_total_mb = [math]::Round($StdoutMaxTotalBytes / 1MB, 1)
+            stderr_stream_count = $ShardCount
             stderr_max_file_mb = [math]::Round($StderrMaxFileBytes / 1MB, 1)
             stderr_max_total_mb = [math]::Round($StderrMaxTotalBytes / 1MB, 1)
+            capture_stream_count = $ShardCount
+            capture_max_file_mb = [math]::Round($CaptureMaxFileBytes / 1MB, 1)
+            capture_max_total_mb = [math]::Round($CaptureMaxTotalBytes / 1MB, 1)
         }
         shards = $shards
     }
-    [IO.File]::WriteAllText($Path, ($manifest | ConvertTo-Json -Depth 10), $script:Utf8NoBom)
+    $manifestBytes = $script:Utf8NoBom.GetBytes(($manifest | ConvertTo-Json -Depth 10))
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+    try {
+        $stream.Write($manifestBytes, 0, $manifestBytes.Length)
+        $stream.Flush($true)
+    } finally {
+        $stream.Dispose()
+    }
 }
 
 function Test-LocalTcpPort {
@@ -586,6 +810,63 @@ function Find-ExistingWorkers {
     return $result
 }
 
+function Register-WorkerStreamCapture {
+    param(
+        [Diagnostics.Process]$Process,
+        [string]$StreamName,
+        [string]$EventName,
+        [string]$BeginMethod,
+        [string]$Path,
+        [long]$MaxFileBytes,
+        [long]$MaxTotalBytes,
+        [int]$QueueLines
+    )
+
+    $queue = New-Object 'Collections.Concurrent.BlockingCollection[string]' ([int]$QueueLines)
+    $dropSignal = New-Object Threading.ManualResetEventSlim($false)
+    $capture = [pscustomobject]@{
+        Name = $StreamName
+        Path = $Path
+        Queue = $queue
+        DropSignal = $dropSignal
+        EventJob = $null
+        SourceIdentifier = ''
+        MaxFileBytes = $MaxFileBytes
+        MaxTotalBytes = $MaxTotalBytes
+    }
+    $capture.SourceIdentifier = 'KiemThe.LoginProbe.{0}.{1}.{2}' -f $StreamName, $Process.Id, ([guid]::NewGuid().ToString('N'))
+    try {
+        $capture.EventJob = Register-ObjectEvent -InputObject $Process -EventName $EventName -SourceIdentifier $capture.SourceIdentifier -MessageData $capture -Action {
+            if ($null -eq $EventArgs.Data) {
+                return
+            }
+            $text = [string]$EventArgs.Data
+            # Keep a bounded object in the event queue even if a child writes a huge line.
+            if ($text.Length -gt 4096) {
+                $text = $text.Substring(0, 4096) + ' source_line_truncated=true'
+            }
+            if (-not $Event.MessageData.Queue.TryAdd($text, 0)) {
+                [void]$Event.MessageData.DropSignal.Set()
+            }
+        }
+        if ($BeginMethod -eq 'stdout') {
+            $Process.BeginOutputReadLine()
+        } else {
+            $Process.BeginErrorReadLine()
+        }
+    } catch {
+        try { Unregister-Event -SourceIdentifier $capture.SourceIdentifier -ErrorAction SilentlyContinue } catch { }
+        if ($null -ne $capture.EventJob) {
+            try { Remove-Job -Job $capture.EventJob -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        try { $capture.Queue.CompleteAdding() } catch { }
+        try { $capture.Queue.Dispose() } catch { }
+        try { $capture.DropSignal.Dispose() } catch { }
+        throw
+    }
+    return $capture
+}
+
 function New-WorkerProcess {
     param(
         [string]$Executable,
@@ -598,13 +879,17 @@ function New-WorkerProcess {
         [string]$CaptureRoot,
         [string]$RunId,
         [Collections.Generic.Dictionary[string,string]]$EffectiveEnvironment,
+        [long]$StdoutMaxFileBytes,
+        [long]$StdoutMaxTotalBytes,
         [long]$StderrMaxFileBytes,
-        [long]$StderrMaxTotalBytes
+        [long]$StderrMaxTotalBytes,
+        [int]$ConsoleQueueLines
     )
 
     $tag = 'shard-{0:D2}-of-{1:D2}' -f $Index, $Count
     $workerLogDirectory = Join-Path $LogRoot $tag
     [void][IO.Directory]::CreateDirectory($workerLogDirectory)
+    $stdoutPath = Join-Path $workerLogDirectory 'worker-stdout.log'
     $stderrPath = Join-Path $workerLogDirectory 'worker-stderr.log'
     $startInfo = New-Object Diagnostics.ProcessStartInfo
     $startInfo.FileName = $Executable
@@ -612,6 +897,7 @@ function New-WorkerProcess {
     $startInfo.WorkingDirectory = $WorkingDirectory
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
     foreach ($entry in $EffectiveEnvironment.GetEnumerator()) {
         $startInfo.EnvironmentVariables[$entry.Key] = $entry.Value
@@ -636,71 +922,91 @@ function New-WorkerProcess {
         $process.Dispose()
         throw
     }
-    $stderrQueue = New-Object 'Collections.Concurrent.ConcurrentQueue[string]'
-    $sourceIdentifier = 'KiemThe.LoginProbe.Stderr.{0}.{1}' -f $process.Id, ([guid]::NewGuid().ToString('N'))
-    $eventJob = $null
+    $captures = New-Object 'System.Collections.Generic.List[object]'
     try {
-        $eventJob = Register-ObjectEvent -InputObject $process -EventName ErrorDataReceived -SourceIdentifier $sourceIdentifier -MessageData $stderrQueue -Action {
-            if ($null -ne $EventArgs.Data) {
-                $Event.MessageData.Enqueue([string]$EventArgs.Data)
-            }
-        }
-        $process.BeginErrorReadLine()
+        $captures.Add((Register-WorkerStreamCapture -Process $process -StreamName 'stdout' -EventName OutputDataReceived -BeginMethod stdout -Path $stdoutPath -MaxFileBytes $StdoutMaxFileBytes -MaxTotalBytes $StdoutMaxTotalBytes -QueueLines $ConsoleQueueLines))
+        $captures.Add((Register-WorkerStreamCapture -Process $process -StreamName 'stderr' -EventName ErrorDataReceived -BeginMethod stderr -Path $stderrPath -MaxFileBytes $StderrMaxFileBytes -MaxTotalBytes $StderrMaxTotalBytes -QueueLines $ConsoleQueueLines))
     } catch {
-        try { Unregister-Event -SourceIdentifier $sourceIdentifier -ErrorAction SilentlyContinue } catch { }
-        if ($null -ne $eventJob) {
-            try { Remove-Job -Job $eventJob -Force -ErrorAction SilentlyContinue } catch { }
+        foreach ($capture in $captures) {
+            try { Unregister-Event -SourceIdentifier $capture.SourceIdentifier -ErrorAction SilentlyContinue } catch { }
+            if ($null -ne $capture.EventJob) {
+                try { Remove-Job -Job $capture.EventJob -Force -ErrorAction SilentlyContinue } catch { }
+            }
+            try { $capture.Queue.CompleteAdding() } catch { }
+            try { $capture.Queue.Dispose() } catch { }
+            try { $capture.DropSignal.Dispose() } catch { }
         }
         try { $process.Kill() } catch { }
         try { [void]$process.WaitForExit(5000) } catch { }
         $process.Dispose()
         throw
     }
-    $capture = [pscustomobject]@{
-        Path = $stderrPath
-        Queue = $stderrQueue
-        EventJob = $eventJob
-        SourceIdentifier = $sourceIdentifier
-        MaxFileBytes = $StderrMaxFileBytes
-        MaxTotalBytes = $StderrMaxTotalBytes
-    }
-    $process | Add-Member -MemberType NoteProperty -Name SupervisorErrorCapture -Value $capture
+    $process | Add-Member -MemberType NoteProperty -Name SupervisorConsoleCaptures -Value $captures.ToArray()
+    $process | Add-Member -MemberType NoteProperty -Name SupervisorOutputCapture -Value $captures[0]
+    $process | Add-Member -MemberType NoteProperty -Name SupervisorErrorCapture -Value $captures[1]
     return $process
 }
 
-function Drain-WorkerErrorCapture {
+function Drain-WorkerConsoleCapture {
     param([Diagnostics.Process]$Process)
 
     if ($null -eq $Process) {
         return
     }
-    $property = $Process.PSObject.Properties['SupervisorErrorCapture']
+    $property = $Process.PSObject.Properties['SupervisorConsoleCaptures']
     if ($null -eq $property) {
         return
     }
-    $capture = $property.Value
-    $line = $null
-    while ($capture.Queue.TryDequeue([ref]$line)) {
-        Write-RotatingLines -Path $capture.Path -Lines @($line) -MaxFileBytes $capture.MaxFileBytes -MaxTotalBytes $capture.MaxTotalBytes
-        $line = $null
+    foreach ($capture in @($property.Value)) {
+        for ($batch = 0; $batch -lt 8; $batch++) {
+            $lines = New-Object 'System.Collections.Generic.List[string]'
+            for ($index = 0; $index -lt 256; $index++) {
+                $line = $null
+                if (-not $capture.Queue.TryTake([ref]$line, 0)) {
+                    break
+                }
+                $lines.Add([string]$line)
+            }
+            if ($capture.DropSignal.IsSet) {
+                $lines.Add(("ts={0} WORKER_{1}_BACKPRESSURE stream={1} dropped=true" -f ([DateTimeOffset]::Now.ToString('o'), $capture.Name.ToUpperInvariant())))
+                Write-FleetLog -Level ERROR -Message ("WORKER_{0}_BACKPRESSURE pid={1} dropped=true; UAT phải fail." -f $capture.Name.ToUpperInvariant(), $Process.Id)
+                $capture.DropSignal.Reset()
+            }
+            if ($lines.Count -eq 0) {
+                break
+            }
+            Write-RotatingLines -Path $capture.Path -Lines $lines.ToArray() -MaxFileBytes $capture.MaxFileBytes -MaxTotalBytes $capture.MaxTotalBytes
+        }
     }
 }
 
-function Close-WorkerErrorCapture {
+function Close-WorkerConsoleCapture {
     param([Diagnostics.Process]$Process)
 
     if ($null -eq $Process) {
         return
     }
-    $property = $Process.PSObject.Properties['SupervisorErrorCapture']
+    $property = $Process.PSObject.Properties['SupervisorConsoleCaptures']
     if ($null -eq $property) {
         return
     }
-    $capture = $property.Value
-    try { $Process.CancelErrorRead() } catch { }
-    try { Drain-WorkerErrorCapture -Process $Process } catch { }
-    try { Unregister-Event -SourceIdentifier $capture.SourceIdentifier -ErrorAction SilentlyContinue } catch { }
-    try { Remove-Job -Job $capture.EventJob -Force -ErrorAction SilentlyContinue } catch { }
+    foreach ($capture in @($property.Value)) {
+        if ($capture.Name -eq 'stdout') {
+            try { $Process.CancelOutputRead() } catch { }
+        } else {
+            try { $Process.CancelErrorRead() } catch { }
+        }
+        try { Unregister-Event -SourceIdentifier $capture.SourceIdentifier -ErrorAction SilentlyContinue } catch { }
+        if ($null -ne $capture.EventJob) {
+            try { Remove-Job -Job $capture.EventJob -Force -ErrorAction SilentlyContinue } catch { }
+        }
+    }
+    try { Drain-WorkerConsoleCapture -Process $Process } catch { }
+    foreach ($capture in @($property.Value)) {
+        try { $capture.Queue.CompleteAdding() } catch { }
+        try { $capture.Queue.Dispose() } catch { }
+        try { $capture.DropSignal.Dispose() } catch { }
+    }
 }
 
 function New-ShardState {
@@ -724,7 +1030,7 @@ function New-ShardState {
         PrivateMemoryMB = 0.0
         Handles = 0
         Threads = 0
-        StderrWarningSent = $false
+        ConsoleWarningSent = $false
     }
 }
 
@@ -785,26 +1091,94 @@ $memoryReserveMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEE
 $systemCpuCeiling = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_START_CPU_MAX_PERCENT' -DefaultValue 80 -Minimum 10 -Maximum 100
 $processMemoryWarningMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_PROCESS_MEMORY_WARN_MB' -DefaultValue 1024 -Minimum 64 -Maximum 1048576
 $fleetMemoryWarningMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_TOTAL_MEMORY_WARN_MB' -DefaultValue 4096 -Minimum 128 -Maximum 1048576
+$gsPrivateMemoryStartMaxMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_GS_PRIVATE_MEMORY_START_MAX_MB' -DefaultValue 2800 -Minimum 512 -Maximum 3800
 $allowUnbounded = Get-BooleanSetting -Values $environmentValues -Name 'BOT_FLEET_ALLOW_UNBOUNDED' -DefaultValue $false
 $metricsEnabled = Get-BooleanSetting -Values $environmentValues -Name 'BOT_FLEET_METRICS_ENABLED' -DefaultValue $false
 $fleetLogMaxFileMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_LOG_MAX_FILE_MB' -DefaultValue 16 -Minimum 1 -Maximum 4096
 $fleetLogMaxTotalMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_LOG_MAX_TOTAL_MB' -DefaultValue 64 -Minimum $fleetLogMaxFileMB -Maximum 1048576
-$metricsMaxFileMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_METRICS_MAX_FILE_MB' -DefaultValue 16 -Minimum 1 -Maximum 4096
-$metricsMaxTotalMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_METRICS_MAX_TOTAL_MB' -DefaultValue 128 -Minimum $metricsMaxFileMB -Maximum 1048576
+$metricsFleetMaxFileMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_METRICS_MAX_FILE_MB' -DefaultValue 16 -Minimum 1 -Maximum 4096
+$metricsFleetMaxTotalMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_METRICS_MAX_TOTAL_MB' -DefaultValue 128 -Minimum $metricsFleetMaxFileMB -Maximum 1048576
+$metricsStreamCount = $ShardCount + 2
+$metricsMaxTotalMB = [int][math]::Floor($metricsFleetMaxTotalMB / [double]$metricsStreamCount)
+if ($metricsMaxTotalMB -lt 1) {
+    throw ('BOT_FLEET_METRICS_MAX_TOTAL_MB={0} không đủ chia cho {1} luồng metric.' -f $metricsFleetMaxTotalMB, $metricsStreamCount)
+}
+$metricsMaxFileMB = [math]::Min($metricsFleetMaxFileMB, $metricsMaxTotalMB)
+$metricsMaxFileMB = [math]::Min($metricsMaxFileMB, [math]::Max(1, [int][math]::Floor($metricsMaxTotalMB / 4.0)))
+$metricsAggregateMaxTotalMB = $metricsMaxTotalMB * $metricsStreamCount
+$consoleQueueLines = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_CONSOLE_QUEUE_LINES' -DefaultValue 1024 -Minimum 1024 -Maximum 65536
+$stdoutFleetMaxFileMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_STDOUT_MAX_FILE_MB' -DefaultValue 32 -Minimum 1 -Maximum 4096
+$stdoutFleetMaxTotalMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_STDOUT_MAX_TOTAL_MB' -DefaultValue 128 -Minimum $stdoutFleetMaxFileMB -Maximum 1048576
+if ($stdoutFleetMaxTotalMB -lt (4 * $stdoutFleetMaxFileMB)) {
+    throw 'BOT_FLEET_STDOUT_MAX_TOTAL_MB phải lớn hơn hoặc bằng 4 lần BOT_FLEET_STDOUT_MAX_FILE_MB.'
+}
+$stdoutMaxTotalMB = [int][math]::Floor($stdoutFleetMaxTotalMB / [double]$ShardCount)
+if ($stdoutMaxTotalMB -lt 4) {
+    throw ('BOT_FLEET_STDOUT_MAX_TOTAL_MB={0} không đủ giữ nhiều file cho {1} shard.' -f $stdoutFleetMaxTotalMB, $ShardCount)
+}
+$stdoutMaxFileMB = [math]::Max(1, [int][math]::Floor($stdoutFleetMaxFileMB / [double]$ShardCount))
+$stdoutMaxFileMB = [math]::Min($stdoutMaxFileMB, [int][math]::Floor($stdoutMaxTotalMB / 4.0))
+$stdoutAggregateMaxTotalMB = $stdoutMaxTotalMB * $ShardCount
 $stderrFleetMaxFileMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_STDERR_MAX_FILE_MB' -DefaultValue 32 -Minimum 1 -Maximum 4096
-$stderrFleetMaxTotalMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_STDERR_MAX_TOTAL_MB' -DefaultValue 256 -Minimum $stderrFleetMaxFileMB -Maximum 1048576
+$stderrFleetMaxTotalMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_STDERR_MAX_TOTAL_MB' -DefaultValue 128 -Minimum $stderrFleetMaxFileMB -Maximum 1048576
+if ($stderrFleetMaxTotalMB -lt (4 * $stderrFleetMaxFileMB)) {
+    throw 'BOT_FLEET_STDERR_MAX_TOTAL_MB phải lớn hơn hoặc bằng 4 lần BOT_FLEET_STDERR_MAX_FILE_MB.'
+}
+$stderrMaxTotalMB = [int][math]::Floor($stderrFleetMaxTotalMB / [double]$ShardCount)
+if ($stderrMaxTotalMB -lt 4) {
+    throw ('BOT_FLEET_STDERR_MAX_TOTAL_MB={0} không đủ giữ nhiều file cho {1} shard.' -f $stderrFleetMaxTotalMB, $ShardCount)
+}
 $stderrMaxFileMB = [math]::Max(1, [math]::Floor($stderrFleetMaxFileMB / [double]$ShardCount))
-$stderrMaxTotalMB = [math]::Max($stderrMaxFileMB, [math]::Floor($stderrFleetMaxTotalMB / [double]$ShardCount))
+$stderrMaxFileMB = [math]::Min($stderrMaxFileMB, [int][math]::Floor($stderrMaxTotalMB / 4.0))
+$stderrAggregateMaxTotalMB = $stderrMaxTotalMB * $ShardCount
+$captureFleetMaxFileMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_CAPTURE_MAX_MB' -DefaultValue 1 -Minimum 1 -Maximum 4
+$captureFleetMaxTotalMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_CAPTURE_MAX_TOTAL_MB' -DefaultValue 128 -Minimum $captureFleetMaxFileMB -Maximum 4096
 $soakEnabled = Get-BooleanSetting -Values $environmentValues -Name 'BOT_SOAK_ENABLED' -DefaultValue $false
+$soakProfile = ''
+$soakExpectedBots = 0
+$soakDiskReserveMB = 0
+$soakVolumeSpace = $null
 $observedProcesses = Get-ObservedProcessNames -Configured (Get-Setting -Values $environmentValues -Name 'BOT_SOAK_OBSERVED_PROCESSES' -DefaultValue 'Gameserver,Gamecenter,Bishop,Goddess,S3Relay')
-$runtimeLogMaxFileMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_LOG_MAX_FILE_MB' -DefaultValue 64 -Minimum 1 -Maximum 4096
-$runtimeLogMaxTotalMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_LOG_MAX_TOTAL_MB' -DefaultValue 2048 -Minimum $runtimeLogMaxFileMB -Maximum 1048576
+if ($observedProcesses -notcontains 'Gameserver') {
+    $observedProcesses += 'Gameserver'
+}
+$runtimeLogFleetMaxFileMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_LOG_MAX_FILE_MB' -DefaultValue 64 -Minimum 1 -Maximum 128
+$runtimeLogRequestedFleetMaxTotalMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_LOG_MAX_TOTAL_MB' -DefaultValue 1024 -Minimum 1 -Maximum 1024
+if ($runtimeLogRequestedFleetMaxTotalMB -lt (4 * $runtimeLogFleetMaxFileMB)) {
+    throw 'BOT_LOG_MAX_TOTAL_MB phải lớn hơn hoặc bằng 4 lần BOT_LOG_MAX_FILE_MB để log luôn được xoay thành nhiều file.'
+}
+$nonRuntimeAggregateMaxTotalMB = $fleetLogMaxTotalMB + $metricsAggregateMaxTotalMB + `
+    $stdoutAggregateMaxTotalMB + $stderrAggregateMaxTotalMB + $captureFleetMaxTotalMB
+$runtimeLogAvailableFleetMaxTotalMB = $script:FleetAggregateLogMaxTotalMB - $nonRuntimeAggregateMaxTotalMB
+$runtimeLogMinimumFleetMaxTotalMB = 4 * $ShardCount
+if ($runtimeLogAvailableFleetMaxTotalMB -lt $runtimeLogMinimumFleetMaxTotalMB) {
+    throw ('Quota supervisor/metrics/stderr/capture dùng {0}MB, không còn tối thiểu {1}MB cho {2} runtime shard trong trần tổng {3}MB.' -f $nonRuntimeAggregateMaxTotalMB, $runtimeLogMinimumFleetMaxTotalMB, $ShardCount, $script:FleetAggregateLogMaxTotalMB)
+}
+$runtimeLogFleetMaxTotalMB = [math]::Min($runtimeLogRequestedFleetMaxTotalMB, $runtimeLogAvailableFleetMaxTotalMB)
+$runtimeLogMaxTotalMB = [int][math]::Floor($runtimeLogFleetMaxTotalMB / [double]$ShardCount)
+if ($runtimeLogMaxTotalMB -lt 4) {
+    throw ('BOT_LOG_MAX_TOTAL_MB={0} không đủ chia cho {1} shard; cần ít nhất 4 MB/shard để giữ nhiều file xoay.' -f $runtimeLogFleetMaxTotalMB, $ShardCount)
+}
+$runtimeLogMaxFileMB = [math]::Max(1, [int][math]::Floor($runtimeLogFleetMaxFileMB / [double]$ShardCount))
+$runtimeLogMaxFileMB = [math]::Min($runtimeLogMaxFileMB, [int][math]::Floor($runtimeLogMaxTotalMB / 4.0))
+$effectiveEnvironment['BOT_LOG_MAX_FILE_MB'] = [string]$runtimeLogMaxFileMB
+$effectiveEnvironment['BOT_LOG_MAX_TOTAL_MB'] = [string]$runtimeLogMaxTotalMB
+$effectiveEnvironment['BOT_SUPERVISOR_LOG_BUDGET_PER_SHARD'] = 'true'
+$effectiveEnvironment['BOT_CAPTURE_MAX_MB'] = [string]$captureFleetMaxFileMB
+$effectiveEnvironment['BOT_CAPTURE_MAX_TOTAL_MB'] = [string]$captureFleetMaxTotalMB
+$runtimeLogAggregateMaxTotalMB = $runtimeLogMaxTotalMB * $ShardCount
+$aggregateLogMaxTotalMB = $runtimeLogAggregateMaxTotalMB + $nonRuntimeAggregateMaxTotalMB
+if ($aggregateLogMaxTotalMB -gt $script:FleetAggregateLogMaxTotalMB) {
+    throw ('Lỗi nội bộ khi chia quota log: tổng {0}MB vượt trần {1}MB.' -f $aggregateLogMaxTotalMB, $script:FleetAggregateLogMaxTotalMB)
+}
 Assert-BoundedFleetBudgets -Values $environmentValues -AllowUnbounded $allowUnbounded
 
 $script:FleetLogMaxFileBytes = [long]$fleetLogMaxFileMB * 1MB
 $script:FleetLogMaxTotalBytes = [long]$fleetLogMaxTotalMB * 1MB
 $metricsMaxFileBytes = [long]$metricsMaxFileMB * 1MB
 $metricsMaxTotalBytes = [long]$metricsMaxTotalMB * 1MB
+$stdoutMaxFileBytes = [long]$stdoutMaxFileMB * 1MB
+$stdoutMaxTotalBytes = [long]$stdoutMaxTotalMB * 1MB
 $stderrMaxFileBytes = [long]$stderrMaxFileMB * 1MB
 $stderrMaxTotalBytes = [long]$stderrMaxTotalMB * 1MB
 
@@ -814,15 +1188,30 @@ if ($soakEnabled) {
     $metricsEnabled = $true
     $runId = Get-Setting -Values $environmentValues -Name 'BOT_SOAK_RUN_ID'
     if ([string]::IsNullOrWhiteSpace($runId)) {
-        $runId = [DateTimeOffset]::Now.ToString('yyyyMMdd-HHmmss') + '-' + $env:COMPUTERNAME
+        throw 'BOT_SOAK_RUN_ID là bắt buộc để hai lượt UAT không thể vô tình dùng chung thư mục.'
     }
     if ($runId.Length -gt 80 -or $runId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$' -or $runId.Contains('..')) {
         throw 'BOT_SOAK_RUN_ID chỉ được dùng chữ, số, dấu chấm, gạch ngang/gạch dưới; tối đa 80 ký tự và không chứa "..".'
     }
+    $soakProfile = (Get-Setting -Values $environmentValues -Name 'BOT_SOAK_PROFILE').ToLowerInvariant()
+    if ([string]::IsNullOrWhiteSpace($soakProfile)) {
+        throw 'BOT_SOAK_PROFILE là bắt buộc khi BOT_SOAK_ENABLED=true.'
+    }
+    $soakExpectedBots = Get-IntegerSetting -Values $environmentValues -Name 'BOT_SOAK_EXPECTED_BOTS' -DefaultValue 0 -Minimum 1 -Maximum 960
+    Assert-SoakProfile -Values $environmentValues -Profile $soakProfile -ExpectedBots $soakExpectedBots -ShardCount $ShardCount
+    $soakDiskReserveMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_SOAK_DISK_RESERVE_MB' -DefaultValue 2048 -Minimum 512 -Maximum 1048576
     $runRoot = Resolve-ConfiguredDirectory -Configured (Get-Setting -Values $environmentValues -Name 'BOT_SOAK_RUN_ROOT') -Fallback 'soak-runs' -Root $runtimeRoot
     $logRoot = Join-Path $runRoot $runId
     $captureRoot = Join-Path $logRoot 'captures'
     $runManifestPath = Join-Path $logRoot 'run-manifest.json'
+    $soakVolumeSpace = Get-VolumeSpace -Path $runRoot
+    $requiredFreeMB = $script:FleetDiagnosticDiskCeilingMB + $soakDiskReserveMB
+    if ($soakVolumeSpace.AvailableFreeBytes -lt ([long]$requiredFreeMB * 1MB)) {
+        throw ('Không đủ dung lượng cho soak run: volume={0}, free={1}MB, cần tối thiểu {2}MB gồm trần chẩn đoán và reserve.' -f $soakVolumeSpace.Root, [math]::Round($soakVolumeSpace.AvailableFreeBytes / 1MB, 1), $requiredFreeMB)
+    }
+    $effectiveEnvironment['BOT_SOAK_PROFILE'] = $soakProfile
+    $effectiveEnvironment['BOT_SOAK_EXPECTED_BOTS'] = [string]$soakExpectedBots
+    $effectiveEnvironment['BOT_SOAK_DISK_RESERVE_MB'] = [string]$soakDiskReserveMB
 } else {
     $logRoot = Resolve-ConfiguredDirectory -Configured (Get-Setting -Values $environmentValues -Name 'BOT_LOG_DIR') -Fallback 'logs' -Root $runtimeRoot
     $captureRoot = Resolve-ConfiguredDirectory -Configured (Get-Setting -Values $environmentValues -Name 'BOT_CAPTURE_DIR') -Fallback 'captures' -Root $runtimeRoot
@@ -830,21 +1219,22 @@ if ($soakEnabled) {
 
 Write-FleetLog -Level INFO -Message ("Cấu hình hợp lệ: shards={0}, affinity={1}, admin_ports={2}..{3}, env={4}" -f $ShardCount, $affinity, $adminBasePort, ($adminBasePort + $ShardCount - 1), $EnvironmentPath)
 Write-FleetLog -Level INFO -Message 'Ngân sách đăng nhập/packet trong ENV là trần toàn fleet và được runtime chia theo shard; supervisor không chia lần hai.'
+Write-FleetLog -Level INFO -Message ("Quota log runtime: yêu_cầu={0}MB, fleet_hiệu_lực={1}MB; mỗi shard file={2}MB, total={3}MB; tổng worker tối đa={4}MB." -f $runtimeLogRequestedFleetMaxTotalMB, $runtimeLogFleetMaxTotalMB, $runtimeLogMaxFileMB, $runtimeLogMaxTotalMB, $runtimeLogAggregateMaxTotalMB)
+Write-FleetLog -Level INFO -Message ("Quota disk chẩn đoán toàn fleet: runtime={0}MB, supervisor={1}MB, metrics={2}MB/{3} luồng, stdout={4}MB, stderr={5}MB, capture={6}MB; content={7}MB/{8}MB, disk_ceiling={9}MB, overhead_headroom={10}MB." -f $runtimeLogAggregateMaxTotalMB, $fleetLogMaxTotalMB, $metricsAggregateMaxTotalMB, $metricsStreamCount, $stdoutAggregateMaxTotalMB, $stderrAggregateMaxTotalMB, $captureFleetMaxTotalMB, $aggregateLogMaxTotalMB, $script:FleetAggregateLogMaxTotalMB, $script:FleetDiagnosticDiskCeilingMB, $script:FleetDiagnosticHeadroomMB)
 if ($soakEnabled) {
-    Write-FleetLog -Level INFO -Message ("Soak profile hợp lệ: run_id={0}, thư_mục={1}, metrics={2}s, process_quan_sát={3}." -f $runId, $logRoot, $monitorSeconds, ($observedProcesses -join ','))
+    Write-FleetLog -Level INFO -Message ("Soak profile hợp lệ: run_id={0}, profile={1}, expected_bots={2}, thư_mục={3}, metrics={4}s, process_quan_sát={5}." -f $runId, $soakProfile, $soakExpectedBots, $logRoot, $monitorSeconds, ($observedProcesses -join ','))
 }
 if ($ValidateOnly) {
     Write-FleetLog -Level INFO -Message 'VALIDATION_OK; không khởi động process.'
     exit 0
 }
 
-if ($soakEnabled -and (Test-Path -LiteralPath $logRoot)) {
-    throw "Thư mục soak đã tồn tại: $logRoot. Dùng BOT_SOAK_RUN_ID mới để không trộn bằng chứng giữa hai lượt chạy."
+if (-not $soakEnabled) {
+    [void][IO.Directory]::CreateDirectory($logRoot)
+    [void][IO.Directory]::CreateDirectory($captureRoot)
+    $script:FleetLogPath = Join-Path $logRoot 'fleet-supervisor.log'
+    Write-FleetLog -Level INFO -Message ("Ghi nhật ký supervisor tại {0}; log bot/capture được tách thư mục theo shard." -f $script:FleetLogPath)
 }
-[void][IO.Directory]::CreateDirectory($logRoot)
-[void][IO.Directory]::CreateDirectory($captureRoot)
-$script:FleetLogPath = Join-Path $logRoot 'fleet-supervisor.log'
-Write-FleetLog -Level INFO -Message ("Ghi nhật ký supervisor tại {0}; log bot/capture được tách thư mục theo shard." -f $script:FleetLogPath)
 
 $mutexHash = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($ExecutablePath.ToLowerInvariant()))
 $mutexSuffix = ([BitConverter]::ToString($mutexHash).Replace('-', '').Substring(0, 20))
@@ -857,6 +1247,7 @@ try {
     Write-FleetLog -Level WARN -Message 'Không tạo được mutex toàn máy; dùng mutex trong phiên Windows hiện tại. Named account lease vẫn chặn login trùng.'
 }
 $mutexOwned = $false
+$runReservationStream = $null
 try {
     try {
         $mutexOwned = $supervisorMutex.WaitOne(0, $false)
@@ -872,15 +1263,41 @@ try {
         throw 'Soak run mới không nhận worker đã chạy sẵn vì không thể chứng minh đường dẫn log/ENV mà process cũ đã kế thừa. Hãy dừng fleet cũ có kiểm soát rồi dùng run_id mới.'
     }
     if ($soakEnabled) {
+        if (Test-Path -LiteralPath $logRoot) {
+            throw "Thư mục soak đã tồn tại: $logRoot. Dùng BOT_SOAK_RUN_ID mới để không trộn bằng chứng giữa hai lượt chạy."
+        }
+        $soakVolumeSpace = Get-VolumeSpace -Path $logRoot
+        $requiredFreeMB = $script:FleetDiagnosticDiskCeilingMB + $soakDiskReserveMB
+        if ($soakVolumeSpace.AvailableFreeBytes -lt ([long]$requiredFreeMB * 1MB)) {
+            throw ('Dung lượng đã thay đổi trước lúc khóa run: free={0}MB, cần {1}MB.' -f [math]::Round($soakVolumeSpace.AvailableFreeBytes / 1MB, 1), $requiredFreeMB)
+        }
+        [void][IO.Directory]::CreateDirectory($logRoot)
+        [void][IO.Directory]::CreateDirectory($captureRoot)
+        $reservationPath = Join-Path $logRoot 'run-reservation.lock'
+        try {
+            $runReservationStream = [IO.File]::Open($reservationPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+        } catch {
+            throw "Không khóa độc quyền được run_id '$runId': $($_.Exception.Message)"
+        }
+        $reservationText = "run_id=$runId`nprofile=$soakProfile`nexpected_bots=$soakExpectedBots`nsupervisor_pid=$PID`ncreated_at=$([DateTimeOffset]::Now.ToString('o'))`n"
+        $reservationBytes = $script:Utf8NoBom.GetBytes($reservationText)
+        $runReservationStream.Write($reservationBytes, 0, $reservationBytes.Length)
+        $runReservationStream.Flush($true)
+        $script:FleetLogPath = Join-Path $logRoot 'fleet-supervisor.log'
+        Write-FleetLog -Level NOTICE -Message ("UAT_RUN_RESERVED run_id={0} profile={1} expected_bots={2} path={3} free_mb={4}." -f $runId, $soakProfile, $soakExpectedBots, $logRoot, [math]::Round($soakVolumeSpace.AvailableFreeBytes / 1MB, 1))
+        Write-FleetLog -Level INFO -Message ("UAT_DIAGNOSTIC_QUOTA content={0}MB/{1}MB disk_ceiling={2}MB reserve={3}MB." -f $aggregateLogMaxTotalMB, $script:FleetAggregateLogMaxTotalMB, $script:FleetDiagnosticDiskCeilingMB, $soakDiskReserveMB)
         $effectiveEnvironment['BOT_SOAK_RUN_ID'] = $runId
         $effectiveEnvironment['BOT_SOAK_ENABLED'] = 'true'
-        Write-RunManifest -Path $runManifestPath -RunId $runId -Executable $ExecutablePath -EnvironmentFile $EnvironmentPath -EnvironmentValues $effectiveEnvironment `
+        Write-RunManifest -Path $runManifestPath -RunId $runId -Profile $soakProfile -ExpectedBots $soakExpectedBots -Executable $ExecutablePath -EnvironmentFile $EnvironmentPath -EnvironmentValues $effectiveEnvironment `
             -ShardCount $ShardCount -Affinity $affinity -AdminBasePort $adminBasePort -LogRoot $logRoot -CaptureRoot $captureRoot `
             -MonitorSeconds $monitorSeconds -ObservedProcesses $observedProcesses `
             -RuntimeLogMaxFileBytes ([long]$runtimeLogMaxFileMB * 1MB) -RuntimeLogMaxTotalBytes ([long]$runtimeLogMaxTotalMB * 1MB) `
             -SupervisorLogMaxFileBytes $script:FleetLogMaxFileBytes -SupervisorLogMaxTotalBytes $script:FleetLogMaxTotalBytes `
             -MetricsMaxFileBytes $metricsMaxFileBytes -MetricsMaxTotalBytes $metricsMaxTotalBytes `
-            -StderrMaxFileBytes $stderrMaxFileBytes -StderrMaxTotalBytes $stderrMaxTotalBytes
+            -StdoutMaxFileBytes $stdoutMaxFileBytes -StdoutMaxTotalBytes $stdoutMaxTotalBytes `
+            -StderrMaxFileBytes $stderrMaxFileBytes -StderrMaxTotalBytes $stderrMaxTotalBytes `
+            -CaptureMaxFileBytes ([long]$captureFleetMaxFileMB * 1MB) -CaptureMaxTotalBytes ([long]$captureFleetMaxTotalMB * 1MB) `
+            -VolumeRoot $soakVolumeSpace.Root -FreeDiskBytesAtStart $soakVolumeSpace.AvailableFreeBytes -DiskReserveMB $soakDiskReserveMB
         Write-FleetLog -Level NOTICE -Message ("Đã khóa manifest cho lượt soak tại {0}." -f $runManifestPath)
     }
     $states = New-Object 'System.Collections.Generic.List[object]'
@@ -913,11 +1330,11 @@ try {
                 continue
             }
             try {
-                Drain-WorkerErrorCapture -Process $state.Process
+                Drain-WorkerConsoleCapture -Process $state.Process
             } catch {
-                if (-not $state.StderrWarningSent) {
-                    Write-FleetLog -Level WARN -Message ("Không ghi được stderr có rotation cho shard {0}: {1}" -f $state.Index, $_.Exception.Message)
-                    $state.StderrWarningSent = $true
+                if (-not $state.ConsoleWarningSent) {
+                    Write-FleetLog -Level WARN -Message ("Không ghi được stdout/stderr có rotation cho shard {0}: {1}" -f $state.Index, $_.Exception.Message)
+                    $state.ConsoleWarningSent = $true
                 }
             }
             $exited = $false
@@ -929,6 +1346,10 @@ try {
             if (-not $exited) {
                 continue
             }
+
+            # Process.WaitForExit also waits for asynchronous stdout/stderr events.
+            try { $state.Process.WaitForExit() } catch { }
+            try { Drain-WorkerConsoleCapture -Process $state.Process } catch { }
 
             $exitCode = -1
             try { $exitCode = $state.Process.ExitCode } catch { }
@@ -956,7 +1377,7 @@ try {
             }
             $state.NextStartAt = $now.AddSeconds($delay)
             Write-FleetLog -Level WARN -Message ("Worker thoát: shard={0}/{1}, pid={2}, exit={3}, uptime={4}s, restart_sau={5}s." -f $state.Index, $ShardCount, $state.Process.Id, $exitCode, $uptimeSeconds, $delay)
-            Close-WorkerErrorCapture -Process $state.Process
+            Close-WorkerConsoleCapture -Process $state.Process
             $state.Process.Dispose()
             $state.Process = $null
             if ($state.Index -eq 0) {
@@ -1000,6 +1421,7 @@ try {
                     continue
                 }
             }
+            $observedMetrics = @(Get-ObservedProcessMetrics -Names $observedProcesses -CpuState $observedCpuState -Now $now)
 
             if ($metricsEnabled) {
                 try {
@@ -1024,7 +1446,7 @@ try {
                             -Values @($metricTimestamp,$state.Index,$ShardCount,$statusValue,$pidValue,$state.CpuPercent,$state.MemoryMB,$state.PrivateMemoryMB,$state.Handles,$state.Threads,$uptimeValue,$state.Failures) `
                             -MaxFileBytes $metricsMaxFileBytes -MaxTotalBytes $metricsMaxTotalBytes
                     }
-                    foreach ($observed in @(Get-ObservedProcessMetrics -Names $observedProcesses -CpuState $observedCpuState -Now $now)) {
+                    foreach ($observed in $observedMetrics) {
                         Write-RotatingCsvRow -Path $observedMetricsPath `
                             -Columns @('timestamp','process_name','pid','cpu_percent','working_set_mb','private_memory_mb','handles','threads','uptime_seconds') `
                             -Values @($metricTimestamp,$observed.Name,$observed.Pid,$observed.CpuPercent,$observed.WorkingSetMB,$observed.PrivateMemoryMB,$observed.Handles,$observed.Threads,$observed.UptimeSeconds) `
@@ -1056,6 +1478,11 @@ try {
             foreach ($state in $states) {
                 if ($state.MemoryMB -gt $processMemoryWarningMB) {
                     $pressureReasons.Add(('shard_{0}_RAM={1}MB>{2}MB' -f $state.Index, $state.MemoryMB, $processMemoryWarningMB))
+                }
+            }
+            foreach ($observed in $observedMetrics) {
+                if ($observed.Name -ieq 'Gameserver' -and $observed.PrivateMemoryMB -gt $gsPrivateMemoryStartMaxMB) {
+                    $pressureReasons.Add(('GS_pid_{0}_private={1}MB>{2}MB' -f $observed.Pid, $observed.PrivateMemoryMB, $gsPrivateMemoryStartMaxMB))
                 }
             }
             if ($pressureReasons.Count -eq 0) {
@@ -1104,14 +1531,14 @@ try {
                 continue
             }
             try {
-                $worker = New-WorkerProcess -Executable $ExecutablePath -WorkingDirectory $runtimeRoot -Index $state.Index -Count $ShardCount -Affinity $affinity -AdminBasePort $adminBasePort -LogRoot $logRoot -CaptureRoot $captureRoot -RunId $runId -EffectiveEnvironment $effectiveEnvironment -StderrMaxFileBytes $stderrMaxFileBytes -StderrMaxTotalBytes $stderrMaxTotalBytes
+                $worker = New-WorkerProcess -Executable $ExecutablePath -WorkingDirectory $runtimeRoot -Index $state.Index -Count $ShardCount -Affinity $affinity -AdminBasePort $adminBasePort -LogRoot $logRoot -CaptureRoot $captureRoot -RunId $runId -EffectiveEnvironment $effectiveEnvironment -StdoutMaxFileBytes $stdoutMaxFileBytes -StdoutMaxTotalBytes $stdoutMaxTotalBytes -StderrMaxFileBytes $stderrMaxFileBytes -StderrMaxTotalBytes $stderrMaxTotalBytes -ConsoleQueueLines $consoleQueueLines
                 $state.Process = $worker
                 $state.StartedAt = $now
                 $state.LastCpuTime = [TimeSpan]::Zero
                 $state.LastCpuSampleAt = [DateTimeOffset]::MinValue
-                $state.StderrWarningSent = $false
+                $state.ConsoleWarningSent = $false
                 $lastStartAt = $now
-                Write-FleetLog -Level NOTICE -Message ("Đã start worker cố định: shard={0}/{1}, pid={2}, admin=127.0.0.1:{3}, stderr={4}." -f $state.Index, $ShardCount, $worker.Id, ($adminBasePort + $state.Index), $worker.SupervisorErrorCapture.Path)
+                Write-FleetLog -Level NOTICE -Message ("Đã start worker cố định: shard={0}/{1}, pid={2}, admin=127.0.0.1:{3}, stdout={4}, stderr={5}." -f $state.Index, $ShardCount, $worker.Id, ($adminBasePort + $state.Index), $worker.SupervisorOutputCapture.Path, $worker.SupervisorErrorCapture.Path)
             } catch {
                 $state.Failures++
                 $delay = Get-RestartDelaySeconds -Failures $state.Failures -Minimum $restartMinimumSeconds -Maximum $restartMaximumSeconds -Index $state.Index
@@ -1125,6 +1552,9 @@ try {
     }
 } finally {
     Write-FleetLog -Level NOTICE -Message 'Supervisor dừng; các worker đang online không bị kill để tránh disconnect/login burst.'
+    if ($null -ne $runReservationStream) {
+        try { $runReservationStream.Dispose() } catch { }
+    }
     if ($mutexOwned) {
         try { $supervisorMutex.ReleaseMutex() } catch { }
     }

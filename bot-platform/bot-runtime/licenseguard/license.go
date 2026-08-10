@@ -84,13 +84,16 @@ func validateLicensePayload(payload LicensePayload, installationPublicKey ed2551
 		return fmt.Errorf("%w: generation must be positive", ErrInvalidEnvelope)
 	}
 	if !validBotLimit(payload.MaxBots) {
-		return fmt.Errorf("%w: max_bots must be one of 60, 120, 240, 480, or 960", ErrInvalidEnvelope)
+		return fmt.Errorf("%w: max_bots must be one of 60, 120, 240, 300, 480, or 960", ErrInvalidEnvelope)
 	}
 	if payload.QuotaGeneration == 0 {
 		return fmt.Errorf("%w: quota_generation must be positive", ErrInvalidEnvelope)
 	}
 	if payload.IssuedAt <= 0 || payload.ExpiresAt <= payload.IssuedAt {
 		return fmt.Errorf("%w: invalid license time range", ErrInvalidEnvelope)
+	}
+	if payload.ExpiresAt-payload.IssuedAt > int64(maximumLicenseValidity/time.Second) {
+		return fmt.Errorf("%w: license validity exceeds 30 days", ErrInvalidEnvelope)
 	}
 	if payload.MaxAppVersion != 0 && payload.MinAppVersion > payload.MaxAppVersion {
 		return fmt.Errorf("%w: minimum version exceeds maximum", ErrInvalidEnvelope)
@@ -144,7 +147,7 @@ func validateLicenseTime(payload LicensePayload, now time.Time, futureTolerance 
 
 func validBotLimit(maxBots uint32) bool {
 	switch maxBots {
-	case 60, 120, 240, 480, 960:
+	case 60, 120, 240, 300, 480, 960:
 		return true
 	default:
 		return false

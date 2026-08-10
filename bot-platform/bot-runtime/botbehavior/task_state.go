@@ -17,6 +17,7 @@ const (
 	TaskGroupGuild       TaskGroup = "GUILD"
 	TaskGroupMaintenance TaskGroup = "MAINTENANCE"
 	TaskGroupNormal      TaskGroup = "NORMAL"
+	TaskGroupEmergency   TaskGroup = "EMERGENCY"
 
 	TaskGroupFutureBoss         TaskGroup = "FUTURE_BOSS"
 	TaskGroupFutureBachHoDuong  TaskGroup = "FUTURE_BACH_HO_DUONG"
@@ -143,11 +144,14 @@ const (
 	TaskIDFriendship           TaskID = "FRIENDSHIP"
 	TaskIDTradeShell           TaskID = "TRADE_SHELL"
 	TaskIDReturnHome           TaskID = "RETURN_TO_HOME_MAP"
+	TaskIDSelfDefense          TaskID = "SELF_DEFENSE"
 )
 
 // Priorities are ordered from highest to lowest inside each requested group.
 // Large gaps leave room for deployment policy without changing task identity.
 const (
+	TaskPrioritySelfDefense = 2300
+
 	// Snapshot requests stay below every combat step. They refresh read-only
 	// state and must never take a scheduler turn or lease ahead of live combat.
 	TaskPriorityRefreshServerTime   = 1530
@@ -633,6 +637,8 @@ func taskWatchdogTimeout(id TaskID, group TaskGroup) time.Duration {
 		return organizationTaskWatchdogTimeout
 	}
 	switch id {
+	case TaskIDAutoAcceptNormalTeam, TaskIDReturnHome:
+		return organizationTaskWatchdogTimeout
 	case TaskIDClaimCash, TaskIDClaimCraftRecipe, TaskIDClaimDailyEnergy,
 		TaskIDRepairEquipment, TaskIDEquipNewEquipment, TaskIDTradeShell:
 		return defaultTaskWatchdogTimeout

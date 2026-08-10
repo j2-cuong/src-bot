@@ -43,6 +43,31 @@ type Config struct {
 	Phase7ClockStaleAfter         time.Duration
 	Phase7ClockDiscontinuityLimit time.Duration
 
+	// The authoritative GS clock is shared by Phase 7 and Phase 8, but its
+	// runtime configuration is no longer coupled to a Phase 7 schedule file.
+	ServerClockEnabled            bool
+	ServerClockTimezone           string
+	ServerClockScope              string
+	ServerClockRefreshInterval    time.Duration
+	ServerClockStaleAfter         time.Duration
+	ServerClockDiscontinuityLimit time.Duration
+
+	// Phase 8 mutation gates are independent and fail closed by default.
+	Phase8ClockEnabled          bool
+	Phase8ClockTimezone         string
+	Phase8ShadowEnabled         bool
+	Phase8PrestigeDirectEnabled bool
+	Phase8PrestigeLedgerReady   bool
+	Phase8BuybackDirectEnabled  bool
+	Phase8BuybackHooksReady     bool
+	Phase8BuybackLedgerReady    bool
+	Phase8YoulongDirectEnabled  bool
+	Phase8YoulongHooksReady     bool
+
+	// Chat is opt-in so a new build cannot unexpectedly speak on public or
+	// private channels before its response policy has been reviewed.
+	ChatEnabled bool
+
 	// CombatShadow enables Phase 6 observation and planning only. The remaining
 	// combat switches permit specific outbound behavior and stay off by default.
 	CombatShadow    bool
@@ -69,7 +94,8 @@ type Config struct {
 	CombatCanaryPartyMax int
 	// AuraDamageQuota caps the number of damage-aura bots in one process.
 	AuraDamageQuota int
-	// MaxConcurrentEngaged caps bots holding the process-wide combat lease.
+	// MaxConcurrentEngaged caps bots holding the fleet combat lease. Multi-shard
+	// startup apportions this value before each process creates its local quota.
 	// Zero disables this additional cap.
 	MaxConcurrentEngaged int
 	// Governor rates là trần gói theo nhóm hành động (spec 09 §3.4): combat,
@@ -309,6 +335,20 @@ func DefaultConfig() Config {
 		Phase7ClockRefreshInterval:      5 * time.Minute,
 		Phase7ClockStaleAfter:           15 * time.Minute,
 		Phase7ClockDiscontinuityLimit:   2 * time.Minute,
+		ServerClockEnabled:              false,
+		ServerClockRefreshInterval:      5 * time.Minute,
+		ServerClockStaleAfter:           15 * time.Minute,
+		ServerClockDiscontinuityLimit:   2 * time.Minute,
+		Phase8ClockEnabled:              false,
+		Phase8ShadowEnabled:             false,
+		Phase8PrestigeDirectEnabled:     false,
+		Phase8PrestigeLedgerReady:       false,
+		Phase8BuybackDirectEnabled:      false,
+		Phase8BuybackHooksReady:         false,
+		Phase8BuybackLedgerReady:        false,
+		Phase8YoulongDirectEnabled:      false,
+		Phase8YoulongHooksReady:         false,
+		ChatEnabled:                     false,
 		CombatShadow:                    false,
 		CombatCast:                      false,
 		CombatBuff:                      false,
@@ -327,9 +367,9 @@ func DefaultConfig() Config {
 		CombatCastFloor:                 time.Second,
 		CombatCanaryPartyMax:            3,
 		AuraDamageQuota:                 60,
-		// All bots may participate in PK. Packet governors and the per-bot
-		// in-flight cast guard smooth load without parking whole combatants.
-		MaxConcurrentEngaged:    0,
+		// Every bot may gather and enable PK, while only a fair rotating subset
+		// can create active combat work on the 32-bit GameServer at once.
+		MaxConcurrentEngaged:    60,
 		CombatBudgetPerSecond:   300,
 		MovementBudgetPerSecond: 180,
 		DialogBudgetPerSecond:   24,

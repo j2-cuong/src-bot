@@ -2,12 +2,21 @@ package botbehavior
 
 import "time"
 
-const homeReturnPollInterval = time.Second
+const (
+	homeReturnPollInterval    = time.Second
+	homeReturnWatchdogBackoff = 30 * time.Minute
+)
 
 func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	if b == nil || b.config.HomeMapID <= 0 {
 		return taskNotApplicable("home_map_not_configured")
 	}
+	if context.Now.Before(b.homeReturnSuppressedUntil) {
+		return TaskEvaluation{Status: TaskStatusCooldown,
+			TriggerReason: "home_return_watchdog_backoff", BlockReason: "next_eligible_at",
+			NextEligibleAt: b.homeReturnSuppressedUntil}
+	}
+	b.homeReturnSuppressedUntil = time.Time{}
 	if b.world == nil || b.traveler == nil {
 		return taskParked("home_travel_unavailable")
 	}
@@ -17,6 +26,16 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	}
 	if currentMapID == b.config.HomeMapID {
 		return taskNotApplicable("already_on_home_map")
+	}
+	if context.State.PendingOperation == "home_travel" &&
+		(hasLeaseKind(context.State.HeldLeases, LeaseItem) ||
+			hasLeaseKind(context.State.HeldLeases, LeaseDialog)) {
+		if retained, pending := b.organizationTravelWaitLeases(TaskIDReturnHome); pending {
+			// Once an item/dialog stage has started, drain its bounded receipt/map
+			// transition before an event takes ownership. Cancelling here cannot
+			// revoke the packet and would leave a late map change in another FSM.
+			return taskWaitingReceiptWithLeases(context, "home_travel_transaction_pending", retained)
+		}
 	}
 	if activity, provided := activityStateFromSnapshot(context.Snapshot); provided && activity.Known && !activity.Normal() {
 		return taskParked("activity_gate:" + string(activity.Gate))

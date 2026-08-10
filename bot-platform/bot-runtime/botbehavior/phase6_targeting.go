@@ -88,9 +88,15 @@ type phase6HostilePlayerKey struct {
 type phase6HostileParty struct {
 	mu        sync.RWMutex
 	attackers map[uint32]time.Time
+	touchedAt time.Time
 }
 
 var phase6HostilePlayers sync.Map
+
+var phase6HostilePrune struct {
+	sync.Mutex
+	last time.Time
+}
 
 func phase6HostilePartyFor(key phase6HostilePlayerKey) *phase6HostileParty {
 	if stored, exists := phase6HostilePlayers.Load(key); exists {
@@ -186,17 +192,88 @@ func (b *Bot) observePhase6PartyAttacker(cast gscombat.SkillCast, now time.Time)
 	if !b.phase6PartyMemberNpcID(uint32(cast.MpsY)) {
 		return
 	}
-	launcher, known := b.world.Entity(cast.LauncherID)
-	if !known || launcher.Kind != 1 || b.phase6PartyMemberNpcID(cast.LauncherID) {
+	targetNPCID := uint32(cast.MpsY)
+	target, targetKnown := b.world.Entity(targetNPCID)
+	if !targetKnown {
+		if self, selfKnown := b.world.Self(); selfKnown && self.ID == targetNPCID {
+			target, targetKnown = self, true
+		}
+	}
+	if !targetKnown || target.Kind != 1 {
 		return
 	}
+	launcher, known := b.world.Entity(cast.LauncherID)
+	if !known || launcher.Kind != 1 || launcher.PlayerID == 0 ||
+		b.phase6PartyMemberNpcID(cast.LauncherID) {
+		return
+	}
+	if !phase6HostileCastEvidence(cast, launcher, target, now) {
+		return
+	}
+	b.publishSelfDefenseIncident(cast.LauncherID, targetNPCID, launcher, target, now)
 	key := b.phase6HostilePlayerKey()
 	party := phase6HostilePartyFor(key)
 	party.mu.Lock()
 	party.attackers[cast.LauncherID] = now.Add(phase6HostilePlayerTTL)
+	party.touchedAt = now
 	party.mu.Unlock()
+	phase6PruneHostilePlayerRegistry(now)
 	b.log.Debug("TARGET_HOSTILE_PLAYER_OBSERVED", "npc_id", cast.LauncherID,
 		"party_target_npc_id", cast.MpsY)
+}
+
+func phase6HostileCastEvidence(cast gscombat.SkillCast, launcher, target gsworld.Entity, now time.Time) bool {
+	if profile, known := gsfightplan.Canonical().Profile(int32(cast.SkillID)); known {
+		switch profile.Relation {
+		case "enemy":
+			return true
+		case "ally", "allynoself", "self", "revivable", "teamnoself":
+			return false
+		}
+		if profile.IsDamage {
+			return true
+		}
+	}
+	if !launcher.HasCurrentCamp || !target.HasCurrentCamp ||
+		launcher.CurrentCampObservedAt.IsZero() || target.CurrentCampObservedAt.IsZero() ||
+		launcher.CurrentCampObservedAt.After(now) || target.CurrentCampObservedAt.After(now) ||
+		now.Sub(launcher.CurrentCampObservedAt) > selfDefenseAttackerFresh ||
+		now.Sub(target.CurrentCampObservedAt) > selfDefenseAttackerFresh {
+		return false
+	}
+	hostile, known := phase6CurrentCampHostility(target.CurrentCamp, launcher.CurrentCamp)
+	return known && hostile
+}
+
+func phase6PruneHostilePlayerRegistry(now time.Time) {
+	phase6HostilePrune.Lock()
+	if !phase6HostilePrune.last.IsZero() && now.Sub(phase6HostilePrune.last) < 30*time.Second {
+		phase6HostilePrune.Unlock()
+		return
+	}
+	phase6HostilePrune.last = now
+	phase6HostilePrune.Unlock()
+
+	phase6HostilePlayers.Range(func(key, value any) bool {
+		party, ok := value.(*phase6HostileParty)
+		if !ok || party == nil {
+			phase6HostilePlayers.Delete(key)
+			return true
+		}
+		party.mu.Lock()
+		for npcID, until := range party.attackers {
+			if !now.Before(until) {
+				delete(party.attackers, npcID)
+			}
+		}
+		empty := len(party.attackers) == 0
+		stale := party.touchedAt.IsZero() || !now.Before(party.touchedAt.Add(phase6HostilePlayerTTL))
+		party.mu.Unlock()
+		if empty && stale {
+			phase6HostilePlayers.CompareAndDelete(key, party)
+		}
+		return true
+	})
 }
 
 func (b *Bot) phase6PartyMemberNpcID(npcID uint32) bool {
@@ -221,7 +298,8 @@ func (b *Bot) phase6PartyMemberNpcID(npcID uint32) bool {
 // one read lock. Combat target scans are frequent and a per-candidate RLock
 // causes needless contention when many bots share the same party registry.
 func (b *Bot) phase6ApplyHostilePlayerPolicy(candidates []gscombat.TargetCandidate,
-	leaderHit uint32, leaderHitValid bool, now time.Time) {
+	leaderHit uint32, leaderHitValid bool, defenseTarget uint32, defenseTargetValid bool,
+	now time.Time) {
 	if b == nil || len(candidates) == 0 {
 		return
 	}
@@ -240,7 +318,9 @@ func (b *Bot) phase6ApplyHostilePlayerPolicy(candidates []gscombat.TargetCandida
 	if !found {
 		for index := range candidates {
 			if candidates[index].Kind == 1 {
-				candidates[index].KindAllowed = leaderHitValid && candidates[index].NpcID == leaderHit
+				candidates[index].KindAllowed =
+					leaderHitValid && candidates[index].NpcID == leaderHit ||
+						defenseTargetValid && candidates[index].NpcID == defenseTarget
 				candidates[index].Denied = !candidates[index].KindAllowed
 			}
 		}
@@ -254,7 +334,8 @@ func (b *Bot) phase6ApplyHostilePlayerPolicy(candidates []gscombat.TargetCandida
 		if candidate.Kind != 1 {
 			continue
 		}
-		allowed := leaderHitValid && candidate.NpcID == leaderHit
+		allowed := leaderHitValid && candidate.NpcID == leaderHit ||
+			defenseTargetValid && candidate.NpcID == defenseTarget
 		if !allowed {
 			until, exists := party.attackers[candidate.NpcID]
 			if exists {
@@ -355,11 +436,17 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 	}
 	input.ExcludedNpcIDs = b.phase6BannedNpcIDs(now)
 	leaderHit, leaderHitValid := b.phase6LeaderHitTarget(now)
-	if lockedNpcID == 0 && leaderHitValid {
+	defenseTarget, defenseTargetValid := uint32(0), false
+	if b.selfDefense != nil {
+		defenseTarget, defenseTargetValid = b.selfDefense.AttackerNPCID(now)
+	}
+	if lockedNpcID == 0 && defenseTargetValid {
+		input.LeaderLockNpcID = defenseTarget
+	} else if lockedNpcID == 0 && leaderHitValid {
 		input.LeaderLockNpcID = leaderHit
 	}
 	if scanAll {
-		for _, npcID := range []uint32{holdNpcID, leaderHit} {
+		for _, npcID := range []uint32{holdNpcID, leaderHit, defenseTarget} {
 			if npcID == 0 || phase6CandidatePresent(input.Candidates, npcID) {
 				continue
 			}
@@ -368,7 +455,8 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 			}
 		}
 	}
-	b.phase6ApplyHostilePlayerPolicy(input.Candidates, leaderHit, leaderHitValid, now)
+	b.phase6ApplyHostilePlayerPolicy(input.Candidates, leaderHit, leaderHitValid,
+		defenseTarget, defenseTargetValid, now)
 	input.HoldNpcID = holdNpcID
 	input.HoldSince = holdSince
 	input.SwitchGrace = phase6TargetSwitchGrace

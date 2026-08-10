@@ -195,8 +195,8 @@ func (l *Logger) Flush() {
 	}
 }
 
-// Close flushes this session and releases its detail-sampling slot so another
-// live bot can be promoted automatically after a disconnect.
+// Close releases this session and requests one coalesced process-level flush.
+// It must not block a reconnecting worker behind the shared disk queue.
 func (l *Logger) Close() {
 	if l == nil || l.identity == nil {
 		return
@@ -211,9 +211,7 @@ func (l *Logger) Close() {
 	}
 	l.identity.sampleMu.Unlock()
 	if sink := activeSink(); sink != nil {
-		if err := sink.flush(); err != nil {
-			reportSinkError(err)
-		}
+		sink.requestFlushAsync()
 	}
 }
 
@@ -421,7 +419,8 @@ func filterTaskTransition(mode taskTransitionMode, keyValues []any) (bool, []any
 	}
 	keys := [...]string{
 		"task_id", "old_status", "new_status", "trigger_reason", "block_reason",
-		"generation", "lease_owner", "pending_operation", "receipt", "result",
+		"snapshot_revision", "generation", "lease_owner", "period_key", "waiting_since",
+		"next_eligible_at", "pending_operation", "receipt", "result",
 	}
 	compact := make([]any, 0, len(keys)*2)
 	for _, key := range keys {

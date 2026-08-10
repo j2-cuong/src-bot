@@ -61,6 +61,21 @@ func (b *Bot) registerTaskAdapters() {
 		}
 		b.log.Error("TASK_REGISTER_FAIL", "task_group", TaskGroupFuturePhase6, "error", err)
 	}
+	if b.selfDefense != nil {
+		if err := b.selfDefense.register(); err != nil {
+			if registrationErr == nil {
+				registrationErr = err
+			}
+			b.log.Error("TASK_REGISTER_FAIL", "task_id", TaskIDSelfDefense, "error", err)
+		}
+	}
+	if err := b.registerPhase8TaskAdapters(); err != nil {
+		if registrationErr == nil {
+			registrationErr = err
+		}
+		b.log.Error("TASK_REGISTER_FAIL", "task_group", TaskGroupMaintenance,
+			"phase", 8, "error", err)
+	}
 	if err := b.scheduler.ValidateGraph(); err != nil {
 		b.log.Error("TASK_GRAPH_INVALID", "error", err)
 	}
@@ -69,11 +84,81 @@ func (b *Bot) registerTaskAdapters() {
 	}
 }
 
+func (b *Bot) registerPhase8TaskAdapters() error {
+	if b == nil || b.scheduler == nil {
+		return nil
+	}
+	var first error
+	if b.prestige != nil {
+		err := b.scheduler.Register(TaskRegistration{
+			Definition: PrestigeTaskDefinition(),
+			Reconcile: func(context TaskContext) TaskEvaluation {
+				if !b.prestige.Active() && !b.SkillPlannerCastSettled() {
+					return taskParked("phase6_combat_receipt_draining")
+				}
+				return b.prestige.Reconcile(context)
+			},
+			Step:    b.prestige.Step,
+			Recover: b.prestige.Recover,
+		})
+		if err != nil {
+			first = fmt.Errorf("register %s: %w", TaskIDPrestigeMaintenance, err)
+		}
+	}
+	if b.activityBuyback != nil {
+		err := b.scheduler.Register(TaskRegistration{
+			Definition: ActivityBuybackTaskDefinition(),
+			Reconcile: func(context TaskContext) TaskEvaluation {
+				if !b.activityBuyback.Active() && !b.SkillPlannerCastSettled() {
+					return taskParked("phase6_combat_receipt_draining")
+				}
+				return b.activityBuyback.Reconcile(context)
+			},
+			Step:    b.activityBuyback.Step,
+			Recover: b.activityBuyback.Recover,
+		})
+		if err != nil && first == nil {
+			first = fmt.Errorf("register %s: %w", TaskIDActivityBuyback, err)
+		}
+	}
+	if b.youlong != nil {
+		err := b.scheduler.Register(TaskRegistration{
+			Definition: YoulongTaskDefinition(),
+			Reconcile: func(context TaskContext) TaskEvaluation {
+				if !b.youlong.Active() && !b.SkillPlannerCastSettled() {
+					return taskParked("phase6_combat_receipt_draining")
+				}
+				return b.youlong.Reconcile(context)
+			},
+			Step:    b.youlong.Step,
+			Recover: b.youlong.Recover,
+		})
+		if err != nil && first == nil {
+			first = fmt.Errorf("register %s: %w", TaskIDYoulongInstance, err)
+		}
+	}
+	return first
+}
+
 func (b *Bot) recoverTask(id TaskID, context TaskRecoveryContext) TaskRecoveryResult {
 	if b == nil {
 		return TaskRecoveryResult{Action: TaskRecoveryReconnect, Detail: "bot_unavailable"}
 	}
 	switch id {
+	case TaskIDReturnHome:
+		if b.traveler != nil {
+			b.traveler.Reset(context.Now, "home_return_watchdog")
+		}
+		if b.mover != nil {
+			b.mover.Reset(context.Now, "home_return_watchdog")
+		}
+		b.homeReturnSuppressedUntil = context.Now.Add(homeReturnWatchdogBackoff)
+		if b.log != nil {
+			b.log.Event("HOME_RETURN_WATCHDOG_BACKOFF",
+				"until", b.homeReturnSuppressedUntil.Format(time.RFC3339),
+				"timeout_seconds", int(context.Timeout.Seconds()))
+		}
+		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "home_return_temporarily_suppressed"}
 	case TaskIDRefreshServerTime:
 		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "retry_authoritative_clock"}
 	case TaskIDRefreshNPCSnapshot:
@@ -99,16 +184,23 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 	if !ok {
 		return taskWaitingData("server_snapshot_unavailable")
 	}
+	if b.selfDefense != nil && b.selfDefense.BlocksTask(id, context.Now) {
+		return taskParked("self_defense_active")
+	}
+	if b.contextGate != nil && b.contextGate.BlocksTask(id, context.State.TaskGroup) {
+		state := b.contextGate.State()
+		return taskParked("runtime_context_owned_by:" + string(state.Owner))
+	}
 	switch id {
 	case TaskIDRefreshServerTime:
-		if !b.config.Phase7ClockEnabled {
-			return taskNotApplicable("phase7_clock_disabled")
+		if !b.config.AuthoritativeClockEnabled() {
+			return taskNotApplicable("server_clock_disabled")
 		}
 		if b.serverClock == nil || b.serverClockHub == nil || b.send == nil || !b.loginReady || b.serverClockLocation == nil {
 			return taskWaitingData("clock_prerequisite_unknown")
 		}
 		clock := b.serverClock.Snapshot(context.Now)
-		if clock.Known && clock.Age < b.config.Phase7ClockRefreshInterval {
+		if clock.Known && clock.Age < b.config.AuthoritativeClockRefreshInterval() {
 			return taskNotApplicable("clock_fresh")
 		}
 		request := b.serverClockHub.requestState(b, context.Now, clockResponseTimeout)
