@@ -615,12 +615,30 @@ def validate_story_definitions() -> None:
                 seen_roles.add(role_key)
 
 
+def active_server_root(workspace: Path) -> Path:
+    current = workspace / "server"
+    if current.is_dir():
+        return current
+    return workspace / "Sever"
+
+
 def validate_home_area_sources() -> str:
     workspace = Path(__file__).resolve().parents[3]
+    server_root = active_server_root(workspace)
     expected = {area.map_id: area for area in HOME_AREAS}
     checked: list[str] = []
 
-    worldset = workspace / "Sever" / "Gameserver" / "setting" / "worldset.txt"
+    gamecenter_worldset = server_root / "Gamecenter" / "setting" / "worldset.txt"
+    if gamecenter_worldset.is_file():
+        header = gamecenter_worldset.read_text(encoding="utf-8-sig").splitlines()[0].split("\t")
+        expected_sets = [f"GAMESVR_SET_{index}" for index in range(1, 17)]
+        if not header or header[0] != "MAP_ID" or header[1:17] != expected_sets or len(header) != 18:
+            raise ValueError(
+                "Gamecenter worldset header must contain GAMESVR_SET_1..GAMESVR_SET_16 exactly once"
+            )
+        checked.append("gamecenter-worldset")
+
+    worldset = server_root / "Gameserver" / "setting" / "worldset.txt"
     if worldset.is_file():
         server_rows: dict[int, str] = {}
         for raw_line in worldset.read_text(encoding="utf-8-sig").splitlines():
@@ -846,10 +864,23 @@ def build_catalog(seed_rows: list[list[str]]) -> list[list[str]]:
 
 def server_allowed_characters() -> set[str] | None:
     workspace = Path(__file__).resolve().parents[3]
-    path = workspace / "Sever" / "Goddess" / "kg_goddess_namewordfilter.txt"
-    if not path.is_file():
+    server_root = active_server_root(workspace)
+    paths = (
+        server_root / "Gamecenter" / "setting" / "namewordfilter.txt",
+        server_root / "Gameserver" / "setting" / "namewordfilter.txt",
+        server_root / "Goddess" / "kg_goddess_namewordfilter.txt",
+    )
+    existing = [path for path in paths if path.is_file()]
+    if not existing:
         return None
-    return {line.strip() for line in path.read_text(encoding="utf-8-sig").splitlines() if line.strip()}
+    if len(existing) != len(paths):
+        missing = ", ".join(str(path) for path in paths if not path.is_file())
+        raise ValueError(f"server namewordfilter set is incomplete: {missing}")
+    filters = [
+        {line.strip() for line in path.read_text(encoding="utf-8-sig").splitlines() if line.strip()}
+        for path in paths
+    ]
+    return set.intersection(*filters)
 
 
 def display_width(value: str) -> int:

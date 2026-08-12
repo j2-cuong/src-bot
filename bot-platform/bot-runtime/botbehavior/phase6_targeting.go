@@ -457,6 +457,14 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 	}
 	b.phase6ApplyHostilePlayerPolicy(input.Candidates, leaderHit, leaderHitValid,
 		defenseTarget, defenseTargetValid, now)
+	if b.training != nil && b.training.NPCOnlyTargeting(now) {
+		for index := range input.Candidates {
+			candidate := &input.Candidates[index]
+			if candidate.Kind == 1 {
+				candidate.Denied = true
+			}
+		}
+	}
 	input.HoldNpcID = holdNpcID
 	input.HoldSince = holdSince
 	input.SwitchGrace = phase6TargetSwitchGrace

@@ -35,10 +35,15 @@ func runApplication() error {
 		runHandshake(port)
 		return nil
 	}
-	_, licensedMaxBots, err := runtimeLicenseBotQuota()
+	_, runtimeMaxBots, err := effectiveRuntimeBotQuota()
 	if err != nil {
 		return err
 	}
+	commandMaxAgeSeconds, err := configuredInt("BOT_COMMAND_MAX_AGE_SECONDS", 1800, 300, 3600)
+	if err != nil {
+		return err
+	}
+	commandMaxAge := time.Duration(commandMaxAgeSeconds) * time.Second
 	gameVersion, err := configuredInt("BOT_GAME_PROTOCOL_VERSION", 79, 0, 255)
 	if err != nil {
 		return err
@@ -62,9 +67,9 @@ func runApplication() error {
 	if err != nil {
 		return fmt.Errorf("resolve credential journal: %w", err)
 	}
-	vault, err := accountvault.Open(journalPath)
+	vault, err := openAccountCatalog(journalPath)
 	if err != nil {
-		return fmt.Errorf("open embedded account catalog: %w", err)
+		return fmt.Errorf("open account catalog: %w", err)
 	}
 	catalog := vault.List()
 	partition := newShardPartition(catalog, runtimeShardConfig)
@@ -96,7 +101,7 @@ func runApplication() error {
 			partition.ownerUsername); err != nil {
 			return fmt.Errorf("prepare password journal fleet state: %w", err)
 		}
-		vault, err = accountvault.Open(journalPath)
+		vault, err = openAccountCatalog(journalPath)
 		if err != nil {
 			return fmt.Errorf("reload migrated password journal: %w", err)
 		}
@@ -218,7 +223,7 @@ func runApplication() error {
 	poller, err := controlqueue.NewPoller(controlqueue.Config{
 		Directory:   queueDirectory,
 		Interval:    500 * time.Millisecond,
-		Processor:   luaCommandProcessor{controller: controller},
+		Processor:   luaCommandProcessor{controller: controller, maximumAge: commandMaxAge},
 		Checkpoints: checkpointStore,
 		OnReject: func(rejected controlqueue.RejectedLine) {
 			fmt.Fprintf(os.Stderr, "BOT_COMMAND_REJECT file=%s offset=%d error=%q\n", rejected.File, rejected.Offset, clean(rejected.Err))
@@ -266,8 +271,8 @@ func runApplication() error {
 	fmt.Printf("BOT_SHARD_OK index=%d count=%d affinity=%s domains=%d accounts=%d distribution=%s restored=%d\n",
 		partition.config.Index, partition.config.Count, partition.config.Affinity,
 		partition.domains, partition.ownedCount, partition.distribution(), restored)
-	fmt.Printf("BOT_START_MODE mode=gm_command_only catalog=%d licensed_max_bots=%d batch_options=10,20,60,100,120,200,240,300,480,960,all\n",
-		len(vault.List()), licensedMaxBots)
+	fmt.Printf("BOT_START_MODE mode=gm_command_only catalog=%d runtime_max_bots=%d command_max_age_seconds=%d batch_options=10,20,60,100,120,200,240,300,480,960,all\n",
+		len(vault.List()), runtimeMaxBots, commandMaxAgeSeconds)
 	fmt.Printf("ADMIN_API_OK address=http://%s auth=db_credentials\n", adminAddress)
 	fmt.Printf("BOT_COMMAND_QUEUE_OK directory=%q checkpoint=%q\n", queueDirectory, checkpointStore.Path())
 

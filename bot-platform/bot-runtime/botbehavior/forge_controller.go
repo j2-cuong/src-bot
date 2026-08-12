@@ -442,9 +442,19 @@ func (c *ForgeController) waitExchange(now time.Time) {
 		return
 	}
 	status, detail, receiptFound := c.operations.OperationStatus(flight.requestID)
-	if receiptFound && status != "OK" {
-		c.failExchange(now, "crystal_exchange_rejected: "+detail)
-		return
+	if !flight.receiptOK {
+		if !receiptFound {
+			if !flight.deadline.IsZero() && !now.Before(flight.deadline) {
+				c.failExchange(now, "crystal_exchange_receipt_timeout")
+			}
+			return
+		}
+		if status != "OK" {
+			c.failExchange(now, "crystal_exchange_rejected: "+detail)
+			return
+		}
+		flight.receiptOK = true
+		flight.deadline = now.Add(c.config.ActionTimeout)
 	}
 
 	request := flight.request
@@ -457,21 +467,11 @@ func (c *ForgeController) waitExchange(now time.Time) {
 	if inputSynced && outputSynced {
 		c.logEvent("FORGE_EXCHANGE_OK", "request_id", flight.requestID,
 			"from", request.FromLevel, "to", request.ToLevel, "batches", request.Batches,
-			"origin", flight.origin, "receipt_found", receiptFound)
+			"origin", flight.origin, "receipt_found", flight.receiptOK)
 		c.exchangeFlight = nil
 		c.exchangeRetryAt = now
 		c.arbiter.Release(forgeOwner)
 		return
-	}
-	if !flight.receiptOK {
-		if !receiptFound {
-			if !flight.deadline.IsZero() && !now.Before(flight.deadline) {
-				c.failExchange(now, "crystal_exchange_receipt_timeout")
-			}
-			return
-		}
-		flight.receiptOK = true
-		flight.deadline = now.Add(c.config.ActionTimeout)
 	}
 	if !flight.deadline.IsZero() && !now.Before(flight.deadline) {
 		c.failExchange(now, "crystal_exchange_inventory_timeout")

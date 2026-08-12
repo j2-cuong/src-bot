@@ -9,12 +9,15 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 )
 
+const minimumEnhanceFailureBackoff = 5 * time.Minute
+
 type equipmentEnhancePlan struct {
 	equipmentID   uint32
 	fromEnhance   uint8
 	targetEnhance uint8
 	crystalIDs    []uint32
 	crystalLevels []uint8
+	crystalAfter  map[uint32]uint16
 }
 
 type enhancementActionKind uint8
@@ -93,21 +96,23 @@ func planNextEnhancementAction(items []gsitem.Item) (enhancementAction, bool) {
 			continue
 		}
 
-		if ids, levels, ready := selectSingletonCrystalRow(items, row); ready {
+		if ids, levels, ready := selectCrystalRow(items, row); ready {
+			crystalAfter, targetsReady := crystalConsumptionTargets(items, ids)
+			if !targetsReady {
+				continue
+			}
 			return enhancementAction{
 				kind: enhancementActionApply,
 				enhance: equipmentEnhancePlan{
 					equipmentID: equipment.ID, fromEnhance: equipment.Enhance,
 					targetEnhance: target, crystalIDs: ids, crystalLevels: levels,
+					crystalAfter: crystalAfter,
 				},
 			}, true
 		}
 
 		needed := crystalRowCounts(row)
 		if crystalRowReady(totals, needed) {
-			if request, ready := normalizeStackedCrystalRow(items, needed); ready {
-				return enhancementAction{kind: enhancementActionExchange, exchange: request}, true
-			}
 			continue
 		}
 		if crystalExchangeValue(totals) < crystalExchangeValue(needed) {
@@ -178,37 +183,70 @@ func enhancementSlotPriority(slot uint8) int {
 	return len(order) + int(slot)
 }
 
-func selectSingletonCrystalRow(items []gsitem.Item, row []gsenhance.CrystalStack) ([]uint32, []uint8, bool) {
-	byLevel := make(map[uint8][]uint32, len(row))
+func selectCrystalRow(items []gsitem.Item, row []gsenhance.CrystalStack) ([]uint32, []uint8, bool) {
+	byLevel := make(map[uint8][]gsitem.Item, len(row))
 	for _, item := range items {
 		if !gsitem.IsBagRoom(item.Room) || !item.HasSyncFields(gsitem.SyncCraftFields) ||
-			item.ID == 0 || item.Count != 1 ||
+			item.ID == 0 || item.Count == 0 ||
 			item.Template.Genre != gsenhance.CrystalGenre ||
 			item.Template.Detail != gsenhance.CrystalDetail ||
 			!gsenhance.IsCrystalTemplate(item.Template.Genre, item.Template.Detail,
 				item.Template.Particular, item.Template.Level) {
 			continue
 		}
-		byLevel[item.Template.Level] = append(byLevel[item.Template.Level], item.ID)
+		byLevel[item.Template.Level] = append(byLevel[item.Template.Level], item)
 	}
 	for level := range byLevel {
-		sort.Slice(byLevel[level], func(i, j int) bool { return byLevel[level][i] < byLevel[level][j] })
+		sort.Slice(byLevel[level], func(i, j int) bool {
+			return byLevel[level][i].ID < byLevel[level][j].ID
+		})
 	}
 
 	var ids []uint32
 	var levels []uint8
+	used := make(map[uint32]int)
 	for _, stack := range row {
-		available := byLevel[stack.Level]
-		if len(available) < int(stack.Count) {
+		remaining := int(stack.Count)
+		for _, item := range byLevel[stack.Level] {
+			available := int(item.Count) - used[item.ID]
+			if available <= 0 {
+				continue
+			}
+			consume := min(remaining, available)
+			for range consume {
+				ids = append(ids, item.ID)
+				levels = append(levels, stack.Level)
+			}
+			used[item.ID] += consume
+			remaining -= consume
+			if remaining == 0 {
+				break
+			}
+		}
+		if remaining != 0 {
 			return nil, nil, false
 		}
-		for index := 0; index < int(stack.Count); index++ {
-			ids = append(ids, available[index])
-			levels = append(levels, stack.Level)
-		}
-		byLevel[stack.Level] = available[stack.Count:]
 	}
 	return ids, levels, true
+}
+
+func crystalConsumptionTargets(items []gsitem.Item, ids []uint32) (map[uint32]uint16, bool) {
+	counts := make(map[uint32]uint16, len(items))
+	for _, item := range items {
+		counts[item.ID] = item.Count
+	}
+	requested := make(map[uint32]uint16, len(ids))
+	for _, id := range ids {
+		requested[id]++
+		if id == 0 || requested[id] > counts[id] {
+			return nil, false
+		}
+	}
+	targets := make(map[uint32]uint16, len(requested))
+	for id, consumed := range requested {
+		targets[id] = counts[id] - consumed
+	}
+	return targets, true
 }
 
 func validateEquipmentEnhancePlan(items []gsitem.Item, plan equipmentEnhancePlan) bool {
@@ -240,18 +278,14 @@ func validateEquipmentEnhancePlan(items []gsitem.Item, plan equipmentEnhancePlan
 	if len(plan.crystalIDs) != expectedCount {
 		return false
 	}
-	seen := make(map[uint32]struct{}, len(plan.crystalIDs))
+	requested := make(map[uint32]int, len(plan.crystalIDs))
 	for index, id := range plan.crystalIDs {
 		if id == 0 {
 			return false
 		}
-		if _, exists := seen[id]; exists {
-			return false
-		}
-		seen[id] = struct{}{}
 		item, ok := crystals[id]
 		if !ok || !gsitem.IsBagRoom(item.Room) || !item.HasSyncFields(gsitem.SyncCraftFields) ||
-			item.Count != 1 || item.Template.Genre != gsenhance.CrystalGenre ||
+			item.Count == 0 || item.Template.Genre != gsenhance.CrystalGenre ||
 			item.Template.Detail != gsenhance.CrystalDetail ||
 			!gsenhance.IsCrystalTemplate(item.Template.Genre, item.Template.Detail,
 				item.Template.Particular, item.Template.Level) ||
@@ -262,9 +296,23 @@ func validateEquipmentEnhancePlan(items []gsitem.Item, plan equipmentEnhancePlan
 		if expectedLevels[item.Template.Level] < 0 {
 			return false
 		}
+		requested[id]++
+		if requested[id] > int(item.Count) {
+			return false
+		}
 	}
 	for _, remaining := range expectedLevels {
 		if remaining != 0 {
+			return false
+		}
+	}
+	if len(plan.crystalAfter) != len(requested) {
+		return false
+	}
+	for id, consumed := range requested {
+		item := crystals[id]
+		target, ok := plan.crystalAfter[id]
+		if !ok || int(item.Count)-consumed != int(target) {
 			return false
 		}
 	}
@@ -310,9 +358,6 @@ func (c *ForgeController) submitEnhance(now time.Time) {
 }
 
 func (c *ForgeController) waitEnhanceReceipt(now time.Time) {
-	if c.reconcileEnhanceInventory(now) {
-		return
-	}
 	status, detail, found := c.operations.OperationStatus(c.enhanceRequest)
 	if !found {
 		if c.expired(now) {
@@ -361,9 +406,15 @@ func (c *ForgeController) reconcileEnhanceInventory(now time.Time) bool {
 }
 
 func (c *ForgeController) enhanceMaterialsConsumed() bool {
-	for _, id := range c.enhancePlan.crystalIDs {
+	for id, target := range c.enhancePlan.crystalAfter {
 		item, ok := c.inventory.FindID(id)
-		if ok && item.Count > 0 {
+		if target == 0 {
+			if ok && (!item.HasSyncFields(gsitem.SyncCount) || item.Count != 0) {
+				return false
+			}
+			continue
+		}
+		if !ok || !item.HasSyncFields(gsitem.SyncCount) || item.Count != target {
 			return false
 		}
 	}
@@ -379,9 +430,14 @@ func (c *ForgeController) failEnhance(now time.Time, reason string) {
 }
 
 func (c *ForgeController) suppressEnhance(now time.Time, reason string, items []gsitem.Item) {
+	delay := c.config.RetryDelay
+	if delay < minimumEnhanceFailureBackoff {
+		delay = minimumEnhanceFailureBackoff
+	}
 	c.enhanceSuppressed = snapshotEquipmentEnhanceInventory(items)
-	c.enhanceSuppressedUntil = now.Add(c.config.RetryDelay)
+	c.enhanceSuppressedUntil = now.Add(delay)
 	c.failEnhance(now, reason)
+	c.enhanceRetryAt = now.Add(delay)
 }
 
 func (c *ForgeController) enhanceStateSuppressed(items []gsitem.Item, now time.Time) bool {

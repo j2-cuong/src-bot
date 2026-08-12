@@ -85,7 +85,7 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 			PeriodKey:        phase6CastPeriod(attempt.Signature), Result: "outbound_pending",
 		}
 	}
-	if reason := b.phase6ContextBlockReason(); reason != "" {
+	if reason := b.phase6ContextBlockReason(context.Now); reason != "" {
 		return taskParked(reason)
 	}
 	if b.onboarder != nil && b.onboarder.Active() {
@@ -136,7 +136,7 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	if terminal, exists := b.phase6CastFSM.TakeTerminal(); exists {
 		return b.finishPhase6CastTerminal(context.Now, terminal)
 	}
-	if reason := b.phase6ContextBlockReason(); reason != "" {
+	if reason := b.phase6ContextBlockReason(context.Now); reason != "" {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "combat_context_blocked",
 			BlockReason: reason}
 	}

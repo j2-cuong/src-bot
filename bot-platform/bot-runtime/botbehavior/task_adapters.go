@@ -49,6 +49,12 @@ func (b *Bot) registerTaskAdapters() {
 			b.log.Error("TASK_REGISTER_FAIL", "task_id", id, "error", err)
 		}
 	}
+	if err := b.registerTrainingTaskAdapters(); err != nil {
+		if registrationErr == nil {
+			registrationErr = err
+		}
+		b.log.Error("TASK_REGISTER_FAIL", "task_group", TaskGroupFutureTrain, "error", err)
+	}
 	if err := b.registerPhase6AuraTask(); err != nil {
 		if registrationErr == nil {
 			registrationErr = err
@@ -557,6 +563,9 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		return taskNotApplicable("formation_already_reconciled")
 	case TaskIDFollowLeader:
+		if b.training != nil && b.training.RouteOwnsMovement() {
+			return taskNotApplicable("training_route_owns_movement")
+		}
 		if !b.shouldFollowLeader() {
 			return taskNotApplicable("no_remote_team_leader")
 		}
@@ -574,6 +583,10 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 	case TaskIDUseQianKunTalisman:
 		if b.follower == nil {
 			return taskParked("follower_controller_unavailable")
+		}
+		if b.training != nil && b.training.BlocksLeaderTeleport() {
+			b.follower.cancelTeleport(context.Now, "training_route_blocks_leader_teleport")
+			return taskNotApplicable("training_route_blocks_leader_teleport")
 		}
 		if b.follower.phase == phaseWaitItem {
 			_, itemArrived := b.follower.teleportItem()
@@ -768,14 +781,21 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		if definition, exists := currentTaskDefinition(id); exists && definition.TeamPurpose != TeamPurposeNone {
 			b.releaseNormalTeamBinding()
-			if b.organizer == nil || !b.organizer.RitualActive() ||
-				!b.organizer.syncRitualTeamPurpose() {
-				return TaskStepResult{Status: TaskStatusParked,
-					TriggerReason: "team_binding_conflict", BlockReason: "organization_binding_unavailable"}
+			if b.organizer == nil || !b.organizer.PrimeTaskPlan(id, context.Now) {
+				return TaskStepResult{Status: TaskStatusCooldown,
+					TriggerReason: "organization_plan_unavailable", BlockReason: "organization_not_configured",
+					NextEligibleAt: context.Now.Add(teamSendRetry)}
+			}
+			if b.organizer.RitualActive() && !b.organizer.syncRitualTeamPurpose() {
+				b.organizer.DiscardTaskPlan(id, "team_binding_conflict")
+				return TaskStepResult{Status: TaskStatusCooldown,
+					TriggerReason: "team_binding_conflict", BlockReason: "organization_binding_unavailable",
+					NextEligibleAt: context.Now.Add(teamSendRetry)}
 			}
 		}
 		if b.team.ActionReady(context.Now) {
 			sent := b.team.Tick(context.Now)
+			b.organizer.DiscardTaskPlan(id, "team_action_step")
 			if err := b.team.TakeStepError(); err != nil {
 				return TaskStepResult{Status: TaskStatusFailedRetryable,
 					TriggerReason: "team_send_failed", BlockReason: err.Error()}
@@ -1151,6 +1171,10 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		return b.movementStepResult("formation", context.Now)
 	case TaskIDFollowLeader:
+		if b.training != nil && b.training.RouteOwnsMovement() {
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "training_route_owns_movement", Result: "movement_released"}
+		}
 		b.follower.Observe(context.Now, b.phase6FollowerCombatActive(context.Now), phase6SafeCastMax)
 		if b.mover.Busy() && !b.follower.followDecisionDue(context.Now) {
 			b.mover.Tick(context.Now)
@@ -1159,6 +1183,13 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		return b.movementStepResult("follow", context.Now)
 	case TaskIDUseQianKunTalisman:
+		if b.training != nil && b.training.BlocksLeaderTeleport() {
+			if b.follower != nil {
+				b.follower.cancelTeleport(context.Now, "training_route_blocks_leader_teleport")
+			}
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "training_route_blocks_leader_teleport", Result: "teleport_cancelled"}
+		}
 		if b.follower.phase == phaseWaitItem && !b.shouldTeleportToLeader() {
 			b.follower.setPhase(context.Now, phaseIdle, "teleport_no_longer_required")
 			return TaskStepResult{Status: TaskStatusNotApplicable,

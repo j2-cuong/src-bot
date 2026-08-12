@@ -865,6 +865,22 @@ func (f *Follower) requestTeleportItem(now time.Time, blocking bool) bool {
 	return blocking
 }
 
+// cancelTeleport drops every local continuation of an in-flight recall. A grant
+// may still arrive, but no item/dialog action continues the cancelled recall.
+func (f *Follower) cancelTeleport(now time.Time, reason string) bool {
+	if f == nil {
+		return false
+	}
+	pending := f.phase != phaseIdle || len(f.dialogSelectPacket) != 0 || f.dialogLeader != ""
+	if f.phase != phaseIdle {
+		f.setPhase(now, phaseIdle, reason)
+	} else {
+		f.clearTeleportDialogSelect()
+	}
+	f.dialogLeader = ""
+	return pending
+}
+
 // setPhase đổi bước và ghi lại thời điểm, để mọi thời gian chờ đều đo từ một chỗ.
 func (f *Follower) setPhase(now time.Time, phase followPhase, reason string) {
 	if phase != phaseUsedItem || f.phase != phaseUsedItem {

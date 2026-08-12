@@ -122,9 +122,9 @@ func organizationConfigFromEnvironment() organization.Config {
 	return config
 }
 
-// initRuntime loads runtime behavior and the protected terrain database.
-// Missing or invalid mapdata is fatal because release builds must never fall
-// back to a plaintext database supplied by the client.
+// initRuntime loads runtime behavior and the terrain database. Release builds
+// accept only the protected executable overlay; local diagnostics use the raw
+// database packaged beside the executable.
 func initRuntime() error {
 	runtimeBehavior = behaviorConfigFromEnvironment()
 	enforceReleaseBehaviorSafety(&runtimeBehavior)
@@ -270,15 +270,29 @@ func initRuntime() error {
 	if err != nil {
 		return fmt.Errorf("resolve executable for protected mapdata: %w", err)
 	}
-	library, stats, mapInfo, err := mapdata.OpenProtectedLibrary(executable, envInt("BOT_MAP_CACHE", 20))
-	if err != nil {
-		return fmt.Errorf("open protected mapdata: %w", err)
+	maxLoadedMaps := envInt("BOT_MAP_CACHE", 20)
+	var library *mapdata.Library
+	var stats mapdata.LibraryStats
+	var mapSource string
+	if releaseBuild {
+		var mapInfo mapdata.ProtectedMapInfo
+		library, stats, mapInfo, err = mapdata.OpenProtectedLibrary(executable, maxLoadedMaps)
+		if err != nil {
+			return fmt.Errorf("open protected mapdata: %w", err)
+		}
+		mapSource = fmt.Sprintf("embedded_memory sha256=%x", mapInfo.SHA256)
+	} else {
+		mapPath := filepath.Join(filepath.Dir(executable), "mapdata.db")
+		library, stats, err = mapdata.OpenLibrary(mapPath, maxLoadedMaps)
+		if err != nil {
+			return fmt.Errorf("open local mapdata %q: %w", mapPath, err)
+		}
+		mapSource = mapPath
 	}
 	runtimeMapLibrary = library
 	runtimeRouter = library
 	fmt.Printf("MAPDATA_OK source=%s maps=%d resources=%d traps=%d manifest=%s\n",
-		fmt.Sprintf("embedded_memory sha256=%x", mapInfo.SHA256),
-		stats.Maps, stats.Resources, stats.Traps, stats.Manifest)
+		mapSource, stats.Maps, stats.Resources, stats.Traps, stats.Manifest)
 	return nil
 }
 

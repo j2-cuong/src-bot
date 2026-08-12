@@ -101,6 +101,7 @@ func main() {
 		os.Exit(2)
 	}
 	defer closeRuntimeLicense()
+	defer closeMachineBotCap()
 	if err := runApplication(); err != nil {
 		fmt.Fprintf(os.Stderr, "STARTUP_ERROR error=%q\n", clean(err))
 		os.Exit(2)

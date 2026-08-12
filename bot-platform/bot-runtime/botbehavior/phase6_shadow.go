@@ -110,7 +110,7 @@ func (b *Bot) reconcilePhase6LifecycleShadow(id TaskID, context TaskContext) Tas
 	period := fmt.Sprintf("life:%d", generation)
 	switch id {
 	case TaskIDFutureCombatTargetSelect:
-		if reason := b.phase6ContextBlockReason(); reason != "" {
+		if reason := b.phase6ContextBlockReason(context.Now); reason != "" {
 			return taskParked(reason)
 		}
 		return b.reconcilePhase6TargetShadow(context, snapshot)
@@ -721,11 +721,15 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 		if candidateLimit <= 0 {
 			candidateLimit = gscombat.DefaultTargetCandidateCap
 		}
+		secondKind := uint8(1)
+		if b.training != nil && b.training.NPCOnlyTargeting(now) {
+			secondKind = 0
+		}
 		entities = b.world.NearbyEntitiesByKindPairInto(gsworld.NearbyEntityQuery{
 			Anchor: gsworld.Position{X: input.AnchorX, Y: input.AnchorY}, Radius: input.HardLeashRadius,
 			Limit: candidateLimit, Generation: generation, RequireFullSync: true,
 			ExcludeIDs: memberNpcIDs,
-		}, 0, 1, b.phase6EntityScratch[:0])
+		}, 0, secondKind, b.phase6EntityScratch[:0])
 		b.phase6EntityScratch = entities
 	}
 	candidates := b.phase6TargetScratch[:0]

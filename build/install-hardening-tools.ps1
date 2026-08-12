@@ -139,5 +139,5 @@ try {
     }
 }
 
-Write-Host "Ready: build-loginprobe.bat now defaults to the fail-closed release profile."
+Write-Host "Ready: set BOT_BUILD_PROFILE=release before running build-loginprobe.bat for production."
 Write-Host "Approved toolchain lock: $lockPath"

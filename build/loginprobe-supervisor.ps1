@@ -729,34 +729,42 @@ function Test-LocalTcpPort {
     }
 }
 
-function Get-ShardArgument {
+function Get-RequiredWorkerArgument {
     param(
         [string]$CommandLine,
         [string]$Name,
-        [int]$DefaultValue
+        [int]$ProcessId
     )
 
-    $pattern = '(?i)(?:^|\s)--' + [regex]::Escape($Name) + '(?:=|\s+)(\d+)(?=\s|$)'
-    $match = [regex]::Match($CommandLine, $pattern)
-    if (-not $match.Success) {
-        return $DefaultValue
+    $escapedName = [regex]::Escape($Name)
+    $occurrences = [regex]::Matches($CommandLine, '(?i)(?:^|\s)--' + $escapedName + '(?==|\s|$)')
+    if ($occurrences.Count -ne 1) {
+        throw "Process ID $ProcessId must contain exactly one explicit --$Name argument; found $($occurrences.Count)."
     }
-    return [int]$match.Groups[1].Value
+    $matches = [regex]::Matches($CommandLine,
+        '(?i)(?:^|\s)--' + $escapedName + '(?:=|\s+)(?:"([^"]+)"|([^\s"]+))(?=\s|$)')
+    if ($matches.Count -ne 1) {
+        throw "Process ID $ProcessId has an invalid --$Name argument."
+    }
+    if ($matches[0].Groups[1].Success) {
+        return $matches[0].Groups[1].Value
+    }
+    return $matches[0].Groups[2].Value
 }
 
-function Get-StringArgument {
+function Get-RequiredWorkerIntegerArgument {
     param(
         [string]$CommandLine,
         [string]$Name,
-        [string]$DefaultValue
+        [int]$ProcessId
     )
 
-    $pattern = '(?i)(?:^|\s)--' + [regex]::Escape($Name) + '(?:=|\s+)([^\s"]+)(?=\s|$)'
-    $match = [regex]::Match($CommandLine, $pattern)
-    if (-not $match.Success) {
-        return $DefaultValue
+    $raw = Get-RequiredWorkerArgument -CommandLine $CommandLine -Name $Name -ProcessId $ProcessId
+    $value = 0
+    if (-not [int]::TryParse($raw, [ref]$value)) {
+        throw "Process ID $ProcessId has a non-integer --$Name value '$raw'."
     }
-    return $match.Groups[1].Value
+    return $value
 }
 
 function Find-ExistingWorkers {
@@ -764,7 +772,8 @@ function Find-ExistingWorkers {
         [string]$Executable,
         [int]$ExpectedCount,
         [string]$ExpectedAffinity,
-        [int]$ExpectedAdminBasePort
+        [int]$ExpectedAdminBasePort,
+        [int]$ExpectedMaxActiveBots
     )
 
     $result = @{}
@@ -782,10 +791,11 @@ function Find-ExistingWorkers {
         if ($commandLine -match '(?i)--(?:machine-request|activation-request|help)(?:\s|$)') {
             continue
         }
-        $count = Get-ShardArgument -CommandLine $commandLine -Name 'shard-count' -DefaultValue 1
-        $index = Get-ShardArgument -CommandLine $commandLine -Name 'shard-index' -DefaultValue 0
-        $affinity = (Get-StringArgument -CommandLine $commandLine -Name 'shard-affinity' -DefaultValue 'organization').ToLowerInvariant()
-        $adminBasePort = Get-ShardArgument -CommandLine $commandLine -Name 'admin-base-port' -DefaultValue 18080
+        $count = Get-RequiredWorkerIntegerArgument -CommandLine $commandLine -Name 'shard-count' -ProcessId ([int]$candidate.ProcessId)
+        $index = Get-RequiredWorkerIntegerArgument -CommandLine $commandLine -Name 'shard-index' -ProcessId ([int]$candidate.ProcessId)
+        $affinity = (Get-RequiredWorkerArgument -CommandLine $commandLine -Name 'shard-affinity' -ProcessId ([int]$candidate.ProcessId)).ToLowerInvariant()
+        $adminBasePort = Get-RequiredWorkerIntegerArgument -CommandLine $commandLine -Name 'admin-base-port' -ProcessId ([int]$candidate.ProcessId)
+        $maxActiveBots = Get-RequiredWorkerIntegerArgument -CommandLine $commandLine -Name 'fleet-max-active-bots' -ProcessId ([int]$candidate.ProcessId)
         if ($count -ne $ExpectedCount) {
             throw "Đã có loginprobe.exe cùng đường dẫn chạy shard-count=$count; supervisor từ chối tạo fleet shard-count=$ExpectedCount để tránh chồng ownership."
         }
@@ -794,6 +804,9 @@ function Find-ExistingWorkers {
         }
         if ($adminBasePort -ne $ExpectedAdminBasePort) {
             throw "Process ID $($candidate.ProcessId) dùng admin-base-port=$adminBasePort, khác cấu hình supervisor $ExpectedAdminBasePort; không trộn route giữa worker cũ và mới."
+        }
+        if ($maxActiveBots -ne $ExpectedMaxActiveBots) {
+            throw "Process ID $($candidate.ProcessId) dùng fleet-max-active-bots=$maxActiveBots, khác cấu hình supervisor $ExpectedMaxActiveBots; không nhận ownership worker cũ hoặc khác hard cap."
         }
         if ($index -lt 0 -or $index -ge $ExpectedCount) {
             throw "Process ID $($candidate.ProcessId) có shard-index=$index không hợp lệ."
@@ -875,6 +888,7 @@ function New-WorkerProcess {
         [int]$Count,
         [string]$Affinity,
         [int]$AdminBasePort,
+        [int]$MaxActiveBots,
         [string]$LogRoot,
         [string]$CaptureRoot,
         [string]$RunId,
@@ -893,7 +907,7 @@ function New-WorkerProcess {
     $stderrPath = Join-Path $workerLogDirectory 'worker-stderr.log'
     $startInfo = New-Object Diagnostics.ProcessStartInfo
     $startInfo.FileName = $Executable
-    $startInfo.Arguments = '--shard-count {0} --shard-index {1} --shard-affinity {2} --admin-base-port {3}' -f $Count, $Index, $Affinity, $AdminBasePort
+    $startInfo.Arguments = '--shard-count {0} --shard-index {1} --shard-affinity {2} --admin-base-port {3} --fleet-max-active-bots {4}' -f $Count, $Index, $Affinity, $AdminBasePort, $MaxActiveBots
     $startInfo.WorkingDirectory = $WorkingDirectory
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
@@ -906,6 +920,7 @@ function New-WorkerProcess {
     $startInfo.EnvironmentVariables['BOT_SHARD_INDEX'] = [string]$Index
     $startInfo.EnvironmentVariables['BOT_SHARD_AFFINITY'] = $Affinity
     $startInfo.EnvironmentVariables['BOT_ADMIN_BASE_PORT'] = [string]$AdminBasePort
+    $startInfo.EnvironmentVariables['BOT_FLEET_MAX_ACTIVE_BOTS'] = [string]$MaxActiveBots
     $startInfo.EnvironmentVariables['BOT_LOG_DIR'] = $workerLogDirectory
     $startInfo.EnvironmentVariables['BOT_CAPTURE_DIR'] = (Join-Path $CaptureRoot $tag)
     if (-not [string]::IsNullOrWhiteSpace($RunId)) {
@@ -1088,6 +1103,15 @@ $restartMaximumPerWindow = Get-IntegerSetting -Values $environmentValues -Name '
 $pressureRetrySeconds = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_PRESSURE_RETRY_SECONDS' -DefaultValue 30 -Minimum 5 -Maximum 3600
 $pressureClearSeconds = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_PRESSURE_CLEAR_SECONDS' -DefaultValue 30 -Minimum 0 -Maximum 3600
 $memoryReserveMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_MEMORY_RESERVE_MB' -DefaultValue 2048 -Minimum 256 -Maximum 1048576
+$maxActiveBots = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_MAX_ACTIVE_BOTS' -DefaultValue 0 -Minimum 0 -Maximum 960
+$smallFleetMemoryReserveMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_SMALL_MEMORY_RESERVE_MB' -DefaultValue 768 -Minimum 256 -Maximum 1048576
+$smallFleetShardLimit = 4
+$smallFleetAdmission = $maxActiveBots -gt 0 -and $maxActiveBots -le 20 -and $ShardCount -le $smallFleetShardLimit
+$effectiveMemoryReserveMB = if ($smallFleetAdmission) {
+    [math]::Min($memoryReserveMB, $smallFleetMemoryReserveMB)
+} else {
+    $memoryReserveMB
+}
 $systemCpuCeiling = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_START_CPU_MAX_PERCENT' -DefaultValue 80 -Minimum 10 -Maximum 100
 $processMemoryWarningMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_PROCESS_MEMORY_WARN_MB' -DefaultValue 1024 -Minimum 64 -Maximum 1048576
 $fleetMemoryWarningMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_TOTAL_MEMORY_WARN_MB' -DefaultValue 4096 -Minimum 128 -Maximum 1048576
@@ -1219,6 +1243,11 @@ if ($soakEnabled) {
 
 Write-FleetLog -Level INFO -Message ("Cấu hình hợp lệ: shards={0}, affinity={1}, admin_ports={2}..{3}, env={4}" -f $ShardCount, $affinity, $adminBasePort, ($adminBasePort + $ShardCount - 1), $EnvironmentPath)
 Write-FleetLog -Level INFO -Message 'Ngân sách đăng nhập/packet trong ENV là trần toàn fleet và được runtime chia theo shard; supervisor không chia lần hai.'
+if ($smallFleetAdmission) {
+    Write-FleetLog -Level NOTICE -Message ("Chế độ fleet nhỏ: hard_cap={0} bot, RAM reserve start/restart={1}MB; fleet lớn vẫn yêu cầu {2}MB." -f $maxActiveBots, $effectiveMemoryReserveMB, $memoryReserveMB)
+} elseif ($maxActiveBots -gt 0 -and $maxActiveBots -le 20 -and $ShardCount -gt $smallFleetShardLimit) {
+    Write-FleetLog -Level NOTICE -Message ("Hard cap {0} bot nhưng shard_count={1}>{2}; không hạ RAM reserve {3}MB." -f $maxActiveBots, $ShardCount, $smallFleetShardLimit, $memoryReserveMB)
+}
 Write-FleetLog -Level INFO -Message ("Quota log runtime: yêu_cầu={0}MB, fleet_hiệu_lực={1}MB; mỗi shard file={2}MB, total={3}MB; tổng worker tối đa={4}MB." -f $runtimeLogRequestedFleetMaxTotalMB, $runtimeLogFleetMaxTotalMB, $runtimeLogMaxFileMB, $runtimeLogMaxTotalMB, $runtimeLogAggregateMaxTotalMB)
 Write-FleetLog -Level INFO -Message ("Quota disk chẩn đoán toàn fleet: runtime={0}MB, supervisor={1}MB, metrics={2}MB/{3} luồng, stdout={4}MB, stderr={5}MB, capture={6}MB; content={7}MB/{8}MB, disk_ceiling={9}MB, overhead_headroom={10}MB." -f $runtimeLogAggregateMaxTotalMB, $fleetLogMaxTotalMB, $metricsAggregateMaxTotalMB, $metricsStreamCount, $stdoutAggregateMaxTotalMB, $stderrAggregateMaxTotalMB, $captureFleetMaxTotalMB, $aggregateLogMaxTotalMB, $script:FleetAggregateLogMaxTotalMB, $script:FleetDiagnosticDiskCeilingMB, $script:FleetDiagnosticHeadroomMB)
 if ($soakEnabled) {
@@ -1258,7 +1287,7 @@ try {
         throw 'Đã có một supervisor quản lý executable này; không khởi động supervisor thứ hai.'
     }
 
-    $existingWorkers = Find-ExistingWorkers -Executable $ExecutablePath -ExpectedCount $ShardCount -ExpectedAffinity $affinity -ExpectedAdminBasePort $adminBasePort
+    $existingWorkers = Find-ExistingWorkers -Executable $ExecutablePath -ExpectedCount $ShardCount -ExpectedAffinity $affinity -ExpectedAdminBasePort $adminBasePort -ExpectedMaxActiveBots $maxActiveBots
     if ($soakEnabled -and $existingWorkers.Count -gt 0) {
         throw 'Soak run mới không nhận worker đã chạy sẵn vì không thể chứng minh đường dẫn log/ENV mà process cũ đã kế thừa. Hãy dừng fleet cũ có kiểm soát rồi dùng run_id mới.'
     }
@@ -1462,8 +1491,8 @@ try {
 
             $pressureReasons = New-Object 'System.Collections.Generic.List[string]'
             if ($systemPressure.Available) {
-                if ($systemPressure.AvailableMemoryMB -lt $memoryReserveMB) {
-                    $pressureReasons.Add(('RAM_trống={0}MB<{1}MB' -f $systemPressure.AvailableMemoryMB, $memoryReserveMB))
+                if ($systemPressure.AvailableMemoryMB -lt $effectiveMemoryReserveMB) {
+                    $pressureReasons.Add(('RAM_trống={0}MB<{1}MB' -f $systemPressure.AvailableMemoryMB, $effectiveMemoryReserveMB))
                 }
                 if ($systemPressure.SystemCpuPercent -gt $systemCpuCeiling) {
                     $pressureReasons.Add(('CPU_hệ_thống={0}%>{1}%' -f $systemPressure.SystemCpuPercent, $systemCpuCeiling))
@@ -1531,7 +1560,7 @@ try {
                 continue
             }
             try {
-                $worker = New-WorkerProcess -Executable $ExecutablePath -WorkingDirectory $runtimeRoot -Index $state.Index -Count $ShardCount -Affinity $affinity -AdminBasePort $adminBasePort -LogRoot $logRoot -CaptureRoot $captureRoot -RunId $runId -EffectiveEnvironment $effectiveEnvironment -StdoutMaxFileBytes $stdoutMaxFileBytes -StdoutMaxTotalBytes $stdoutMaxTotalBytes -StderrMaxFileBytes $stderrMaxFileBytes -StderrMaxTotalBytes $stderrMaxTotalBytes -ConsoleQueueLines $consoleQueueLines
+                $worker = New-WorkerProcess -Executable $ExecutablePath -WorkingDirectory $runtimeRoot -Index $state.Index -Count $ShardCount -Affinity $affinity -AdminBasePort $adminBasePort -MaxActiveBots $maxActiveBots -LogRoot $logRoot -CaptureRoot $captureRoot -RunId $runId -EffectiveEnvironment $effectiveEnvironment -StdoutMaxFileBytes $stdoutMaxFileBytes -StdoutMaxTotalBytes $stdoutMaxTotalBytes -StderrMaxFileBytes $stderrMaxFileBytes -StderrMaxTotalBytes $stderrMaxTotalBytes -ConsoleQueueLines $consoleQueueLines
                 $state.Process = $worker
                 $state.StartedAt = $now
                 $state.LastCpuTime = [TimeSpan]::Zero

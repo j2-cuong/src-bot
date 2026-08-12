@@ -13,10 +13,20 @@ for Go, Garble, and the CPython 3 interpreter used by the account validator:
 .\install-hardening-tools.ps1
 ```
 
-Build a customer release. `release` is the default profile and cannot be
+Build a local development package. `diagnostic` is the default profile, uses a
+normal Go build, packages raw `mapdata.db` and `data_account.txt`, and bypasses
+activation licensing. It publishes only to
+`build/bot-platform-diagnostic`:
+
+```powershell
+.\build-loginprobe.bat
+```
+
+Build a customer release only by selecting it explicitly. `release` cannot be
 downgraded through the legacy `BOT_HARDENED_BUILD` variable:
 
 ```powershell
+$env:BOT_BUILD_PROFILE = 'release'
 .\build-loginprobe.bat
 ```
 
@@ -59,21 +69,17 @@ Release binaries also carry the `release` build tag. The runtime rejects
 budgets so environment changes cannot silently remove the x86 GS address-space
 guard. The diagnostic profile keeps those controls tunable for investigation.
 
-An unhardened build remains available only as an explicitly acknowledged
-diagnostic profile, and it publishes to `build/bot-platform-diagnostic` so it
-cannot silently replace the production package:
+The local diagnostic package is intentionally separate from production output:
 
 ```powershell
-$env:BOT_BUILD_PROFILE = 'diagnostic'
-$env:BOT_ALLOW_UNHARDENED_DIAGNOSTIC = '1'
 .\build-loginprobe.bat
 ```
 
-Both profiles keep `-trimpath`, strip DWARF/symbol data, clear the Go build ID,
-generate a fresh protected-asset key, scan the executable for plaintext account
-credentials and verify the protected map payload after packing. The temporary
+Both profiles keep `-trimpath`, strip DWARF/symbol data, and clear the Go build
+ID. Only release generates a fresh protected-asset key, encrypts the account
+catalog, and embeds the authenticated map payload. The temporary
 `bot-runtime/buildsecret/secret_generated.go` remains available only until the
-final protected-map verification completes. It is removed after successful
+final release-map verification completes. It is removed after successful
 publication and on every handled failure or rollback exit; it is never an
 intended release artifact.
 
@@ -106,4 +112,4 @@ trust boundary can raise assurance but cannot make client-side checks
 unbreakable.
 
 Never ship the issuer application, issuer user-data directory, raw account
-catalog, generated build secret, or raw `mapdata.db` with the client package.
+catalog, generated build secret, or raw `mapdata.db` with a production release.

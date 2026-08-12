@@ -344,8 +344,8 @@ function Write-ReleaseManifest {
             executable_sha256 = $garbleHash
         }
     } else {
-        $pythonOutput = @(& $pythonItem.FullName -I -S -c
-            'import platform,sys;print(sys.implementation.name+chr(32)+platform.python_version())')
+        $identityScript = 'import platform,sys;print(sys.implementation.name+chr(32)+platform.python_version())'
+        $pythonOutput = @(& $pythonItem.FullName -I -S -c $identityScript)
         if ($LASTEXITCODE -ne 0) {
             throw 'Could not read the diagnostic Python identity.'
         }

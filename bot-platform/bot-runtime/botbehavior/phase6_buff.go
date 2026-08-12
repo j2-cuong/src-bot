@@ -100,7 +100,7 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 	if !ok {
 		return taskWaitingData("server_snapshot_unavailable")
 	}
-	if reason := b.phase6ContextBlockReason(); reason != "" {
+	if reason := b.phase6ContextBlockReason(context.Now); reason != "" {
 		return taskParked(reason)
 	}
 	if b.onboarder != nil && b.onboarder.Active() {
@@ -167,7 +167,7 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "aura_snapshot_pending",
 			BlockReason: "server_snapshot_unavailable"}
 	}
-	if reason := b.phase6ContextBlockReason(); reason != "" {
+	if reason := b.phase6ContextBlockReason(context.Now); reason != "" {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "aura_context_blocked",
 			BlockReason: reason}
 	}
@@ -260,7 +260,7 @@ func (b *Bot) reconcilePhase6Buff(id TaskID, context TaskContext) TaskEvaluation
 			PeriodKey:        phase6CastPeriod(attempt.Signature), Result: "outbound_pending",
 		}
 	}
-	if reason := b.phase6ContextBlockReason(); reason != "" {
+	if reason := b.phase6ContextBlockReason(context.Now); reason != "" {
 		return taskParked(reason)
 	}
 	if b.onboarder != nil && b.onboarder.Active() {
@@ -311,7 +311,7 @@ func (b *Bot) stepPhase6Buff(id TaskID, context TaskStepContext) TaskStepResult 
 	if terminal, exists := b.phase6BuffFSM.TakeTerminal(); exists {
 		return b.finishPhase6BuffTerminal(context.Now, terminal)
 	}
-	if reason := b.phase6ContextBlockReason(); reason != "" {
+	if reason := b.phase6ContextBlockReason(context.Now); reason != "" {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "buff_context_blocked",
 			BlockReason: reason}
 	}

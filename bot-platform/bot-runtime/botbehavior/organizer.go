@@ -283,6 +283,7 @@ func (o *Organizer) TaskPending(now time.Time) (bool, string) {
 	} else {
 		if !pending {
 			o.holding = false
+			o.pendingPlan = nil
 		}
 		o.releaseRitualTeamBinding()
 	}
@@ -751,14 +752,27 @@ func (o *Organizer) onCallback(callback gsscript.CallbackEvent, source string, n
 	}
 }
 
-// Tick chạy một nhịp của phần tổ chức. Trả về true khi coordinator đã giao việc
-// để task ưu tiên thấp hơn không khởi động trong cùng nhịp.
-func (o *Organizer) TickForTask(taskID TaskID, now time.Time) bool {
+// DiscardTaskPlan forces the coordinator to re-plan after team state changes
+// that are not reflected in the local snapshot revision until a later ACK.
+func (o *Organizer) DiscardTaskPlan(taskID TaskID, reason string) {
+	if o == nil || o.pendingPlan == nil || o.pendingPlan.taskID != taskID {
+		return
+	}
+	if o.log != nil {
+		o.log.Event("ORG_PLAN_DISCARDED", "task_id", taskID,
+			"state", o.pendingPlan.plan.State, "reason", reason)
+	}
+	o.pendingPlan = nil
+	o.holding = false
+	o.invalidateTaskPendingMemo()
+}
+
+// PrimeTaskPlan lets the coordinator freeze a founding party before the
+// session claims its team binding. It never executes the returned plan.
+func (o *Organizer) PrimeTaskPlan(taskID TaskID, now time.Time) bool {
 	if !o.Active() {
 		return false
 	}
-	defer o.invalidateTaskPendingMemo()
-	o.lastStepError = nil
 	o.refreshMembershipFromViews()
 	if o.pendingPlan != nil && !o.pendingPlan.validFor(o, taskID) {
 		o.log.Event("ORG_PLAN_INVALIDATED", "task_id", taskID,
@@ -768,14 +782,29 @@ func (o *Organizer) TickForTask(taskID TaskID, now time.Time) bool {
 	if o.pendingPlan == nil {
 		plan := o.coordinator.Plan(o.role, o.snapshot(), now)
 		o.drainEvents()
-		if plan.Empty() && o.tickPendingFriendRequest(now) {
-			o.holding = false
-			return true
-		}
 		o.holding = plan.Hold
 		o.pendingPlan = newPendingOrganizationPlan(o, taskID, plan)
 	}
+	return true
+}
+
+// Tick chạy một nhịp của phần tổ chức. Trả về true khi coordinator đã giao việc
+// để task ưu tiên thấp hơn không khởi động trong cùng nhịp.
+func (o *Organizer) TickForTask(taskID TaskID, now time.Time) bool {
+	if !o.Active() {
+		return false
+	}
+	defer o.invalidateTaskPendingMemo()
+	o.lastStepError = nil
+	if !o.PrimeTaskPlan(taskID, now) {
+		return false
+	}
 	plan := &o.pendingPlan.plan
+	if plan.Empty() && o.tickPendingFriendRequest(now) {
+		o.holding = false
+		o.pendingPlan = nil
+		return true
+	}
 
 	if plan.State != "" && plan.State != o.lastState {
 		previous := o.lastState

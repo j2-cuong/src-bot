@@ -30,6 +30,7 @@ type shardConfig struct {
 
 var runtimeShardConfig = shardConfig{Count: 1, Affinity: shardAffinityOrganization}
 var runtimeAdminBasePortOverride int
+var runtimeFleetMaxActiveBots int
 
 var (
 	runtimeShardBudgetCount = 1
@@ -49,9 +50,17 @@ func configureRuntimeShard(arguments []string) error {
 	if affinity == "" {
 		affinity = shardAffinityOrganization
 	}
+	configuredMaxActiveBots, err := configuredInt("BOT_FLEET_MAX_ACTIVE_BOTS", 0, 0, 960)
+	if err != nil {
+		return err
+	}
+	maxActiveBots := configuredMaxActiveBots
+	maxActiveBotsArgumentSet := false
+	seenArguments := make(map[string]struct{})
 
 	for position := 0; position < len(arguments); position++ {
 		name, value, inline := strings.Cut(arguments[position], "=")
+		normalizedName := strings.ToLower(strings.TrimSpace(name))
 		readValue := func() (string, error) {
 			if inline {
 				if strings.TrimSpace(value) == "" {
@@ -66,8 +75,12 @@ func configureRuntimeShard(arguments []string) error {
 			return arguments[position], nil
 		}
 
-		switch strings.ToLower(strings.TrimSpace(name)) {
+		switch normalizedName {
 		case "--shard-count":
+			if _, duplicate := seenArguments[normalizedName]; duplicate {
+				return errors.New("--shard-count may only be specified once")
+			}
+			seenArguments[normalizedName] = struct{}{}
 			raw, valueErr := readValue()
 			if valueErr != nil {
 				return valueErr
@@ -77,6 +90,10 @@ func configureRuntimeShard(arguments []string) error {
 				return valueErr
 			}
 		case "--shard-index":
+			if _, duplicate := seenArguments[normalizedName]; duplicate {
+				return errors.New("--shard-index may only be specified once")
+			}
+			seenArguments[normalizedName] = struct{}{}
 			raw, valueErr := readValue()
 			if valueErr != nil {
 				return valueErr
@@ -86,12 +103,20 @@ func configureRuntimeShard(arguments []string) error {
 				return valueErr
 			}
 		case "--shard-affinity":
+			if _, duplicate := seenArguments[normalizedName]; duplicate {
+				return errors.New("--shard-affinity may only be specified once")
+			}
+			seenArguments[normalizedName] = struct{}{}
 			raw, valueErr := readValue()
 			if valueErr != nil {
 				return valueErr
 			}
 			affinity = strings.ToLower(strings.TrimSpace(raw))
 		case "--admin-base-port":
+			if _, duplicate := seenArguments[normalizedName]; duplicate {
+				return errors.New("--admin-base-port may only be specified once")
+			}
+			seenArguments[normalizedName] = struct{}{}
 			raw, valueErr := readValue()
 			if valueErr != nil {
 				return valueErr
@@ -100,6 +125,20 @@ func configureRuntimeShard(arguments []string) error {
 			if valueErr != nil {
 				return valueErr
 			}
+		case "--fleet-max-active-bots":
+			if _, duplicate := seenArguments[normalizedName]; duplicate {
+				return errors.New("--fleet-max-active-bots may only be specified once")
+			}
+			seenArguments[normalizedName] = struct{}{}
+			raw, valueErr := readValue()
+			if valueErr != nil {
+				return valueErr
+			}
+			maxActiveBots, valueErr = parseShardInteger(name, raw, 0, 960)
+			if valueErr != nil {
+				return valueErr
+			}
+			maxActiveBotsArgumentSet = true
 		default:
 			return fmt.Errorf("unknown argument %q", arguments[position])
 		}
@@ -111,7 +150,11 @@ func configureRuntimeShard(arguments []string) error {
 	if affinity != shardAffinityOrganization && affinity != shardAffinityTeam {
 		return errors.New("BOT_SHARD_AFFINITY/--shard-affinity must be organization or team")
 	}
+	if maxActiveBotsArgumentSet && maxActiveBots != configuredMaxActiveBots {
+		return errors.New("BOT_FLEET_MAX_ACTIVE_BOTS and --fleet-max-active-bots must match")
+	}
 	runtimeShardConfig = shardConfig{Index: index, Count: count, Affinity: affinity}
+	runtimeFleetMaxActiveBots = maxActiveBots
 	return nil
 }
 

@@ -580,8 +580,8 @@ func (q *Queue) RequestCrystalExchangeWithID(requestID, role string, fromLevel, 
 	return q.requestCrystalExchange(requestID, role, fromLevel, toLevel, bind, batches, 0, now)
 }
 
-// RequestCrystalExchangeFrom targets one exact stack. It is used only to
-// normalize stacked crystals into singleton runtime IDs before enhancement.
+// RequestCrystalExchangeFrom targets one exact input stack when deterministic
+// source consumption is required.
 func (q *Queue) RequestCrystalExchangeFrom(role string, fromLevel, toLevel, bind, batches int,
 	sourceID uint32, now time.Time) (string, error) {
 	return q.requestCrystalExchangeFrom("", role, fromLevel, toLevel, bind, batches, sourceID, now)
@@ -639,7 +639,8 @@ func (q *Queue) requestEnhanceTransferDirect(requestID, role string, oldID, newI
 }
 
 // RequestEnhanceEquipmentDirect asks the GameServer to consume the exact
-// singleton crystals and regenerate the equipped item at the next level.
+// crystal units and regenerate the equipped item at the next level. Repeated
+// runtime IDs represent multiple units consumed from the same stack.
 func (q *Queue) RequestEnhanceEquipmentDirect(role string, equipmentID uint32,
 	fromEnhance, targetEnhance uint8, crystalIDs []uint32, now time.Time) (string, error) {
 	return q.requestEnhanceEquipmentDirect("", role, equipmentID, fromEnhance, targetEnhance, crystalIDs, now)
@@ -661,16 +662,11 @@ func (q *Queue) requestEnhanceEquipmentDirect(requestID, role string, equipmentI
 	if len(crystalIDs) < 1 || len(crystalIDs) > MaxEnhanceCrystals {
 		return "", fmt.Errorf("enhancement crystal count must be in 1..%d", MaxEnhanceCrystals)
 	}
-	seen := make(map[uint32]struct{}, len(crystalIDs))
 	parts := make([]string, len(crystalIDs))
 	for index, id := range crystalIDs {
 		if id == 0 {
 			return "", fmt.Errorf("enhancement crystal ids must be positive")
 		}
-		if _, exists := seen[id]; exists {
-			return "", fmt.Errorf("enhancement crystal ids must be distinct")
-		}
-		seen[id] = struct{}{}
 		parts[index] = strconv.FormatUint(uint64(id), 10)
 	}
 	return q.requestWithID(requestID, role, OpEnhanceEquipmentDirect, now, equipmentID, fromEnhance,

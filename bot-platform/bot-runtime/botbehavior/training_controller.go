@@ -1,0 +1,997 @@
+package botbehavior
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/gscombat"
+	"kiemthe/bot-platform/bot-runtime/mapdata"
+)
+
+const (
+	trainingMovePriority   = 890
+	trainingClearPriority  = 880
+	trainingRepeatPriority = 870
+	trainingRallyTTL       = 30 * time.Minute
+	trainingRallyRefresh   = 10 * time.Minute
+)
+
+type trainingPhase string
+
+const (
+	trainingPhaseDisabled  trainingPhase = "disabled"
+	trainingPhaseWaiting   trainingPhase = "waiting"
+	trainingPhaseTraveling trainingPhase = "traveling"
+	trainingPhaseFollowing trainingPhase = "following"
+	trainingPhaseActive    trainingPhase = "active"
+)
+
+type trainingDestination struct {
+	MapID  int32
+	Anchor mapdata.Point
+}
+
+var level75TrainingDestinations = [...]trainingDestination{
+	{MapID: 100, Anchor: mapdata.Point{X: 63136, Y: 106240}},
+	{MapID: 101, Anchor: mapdata.Point{X: 51296, Y: 123200}},
+	{MapID: 102, Anchor: mapdata.Point{X: 51168, Y: 101088}},
+	{MapID: 103, Anchor: mapdata.Point{X: 58656, Y: 124672}},
+	{MapID: 104, Anchor: mapdata.Point{X: 50400, Y: 119680}},
+	{MapID: 105, Anchor: mapdata.Point{X: 43712, Y: 112032}},
+	{MapID: 106, Anchor: mapdata.Point{X: 61344, Y: 105824}},
+}
+
+type trainingAdmission struct {
+	valid      bool
+	target     trainingDestination
+	teamID     uint32
+	leaderID   uint32
+	memberIDs  []uint32
+	selfLeader bool
+	reason     string
+}
+
+type trainingRallyState struct {
+	teamID      uint32
+	leaderID    uint32
+	mapID       int32
+	publishedAt time.Time
+}
+
+var processTrainingRallies = struct {
+	sync.RWMutex
+	byTeam map[uint16]trainingRallyState
+}{byTeam: make(map[uint16]trainingRallyState)}
+
+// TrainingController promotes the existing FUTURE_TRAIN route tasks without
+// replacing the configured authoritative party assembled by Organizer.
+type TrainingController struct {
+	bot *Bot
+
+	phase           trainingPhase
+	phaseSince      time.Time
+	admission       trainingAdmission
+	ready           bool
+	rallyKey        trainingRallyState
+	followerRallied bool
+}
+
+func NewTrainingController(bot *Bot) *TrainingController {
+	return &TrainingController{bot: bot, phase: trainingPhaseDisabled}
+}
+
+func (c *TrainingController) Enabled() bool {
+	return c != nil && c.bot != nil && c.bot.config.CombatShadow &&
+		c.bot.config.CombatCast && c.bot.config.TeamNumber != 0
+}
+
+func (c *TrainingController) Observe(snapshot ServerSnapshot, now time.Time) {
+	if c == nil {
+		return
+	}
+	// Self-defense owns the whole scheduler while handling an incident. Keep the
+	// training phase parked so a temporary map change cannot start a return trip.
+	if c.bot != nil && c.bot.selfDefense != nil && c.bot.selfDefense.OwnsScheduler(now) {
+		c.ready = false
+		return
+	}
+	if !c.Enabled() {
+		c.ready = false
+		c.admission = trainingAdmission{reason: "training_disabled"}
+		c.setPhase(trainingPhaseDisabled, now, "training_disabled")
+		return
+	}
+
+	admission := c.evaluateAdmission(snapshot, now)
+	previous := c.admission
+	c.admission = admission
+	if !admission.valid {
+		c.ready = false
+		if c.phase != trainingPhaseWaiting {
+			c.clearPublishedRally()
+			c.setPhase(trainingPhaseWaiting, now, admission.reason)
+		}
+		return
+	}
+
+	identityChanged := previous.valid && (previous.teamID != admission.teamID ||
+		previous.leaderID != admission.leaderID || previous.target.MapID != admission.target.MapID)
+	if identityChanged {
+		c.ready = false
+		c.clearPublishedRally()
+		c.setPhase(trainingPhaseWaiting, now, "authoritative_party_changed")
+	}
+	if c.phase == trainingPhaseDisabled {
+		c.setPhase(trainingPhaseWaiting, now, "training_enabled")
+	}
+	if c.bot.world == nil || c.bot.world.MapTemplateID() != admission.target.MapID {
+		c.ready = false
+		if c.phase == trainingPhaseActive || c.phase == trainingPhaseFollowing {
+			c.setPhase(trainingPhaseWaiting, now, "training_map_changed")
+		}
+		return
+	}
+	if c.phase != trainingPhaseActive {
+		c.ready = false
+		return
+	}
+	c.ready = c.configuredRosterWithinLeaderLeash()
+	if admission.selfLeader {
+		c.refreshRally(now)
+		return
+	}
+}
+
+func (c *TrainingController) CombatReady() bool {
+	return c != nil && c.Enabled() && c.ready && c.phase == trainingPhaseActive
+}
+
+func (c *TrainingController) TargetingActive() bool {
+	return c != nil && c.Enabled() && c.phase == trainingPhaseActive
+}
+
+func (c *TrainingController) NPCOnlyTargeting(now time.Time) bool {
+	return c != nil && c.TargetingActive() &&
+		(c.bot.selfDefense == nil || !c.bot.selfDefense.OwnsScheduler(now))
+}
+
+func (c *TrainingController) RouteOwnsMovement() bool {
+	return c != nil && c.Enabled() && c.admission.valid &&
+		c.phase != trainingPhaseFollowing && c.phase != trainingPhaseActive
+}
+
+// BlocksLeaderTeleport keeps QianKun recall from overriding the authoritative
+// training destination. Same-map follow remains available in Following/Active.
+func (c *TrainingController) BlocksLeaderTeleport() bool {
+	if c == nil || !c.Enabled() || !c.admission.valid {
+		return false
+	}
+	switch c.phase {
+	case trainingPhaseWaiting, trainingPhaseTraveling, trainingPhaseFollowing, trainingPhaseActive:
+		return true
+	default:
+		return false
+	}
+}
+
+func (c *TrainingController) AdmissionBlockReason() string {
+	if c == nil || !c.Enabled() || c.CombatReady() {
+		return ""
+	}
+	if c.admission.reason != "" {
+		return "training_" + c.admission.reason
+	}
+	if c.phase == trainingPhaseActive && !c.ready {
+		return "training_roster_not_within_leash"
+	}
+	return "training_route_not_active:" + string(c.phase)
+}
+
+func (c *TrainingController) OnMapChanged(now time.Time) {
+	if c == nil {
+		return
+	}
+	if c.bot != nil && c.bot.selfDefense != nil && c.bot.selfDefense.OwnsScheduler(now) {
+		return
+	}
+	c.ready = false
+	if c.admission.valid && c.bot != nil && c.bot.world != nil &&
+		c.bot.world.MapTemplateID() != c.admission.target.MapID &&
+		(c.phase == trainingPhaseActive || c.phase == trainingPhaseFollowing) {
+		c.setPhase(trainingPhaseWaiting, now, "map_changed")
+	}
+}
+
+func (c *TrainingController) Close(now time.Time) {
+	if c == nil {
+		return
+	}
+	c.ready = false
+	c.clearPublishedRally()
+	c.setPhase(trainingPhaseDisabled, now, "session_close")
+}
+
+func (c *TrainingController) evaluateAdmission(snapshot ServerSnapshot, now time.Time) trainingAdmission {
+	admission := trainingAdmission{}
+	if !snapshot.Character.LevelKnown {
+		admission.reason = "level_snapshot_unknown"
+		return admission
+	}
+	target, ok := trainingDestinationFor(snapshot.Character.Level, c.bot.config.TeamNumber)
+	if !ok {
+		admission.reason = fmt.Sprintf("level_%d_has_no_authoritative_route", snapshot.Character.Level)
+		return admission
+	}
+	admission.target = target
+	if activity := snapshot.ActivityState(); !activity.Known {
+		admission.reason = "activity_snapshot_unknown"
+		return admission
+	} else if !activity.Normal() {
+		admission.reason = "activity_gate_" + string(activity.Gate)
+		return admission
+	}
+	if settled, taskID := c.onboardingSettled(); !settled {
+		admission.reason = "onboarding_pending_" + string(taskID)
+		return admission
+	}
+	if c.bot.onboarder != nil && c.bot.onboarder.Active() {
+		admission.reason = "onboarding_controller_active"
+		return admission
+	}
+	if c.bot.planner != nil && (c.bot.planner.Blocking() || c.bot.planner.MandatoryPending(now)) {
+		admission.reason = "mandatory_skill_planner_pending"
+		return admission
+	}
+	if reason := c.itemWorkflowBlock(); reason != "" {
+		admission.reason = reason
+		return admission
+	}
+	if reason := c.maintenanceRetryBlock(snapshot, target); reason != "" {
+		admission.reason = reason
+		return admission
+	}
+	if c.bot.organizer == nil || !c.bot.organizer.Active() || c.bot.organizer.coordinator == nil {
+		admission.reason = "organization_coordinator_unavailable"
+		return admission
+	}
+	if !c.bot.organizer.MembershipKnown() {
+		admission.reason = "organization_membership_unknown"
+		return admission
+	}
+	if c.bot.organizer.RitualActive() {
+		admission.reason = "organization_ritual_active"
+		return admission
+	}
+	if pending, reason := c.bot.organizer.TaskPending(now); pending {
+		admission.reason = "organization_task_pending_" + reason
+		return admission
+	}
+
+	team, reason := c.authoritativeConfiguredTeam(snapshot)
+	if reason != "" {
+		admission.reason = reason
+		return admission
+	}
+	admission.valid = true
+	admission.teamID = team.TeamID
+	admission.leaderID = team.LeaderID
+	admission.memberIDs = make([]uint32, len(team.Members))
+	for index, member := range team.Members {
+		admission.memberIDs[index] = member.PlayerID
+	}
+	admission.selfLeader = snapshot.Character.RoleIDKnown &&
+		snapshot.Character.RoleID != 0 && snapshot.Character.RoleID == team.LeaderID
+	return admission
+}
+
+func (c *TrainingController) onboardingSettled() (bool, TaskID) {
+	if c.bot == nil || c.bot.scheduler == nil {
+		return false, TaskIDOnboardGrantItems
+	}
+	ids := [...]TaskID{
+		TaskIDOnboardGrantItems,
+		TaskIDOnboardInitializeCharacter,
+		TaskIDOnboardHorse,
+		TaskIDAutoEquip,
+		TaskIDEnsureMounted,
+	}
+	for _, id := range ids {
+		state, exists := c.bot.scheduler.State(id)
+		if !exists || !taskDependencySatisfied(state.Status) {
+			return false, id
+		}
+	}
+	return true, ""
+}
+
+func (c *TrainingController) itemWorkflowBlock() string {
+	if c.bot.itemWorkflowInFlight() || c.bot.forge != nil && c.bot.forge.Active() {
+		return "item_workflow_in_flight"
+	}
+	if c.bot.scheduler == nil {
+		return "scheduler_unavailable"
+	}
+	leases := c.bot.scheduler.Leases()
+	for _, lease := range []TaskLease{leases.ItemLease, leases.DialogLease} {
+		if lease.Held() && !trainingTaskID(lease.Owner) {
+			return "scheduler_lease_owned_by_" + string(lease.Owner)
+		}
+	}
+	return ""
+}
+
+func (c *TrainingController) maintenanceRetryBlock(snapshot ServerSnapshot, target trainingDestination) string {
+	if c == nil || c.bot == nil || c.bot.scheduler == nil || c.bot.world == nil ||
+		c.bot.world.MapTemplateID() == target.MapID {
+		return ""
+	}
+	safe, known := snapshot.SafeZoneState()
+	if !known || !safe {
+		return ""
+	}
+	checks := []struct {
+		id      TaskID
+		pending bool
+	}{
+		{TaskIDEnhanceEquipment, snapshot.Crafting.NextEnhancement != nil},
+		{TaskIDConvertCrystals, snapshot.Crafting.NextCrystalExchange != nil},
+	}
+	for _, check := range checks {
+		if !check.pending {
+			continue
+		}
+		state, exists := c.bot.scheduler.State(check.id)
+		if exists && state.RetryCount > 0 &&
+			(state.Status == TaskStatusFailedRetryable || state.Status == TaskStatusCooldown) {
+			return "maintenance_retry_pending_" + string(check.id)
+		}
+	}
+	return ""
+}
+
+func (c *TrainingController) taskBlockReason(now time.Time) string {
+	if c == nil || c.bot == nil {
+		return "training_controller_unavailable"
+	}
+	if c.bot.selfDefense != nil && c.bot.selfDefense.OwnsScheduler(now) {
+		return "self_defense_active"
+	}
+	if c.bot.contextGate != nil {
+		state := c.bot.contextGate.State()
+		if state.Held() {
+			return "runtime_context_owned_by:" + string(state.Owner)
+		}
+	}
+	return ""
+}
+
+func (c *TrainingController) authoritativeConfiguredTeam(snapshot ServerSnapshot) (TeamSnapshot, string) {
+	team := snapshot.Organization.Team
+	if !team.Meta.Known || !team.PurposeKnown {
+		return TeamSnapshot{}, "team_snapshot_unknown"
+	}
+	if !team.InTeam || team.TeamID == 0 || team.LeaderID == 0 {
+		return TeamSnapshot{}, "configured_team_not_assembled"
+	}
+	if team.Purpose != TeamPurposeNormalGroup {
+		return TeamSnapshot{}, "team_purpose_" + string(team.Purpose)
+	}
+	catalog := c.bot.organizer.coordinator.Catalog()
+	if catalog == nil {
+		return TeamSnapshot{}, "organization_catalog_unavailable"
+	}
+	spec, ok := catalog.Team(c.bot.config.TeamNumber)
+	if !ok || spec == nil || len(spec.MemberNames) == 0 {
+		return TeamSnapshot{}, "configured_team_missing"
+	}
+	if len(team.Members) != len(spec.MemberNames) {
+		return TeamSnapshot{}, "configured_team_roster_incomplete"
+	}
+	wanted := make(map[string]struct{}, len(spec.MemberNames))
+	for _, name := range spec.MemberNames {
+		wanted[strings.ToLower(strings.TrimSpace(name))] = struct{}{}
+	}
+	selfPresent := false
+	leaderName := ""
+	for _, member := range team.Members {
+		name := strings.ToLower(strings.TrimSpace(member.Name))
+		if member.PlayerID == 0 || name == "" {
+			return TeamSnapshot{}, "configured_team_identity_incomplete"
+		}
+		if !member.Online {
+			return TeamSnapshot{}, "configured_team_member_offline"
+		}
+		if _, exists := wanted[name]; !exists {
+			return TeamSnapshot{}, "configured_team_has_outsider"
+		}
+		delete(wanted, name)
+		if strings.EqualFold(member.Name, c.bot.role) {
+			selfPresent = true
+		}
+		if member.PlayerID == team.LeaderID {
+			leaderName = member.Name
+		}
+	}
+	if len(wanted) != 0 || !selfPresent {
+		return TeamSnapshot{}, "configured_team_roster_incomplete"
+	}
+	if !strings.EqualFold(strings.TrimSpace(leaderName), strings.TrimSpace(spec.LeaderName)) {
+		return TeamSnapshot{}, "configured_team_leader_mismatch"
+	}
+	return team, ""
+}
+
+func trainingDestinationFor(level uint8, teamNumber uint16) (trainingDestination, bool) {
+	if level < 75 || level >= 85 || teamNumber == 0 {
+		return trainingDestination{}, false
+	}
+	index := int(teamNumber-1) % len(level75TrainingDestinations)
+	return level75TrainingDestinations[index], true
+}
+
+func (c *TrainingController) reconcileMoveRoute(context TaskContext) TaskEvaluation {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return taskWaitingData("server_snapshot_unavailable")
+	}
+	if reason := c.taskBlockReason(context.Now); reason != "" {
+		return taskParked(reason)
+	}
+	c.Observe(snapshot, context.Now)
+	if !c.Enabled() {
+		return taskNotApplicable("training_disabled")
+	}
+	if !c.admission.valid {
+		if strings.Contains(c.admission.reason, "unknown") {
+			return taskWaitingData(c.admission.reason)
+		}
+		return taskParked(c.admission.reason)
+	}
+	period := c.periodKey()
+	if c.bot.world.MapTemplateID() == c.admission.target.MapID {
+		if c.phase == trainingPhaseActive || !c.admission.selfLeader && c.phase == trainingPhaseFollowing {
+			return taskDone(period, "training_map_reached")
+		}
+		if c.admission.selfLeader && c.atRallyAnchor(snapshot) {
+			if !snapshot.Character.MountedKnown && !c.bot.mover.MountSnapshotSettled(context.Now) {
+				return taskWaitingData("training_mount_snapshot_unknown")
+			}
+			return taskReadyWithLeases("training_rally_confirmation_due", []LeaseKind{LeaseMovement})
+		}
+	}
+	if context.State.Status == TaskStatusWaitingReceipt {
+		if retained, pending := c.bot.organizationTravelWaitLeases(TaskIDFutureTrainMoveRoute); pending {
+			return taskWaitingReceiptWithLeases(context, "training_travel_pending", retained)
+		}
+		if c.bot.mover != nil && c.bot.mover.Busy() &&
+			c.bot.scheduler.Leases().MovementLease.Owner == TaskIDFutureTrainMoveRoute {
+			return taskWaitingReceiptWithLeases(context, "training_rally_pending", []LeaseKind{LeaseMovement})
+		}
+	}
+	return taskReadyWithLeases("training_route_due",
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem})
+}
+
+func (c *TrainingController) stepMoveRoute(context TaskStepContext) TaskStepResult {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "snapshot_pending",
+			BlockReason: "server_snapshot_unavailable"}
+	}
+	if reason := c.taskBlockReason(context.Now); reason != "" {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "training_route_blocked",
+			BlockReason: reason}
+	}
+	c.Observe(snapshot, context.Now)
+	c.bot.claimMovementLease(TaskIDFutureTrainMoveRoute, context)
+	if !c.admission.valid || c.bot.world == nil || c.bot.traveler == nil || c.bot.mover == nil {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "training_admission_closed",
+			BlockReason: c.admission.reason}
+	}
+
+	if c.bot.world.MapTemplateID() != c.admission.target.MapID {
+		c.setPhase(trainingPhaseTraveling, context.Now, "travel_to_training_map")
+		c.bot.traveler.TickTo(context.Now, c.admission.target.MapID)
+		if err := c.bot.traveler.TakeSendError(); err != nil {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "training_travel_failed", BlockReason: err.Error()}
+		}
+		if c.bot.world.MapTemplateID() != c.admission.target.MapID {
+			retained, pending := c.bot.organizationTravelWaitLeases(TaskIDFutureTrainMoveRoute)
+			if !pending {
+				retained = []LeaseKind{LeaseAction, LeaseMovement, LeaseItem}
+			}
+			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "training_travel_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
+				PendingOperation: "training_travel", RetainLeases: retained,
+				Result: fmt.Sprintf("map:%d", c.admission.target.MapID)}
+		}
+	}
+
+	// Synchronize Traveler with the authoritative map change before handing its
+	// movement lane to rally/follow behavior.
+	c.bot.traveler.TickTo(context.Now, c.admission.target.MapID)
+	if !c.admission.selfLeader {
+		c.setPhase(trainingPhaseFollowing, context.Now, "training_map_reached_follow_leader")
+		return TaskStepResult{Status: TaskStatusDoneForPeriod,
+			TriggerReason: "training_map_reached", PeriodKey: c.periodKey(), Result: "follow_leader"}
+	}
+
+	if c.atRallyAnchor(snapshot) {
+		if c.bot.mover.Busy() {
+			c.bot.mover.Stop(context.Now, "training_rally_reached")
+		}
+		if !snapshot.Character.MountedKnown {
+			if !c.bot.mover.AssumeUnmountedAfterSettle(context.Now) {
+				return TaskStepResult{Status: TaskStatusWaitingData,
+					TriggerReason: "training_mount_snapshot_unknown", BlockReason: "mounted_snapshot_pending"}
+			}
+			snapshot.Character.MountedKnown = true
+			snapshot.Character.Mounted = false
+		}
+		if snapshot.Character.Mounted {
+			c.bot.mover.Dismount(context.Now, "training_rally_reached")
+			if err := c.bot.mover.TakeSendError(); err != nil {
+				return TaskStepResult{Status: TaskStatusFailedRetryable,
+					TriggerReason: "training_dismount_failed", BlockReason: err.Error()}
+			}
+			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "training_dismount_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
+				PendingOperation: "training_dismount", RetainLeases: []LeaseKind{LeaseMovement}}
+		}
+		c.publishRally(context.Now)
+		c.setPhase(trainingPhaseActive, context.Now, "training_rally_reached")
+		c.ready = c.configuredRosterWithinLeaderLeash()
+		result := "waiting_for_roster"
+		if c.ready {
+			result = "combat_active"
+		}
+		return TaskStepResult{Status: TaskStatusDoneForPeriod,
+			TriggerReason: "training_rally_reached", PeriodKey: c.periodKey(), Result: result}
+	}
+	if c.bot.mover.Busy() {
+		c.bot.mover.Tick(context.Now)
+	} else if !c.bot.mover.GoTo(context.Now, c.admission.target.Anchor, false) {
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "training_rally_path_failed", BlockReason: "no_route_to_training_anchor"}
+	}
+	if err := c.bot.mover.TakeSendError(); err != nil {
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "training_rally_send_failed", BlockReason: err.Error()}
+	}
+	return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		TriggerReason: "training_rally_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
+		PendingOperation: "training_rally", RetainLeases: []LeaseKind{LeaseMovement},
+		Result: fmt.Sprintf("map:%d,x:%d,y:%d", c.admission.target.MapID,
+			c.admission.target.Anchor.X, c.admission.target.Anchor.Y)}
+}
+
+func (c *TrainingController) reconcileClearMonsters(context TaskContext) TaskEvaluation {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return taskWaitingData("server_snapshot_unavailable")
+	}
+	if reason := c.taskBlockReason(context.Now); reason != "" {
+		return taskParked(reason)
+	}
+	c.Observe(snapshot, context.Now)
+	if !c.Enabled() {
+		return taskNotApplicable("training_disabled")
+	}
+	if !c.admission.valid || c.bot.world.MapTemplateID() != c.admission.target.MapID {
+		return taskParked("training_route_not_ready")
+	}
+	if c.phase == trainingPhaseFollowing {
+		if !c.followerRallyAvailable(context.Now) {
+			c.followerRallied = false
+			return taskWaitingExternal("training_follower_waiting_for_rally")
+		}
+		if !c.followerRallyReady(context.Now) {
+			if c.followerRallied || c.atRallyAnchor(snapshot) {
+				c.followerRallied = true
+				return taskWaitingExternal("training_follower_waiting_for_leader_at_rally")
+			}
+			if c.bot.mover == nil {
+				return taskParked("training_mover_unavailable")
+			}
+			return taskReadyWithLeases("training_follower_rally_approach_due", []LeaseKind{LeaseMovement})
+		}
+		if !snapshot.Character.MountedKnown {
+			if c.bot.mover == nil || !c.bot.mover.MountSnapshotSettled(context.Now) {
+				return taskWaitingData("training_mount_snapshot_unknown")
+			}
+			return taskReadyWithLeases("training_follower_mount_settle_due", []LeaseKind{LeaseMovement})
+		}
+		if snapshot.Character.Mounted {
+			return taskReadyWithLeases("training_follower_dismount_due", []LeaseKind{LeaseMovement})
+		}
+		return taskReady("training_follower_admission_due")
+	}
+	if c.phase != trainingPhaseActive {
+		return taskWaitingExternal("training_rally_not_active")
+	}
+	if c.hasCombatTarget(context.Now) || c.bot.phase6CombatAttemptPending() {
+		return taskWaitingExternal("phase6_combat_controller_active")
+	}
+	return taskDone(c.periodKey()+":clear", "training_area_clear")
+}
+
+func (c *TrainingController) stepClearMonsters(context TaskStepContext) TaskStepResult {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "snapshot_pending",
+			BlockReason: "server_snapshot_unavailable"}
+	}
+	if reason := c.taskBlockReason(context.Now); reason != "" {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "training_clear_blocked",
+			BlockReason: reason}
+	}
+	c.Observe(snapshot, context.Now)
+	if c.phase != trainingPhaseFollowing || !c.followerRallyAvailable(context.Now) {
+		c.followerRallied = false
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
+			TriggerReason: "training_follower_waiting", BlockReason: "leader_rally_pending"}
+	}
+	if !c.followerRallyReady(context.Now) {
+		if c.followerRallied || c.atRallyAnchor(snapshot) {
+			c.followerRallied = true
+			return TaskStepResult{Status: TaskStatusWaitingExternal,
+				TriggerReason: "training_follower_at_rally", BlockReason: "leader_visibility_or_leash_pending"}
+		}
+		c.bot.claimMovementLease(TaskIDFutureTrainClearMonsters, context)
+		if c.bot.mover == nil {
+			return TaskStepResult{Status: TaskStatusParked,
+				TriggerReason: "training_rally_movement_unavailable", BlockReason: "training_mover_unavailable"}
+		}
+		if c.bot.mover.Busy() {
+			c.bot.mover.Tick(context.Now)
+		} else if !c.bot.mover.GoTo(context.Now, c.admission.target.Anchor, false) {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "training_follower_rally_path_failed", BlockReason: "no_route_to_training_anchor"}
+		}
+		if err := c.bot.mover.TakeSendError(); err != nil {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "training_follower_rally_send_failed", BlockReason: err.Error()}
+		}
+		return TaskStepResult{Status: TaskStatusWaitingReceipt,
+			TriggerReason: "training_follower_rally_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
+			PendingOperation: "training_follower_rally", RetainLeases: []LeaseKind{LeaseMovement},
+			Result: fmt.Sprintf("map:%d,x:%d,y:%d", c.admission.target.MapID,
+				c.admission.target.Anchor.X, c.admission.target.Anchor.Y)}
+	}
+	if !snapshot.Character.MountedKnown {
+		c.bot.claimMovementLease(TaskIDFutureTrainClearMonsters, context)
+		if c.bot.mover == nil || !c.bot.mover.AssumeUnmountedAfterSettle(context.Now) {
+			return TaskStepResult{Status: TaskStatusWaitingData,
+				TriggerReason: "training_mount_snapshot_unknown", BlockReason: "mounted_snapshot_pending"}
+		}
+		snapshot.Character.MountedKnown = true
+		snapshot.Character.Mounted = false
+	}
+	if snapshot.Character.Mounted {
+		c.bot.claimMovementLease(TaskIDFutureTrainClearMonsters, context)
+		if c.bot.mover == nil {
+			return TaskStepResult{Status: TaskStatusParked,
+				TriggerReason: "training_dismount_unavailable", BlockReason: "training_mover_unavailable"}
+		}
+		if c.bot.mover.Busy() {
+			c.bot.mover.Stop(context.Now, "training_follower_rally_reached")
+		}
+		c.bot.mover.Dismount(context.Now, "training_follower_rally_reached")
+		if err := c.bot.mover.TakeSendError(); err != nil {
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "training_dismount_failed", BlockReason: err.Error()}
+		}
+		return TaskStepResult{Status: TaskStatusWaitingReceipt,
+			TriggerReason: "training_dismount_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
+			PendingOperation: "training_dismount", RetainLeases: []LeaseKind{LeaseMovement}}
+	}
+	c.setPhase(trainingPhaseActive, context.Now, "follower_joined_training_rally")
+	c.ready = c.configuredRosterWithinLeaderLeash()
+	result := "waiting_for_roster"
+	if c.ready {
+		result = "combat_active"
+	}
+	return TaskStepResult{Status: TaskStatusDoneForPeriod,
+		TriggerReason: "training_follower_active", PeriodKey: c.periodKey(), Result: result}
+}
+
+func (c *TrainingController) reconcileRepeat(context TaskContext) TaskEvaluation {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return taskWaitingData("server_snapshot_unavailable")
+	}
+	if reason := c.taskBlockReason(context.Now); reason != "" {
+		return taskParked(reason)
+	}
+	c.Observe(snapshot, context.Now)
+	if !c.Enabled() {
+		return taskNotApplicable("training_disabled")
+	}
+	if !c.admission.selfLeader {
+		return taskNotApplicable("training_follower_uses_follow_leader")
+	}
+	if !c.configuredRosterWithinLeaderLeash() {
+		return taskWaitingExternal("training_roster_gathering")
+	}
+	if !c.CombatReady() {
+		return taskParked("training_combat_not_active")
+	}
+	if c.hasCombatTarget(context.Now) || c.bot.phase6CombatAttemptPending() {
+		return taskWaitingExternal("phase6_combat_controller_active")
+	}
+	if c.bot.mover == nil {
+		return taskParked("training_mover_unavailable")
+	}
+	if c.bot.mover.Busy() {
+		if c.bot.scheduler.Leases().MovementLease.Owner == TaskIDFutureTrainRepeat {
+			return taskWaitingReceiptWithLeases(context, "training_wander_pending",
+				[]LeaseKind{LeaseMovement})
+		}
+		return taskParked("training_movement_owned_by_other_task")
+	}
+	if !c.bot.mover.nextAction.IsZero() && context.Now.Before(c.bot.mover.nextAction) {
+		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "training_wander_rest",
+			BlockReason: "next_eligible_at", NextEligibleAt: c.bot.mover.nextAction}
+	}
+	return taskReadyWithLeases("training_repeat_route_due", []LeaseKind{LeaseMovement})
+}
+
+func (c *TrainingController) stepRepeat(context TaskStepContext) TaskStepResult {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "snapshot_pending",
+			BlockReason: "server_snapshot_unavailable"}
+	}
+	if reason := c.taskBlockReason(context.Now); reason != "" {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "training_repeat_blocked",
+			BlockReason: reason}
+	}
+	c.Observe(snapshot, context.Now)
+	if !c.admission.selfLeader {
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "training_repeat_not_leader", BlockReason: c.AdmissionBlockReason()}
+	}
+	if !c.configuredRosterWithinLeaderLeash() {
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
+			TriggerReason: "training_roster_gathering", BlockReason: "configured_roster_not_within_leash"}
+	}
+	if !c.CombatReady() {
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "training_repeat_not_ready", BlockReason: c.AdmissionBlockReason()}
+	}
+	c.bot.claimMovementLease(TaskIDFutureTrainRepeat, context)
+	if c.hasCombatTarget(context.Now) || c.bot.phase6CombatAttemptPending() {
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "training_combat_started", Result: "movement_released"}
+	}
+	if c.bot.mover.Busy() {
+		c.bot.mover.Tick(context.Now)
+	} else {
+		c.bot.mover.Wander(context.Now)
+	}
+	return c.bot.movementStepResult("training_wander", context.Now)
+}
+
+func (c *TrainingController) atRallyAnchor(snapshot ServerSnapshot) bool {
+	if c == nil || !c.admission.valid || !snapshot.Character.PositionKnown ||
+		snapshot.Character.MapID != c.admission.target.MapID {
+		return false
+	}
+	radius := c.bot.config.ArriveRadius
+	if radius <= 0 {
+		radius = 160
+	}
+	point := mapdata.Point{X: snapshot.Character.Position.X, Y: snapshot.Character.Position.Y}
+	return mapdata.Distance(point, c.admission.target.Anchor) <= radius
+}
+
+func (c *TrainingController) followerRallyAvailable(now time.Time) bool {
+	if c == nil || !c.admission.valid || c.admission.selfLeader || c.bot.world == nil ||
+		c.bot.world.MapTemplateID() != c.admission.target.MapID {
+		return false
+	}
+	processTrainingRallies.RLock()
+	rally, exists := processTrainingRallies.byTeam[c.bot.config.TeamNumber]
+	processTrainingRallies.RUnlock()
+	if !exists || rally.teamID != c.admission.teamID || rally.leaderID != c.admission.leaderID ||
+		rally.mapID != c.admission.target.MapID || rally.publishedAt.IsZero() ||
+		now.Sub(rally.publishedAt) > trainingRallyTTL {
+		return false
+	}
+	return true
+}
+
+func (c *TrainingController) followerRallyReady(now time.Time) bool {
+	return c.followerRallyAvailable(now) && c.configuredRosterWithinLeaderLeash()
+}
+
+func (c *TrainingController) configuredRosterWithinLeaderLeash() bool {
+	if c == nil || c.bot == nil || c.bot.world == nil || !c.admission.valid ||
+		c.admission.leaderID == 0 || len(c.admission.memberIDs) == 0 {
+		return false
+	}
+	self, selfKnown := c.bot.world.Self()
+	leader, leaderKnown := c.bot.world.EntityByPlayerID(c.admission.leaderID)
+	if selfKnown && self.PlayerID == c.admission.leaderID {
+		leader = self
+		leaderKnown = true
+	}
+	if !leaderKnown || leader.ID == 0 {
+		return false
+	}
+	leaderPoint := mapdata.Point{X: leader.Position.X, Y: leader.Position.Y}
+	for _, memberID := range c.admission.memberIDs {
+		if memberID == 0 {
+			return false
+		}
+		member := leader
+		memberKnown := memberID == c.admission.leaderID
+		if !memberKnown && selfKnown && self.PlayerID == memberID {
+			member = self
+			memberKnown = true
+		}
+		if !memberKnown {
+			member, memberKnown = c.bot.world.EntityByPlayerID(memberID)
+		}
+		if !memberKnown || member.ID == 0 {
+			return false
+		}
+		memberPoint := mapdata.Point{X: member.Position.X, Y: member.Position.Y}
+		if mapdata.Distance(memberPoint, leaderPoint) > float64(phase6HardLeashRadius) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *TrainingController) hasCombatTarget(now time.Time) bool {
+	if c == nil || !c.admission.valid {
+		return false
+	}
+	registry, ok := gscombat.ProcessPartyCombatRegistry.Snapshot(c.bot.config.TeamNumber, now)
+	return ok && registry.TeamID == c.admission.teamID && registry.HasTarget && registry.Target.ValidAt(now)
+}
+
+func (c *TrainingController) publishRally(now time.Time) {
+	c.storeRally(now, "TRAINING_RALLY_READY")
+}
+
+func (c *TrainingController) refreshRally(now time.Time) {
+	if c == nil || c.phase != trainingPhaseActive || !c.admission.valid ||
+		!c.admission.selfLeader || c.bot == nil {
+		return
+	}
+	processTrainingRallies.RLock()
+	current, exists := processTrainingRallies.byTeam[c.bot.config.TeamNumber]
+	processTrainingRallies.RUnlock()
+	if exists && c.rallyMatchesAdmission(current) && !current.publishedAt.IsZero() &&
+		now.Sub(current.publishedAt) < trainingRallyRefresh {
+		// Adopt a matching rally after reconnect/controller reconstruction.
+		c.rallyKey = current
+		return
+	}
+	c.storeRally(now, "TRAINING_RALLY_REFRESHED")
+}
+
+func (c *TrainingController) rallyMatchesAdmission(rally trainingRallyState) bool {
+	return c != nil && c.admission.valid && rally.teamID == c.admission.teamID &&
+		rally.leaderID == c.admission.leaderID && rally.mapID == c.admission.target.MapID
+}
+
+func (c *TrainingController) storeRally(now time.Time, event string) {
+	if c == nil || !c.admission.valid || !c.admission.selfLeader {
+		return
+	}
+	rally := trainingRallyState{
+		teamID: c.admission.teamID, leaderID: c.admission.leaderID,
+		mapID: c.admission.target.MapID, publishedAt: now,
+	}
+	processTrainingRallies.Lock()
+	processTrainingRallies.byTeam[c.bot.config.TeamNumber] = rally
+	processTrainingRallies.Unlock()
+	c.rallyKey = rally
+	if c.bot.log != nil {
+		c.bot.log.Event(event, "team_number", c.bot.config.TeamNumber,
+			"team_id", rally.teamID, "leader_id", rally.leaderID, "map_id", rally.mapID,
+			"x", c.admission.target.Anchor.X, "y", c.admission.target.Anchor.Y, "outbound", false)
+	}
+}
+
+func (c *TrainingController) clearPublishedRally() {
+	if c == nil || c.rallyKey.teamID == 0 || c.bot == nil {
+		return
+	}
+	processTrainingRallies.Lock()
+	current, exists := processTrainingRallies.byTeam[c.bot.config.TeamNumber]
+	if exists && current == c.rallyKey {
+		delete(processTrainingRallies.byTeam, c.bot.config.TeamNumber)
+	}
+	processTrainingRallies.Unlock()
+	c.rallyKey = trainingRallyState{}
+}
+
+func (c *TrainingController) periodKey() string {
+	if c == nil || !c.admission.valid {
+		return "training"
+	}
+	return fmt.Sprintf("training:%d:%d:%d", c.bot.config.TeamNumber,
+		c.admission.teamID, c.admission.target.MapID)
+}
+
+func (c *TrainingController) setPhase(next trainingPhase, now time.Time, reason string) {
+	if c == nil || c.phase == next {
+		return
+	}
+	previous := c.phase
+	enteredAt := c.phaseSince
+	c.followerRallied = false
+	c.phase = next
+	c.phaseSince = now
+	if c.bot != nil {
+		logFSMTransition(c.bot.log, "training", string(previous), string(next), reason,
+			now, enteredAt, "team_number", c.bot.config.TeamNumber,
+			"target_map_id", c.admission.target.MapID)
+	}
+}
+
+func trainingTaskID(id TaskID) bool {
+	switch id {
+	case TaskIDFutureTrainMoveRoute, TaskIDFutureTrainClearMonsters, TaskIDFutureTrainRepeat:
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *Bot) registerTrainingTaskAdapters() error {
+	if b == nil || b.scheduler == nil || b.training == nil || !b.training.Enabled() {
+		return nil
+	}
+	registrations := []struct {
+		id        TaskID
+		priority  int
+		dependsOn []TaskID
+		leases    []LeaseKind
+		reconcile TaskReconcileFunc
+		step      TaskStepFunc
+	}{
+		{TaskIDFutureTrainMoveRoute, trainingMovePriority, []TaskID{},
+			[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem},
+			b.training.reconcileMoveRoute, b.training.stepMoveRoute},
+		{TaskIDFutureTrainClearMonsters, trainingClearPriority,
+			[]TaskID{TaskIDFutureTrainMoveRoute}, []LeaseKind{},
+			b.training.reconcileClearMonsters, b.training.stepClearMonsters},
+		{TaskIDFutureTrainRepeat, trainingRepeatPriority,
+			[]TaskID{TaskIDFutureTrainClearMonsters}, []LeaseKind{LeaseMovement},
+			b.training.reconcileRepeat, b.training.stepRepeat},
+	}
+	for _, registration := range registrations {
+		definition, ok := FutureTaskDefinition(registration.id)
+		if !ok {
+			return fmt.Errorf("training task definition missing: %s", registration.id)
+		}
+		definition.Priority = registration.priority
+		definition.Dependencies = registration.dependsOn
+		definition.TeamPurpose = TeamPurposeNone
+		definition.SafeZoneRequired = false
+		definition.EventConflictPolicy = EventConflictParkWhenActive
+		definition.RequiredLeases = registration.leases
+		definition.ConflictsWithItemWorkflow = registration.id != TaskIDFutureTrainClearMonsters
+		definition.WatchdogTimeout = 0
+		definition.RequiredSnapshots = []SnapshotKind{
+			SnapshotCharacter, SnapshotWorld, SnapshotTeam, SnapshotInventory,
+			SnapshotEquipment, SnapshotCrafting, SnapshotEvent,
+		}
+		if err := b.scheduler.Register(TaskRegistration{
+			Definition: definition,
+			Reconcile:  registration.reconcile,
+			Step:       registration.step,
+		}); err != nil {
+			return fmt.Errorf("register %s: %w", registration.id, err)
+		}
+	}
+	return nil
+}

@@ -32,7 +32,7 @@ type Route struct {
 	ID byte
 	// Name là tên trong faction.xml, chỉ dùng để log.
 	Name string
-	// MenuName là chuỗi hiển thị trong hộp thoại "Trang Bị 5x" của Túi Tân Thủ.
+	// MenuName là chuỗi hiển thị trong hộp thoại "Trang Bị 7x" của Túi Tân Thủ.
 	// KHÁC Name, và thứ tự trong menu cũng không theo ID.
 	MenuName string
 	// FirstSkillID là skill đầu tiên của hệ. Cộng một điểm vào nó là chốt hệ

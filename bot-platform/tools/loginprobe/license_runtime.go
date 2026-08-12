@@ -14,6 +14,7 @@ import (
 )
 
 const licenseAppVersion uint32 = 1
+const diagnosticMaxBots uint32 = 960
 
 const (
 	runtimeLicenseCheckInterval = 30 * time.Second
@@ -48,6 +49,10 @@ func handleLicenseCommand(arguments []string) (bool, error) {
 		if len(arguments) != 1 {
 			return true, errors.New("--machine-request does not accept additional arguments")
 		}
+		if !releaseBuild {
+			fmt.Printf("LICENSE_BYPASS_OK profile=diagnostic max_bots=%d activation_required=false\n", diagnosticMaxBots)
+			return true, nil
+		}
 		directory, err := licenseDirectory()
 		if err != nil {
 			return true, err
@@ -65,7 +70,11 @@ func handleLicenseCommand(arguments []string) (bool, error) {
 	case "--help", "-h", "/?":
 		fmt.Println("Usage:")
 		fmt.Println("  loginprobe.exe [--shard-count N --shard-index I --shard-affinity organization|team --admin-base-port P]")
-		fmt.Println("  loginprobe.exe --machine-request   write activation-request.ktact for the issuer")
+		if releaseBuild {
+			fmt.Println("  loginprobe.exe --machine-request   write activation-request.ktact for the issuer")
+		} else {
+			fmt.Println("  diagnostic build: local license activation is disabled")
+		}
 		return true, nil
 	default:
 		return false, nil
@@ -73,6 +82,10 @@ func handleLicenseCommand(arguments []string) (bool, error) {
 }
 
 func openRuntimeLicense() error {
+	if !releaseBuild {
+		fmt.Printf("LICENSE_BYPASS_OK profile=diagnostic max_bots=%d activation_required=false\n", diagnosticMaxBots)
+		return nil
+	}
 	directory, err := licenseDirectory()
 	if err != nil {
 		return err
@@ -118,6 +131,9 @@ func openRuntimeLicense() error {
 }
 
 func closeRuntimeLicense() {
+	if !releaseBuild {
+		return
+	}
 	if runtimeLicenseMonitorCancel != nil {
 		runtimeLicenseMonitorCancel()
 		<-runtimeLicenseMonitorDone
@@ -131,11 +147,17 @@ func closeRuntimeLicense() {
 }
 
 func runtimeLicenseAllowed() error {
+	if !releaseBuild {
+		return nil
+	}
 	_, err := currentRuntimeLicenseVerdict(time.Now())
 	return err
 }
 
 func runtimeLicenseBotQuota() (string, uint32, error) {
+	if !releaseBuild {
+		return "diagnostic-local", diagnosticMaxBots, nil
+	}
 	verdict, err := currentRuntimeLicenseVerdict(time.Now())
 	if err != nil {
 		return "", 0, err
@@ -144,6 +166,15 @@ func runtimeLicenseBotQuota() (string, uint32, error) {
 }
 
 func runtimeLicenseAllowsBotSlot(quotaScope string, slot uint32) error {
+	if !releaseBuild {
+		if quotaScope != "diagnostic-local" {
+			return licenseguard.ErrLicenseChanged
+		}
+		if slot >= diagnosticMaxBots {
+			return licenseguard.ErrBotLimitExceeded
+		}
+		return nil
+	}
 	verdict, err := currentRuntimeLicenseVerdict(time.Now())
 	if err != nil {
 		return err

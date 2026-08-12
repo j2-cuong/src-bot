@@ -43,7 +43,7 @@ const (
 	optionJoinConfirm = "Sư phụ, xin nhận của đệ tử một lạy."
 	optionJoinAck     = "Đệ tử xin tuân lệnh"
 	optionSupportMenu = "Hỗ Trợ Tân Thủ"
-	optionSupportGear = "Trang Bị 5x"
+	optionSupportGear = "Trang Bị 7x"
 	// optionHorseCancel là TIỀN TỐ chung của dòng huỷ trong cả hai bản dây cương:
 	// "Để ta suy nghĩ đã" và "Để ta suy nghĩ lại.". Bot dùng nó để loại dòng huỷ
 	// rồi lấy dòng còn lại, thay vì tin vào chỉ số cố định.
@@ -1417,9 +1417,14 @@ func (o *Onboarder) sendAddSkillPoint(now time.Time, points int32, source string
 	packet := gsskill.BuildAddSkillPoint(int32(o.route.ID), o.route.FirstSkillID)
 	if err := o.send.Send(packet); err != nil {
 		if SendThrottled(err) {
-			o.pauseThrottleClock(now)
 			firstDeferred := o.routeRetryAt.IsZero()
-			o.routeRetryAt = now.Add(o.config.OnboardRetryDelay)
+			retryDelay := o.config.OnboardRetryDelay
+			o.routeRetryAt = now.Add(retryDelay)
+			// Do not consume the one-shot route deadline while the shared
+			// packet governor is deliberately deferring the first request.
+			if retryDelay > 0 && !o.stateDeadline.IsZero() {
+				o.stateDeadline = o.stateDeadline.Add(retryDelay)
+			}
 			if firstDeferred {
 				o.log.Debug("ONBOARD_ROUTE_SEND_DEFERRED",
 					"state", o.state.name(),

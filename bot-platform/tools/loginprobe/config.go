@@ -107,15 +107,20 @@ func resolveLuaCommandDirectoryFromCandidates(candidates []string) (string, erro
 	return "", fmt.Errorf("operational Gameserver directory not found (checked %s)", strings.Join(checked, ", "))
 }
 
-// A deploy package can contain Sever/Gameserver/script beside loginprobe.exe.
-// The live server is the candidate that also owns the runtime setting tree.
+// A deploy package can contain a partial Gameserver tree beside loginprobe.exe.
+// Only a directory with both runtime settings and the first GS executable is
+// allowed to receive live Lua commands.
 func isOperationalGameServerDirectory(directory string) bool {
 	info, err := os.Stat(directory)
 	if err != nil || !info.IsDir() {
 		return false
 	}
 	settingInfo, err := os.Stat(filepath.Join(directory, "setting"))
-	return err == nil && settingInfo.IsDir()
+	if err != nil || !settingInfo.IsDir() {
+		return false
+	}
+	serverInfo, err := os.Stat(filepath.Join(directory, "GS1.exe"))
+	return err == nil && !serverInfo.IsDir()
 }
 
 func gameServerDirectories() []string {
@@ -149,8 +154,8 @@ func gameServerDirectories() []string {
 			continue
 		}
 		for depth := 0; depth < 8; depth++ {
-			candidate := filepath.Clean(filepath.Join(current, "Sever", "Gameserver"))
-			appendCandidate(candidate)
+			appendCandidate(filepath.Join(current, "server", "Gameserver"))
+			appendCandidate(filepath.Join(current, "Sever", "Gameserver"))
 			parent := filepath.Dir(current)
 			if parent == current {
 				break

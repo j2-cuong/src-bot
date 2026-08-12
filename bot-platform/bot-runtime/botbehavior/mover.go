@@ -140,8 +140,8 @@ type Mover struct {
 	// giãn cách trước lần thử kế tiếp.
 	waitingMountAck bool
 	mountDeadline   time.Time
-	// requireMounted giữ mọi chặng trong thành và bám đội trưởng đứng chờ ngựa
-	// thay vì âm thầm xuất phát bằng chân sau một timeout ngắn.
+	// requireMounted is reserved for explicit GoToMounted journeys. Ordinary
+	// travel may fall back to running when the server does not acknowledge riding.
 	requireMounted bool
 	// dismountRequestedAt chống gửi lặp lệnh xuống ngựa mỗi nhịp follower trong
 	// lúc server chưa kịp phản hồi.
@@ -470,10 +470,10 @@ func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requ
 	current := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
 	mapID := m.world.MapTemplateID()
 	m.keepMounted = keepMounted
-	// Trong thành thị mọi chặng đều phải cưỡi ngựa, kể cả chỉ đổi sang NPC bên
-	// cạnh. Ngoài thành chỉ Follower (qua GoToMounted) bắt buộc chờ ACK; các hành
-	// trình khác vẫn thử lên ngựa nhưng được fallback để không tự khóa nhiệm vụ.
-	m.requireMounted = requireMounted || len(hangoutSpotsFor(mapID)) > 0
+	// Only callers that explicitly need mounted travel may block on the ride ACK.
+	// Ordinary city movement still tries to mount, then falls back to running so
+	// a character without an equipped horse cannot hold the movement lease forever.
+	m.requireMounted = requireMounted
 
 	if m.router == nil || !m.router.Known(mapID) {
 		return m.goDirect(now, current, destination, "no_terrain")
@@ -609,9 +609,9 @@ func (m *Mover) beginJourney(now time.Time) {
 
 // continueAfterMount xuất phát sau khi đã chờ xác nhận lên ngựa.
 //
-// Nếu server không xác nhận, gần như chắc chắn là nhân vật chưa mặc ngựa ở ô
-// trang bị: KPlayer::DoRideHorse thoát ngay và không phản hồi gì. Chặng ngắn
-// ngoài thành có thể đi bộ; chặng xa, chặng trong thành và follower thì retry.
+// A silent server usually means no horse is equipped: KPlayer::DoRideHorse
+// returns without a receipt. Normal travel falls back to running; only an
+// explicit GoToMounted journey keeps retrying.
 func (m *Mover) continueAfterMount(now time.Time) {
 	if m.expireDismountDeadline(now) || m.expireMountDeadline(now) {
 		return

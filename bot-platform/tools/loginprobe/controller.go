@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,10 +20,17 @@ import (
 	"kiemthe/bot-platform/bot-runtime/accountvault"
 	"kiemthe/bot-platform/bot-runtime/adminapi"
 	"kiemthe/bot-platform/bot-runtime/controlqueue"
+	"kiemthe/bot-platform/bot-runtime/licenseguard"
 	"kiemthe/bot-platform/bot-runtime/registration"
 )
 
-const luaCommandMaximumAge = 5 * time.Minute
+const (
+	luaCommandFutureSkew          = 5 * time.Minute
+	luaImmediateCommandMaximumAge = 5 * time.Minute
+	botStartAdmissionIdentity     = "bot-start-admission"
+)
+
+var errBotStartAdmissionBusy = errors.New("bot start admission is busy")
 
 var luaAdminRoles = map[string]struct{}{
 	"Administrator": {},
@@ -257,10 +265,18 @@ func (controller *botController) ListAccounts(ctx context.Context) ([]adminapi.A
 		active[username] = struct{}{}
 	}
 	controller.mu.RUnlock()
+	probeAdmission, probeAllowed, probeErr := acquireProcessLease(
+		controller.leaseScope, botStartAdmissionIdentity)
+	if probeErr != nil {
+		return nil, fmt.Errorf("acquire account-state probe admission: %w", probeErr)
+	}
+	if probeAllowed {
+		defer probeAdmission.Close()
+	}
 	for _, account := range metadata {
 		state := "idle"
 		usernameKey := strings.ToLower(account.Username)
-		if _, found := active[usernameKey]; found ||
+		if _, found := active[usernameKey]; found || !probeAllowed ||
 			processLeaseInUse(controller.leaseScope, "account:"+usernameKey) {
 			state = "active"
 		}
@@ -419,6 +435,14 @@ type batchStartResult struct {
 	Missing       int
 }
 
+type credentialStartOutcome uint8
+
+const (
+	credentialStartDeferred credentialStartOutcome = iota
+	credentialStartStarted
+	credentialStartAlreadyActive
+)
+
 // batchSizes là các mốc số lượng cố định được phép cho StartBatch, khớp
 // danh sách trắng ở controlqueue.ParseLine. Danh sách trắng thay vì một
 // khoảng số: Thẻ Admin không nên gọi lên một số bot tuỳ ý ngoài dự kiến.
@@ -433,7 +457,7 @@ func (controller *botController) StartBatch(ctx context.Context, count int) (bat
 	if _, ok := batchSizes[count]; !ok {
 		return batchStartResult{}, adminapi.ErrConflict
 	}
-	return controller.startSelection(ctx, count, fmt.Sprintf("batch_%d", count))
+	return controller.startSelection(ctx, count, fmt.Sprintf("batch_%d", count), true, count == 10 || count == 20)
 }
 
 // StartAll gọi TOÀN BỘ tài khoản trong catalog lên, không giới hạn ở một mốc
@@ -442,30 +466,315 @@ func (controller *botController) StartAll(ctx context.Context) (batchStartResult
 	if err := ctx.Err(); err != nil {
 		return batchStartResult{}, err
 	}
-	return controller.startSelection(ctx, len(controller.vault.List()), "batch_all")
+	return controller.startSelection(ctx, len(controller.vault.List()), "batch_all", false, true)
 }
 
-func (controller *botController) startSelection(ctx context.Context, count int, mode string) (batchStartResult, error) {
+const configuredTeamSize = 6
+
+type organizationSeedSelection struct {
+	accounts          []accountvault.Account
+	tongName          string
+	kinNames          []string
+	fullTeamNumbers   []uint16
+	partialTeamNumber uint16
+}
+
+func selectOrganizationSeed20(metadata []accountvault.Account) (organizationSeedSelection, error) {
+	config := organizationConfigFromEnvironment()
+	if config.KinPartySize < 1 || config.KinPartySize > 2 {
+		return organizationSeedSelection{}, fmt.Errorf("%w: batch 20 requires KinPartySize in 1..2",
+			adminapi.ErrConflict)
+	}
+	if config.TongPartySize < 1 || config.TongKinCap != config.TongPartySize+1 {
+		return organizationSeedSelection{}, fmt.Errorf("%w: batch 20 requires TongPartySize+1 == TongKinCap",
+			adminapi.ErrConflict)
+	}
+	if remaining := 20 - config.TongPartySize*configuredTeamSize; remaining != 2 {
+		return organizationSeedSelection{}, fmt.Errorf("%w: batch 20 cannot seed %d full Tong teams",
+			adminapi.ErrConflict, config.TongPartySize)
+	}
+
+	ordered := append([]accountvault.Account(nil), metadata...)
+	sort.SliceStable(ordered, func(left, right int) bool {
+		if ordered[left].Sequence != ordered[right].Sequence {
+			return ordered[left].Sequence < ordered[right].Sequence
+		}
+		return strings.ToLower(ordered[left].Username) < strings.ToLower(ordered[right].Username)
+	})
+	leaders := make([]accountvault.Account, 0)
+	for _, account := range ordered {
+		if account.TeamPosition == 1 && account.TongName != "" && account.KinName != "" &&
+			account.KinLeaderName != "" && strings.EqualFold(account.RoleName, account.KinLeaderName) {
+			leaders = append(leaders, account)
+		}
+	}
+
+	for _, master := range leaders {
+		if master.KinLeaderOffice != accounts.TongOfficeMaster {
+			continue
+		}
+		masterTeam, ok := completeConfiguredTeam(ordered, master)
+		if !ok {
+			continue
+		}
+
+		selection := organizationSeedSelection{
+			tongName:        master.TongName,
+			kinNames:        []string{master.KinName},
+			fullTeamNumbers: []uint16{master.TeamNumber},
+		}
+		fullTeams := [][]accountvault.Account{masterTeam}
+		usedKins := map[string]struct{}{strings.ToLower(master.KinName): {}}
+		for _, leader := range leaders {
+			if len(selection.fullTeamNumbers) >= config.TongPartySize {
+				break
+			}
+			kinKey := strings.ToLower(leader.KinName)
+			if !strings.EqualFold(leader.TongName, master.TongName) {
+				continue
+			}
+			if _, used := usedKins[kinKey]; used {
+				continue
+			}
+			team, complete := completeConfiguredTeam(ordered, leader)
+			if !complete {
+				continue
+			}
+			fullTeams = append(fullTeams, team)
+			selection.kinNames = append(selection.kinNames, leader.KinName)
+			selection.fullTeamNumbers = append(selection.fullTeamNumbers, leader.TeamNumber)
+			usedKins[kinKey] = struct{}{}
+		}
+		if len(selection.fullTeamNumbers) != config.TongPartySize {
+			continue
+		}
+
+		var partialPair []accountvault.Account
+		for _, leader := range leaders {
+			kinKey := strings.ToLower(leader.KinName)
+			if !strings.EqualFold(leader.TongName, master.TongName) {
+				continue
+			}
+			if _, used := usedKins[kinKey]; used {
+				continue
+			}
+			pair, complete := configuredKinLeaderPair(ordered, leader)
+			if !complete {
+				continue
+			}
+			partialPair = pair
+			selection.kinNames = append(selection.kinNames, leader.KinName)
+			selection.partialTeamNumber = leader.TeamNumber
+			break
+		}
+		selection.accounts, ok = organizationSeedPriority(fullTeams, partialPair)
+		if !ok {
+			continue
+		}
+		if selection.partialTeamNumber == 0 || len(selection.kinNames) != config.TongKinCap ||
+			len(selection.accounts) != 20 || !uniqueSelectedAccounts(selection.accounts) {
+			continue
+		}
+		return selection, nil
+	}
+
+	return organizationSeedSelection{}, fmt.Errorf("%w: catalog cannot provide a deterministic 20-bot Tong seed",
+		adminapi.ErrConflict)
+}
+
+func organizationSeedPriority(fullTeams [][]accountvault.Account,
+	partialPair []accountvault.Account) ([]accountvault.Account, bool) {
+	if len(fullTeams) == 0 || len(partialPair) != 2 {
+		return nil, false
+	}
+	result := append([]accountvault.Account(nil), fullTeams[0]...)
+	pairs := make([][]accountvault.Account, len(fullTeams))
+	for index := 1; index < len(fullTeams); index++ {
+		if len(fullTeams[index]) != configuredTeamSize {
+			return nil, false
+		}
+		pair, ok := configuredKinLeaderPair(fullTeams[index], fullTeams[index][0])
+		if !ok {
+			return nil, false
+		}
+		pairs[index] = pair
+		result = append(result, pair...)
+	}
+	for index := 1; index < len(fullTeams); index++ {
+		pairMembers := map[string]struct{}{}
+		for _, account := range pairs[index] {
+			pairMembers[strings.ToLower(account.Username)] = struct{}{}
+		}
+		for _, account := range fullTeams[index] {
+			if _, paired := pairMembers[strings.ToLower(account.Username)]; !paired {
+				result = append(result, account)
+			}
+		}
+	}
+	result = append(result, partialPair...)
+	return result, true
+}
+
+func completeConfiguredTeam(metadata []accountvault.Account, leader accountvault.Account) ([]accountvault.Account, bool) {
+	if leader.TeamNumber == 0 || leader.TeamPosition != 1 {
+		return nil, false
+	}
+	team := make([]accountvault.Account, 0, configuredTeamSize)
+	for _, account := range metadata {
+		if account.TeamNumber != leader.TeamNumber {
+			continue
+		}
+		if !strings.EqualFold(account.TongName, leader.TongName) ||
+			!strings.EqualFold(account.KinName, leader.KinName) {
+			return nil, false
+		}
+		team = append(team, account)
+	}
+	if len(team) != configuredTeamSize {
+		return nil, false
+	}
+	sort.SliceStable(team, func(left, right int) bool {
+		return team[left].TeamPosition < team[right].TeamPosition
+	})
+	for index, account := range team {
+		if int(account.TeamPosition) != index+1 {
+			return nil, false
+		}
+	}
+	if !strings.EqualFold(team[0].Username, leader.Username) {
+		return nil, false
+	}
+	return team, true
+}
+
+func configuredKinLeaderPair(metadata []accountvault.Account, leader accountvault.Account) ([]accountvault.Account, bool) {
+	if leader.KinAssistantName == "" {
+		return nil, false
+	}
+	for _, account := range metadata {
+		if account.TeamNumber != leader.TeamNumber ||
+			!strings.EqualFold(account.TongName, leader.TongName) ||
+			!strings.EqualFold(account.KinName, leader.KinName) ||
+			!strings.EqualFold(account.RoleName, leader.KinAssistantName) {
+			continue
+		}
+		pair := []accountvault.Account{leader, account}
+		sort.SliceStable(pair, func(left, right int) bool {
+			return pair[left].Sequence < pair[right].Sequence
+		})
+		return pair, true
+	}
+	return nil, false
+}
+
+func uniqueSelectedAccounts(metadata []accountvault.Account) bool {
+	seen := make(map[string]struct{}, len(metadata))
+	for _, account := range metadata {
+		key := strings.ToLower(strings.TrimSpace(account.Username))
+		if key == "" {
+			return false
+		}
+		if _, duplicate := seen[key]; duplicate {
+			return false
+		}
+		seen[key] = struct{}{}
+	}
+	return true
+}
+
+func logOrganizationSeed(selection organizationSeedSelection, selected []accountvault.Account, requested int) {
+	sequences := make([]string, 0, len(selected))
+	for _, account := range selected {
+		sequences = append(sequences, strconv.FormatUint(uint64(account.Sequence), 10))
+	}
+	fullTeams := make([]string, 0, len(selection.fullTeamNumbers))
+	for _, teamNumber := range selection.fullTeamNumbers {
+		fullTeams = append(fullTeams, strconv.FormatUint(uint64(teamNumber), 10))
+	}
+	fmt.Printf("BOT_BATCH_ORG_SEED requested=%d selected=%d tong=%s kins=%s full_teams=%s partial_team=%d sequences=%s\n",
+		requested, len(selected), selection.tongName, strings.Join(selection.kinNames, ","), strings.Join(fullTeams, ","),
+		selection.partialTeamNumber, strings.Join(sequences, ","))
+}
+
+func (controller *botController) reserveSelectionAccountLeases(
+	credentials []accountvault.Credential) ([]*processLease, error) {
+	leases := make([]*processLease, len(credentials))
+	controller.mu.Lock()
+	for index, credential := range credentials {
+		usernameKey := strings.ToLower(credential.Username)
+		if _, active := controller.active[usernameKey]; active {
+			continue
+		}
+		lease, acquired, err := acquireProcessLease(controller.leaseScope, "account:"+usernameKey)
+		if err != nil {
+			controller.mu.Unlock()
+			_ = closeProcessLeases(leases)
+			return nil, fmt.Errorf("reserve account lease for %s: %w", credential.Username, err)
+		}
+		if acquired {
+			leases[index] = lease
+		}
+	}
+	controller.mu.Unlock()
+	return leases, nil
+}
+
+func closeProcessLeases(leases []*processLease) error {
+	var first error
+	for _, lease := range leases {
+		if lease == nil {
+			continue
+		}
+		if err := lease.Close(); first == nil && err != nil {
+			first = err
+		}
+	}
+	return first
+}
+
+func (controller *botController) startSelection(ctx context.Context, count int, mode string,
+	exactCount, preferOrganizationSeed bool) (batchStartResult, error) {
+	startAdmission, acquired, admissionErr := acquireProcessLease(
+		controller.leaseScope, botStartAdmissionIdentity)
+	if admissionErr != nil {
+		return batchStartResult{}, fmt.Errorf("acquire bot start admission: %w", admissionErr)
+	}
+	if !acquired {
+		return batchStartResult{}, errBotStartAdmissionBusy
+	}
+	defer startAdmission.Close()
+
 	metadata := controller.vault.List()
-	_, maxBots, err := runtimeLicenseBotQuota()
+	_, maxBots, err := effectiveRuntimeBotQuota()
 	if err != nil {
 		return batchStartResult{}, err
 	}
-	selected := count
-	if selected > len(metadata) {
-		selected = len(metadata)
+	if exactCount && count > int(maxBots) {
+		return batchStartResult{}, adminapi.ErrConflict
 	}
-	if selected > int(maxBots) {
-		selected = int(maxBots)
+	selectedCount := count
+	if selectedCount > int(maxBots) {
+		selectedCount = int(maxBots)
 	}
-	result := batchStartResult{Requested: count, Selected: selected}
-	credentials := make([]accountvault.Credential, 0, selected)
-	desiredUsernames := make([]string, 0, selected)
-	for index := 0; index < selected; index++ {
+	if selectedCount > len(metadata) {
+		selectedCount = len(metadata)
+	}
+	selectedMetadata := metadata[:selectedCount]
+	useOrganizationSeed := preferOrganizationSeed && selectedCount <= 20
+	if useOrganizationSeed {
+		seed, selectErr := selectOrganizationSeed20(metadata)
+		if selectErr != nil {
+			return batchStartResult{}, selectErr
+		}
+		selectedMetadata = seed.accounts[:selectedCount]
+		logOrganizationSeed(seed, selectedMetadata, count)
+	}
+	result := batchStartResult{Requested: count, Selected: len(selectedMetadata)}
+	credentials := make([]accountvault.Credential, 0, len(selectedMetadata))
+	for _, account := range selectedMetadata {
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		account := metadata[index]
 		if !controller.partition.ownsUsername(account.Username) {
 			continue
 		}
@@ -476,16 +785,78 @@ func (controller *botController) startSelection(ctx context.Context, count int, 
 			continue
 		}
 		credentials = append(credentials, credential)
+	}
+	if result.Missing > 0 {
+		return result, fmt.Errorf("%w: selection is missing %d catalog credentials",
+			adminapi.ErrConflict, result.Missing)
+	}
+	if useOrganizationSeed && len(credentials) > 0 &&
+		(controller.partition.config.Affinity != shardAffinityOrganization || runtimeCoordinator == nil) {
+		return result, fmt.Errorf("%w: organization seed requires organization shard affinity and coordinator",
+			adminapi.ErrConflict)
+	}
+	reservedAccounts, accountReserveErr := controller.reserveSelectionAccountLeases(credentials)
+	if accountReserveErr != nil {
+		return result, accountReserveErr
+	}
+	defer func() {
+		_ = closeProcessLeases(reservedAccounts)
+	}()
+	neededSlots := 0
+	for _, lease := range reservedAccounts {
+		if lease != nil {
+			neededSlots++
+		}
+	}
+	reservedQuota, reserveErr := reserveBotQuotaLeases(neededSlots)
+	if reserveErr != nil {
+		if errors.Is(reserveErr, licenseguard.ErrBotLimitExceeded) {
+			return result, fmt.Errorf("%w: cannot reserve %d bot slots for selection",
+				adminapi.ErrConflict, neededSlots)
+		}
+		return result, fmt.Errorf("reserve %d bot slots for selection: %w", neededSlots, reserveErr)
+	}
+	defer func() {
+		_ = closeBotQuotaLeases(reservedQuota)
+	}()
+
+	desiredUsernames := make([]string, 0, len(credentials))
+	for _, credential := range credentials {
 		desiredUsernames = append(desiredUsernames, credential.Username)
 	}
 	if err := controller.desired.MarkMany(desiredUsernames); err != nil {
 		return result, fmt.Errorf("persist batch desired-active set: %w", err)
 	}
-	for _, credential := range credentials {
-		if controller.startCredential(credential, mode, false) {
-			result.Started++
-		} else {
+
+	quotaIndex := 0
+	for index, credential := range credentials {
+		if reservedAccounts[index] == nil {
 			result.AlreadyActive++
+			continue
+		}
+		if quotaIndex >= len(reservedQuota) {
+			return result, fmt.Errorf("%w: batch quota reservation accounting is inconsistent",
+				adminapi.ErrConflict)
+		}
+		outcome, accountConsumed, quotaConsumed, startErr := controller.startCredentialWithLeases(
+			credential, mode, false, reservedAccounts[index], reservedQuota[quotaIndex], true)
+		if accountConsumed {
+			reservedAccounts[index] = nil
+		}
+		if quotaConsumed {
+			reservedQuota[quotaIndex] = nil
+		}
+		quotaIndex++
+		if startErr != nil {
+			return result, startErr
+		}
+		switch outcome {
+		case credentialStartStarted:
+			result.Started++
+		case credentialStartAlreadyActive:
+			result.AlreadyActive++
+		default:
+			return result, errors.New("manual batch start was unexpectedly deferred")
 		}
 	}
 	fmt.Printf("BOT_BATCH_START requested=%d selected=%d started=%d already_active=%d missing=%d\n",
@@ -494,7 +865,11 @@ func (controller *botController) startSelection(ctx context.Context, count int, 
 }
 
 func (controller *botController) startResolvedCredential(credential accountvault.Credential, mode string) error {
-	if !controller.startCredential(credential, mode, false) {
+	outcome, err := controller.startCredential(credential, mode, false)
+	if err != nil {
+		return err
+	}
+	if outcome != credentialStartStarted {
 		return adminapi.ErrConflict
 	}
 	fmt.Printf("BOT_LOGIN_ACCEPTED account=%s role=%s mode=%s\n", credential.Username, credential.RoleName, mode)
@@ -527,53 +902,114 @@ func accountFromCredential(credential accountvault.Credential) accounts.Account 
 
 // The shared admission gate paces and bounds every Bishop/GS handshake. Batch
 // workers join that gate directly instead of allocating hundreds of start timers.
-func (controller *botController) startCredential(credential accountvault.Credential, mode string, automatic bool) bool {
+func (controller *botController) startCredential(credential accountvault.Credential, mode string, automatic bool) (credentialStartOutcome, error) {
+	startAdmission, acquired, admissionErr := acquireProcessLease(
+		controller.leaseScope, botStartAdmissionIdentity)
+	if admissionErr != nil {
+		return credentialStartDeferred, fmt.Errorf("acquire bot start admission: %w", admissionErr)
+	}
+	if !acquired {
+		if automatic {
+			return credentialStartDeferred, nil
+		}
+		return credentialStartDeferred, errBotStartAdmissionBusy
+	}
+	defer startAdmission.Close()
+
+	outcome, _, _, err := controller.startCredentialWithLeases(credential, mode, automatic, nil, nil, false)
+	return outcome, err
+}
+
+// Caller holds botStartAdmissionIdentity while account and quota ownership move
+// into the worker lease.
+func (controller *botController) startCredentialWithLeases(credential accountvault.Credential, mode string,
+	automatic bool, reservedAccount *processLease, reservedQuota *botQuotaLease,
+	requireReserved bool) (credentialStartOutcome, bool, bool, error) {
 	if !controller.partition.ownsCredential(credential) {
-		return false
+		return credentialStartDeferred, false, false, nil
 	}
 	usernameKey := strings.ToLower(credential.Username)
-	if err := controller.desired.Mark(usernameKey); err != nil {
-		fmt.Fprintf(os.Stderr, "DESIRED_ACTIVE_SAVE_ERROR account=%s mode=%s error=%q\n",
-			credential.Username, mode, clean(err))
-		return false
-	}
 	if err := runtimeLicenseAllowed(); err != nil {
 		fmt.Fprintf(os.Stderr, "LOGIN_LICENSE_BLOCK account=%s mode=%s error=%q\n",
 			credential.Username, mode, clean(err))
-		return false
+		return credentialStartDeferred, false, false, fmt.Errorf("validate runtime license for %s: %w", credential.Username, err)
 	}
 
 	controller.mu.Lock()
 	if _, active := controller.active[usernameKey]; active {
 		controller.mu.Unlock()
-		return false
+		return credentialStartAlreadyActive, false, false, nil
 	}
 	if block, blocked := controller.blocked[usernameKey]; blocked {
 		if automatic && (block.Permanent || time.Now().Before(block.Until)) {
 			controller.mu.Unlock()
-			return false
+			return credentialStartDeferred, false, false, nil
 		}
 		delete(controller.blocked, usernameKey)
 	}
-	accountLease, acquired, leaseErr := acquireProcessLease(controller.leaseScope, "account:"+usernameKey)
-	if leaseErr != nil || !acquired {
+	accountLease := reservedAccount
+	accountConsumed := false
+	if accountLease == nil && requireReserved {
 		controller.mu.Unlock()
-		if leaseErr != nil {
-			fmt.Fprintf(os.Stderr, "ACCOUNT_LEASE_ERROR account=%s error=%q\n", credential.Username, clean(leaseErr))
-		} else {
-			fmt.Printf("ACCOUNT_LEASE_SKIP account=%s reason=owned_by_another_process\n", credential.Username)
-		}
-		return false
+		return credentialStartDeferred, false, false, fmt.Errorf("%w: reserved account lease is missing for %s",
+			adminapi.ErrConflict, credential.Username)
 	}
-	quotaLease, quotaErr := acquireBotQuotaLease()
-	if quotaErr != nil {
+	if accountLease == nil {
+		var acquired bool
+		var leaseErr error
+		accountLease, acquired, leaseErr = acquireProcessLease(controller.leaseScope, "account:"+usernameKey)
+		if leaseErr != nil || !acquired {
+			controller.mu.Unlock()
+			if leaseErr != nil {
+				fmt.Fprintf(os.Stderr, "ACCOUNT_LEASE_ERROR account=%s error=%q\n", credential.Username, clean(leaseErr))
+				return credentialStartDeferred, false, false, fmt.Errorf("acquire account lease for %s: %w", credential.Username, leaseErr)
+			} else {
+				fmt.Printf("ACCOUNT_LEASE_SKIP account=%s reason=owned_by_another_process\n", credential.Username)
+			}
+			return credentialStartAlreadyActive, false, false, nil
+		}
+	} else {
+		accountConsumed = true
+	}
+	quotaLease := reservedQuota
+	quotaConsumed := false
+	if quotaLease == nil && requireReserved {
 		_ = accountLease.Close()
 		controller.mu.Unlock()
-		fmt.Fprintf(os.Stderr, "LOGIN_LICENSE_QUOTA_BLOCK account=%s mode=%s error=%q\n",
-			credential.Username, mode, clean(quotaErr))
-		return false
+		return credentialStartDeferred, accountConsumed, false, fmt.Errorf("%w: reserved bot quota was exhausted before %s",
+			adminapi.ErrConflict, credential.Username)
+	}
+	if quotaLease == nil {
+		var quotaErr error
+		quotaLease, quotaErr = acquireBotQuotaLease()
+		if quotaErr != nil {
+			_ = accountLease.Close()
+			controller.mu.Unlock()
+			fmt.Fprintf(os.Stderr, "LOGIN_LICENSE_QUOTA_BLOCK account=%s mode=%s error=%q\n",
+				credential.Username, mode, clean(quotaErr))
+			if errors.Is(quotaErr, licenseguard.ErrBotLimitExceeded) {
+				return credentialStartDeferred, accountConsumed, false, fmt.Errorf("%w: machine bot quota is full", adminapi.ErrConflict)
+			}
+			return credentialStartDeferred, accountConsumed, false, fmt.Errorf("acquire bot quota for %s: %w", credential.Username, quotaErr)
+		}
+	} else {
+		quotaConsumed = true
+		if quotaErr := quotaLease.Allowed(); quotaErr != nil {
+			_ = quotaLease.Close()
+			_ = accountLease.Close()
+			controller.mu.Unlock()
+			return credentialStartDeferred, accountConsumed, true, fmt.Errorf("validate reserved bot quota for %s: %w",
+				credential.Username, quotaErr)
+		}
 	}
 	workerLease := &botWorkerLease{account: accountLease, quota: quotaLease}
+	if err := controller.desired.Mark(usernameKey); err != nil {
+		_ = workerLease.Close()
+		controller.mu.Unlock()
+		fmt.Fprintf(os.Stderr, "DESIRED_ACTIVE_SAVE_ERROR account=%s mode=%s error=%q\n",
+			credential.Username, mode, clean(err))
+		return credentialStartDeferred, accountConsumed, quotaConsumed, fmt.Errorf("persist desired-active for %s: %w", credential.Username, err)
+	}
 	controller.active[usernameKey] = workerLease
 	controller.mu.Unlock()
 
@@ -655,7 +1091,7 @@ func (controller *botController) startCredential(credential accountvault.Credent
 			}
 		}
 	}()
-	return true
+	return credentialStartStarted, accountConsumed, quotaConsumed, nil
 }
 
 // DismissTeam fully dismisses one actual server team currently containing bots.
@@ -766,7 +1202,13 @@ func (controller *botController) RestoreDesired() int {
 		if !found || !controller.partition.ownsCredential(credential) {
 			continue
 		}
-		if controller.startCredential(credential, "desired_restore", true) {
+		outcome, err := controller.startCredential(credential, "desired_restore", true)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "DESIRED_ACTIVE_RESTORE_ERROR account=%s error=%q\n",
+				credential.Username, clean(err))
+			continue
+		}
+		if outcome == credentialStartStarted {
 			started++
 		}
 	}
@@ -854,10 +1296,15 @@ func (controller *botController) ownsCommandTarget(action, target string) bool {
 
 type luaCommandProcessor struct {
 	controller *botController
+	maximumAge time.Duration
 }
 
 func (processor luaCommandProcessor) Process(ctx context.Context, command controlqueue.Command) error {
-	if err := validateLuaCommand(command, time.Now()); err != nil {
+	maximumAge := processor.maximumAge
+	if command.Action == controlqueue.ActionTeamDismiss {
+		maximumAge = luaImmediateCommandMaximumAge
+	}
+	if err := validateLuaCommand(command, time.Now(), maximumAge); err != nil {
 		fmt.Fprintf(os.Stderr, "BOT_COMMAND_REJECT request=%s action=%s target=%s admin_account=%s admin_role=%s server_id=%d error=%q\n",
 			command.RequestID, command.Action, command.Target, command.AdminAccount, command.AdminRole, command.ServerID, clean(err))
 		return nil
@@ -908,12 +1355,15 @@ func (processor luaCommandProcessor) Process(ctx context.Context, command contro
 	return err
 }
 
-func validateLuaCommand(command controlqueue.Command, now time.Time) error {
+func validateLuaCommand(command controlqueue.Command, now time.Time, maximumAge time.Duration) error {
 	if _, allowed := luaAdminRoles[command.AdminRole]; !allowed {
 		return errors.New("admin role is not allowed")
 	}
+	if maximumAge <= 0 {
+		maximumAge = 30 * time.Minute
+	}
 	issuedAt := time.Unix(command.IssuedAtUnix, 0)
-	if issuedAt.Before(now.Add(-luaCommandMaximumAge)) || issuedAt.After(now.Add(luaCommandMaximumAge)) {
+	if issuedAt.Before(now.Add(-maximumAge)) || issuedAt.After(now.Add(luaCommandFutureSkew)) {
 		return errors.New("command timestamp is outside the allowed window")
 	}
 	return nil

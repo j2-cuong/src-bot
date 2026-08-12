@@ -54,6 +54,7 @@ type Bot struct {
 	equipper            *Equipper
 	traveler            *Traveler
 	organizer           *Organizer
+	training            *TrainingController
 	crafter             *CraftController
 	trader              *ShellTradeController
 	daily               *DailyResourceController
@@ -344,6 +345,7 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	}, log, bot, governedSend, limiter, bot.contextGate, arbiter)
 	bot.organizer = NewOrganizer(config, log, governedSend, world, character, team, mover, traveler,
 		organization.Coordinator, organization.Cash, role, organization.Generation)
+	bot.training = NewTrainingController(bot)
 	bot.addScriptCallbackSubscriber(bot.organizer)
 	bot.addScriptCallbackSubscriber(bot.youlong)
 	bot.registerTaskAdapters()
@@ -808,6 +810,9 @@ func (b *Bot) onWorldSync(now time.Time) {
 	b.mover.Reset(now, "map_changed")
 	b.follower.OnMapChanged(now)
 	b.organizer.OnMapChanged(now)
+	if b.training != nil {
+		b.training.OnMapChanged(now)
+	}
 	// Cả đội cùng dịch chuyển thì server thả tất cả xuống đúng một toạ độ, y như
 	// lúc mới tạo nhân vật — phải tản lại.
 	b.spreader.OnMapChanged(now)
@@ -1062,6 +1067,9 @@ func (b *Bot) Tick(now time.Time) {
 		b.logLoginTaskSnapshot(now)
 	}
 	snapshot := b.snapshots.Capture(b, now, b.generation)
+	if b.training != nil {
+		b.training.Observe(snapshot, now)
+	}
 	if b.requestCriticalSnapshotRecovery(snapshot, now) {
 		return
 	}
@@ -2037,6 +2045,9 @@ func (b *Bot) Close(now time.Time) {
 	b.releasePhase6AuraDamage()
 	b.releasePhase6Engaged()
 	b.unregisterPhase6Party(now)
+	if b.training != nil {
+		b.training.Close(now)
+	}
 	b.releaseNormalTeamBinding()
 	if b.granter != nil && b.role != "" {
 		b.granter.MarkOffline(b.role, now)

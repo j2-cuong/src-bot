@@ -17,46 +17,6 @@ func PlanNextCrystalExchange(items []gsitem.Item) (CrystalExchangeRequest, bool)
 	return action.exchange, true
 }
 
-// normalizeStackedCrystalRow temporarily downgrades one exact stack item. The
-// server emits singleton outputs, so the next matrix pass can exchange them
-// back and obtain distinct runtime IDs required by the native enhance packet.
-func normalizeStackedCrystalRow(items []gsitem.Item,
-	needed [gsenhance.MaxCrystalLevel + 1]uint64) (CrystalExchangeRequest, bool) {
-	var singleton [gsenhance.MaxCrystalLevel + 1]uint64
-	counts := countExchangeCrystals(items)
-	totals := totalExchangeCrystals(counts)
-	for _, item := range items {
-		if !isMatrixCrystal(item) || item.Count != 1 {
-			continue
-		}
-		singleton[item.Template.Level]++
-	}
-	for level := uint8(2); level <= gsenhance.MaxCrystalLevel; level++ {
-		if singleton[level] >= needed[level] {
-			continue
-		}
-		// Recompose the three lower crystals produced by the previous targeted
-		// downgrade before splitting another unit from the original stack.
-		// This yields one new runtime ID per round trip without draining surplus.
-		if request, ok := exchangeFromSurplus(counts, totals, needed, level-1, level, 3); ok {
-			return request, true
-		}
-		for _, item := range items {
-			if !isMatrixCrystal(item) || item.Template.Level != level || item.Count <= 1 {
-				continue
-			}
-			return CrystalExchangeRequest{
-				FromLevel: level,
-				ToLevel:   level - 1,
-				Bind:      item.Bound,
-				Batches:   1,
-				SourceID:  item.ID,
-			}, true
-		}
-	}
-	return CrystalExchangeRequest{}, false
-}
-
 func isMatrixCrystal(item gsitem.Item) bool {
 	return gsitem.IsBagRoom(item.Room) && item.HasSyncFields(gsitem.SyncCraftFields) &&
 		item.ID != 0 && gsenhance.IsCrystalTemplate(item.Template.Genre,
