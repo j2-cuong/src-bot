@@ -26,8 +26,14 @@ type taskScope struct {
 }
 
 type loggerIdentity struct {
-	sessionID     uint64
-	botID         string
+	sessionID uint64
+	botID     string
+	// charID là danh tính BỀN của một nhân vật, không đổi khi bot chuyển sang
+	// GameServer khác. bot_id đổi theo từng kết nối (mỗi lần đổi map sang GS
+	// khác là một Logger mới), nên chỉ với bot_id thì không thể lần được một
+	// nhân vật qua các lần chuyển GS — đúng chỗ mọi tiến độ dở dang biến mất
+	// trong log.
+	charID        string
 	scope         atomic.Pointer[taskScope]
 	sampled       atomic.Bool
 	closed        atomic.Bool
@@ -81,6 +87,24 @@ func (l *Logger) BotID() string {
 		return ""
 	}
 	return l.identity.botID
+}
+
+// SetCharacterID gắn danh tính bền của nhân vật vào logger. Gọi một lần lúc
+// dựng phiên, với một giá trị GIỐNG NHAU qua mọi lần chuyển GameServer, để
+// mọi dòng log của cùng một nhân vật lọc được bằng một khoá duy nhất.
+func (l *Logger) SetCharacterID(id string) {
+	if l == nil || l.identity == nil {
+		return
+	}
+	l.identity.charID = id
+}
+
+// CharacterID trả về danh tính bền đã gắn, rỗng nếu chưa gắn.
+func (l *Logger) CharacterID() string {
+	if l == nil || l.identity == nil {
+		return ""
+	}
+	return l.identity.charID
 }
 
 // SetStateObserver connects runtime state transitions to optional diagnostics
@@ -309,6 +333,13 @@ func (l *Logger) write(target *os.File, level string, group logGroup, event stri
 	builder.WriteString(event)
 	builder.WriteString(" bot_id=")
 	builder.WriteString(l.identity.botID)
+	// char_id đi cùng mọi dòng: bot_id đổi mỗi lần chuyển GameServer, char_id
+	// thì không, nên đây là khoá duy nhất lần được một nhân vật từ lúc đăng
+	// nhập tới lúc thoát, qua mọi lần đổi map.
+	if l.identity.charID != "" {
+		builder.WriteString(" char_id=")
+		builder.WriteString(l.identity.charID)
+	}
 	builder.WriteString(" group=")
 	builder.WriteString(string(group))
 	builder.WriteString(" level=")

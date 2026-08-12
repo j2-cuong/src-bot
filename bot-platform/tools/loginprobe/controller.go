@@ -19,6 +19,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/accounts"
 	"kiemthe/bot-platform/bot-runtime/accountvault"
 	"kiemthe/bot-platform/bot-runtime/adminapi"
+	"kiemthe/bot-platform/bot-runtime/botbehavior"
 	"kiemthe/bot-platform/bot-runtime/controlqueue"
 	"kiemthe/bot-platform/bot-runtime/licenseguard"
 	"kiemthe/bot-platform/bot-runtime/registration"
@@ -69,6 +70,11 @@ type credentialBlock struct {
 	Permanent bool
 	Until     time.Time
 }
+
+// maxRoleCreateAttempts là số lần tối đa thử tạo nhân vật cho MỘT tài khoản
+// trước khi coi tên đó là hỏng. Ba lần đủ để vượt qua một lỗi mạng nhất thời
+// mà không biến một tên sai thành vòng lặp vô tận.
+const maxRoleCreateAttempts = 3
 
 type botWorkerLease struct {
 	account *processLease
@@ -460,6 +466,99 @@ func (controller *botController) StartBatch(ctx context.Context, count int) (bat
 	return controller.startSelection(ctx, count, fmt.Sprintf("batch_%d", count), true, count == 10 || count == 20)
 }
 
+// teamCounts là các mốc số PT được phép, khớp danh sách trắng của Thẻ Admin.
+var teamCounts = map[int]struct{}{
+	10: {}, 20: {}, 30: {}, 50: {}, 70: {},
+}
+
+// StartTeams gọi lên trọn vẹn N PT đầu tiên theo số PT.
+//
+// Chọn theo TeamNumber chứ không cắt N*6 phần tử đầu của catalog: thứ tự
+// catalog do vault quyết định và không có gì bảo đảm nó gom đủ từng PT. Cắt
+// theo số lượng có thể lấy 5/6 người của một PT, và PT thiếu người thì hỏng
+// đúng những thứ đang cần test — lập tộc, bám đội trưởng, đánh nhau theo đội.
+func (controller *botController) StartTeams(ctx context.Context, teams int) (batchStartResult, error) {
+	if err := ctx.Err(); err != nil {
+		return batchStartResult{}, err
+	}
+	if _, ok := teamCounts[teams]; !ok {
+		return batchStartResult{}, adminapi.ErrConflict
+	}
+
+	metadata := controller.vault.List()
+	byTeam := make(map[uint16][]accountvault.Account, len(metadata))
+	for _, account := range metadata {
+		if account.TeamNumber == 0 {
+			continue
+		}
+		byTeam[account.TeamNumber] = append(byTeam[account.TeamNumber], account)
+	}
+	numbers := make([]uint16, 0, len(byTeam))
+	for number := range byTeam {
+		numbers = append(numbers, number)
+	}
+	sort.Slice(numbers, func(left, right int) bool { return numbers[left] < numbers[right] })
+
+	selected := make([]accountvault.Account, 0, teams*configuredTeamSize)
+	taken := 0
+	skippedPartial := 0
+	for _, number := range numbers {
+		if taken >= teams {
+			break
+		}
+		members := byTeam[number]
+		if len(members) != configuredTeamSize {
+			// PT thiếu người trong catalog là lỗi cấu hình, không phải thứ để
+			// lặng lẽ bù bằng PT khác — nhưng cũng không nên chặn cả lệnh gọi.
+			skippedPartial++
+			continue
+		}
+		sort.Slice(members, func(left, right int) bool {
+			return members[left].TeamPosition < members[right].TeamPosition
+		})
+		selected = append(selected, members...)
+		taken++
+	}
+	if taken < teams {
+		return batchStartResult{}, fmt.Errorf("%w: catalog chỉ có %d PT đủ %d người, cần %d",
+			adminapi.ErrConflict, taken, configuredTeamSize, teams)
+	}
+	if skippedPartial > 0 {
+		fmt.Fprintf(stderrTarget, "BOT_TEAM_SELECT_WARN skipped_partial_teams=%d selected_teams=%d\n",
+			skippedPartial, taken)
+	}
+	fmt.Printf("BOT_TEAM_SELECT_OK teams=%d bots=%d first_team=%d last_team=%d\n",
+		taken, len(selected), selected[0].TeamNumber, selected[len(selected)-1].TeamNumber)
+
+	return controller.startSelection(ctx, len(selected),
+		fmt.Sprintf("teams_%d", teams), true, false, selected...)
+}
+
+// SetRally bật/tắt chế độ tập kết PK cho toàn tiến trình.
+//
+// Không đụng tới đăng nhập: lệnh này chỉ đổi một cờ mà các phiên ĐANG SỐNG đọc
+// ở nhịp Tick kế tiếp, rồi tự dịch chuyển sang bản đồ chiến trường. Bot đang
+// offline thì không bị gọi lên ở đây — muốn thêm quân phải gọi PT trước.
+func (controller *botController) SetRally(ctx context.Context, target string, enable bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if target != controlqueue.RallyTargetHanThuy {
+		return adminapi.ErrConflict
+	}
+	now := time.Now()
+	rally := botbehavior.ProcessRally()
+	if !enable {
+		generation := rally.Disable(now)
+		fmt.Printf("BOT_RALLY_STOP target=%s generation=%d\n", target, generation)
+		return nil
+	}
+	generation := rally.Enable(botbehavior.RallyMapHanThuy, now)
+	fmt.Printf("BOT_RALLY_START target=%s map_id=%d generation=%d\n",
+		target, botbehavior.RallyMapHanThuy, generation)
+	return nil
+}
+
 // StartAll gọi TOÀN BỘ tài khoản trong catalog lên, không giới hạn ở một mốc
 // cố định như StartBatch.
 func (controller *botController) StartAll(ctx context.Context) (batchStartResult, error) {
@@ -732,8 +831,10 @@ func closeProcessLeases(leases []*processLease) error {
 	return first
 }
 
+// startSelection khởi động một tập tài khoản. explicit khác rỗng nghĩa là danh
+// sách đã được chọn sẵn (gọi theo PT) và không được cắt bớt theo count.
 func (controller *botController) startSelection(ctx context.Context, count int, mode string,
-	exactCount, preferOrganizationSeed bool) (batchStartResult, error) {
+	exactCount, preferOrganizationSeed bool, explicit ...accountvault.Account) (batchStartResult, error) {
 	startAdmission, acquired, admissionErr := acquireProcessLease(
 		controller.leaseScope, botStartAdmissionIdentity)
 	if admissionErr != nil {
@@ -768,6 +869,15 @@ func (controller *botController) startSelection(ctx context.Context, count int, 
 		}
 		selectedMetadata = seed.accounts[:selectedCount]
 		logOrganizationSeed(seed, selectedMetadata, count)
+	}
+	if len(explicit) > 0 {
+		// Lựa chọn theo PT đã chốt danh sách tài khoản từ trước; trần quota vẫn
+		// áp dụng, nhưng không được cắt giữa một PT.
+		selectedMetadata = explicit
+		if len(selectedMetadata) > int(maxBots) {
+			return batchStartResult{}, fmt.Errorf("%w: %d bot vượt trần %d",
+				adminapi.ErrConflict, len(selectedMetadata), maxBots)
+		}
 	}
 	result := batchStartResult{Requested: count, Selected: len(selectedMetadata)}
 	credentials := make([]accountvault.Credential, 0, len(selectedMetadata))
@@ -1035,6 +1145,7 @@ func (controller *botController) startCredentialWithLeases(credential accountvau
 			}
 		}()
 		failureStreak := 0
+		roleCreateStreak := 0
 		for attempt := 1; ; attempt++ {
 			if err := workerLease.quota.Allowed(); err != nil {
 				fmt.Fprintf(os.Stderr,
@@ -1069,6 +1180,28 @@ func (controller *botController) startCredentialWithLeases(credential accountvau
 					"RECONNECT_STOPPED account=%s attempt=%d reason=%s permanent=true\n",
 					record.Username, attempt, result.Reason)
 				return
+			}
+			// Server từ chối tạo nhân vật với cùng một lý do, lặp đi lặp lại:
+			// gói tạo nhân vật là bất biến, nên thử lại chỉ lặp lại đúng câu
+			// trả lời đó. Trong lượt 100 bot vừa rồi, 6 tên bị từ chối
+			// reason=UNKNOWN đã ngốn 60 lần thử mà không bao giờ thành công —
+			// và mỗi tên hỏng là một bot thiếu, kéo theo cả team không lập nổi.
+			// Dừng lại và nói rõ tên nào hỏng thì sửa được trong data_account.
+			if strings.HasPrefix(result.Reason, "role_create_") {
+				roleCreateStreak++
+				if roleCreateStreak >= maxRoleCreateAttempts {
+					controller.mu.Lock()
+					controller.blocked[usernameKey] = credentialBlock{Permanent: true}
+					controller.mu.Unlock()
+					fmt.Fprintf(os.Stderr,
+						"RECONNECT_STOPPED account=%s role=%s attempt=%d reason=%s permanent=true "+
+							"hint=%q\n",
+						record.Username, record.RoleName, attempt, result.Reason,
+						"server từ chối tạo nhân vật nhiều lần; đổi tên nhân vật trong data_account rồi chạy lại tools/accountpack")
+					return
+				}
+			} else {
+				roleCreateStreak = 0
 			}
 			if result.LoggedIn && result.Duration >= controller.policy.StableAfter {
 				failureStreak = 0
@@ -1334,6 +1467,21 @@ func (processor luaCommandProcessor) Process(ctx context.Context, command contro
 			break
 		}
 		_, err = processor.controller.StartBatch(ctx, count)
+	case controlqueue.ActionLoginTeams:
+		if command.Target == controlqueue.LoginBatchAll {
+			_, err = processor.controller.StartAll(ctx)
+			break
+		}
+		teams, parseErr := strconv.Atoi(command.Target)
+		if parseErr != nil {
+			err = adminapi.ErrConflict
+			break
+		}
+		_, err = processor.controller.StartTeams(ctx, teams)
+	case controlqueue.ActionRallyStart:
+		err = processor.controller.SetRally(ctx, command.Target, true)
+	case controlqueue.ActionRallyStop:
+		err = processor.controller.SetRally(ctx, command.Target, false)
 	case controlqueue.ActionTeamDismiss:
 		err = processor.controller.DismissTeam(ctx, command.Target)
 		if errors.Is(err, adminapi.ErrNotFound) && processor.controller.partition.config.Count > 1 {

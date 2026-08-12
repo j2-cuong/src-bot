@@ -64,6 +64,13 @@ const (
 	OpSkillBookTrain         Operation = "SKILLBOOK_TRAIN"
 	OpResetPKValue           Operation = "RESET_PK_VALUE"
 	OpDuLongReputeConvert    Operation = "DU_LONG_REPUTE_CONVERT"
+	// OpRallyTeleport dời một nhân vật sang bản đồ chiến trường PK.
+	//
+	// Phải đi qua GameServer chứ không gửi gói di chuyển từ bot: đổi bản đồ là
+	// việc chỉ server làm được (me.NewWorld), và đây cũng là cách duy nhất đưa
+	// bot tới đúng toạ độ tập kết của bang mà không phải chạy bộ xuyên map.
+	// Không ngắt kết nối: nhân vật giữ nguyên phiên, chỉ đổi vị trí.
+	OpRallyTeleport Operation = "RALLY_TELEPORT"
 )
 
 // DefenseIncident is the bounded fleet-wide response to one verified hostile
@@ -727,6 +734,27 @@ var allowedOperations = map[Operation]struct{}{
 	OpRepairKimTe: {}, OpCrystalExchange: {}, OpEnhanceEquipmentDirect: {},
 	OpEnhanceTransferDirect: {}, OpResetSkillPoint: {}, OpSkillBookPurchase: {},
 	OpSkillBookTrain: {}, OpResetPKValue: {}, OpDuLongReputeConvert: {},
+	OpRallyTeleport: {},
+}
+
+// RequestRallyTeleport xin GameServer dời nhân vật sang (mapID, x, y).
+//
+// Toạ độ là MPS thế giới, đúng hệ mà mapdata dùng; Lua chia lại cho 32 để ra ô
+// lưới mà NewWorld cần. Truyền MPS ở đây để mọi tính toán khoảng cách phía Go
+// dùng chung một đơn vị, không phải đổi qua đổi lại giữa hai hệ.
+func (q *Queue) RequestRallyTeleport(role string, mapID, x, y int32, now time.Time) (string, error) {
+	return q.RequestRallyTeleportWithID("", role, mapID, x, y, now)
+}
+
+func (q *Queue) RequestRallyTeleportWithID(requestID, role string,
+	mapID, x, y int32, now time.Time) (string, error) {
+	if mapID <= 0 {
+		return "", fmt.Errorf("rally map id must be positive")
+	}
+	if x <= 0 || y <= 0 {
+		return "", fmt.Errorf("rally coordinates must be positive")
+	}
+	return q.requestWithID(requestID, role, OpRallyTeleport, now, mapID, x, y)
 }
 
 func (q *Queue) Receipt(requestID string) (Receipt, bool) {

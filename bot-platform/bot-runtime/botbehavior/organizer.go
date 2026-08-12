@@ -44,6 +44,10 @@ type Organizer struct {
 	generation uint64
 	registered bool
 
+	// Nhu cầu ghép PT/bang gấp do chế độ tập kết PK đang bật.
+	rallyNeedTeam   bool
+	rallyPriorityAt time.Time
+
 	lastCashRequest   time.Time
 	cashRequestID     string
 	lastState         string
@@ -125,6 +129,16 @@ func NewOrganizer(config Config, log *botlog.Logger, send Sender, world *gsworld
 			// này là tài nguyên tạm của nghi thức, nhận lời mời lạ giữa chừng là
 			// mất người đúng lúc cần họ.
 			team.SetInviteGate(func(inviter string) bool {
+				// PT vừa bị admin giải tán để cho PK thì phải ĐỨNG NGOÀI ĐỘI.
+				//
+				// Coordinator cố tình mở cổng mời trong thời gian chờ tạo lại
+				// ("Admin cooldown parties remain manually usable") để người
+				// thật còn kéo tay được. Nhưng khi đang chạy hoạt động PK thì
+				// đúng cái đó làm hỏng bài test: bot vừa rời PT xong lại nhận
+				// lời mời và về đội cũ, mà đồng đội thì không đánh nhau được.
+				if organizer.pkSoloRequired(time.Now()) {
+					return false
+				}
 				allowed := coordinator.AllowTeamInvite(role, inviter)
 				if allowed {
 					organizer.syncRitualTeamPurpose()
@@ -132,6 +146,9 @@ func NewOrganizer(config Config, log *botlog.Logger, send Sender, world *gsworld
 				return allowed
 			})
 			team.SetJoinGate(func(applicant string) bool {
+				if organizer.pkSoloRequired(time.Now()) {
+					return false
+				}
 				allowed := coordinator.AllowTeamJoin(role, applicant)
 				if allowed {
 					organizer.syncRitualTeamPurpose()
@@ -144,6 +161,66 @@ func NewOrganizer(config Config, log *botlog.Logger, send Sender, world *gsworld
 }
 
 // Active cho biết nhân vật này có tham gia phần tổ chức không.
+// TeamDismissedByAdmin cho biết PT cấu hình của bot này đang bị admin giải tán
+// (hoặc còn trong thời gian chờ tạo lại).
+//
+// Phân biệt được điều này là bắt buộc: "chưa có PT vì chưa tới lượt ghép" thì
+// phải thúc cho ghép, còn "chưa có PT vì admin cố ý tách ra để PK" thì phải
+// giữ nguyên. Xử lý giống nhau là hỏng một trong hai.
+func (o *Organizer) TeamDismissedByAdmin(now time.Time) bool {
+	if o == nil || o.coordinator == nil || o.role == "" {
+		return false
+	}
+	_, paused := o.coordinator.ConfiguredTeamPaused(o.role, now)
+	return paused
+}
+
+// pkSoloRequired đúng khi bot phải đứng một mình để đánh nhau: hoạt động PK
+// đang chạy VÀ PT cấu hình của nó vừa bị admin giải tán.
+//
+// Đồng thời đẩy hạn chờ tạo lại PT về phía trước, để một trận PK dài hơn mười
+// phút không bị Coordinator lặng lẽ lập lại đội cũ ở giữa chừng.
+func (o *Organizer) pkSoloRequired(now time.Time) bool {
+	if o == nil || !ProcessRally().Enabled() {
+		return false
+	}
+	if !o.TeamDismissedByAdmin(now) {
+		return false
+	}
+	if o.coordinator != nil {
+		o.coordinator.HoldConfiguredTeamPaused(o.role, now.Add(rallySoloHoldExtension))
+	}
+	return true
+}
+
+// RequestRallyPriority báo cho phần tổ chức rằng bot này đang bị GIỮ LẠI vì
+// chưa có PT (needTeam) hoặc chưa có bang, trong khi chế độ tập kết PK đang
+// bật và nó lẽ ra phải ở ngoài chiến trường.
+//
+// Chỉ ghi nhận nhu cầu và mốc thời gian, KHÔNG tự gửi gói: Coordinator mới là
+// nơi nhìn được cả đàn để quyết ai vào PT nào. Mốc này cho phép nó ưu tiên
+// những con đang kẹt thay vì xếp hàng theo thứ tự thường.
+func (o *Organizer) RequestRallyPriority(needTeam bool, now time.Time) {
+	if o == nil {
+		return
+	}
+	o.rallyNeedTeam = needTeam
+	o.rallyPriorityAt = now
+}
+
+// RallyPriority cho biết bot có đang cần được ghép gấp không, và cần PT hay
+// chỉ cần bang. Nhu cầu hết hạn sau một khoảng ngắn để một lần tập kết cũ
+// không giữ mức ưu tiên mãi.
+func (o *Organizer) RallyPriority(now time.Time) (needTeam bool, urgent bool) {
+	if o == nil || o.rallyPriorityAt.IsZero() {
+		return false, false
+	}
+	if now.Sub(o.rallyPriorityAt) > rallyPriorityTTL {
+		return false, false
+	}
+	return o.rallyNeedTeam, true
+}
+
 func (o *Organizer) Active() bool {
 	return o != nil && o.registered
 }

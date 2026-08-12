@@ -161,6 +161,45 @@ func (c *Coordinator) planAdminTeamDismiss(state *roleState, now time.Time) (Pla
 	return Plan{State: "team_dismissing", Reason: fmt.Sprintf("team:%d", team.spec.Number)}, true
 }
 
+// ConfiguredTeamPaused cho biết PT cấu hình của một nhân vật có đang bị admin
+// giải tán hoặc còn trong thời gian chờ tạo lại không.
+//
+// Cần công khai vì phía hành vi phải PHÂN BIỆT hai lý do "chưa có PT": chưa
+// tới lượt ghép, hay admin CỐ Ý giải tán để cho đánh nhau. Hai trường hợp đó
+// đòi hai xử lý ngược nhau.
+func (c *Coordinator) ConfiguredTeamPaused(role string, now time.Time) (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.roles[strings.ToLower(strings.TrimSpace(role))]
+	if state == nil {
+		return time.Time{}, false
+	}
+	return c.configuredTeamAutomationPaused(state, now)
+}
+
+// HoldConfiguredTeamPaused đẩy hạn chờ tạo lại PT về phía trước.
+//
+// Dùng khi một hoạt động PK đang chạy: hạn mặc định là mười phút, mà một trận
+// PK có thể dài hơn thế. Hết hạn giữa trận thì Coordinator lập lại PT cũ và
+// các thành viên vừa được tách ra lại thành đồng đội — không đánh nhau được
+// nữa, đúng cái hỏng cần tránh. Chỉ đẩy hạn, không bao giờ rút ngắn.
+func (c *Coordinator) HoldConfiguredTeamPaused(role string, until time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.roles[strings.ToLower(strings.TrimSpace(role))]
+	if state == nil {
+		return false
+	}
+	team := c.configuredTeamFor(state)
+	if team == nil || team.cooldownUntil.IsZero() {
+		return false
+	}
+	if until.After(team.cooldownUntil) {
+		team.cooldownUntil = until
+	}
+	return true
+}
+
 func (c *Coordinator) configuredTeamAutomationPaused(state *roleState, now time.Time) (time.Time, bool) {
 	team := c.configuredTeamFor(state)
 	if team == nil {

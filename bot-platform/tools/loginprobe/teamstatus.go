@@ -23,6 +23,18 @@ const kinStatusFileName = "org_kins.tsv"
 // chỉ mở menu thỉnh thoảng, và mỗi tộc/bang chỉ đổi trạng thái vài giây một lần.
 const teamStatusInterval = 5 * time.Second
 
+// teamStatusStaleAfter là lúc một mảnh shard bị coi là CŨ. Dòng của nó vẫn
+// được ghép vào, nhưng có dấu để admin biết số liệu chưa được làm mới.
+const teamStatusStaleAfter = 6 * teamStatusInterval
+
+// teamStatusDropAfter là lúc một mảnh shard bị BỎ HẲN, coi như shard đó đã tắt.
+//
+// Cửa sổ cũ là 3×5=15 giây, quá hẹp: một shard đang bị ép RAM hoặc đang gom
+// snapshot có thể trượt nhịp ghi lâu hơn thế, và khi đó shard còn lại ghép
+// file tổng mà thiếu toàn bộ team của shard kia — đúng cảnh danh sách "Thao
+// tác với Team" bị thiếu team dù bot vẫn đang online.
+const teamStatusDropAfter = 24 * teamStatusInterval
+
 // runTeamStatusWriter writes persistent team status periodically.
 // queueDirectory, để mục "Thao tác với Team" trong Thẻ Admin đọc được. Dừng khi
 // ctx bị huỷ (tiến trình đang tắt).
@@ -114,7 +126,13 @@ func publishShardStatus(path, header, content string) error {
 	for index := 0; index < runtimeShardConfig.Count; index++ {
 		candidate := fmt.Sprintf("%s.shard-%02d-of-%02d", path, index, runtimeShardConfig.Count)
 		info, statErr := os.Stat(candidate)
-		if statErr != nil || now.Sub(info.ModTime()) > 3*teamStatusInterval {
+		if statErr != nil {
+			continue
+		}
+		age := now.Sub(info.ModTime())
+		if age > teamStatusDropAfter {
+			fmt.Fprintf(stderrTarget, "TEAM_STATUS_SHARD_DROPPED path=%q shard=%d age_seconds=%d\n",
+				candidate, index, int(age.Seconds()))
 			continue
 		}
 		data, readErr := os.ReadFile(candidate)
@@ -122,9 +140,29 @@ func publishShardStatus(path, header, content string) error {
 			continue
 		}
 		body := strings.TrimPrefix(string(data), header)
+		if age > teamStatusStaleAfter {
+			body = markStaleStatusRows(body, index, age)
+		}
 		merged.WriteString(body)
 	}
 	return writeStatusAtomic(path, merged.String())
+}
+
+// markStaleStatusRows gắn dấu "dữ liệu cũ" vào cuối cột Description của mọi
+// dòng thuộc một mảnh shard đã lâu không được ghi lại.
+//
+// Giữ dòng lại thay vì bỏ đi: cột Target vẫn dùng để giải tán team được, và
+// một danh sách thiếu team khiến admin tưởng bot chưa lập team bao giờ — sai
+// nhiều hơn là một danh sách có ghi rõ số liệu đang cũ.
+func markStaleStatusRows(body string, shardIndex int, age time.Duration) string {
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		lines[i] = fmt.Sprintf("%s (shard %d, dữ liệu cũ %ds)", line, shardIndex, int(age.Seconds()))
+	}
+	return strings.Join(lines, "\n")
 }
 
 func writeStatusAtomic(path, content string) error {

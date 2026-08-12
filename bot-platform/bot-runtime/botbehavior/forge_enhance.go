@@ -11,6 +11,18 @@ import (
 
 const minimumEnhanceFailureBackoff = 5 * time.Minute
 
+// enhanceBands là các MỐC ĐỒNG ĐỀU của cả bộ đồ. Kế hoạch cường hoá chỉ được
+// nâng một món vượt qua mốc hiện tại SAU KHI mọi món khác đã tới mốc đó.
+//
+// Vì sao cần mốc thay vì cứ đập một món tới kịch: đập lần lượt từng món cho
+// tới khi hết đá thì kết quả là một bộ đồ lệch — vũ khí +13, dây chuyền +11,
+// giáp +0. Bộ lệch vừa không cộng bonus theo bộ, vừa phí đá vào những cấp
+// đắt nhất của một món trong khi các món khác còn ở cấp rẻ.
+//
+// Vũ khí vẫn được ưu tiên: trong cùng một mốc, thứ tự vẫn là vũ khí → trang
+// sức → phòng cụ (xem enhancementPriority), nên vũ khí luôn chạm mốc trước.
+var enhanceBands = [...]uint8{8, 12, 14, 16}
+
 type equipmentEnhancePlan struct {
 	equipmentID   uint32
 	fromEnhance   uint8
@@ -81,12 +93,31 @@ func (c *ForgeController) enhancementWorkflowRetryAt() time.Time {
 }
 
 // planNextEnhancementAction keeps crystal conversion and direct enhancement on
-// the same item. Replanning after every successful step naturally exhausts one
-// item before moving to the next in weapon, accessory, then armor order.
+// the same item. Replanning after every successful step walks the set up one
+// band at a time, in weapon, accessory, then armor order inside each band.
 func planNextEnhancementAction(items []gsitem.Item) (enhancementAction, bool) {
+	ordered := orderedEnhanceEquipment(items)
+	// Duyệt từng mốc từ thấp lên cao. Nếu ở mốc này không món nào còn việc làm
+	// được thì đi tiếp mốc sau, KHÔNG dừng hẳn: một món hỏng bảng cường hoá
+	// (PlanDetail lỗi) hoặc thiếu đúng loại đá sẽ ghim mốc ở mức thấp mãi và
+	// khoá luôn cả bộ nếu chỉ xét đúng một mốc.
+	for _, band := range enhanceBands {
+		if action, ok := planEnhancementWithinBand(items, ordered, band); ok {
+			return action, true
+		}
+	}
+	return enhancementAction{}, false
+}
+
+func planEnhancementWithinBand(items, ordered []gsitem.Item, band uint8) (enhancementAction, bool) {
 	counts := countExchangeCrystals(items)
 	totals := totalExchangeCrystals(counts)
-	for _, equipment := range orderedEnhanceEquipment(items) {
+	for _, equipment := range ordered {
+		// Món đã chạm trần của lượt này phải dừng lại, kể cả vũ khí: nhường đá
+		// cho những món còn dưới mốc thì cả bộ mới lên đều.
+		if equipment.Enhance >= band {
+			continue
+		}
 		target := equipment.Enhance + 1
 		row, err := gsenhance.PlanDetail(equipment.Template.Detail, target)
 		if err != nil {

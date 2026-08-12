@@ -16,16 +16,43 @@ const (
 	ActionLoginAccount = "LOGIN_ACCOUNT"
 	ActionLoginRole    = "LOGIN_ROLE"
 	ActionLoginBatch   = "LOGIN_BATCH"
+	// ActionLoginTeams gọi theo ĐƠN VỊ PT: target là số PT, mỗi PT sáu người.
+	//
+	// Tách khỏi ActionLoginBatch vì ý nghĩa khác hẳn: batch 100 cắt PT thứ 17
+	// còn dở bốn người, và bốn người lẻ đó không bao giờ ghép đủ đội để lập
+	// tộc hay đi đánh nhau. Gọi theo PT thì mọi bot online đều thuộc PT đủ sáu.
+	ActionLoginTeams = "LOGIN_TEAMS"
 	// ActionTeamDismiss giải tán một PT nghi thức lập tộc/bang đang hoạt động.
 	// Target có dạng "KIN:<tên tộc>" hoặc "TONG:<tên bang>".
 	ActionTeamDismiss = "TEAM_DISMISS"
+	// ActionRallyStart / ActionRallyStop bật và tắt chế độ tập kết PK.
+	//
+	// Đây KHÔNG phải lệnh đăng nhập: nó chỉ tác động lên các phiên ĐANG SỐNG,
+	// dịch chuyển nhân vật sang bản đồ chiến trường như một cú phù. Không phiên
+	// nào bị ngắt kết nối rồi nối lại.
+	ActionRallyStart = "RALLY_START"
+	ActionRallyStop  = "RALLY_STOP"
 
 	// LoginBatchAll là target đặc biệt của ActionLoginBatch: gọi TOÀN BỘ tài
 	// khoản trong catalog, không giới hạn ở một mốc cố định.
 	LoginBatchAll = "ALL"
 
+	// RallyTargetHanThuy là chiến trường PK duy nhất đang hỗ trợ: Hán Thủy Cổ
+	// Độ, map 88 (setting/domainbattle/domainsetting.txt dòng DomainId 14).
+	RallyTargetHanThuy = "HANTHUY"
+
 	MaxTargetBytes = 31
 )
+
+// loginTeamCounts là các mốc số PT được phép, ngoài LoginBatchAll.
+var loginTeamCounts = map[string]struct{}{
+	"10": {}, "20": {}, "30": {}, "50": {}, "70": {},
+}
+
+// rallyTargets là các chiến trường PK hợp lệ.
+var rallyTargets = map[string]struct{}{
+	RallyTargetHanThuy: {},
+}
 
 // loginBatchSizes là các mốc số lượng cố định được phép cho LOGIN_BATCH,
 // ngoài LoginBatchAll. Danh sách trắng thay vì một khoảng số: một giá trị tuỳ
@@ -84,6 +111,14 @@ func ParseLine(line string) (Command, error) {
 	case ActionLoginBatch:
 		if _, ok := loginBatchSizes[fields[3]]; !ok && fields[3] != LoginBatchAll {
 			return Command{}, fmt.Errorf("batch target must be 10, 20, 60, 100, 120, 200, 240, 300, 480, 960, or %s", LoginBatchAll)
+		}
+	case ActionLoginTeams:
+		if _, ok := loginTeamCounts[fields[3]]; !ok && fields[3] != LoginBatchAll {
+			return Command{}, fmt.Errorf("team target must be 10, 20, 30, 50, 70, or %s", LoginBatchAll)
+		}
+	case ActionRallyStart, ActionRallyStop:
+		if _, ok := rallyTargets[fields[3]]; !ok {
+			return Command{}, fmt.Errorf("rally target must be %s", RallyTargetHanThuy)
 		}
 	case ActionTeamDismiss:
 		if err := validateTextField("target", fields[3], 1, MaxTargetBytes); err != nil {

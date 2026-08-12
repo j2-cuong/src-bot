@@ -119,8 +119,38 @@ func organizationConfigFromEnvironment() organization.Config {
 	}
 	config.FriendshipPacketsPerSecond = shardFleetFloat(config.FriendshipPacketsPerSecond)
 	config.FriendshipPacketBurst = shardFleetInt(config.FriendshipPacketBurst)
+
+	// Quy mô tổ chức tuỳ theo từng server. Trần lấy đúng theo hằng số server đang
+	// chạy, vượt quá thì server từ chối trong im lặng và không có cách nào phân
+	// biệt với các lý do thất bại khác khi đọc log:
+	//   Gameserver/script/kin/kindef.lua   MEMBER_LIMITED = 42  (người / tộc)
+	//   Gamecenter/script/tong/tongdef.lua MAX_KIN_NUM    = 4   (tộc / bang)
+	// Giá trị ngoài khoảng bị bỏ qua và giữ mặc định, có log để đối chiếu.
+	kinMembers := envInt("BOT_ORG_KIN_MEMBERS", config.ServerKinCap)
+	if kinMembers >= 1 && kinMembers <= organizationServerKinMemberCap {
+		config.ServerKinCap = kinMembers
+	} else if kinMembers != config.ServerKinCap {
+		fmt.Fprintf(stderrTarget, "ORG_CONFIG_IGNORED key=%q value=%d allowed=\"1..%d\"\n",
+			"BOT_ORG_KIN_MEMBERS", kinMembers, organizationServerKinMemberCap)
+	}
+	tongKins := envInt("BOT_ORG_TONG_KINS", config.TongKinCap)
+	if tongKins >= 1 && tongKins <= organizationServerTongKinCap {
+		config.TongKinCap = tongKins
+	} else if tongKins != config.TongKinCap {
+		fmt.Fprintf(stderrTarget, "ORG_CONFIG_IGNORED key=%q value=%d allowed=\"1..%d\"\n",
+			"BOT_ORG_TONG_KINS", tongKins, organizationServerTongKinCap)
+	}
+	fmt.Printf("ORG_SCALE_OK kin_members=%d tong_kins=%d kin_party_size=%d tong_party_size=%d\n",
+		config.ServerKinCap, config.TongKinCap, config.KinPartySize, config.TongPartySize)
 	return config
 }
+
+// Trần cứng của server đang chạy. Không đọc từ env: đây là hằng số phía server,
+// nếu bot tự nới thì mọi lệnh vượt trần đều bị từ chối mà không báo lý do.
+const (
+	organizationServerKinMemberCap = 42
+	organizationServerTongKinCap   = 4
+)
 
 // initRuntime loads runtime behavior and the terrain database. Release builds
 // accept only the protected executable overlay; local diagnostics use the raw

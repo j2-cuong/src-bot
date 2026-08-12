@@ -7,7 +7,20 @@ param(
 
     [string]$EnvironmentPath = '',
 
-    [switch]$ValidateOnly
+    [switch]$ValidateOnly,
+
+    # -Stop dừng mọi worker đang chạy rồi thoát, không start gì cả. Đây là cách
+    # tắt fleet đúng: đóng cửa sổ .bat chỉ giết PowerShell, loginprobe.exe vẫn
+    # sống vì nó không dùng chung console với cửa sổ đó.
+    [switch]$Stop,
+
+    # -LeaveWorkersRunning giữ hành vi cũ: supervisor thoát nhưng worker vẫn
+    # online. Chỉ dùng khi CHỦ Ý restart supervisor mà không muốn bot rớt.
+    [switch]$LeaveWorkersRunning,
+
+    # Thời gian chờ worker tự thoát sau khi thấy cờ dừng, trước khi kill cứng.
+    [ValidateRange(5, 600)]
+    [int]$StopTimeoutSeconds = 90
 )
 
 Set-StrictMode -Version 2.0
@@ -272,6 +285,57 @@ function Resolve-ConfiguredDirectory {
         $path = Join-Path $Root $path
     }
     return [IO.Path]::GetFullPath($path)
+}
+
+function Clear-RuntimeLogDirectory {
+    param(
+        [string]$Path,
+        [string]$Label
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return
+    }
+    $full = [IO.Path]::GetFullPath($Path)
+    # Chặn xoá nhầm gốc ổ đĩa hoặc thư mục runtime (nơi chứa loginprobe.exe,
+    # credentials và queue-state). Chỉ thư mục log/capture riêng mới được dọn.
+    $volumeRoot = [IO.Path]::GetPathRoot($full)
+    if ([string]::Equals($full.TrimEnd('\'), $volumeRoot.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
+        Write-FleetLog -Level WARN -Message ("Bỏ qua dọn thư mục {0}: '{1}' là gốc ổ đĩa." -f $Label, $full)
+        return
+    }
+    if (-not (Test-Path -LiteralPath $full)) {
+        return
+    }
+    try {
+        $entries = @(Get-ChildItem -LiteralPath $full -Force -ErrorAction Stop)
+    } catch {
+        Write-FleetLog -Level WARN -Message ("Không liệt kê được thư mục {0} '{1}': {2}" -f $Label, $full, $_.Exception.Message)
+        return
+    }
+    if ($entries.Count -eq 0) {
+        return
+    }
+    $removed = 0
+    $freedBytes = [long]0
+    $failed = 0
+    foreach ($entry in $entries) {
+        try {
+            if ($entry.PSIsContainer) {
+                $freedBytes += [long](Get-ChildItem -LiteralPath $entry.FullName -Force -Recurse -File -ErrorAction SilentlyContinue |
+                    Measure-Object -Property Length -Sum).Sum
+            } else {
+                $freedBytes += [long]$entry.Length
+            }
+            Remove-Item -LiteralPath $entry.FullName -Recurse -Force -Confirm:$false -ErrorAction Stop
+            $removed++
+        } catch {
+            # File đang bị worker của lần chạy trước giữ thì bỏ qua, không chặn khởi động.
+            $failed++
+        }
+    }
+    Write-FleetLog -Level INFO -Message ("Đã dọn thư mục {0} '{1}': xoá {2} mục (~{3}MB), bỏ qua {4} mục đang bị khoá." -f `
+        $Label, $full, $removed, [math]::Round($freedBytes / 1MB, 1), $failed)
 }
 
 function Get-VolumeSpace {
@@ -823,6 +887,96 @@ function Find-ExistingWorkers {
     return $result
 }
 
+function Get-ShutdownSentinelPath {
+    param([string]$Executable)
+
+    # Cùng thư mục với loginprobe.exe và KHÔNG có hậu tố shard: một cờ dừng
+    # duy nhất phải tắt cả fleet, không phải từng shard một.
+    return (Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Executable))) 'loginprobe.stop')
+}
+
+function Find-AnyWorkerProcess {
+    param([string]$Executable)
+
+    # Bản rút gọn của Find-ExistingWorkers dùng cho lúc TẮT: không kiểm
+    # shard-count/affinity/port. Lúc dừng thì mọi worker cùng đường dẫn đều
+    # phải tắt, kể cả worker sót lại từ một cấu hình khác — đó chính là những
+    # tiến trình mà trước đây phải vào Task Manager mới giết được.
+    $executableFull = [IO.Path]::GetFullPath($Executable)
+    $name = [IO.Path]::GetFileName($executableFull).Replace("'", "''")
+    $found = New-Object 'System.Collections.Generic.List[object]'
+    $candidates = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='$name'" -ErrorAction SilentlyContinue)
+    foreach ($candidate in $candidates) {
+        if ([string]::IsNullOrWhiteSpace([string]$candidate.ExecutablePath)) {
+            continue
+        }
+        if (-not [string]::Equals([IO.Path]::GetFullPath([string]$candidate.ExecutablePath), $executableFull, [StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        $commandLine = [string]$candidate.CommandLine
+        if ($commandLine -match '(?i)--(?:machine-request|activation-request|help)(?:\s|$)') {
+            continue
+        }
+        try {
+            $found.Add((Get-Process -Id ([int]$candidate.ProcessId) -ErrorAction Stop))
+        } catch {
+            continue
+        }
+    }
+    return $found.ToArray()
+}
+
+function Stop-FleetWorkers {
+    param(
+        [string]$Executable,
+        [int]$TimeoutSeconds
+    )
+
+    $workers = @(Find-AnyWorkerProcess -Executable $Executable)
+    if ($workers.Count -eq 0) {
+        Write-FleetLog -Level NOTICE -Message 'Không có worker loginprobe.exe nào đang chạy; không cần dừng.'
+        return $true
+    }
+
+    $sentinel = Get-ShutdownSentinelPath -Executable $Executable
+    Write-FleetLog -Level NOTICE -Message ("Yêu cầu dừng {0} worker qua cờ {1}; chờ tối đa {2}s để bot thoát êm." -f $workers.Count, $sentinel, $TimeoutSeconds)
+    try {
+        [IO.File]::WriteAllText($sentinel, ("stop_requested_at={0}`n" -f ([DateTimeOffset]::Now.ToString('o'))), $script:Utf8NoBom)
+    } catch {
+        Write-FleetLog -Level ERROR -Message ("Không ghi được cờ dừng {0}: {1}; chuyển sang kill trực tiếp." -f $sentinel, $_.Exception.Message)
+    }
+
+    $deadline = [DateTimeOffset]::Now.AddSeconds($TimeoutSeconds)
+    while ([DateTimeOffset]::Now -lt $deadline) {
+        $alive = @($workers | Where-Object { -not $_.HasExited })
+        if ($alive.Count -eq 0) {
+            break
+        }
+        Start-Sleep -Milliseconds 500
+        foreach ($worker in $alive) {
+            try { $worker.Refresh() } catch { }
+        }
+    }
+
+    $stubborn = @($workers | Where-Object { -not $_.HasExited })
+    foreach ($worker in $stubborn) {
+        Write-FleetLog -Level WARN -Message ("Worker pid={0} chưa thoát sau {1}s; kill cứng." -f $worker.Id, $TimeoutSeconds)
+        try { $worker.Kill() } catch { }
+        try { [void]$worker.WaitForExit(5000) } catch { }
+    }
+
+    # Chỉ xoá cờ SAU KHI mọi worker đã thoát: một worker còn sống mà cờ đã mất
+    # thì nó sẽ chạy tiếp như chưa có gì xảy ra.
+    $remaining = @(Find-AnyWorkerProcess -Executable $Executable)
+    if ($remaining.Count -eq 0) {
+        try { Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue } catch { }
+        Write-FleetLog -Level NOTICE -Message 'Đã dừng toàn bộ worker và dọn cờ dừng.'
+        return $true
+    }
+    Write-FleetLog -Level ERROR -Message ("Còn {0} worker chưa tắt được; giữ nguyên cờ dừng {1}." -f $remaining.Count, $sentinel)
+    return $false
+}
+
 function Register-WorkerStreamCapture {
     param(
         [Diagnostics.Process]$Process,
@@ -1239,6 +1393,15 @@ if ($soakEnabled) {
 } else {
     $logRoot = Resolve-ConfiguredDirectory -Configured (Get-Setting -Values $environmentValues -Name 'BOT_LOG_DIR') -Fallback 'logs' -Root $runtimeRoot
     $captureRoot = Resolve-ConfiguredDirectory -Configured (Get-Setting -Values $environmentValues -Name 'BOT_CAPTURE_DIR') -Fallback 'captures' -Root $runtimeRoot
+
+    # Mỗi lần chạy là một lần làm mới: xoá log/capture của lần chạy trước để
+    # dung lượng không tăng vô hạn (một phiên 30 phút đã sinh ~300MB).
+    # Chỉ dọn ở chế độ thường; chế độ soak mỗi run đã có thư mục riêng theo
+    # $runId nên không có gì để dọn. Đặt BOT_KEEP_PREVIOUS_LOGS=1 để giữ lại.
+    if ((Get-Setting -Values $environmentValues -Name 'BOT_KEEP_PREVIOUS_LOGS') -ne '1') {
+        Clear-RuntimeLogDirectory -Path $logRoot -Label 'log'
+        Clear-RuntimeLogDirectory -Path $captureRoot -Label 'capture'
+    }
 }
 
 Write-FleetLog -Level INFO -Message ("Cấu hình hợp lệ: shards={0}, affinity={1}, admin_ports={2}..{3}, env={4}" -f $ShardCount, $affinity, $adminBasePort, ($adminBasePort + $ShardCount - 1), $EnvironmentPath)
@@ -1263,6 +1426,15 @@ if (-not $soakEnabled) {
     [void][IO.Directory]::CreateDirectory($captureRoot)
     $script:FleetLogPath = Join-Path $logRoot 'fleet-supervisor.log'
     Write-FleetLog -Level INFO -Message ("Ghi nhật ký supervisor tại {0}; log bot/capture được tách thư mục theo shard." -f $script:FleetLogPath)
+}
+
+# -Stop chạy TRƯỚC khi giữ mutex: supervisor đang chạy (nếu có) giữ mutex đó,
+# và người dùng gọi -Stop chính là để tắt nó.
+if ($Stop) {
+    if (Stop-FleetWorkers -Executable $ExecutablePath -TimeoutSeconds $StopTimeoutSeconds) {
+        exit 0
+    }
+    exit 1
 }
 
 $mutexHash = [Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($ExecutablePath.ToLowerInvariant()))
@@ -1580,7 +1752,21 @@ try {
         Start-Sleep -Milliseconds 1000
     }
 } finally {
-    Write-FleetLog -Level NOTICE -Message 'Supervisor dừng; các worker đang online không bị kill để tránh disconnect/login burst.'
+    # Mặc định: supervisor tắt thì fleet tắt theo. Giữ worker sống khi cửa sổ
+    # .bat đã đóng nghĩa là loginprobe.exe thành tiến trình mồ côi mà không
+    # kênh nào chạm tới được nữa — phải vào Task Manager mới giết được, và
+    # những worker mồ côi đó vẫn ghi đè các tệp trạng thái dùng chung
+    # (org_teams.tsv) bằng dữ liệu rỗng.
+    if ($LeaveWorkersRunning) {
+        Write-FleetLog -Level NOTICE -Message 'Supervisor dừng; giữ worker online theo yêu cầu -LeaveWorkersRunning. Dùng "-Stop" để tắt hẳn.'
+    } else {
+        Write-FleetLog -Level NOTICE -Message 'Supervisor dừng; đang tắt các worker để không bỏ lại tiến trình mồ côi.'
+        try {
+            [void](Stop-FleetWorkers -Executable $ExecutablePath -TimeoutSeconds $StopTimeoutSeconds)
+        } catch {
+            Write-FleetLog -Level ERROR -Message ("Không dừng được worker khi thoát: {0}" -f $_.Exception.Message)
+        }
+    }
     if ($null -ne $runReservationStream) {
         try { $runReservationStream.Dispose() } catch { }
     }

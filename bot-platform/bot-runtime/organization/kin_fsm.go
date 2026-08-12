@@ -102,6 +102,15 @@ type kinRuntime struct {
 	relocationRetryAt      time.Time
 	kinFullLogged          bool
 	blockedReason          string
+	// lastReason là lý do của nhịp GẦN NHẤT, kể cả khi tộc không bị "blocked".
+	// Danh sách Tộc/Bang trong Thẻ Admin trước đây chỉ in được tên trạng thái
+	// ("wait_party, chưa lập"), không cho biết đang chờ CÁI GÌ — mà chờ người,
+	// chờ slot nghi thức hay chờ giải tán PT cũ là ba nguyên nhân khác hẳn nhau.
+	lastReason string
+	// leaderSeenAt là lần gần nhất coordinator có ảnh chụp của tộc trưởng.
+	// Tộc đứng ở wait_self mãi hầu như luôn là do tộc trưởng không hề online
+	// trong lô bot đang chạy, chứ không phải FSM hỏng.
+	leaderSeenAt time.Time
 
 	// inviteWaitReason and inviteSkipReasons are diagnostic state only. They
 	// suppress identical logs while keeping the Admin status specific enough to
@@ -238,6 +247,15 @@ func (c *Coordinator) blockKin(kin *kinRuntime, now time.Time, reason string) Pl
 
 // stepKin chạy một nhịp của FSM tộc. leader là trạng thái của tộc trưởng.
 func (c *Coordinator) stepKin(kin *kinRuntime, leader *roleState, now time.Time) Plan {
+	// Ghi lại lý do của nhịp này để danh sách Tộc/Bang giải thích được vì sao
+	// một tộc đứng yên, thay vì chỉ in tên trạng thái.
+	defer func() { kin.leaderSeenAt = now }()
+	plan := c.stepKinLocked(kin, leader, now)
+	kin.lastReason = plan.Reason
+	return plan
+}
+
+func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time.Time) Plan {
 	snapshot := leader.snapshot
 	if snapshot.Kin.KinID == 0 && c.confirmKinFromFreshRoster(kin, leader) {
 		snapshot = leader.snapshot

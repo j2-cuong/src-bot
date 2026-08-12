@@ -224,9 +224,19 @@ func (f *Follower) Observe(now time.Time, combatActive bool, combatRadius uint32
 //
 // Trả về true khi Follower đang nắm quyền điều khiển di chuyển, để nơi gọi
 // không bật chế độ đi lang thang đè lên.
+// clearLeaderNear thoát khỏi trạng thái "đang đứng cạnh đội trưởng".
+//
+// Phải gỡ luôn ý định đứng dưới đất ở ĐÂY chứ không chỉ ở nhánh đuổi theo:
+// nếu bot rời tổ đội, tự thành đội trưởng, hay vừa đổi map trong lúc đang
+// giữ ý định đó, thì không còn ai gỡ nữa và bot sẽ không bao giờ lên ngựa lại.
+func (f *Follower) clearLeaderNear(reason string) {
+	f.leaderNear = false
+	f.mover.ReleaseDismountHold(reason)
+}
+
 func (f *Follower) Tick(now time.Time) bool {
 	if !f.team.InTeam() {
-		f.leaderNear = false
+		f.clearLeaderNear("left_team")
 		if f.phase != phaseIdle {
 			f.setPhase(now, phaseIdle, "left_team")
 		}
@@ -240,7 +250,7 @@ func (f *Follower) Tick(now time.Time) bool {
 	// bot bắt đầu tự tạo tổ đội thay vì luôn được người khác mời.
 	if self, known := f.world.Self(); known && self.PlayerID != 0 &&
 		self.PlayerID == f.team.LeaderID() {
-		f.leaderNear = false
+		f.clearLeaderNear("self_is_leader")
 		if f.phase != phaseIdle {
 			f.setPhase(now, phaseIdle, "self_is_leader")
 		}
@@ -405,6 +415,12 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 		}
 		// Gọi cả khi Mover đang idle: bot có thể đã cưỡi ngựa từ hành trình trước
 		// hoặc vừa nhận một ACK lên ngựa muộn sau khi đích đã bị huỷ.
+		//
+		// Phải GIỮ ý định đứng dưới đất, không chỉ gửi một lệnh xuống ngựa:
+		// ENSURE_MOUNTED thấy "chưa cưỡi + có ngựa" là lên lại ngay, rồi nhịp
+		// follower sau lại cho xuống. Đó chính là cảnh bot đứng một chỗ trước
+		// NPC tạp hoá mà lên xuống ngựa liên tục.
+		f.mover.HoldDismounted("leader_near")
 		f.mover.Dismount(now, "leader_near")
 		f.log.Debug("FOLLOW_IN_RANGE",
 			"leader", leaderName,
@@ -413,7 +429,10 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 			"resume_radius", int(resumeRadius))
 		return
 	}
-	f.leaderNear = false
+	// Ra khỏi vành gần thì lại phải đuổi theo, nên ý định đứng dưới đất hết
+	// hiệu lực ngay tại đây — không đợi tới lúc goTo chạy, vì chặng mới có thể
+	// bị hoãn vì lease hoặc trần packet.
+	f.clearLeaderNear("leader_far")
 	target := f.formationPoint(selfPoint, leaderPoint, leaderDelta, leaderMoving)
 	if goal, hasGoal := f.mover.Goal(); f.mover.Busy() && hasGoal {
 		// Ngưỡng tính lại đường nới rộng theo khoảng cách còn lại. Ở xa 4000 MPS
@@ -537,7 +556,7 @@ func (f *Follower) arrivedAfterTeleport(now time.Time) bool {
 		"waited_ms", now.Sub(f.phaseSince).Milliseconds())
 	f.setPhase(now, phaseIdle, "self_moved")
 	f.hasLeaderPos = false
-	f.leaderNear = false
+	f.clearLeaderNear("teleport_arrived")
 	// Khoảng chờ "mất dấu" phải đếm lại từ đây: npc id của đội trưởng chỉ học
 	// được qua gói s2c_syncnpc của region, và bot vừa bị dời sang chỗ khác.
 	f.blindSince = time.Time{}
@@ -728,7 +747,7 @@ func (f *Follower) OnMapChanged(now time.Time) {
 	}
 	f.setPhase(now, phaseIdle, "map_changed")
 	f.hasLeaderPos = false
-	f.leaderNear = false
+	f.clearLeaderNear("map_changed")
 	f.blindSince = time.Time{}
 	f.lastCheck = time.Time{}
 	f.dialogLeader = ""

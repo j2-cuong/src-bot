@@ -1205,6 +1205,13 @@ type KinSummary struct {
 	// InviteStatus exposes the deduplicated reason an online configured member
 	// is currently skipped. It is empty while no actionable invite is blocked.
 	InviteStatus string
+	// LeaderOnline cho biết coordinator có đang thấy phiên của tộc trưởng không.
+	// Một tộc mà tộc trưởng không nằm trong lô bot đang chạy thì đứng ở
+	// wait_self vĩnh viễn — đúng như thiết kế, không phải lỗi, nhưng phải nói
+	// rõ ra thì admin mới phân biệt được với một FSM đang kẹt thật.
+	LeaderOnline bool
+	// BlockReason là lý do của nhịp FSM gần nhất.
+	BlockReason string
 }
 
 // Describe trả về một dòng tóm tắt, ví dụ:
@@ -1216,7 +1223,18 @@ func (summary KinSummary) Describe() string {
 		place = fmt.Sprintf("Bang %s - %s", summary.TongName, place)
 	}
 	if !summary.Created {
-		return fmt.Sprintf("%s - Trưởng %s (%s, chưa lập)", place, summary.Leader, summary.State)
+		// Nói rõ tộc trưởng có online không và đang chờ gì: "wait_self, chưa
+		// lập" một mình không phân biệt được "tộc trưởng không có trong lô bot
+		// này" với "FSM đang kẹt".
+		presence := "trưởng offline"
+		if summary.LeaderOnline {
+			presence = "trưởng online"
+		}
+		detail := fmt.Sprintf("%s, %s", summary.State, presence)
+		if summary.BlockReason != "" {
+			detail += ", chờ: " + summary.BlockReason
+		}
+		return fmt.Sprintf("%s - Trưởng %s (%s, chưa lập)", place, summary.Leader, detail)
 	}
 	description := fmt.Sprintf("%s - Trưởng %s - %d/%d người - lịch hảo hữu %d/%d",
 		place, summary.Leader, summary.RosterCount, summary.ConfiguredCount,
@@ -1225,6 +1243,16 @@ func (summary KinSummary) Describe() string {
 		description += " - mời tộc: " + summary.InviteStatus
 	}
 	return description
+}
+
+// firstNonEmpty trả về chuỗi không rỗng đầu tiên.
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if value != "" {
+			return value
+		}
+	}
+	return ""
 }
 
 // KinSummaries liệt kê MỌI tộc đã cấu hình, không lọc theo trạng thái như
@@ -1276,6 +1304,8 @@ func (c *Coordinator) KinSummaries() []KinSummary {
 			FriendDone:      friendDone,
 			FriendTotal:     len(kin.party),
 			InviteStatus:    inviteStatus,
+			LeaderOnline:    leader != nil,
+			BlockReason:     firstNonEmpty(kin.blockedReason, kin.lastReason),
 		})
 	}
 	sort.Slice(summaries, func(a, b int) bool { return summaries[a].Name < summaries[b].Name })

@@ -325,6 +325,12 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 			"|" + config.AuthoritativeClockTimezone())
 	}
 
+	// Danh tính bền của nhân vật, băm một chiều để log không mang tên tài
+	// khoản. Giá trị chỉ phụ thuộc tài khoản + tên nhân vật, nên nó GIỮ NGUYÊN
+	// qua mọi lần chuyển GameServer — khác bot_id, vốn là mới ở mỗi kết nối.
+	characterHash := md5Sum(strings.ToLower(account) + "|" + strings.ToLower(role))
+	log.SetCharacterID(hexString(characterHash[:6]))
+
 	capture := gscapture.New(log.BotID())
 	if capture != nil {
 		log.SetStateObserver(capture.ObserveState)

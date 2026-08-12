@@ -32,6 +32,10 @@ type AdminOperations interface {
 	// the currently equipped manual (spec 03 SS5.3).
 	RequestSkillBookTrain(role string, now time.Time) (string, error)
 	RequestResetPKValue(role string, expected int32, generation uint64, now time.Time) (string, error)
+	// RequestRallyTeleport nhờ GameServer dời nhân vật sang toạ độ tập kết PK.
+	// Toạ độ là MPS thế giới; đổi bản đồ chỉ server làm được nên phải đi qua
+	// cầu này thay vì gửi gói di chuyển.
+	RequestRallyTeleport(role string, mapID, x, y int32, now time.Time) (string, error)
 	RequestDuLongReputeConvert(role, periodKey string, tokenLevel, camp, class uint8,
 		generation uint64, now time.Time) (string, error)
 	NextActivityBuyback(role string, now time.Time) (adminqueue.ActivityBuybackCandidate, bool, string)

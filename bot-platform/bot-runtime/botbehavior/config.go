@@ -312,6 +312,12 @@ type Config struct {
 	// craft recycling walks here before deleting crafted equipment.
 	MoneyBankSpots       map[int32][]mapdata.Point
 	AdminRequestCooldown time.Duration
+	// AdminRequestWait là hạn chờ một biên nhận bot-op. Phải đủ dài để cả chuỗi
+	// thử lại phủ được cửa sổ hết hạn phía server (bot_operations.lua:
+	// nMaxAgeSeconds = 300). Đặt ngắn hơn thì bot bỏ cuộc trước khi server kịp
+	// trả lời, gửi lại request mới, làm hàng đợi phình thêm - rồi chính cái phình
+	// đó đẩy request cũ quá hạn. Vòng tự khuếch đại này là nguồn reconnect lớn
+	// nhất của skill planner.
 	AdminRequestWait     time.Duration
 	ItemActionsPerSecond int
 	ItemActionBurst      int
@@ -434,7 +440,10 @@ func DefaultConfig() Config {
 		GrantWait:     30 * time.Second,
 
 		AdminRequestCooldown: 5 * time.Second,
-		AdminRequestWait:     30 * time.Second,
+		// 3 lần thử x 120s = 360s > 300s của server, nên request nào thật sự
+		// quá hạn cũng kịp về tới bot dưới dạng biên nhận REJECTED thay vì bị
+		// đoán mò thành "mất biên nhận" rồi ép reconnect.
+		AdminRequestWait:     120 * time.Second,
 		ItemActionsPerSecond: 100,
 		ItemActionBurst:      100,
 		CraftCount:           1,

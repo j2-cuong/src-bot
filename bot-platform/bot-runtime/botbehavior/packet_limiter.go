@@ -49,14 +49,33 @@ func (lane PacketLane) String() string {
 }
 
 const (
-	packetCombatShare   = 0.60
-	packetMovementShare = 0.20
-	packetOtherShare    = 0.05
+	// Tỉ lệ dành riêng cho từng lane.
+	//
+	// Bản trước để other = 0.05. Với trần per-GS 72 gói/giây thì lane other chỉ
+	// còn 3.6 gói/giây cho TOÀN BỘ bot trên một GS — mà onboarding, ảnh chụp
+	// NPC, ảnh chụp tổ đội và lệnh lên ngựa đều đi qua lane này. Đo thực tế
+	// trên một lượt 100 bot: 3682 gói other bị chặn / 3976 gói được đi, tức
+	// gần một nửa lượng gói nền bị vứt, trong khi lane combat giữ 60% ngân
+	// sách mà chỉ dùng 16 gói trong cả phiên.
+	//
+	// Combat vẫn giữ phần lớn nhất và vẫn là phần ĐƯỢC BẢO ĐẢM: mục tiêu ban
+	// đầu — lưu lượng nền không bao giờ ăn hết chỗ của combat/di chuyển — vẫn
+	// đúng. Chỗ điều chỉnh chỉ là lấy bớt phần dự trữ thừa của combat trả cho
+	// lane nền, để onboarding kịp xong trong một phiên.
+	packetCombatShare   = 0.40
+	packetMovementShare = 0.25
+	packetOtherShare    = 0.20
 	packetFlexShare     = 1 - packetCombatShare - packetMovementShare - packetOtherShare
 	// The legacy GS main loop commonly runs around 18 frames/second. Capping
-	// accumulated lane credit to roughly one frame prevents a sleeping process
-	// from releasing its whole configured burst into one 32-bit GS frame.
+	// accumulated lane credit prevents a sleeping process from releasing its
+	// whole configured burst into one 32-bit GS frame.
 	packetShapingFramesPerSecond = 18
+	// packetShapingBurstFrames là số khung hình tín dụng tối đa một lane được
+	// tích. Một khung là quá chặt: chuỗi thao tác onboarding (mặc từng món đồ,
+	// mở túi, chọn ngựa) là những chùm gói ngắn, và trần một-gói-mỗi-khung cắt
+	// vụn chúng thành hàng chục lượt retry. Hai khung vẫn giữ đúng tính chất
+	// "không dồn cả burst vào một khung GS" mà không băm nhỏ các chùm ngắn.
+	packetShapingBurstFrames = 2
 )
 
 type packetLimiterLane struct {
@@ -84,7 +103,7 @@ func NewPacketLimiter(perSecond, burst int) *PacketLimiter {
 	}
 	for index := range limiter.lanes {
 		interval := limiterInterval(rates[index])
-		frameBurst := math.Ceil(rates[index] / packetShapingFramesPerSecond)
+		frameBurst := math.Ceil(rates[index] * packetShapingBurstFrames / packetShapingFramesPerSecond)
 		if frameBurst < 1 {
 			frameBurst = 1
 		}

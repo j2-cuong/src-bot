@@ -100,38 +100,56 @@ type Bot struct {
 	normalTeamBinding         TeamBindingToken
 	homeReturnSuppressedUntil time.Time
 
-	lastStats                     time.Time
-	lastSentPackets               uint64
-	lastOnlineMark                time.Time
-	lastMapID                     int32
-	lastSubWorldID                int32
-	seenMapID                     bool
-	lastDialog                    time.Time
-	lastMoveSnapshotRequest       time.Time
-	moveSnapshotBudgetNextAt      time.Time
-	npcSnapshotBudgetNextAt       time.Time
-	npcRequests                   map[uint32]npcSnapshotRequest
-	itemStationary                bool // Used only by inert compatibility helpers.
-	teamSnapshotRequestedAt       time.Time
-	teamSnapshotAttempts          int
-	teamSnapshotNextAt            time.Time
-	teamSnapshotBackoff           time.Duration
-	lastClockErrorAt              time.Time
-	lastCombatParseLog            time.Time
-	lastSkillParseLog             time.Time
-	lastSkillUnknownLog           time.Time
-	lastScriptParseLog            time.Time
-	lastReputeParseLog            time.Time
-	lastShadowLifeState           CharacterLifeState
-	phase6DeadSince               time.Time
-	lifecycleBlocked              bool
-	postRevivePending             bool
-	postReviveStableAt            time.Time
-	postReviveStableKey           phase6PostReviveStableKey
-	sessionRecoveryReason         string
-	deathShadowGeneration         uint64
-	reviveShadowGeneration        uint64
-	postReviveShadowGeneration    uint64
+	lastStats                  time.Time
+	lastSentPackets            uint64
+	lastOnlineMark             time.Time
+	lastMapID                  int32
+	lastSubWorldID             int32
+	seenMapID                  bool
+	lastDialog                 time.Time
+	lastMoveSnapshotRequest    time.Time
+	moveSnapshotBudgetNextAt   time.Time
+	npcSnapshotBudgetNextAt    time.Time
+	npcRequests                map[uint32]npcSnapshotRequest
+	itemStationary             bool // Used only by inert compatibility helpers.
+	teamSnapshotRequestedAt    time.Time
+	teamSnapshotAttempts       int
+	teamSnapshotNextAt         time.Time
+	teamSnapshotBackoff        time.Duration
+	lastClockErrorAt           time.Time
+	lastCombatParseLog         time.Time
+	lastSkillParseLog          time.Time
+	lastSkillUnknownLog        time.Time
+	lastScriptParseLog         time.Time
+	lastReputeParseLog         time.Time
+	lastShadowLifeState        CharacterLifeState
+	phase6DeadSince            time.Time
+	lifecycleBlocked           bool
+	postRevivePending          bool
+	postReviveStableAt         time.Time
+	postReviveStableKey        phase6PostReviveStableKey
+	sessionRecoveryReason      string
+	deathShadowGeneration      uint64
+	reviveShadowGeneration     uint64
+	postReviveShadowGeneration uint64
+	// Trạng thái tập kết PK của riêng phiên này. rallyGeneration nhận ra một
+	// lượt tập kết mới (admin bấm lại), rallyArrivedAt chặn ghi log tới nơi
+	// lặp lại, rallyNudgedAt giãn nhịp báo còn thiếu PT/bang.
+	rallyGeneration uint64
+	rallyArrivedAt  time.Time
+	rallyNudgedAt   time.Time
+	// rallyOrgWaitSince/rallyOrgTimedOut bao thời gian chờ ghép PT/bang, để
+	// một bot không bao giờ được xếp vẫn ra được trận thay vì đứng trong thành.
+	rallyOrgWaitSince time.Time
+	rallyOrgTimedOut  bool
+	// rallyTeleportFails đếm lỗi gửi liên tiếp, chặn vòng thử lại vô tận khi
+	// server từ chối vĩnh viễn. rallyTeleportAttempts đếm lần gửi THÀNH CÔNG
+	// mà nhân vật vẫn chưa đổi map — trường hợp GS từ chối lặng lẽ.
+	rallyTeleportFails    int
+	rallyTeleportAttempts int
+	// rallyPKModeSentAt giãn nhịp gửi lệnh đổi chế độ PK trên chiến trường.
+	rallyPKModeSentAt time.Time
+
 	phase6PartyMember             gscombat.PartyMemberRef
 	phase6PartyTeamNumber         uint16
 	phase6PartyStateKey           phase6PartyStateKey
@@ -1140,7 +1158,7 @@ func (b *Bot) Tick(now time.Time) {
 	}
 	mandatoryPending := b.planner != nil && !defensePriority && !onboardingActive && b.planner.MandatoryPending(now)
 	if skillBlocking {
-		b.mover.Reset(now, "skill_alloc")
+		b.mover.ResetMovement(now, "skill_alloc")
 	} else if mandatoryPending {
 		b.scheduler.RunOnePreparedBlockNewItems(snapshot, now)
 	} else {
@@ -2015,7 +2033,7 @@ func (b *Bot) holdStillForItems(now time.Time, owner string) {
 		return
 	}
 	b.itemStationary = true
-	b.mover.Reset(now, "item_workflow_"+owner)
+	b.mover.ResetMovement(now, "item_workflow_"+owner)
 }
 
 func (b *Bot) releaseNormalTeamBinding() {

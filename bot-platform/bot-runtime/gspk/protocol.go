@@ -30,7 +30,23 @@ const flagPacketSize = 5
 
 // BuildButcherFlag builds the native 5-byte c2s_playerpk_extend request.
 func BuildButcherFlag() []byte {
-	return []byte{ProtocolChangeFlagC2S, 4, 0, SubprotocolChangeFlagC2S, StateButcher}
+	return BuildFlag(StateButcher)
+}
+
+// BuildFlag builds the c2s_playerpk_extend request for any PK state.
+//
+// Bản đồ quyết định chế độ nào có nghĩa: Hán Thủy Cổ Độ (map 88, MapType
+// "fight") dùng StateTong — đánh người KHÁC BANG, cùng bang là phe ta. Chiến
+// trường Tống Kim dùng StateCamp — đánh khác PHE. Gửi sai chế độ thì bot đứng
+// giữa trận mà không ai đánh được ai.
+//
+// Trạng thái ngoài dải hợp lệ trả về nil để nơi gọi không bao giờ đẩy một byte
+// lạ lên server.
+func BuildFlag(state uint8) []byte {
+	if state > StateUnion {
+		return nil
+	}
+	return []byte{ProtocolChangeFlagC2S, 4, 0, SubprotocolChangeFlagC2S, state}
 }
 
 // ParseNormalFlag accepts the canonical opcode 202 and the legacy opcode 143.

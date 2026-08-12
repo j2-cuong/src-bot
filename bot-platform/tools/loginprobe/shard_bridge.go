@@ -65,6 +65,9 @@ type shardBridgeRequest struct {
 	BuildVersion    string                              `json:"build_version,omitempty"`
 	Generation      uint64                              `json:"generation,omitempty"`
 	ExpectedPK      int32                               `json:"expected_pk,omitempty"`
+	RallyMapID      int32                               `json:"rally_map_id,omitempty"`
+	RallyX          int32                               `json:"rally_x,omitempty"`
+	RallyY          int32                               `json:"rally_y,omitempty"`
 	PeriodKey       string                              `json:"period_key,omitempty"`
 	TokenLevel      uint8                               `json:"token_level,omitempty"`
 	ReputeCamp      uint8                               `json:"repute_camp,omitempty"`
@@ -242,6 +245,9 @@ func (broker *shardBridgeBroker) process(input shardBridgeRequest) (response sha
 		requestID, err = broker.admin.RequestDuLongReputeConvertWithID(input.IdempotencyKey,
 			input.Role, input.PeriodKey, input.TokenLevel, input.ReputeCamp, input.ReputeClass,
 			input.Generation, now)
+	case "admin_rally_teleport":
+		requestID, err = broker.admin.RequestRallyTeleportWithID(input.IdempotencyKey,
+			input.Role, input.RallyMapID, input.RallyX, input.RallyY, now)
 	case "activity_buyback_next":
 		response.Buyback, response.Found, response.Reason =
 			broker.admin.NextActivityBuyback(input.Role, now)
@@ -298,7 +304,8 @@ func shardBridgeMutation(action string) bool {
 	case "grant_item", "grant_cash", "admin_lifeskill", "admin_daily", "admin_craft_cash",
 		"admin_recycle", "admin_kimte", "admin_exchange", "admin_exchange_from", "admin_enhance",
 		"admin_transfer", "admin_reset_skill", "admin_book_purchase", "admin_book_train",
-		"admin_reset_pk", "activity_buyback_request", "defense_publish":
+		"admin_reset_pk", "activity_buyback_request", "defense_publish",
+		"admin_rally_teleport":
 		return true
 	default:
 		return false
@@ -943,6 +950,12 @@ func (client *shardBridgeClient) RequestSkillBookTrain(role string, now time.Tim
 }
 func (client *shardBridgeClient) RequestResetPKValue(role string, expected int32, generation uint64, now time.Time) (string, error) {
 	return client.request(shardBridgeRequest{Action: "admin_reset_pk", Role: role, ExpectedPK: expected, Generation: generation}, now)
+}
+func (client *shardBridgeClient) RequestRallyTeleport(role string, mapID, x, y int32, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{
+		Action: "admin_rally_teleport", Role: role,
+		RallyMapID: mapID, RallyX: x, RallyY: y,
+	}, now)
 }
 func (client *shardBridgeClient) RequestDuLongReputeConvert(role, periodKey string,
 	tokenLevel, camp, class uint8, generation uint64, now time.Time) (string, error) {

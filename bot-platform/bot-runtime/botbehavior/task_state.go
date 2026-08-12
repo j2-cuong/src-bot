@@ -110,6 +110,11 @@ const (
 	TaskIDAutoEquip                  TaskID = "AUTO_EQUIP"
 	TaskIDEnsureMounted              TaskID = "ENSURE_MOUNTED"
 
+	// TaskIDRallyBattlefield đưa nhân vật ra chiến trường PK và giữ nó ở đó.
+	// Cùng một task lo cả ba việc: ghép PT/bang cho con còn thiếu, dịch chuyển
+	// ra bãi chiến, và đưa trở lại sau mỗi lần chết.
+	TaskIDRallyBattlefield TaskID = "RALLY_BATTLEFIELD"
+
 	TaskIDClanCreateTeam        TaskID = "CLAN_CREATE_TEAM"
 	TaskIDClanJoinCreateTeam    TaskID = "CLAN_JOIN_CREATE_TEAM"
 	TaskIDClanCreate            TaskID = "CLAN_CREATE"
@@ -164,6 +169,15 @@ const (
 	TaskPriorityEnsureMounted              = 1460
 	// Full NPC discovery may burst at login, so onboarding gets the first turns.
 	TaskPriorityRefreshNPCSnapshot = 1450
+
+	// Tập kết PK đứng NGAY TRÊN nhóm lập tộc/bang và dưới onboarding.
+	//
+	// Trên nhóm tổ chức: khi admin đã bấm ra chiến trường thì việc đi ra trận
+	// phải thắng các nghi thức lập tộc còn dở, nếu không cả đàn đứng ở Dương
+	// Châu chờ nghi thức trong khi trận đánh đang diễn ra ở nơi khác.
+	// Dưới onboarding: một nhân vật chưa mặc xong đồ mà ném ra chiến trường
+	// thì chết ngay, không test được gì.
+	TaskPriorityRallyBattlefield = 1310
 
 	TaskPriorityClanCreateTeam        = 1300
 	TaskPriorityClanJoinCreateTeam    = 1290
@@ -484,6 +498,11 @@ var CurrentTaskDefinitions = []TaskDefinition{
 	currentTask(TaskIDEnsureMounted, TaskGroupOnboarding, TaskPriorityEnsureMounted,
 		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotWorld}, []TaskID{TaskIDOnboardHorse},
 		TeamPurposeNone, false, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Ensure mounted state"),
+
+	currentTask(TaskIDRallyBattlefield, TaskGroupNormal, TaskPriorityRallyBattlefield,
+		[]SnapshotKind{SnapshotCharacter, SnapshotTeam, SnapshotOrganization, SnapshotWorld},
+		nil, TeamPurposeNone, false, EventConflictAllow,
+		[]LeaseKind{LeaseAction, LeaseMovement}, "Rally to the PK battlefield and re-enter after death"),
 
 	currentTask(TaskIDClanCreateTeam, TaskGroupClan, TaskPriorityClanCreateTeam,
 		[]SnapshotKind{SnapshotCharacter, SnapshotTeam, SnapshotOrganization}, nil, TeamPurposeCreateClan,

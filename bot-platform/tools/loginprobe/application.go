@@ -247,6 +247,11 @@ func runApplication() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Cờ dừng bằng tệp là kênh tắt DUY NHẤT chạy được khi worker không dùng
+	// chung console với cửa sổ .bat đã khởi động nó. Xoá cờ cũ trước, rồi mới
+	// theo dõi, để một lần chạy trước bị tắt đột ngột không giết lần chạy này.
+	clearStaleShutdownSentinel()
+	go watchShutdownSentinel(ctx, stop)
 	errCh := make(chan error, 2)
 	go func() {
 		if serveErr := server.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {

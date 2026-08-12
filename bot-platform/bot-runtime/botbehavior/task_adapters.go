@@ -294,6 +294,8 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 			return taskReady("onboarding_equipment_pending")
 		}
 		return taskNotApplicable("onboarding_auto_equip_complete")
+	case TaskIDRallyBattlefield:
+		return b.rallyEvaluate(snapshot, context)
 	case TaskIDEnsureMounted:
 		if b.mover == nil {
 			return taskParked("movement_controller_unavailable")
@@ -312,6 +314,12 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		if snapshot.Character.MountedKnown && snapshot.Character.Mounted {
 			return taskDone(snapshot.Resources.PeriodKey, "mounted")
+		}
+		// Một controller khác đang CHỦ Ý cho bot đứng dưới đất (bám sát đội
+		// trưởng, đứng trước NPC). Lên ngựa lúc này chỉ để nhịp sau bị cho
+		// xuống lại — vòng lên/xuống ngựa vô tận ngay tại một chỗ.
+		if held, reason := b.mover.DismountHeld(); held {
+			return taskNotApplicable("dismount_held:" + reason)
 		}
 		if !snapshotHasHorse(snapshot) {
 			return taskNotApplicable("no_horse_equipped")
@@ -554,14 +562,22 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.team != nil && b.team.InTeam() {
 			return taskNotApplicable("team_follow_owns_formation")
 		}
+		// Chưa armed nghĩa là không có bước dàn trận nào đang chờ. Phải chốt
+		// điều này trước khi nhìn mover, nếu không việc task khác đang di chuyển
+		// sẽ bị hiểu nhầm thành "spread đang chạy" và FORMATION lật qua lại
+		// giữa formation_spread_pending và formation_already_reconciled.
+		if b.spreader == nil || !b.spreader.armed {
+			return taskNotApplicable("formation_already_reconciled")
+		}
 		if b.mover != nil && b.mover.Busy() {
+			// Movement đang thuộc về task khác thì nhường, đừng tranh lease.
+			if owner := b.scheduler.Leases().MovementLease.Owner; owner != "" && owner != id {
+				return taskNotApplicable("movement_owned_by:" + string(owner))
+			}
 			return taskWaitingReceiptWithLeases(context, "formation_spread_pending",
 				[]LeaseKind{LeaseMovement})
 		}
-		if b.spreader != nil && b.spreader.armed {
-			return taskReady("formation_step_due")
-		}
-		return taskNotApplicable("formation_already_reconciled")
+		return taskReady("formation_step_due")
 	case TaskIDFollowLeader:
 		if b.training != nil && b.training.RouteOwnsMovement() {
 			return taskNotApplicable("training_route_owns_movement")
@@ -736,6 +752,13 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		return b.controllerStepResult(b.equipper.Active(), "equip", context.Now,
 			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
+	case TaskIDRallyBattlefield:
+		rallySnapshot, ok := taskServerSnapshot(context.Snapshot)
+		if !ok {
+			return TaskStepResult{Status: TaskStatusWaitingData,
+				TriggerReason: "server_snapshot_unavailable", Result: "reconcile_required"}
+		}
+		return b.rallyStep(rallySnapshot, context.TaskContext)
 	case TaskIDEnsureMounted:
 		if !b.mover.MountedKnown() && !b.mover.AssumeUnmountedAfterSettle(context.Now) {
 			return TaskStepResult{Status: TaskStatusWaitingData,
@@ -1518,10 +1541,20 @@ func (b *Bot) reconcileCashClaim(snapshot ServerSnapshot, context TaskContext) T
 
 	cashFresh := uint64(snapshot.Resources.Cash) >= cost &&
 		b.character.CashRevision() > b.crafter.cashBaseline
+	// Số dư đã đủ là điều kiện dừng thật sự. cashFresh còn đòi revision nhảy
+	// thêm một nấc, mà revision chỉ nhảy khi số dư thay đổi - nên khi đã đủ tiền
+	// sẵn thì điều kiện đó không bao giờ tới.
+	cashSufficient := uint64(snapshot.Resources.Cash) >= cost
 	requestID := context.State.PendingOperation
 	if requestID == "" {
 		if cashFresh {
 			return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "cash_snapshot_already_satisfied",
+				RequiredLeases: []LeaseKind{}}
+		}
+		// Không xin thêm tiền khi vốn đã đủ: mỗi lần xin thừa là một request
+		// nằm lại hàng đợi bot-op cho tới lúc quá hạn.
+		if cashSufficient {
+			return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "cash_already_sufficient",
 				RequiredLeases: []LeaseKind{}}
 		}
 		if b.operations == nil || !snapshot.Resources.CanRequestCraftCash {
@@ -1556,6 +1589,14 @@ func (b *Bot) reconcileCashClaim(snapshot ServerSnapshot, context TaskContext) T
 				PendingOperation: requestID, Receipt: requestID, Result: detail,
 				RequiredLeases: []LeaseKind{}}
 		}
+		// Server báo OK nhưng số dư không đổi (delta=0 vì đã đủ từ trước). Chờ
+		// một revision mới ở đây là chờ vô hạn, và watchdog sẽ ép RECONNECT sau
+		// 90 giây - tự cắt session dù việc đã xong.
+		if cashSufficient {
+			return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "cash_already_sufficient",
+				PendingOperation: requestID, Receipt: requestID, Result: detail,
+				RequiredLeases: []LeaseKind{}}
+		}
 		return TaskEvaluation{Status: TaskStatusWaitingReceipt,
 			TriggerReason: "cash_snapshot_pending", BlockReason: "fresh_cash_snapshot_required",
 			NextEligibleAt: context.Now.Add(craftAdminSyncTimeout), PendingOperation: requestID,
@@ -1564,6 +1605,11 @@ func (b *Bot) reconcileCashClaim(snapshot ServerSnapshot, context TaskContext) T
 
 	if cashFresh {
 		return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "cash_snapshot_confirmed",
+			PendingOperation: requestID, Receipt: context.State.Receipt, Result: context.State.Result,
+			RequiredLeases: []LeaseKind{}}
+	}
+	if cashSufficient {
+		return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "cash_already_sufficient",
 			PendingOperation: requestID, Receipt: context.State.Receipt, Result: context.State.Result,
 			RequiredLeases: []LeaseKind{}}
 	}

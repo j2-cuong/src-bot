@@ -16,6 +16,13 @@ const (
 	trainingRepeatPriority = 870
 	trainingRallyTTL       = 30 * time.Minute
 	trainingRallyRefresh   = 10 * time.Minute
+
+	// Khoảng cấp được nhận vào vòng train. Cận trên phải phủ được cấp mà
+	// server cấp cho nhân vật mới (playerevent.lua OnFirstLogin: AddLevel về 90),
+	// nếu không thì trainingDestinationFor luôn trả false và kéo theo
+	// FUTURE_AURA_SELECT + toàn bộ FUTURE_COMBAT_* bị PARK vĩnh viễn.
+	trainingMinLevel = 75
+	trainingMaxLevel = 119
 )
 
 type trainingPhase string
@@ -424,7 +431,7 @@ func (c *TrainingController) authoritativeConfiguredTeam(snapshot ServerSnapshot
 }
 
 func trainingDestinationFor(level uint8, teamNumber uint16) (trainingDestination, bool) {
-	if level < 75 || level >= 85 || teamNumber == 0 {
+	if level < trainingMinLevel || level > trainingMaxLevel || teamNumber == 0 {
 		return trainingDestination{}, false
 	}
 	index := int(teamNumber-1) % len(level75TrainingDestinations)

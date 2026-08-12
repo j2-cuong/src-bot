@@ -147,6 +147,12 @@ type Mover struct {
 	// lúc server chưa kịp phản hồi.
 	dismountRequestedAt time.Time
 	dismountDeadline    time.Time
+	// dismountHold ghi rằng một controller ĐANG CHỦ Ý cho bot đứng dưới đất
+	// (bám sát đội trưởng, đứng trước NPC tạp hoá...). Không có cờ này thì
+	// ENSURE_MOUNTED nhìn thấy "chưa cưỡi + có ngựa" là lên lại ngay, còn
+	// follower nhịp sau lại cho xuống — bot lên xuống ngựa liên tục tại chỗ.
+	dismountHold       bool
+	dismountHoldReason string
 
 	// regionWindow đếm số region MỚI đã bước vào trong cửa sổ một phút. Đây là
 	// đại lượng đắt nhất với GameServer nên phải khống chế trực tiếp.
@@ -469,6 +475,9 @@ func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requ
 	}
 	current := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
 	mapID := m.world.MapTemplateID()
+	// Một hành trình mới luôn thắng ý định đứng yên trước đó: lý do giữ bot
+	// dưới đất (đội trưởng ở gần) không còn đúng khi đã có đích mới.
+	m.ReleaseDismountHold("journey_started")
 	m.keepMounted = keepMounted
 	// Only callers that explicitly need mounted travel may block on the ride ACK.
 	// Ordinary city movement still tries to mount, then falls back to running so
@@ -899,6 +908,39 @@ func (m *Mover) finishJourney(now time.Time) {
 	m.rest(now, "arrived")
 }
 
+// HoldDismounted đánh dấu rằng bot PHẢI đứng dưới đất cho tới khi controller
+// gọi ReleaseDismountHold. ENSURE_MOUNTED đọc cờ này để không lên ngựa lại
+// ngay sau khi follower vừa cho xuống.
+func (m *Mover) HoldDismounted(reason string) {
+	if m == nil {
+		return
+	}
+	if !m.dismountHold {
+		m.log.Debug("MOUNT_HOLD", "reason", reason)
+	}
+	m.dismountHold = true
+	m.dismountHoldReason = reason
+}
+
+// ReleaseDismountHold gỡ ý định đứng dưới đất. Gọi khi lý do giữ đã hết —
+// đội trưởng đi xa, hành trình mới bắt đầu, hoặc bot đổi map.
+func (m *Mover) ReleaseDismountHold(reason string) {
+	if m == nil || !m.dismountHold {
+		return
+	}
+	m.dismountHold = false
+	m.dismountHoldReason = ""
+	m.log.Debug("MOUNT_HOLD_RELEASED", "reason", reason)
+}
+
+// DismountHeld cho biết có controller nào đang chủ ý giữ bot dưới đất không.
+func (m *Mover) DismountHeld() (bool, string) {
+	if m == nil {
+		return false, ""
+	}
+	return m.dismountHold, m.dismountHoldReason
+}
+
 // Dismount gửi lệnh xuống ngựa. Có giãn cách riêng vì follower gọi hàm này ở
 // mọi lần kiểm tra trong vùng gần cho tới khi server trả ACK.
 func (m *Mover) Dismount(now time.Time, reason string) {
@@ -983,9 +1025,14 @@ func (m *Mover) Stop(now time.Time, reason string) {
 
 // Reset xoá đường đi thuộc về map cũ và quên luôn trạng thái ngựa: server tự
 // cho xuống ngựa khi dịch chuyển, nên tin vào cờ cũ là sai.
+//
+// Chỉ dùng cho các sự kiện thật sự làm rớt ngựa (đổi map, dịch chuyển, mất
+// self trong world). Muốn huỷ hành trình mà không đụng tới ngựa thì gọi
+// ResetMovement: quên cờ ngựa ở những chỗ chỉ tạm dừng di chuyển (chế đồ,
+// cộng điểm kỹ năng, watchdog) khiến ENSURE_MOUNTED tự vô hiệu hoá kết quả
+// vừa nhận và gửi lại lệnh lên ngựa vô hạn.
 func (m *Mover) Reset(now time.Time, reason string) {
-	m.Stop(now, reason)
-	m.lastSendError = nil
+	m.ResetMovement(now, reason)
 	m.mounted = false
 	m.mountedKnown = false
 	m.mountSnapshotUnknownSince = now
@@ -996,6 +1043,14 @@ func (m *Mover) Reset(now time.Time, reason string) {
 	m.mountDeadline = time.Time{}
 	m.dismountRequestedAt = time.Time{}
 	m.dismountDeadline = time.Time{}
+}
+
+// ResetMovement huỷ hành trình hiện tại nhưng giữ nguyên hiểu biết về ngựa.
+// Dùng cho các lần tạm dừng tại chỗ: server không gửi s2c_itemride nào trong
+// những trường hợp này nên cờ ngựa đang giữ vẫn là cờ đúng.
+func (m *Mover) ResetMovement(now time.Time, reason string) {
+	m.Stop(now, reason)
+	m.lastSendError = nil
 	m.deferredLegSince = time.Time{}
 	m.selfMissingSince = time.Time{}
 	m.nextAction = now

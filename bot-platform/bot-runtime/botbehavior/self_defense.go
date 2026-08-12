@@ -721,10 +721,25 @@ func (d *selfDefenseController) CombatAnchor(now time.Time) (gsworld.Position, b
 }
 
 func (d *selfDefenseController) butcherModeConfirmed() bool {
+	return d.pkModeConfirmed(gspk.StateButcher)
+}
+
+// pkModeConfirmed cho biết server đã xác nhận chế độ PK mong muốn TRÊN ĐÚNG
+// bản đồ hiện tại chưa.
+//
+// Phải so cả map lẫn subworld: đổi bản đồ có thể làm server đặt lại chế độ
+// (map 88 tự ép chế độ bang vào cuối tuần), nên một xác nhận cũ ở map khác
+// không nói lên gì về chỗ đang đứng.
+func (d *selfDefenseController) pkModeConfirmed(want uint8) bool {
 	return d != nil && d.bot != nil && d.bot.world != nil && d.pkModeKnown &&
-		d.pkMode == gspk.StateButcher &&
+		d.pkMode == want &&
 		d.pkModeMapTemplateID == d.bot.world.MapTemplateID() &&
 		d.pkModeSubWorldID == d.bot.world.MapIndex()
+}
+
+// PKModeConfirmed là bản công khai cho các controller khác.
+func (d *selfDefenseController) PKModeConfirmed(want uint8) bool {
+	return d.pkModeConfirmed(want)
 }
 
 func (d *selfDefenseController) AttackerNPCID(now time.Time) (uint32, bool) {
