@@ -576,7 +576,16 @@ var CurrentTaskDefinitions = []TaskDefinition{
 		[]SnapshotKind{SnapshotEquipment, SnapshotInventory, SnapshotResources},
 		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, "Transfer enhancement to replacement equipment"),
 	periodicMaintenanceTask(TaskIDEnhanceEquipment, TaskPriorityEnhanceEquipment,
-		[]SnapshotKind{SnapshotEquipment, SnapshotInventory, SnapshotResources, SnapshotCrafting}, nil,
+		[]SnapshotKind{SnapshotEquipment, SnapshotInventory, SnapshotResources, SnapshotCrafting},
+		// Không cường hoá một món sắp bị thay: mặc đồ mới và rút cường hoá phải
+		// xong trước. Hai task đó luôn về NOT_APPLICABLE khi không còn việc, nên
+		// chờ chúng không kẹt được.
+		//
+		// KHÔNG thêm CRAFT_CURRENT_EQUIPMENT vào đây: nó đậu vô hạn ở
+		// daily_resource_dependency/cash_dependency, mà phụ thuộc chỉ được gỡ khi
+		// task kia DONE_FOR_PERIOD hoặc NOT_APPLICABLE. Thứ tự chế đồ trước cường
+		// hoá đã nằm sẵn trong priority 960 > 920.
+		[]TaskID{TaskIDEquipNewEquipment, TaskIDTransferEnhancement},
 		[]SnapshotKind{SnapshotEquipment, SnapshotInventory, SnapshotResources, SnapshotCrafting},
 		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, "Enhance equipment from a complete matrix plan"),
 	periodicMaintenanceTask(TaskIDConvertCrystals, TaskPriorityConvertCrystals,

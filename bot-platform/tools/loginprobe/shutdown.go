@@ -33,29 +33,10 @@ func shutdownSentinelPath() (string, error) {
 	return filepath.Join(filepath.Dir(executable), shutdownSentinelName), nil
 }
 
-// clearStaleShutdownSentinel xoá cờ dừng còn sót lại của lần chạy trước.
-//
-// Phải gọi TRƯỚC khi bắt đầu nhận lệnh: một cờ cũ sót lại sẽ làm worker vừa
-// khởi động đã tự tắt, và người dùng không nhìn thấy lý do ở đâu cả.
-func clearStaleShutdownSentinel() {
-	path, err := shutdownSentinelPath()
-	if err != nil {
-		return
-	}
-	if _, err := os.Stat(path); err != nil {
-		return
-	}
-	if err := os.Remove(path); err != nil {
-		fmt.Fprintf(stderrTarget, "SHUTDOWN_SENTINEL_STALE_KEEP path=%q error=%q\n", path, clean(err))
-		return
-	}
-	fmt.Printf("SHUTDOWN_SENTINEL_CLEARED path=%q reason=stale_from_previous_run\n", path)
-}
-
 // watchShutdownSentinel gọi requestStop khi cờ dừng xuất hiện.
 //
-// Không tự xoá tệp: mọi shard phải nhìn thấy cùng một cờ, nên chỉ bên tạo ra
-// nó (supervisor ở chế độ -Stop) mới được dọn, sau khi mọi worker đã thoát.
+// Không tự xoá tệp: mọi shard phải nhìn thấy cùng một cờ. Supervisor chính là
+// bên duy nhất được dọn nó, sau khi đã thoát vòng restart và mọi worker đã tắt.
 func watchShutdownSentinel(ctx context.Context, requestStop func()) {
 	path, err := shutdownSentinelPath()
 	if err != nil {

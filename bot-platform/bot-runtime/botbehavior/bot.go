@@ -99,6 +99,7 @@ type Bot struct {
 	movementLease             TaskLease
 	normalTeamBinding         TeamBindingToken
 	homeReturnSuppressedUntil time.Time
+	trainingWatchdogStrikes   int
 
 	lastStats                  time.Time
 	lastSentPackets            uint64

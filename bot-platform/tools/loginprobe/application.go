@@ -247,10 +247,9 @@ func runApplication() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	// Cờ dừng bằng tệp là kênh tắt DUY NHẤT chạy được khi worker không dùng
-	// chung console với cửa sổ .bat đã khởi động nó. Xoá cờ cũ trước, rồi mới
-	// theo dõi, để một lần chạy trước bị tắt đột ngột không giết lần chạy này.
-	clearStaleShutdownSentinel()
+	// Supervisor sở hữu toàn bộ vòng đời cờ dừng và chỉ xóa cờ stale trước khi
+	// start fleet. Worker tuyệt đối không xóa cờ: shard khởi động muộn có thể xóa
+	// nhầm đúng yêu cầu dừng mà các shard khác chưa kịp quan sát.
 	go watchShutdownSentinel(ctx, stop)
 	errCh := make(chan error, 2)
 	go func() {

@@ -165,6 +165,38 @@ func (b *Bot) recoverTask(id TaskID, context TaskRecoveryContext) TaskRecoveryRe
 				"timeout_seconds", int(context.Timeout.Seconds()))
 		}
 		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "home_return_temporarily_suppressed"}
+	case TaskIDFutureTrainMoveRoute, TaskIDFutureTrainClearMonsters, TaskIDFutureTrainRepeat:
+		// Phần lớn lý do training đứng im là ngoại cảnh — đồng đội offline, tộc
+		// chưa lập, onboarding còn treo. Rebuild cả session không chữa được cái
+		// nào trong số đó, mà 300 bot cùng reconnect mỗi 4 phút thì chính nó là
+		// tải. Vì vậy sửa cục bộ trước: thả phase/traveler/mover rồi để task
+		// retry. Chỉ khi sửa cục bộ liên tiếp không đưa được bot về
+		// following/active mới leo thang lên rebuild session.
+		if b.training != nil {
+			b.training.ready = false
+			b.training.clearPublishedRally()
+			b.training.setPhase(trainingPhaseWaiting, context.Now, "watchdog_timeout")
+		}
+		if b.traveler != nil {
+			b.traveler.Reset(context.Now, "training_watchdog")
+		}
+		if b.mover != nil {
+			b.mover.Reset(context.Now, "training_watchdog")
+		}
+		b.trainingWatchdogStrikes++
+		if b.log != nil {
+			b.log.Event("TRAINING_WATCHDOG_RESET",
+				"task_id", id, "strikes", b.trainingWatchdogStrikes,
+				"block_reason", context.State.BlockReason,
+				"pending_operation", context.State.PendingOperation,
+				"timeout_seconds", int(context.Timeout.Seconds()), "outbound", false)
+		}
+		if b.trainingWatchdogStrikes < trainingWatchdogReconnectStrikes {
+			return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "training_wait_reset_locally"}
+		}
+		b.trainingWatchdogStrikes = 0
+		b.requestSessionRecovery(id, context)
+		return TaskRecoveryResult{Action: TaskRecoveryReconnect, Detail: "training_wait_overdue"}
 	case TaskIDRefreshServerTime:
 		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "retry_authoritative_clock"}
 	case TaskIDRefreshNPCSnapshot:
@@ -1680,9 +1712,6 @@ func (b *Bot) reconcileCurrentEquipmentCraft(snapshot ServerSnapshot, context Ta
 	}
 	if len(snapshot.Crafting.CurrentLevelMissingSlots) == 0 {
 		return taskNotApplicable("current_level_equipment_complete")
-	}
-	if enhancementWorkflowHasPriority(snapshot) {
-		return taskParked("equipment_enhancement_has_priority")
 	}
 	readiness := b.crafter.equipmentReadiness(taskDailyResourceProjection(snapshot))
 	if readiness.needsDaily {

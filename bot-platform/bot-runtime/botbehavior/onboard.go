@@ -6,6 +6,7 @@ import (
 
 	"kiemthe/bot-platform/bot-runtime/botlog"
 	"kiemthe/bot-platform/bot-runtime/gschar"
+	"kiemthe/bot-platform/bot-runtime/gsequip"
 	"kiemthe/bot-platform/bot-runtime/gsfaction"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -755,6 +756,11 @@ func (o *Onboarder) tickGearWait(now time.Time) {
 // Không có dây cương KHÔNG phải lỗi: nó không nằm trong bộ quà tân thủ mặc định
 // mà tới từ nguồn khác, và nhân vật mới đã có sẵn một con ngựa cấp 50.
 func (o *Onboarder) startHorse(now time.Time) {
+	if o.bestHorseAlreadyAvailable() {
+		o.log.Event("ONBOARD_HORSE_SKIP", "reason", "better_horse_already_available")
+		o.startEquip(now)
+		return
+	}
 	reins, ok := o.inventory.Find(MysticReins...)
 	if !ok || !gsitem.IsBagRoom(reins.Room) {
 		o.log.Event("ONBOARD_HORSE_SKIP", "reason", "no_reins")
@@ -783,9 +789,9 @@ func (o *Onboarder) startHorse(now time.Time) {
 
 // chooseHorse bấm một con ngựa trong menu bốn con của dây cương.
 //
-// Bốn con chỉ khác nhau ở tạo hình — cùng yêu cầu cấp 90, cùng thuộc tính — nên
-// lấy dòng đầu tiên không phải dòng huỷ là đủ. Đặt OnboardHorseName nếu muốn
-// một con cụ thể.
+// Bốn con trong menu (xem reinsHorses) đều là Level=3, ItemValue=480.000 trong
+// horse.txt, nên không con nào hơn con nào: lấy dòng đầu không phải dòng huỷ là
+// đủ. Đặt OnboardHorseName nếu muốn một tạo hình cụ thể.
 func (o *Onboarder) chooseHorse(script gsitem.UIScript, now time.Time) bool {
 	index, ok := o.pickHorseOption(script.Options)
 	if !ok {
@@ -908,6 +914,72 @@ func (o *Onboarder) bagHorseCount() int {
 		}
 	}
 	return total
+}
+
+func (o *Onboarder) bestHorseAlreadyAvailable() bool {
+	who := characterFor(o.character.State())
+	best := candidate{}
+	found := false
+	for _, item := range o.inventory.Snapshot() {
+		if !gsitem.IsEquipGenre(item.Template.Genre) ||
+			(item.Room != gsitem.RoomEquip && !gsitem.IsBagRoom(item.Room)) {
+			continue
+		}
+		slot, ok := gsitem.EquipSlot(item.Template.Detail)
+		if !ok || slot != gsitem.SlotHorse {
+			continue
+		}
+		entry := scoreCandidate(item, who)
+		if !entry.usable() {
+			continue
+		}
+		if !found || entry.better(best) {
+			best = entry
+			found = true
+		}
+	}
+	if !found || !best.known {
+		return false
+	}
+	reinsBest, reinsKnown := bestReinsHorseValue()
+	if !reinsKnown {
+		return false
+	}
+	return best.itemValue >= reinsBest
+}
+
+// reinsHorses là đúng bốn con ngựa mà dây cương có thể tạo ra. Nguồn:
+// $GS\script\item\class\shenmijiangsheng.lua và shenmijiangsheng2.lua, cả hai
+// đều khai báo tbHorse = {1,12,17,3}, {1,12,19,3}, {1,12,20,3}, {1,12,21,3}
+// (Ô Vân Đạp Tuyết, Tuyệt Ảnh, Chiếu Dạ Ngọc Sư Tử, Hãn Huyết Bảo Mã).
+var reinsHorses = []gsitem.Template{
+	{Genre: 1, Detail: 12, Particular: 17, Level: 3},
+	{Genre: 1, Detail: 12, Particular: 19, Level: 3},
+	{Genre: 1, Detail: 12, Particular: 20, Level: 3},
+	{Genre: 1, Detail: 12, Particular: 21, Level: 3},
+}
+
+// bestReinsHorseValue trả về ItemValue cao nhất mà dây cương có thể tạo ra.
+//
+// Đây là ngưỡng để quyết định có nên tiêu dây cương hay không, và nó phải đọc từ
+// horse.txt chứ không được viết cứng: nhân vật mới đã được server cấp sẵn Bôn
+// Tiêu ({1,12,11,4}, ItemValue 7.200.000 — $GS\script\player\playerevent.lua:216)
+// trong khi cả bốn con của dây cương chỉ 480.000. Tiêu dây cương lúc đó là đổi
+// xuống, và Equipper sẽ phải mặc lại con cũ ở vòng sau.
+func bestReinsHorseValue() (uint32, bool) {
+	best, known := uint32(0), false
+	for _, template := range reinsHorses {
+		requirement, ok := gsequip.Lookup(template.Genre, template.Detail,
+			template.Particular, template.Level)
+		if !ok {
+			continue
+		}
+		known = true
+		if requirement.ItemValue > best {
+			best = requirement.ItemValue
+		}
+	}
+	return best, known
 }
 
 // startEquip chỉ dựng hàng đợi. Task AutoEquip gửi món đầu tiên ở bước scheduler

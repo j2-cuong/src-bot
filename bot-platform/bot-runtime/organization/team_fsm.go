@@ -558,10 +558,60 @@ func (c *Coordinator) queueRitualTeamTeardown(party []string, kind, name string)
 	}
 }
 
+// teardownWait là kết quả một nhịp chờ giải tán đội hình nghi thức.
+type teardownWait int
+
+const (
+	// teardownReleased: mọi thành viên online đã rời PT, đi tiếp được.
+	teardownReleased teardownWait = iota
+	// teardownHold: còn người trong PT, vẫn trong hạn chờ.
+	teardownHold
+	// teardownAbandoned: quá hạn. Người gọi phải bỏ đội hình cũ và dựng lại.
+	teardownAbandoned
+)
+
+// stepRitualTeardown chạy một nhịp chờ giải tán CÓ GIỚI HẠN.
+//
+// Trước đây cả tộc lẫn bang đều `return Plan{Hold: true, Reason:
+// "wait_party_teardown"}` trần trụi, không đồng hồ nào chạy. Một lệnh giải tán
+// rơi mất là FSM đứng vĩnh viễn, kéo theo mọi thành viên trong đội hình bị
+// RoleTaskPending báo "kin_founding_ritual" và không bao giờ vào được vòng train.
+//
+// Nhịp này làm ba việc: phát lại lệnh giải tán theo giãn cách (lệnh có thể đã
+// rơi khi cầu nối ops bão hoà), và khi quá hạn thì trả teardownAbandoned để
+// người gọi bỏ đội hình cũ thay vì chờ tiếp.
+func (c *Coordinator) stepRitualTeardown(party []string, kind, name string,
+	since *time.Time, requeuedAt *time.Time, now time.Time) teardownWait {
+
+	if len(party) == 0 || c.ritualPartyReleased(party) {
+		*since = time.Time{}
+		*requeuedAt = time.Time{}
+		return teardownReleased
+	}
+	if since.IsZero() {
+		*since = now
+	}
+	if timeout := c.config.PartyTeardownTimeout; timeout > 0 && now.Sub(*since) > timeout {
+		c.log("ORG_RITUAL_TEAM_TEARDOWN_ABANDONED", "kind", kind, "name", name,
+			"waited_seconds", int(now.Sub(*since).Seconds()),
+			"members", strings.Join(party, ","))
+		*since = time.Time{}
+		*requeuedAt = time.Time{}
+		return teardownAbandoned
+	}
+	if interval := c.config.TeardownRequeueInterval; interval > 0 &&
+		(requeuedAt.IsZero() || now.Sub(*requeuedAt) >= interval) {
+		*requeuedAt = now
+		c.queueRitualTeamTeardown(party, kind, name)
+	}
+	return teardownHold
+}
+
 // finalizeReleasedRitualParties clears a completed release from any online
 // participant's tick. This must not depend on the Kin/Tong leader remaining
 // connected after a create confirmation or a blocked ritual.
 func (c *Coordinator) finalizeReleasedRitualParties(now time.Time) {
+	c.sweepAbsentKinLeaders(now)
 	for _, kin := range c.kins {
 		if len(kin.party) == 0 || !c.kinPartyReleaseFinalizable(kin) ||
 			!c.ritualPartyReleased(kin.party) {

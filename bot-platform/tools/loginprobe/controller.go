@@ -71,10 +71,10 @@ type credentialBlock struct {
 	Until     time.Time
 }
 
-// maxRoleCreateAttempts là số lần tối đa thử tạo nhân vật cho MỘT tài khoản
-// trước khi coi tên đó là hỏng. Ba lần đủ để vượt qua một lỗi mạng nhất thời
-// mà không biến một tên sai thành vòng lặp vô tận.
-const maxRoleCreateAttempts = 3
+// roleCreateWarnAfter là số lần tạo nhân vật hỏng liên tiếp trước khi in một
+// dòng cảnh báo cho người vận hành. Đây CHỈ là chẩn đoán — nó không chặn tài
+// khoản, vì lý do UNKNOWN không chứng minh được tên hỏng.
+const roleCreateWarnAfter = 3
 
 type botWorkerLease struct {
 	account *processLease
@@ -1181,24 +1181,22 @@ func (controller *botController) startCredentialWithLeases(credential accountvau
 					record.Username, attempt, result.Reason)
 				return
 			}
-			// Server từ chối tạo nhân vật với cùng một lý do, lặp đi lặp lại:
-			// gói tạo nhân vật là bất biến, nên thử lại chỉ lặp lại đúng câu
-			// trả lời đó. Trong lượt 100 bot vừa rồi, 6 tên bị từ chối
-			// reason=UNKNOWN đã ngốn 60 lần thử mà không bao giờ thành công —
-			// và mỗi tên hỏng là một bot thiếu, kéo theo cả team không lập nổi.
-			// Dừng lại và nói rõ tên nào hỏng thì sửa được trong data_account.
+			// Chỉ runAccount mới được kết luận một lần tạo nhân vật là hỏng vĩnh
+			// viễn (createRoleFailurePermanent): reason_code=UNKNOWN nằm ngoài
+			// danh sách đó vì server KHÔNG chỉ ra lỗi tên/tài khoản xác định nào.
+			// Chặn vĩnh viễn sau ba lần như trước là tự đánh mất tài khoản cho cả
+			// phiên. Retry ở đây đã bị chặn bởi backoff mũ có trần + jitter nên
+			// không thành vòng lặp nóng.
+			//
+			// Nhưng thất bại tạo nhân vật lặp lại vẫn là việc người vận hành phải
+			// biết, nên đếm và kêu to thay vì im lặng thử mãi.
 			if strings.HasPrefix(result.Reason, "role_create_") {
 				roleCreateStreak++
-				if roleCreateStreak >= maxRoleCreateAttempts {
-					controller.mu.Lock()
-					controller.blocked[usernameKey] = credentialBlock{Permanent: true}
-					controller.mu.Unlock()
+				if roleCreateStreak == roleCreateWarnAfter {
 					fmt.Fprintf(os.Stderr,
-						"RECONNECT_STOPPED account=%s role=%s attempt=%d reason=%s permanent=true "+
-							"hint=%q\n",
-						record.Username, record.RoleName, attempt, result.Reason,
-						"server từ chối tạo nhân vật nhiều lần; đổi tên nhân vật trong data_account rồi chạy lại tools/accountpack")
-					return
+						"ROLE_CREATE_PERSISTENT_FAILURE account=%s role=%s attempts=%d reason=%s hint=%q\n",
+						record.Username, record.RoleName, roleCreateStreak, result.Reason,
+						"server từ chối tạo nhân vật nhiều lần mà không nêu lý do xác định; kiểm tra tên trong data_account rồi chạy lại tools/accountpack nếu vẫn lặp")
 				}
 			} else {
 				roleCreateStreak = 0

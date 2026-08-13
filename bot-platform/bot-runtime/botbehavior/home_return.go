@@ -27,6 +27,7 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	if currentMapID == b.config.HomeMapID {
 		return taskNotApplicable("already_on_home_map")
 	}
+	onboardingRecovery := b.onboarder != nil && b.onboarder.Active() && !b.itemWorkflowSafeMap()
 	if context.State.PendingOperation == "home_travel" &&
 		(hasLeaseKind(context.State.HeldLeases, LeaseItem) ||
 			hasLeaseKind(context.State.HeldLeases, LeaseDialog)) {
@@ -43,27 +44,27 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	if b.lifecycleBlocked {
 		return taskParked("character_lifecycle_blocked")
 	}
-	if b.onboarder != nil && b.onboarder.Active() {
+	if b.onboarder != nil && b.onboarder.Active() && !onboardingRecovery {
 		return taskParked("onboarding_active")
 	}
 	if b.team != nil {
-		if b.team.InTeam() || b.team.RequestPending() {
+		if (b.team.InTeam() || b.team.RequestPending()) && !onboardingRecovery {
 			return taskParked("team_active")
 		}
 		purpose := b.team.ReservedPurpose()
-		if purpose != TeamPurposeNone && purpose != TeamPurposeNormalGroup {
+		if purpose != TeamPurposeNone && purpose != TeamPurposeNormalGroup && !onboardingRecovery {
 			return taskParked("team_purpose_active:" + string(purpose))
 		}
 	}
 	if b.organizer != nil {
-		if b.organizer.RitualActive() || b.organizer.pendingPlan != nil {
+		if (b.organizer.RitualActive() || b.organizer.pendingPlan != nil) && !onboardingRecovery {
 			return taskParked("organization_workflow_active")
 		}
-		if pending, reason := b.organizer.TaskPending(context.Now); pending {
+		if pending, reason := b.organizer.TaskPending(context.Now); pending && !onboardingRecovery {
 			return taskParked("organization_task_pending:" + reason)
 		}
 	}
-	if b.planner != nil && (b.planner.Blocking() || b.planner.MandatoryPending(context.Now)) {
+	if b.planner != nil && (b.planner.Blocking() || b.planner.MandatoryPending(context.Now)) && !onboardingRecovery {
 		return taskParked("skill_planner_active")
 	}
 	if b.itemWorkflowInFlight() {
@@ -76,6 +77,10 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 		if retained, pending := b.organizationTravelWaitLeases(TaskIDReturnHome); pending {
 			return taskWaitingReceiptWithLeases(context, "home_travel_pending", retained)
 		}
+	}
+	if onboardingRecovery {
+		return taskReadyWithLeases("onboarding_safe_zone_recovery_due",
+			[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem})
 	}
 	return taskReady("idle_home_return_due")
 }

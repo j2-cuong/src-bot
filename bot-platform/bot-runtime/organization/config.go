@@ -71,13 +71,34 @@ type Config struct {
 	TravelTimeout        time.Duration
 	CashTimeout          time.Duration
 	CreateTimeout        time.Duration
-	SyncTimeout          time.Duration
-	InviteInterval       time.Duration
-	InviteTTL            time.Duration
-	PromoteInterval      time.Duration
-	AssistantCooldown    time.Duration
-	RefreshInterval      time.Duration
-	ActionInterval       time.Duration
+	// PartyTeardownTimeout chặn `wait_party_teardown` thành vô hạn.
+	//
+	// ritualPartyReleased chỉ trả true khi MỌI thành viên online của đội hình cũ
+	// đã rời PT. Nếu một lệnh giải tán không bao giờ tới đích — cầu nối ops bão
+	// hoà, bot thành viên kẹt WAITING_RECEIPT — thì FSM giữ nguyên mãi, và mọi
+	// thành viên trong kin.party bị RoleTaskPending trả "kin_founding_ritual",
+	// tức là bị chặn luôn khỏi training. Đo 13/08/2026: 12/24 tộc nằm đúng ở đây.
+	PartyTeardownTimeout time.Duration
+	// TeardownRequeueInterval là giãn cách giữa hai lần phát lại lệnh giải tán
+	// trong lúc chờ. Phát lại mỗi nhịp sẽ giẫm lên lệnh đang bay.
+	TeardownRequeueInterval time.Duration
+	// LeaderAbsentTimeout là thời gian chờ trước khi kết luận trưởng tộc KHÔNG
+	// nằm trong lô bot đang chạy.
+	//
+	// FSM tộc chỉ chạy khi chính trưởng tộc online (planForRole → kinForLeader),
+	// nên một tộc có trưởng không được khởi chạy sẽ nằm im ở wait_self vĩnh viễn
+	// mà không log gì. Đo 13/08/2026: catalog có 960 vai nhưng phiên chỉ chạy 300
+	// account; 12/24 trưởng tộc nằm ngoài lô (đội 85–90 và 125–130) nên 12 tộc đó
+	// không thể lập được — đây là lệch cấu hình, không phải lỗi FSM, và nó phải
+	// kêu thành tiếng thay vì im lặng.
+	LeaderAbsentTimeout time.Duration
+	SyncTimeout         time.Duration
+	InviteInterval      time.Duration
+	InviteTTL           time.Duration
+	PromoteInterval     time.Duration
+	AssistantCooldown   time.Duration
+	RefreshInterval     time.Duration
+	ActionInterval      time.Duration
 	// FriendshipInterval là giãn cách tối thiểu giữa hai lần MỘT nhân vật gửi
 	// AddRelation_C2S, để một tộc đông người không dồn cả loạt lệnh vào một nhịp.
 	FriendshipInterval time.Duration
@@ -117,6 +138,9 @@ func DefaultConfig() Config {
 		TravelTimeout:              180 * time.Second,
 		CashTimeout:                60 * time.Second,
 		CreateTimeout:              45 * time.Second,
+		PartyTeardownTimeout:       150 * time.Second,
+		TeardownRequeueInterval:    30 * time.Second,
+		LeaderAbsentTimeout:        10 * time.Minute,
 		SyncTimeout:                30 * time.Second,
 		InviteInterval:             3 * time.Second,
 		InviteTTL:                  5 * time.Minute,

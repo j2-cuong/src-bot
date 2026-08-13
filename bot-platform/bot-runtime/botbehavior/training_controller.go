@@ -16,6 +16,11 @@ const (
 	trainingRepeatPriority = 870
 	trainingRallyTTL       = 30 * time.Minute
 	trainingRallyRefresh   = 10 * time.Minute
+	trainingWaitTimeout    = 4 * time.Minute
+
+	// Số lần watchdog training sửa cục bộ liên tiếp trước khi chấp nhận rằng
+	// chỉ còn rebuild session mới gỡ được.
+	trainingWatchdogReconnectStrikes = 3
 
 	// Khoảng cấp được nhận vào vòng train. Cận trên phải phủ được cấp mà
 	// server cấp cho nhân vật mới (playerevent.lua OnFirstLogin: AddLevel về 90),
@@ -79,6 +84,7 @@ type TrainingController struct {
 
 	phase           trainingPhase
 	phaseSince      time.Time
+	phaseReason     string
 	admission       trainingAdmission
 	ready           bool
 	rallyKey        trainingRallyState
@@ -116,7 +122,7 @@ func (c *TrainingController) Observe(snapshot ServerSnapshot, now time.Time) {
 	c.admission = admission
 	if !admission.valid {
 		c.ready = false
-		if c.phase != trainingPhaseWaiting {
+		if c.phase != trainingPhaseWaiting || c.phaseReason != admission.reason {
 			c.clearPublishedRally()
 			c.setPhase(trainingPhaseWaiting, now, admission.reason)
 		}
@@ -454,7 +460,9 @@ func (c *TrainingController) reconcileMoveRoute(context TaskContext) TaskEvaluat
 		if strings.Contains(c.admission.reason, "unknown") {
 			return taskWaitingData(c.admission.reason)
 		}
-		return taskParked(c.admission.reason)
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason: "training_admission_pending", BlockReason: c.admission.reason,
+			PendingOperation: "training_wait_recovery"}
 	}
 	period := c.periodKey()
 	if c.bot.world.MapTemplateID() == c.admission.target.MapID {
@@ -929,7 +937,14 @@ func (c *TrainingController) periodKey() string {
 }
 
 func (c *TrainingController) setPhase(next trainingPhase, now time.Time, reason string) {
-	if c == nil || c.phase == next {
+	if c == nil {
+		return
+	}
+	if c.phase == next {
+		if next == trainingPhaseWaiting && c.phaseReason != reason {
+			c.phaseSince = now
+			c.phaseReason = reason
+		}
 		return
 	}
 	previous := c.phase
@@ -937,6 +952,12 @@ func (c *TrainingController) setPhase(next trainingPhase, now time.Time, reason 
 	c.followerRallied = false
 	c.phase = next
 	c.phaseSince = now
+	c.phaseReason = reason
+	if c.bot != nil && (next == trainingPhaseFollowing || next == trainingPhaseActive) {
+		// Về được tới đội hình nghĩa là lần sửa cục bộ vừa rồi có tác dụng: xoá
+		// bộ đếm để lần kẹt sau lại được sửa cục bộ trước khi nghĩ tới reconnect.
+		c.bot.trainingWatchdogStrikes = 0
+	}
 	if c.bot != nil {
 		logFSMTransition(c.bot.log, "training", string(previous), string(next), reason,
 			now, enteredAt, "team_number", c.bot.config.TeamNumber,
@@ -976,6 +997,7 @@ func (b *Bot) registerTrainingTaskAdapters() error {
 			b.training.reconcileRepeat, b.training.stepRepeat},
 	}
 	for _, registration := range registrations {
+		id := registration.id
 		definition, ok := FutureTaskDefinition(registration.id)
 		if !ok {
 			return fmt.Errorf("training task definition missing: %s", registration.id)
@@ -987,7 +1009,7 @@ func (b *Bot) registerTrainingTaskAdapters() error {
 		definition.EventConflictPolicy = EventConflictParkWhenActive
 		definition.RequiredLeases = registration.leases
 		definition.ConflictsWithItemWorkflow = registration.id != TaskIDFutureTrainClearMonsters
-		definition.WatchdogTimeout = 0
+		definition.WatchdogTimeout = trainingWaitTimeout
 		definition.RequiredSnapshots = []SnapshotKind{
 			SnapshotCharacter, SnapshotWorld, SnapshotTeam, SnapshotInventory,
 			SnapshotEquipment, SnapshotCrafting, SnapshotEvent,
@@ -996,6 +1018,9 @@ func (b *Bot) registerTrainingTaskAdapters() error {
 			Definition: definition,
 			Reconcile:  registration.reconcile,
 			Step:       registration.step,
+			Recover: func(context TaskRecoveryContext) TaskRecoveryResult {
+				return b.recoverTask(id, context)
+			},
 		}); err != nil {
 			return fmt.Errorf("register %s: %w", registration.id, err)
 		}

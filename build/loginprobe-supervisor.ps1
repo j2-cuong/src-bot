@@ -26,6 +26,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 $script:FleetLogPath = ''
+$script:WorkerJob = $null
 $script:Utf8NoBom = New-Object Text.UTF8Encoding($false)
 $script:FleetLogMaxFileBytes = 16MB
 $script:FleetLogMaxTotalBytes = 64MB
@@ -34,7 +35,124 @@ $script:FleetDiagnosticHeadroomMB = 64
 $script:FleetAggregateLogMaxTotalMB = $script:FleetDiagnosticDiskCeilingMB - $script:FleetDiagnosticHeadroomMB
 $script:SupervisorMaxLineBytes = 256KB
 $script:FleetLogFailureReported = $false
+$script:ShutdownRequested = $false
 $script:SensitiveBotSettingNamePattern = '(?i)(?:PASSWORD|PASSPHRASE|PASS|SECRET|TOKEN|PRIVATE_KEY|API_KEY|AUTH|CREDENTIAL|COOKIE|DSN)'
+
+function Initialize-WindowsJobApi {
+    if ('KiemThe.LoginProbe.NativeJob' -as [type]) {
+        return
+    }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace KiemThe.LoginProbe {
+    public static class NativeJob {
+        internal const int JobObjectExtendedLimitInformation = 9;
+        internal const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct IO_COUNTERS {
+            internal ulong ReadOperationCount;
+            internal ulong WriteOperationCount;
+            internal ulong OtherOperationCount;
+            internal ulong ReadTransferCount;
+            internal ulong WriteTransferCount;
+            internal ulong OtherTransferCount;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+            internal long PerProcessUserTimeLimit;
+            internal long PerJobUserTimeLimit;
+            internal uint LimitFlags;
+            internal UIntPtr MinimumWorkingSetSize;
+            internal UIntPtr MaximumWorkingSetSize;
+            internal uint ActiveProcessLimit;
+            internal UIntPtr Affinity;
+            internal uint PriorityClass;
+            internal uint SchedulingClass;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            internal JOBOBJECT_BASIC_LIMIT_INFORMATION BasicLimitInformation;
+            internal IO_COUNTERS IoInfo;
+            internal UIntPtr ProcessMemoryLimit;
+            internal UIntPtr JobMemoryLimit;
+            internal UIntPtr PeakProcessMemoryUsed;
+            internal UIntPtr PeakJobMemoryUsed;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        internal static extern SafeFileHandle CreateJobObject(IntPtr securityAttributes, string name);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool SetInformationJobObject(
+            SafeFileHandle job,
+            int informationClass,
+            IntPtr information,
+            uint informationLength);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
+
+        public static SafeFileHandle CreateKillOnCloseJob() {
+            SafeFileHandle job = CreateJobObject(IntPtr.Zero, null);
+            if (job == null || job.IsInvalid) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "CreateJobObject failed");
+            }
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION information = new JOBOBJECT_EXTENDED_LIMIT_INFORMATION();
+            information.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            int size = Marshal.SizeOf(typeof(JOBOBJECT_EXTENDED_LIMIT_INFORMATION));
+            IntPtr buffer = Marshal.AllocHGlobal(size);
+            try {
+                Marshal.StructureToPtr(information, buffer, false);
+                if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, buffer, (uint)size)) {
+                    int error = Marshal.GetLastWin32Error();
+                    job.Dispose();
+                    throw new Win32Exception(error, "SetInformationJobObject failed");
+                }
+            } finally {
+                Marshal.FreeHGlobal(buffer);
+            }
+            return job;
+        }
+
+        public static void Assign(SafeFileHandle job, IntPtr processHandle) {
+            if (job == null || job.IsInvalid || job.IsClosed) {
+                throw new InvalidOperationException("Worker Job Object is not available.");
+            }
+            if (!AssignProcessToJobObject(job, processHandle)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "AssignProcessToJobObject failed");
+            }
+        }
+    }
+}
+'@
+}
+
+function New-WorkerJob {
+    Initialize-WindowsJobApi
+    return [KiemThe.LoginProbe.NativeJob]::CreateKillOnCloseJob()
+}
+
+function Add-WorkerToJob {
+    param([Diagnostics.Process]$Process)
+
+    # Không có Job Object là trạng thái HỢP LỆ: -LeaveWorkersRunning cố tình
+    # không tạo job để worker sống sót qua lần supervisor này. Ném lỗi ở đây sẽ
+    # làm hỏng luôn đường khởi động đó ngay ở worker đầu tiên. Cảnh báo đã được
+    # ghi một lần lúc khởi động, nên ở đây chỉ việc bỏ qua.
+    if ($null -eq $script:WorkerJob) {
+        return
+    }
+    [KiemThe.LoginProbe.NativeJob]::Assign($script:WorkerJob, $Process.Handle)
+}
 
 function Limit-Utf8Line {
     param(
@@ -895,6 +1013,77 @@ function Get-ShutdownSentinelPath {
     return (Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Executable))) 'loginprobe.stop')
 }
 
+function Get-ShutdownSentinelStamp {
+    param([string]$Path)
+
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $null
+    }
+    try {
+        $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if ($item.Length -gt 64KB) {
+            return 'unreadable:oversized'
+        }
+        $hasher = [Security.Cryptography.SHA256]::Create()
+        try {
+            $bytes = [IO.File]::ReadAllBytes($Path)
+            $digest = [BitConverter]::ToString($hasher.ComputeHash($bytes)).Replace('-', '')
+        } finally {
+            $hasher.Dispose()
+        }
+        return ('{0}:{1}:{2}' -f $item.Length, $item.LastWriteTimeUtc.Ticks, $digest)
+    } catch {
+        # Không đoán rằng một cờ không đọc được là cờ cũ; giữ nó để chặn start.
+        return ('unreadable:{0}' -f $_.Exception.GetType().FullName)
+    }
+}
+
+function Remove-StaleShutdownSentinel {
+    param(
+        [string]$Path,
+        [AllowNull()]
+        [string]$BeforeMutexStamp
+    )
+
+    $currentStamp = Get-ShutdownSentinelStamp -Path $Path
+    if ($null -eq $currentStamp) {
+        return
+    }
+    if ($null -eq $BeforeMutexStamp -or
+        $BeforeMutexStamp.StartsWith('unreadable:', [StringComparison]::Ordinal) -or
+        -not [string]::Equals($BeforeMutexStamp, $currentStamp, [StringComparison]::Ordinal)) {
+        throw "Phát hiện yêu cầu dừng mới tại $Path trong lúc supervisor khởi động; hủy start để không chạy ngược lệnh stop."
+    }
+    Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (Test-Path -LiteralPath $Path) {
+        throw "Không dọn được cờ dừng cũ: $Path"
+    }
+    Write-FleetLog -Level NOTICE -Message ("Đã dọn cờ dừng cũ không đổi từ trước phiên start: {0}." -f $Path)
+}
+
+function Remove-ShutdownSentinelAfterFleetStop {
+    param(
+        [string]$Executable,
+        [bool]$WorkersStopped
+    )
+
+    if (-not $WorkersStopped) {
+        return
+    }
+    $remaining = @(Find-AnyWorkerProcess -Executable $Executable)
+    if ($remaining.Count -gt 0) {
+        Write-FleetLog -Level ERROR -Message ("Còn {0} worker; giữ nguyên cờ dừng." -f $remaining.Count)
+        return
+    }
+    $sentinel = Get-ShutdownSentinelPath -Executable $Executable
+    try {
+        Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue
+        Write-FleetLog -Level NOTICE -Message 'Supervisor đã thoát vòng quản lý, toàn bộ worker đã dừng và cờ dừng đã được dọn.'
+    } catch {
+        Write-FleetLog -Level WARN -Message ("Toàn bộ worker đã dừng nhưng không dọn được cờ {0}: {1}" -f $sentinel, $_.Exception.Message)
+    }
+}
+
 function Find-AnyWorkerProcess {
     param([string]$Executable)
 
@@ -932,19 +1121,26 @@ function Stop-FleetWorkers {
         [int]$TimeoutSeconds
     )
 
-    $workers = @(Find-AnyWorkerProcess -Executable $Executable)
-    if ($workers.Count -eq 0) {
-        Write-FleetLog -Level NOTICE -Message 'Không có worker loginprobe.exe nào đang chạy; không cần dừng.'
-        return $true
-    }
-
     $sentinel = Get-ShutdownSentinelPath -Executable $Executable
-    Write-FleetLog -Level NOTICE -Message ("Yêu cầu dừng {0} worker qua cờ {1}; chờ tối đa {2}s để bot thoát êm." -f $workers.Count, $sentinel, $TimeoutSeconds)
+    $sentinelWritten = $false
     try {
-        [IO.File]::WriteAllText($sentinel, ("stop_requested_at={0}`n" -f ([DateTimeOffset]::Now.ToString('o'))), $script:Utf8NoBom)
+        [IO.File]::WriteAllText($sentinel, ("stop_requested_at={0}`nrequester_pid={1}`n" -f ([DateTimeOffset]::Now.ToString('o')), $PID), $script:Utf8NoBom)
+        $sentinelWritten = $true
     } catch {
         Write-FleetLog -Level ERROR -Message ("Không ghi được cờ dừng {0}: {1}; chuyển sang kill trực tiếp." -f $sentinel, $_.Exception.Message)
     }
+
+    # Ghi cờ TRƯỚC khi liệt kê process. Như vậy supervisor đang ở khe giữa hai
+    # lần start cũng nhìn thấy lệnh dừng và không thể sinh worker mới sau đó.
+    $workers = @(Find-AnyWorkerProcess -Executable $Executable)
+    if ($workers.Count -eq 0) {
+        if ($sentinelWritten) {
+            Write-FleetLog -Level NOTICE -Message ("Đã ghi yêu cầu dừng tại {0}; hiện chưa có worker, supervisor đang chạy (nếu có) sẽ tự thoát." -f $sentinel)
+            return $true
+        }
+        return $false
+    }
+    Write-FleetLog -Level NOTICE -Message ("Yêu cầu dừng {0} worker qua cờ {1}; chờ tối đa {2}s để bot thoát êm." -f $workers.Count, $sentinel, $TimeoutSeconds)
 
     $deadline = [DateTimeOffset]::Now.AddSeconds($TimeoutSeconds)
     while ([DateTimeOffset]::Now -lt $deadline) {
@@ -965,13 +1161,13 @@ function Stop-FleetWorkers {
         try { [void]$worker.WaitForExit(5000) } catch { }
     }
 
-    # Chỉ xoá cờ SAU KHI mọi worker đã thoát: một worker còn sống mà cờ đã mất
-    # thì nó sẽ chạy tiếp như chưa có gì xảy ra.
     $remaining = @(Find-AnyWorkerProcess -Executable $Executable)
     if ($remaining.Count -eq 0) {
-        try { Remove-Item -LiteralPath $sentinel -Force -ErrorAction SilentlyContinue } catch { }
-        Write-FleetLog -Level NOTICE -Message 'Đã dừng toàn bộ worker và dọn cờ dừng.'
-        return $true
+        # Tiến trình -Stop không được xóa cờ ở đây: supervisor có thể chưa kịp
+        # quan sát và sẽ restart worker nếu cờ biến mất. Supervisor chính dọn
+        # cờ trong finally, sau khi đã thoát vòng quản lý.
+        Write-FleetLog -Level NOTICE -Message 'Đã dừng toàn bộ worker; giữ cờ dừng cho tới khi supervisor chính thoát.'
+        return $sentinelWritten
     }
     Write-FleetLog -Level ERROR -Message ("Còn {0} worker chưa tắt được; giữ nguyên cờ dừng {1}." -f $remaining.Count, $sentinel)
     return $false
@@ -1087,7 +1283,11 @@ function New-WorkerProcess {
         if (-not $process.Start()) {
             throw "Windows từ chối khởi động $tag."
         }
+        Add-WorkerToJob -Process $process
     } catch {
+        if (-not $process.HasExited) {
+            try { $process.Kill() } catch { }
+        }
         $process.Dispose()
         throw
     }
@@ -1226,6 +1426,10 @@ if (-not (Test-Path -LiteralPath $ExecutablePath -PathType Leaf)) {
     throw "Không tìm thấy executable: $ExecutablePath"
 }
 $runtimeRoot = [IO.Path]::GetDirectoryName($ExecutablePath)
+$shutdownSentinelPath = Get-ShutdownSentinelPath -Executable $ExecutablePath
+# Chụp dấu vết thật sớm. Sau khi lấy mutex, chỉ cờ đã tồn tại trước phiên start
+# VÀ không đổi trong lúc chờ mutex mới được coi là stale để xóa.
+$startupSentinelStamp = Get-ShutdownSentinelStamp -Path $shutdownSentinelPath
 if ([string]::IsNullOrWhiteSpace($EnvironmentPath)) {
     $EnvironmentPath = Join-Path $runtimeRoot 'loginprobe.env'
 }
@@ -1393,15 +1597,6 @@ if ($soakEnabled) {
 } else {
     $logRoot = Resolve-ConfiguredDirectory -Configured (Get-Setting -Values $environmentValues -Name 'BOT_LOG_DIR') -Fallback 'logs' -Root $runtimeRoot
     $captureRoot = Resolve-ConfiguredDirectory -Configured (Get-Setting -Values $environmentValues -Name 'BOT_CAPTURE_DIR') -Fallback 'captures' -Root $runtimeRoot
-
-    # Mỗi lần chạy là một lần làm mới: xoá log/capture của lần chạy trước để
-    # dung lượng không tăng vô hạn (một phiên 30 phút đã sinh ~300MB).
-    # Chỉ dọn ở chế độ thường; chế độ soak mỗi run đã có thư mục riêng theo
-    # $runId nên không có gì để dọn. Đặt BOT_KEEP_PREVIOUS_LOGS=1 để giữ lại.
-    if ((Get-Setting -Values $environmentValues -Name 'BOT_KEEP_PREVIOUS_LOGS') -ne '1') {
-        Clear-RuntimeLogDirectory -Path $logRoot -Label 'log'
-        Clear-RuntimeLogDirectory -Path $captureRoot -Label 'capture'
-    }
 }
 
 Write-FleetLog -Level INFO -Message ("Cấu hình hợp lệ: shards={0}, affinity={1}, admin_ports={2}..{3}, env={4}" -f $ShardCount, $affinity, $adminBasePort, ($adminBasePort + $ShardCount - 1), $EnvironmentPath)
@@ -1422,6 +1617,12 @@ if ($ValidateOnly) {
 }
 
 if (-not $soakEnabled) {
+    # Validation phải tuyệt đối read-only. Chỉ lượt start thật mới dọn log/capture
+    # cũ; BOT_KEEP_PREVIOUS_LOGS=1 vẫn giữ nguyên hành vi lưu lịch sử.
+    if ((Get-Setting -Values $environmentValues -Name 'BOT_KEEP_PREVIOUS_LOGS') -ne '1') {
+        Clear-RuntimeLogDirectory -Path $logRoot -Label 'log'
+        Clear-RuntimeLogDirectory -Path $captureRoot -Label 'capture'
+    }
     [void][IO.Directory]::CreateDirectory($logRoot)
     [void][IO.Directory]::CreateDirectory($captureRoot)
     $script:FleetLogPath = Join-Path $logRoot 'fleet-supervisor.log'
@@ -1459,7 +1660,19 @@ try {
         throw 'Đã có một supervisor quản lý executable này; không khởi động supervisor thứ hai.'
     }
 
+    Remove-StaleShutdownSentinel -Path $shutdownSentinelPath -BeforeMutexStamp $startupSentinelStamp
+
+    if ($LeaveWorkersRunning) {
+        Write-FleetLog -Level WARN -Message '-LeaveWorkersRunning vô hiệu hóa Job Object kill-on-close; chỉ dùng khi chủ ý bàn giao worker cho supervisor kế tiếp.'
+    } else {
+        $script:WorkerJob = New-WorkerJob
+        Write-FleetLog -Level INFO -Message 'Đã tạo Windows Job Object với KILL_ON_JOB_CLOSE; worker mới sẽ không thể sống sót khi supervisor bị đóng cưỡng bức.'
+    }
+
     $existingWorkers = Find-ExistingWorkers -Executable $ExecutablePath -ExpectedCount $ShardCount -ExpectedAffinity $affinity -ExpectedAdminBasePort $adminBasePort -ExpectedMaxActiveBots $maxActiveBots
+    if ($null -ne $script:WorkerJob -and $existingWorkers.Count -gt 0) {
+        throw 'Worker cũ đang chạy không có bảo đảm cùng Job Object. Hãy dùng stop-loginprobe.bat để dừng fleet cũ rồi khởi động lại.'
+    }
     if ($soakEnabled -and $existingWorkers.Count -gt 0) {
         throw 'Soak run mới không nhận worker đã chạy sẵn vì không thể chứng minh đường dẫn log/ENV mà process cũ đã kế thừa. Hãy dừng fleet cũ có kiểm soát rồi dùng run_id mới.'
     }
@@ -1525,6 +1738,11 @@ try {
     $systemPressure = Get-SystemPressure
 
     while ($true) {
+        if (Test-Path -LiteralPath $shutdownSentinelPath -PathType Leaf) {
+            $script:ShutdownRequested = $true
+            Write-FleetLog -Level NOTICE -Message ("Supervisor đã nhận cờ dừng {0}; thoát vòng quản lý và dừng fleet." -f $shutdownSentinelPath)
+            break
+        }
         $now = [DateTimeOffset]::Now
         foreach ($state in $states) {
             if ($null -eq $state.Process) {
@@ -1704,6 +1922,12 @@ try {
             }
         }
 
+        if (Test-Path -LiteralPath $shutdownSentinelPath -PathType Leaf) {
+            $script:ShutdownRequested = $true
+            Write-FleetLog -Level NOTICE -Message ("Supervisor nhận cờ dừng trước bước start/restart: {0}." -f $shutdownSentinelPath)
+            break
+        }
+
         $healthyLongEnough = $healthySince -ne [DateTimeOffset]::MinValue -and ($now - $healthySince).TotalSeconds -ge $pressureClearSeconds
         foreach ($state in $states) {
             if ($null -ne $state.Process -or $now -lt $state.NextStartAt) {
@@ -1757,15 +1981,23 @@ try {
     # kênh nào chạm tới được nữa — phải vào Task Manager mới giết được, và
     # những worker mồ côi đó vẫn ghi đè các tệp trạng thái dùng chung
     # (org_teams.tsv) bằng dữ liệu rỗng.
-    if ($LeaveWorkersRunning) {
+    $workersStopped = $false
+    if ($LeaveWorkersRunning -and -not $script:ShutdownRequested) {
         Write-FleetLog -Level NOTICE -Message 'Supervisor dừng; giữ worker online theo yêu cầu -LeaveWorkersRunning. Dùng "-Stop" để tắt hẳn.'
     } else {
         Write-FleetLog -Level NOTICE -Message 'Supervisor dừng; đang tắt các worker để không bỏ lại tiến trình mồ côi.'
         try {
-            [void](Stop-FleetWorkers -Executable $ExecutablePath -TimeoutSeconds $StopTimeoutSeconds)
+            $workersStopped = Stop-FleetWorkers -Executable $ExecutablePath -TimeoutSeconds $StopTimeoutSeconds
         } catch {
             Write-FleetLog -Level ERROR -Message ("Không dừng được worker khi thoát: {0}" -f $_.Exception.Message)
         }
+    }
+    if ($null -ne $script:WorkerJob) {
+        try { $script:WorkerJob.Dispose() } catch { }
+        $script:WorkerJob = $null
+    }
+    if (-not ($LeaveWorkersRunning -and -not $script:ShutdownRequested)) {
+        Remove-ShutdownSentinelAfterFleetStop -Executable $ExecutablePath -WorkersStopped $workersStopped
     }
     if ($null -ne $runReservationStream) {
         try { $runReservationStream.Dispose() } catch { }

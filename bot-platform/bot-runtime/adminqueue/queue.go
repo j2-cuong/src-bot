@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -133,6 +134,11 @@ type Queue struct {
 	receiptMod     time.Time
 	receiptChecked time.Time
 	compactPending bool
+	// pending là số dòng yêu cầu chưa có biên nhận trong RequestFileName, đếm
+	// tăng dần từ lần compact gần nhất. Xem MaxPendingRequests.
+	pending        int
+	pendingKnown   bool
+	lastRecountAt  time.Time
 	dailyGranted   map[string]struct{}
 	dailyDay       string
 	dailySize      int64
@@ -1000,6 +1006,9 @@ func (q *Queue) appendLocked(line string) error {
 		}
 		q.compactPending = false
 	}
+	if err := q.admitLocked(time.Now()); err != nil {
+		return err
+	}
 	file, err := os.OpenFile(filepath.Join(q.directory, RequestFileName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
@@ -1015,7 +1024,57 @@ func (q *Queue) appendLocked(line string) error {
 	if err := file.Close(); err != nil {
 		return err
 	}
+	q.pending++
 	return nil
+}
+
+// ErrQueueSaturated báo cầu nối đang tồn quá nhiều lệnh chưa xử lý.
+//
+// Đây là TỪ CHỐI CÓ CHỦ Ý, không phải lỗi I/O: nơi gọi nên coi như "chưa gửi
+// được, thử lại sau", đúng như mọi lỗi enqueue khác.
+var ErrQueueSaturated = errors.New("admin bridge saturated; request not enqueued")
+
+// MaxPendingRequests là trần số lệnh chưa có biên nhận được phép nằm trong
+// bot_ops.tsv.
+//
+// Vì sao phải có trần: script bot_operations.lua rút tối đa nMaxPerPoll=8 lệnh
+// mỗi nPollSeconds=3, nhưng MỖI lần poll nó gọi KLib.LoadTabFile đọc lại TOÀN BỘ
+// tệp, và chi phí đó nhân với 9 tiến trình GameServer. Đo 13/08/2026: hàng đợi
+// phình tới 1.798 dòng / 234 KB trong khi chỉ 301 lệnh hoàn tất — mỗi GS phân
+// tích lại ~19.778 ô chuỗi Lua mỗi 3 giây, ngay bên trong ngân sách 55,6 ms của
+// một frame. Đó là vòng phản hồi dương: nạp nhanh hơn rút → tệp to ra → GS chậm
+// đi → lệnh lâu xong hơn → tệp to thêm.
+//
+// Chặn ở đầu nạp là chỗ rẻ nhất để cắt vòng đó. Trần này giữ tệp ở mức vài chục
+// KB, tức là hàng đợi vẫn sâu hơn nhiều lần thông lượng một phút của cầu nối.
+const MaxPendingRequests = 400
+
+// saturatedRecountInterval giãn cách hai lần đếm lại khi hàng đợi đã đầy.
+//
+// q.pending chỉ giảm khi compact, nên lúc bão hoà nó là cận TRÊN: có thể nhiều
+// lệnh đã xong rồi. Phải đếm lại trước khi từ chối, nhưng đếm lại là đọc + ghi
+// lại cả tệp, nên không được làm mỗi lần gọi — đúng lúc bão hoà là lúc bị gọi
+// nhiều nhất.
+const saturatedRecountInterval = 2 * time.Second
+
+// admitLocked chặn nạp thêm khi hàng đợi đã quá sâu.
+func (q *Queue) admitLocked(now time.Time) error {
+	if q.pending < MaxPendingRequests && q.pendingKnown {
+		return nil
+	}
+	if q.pendingKnown && !q.lastRecountAt.IsZero() && now.Sub(q.lastRecountAt) < saturatedRecountInterval {
+		return fmt.Errorf("%w: %d pending (cap %d)", ErrQueueSaturated, q.pending, MaxPendingRequests)
+	}
+	q.lastRecountAt = now
+	if err := q.compactLocked(); err != nil {
+		// Không đếm được thì cho qua: chặn nhầm làm đứng cả fleet, còn nạp thừa
+		// chỉ làm chậm.
+		return nil
+	}
+	if q.pending < MaxPendingRequests {
+		return nil
+	}
+	return fmt.Errorf("%w: %d pending (cap %d)", ErrQueueSaturated, q.pending, MaxPendingRequests)
 }
 
 func (q *Queue) compactLocked() error {
@@ -1024,9 +1083,15 @@ func (q *Queue) compactLocked() error {
 	}
 	requestRaw, err := os.ReadFile(filepath.Join(q.directory, RequestFileName))
 	if err != nil {
+		if os.IsNotExist(err) {
+			q.pending = 0
+			q.pendingKnown = true
+			return nil
+		}
 		return err
 	}
 	var builder strings.Builder
+	pending := 0
 	for _, line := range strings.Split(string(requestRaw), "\n") {
 		if line == "" {
 			continue
@@ -1041,8 +1106,14 @@ func (q *Queue) compactLocked() error {
 		}
 		builder.WriteString(line)
 		builder.WriteByte('\n')
+		pending++
 	}
-	return writeFileAtomic(filepath.Join(q.directory, RequestFileName), builder.String())
+	if err := writeFileAtomic(filepath.Join(q.directory, RequestFileName), builder.String()); err != nil {
+		return err
+	}
+	q.pending = pending
+	q.pendingKnown = true
+	return nil
 }
 
 func validateRole(role string) error {

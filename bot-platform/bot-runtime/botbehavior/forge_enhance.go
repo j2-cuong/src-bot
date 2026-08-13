@@ -19,8 +19,8 @@ const minimumEnhanceFailureBackoff = 5 * time.Minute
 // giáp +0. Bộ lệch vừa không cộng bonus theo bộ, vừa phí đá vào những cấp
 // đắt nhất của một món trong khi các món khác còn ở cấp rẻ.
 //
-// Vũ khí vẫn được ưu tiên: trong cùng một mốc, thứ tự vẫn là vũ khí → trang
-// sức → phòng cụ (xem enhancementPriority), nên vũ khí luôn chạm mốc trước.
+// Trong cùng một mốc, món có cấp cường hoá thấp nhất luôn đi trước. Chỉ khi
+// bằng cấp mới dùng thứ tự vũ khí → trang sức → phòng cụ.
 var enhanceBands = [...]uint8{8, 12, 14, 16}
 
 type equipmentEnhancePlan struct {
@@ -94,7 +94,7 @@ func (c *ForgeController) enhancementWorkflowRetryAt() time.Time {
 
 // planNextEnhancementAction keeps crystal conversion and direct enhancement on
 // the same item. Replanning after every successful step walks the set up one
-// band at a time, in weapon, accessory, then armor order inside each band.
+// band at a time, always repairing the lowest enhancement level first.
 func planNextEnhancementAction(items []gsitem.Item) (enhancementAction, bool) {
 	ordered := orderedEnhanceEquipment(items)
 	// Duyệt từng mốc từ thấp lên cao. Nếu ở mốc này không món nào còn việc làm
@@ -164,6 +164,9 @@ func orderedEnhanceEquipment(items []gsitem.Item) []gsitem.Item {
 		}
 	}
 	sort.Slice(result, func(i, j int) bool {
+		if result[i].Enhance != result[j].Enhance {
+			return result[i].Enhance < result[j].Enhance
+		}
 		leftClass, leftSlot := enhancementPriority(result[i])
 		rightClass, rightSlot := enhancementPriority(result[j])
 		if leftClass != rightClass {

@@ -66,6 +66,11 @@ type tongRuntime struct {
 	// friendDone is progress for the leader/member star of the frozen party.
 	friendDone map[string]bool
 
+	// teardownSince / teardownRequeuedAt giới hạn thời gian chờ giải tán đội hình
+	// nghi thức cũ. Xem stepRitualTeardown.
+	teardownSince      time.Time
+	teardownRequeuedAt time.Time
+
 	lastRefresh            time.Time
 	lastAppoint            time.Time
 	lastCreate             time.Time
@@ -139,6 +144,10 @@ func (c *Coordinator) setTongState(tong *tongRuntime, next tongState, now time.T
 		"from", tong.state.String(), "to", next.String(), "reason", reason)
 	tong.state = next
 	tong.since = now
+	if next == tongWaitKins {
+		tong.teardownSince = time.Time{}
+		tong.teardownRequeuedAt = time.Time{}
+	}
 }
 
 func (c *Coordinator) blockTong(tong *tongRuntime, now time.Time, reason string) Plan {
@@ -190,12 +199,15 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 	switch tong.state {
 	case tongWaitKins:
 		if len(tong.party) != 0 {
-			if !c.ritualPartyReleased(tong.party) {
+			switch c.stepRitualTeardown(tong.party, "tong", tong.spec.Name,
+				&tong.teardownSince, &tong.teardownRequeuedAt, now) {
+			case teardownHold:
 				return Plan{Hold: true, State: tong.state.String(), Reason: "wait_party_teardown"}
+			case teardownAbandoned, teardownReleased:
+				tong.party = nil
+				clear(tong.friendDone)
+				tong.since = now
 			}
-			tong.party = nil
-			clear(tong.friendDone)
-			tong.since = now
 		}
 		party, ok := c.selectTongParty(tong, master)
 		if !ok {

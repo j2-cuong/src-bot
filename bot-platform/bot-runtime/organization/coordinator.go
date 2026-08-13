@@ -148,6 +148,9 @@ type Coordinator struct {
 	friendTokens     float64
 	friendRefillAt   time.Time
 	events           []Event
+	// startedAt là mốc để đo "trưởng tộc chưa bao giờ online". Xem
+	// sweepAbsentKinLeaders.
+	startedAt time.Time
 }
 
 // New tạo coordinator từ cấu hình và catalog đã dựng.
@@ -163,6 +166,7 @@ func New(config Config, catalog *Catalog) *Coordinator {
 		friendRetries:    make(map[string]map[string]friendRetry),
 		lastFriendAction: make(map[string]time.Time),
 		friendTokens:     float64(config.FriendshipPacketBurst),
+		startedAt:        time.Now(),
 	}
 	for _, number := range catalog.TeamNumbers() {
 		spec, _ := catalog.Team(number)

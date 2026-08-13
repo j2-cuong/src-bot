@@ -83,6 +83,11 @@ type kinRuntime struct {
 	// asked nhớ lần gần nhất đã gửi lệnh chuyển chính thức cho một memberID.
 	asked map[gsscript.KinMemberID]time.Time
 
+	// teardownSince / teardownRequeuedAt giới hạn thời gian chờ giải tán đội hình
+	// nghi thức cũ. Xem stepRitualTeardown.
+	teardownSince      time.Time
+	teardownRequeuedAt time.Time
+
 	lastRefresh   time.Time
 	lastAssistant time.Time
 	lastPromote   time.Time
@@ -111,6 +116,9 @@ type kinRuntime struct {
 	// Tộc đứng ở wait_self mãi hầu như luôn là do tộc trưởng không hề online
 	// trong lô bot đang chạy, chứ không phải FSM hỏng.
 	leaderSeenAt time.Time
+	// leaderAbsentBlocked đánh dấu tộc đã bị chặn vì trưởng tộc không có trong lô.
+	// Giữ cờ riêng để phân biệt với các lý do blocked khác khi gỡ chặn.
+	leaderAbsentBlocked bool
 
 	// inviteWaitReason and inviteSkipReasons are diagnostic state only. They
 	// suppress identical logs while keeping the Admin status specific enough to
@@ -234,6 +242,12 @@ func (c *Coordinator) setKinState(kin *kinRuntime, next kinState, now time.Time,
 		"from", kin.state.String(), "to", next.String(), "reason", reason)
 	kin.state = next
 	kin.since = now
+	if next == kinWaitParty {
+		// Mỗi lần quay lại chờ đội hình là một lần chờ giải tán MỚI. Không mang
+		// theo đồng hồ của lần trước, nếu không lần này sẽ bị bỏ ngay lập tức.
+		kin.teardownSince = time.Time{}
+		kin.teardownRequeuedAt = time.Time{}
+	}
 }
 
 func (c *Coordinator) blockKin(kin *kinRuntime, now time.Time, reason string) Plan {
@@ -243,6 +257,40 @@ func (c *Coordinator) blockKin(kin *kinRuntime, now time.Time, reason string) Pl
 	}
 	c.setKinState(kin, kinBlocked, now, reason)
 	return Plan{State: kinBlocked.String(), Reason: reason}
+}
+
+// sweepAbsentKinLeaders kết luận một tộc không thể lập được vì trưởng tộc không
+// nằm trong lô bot đang chạy, rồi đưa nó về trạng thái cuối có lý do rõ ràng.
+//
+// Phải chạy ở vòng quét TOÀN CỤC chứ không trong stepKin: stepKin chỉ được gọi
+// khi chính trưởng tộc online, đúng cái điều kiện đang thiếu. Không có vòng quét
+// này thì tộc nằm im ở wait_self tới hết phiên mà không một dòng log nào nói vì
+// sao — đúng như 12 tộc của phiên 13/08/2026.
+//
+// Đây là CHẨN ĐOÁN, không phải phục hồi: bot cố ý không tự đôn người khác lên
+// làm trưởng tộc, vì server ghi nhận người gửi CreateKin làm tộc trưởng thật, và
+// chức vụ trong bang lại buộc theo trưởng tộc cấu hình. Lập tộc sai người sẽ hỏng
+// tiếp khâu lập bang. Việc cần làm là sửa lô account cho phủ hết trưởng tộc.
+func (c *Coordinator) sweepAbsentKinLeaders(now time.Time) {
+	timeout := c.config.LeaderAbsentTimeout
+	if timeout <= 0 || c.startedAt.IsZero() || now.Sub(c.startedAt) <= timeout {
+		return
+	}
+	for _, kin := range c.kins {
+		if kin.state != kinWaitSelf || !kin.leaderSeenAt.IsZero() || kin.leaderAbsentBlocked {
+			continue
+		}
+		if state := c.roleSnapshot(kin.spec.LeaderName); state != nil && state.online {
+			continue
+		}
+		kin.leaderAbsentBlocked = true
+		c.log("ORG_KIN_LEADER_NOT_IN_FLEET", "kin", kin.spec.Name,
+			"leader", kin.spec.LeaderName, "tong", kin.spec.TongName,
+			"waited_seconds", int(now.Sub(c.startedAt).Seconds()),
+			"hint", "trưởng tộc chưa từng online trong lô đang chạy; mở rộng lô account "+
+				"để phủ hết trưởng tộc, hoặc bỏ tộc này khỏi catalog")
+		c.blockKin(kin, now, "leader_not_in_fleet:"+kin.spec.LeaderName)
+	}
 }
 
 // stepKin chạy một nhịp của FSM tộc. leader là trạng thái của tộc trưởng.
@@ -256,6 +304,14 @@ func (c *Coordinator) stepKin(kin *kinRuntime, leader *roleState, now time.Time)
 }
 
 func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time.Time) Plan {
+	// Được gọi tới đây tức là trưởng tộc đang online — chính bằng chứng phủ nhận
+	// kết luận của sweepAbsentKinLeaders. Gỡ chặn và chạy lại từ đầu.
+	if kin.leaderAbsentBlocked {
+		kin.leaderAbsentBlocked = false
+		kin.blockedReason = ""
+		c.log("ORG_KIN_LEADER_RETURNED", "kin", kin.spec.Name, "leader", kin.spec.LeaderName)
+		c.setKinState(kin, kinWaitSelf, now, "leader_returned_to_fleet")
+	}
 	snapshot := leader.snapshot
 	if snapshot.Kin.KinID == 0 && c.confirmKinFromFreshRoster(kin, leader) {
 		snapshot = leader.snapshot
@@ -320,12 +376,22 @@ func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time
 
 	case kinWaitParty:
 		if len(kin.party) != 0 {
-			if !c.ritualPartyReleased(kin.party) {
+			switch c.stepRitualTeardown(kin.party, "kin", kin.spec.Name,
+				&kin.teardownSince, &kin.teardownRequeuedAt, now) {
+			case teardownHold:
 				return Plan{Hold: true, State: kin.state.String(), Reason: "wait_party_teardown"}
+			case teardownAbandoned:
+				// Bỏ đội hình cũ và chọn lại từ đầu. Thành viên còn kẹt trong PT cũ
+				// sẽ không được selectKinParty lấy lại (TeamID != 0), nên nghi thức
+				// tự né họ thay vì đứng chờ mãi.
+				kin.party = nil
+				clear(kin.friendDone)
+				kin.since = now
+			case teardownReleased:
+				kin.party = nil
+				clear(kin.friendDone)
+				kin.since = now
 			}
-			kin.party = nil
-			clear(kin.friendDone)
-			kin.since = now
 		}
 		if !c.kinRitualSlotAvailable(kin) {
 			return Plan{State: kin.state.String(), Reason: "wait_ritual_slot"}
