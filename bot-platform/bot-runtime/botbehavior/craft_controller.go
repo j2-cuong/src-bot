@@ -523,8 +523,25 @@ func (c *CraftController) Active() bool {
 // be reconciled. It lets the bot finish a transaction if the map changes,
 // without starting the next recipe outside a city or newbie village.
 func (c *CraftController) InFlight() bool {
-	return c != nil && c.waiting != craftWaitNone && c.waiting != craftWaitBackoff &&
-		c.waiting != craftWaitCashDependency
+	if c == nil {
+		return false
+	}
+	switch c.waiting {
+	case craftWaitSkill, craftWaitCash, craftWaitResult, craftWaitShop:
+		return true
+	case craftWaitRecycleReceipt:
+		return c.waitConfirmed.IsZero()
+	default:
+		return false
+	}
+}
+
+func (c *CraftController) AwaitingSnapshot() bool {
+	if c == nil {
+		return false
+	}
+	return c.waiting == craftWaitPurchase || c.waiting == craftWaitInventory ||
+		c.waiting == craftWaitRecycleReceipt && !c.waitConfirmed.IsZero()
 }
 
 func (c *CraftController) busy() bool {
@@ -1158,6 +1175,12 @@ func (c *CraftController) hasPreparedEquipmentSlot(recipe CraftRecipe, state gsc
 			if allowed, _ := craftedEquipmentAllowed(item, c.catalog); !allowed {
 				continue
 			}
+		}
+		if !future && item.Room == gsitem.RoomEquip &&
+			matrixEnhanceLimit(item) < minimumCombatEnhanceTarget {
+			// Low-tier equipment can never satisfy the mandatory +8 profile. Keep
+			// the slot in the current-level craft plan until a replaceable tier exists.
+			continue
 		}
 		requirement, known := gsequip.Lookup(item.Template.Genre, item.Template.Detail,
 			item.Template.Particular, item.Template.Level)

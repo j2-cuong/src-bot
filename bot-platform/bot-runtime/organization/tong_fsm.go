@@ -60,7 +60,8 @@ type tongRuntime struct {
 	since time.Time
 
 	// party là ba tộc trưởng đã đóng băng, bang chủ đứng đầu.
-	party []string
+	party            []string
+	partyGenerations map[string]uint64
 	// invited nhớ lần gần nhất đã mời một tộc vào bang, khoá là tên TỘC.
 	invited map[string]time.Time
 	// friendDone is progress for the leader/member star of the frozen party.
@@ -102,7 +103,7 @@ func (c *Coordinator) resetCompletedTongForRole(role, reason string) {
 	if tong == nil || tong.state != tongDone {
 		return
 	}
-	tong.party = nil
+	clearTongParty(tong)
 	clear(tong.friendDone)
 	clear(tong.invited)
 	tong.lastRefresh = time.Time{}
@@ -130,10 +131,46 @@ func (c *Coordinator) activeTongIntentFor(role string) *tongRuntime {
 			continue
 		}
 		if containsFold(tong.party, role) {
+			state := c.roleSnapshot(role)
+			if state == nil || tong.partyGenerations == nil ||
+				tong.partyGenerations[friendshipKey(role)] != state.snapshot.Generation {
+				continue
+			}
 			return tong
 		}
 	}
 	return nil
+}
+
+func (c *Coordinator) resetTongPartyGeneration(tong *tongRuntime, now time.Time) Plan {
+	if tong == nil || len(tong.party) == 0 ||
+		c.ritualPartyGenerationValid(tong.party, tong.partyGenerations) {
+		return Plan{}
+	}
+	if tong.state >= tongWaitSync && tong.state <= tongCreateReconcile {
+		return Plan{Hold: true, State: tong.state.String(), Reason: "wait_create_after_party_generation_change"}
+	}
+	c.log("ORG_RITUAL_GENERATION_CHANGED", "kind", "tong", "tong", tong.spec.Name,
+		"members", strings.Join(tong.party, ","), "state", tong.state.String())
+	c.queueRitualTeamTeardown(tong.party, "tong", tong.spec.Name)
+	c.setTongState(tong, tongWaitKins, now, "party_generation_changed")
+	return Plan{Hold: true, State: tong.state.String(), Reason: "wait_party_teardown"}
+}
+
+func (c *Coordinator) freezeTongParty(tong *tongRuntime, party []string) {
+	if tong == nil {
+		return
+	}
+	tong.party = append(tong.party[:0], party...)
+	tong.partyGenerations = c.freezePartyGenerations(tong.party)
+}
+
+func clearTongParty(tong *tongRuntime) {
+	if tong == nil {
+		return
+	}
+	tong.party = nil
+	tong.partyGenerations = nil
 }
 
 func (c *Coordinator) setTongState(tong *tongRuntime, next tongState, now time.Time, reason string) {
@@ -187,12 +224,12 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 		if len(tong.party) != 0 && !c.ritualPartyReleased(tong.party) {
 			return Plan{Hold: true, State: tong.state.String(), Reason: "release_founding_party"}
 		}
-		tong.party = nil
+		clearTongParty(tong)
 		return c.stepTongPostCreate(tong, master, now)
 	}
 	if tong.state == tongBlocked || tong.state == tongDone {
 		if tong.state == tongBlocked && len(tong.party) != 0 && c.ritualPartyReleased(tong.party) {
-			tong.party = nil
+			clearTongParty(tong)
 		}
 		return Plan{State: tong.state.String(), Reason: tong.blockedReason}
 	}
@@ -204,7 +241,7 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 			case teardownHold:
 				return Plan{Hold: true, State: tong.state.String(), Reason: "wait_party_teardown"}
 			case teardownAbandoned, teardownReleased:
-				tong.party = nil
+				clearTongParty(tong)
 				clear(tong.friendDone)
 				tong.since = now
 			}
@@ -213,7 +250,7 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 		if !ok {
 			return Plan{State: tong.state.String(), Reason: "wait_kin_leaders"}
 		}
-		tong.party = party
+		c.freezeTongParty(tong, party)
 		clear(tong.friendDone)
 		c.log("ORG_PARTY_SELECTED", "kind", "tong", "tong", tong.spec.Name,
 			"key", party[0], "members", strings.Join(party[1:], ","), "size", len(party))
@@ -221,6 +258,9 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 		return Plan{Hold: true, State: tong.state.String(), Reason: "release_persistent_teams"}
 
 	case tongBuildParty:
+		if plan := c.resetTongPartyGeneration(tong, now); !plan.Empty() {
+			return plan
+		}
 		if now.Sub(tong.since) > c.config.PartyAssembleTimeout {
 			c.queueRitualTeamTeardown(tong.party, "tong", tong.spec.Name)
 			c.setTongState(tong, tongWaitKins, now, "assemble_timeout_teardown")
@@ -235,6 +275,9 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 			tong.state.String())
 
 	case tongTravel:
+		if plan := c.resetTongPartyGeneration(tong, now); !plan.Empty() {
+			return plan
+		}
 		if now.Sub(tong.since) > c.config.TravelTimeout {
 			c.queueRitualTeamTeardown(tong.party, "tong", tong.spec.Name)
 			c.setTongState(tong, tongWaitKins, now, "travel_timeout_teardown")
@@ -248,6 +291,9 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 			State: tong.state.String(), Reason: "rally_yangzhou"}
 
 	case tongEnsureCash:
+		if plan := c.resetTongPartyGeneration(tong, now); !plan.Empty() {
+			return plan
+		}
 		if !snapshot.HasCash {
 			return Plan{Hold: true, State: tong.state.String(), Reason: "wait_cash_sync"}
 		}
@@ -261,6 +307,9 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 		return Plan{Hold: true, CashTarget: c.config.CashCreateTong, State: tong.state.String()}
 
 	case tongCreate:
+		if plan := c.resetTongPartyGeneration(tong, now); !plan.Empty() {
+			return plan
+		}
 		if c.config.RequireYangzhou && !c.partyAtEnvoy(tong.party) {
 			c.setTongState(tong, tongTravel, now, "party_left_envoy")
 			return Plan{}

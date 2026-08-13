@@ -22,6 +22,9 @@ func (c *Coordinator) RoleTaskPending(role string, now time.Time) (bool, string)
 	if state == nil || !state.online {
 		return false, ""
 	}
+	if !state.snapshot.KinKnown {
+		return true, "membership_snapshot_pending"
+	}
 	c.finalizeReleasedRitualParties(now)
 	if state.pendingKinInvite != nil || state.pendingTongInvite != nil ||
 		state.pendingLeaveTeam || state.pendingTeamDismissID != 0 {
@@ -99,7 +102,7 @@ func (c *Coordinator) RoleNeedsCash(role string) bool {
 
 func (c *Coordinator) configuredTeamTaskPending(state *roleState, now time.Time) (bool, string) {
 	if c.config.RequireTeamSnapshot && !state.snapshot.TeamKnown {
-		if state.seenAt.IsZero() || now.Sub(state.seenAt) < c.config.SyncTimeout {
+		if state.friendReadyAt.IsZero() || now.Sub(state.friendReadyAt) < c.config.SyncTimeout {
 			return true, "team_snapshot_pending"
 		}
 		return false, ""
@@ -223,6 +226,10 @@ func (c *Coordinator) kinTaskPending(state *roleState, now time.Time) (bool, str
 		return true, "kin_" + kin.state.String()
 	case kinBuildParty, kinTravel, kinEnsureCash, kinCreate, kinWaitSync, kinCreateReconcile,
 		kinReturnBuildParty, kinReturnTravel, kinReturnRelease:
+		if len(kin.party) != 0 && !c.ritualPartyGenerationValid(kin.party, kin.partyGenerations) &&
+			kin.state >= kinWaitSync && kin.state <= kinCreateReconcile {
+			return true, "kin_create_generation_reconcile"
+		}
 		return true, "kin_" + kin.state.String()
 	default:
 		return false, ""
@@ -328,6 +335,10 @@ func (c *Coordinator) tongTaskPending(state *roleState, now time.Time) (bool, st
 		}
 		return false, ""
 	case tongBuildParty, tongTravel, tongEnsureCash, tongCreate, tongWaitSync, tongCreateReconcile:
+		if len(tong.party) != 0 && !c.ritualPartyGenerationValid(tong.party, tong.partyGenerations) &&
+			tong.state >= tongWaitSync && tong.state <= tongCreateReconcile {
+			return true, "tong_create_generation_reconcile"
+		}
 		return true, fmt.Sprintf("tong_%s", tong.state.String())
 	default:
 		return false, ""
@@ -420,7 +431,8 @@ func (c *Coordinator) friendshipTaskPending(targets []string, done map[string]bo
 		if !c.friendshipReady(peer, now) {
 			continue
 		}
-		if c.friendRetries[roleKey][friendshipKey(name)].attempts < friendshipMaxAttempts {
+		retry := c.friendRetries[roleKey][friendshipKey(name)]
+		if !retry.confirmed {
 			return true
 		}
 	}

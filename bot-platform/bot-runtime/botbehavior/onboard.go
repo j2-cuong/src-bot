@@ -60,29 +60,30 @@ var horseConfirmOptions = []string{"Chắc chắn sử dụng", "Được ta ch�
 type onboardState int
 
 const (
-	onboardIdle         onboardState = iota // chưa bắt đầu hoặc đã dừng hẳn
-	onboardWaitReady                        // chờ biết trạng thái nhân vật và tìm ra túi
-	onboardExtBags                          // gắn 3 túi mở rộng lên thanh gắn túi
-	onboardJoinOpen                         // chờ task nhập môn mở túi tân thủ
-	onboardJoinRoot                         // đã dùng túi, chờ menu gốc
-	onboardJoinPick                         // chờ menu 12 môn phái
-	onboardJoinConfirm                      // chờ hộp thoại bái sư
-	onboardJoinAck                          // chờ hộp thoại xác nhận đã nhập môn
-	onboardJoinVerify                       // chờ gói 124 báo nFaction đã đổi
-	onboardRouteVerify                      // đã gửi cộng điểm, chờ nRouteId đổi
-	onboardGearOpen                         // chờ task cấp đồ mở lại túi tân thủ
-	onboardGearRoot                         // đã dùng túi lần hai, chờ menu gốc
-	onboardGearSupport                      // chờ menu "Hỗ Trợ Tân Thủ"
-	onboardGearFaction                      // chờ menu chọn phái của bộ đồ
-	onboardGearRoute                        // chờ menu chọn hệ phái của bộ đồ
-	onboardGearWait                         // chờ trang bị vào túi
-	onboardHorseStart                       // chờ task ngựa bắt đầu đổi dây cương
-	onboardHorsePick                        // đã dùng dây cương, chờ menu 4 con ngựa
-	onboardHorseConfirm                     // chờ hộp thoại xác nhận đổi ngựa
-	onboardHorseWait                        // chờ ngựa vào túi
-	onboardEquip                            // đang lần lượt mặc
-	onboardDone                             // xong
-	onboardFailed                           // dừng vì lỗi, không tự thử lại
+	onboardIdle                 onboardState = iota // chưa bắt đầu hoặc đã dừng hẳn
+	onboardWaitReady                                // chờ biết trạng thái nhân vật và tìm ra túi
+	onboardExtBags                                  // gắn 3 túi mở rộng lên thanh gắn túi
+	onboardJoinOpen                                 // chờ task nhập môn mở túi tân thủ
+	onboardJoinRoot                                 // đã dùng túi, chờ menu gốc
+	onboardJoinPick                                 // chờ menu 12 môn phái
+	onboardJoinConfirm                              // chờ hộp thoại bái sư
+	onboardJoinAck                                  // chờ hộp thoại xác nhận đã nhập môn
+	onboardJoinVerify                               // chờ gói 124 báo nFaction đã đổi
+	onboardRouteVerify                              // đã gửi cộng điểm, chờ nRouteId đổi
+	onboardGearOpen                                 // chờ task cấp đồ mở lại túi tân thủ
+	onboardGearRoot                                 // đã dùng túi lần hai, chờ menu gốc
+	onboardGearSupport                              // chờ menu "Hỗ Trợ Tân Thủ"
+	onboardGearFaction                              // chờ menu chọn phái của bộ đồ
+	onboardGearRoute                                // chờ menu chọn hệ phái của bộ đồ
+	onboardGearWait                                 // chờ trang bị vào túi
+	onboardHorseStart                               // chờ task ngựa bắt đầu đổi dây cương
+	onboardHorsePick                                // đã dùng dây cương, chờ menu 4 con ngựa
+	onboardHorseConfirm                             // chờ hộp thoại xác nhận đổi ngựa
+	onboardHorseWait                                // chờ ngựa vào túi
+	onboardEquip                                    // đang lần lượt mặc
+	onboardProfileRepairPending                     // nhường item lane cho equip/craft/forge hoàn thiện 10 món +8
+	onboardDone                                     // xong
+	onboardFailed                                   // dừng vì lỗi, không tự thử lại
 )
 
 // name trả về tên bước để in ra log.
@@ -128,6 +129,8 @@ func (s onboardState) name() string {
 		return "horse_wait"
 	case onboardEquip:
 		return "equip"
+	case onboardProfileRepairPending:
+		return "profile_repair_pending"
 	case onboardDone:
 		return "done"
 	case onboardFailed:
@@ -138,7 +141,7 @@ func (s onboardState) name() string {
 
 // active cho biết bước này còn đang chạy dở, tức là bot phải đứng yên.
 func (s onboardState) active() bool {
-	return s != onboardIdle && s != onboardDone && s != onboardFailed
+	return s != onboardIdle && s != onboardProfileRepairPending && s != onboardDone && s != onboardFailed
 }
 
 func (s onboardState) waitsForDialog() bool {
@@ -186,6 +189,7 @@ const (
 	pendingUICloseFail
 	pendingUICloseSkipHorse
 	pendingUICloseRetryBag
+	pendingUICloseProfileRepair
 )
 
 func (a pendingUICloseAction) name() string {
@@ -200,6 +204,8 @@ func (a pendingUICloseAction) name() string {
 		return "skip_horse"
 	case pendingUICloseRetryBag:
 		return "retry_bag"
+	case pendingUICloseProfileRepair:
+		return "profile_repair"
 	default:
 		return "none"
 	}
@@ -268,6 +274,11 @@ type Onboarder struct {
 	// phép chạy tiếp trên nhân vật ĐÃ CÓ PHÁI — trường hợp chuỗi khởi tạo bị đứt
 	// giữa chừng ở ngay lần chạy trước.
 	roleCreated bool
+	// profileRecovery marks a reconnect where faction/route are complete but one
+	// or more combat slots are empty. The one-time gift is attempted when it is
+	// still available; every already-claimed/missing-gift branch then delegates
+	// safely to the continuous equip/craft/forge controllers.
+	profileRecovery bool
 
 	state      onboardState
 	stateSince time.Time
@@ -281,8 +292,9 @@ type Onboarder struct {
 	pendingUI pendingUIOperation
 	// bagRetries đếm số lần mở lại túi khi hộp thoại không tới. Mở túi là thao
 	// tác vô hại (chỉ sinh hộp thoại) nên thử lại được, khác với bấm chọn.
-	bagRetries     int
-	retryBagTarget onboardState
+	bagRetries          int
+	retryBagTarget      onboardState
+	profileRecoveryNext onboardState
 
 	// equipQueue là danh sách món còn phải mặc, dựng một lần khi vào bước mặc.
 	equipQueue []gsitem.Item
@@ -385,6 +397,27 @@ func (o *Onboarder) Active() bool {
 	return o != nil && o.state.active()
 }
 
+// InFlight reports only requests that have already left the client and still
+// need an authoritative reply. An active onboarding phase may otherwise be a
+// local delay, a throttled send, or a dialog/snapshot wait.
+func (o *Onboarder) InFlight() bool {
+	if o == nil {
+		return false
+	}
+	if o.equipWait || o.switchWait {
+		return true
+	}
+	switch o.state {
+	case onboardJoinRoot, onboardJoinPick, onboardJoinConfirm, onboardJoinAck,
+		onboardJoinVerify, onboardRouteVerify, onboardGearRoot, onboardGearSupport,
+		onboardGearFaction, onboardGearRoute, onboardGearWait, onboardHorsePick,
+		onboardHorseConfirm, onboardHorseWait:
+		return !o.pendingUI.active()
+	default:
+		return false
+	}
+}
+
 // Phase trả về tên bước hiện tại để ghi vào log định kỳ.
 func (o *Onboarder) Phase() string {
 	if o == nil {
@@ -444,6 +477,12 @@ func (o *Onboarder) Tick(now time.Time) bool {
 		o.openBag(now, target)
 		return o.state.active()
 	}
+	if o.profileRecoveryNext != onboardIdle {
+		next := o.profileRecoveryNext
+		o.profileRecoveryNext = onboardIdle
+		o.advance(now, next)
+		return o.state.active()
+	}
 
 	character := o.character.State()
 	switch o.state {
@@ -492,13 +531,33 @@ func (o *Onboarder) tickWaitReady(character gschar.State, now time.Time) {
 	// tại qua lần đăng nhập sau. Phải tiếp tục chốt hệ dù roleCreated của phiên
 	// mới là false; nếu không bot sẽ mắc kẹt vĩnh viễn ở đúng trạng thái này.
 	//
-	// Chỉ tự phục hồi khi phái hiện tại khớp cấu hình và hệ vẫn bằng 0. Nhân vật
-	// đã chốt hệ không mở lại chuỗi nhận/mặc đồ.
+	// Tự phục hồi khi phái hiện tại khớp cấu hình và hệ vẫn bằng 0. Nếu cả phái
+	// lẫn hệ đã chốt nhưng một trong 10 ô chiến đấu còn trống, thử lại nhánh nhận
+	// và mặc đồ. Nhánh này an toàn khi quà đã nhận: hộp thoại sẽ bàn giao sang
+	// auto-equip/craft/forge thay vì biến thành lỗi onboarding vĩnh viễn.
 	if character.Faction != 0 && !o.roleCreated {
 		if character.Faction == o.faction.ID && character.Route == 0 {
 			o.log.Event("ONBOARD_RECOVERING",
 				"reason", "route_missing_after_join",
 				"faction", character.Faction)
+		} else if character.Faction == o.faction.ID && character.Route == o.route.ID {
+			_, missing, unknown, under := o.combatProfileStatus()
+			if len(missing) == 0 {
+				o.log.Event("ONBOARD_PROFILE_REPAIR_PENDING",
+					"reason", "combat_equipment_validation_pending_after_join",
+					"unknown_slots", equipmentSlotNames(unknown),
+					"below_minimum_slots", equipmentSlotNames(under),
+					"minimum_enhance", minimumCombatEnhanceTarget,
+					"outbound", false)
+				o.advance(now, onboardProfileRepairPending)
+				return
+			}
+			o.profileRecovery = true
+			o.log.Event("ONBOARD_RECOVERING",
+				"reason", "combat_equipment_missing_after_join",
+				"faction", character.Faction,
+				"route", character.Route,
+				"missing_slots", equipmentSlotNames(missing))
 		} else {
 			o.log.Event("ONBOARD_SKIPPED",
 				"reason", "already_joined",
@@ -508,10 +567,10 @@ func (o *Onboarder) tickWaitReady(character gschar.State, now time.Time) {
 			return
 		}
 	}
-	// Join2 gọi me.LeaveTeam() (menpainpc.lua:339). Nhập môn khi đang trong đội
-	// sẽ đá bot ra, nên chờ tới lúc chưa vào đội — với nhân vật vừa tạo thì
-	// điều kiện này gần như luôn đúng ngay.
-	if o.team != nil && o.team.InTeam() {
+	// Join2 gọi me.LeaveTeam() (menpainpc.lua:339), nên nhân vật chưa có phái phải
+	// chờ rời đội. Recovery đã có đúng phái/hệ chỉ nhận/mặc lại đồ; không để một
+	// đội train cũ giữ profile repair đứng vô ích tới hết timeout.
+	if o.team != nil && o.team.InTeam() && character.Faction == 0 {
 		o.failAfter(now, o.config.OnboardReadyTimeout, "in_team")
 		return
 	}
@@ -735,6 +794,10 @@ func (o *Onboarder) routeSkillPoints(character gschar.State) (int32, bool, strin
 func (o *Onboarder) tickGearWait(now time.Time) {
 	queue := o.pendingEquipment()
 	if len(queue) == 0 {
+		if o.profileRecovery && o.stateExpired(now) {
+			o.delegateProfileRecovery(now, "no_equipment_received")
+			return
+		}
 		o.failAfter(now, o.config.OnboardStepTimeout, "no_equipment_received")
 		return
 	}
@@ -1020,6 +1083,12 @@ func (o *Onboarder) tickEquip(now time.Time) {
 			"index", o.equipIndex, "remaining", remaining)
 		o.equipFailed += remaining
 		o.clearEquipWait()
+		if o.profileRecovery {
+			o.log.Event("ONBOARD_PROFILE_REPAIR_DELEGATED",
+				"reason", "equip_workflow_timeout",
+				"remaining", remaining,
+				"missing_slots", equipmentSlotNames(o.missingCombatEquipmentSlots()))
+		}
 		o.equipIndex = len(o.equipQueue)
 	}
 	if o.equipWait {
@@ -1029,13 +1098,17 @@ func (o *Onboarder) tickEquip(now time.Time) {
 		o.log.Error("ONBOARD_EQUIP_TIMEOUT", "index", o.equipIndex)
 		o.equipFailed++
 		o.clearEquipWait()
+		if o.profileRecovery {
+			// Continuous auto-equip owns retries and backoff after recovery. Rebuilding
+			// the same queue here would resend the same silent request forever.
+			o.equipIndex++
+			o.lastAction = now
+			return
+		}
 		o.equipIndex++
 	}
 	if o.equipIndex >= len(o.equipQueue) {
-		o.log.Event("ONBOARD_DONE",
-			"faction", o.faction.Name, "route", o.route.Name,
-			"equipped", o.equipOK, "failed", o.equipFailed)
-		o.advance(now, onboardDone)
+		o.finishOrDeferProfile(now, "onboarding_equip_complete")
 		return
 	}
 	if now.Sub(o.lastAction) < o.config.OnboardEquipDelay {
@@ -1046,7 +1119,14 @@ func (o *Onboarder) tickEquip(now time.Time) {
 	// Túi đã đổi từ lúc dựng hàng đợi: món có thể đã được mặc hoặc đã dịch ô.
 	current, ok := o.inventory.FindID(item.ID)
 	if !ok || !gsitem.IsBagRoom(current.Room) {
-		o.equipIndex++
+		if o.profileRecovery {
+			// A successful switch or another item workflow may have changed both
+			// source and destination slots. Rebuild only after observable inventory
+			// movement; send failures/timeouts below stay bounded.
+			o.startEquip(now)
+		} else {
+			o.equipIndex++
+		}
 		return
 	}
 	slot, ok := gsitem.EquipSlot(current.Template.Detail)
@@ -1058,6 +1138,14 @@ func (o *Onboarder) tickEquip(now time.Time) {
 	if err := o.send.Send(packet); err != nil {
 		if SendThrottled(err) {
 			o.pauseThrottleClock(now)
+			return
+		}
+		if o.profileRecovery {
+			o.log.Error("ONBOARD_RECOVERY_EQUIP_SEND_FAILED",
+				"item_id", current.ID, "slot", gsitem.SlotName(slot), "error", err.Error())
+			o.equipFailed++
+			o.equipIndex++
+			o.lastAction = now
 			return
 		}
 		o.fail(now, "equip_send_failed", "error", err.Error())
@@ -1114,7 +1202,11 @@ func (o *Onboarder) onSwitchResult(payload []byte, now time.Time) {
 			"hint", "thường là thiếu cấp hoặc sai giới tính (TestInvalid)")
 	}
 	o.clearEquipWait()
-	o.equipIndex++
+	if o.profileRecovery && result.Success {
+		o.startEquip(now)
+	} else {
+		o.equipIndex++
+	}
 	o.lastAction = now
 }
 
@@ -1135,6 +1227,9 @@ func (o *Onboarder) onSwitchEnd(now time.Time) {
 		o.log.Error("ONBOARD_EQUIP_NO_RESULT", "index", o.equipIndex)
 		o.equipFailed++
 		o.clearEquipWait()
+		// ProtocolSwitchEnd without a matching result is terminal for this
+		// onboarding attempt. Advance once; the continuous Equipper retries the
+		// same candidate later with its normal per-item backoff.
 		o.equipIndex++
 		o.lastAction = now
 	}
@@ -1207,11 +1302,23 @@ func (o *Onboarder) HandleDialog(script gsitem.UIScript, now time.Time) bool {
 	case onboardGearRoot:
 		return o.chooseRootMenu(script, now, optionSupportMenu, onboardGearSupport, "gear")
 	case onboardGearSupport:
-		return o.choose(script, now, optionSupportGear, onboardGearFaction, "gear_support")
+		if o.choose(script, now, optionSupportGear, onboardGearFaction, "gear_support") {
+			return true
+		}
+		if o.profileRecovery {
+			o.closeDialog(now, pendingUICloseProfileRepair, "gear_support_option_missing")
+			return true
+		}
+		return false
 	case onboardGearFaction:
 		// Menu chọn phái có 12 dòng. Ít hơn nghĩa là script đã chặn: túi không đủ
 		// 20 ô trống, hoặc nhân vật đã nhận trang bị rồi (task 3022).
 		if len(script.Options) < int(gsfaction.Count) {
+			if o.profileRecovery {
+				o.closeDialog(now, pendingUICloseProfileRepair, "gear_menu_rejected",
+					"options", len(script.Options), "text", dialogText(script))
+				return true
+			}
 			o.fail(now, "gear_menu_rejected",
 				"options", len(script.Options),
 				"text", dialogText(script))
@@ -1221,6 +1328,9 @@ func (o *Onboarder) HandleDialog(script gsitem.UIScript, now time.Time) bool {
 	case onboardGearRoute:
 		if o.choose(script, now, o.route.MenuName, onboardGearWait, "gear_route") {
 			return true
+		}
+		if o.profileRecovery {
+			o.closeDialog(now, pendingUICloseProfileRepair, "gear_route_option_missing")
 		}
 		return true
 	case onboardHorsePick:
@@ -1246,6 +1356,11 @@ func (o *Onboarder) chooseRootMenu(script gsitem.UIScript, now time.Time,
 	// có phái từ trước — để bước xác nhận đọc gói 124 quyết định.
 	if o.state == onboardJoinRoot {
 		o.closeDialog(now, pendingUICloseJoinOptionAbsent, "")
+		return true
+	}
+	if o.profileRecovery && o.state == onboardGearRoot {
+		o.closeDialog(now, pendingUICloseProfileRepair, "root_option_missing",
+			"want", want, "options", strings.Join(script.Options, " | "))
 		return true
 	}
 	o.closeDialog(now, pendingUICloseFail, "root_option_missing",
@@ -1447,6 +1562,8 @@ func (o *Onboarder) completeDialogClose(now time.Time, op pendingUIOperation) {
 			"state", op.sourceState.name(), "attempt", o.bagRetries)
 		o.retryBagTarget = op.sourceState
 		o.resetStateClock(now)
+	case pendingUICloseProfileRepair:
+		o.delegateProfileRecovery(now, op.reason, op.keyValues...)
 	default:
 		o.fail(now, "dialog_close_action_missing")
 	}
@@ -1456,6 +1573,10 @@ func (o *Onboarder) completeDialogClose(now time.Time, op pendingUIOperation) {
 func (o *Onboarder) openBag(now time.Time, next onboardState) {
 	bag, ok := o.inventory.Find(NewbieBag)
 	if !ok {
+		if o.profileRecovery && o.state == onboardGearOpen {
+			o.delegateProfileRecovery(now, "newbie_bag_not_found")
+			return
+		}
 		o.failAfter(now, o.config.OnboardReadyTimeout, "newbie_bag_not_found")
 		return
 	}
@@ -1540,12 +1661,23 @@ func (o *Onboarder) pendingEquipment() []gsitem.Item {
 	who := characterFor(o.character.State())
 
 	best := make(map[uint8]candidate)
+	worn := make(map[uint8]bool, len(primaryEquipmentSlots))
 	for _, item := range o.inventory.Snapshot() {
-		if !gsitem.IsEquipGenre(item.Template.Genre) || !gsitem.IsBagRoom(item.Room) {
+		if !gsitem.IsEquipGenre(item.Template.Genre) {
+			continue
+		}
+		if item.Room == gsitem.RoomEquip && isPrimaryEquipmentSlot(item.X) {
+			worn[item.X] = true
+			continue
+		}
+		if !gsitem.IsBagRoom(item.Room) {
 			continue
 		}
 		slot, ok := gsitem.EquipSlot(item.Template.Detail)
 		if !ok {
+			continue
+		}
+		if o.profileRecovery && isPrimaryEquipmentSlot(slot) && worn[slot] {
 			continue
 		}
 		entry := scoreCandidate(item, who)
@@ -1559,12 +1691,126 @@ func (o *Onboarder) pendingEquipment() []gsitem.Item {
 	}
 
 	queue := make([]gsitem.Item, 0, len(best))
+	if o.profileRecovery {
+		// Recovery exists to fill the mandatory combat set. Optional horse/mask/
+		// book work belongs to the continuous equip controller and must not delay
+		// the ten-slot profile handoff.
+		for _, slot := range primaryEquipmentSlots {
+			if worn[slot] {
+				continue
+			}
+			if entry, ok := best[slot]; ok {
+				queue = append(queue, entry.item)
+			}
+		}
+		return queue
+	}
 	for _, slot := range slotOrder {
 		if entry, ok := best[slot]; ok {
 			queue = append(queue, entry.item)
 		}
 	}
 	return queue
+}
+
+func (o *Onboarder) combatProfileStatus() (ready bool, missing, unknown, under []uint8) {
+	if o == nil || o.inventory == nil {
+		return false, append([]uint8(nil), primaryEquipmentSlots...), nil, nil
+	}
+	if o.character == nil {
+		return false, append([]uint8(nil), primaryEquipmentSlots...), nil, nil
+	}
+	character := o.character.State()
+	if !character.HasCurPlayer || character.Faction == 0 || character.Route == 0 {
+		return false, nil, nil, nil
+	}
+	worn := make(map[uint8]gsitem.Item, len(primaryEquipmentSlots))
+	for _, item := range o.inventory.Snapshot() {
+		if item.Room == gsitem.RoomEquip && gsitem.IsEquipGenre(item.Template.Genre) &&
+			isPrimaryEquipmentSlot(item.X) {
+			worn[item.X] = item
+		}
+	}
+	for _, slot := range primaryEquipmentSlots {
+		item, exists := worn[slot]
+		switch {
+		case !exists:
+			missing = append(missing, slot)
+		case !item.HasSyncFields(gsitem.SyncEquipmentFields):
+			unknown = append(unknown, slot)
+		case item.Enhance < minimumCombatEnhanceTarget:
+			under = append(under, slot)
+		}
+	}
+	return len(missing) == 0 && len(unknown) == 0 && len(under) == 0, missing, unknown, under
+}
+
+func (o *Onboarder) ReconcileProfileSnapshot(snapshot ServerSnapshot, now time.Time) {
+	if o == nil || o.state != onboardProfileRepairPending {
+		return
+	}
+	if !snapshot.Character.LoginCompleted || !snapshot.Character.IdentityKnown ||
+		snapshot.Character.Faction == 0 || snapshot.Character.Route == 0 ||
+		!snapshot.Equipment.Meta.Known || !snapshot.Equipment.FieldsKnown {
+		return
+	}
+	worn := make(map[uint8]gsitem.Item, len(snapshot.Equipment.Worn))
+	for _, entry := range snapshot.Equipment.Worn {
+		if entry.Item.Room == gsitem.RoomEquip && entry.Item.HasSyncFields(gsitem.SyncEquipmentFields) {
+			worn[entry.Slot] = entry.Item
+		}
+	}
+	for _, slot := range primaryEquipmentSlots {
+		item, exists := worn[slot]
+		if !exists || item.Enhance < minimumCombatEnhanceTarget {
+			return
+		}
+	}
+	o.log.Event("ONBOARD_PROFILE_REPAIR_CONFIRMED",
+		"minimum_enhance", minimumCombatEnhanceTarget,
+		"snapshot_revision", snapshot.Equipment.Meta.Revision,
+		"outbound", false)
+	o.advance(now, onboardDone)
+}
+
+func (o *Onboarder) missingCombatEquipmentSlots() []uint8 {
+	_, missing, _, _ := o.combatProfileStatus()
+	return missing
+}
+
+func equipmentSlotNames(slots []uint8) string {
+	if len(slots) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(slots))
+	for _, slot := range slots {
+		names = append(names, gsitem.SlotName(slot))
+	}
+	return strings.Join(names, ",")
+}
+
+func (o *Onboarder) finishOrDeferProfile(now time.Time, reason string) {
+	_, missing, unknown, under := o.combatProfileStatus()
+	o.log.Event("ONBOARD_PROFILE_REPAIR_PENDING",
+		"reason", reason,
+		"missing_slots", equipmentSlotNames(missing),
+		"unknown_slots", equipmentSlotNames(unknown),
+		"below_minimum_slots", equipmentSlotNames(under),
+		"minimum_enhance", minimumCombatEnhanceTarget,
+		"outbound", false)
+	o.advance(now, onboardProfileRepairPending)
+}
+
+func (o *Onboarder) delegateProfileRecovery(now time.Time, reason string, keyValues ...any) {
+	fields := append([]any{"reason", reason}, keyValues...)
+	o.log.Event("ONBOARD_PROFILE_REPAIR_DELEGATED", fields...)
+	if o.pendingUI.active() {
+		o.profileRecoveryNext = onboardProfileRepairPending
+		o.pendingUI = pendingUIOperation{}
+		o.resetStateClock(now)
+		return
+	}
+	o.advance(now, onboardProfileRepairPending)
 }
 
 // advance chuyển sang bước kế tiếp và ghi lại mốc thời gian.
@@ -1664,6 +1910,10 @@ func (o *Onboarder) failAfter(now time.Time, limit time.Duration, reason string)
 // fail dừng hẳn quá trình. KHÔNG tự thử lại: mọi bước ở đây đều một chiều, và
 // thử lại một chuỗi hộp thoại đã lệch chỉ làm hỏng thêm.
 func (o *Onboarder) fail(now time.Time, reason string, keyValues ...any) {
+	if o.profileRecovery && o.state != onboardEquip {
+		o.delegateProfileRecovery(now, reason, keyValues...)
+		return
+	}
 	fields := append([]any{"reason", reason, "state", o.state.name(),
 		"faction", o.faction.Name, "route", o.route.Name}, keyValues...)
 	o.log.Error("ONBOARD_ABORTED", fields...)

@@ -1,7 +1,7 @@
 package botbehavior
 
-// Future activity IDs are catalog-only placeholders. They have no reconcile
-// callback, runner, packet builder, or active scheduler registration.
+// Activity IDs share the future catalog. Tống Kim is registered by its typed
+// controller; the remaining activity families stay catalog-only.
 const (
 	TaskIDFutureBossCreateTeam TaskID = "FUTURE_BOSS_CREATE_TEAM"
 	TaskIDFutureBossGather     TaskID = "FUTURE_BOSS_GATHER"

@@ -221,6 +221,7 @@ type TaskStatus string
 const (
 	TaskStatusReady           TaskStatus = "READY"
 	TaskStatusRunning         TaskStatus = "RUNNING"
+	TaskStatusWaitingSnapshot TaskStatus = "WAITING_SNAPSHOT"
 	TaskStatusWaitingData     TaskStatus = "WAITING_DATA"
 	TaskStatusWaitingReceipt  TaskStatus = "WAITING_RECEIPT"
 	TaskStatusWaitingExternal TaskStatus = "WAITING_EXTERNAL"
@@ -500,7 +501,8 @@ var CurrentTaskDefinitions = []TaskDefinition{
 		TeamPurposeNone, false, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Ensure mounted state"),
 
 	currentTask(TaskIDRallyBattlefield, TaskGroupNormal, TaskPriorityRallyBattlefield,
-		[]SnapshotKind{SnapshotCharacter, SnapshotTeam, SnapshotOrganization, SnapshotWorld},
+		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotTeam,
+			SnapshotOrganization, SnapshotWorld, SnapshotSkills},
 		nil, TeamPurposeNone, false, EventConflictAllow,
 		[]LeaseKind{LeaseAction, LeaseMovement}, "Rally to the PK battlefield and re-enter after death"),
 
@@ -524,7 +526,7 @@ var CurrentTaskDefinitions = []TaskDefinition{
 		[]SnapshotKind{SnapshotOrganization}, []TaskID{TaskIDClanCreate}, TeamPurposeNone, true,
 		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Appoint clan officers"),
 	currentTask(TaskIDClanFriendship, TaskGroupClan, TaskPriorityClanFriendship,
-		[]SnapshotKind{SnapshotOrganization, SnapshotFriends, SnapshotWorld}, []TaskID{TaskIDClanCreate}, TeamPurposeNone, true,
+		[]SnapshotKind{SnapshotOrganization, SnapshotWorld}, []TaskID{TaskIDClanCreate}, TeamPurposeNone, true,
 		EventConflictAllow, []LeaseKind{LeaseAction}, "Add configured clan friends"),
 
 	currentTask(TaskIDGuildCreateTeam, TaskGroupGuild, TaskPriorityGuildCreateTeam,
@@ -619,7 +621,7 @@ var CurrentTaskDefinitions = []TaskDefinition{
 		[]SnapshotKind{SnapshotWorld, SnapshotTeam, SnapshotInventory}, nil, TeamPurposeNormalGroup, false,
 		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog}, "Use a Qian Kun talisman"),
 	currentTask(TaskIDFriendship, TaskGroupNormal, TaskPriorityFriendship,
-		[]SnapshotKind{SnapshotWorld, SnapshotTeam, SnapshotOrganization, SnapshotFriends}, nil, TeamPurposeNone, false,
+		[]SnapshotKind{SnapshotWorld, SnapshotTeam, SnapshotOrganization}, nil, TeamPurposeNone, false,
 		EventConflictAllow, []LeaseKind{LeaseAction}, "Add a validated friend"),
 	currentTask(TaskIDTradeShell, TaskGroupNormal, TaskPriorityTradeShell,
 		[]SnapshotKind{SnapshotWorld, SnapshotTeam, SnapshotInventory}, nil,

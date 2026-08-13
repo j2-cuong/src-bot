@@ -1,0 +1,545 @@
+package botbehavior
+
+import (
+	"fmt"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/gsactivity"
+	"kiemthe/bot-platform/bot-runtime/gsscript"
+)
+
+const (
+	tongKimPollInterval    = 500 * time.Millisecond
+	tongKimInspectInterval = 2 * time.Second
+	tongKimSendTimeout     = 8 * time.Second
+	tongKimRetryInterval   = 2 * time.Second
+	tongKimBusyRetryBase   = 3 * time.Second
+	tongKimBusyRetryCap    = 30 * time.Second
+	tongKimWatchdog        = 2 * time.Minute
+)
+
+var tongKimTaskIDs = [...]TaskID{
+	TaskIDFutureTKCreateTeam,
+	TaskIDFutureTKRegister,
+	TaskIDFutureTKMove,
+	TaskIDFutureTKCombat,
+	TaskIDFutureTKReward,
+}
+
+type TongKimController struct {
+	bot  *Bot
+	send Sender
+
+	window      gsactivity.Window
+	callback    gsscript.TongKimCallback
+	hasReply    bool
+	waiting     string
+	waitingTask TaskID
+	deadline    time.Time
+	nextPoll    time.Time
+	retryAt     time.Time
+	retries     int
+}
+
+func NewTongKimController(bot *Bot, send Sender) *TongKimController {
+	return &TongKimController{bot: bot, send: send}
+}
+
+func (controller *TongKimController) HandleScriptCallback(event gsscript.CallbackEvent,
+	now time.Time) bool {
+
+	if controller == nil {
+		return false
+	}
+	callback, matched, err := gsscript.ParseTongKimCallback(event)
+	if !matched {
+		return false
+	}
+	if err != nil {
+		controller.event("TONG_KIM_CALLBACK_REJECTED", "error", err)
+		return true
+	}
+	window, selected := controller.occurrenceWindow()
+	if !selected || callback.Occurrence != window.OccurrenceID ||
+		callback.ScheduleRevision != window.ScheduleRevision {
+		controller.event("TONG_KIM_CALLBACK_IGNORED", "reason", "occurrence_mismatch",
+			"callback_occurrence", callback.Occurrence,
+			"callback_schedule_revision", callback.ScheduleRevision)
+		return true
+	}
+	if controller.hasReply && controller.callback.Occurrence == callback.Occurrence &&
+		controller.callback.ScheduleRevision == callback.ScheduleRevision {
+		if callback.Revision < controller.callback.Revision {
+			return true
+		}
+		if callback.Revision == controller.callback.Revision &&
+			(controller.waiting == "" || callback.Action != controller.waiting) {
+			return true
+		}
+	}
+	if controller.waiting != "" && callback.Action != controller.waiting {
+		controller.event("TONG_KIM_CALLBACK_IGNORED", "reason", "action_mismatch",
+			"waiting_action", controller.waiting, "callback_action", callback.Action)
+		return true
+	}
+	controller.window = window
+	controller.callback = callback
+	controller.hasReply = true
+	controller.waiting = ""
+	controller.waitingTask = ""
+	controller.deadline = time.Time{}
+	if callback.Status == "MOVED" {
+		controller.nextPoll = now.Add(tongKimBusyRetryBase)
+	} else {
+		controller.nextPoll = now.Add(tongKimInspectInterval)
+	}
+	controller.applyRetryPolicy(callback, now)
+	controller.event("TONG_KIM_CALLBACK", "action", callback.Action, "status", callback.Status,
+		"occurrence_id", callback.Occurrence, "run_id", callback.RunID,
+		"epoch", callback.Epoch, "revision", callback.Revision, "phase", callback.Phase,
+		"map_id", callback.MapID, "mission_state", callback.MissionState,
+		"equipment_ready", callback.EquipmentReady, "reason", callback.Reason)
+	if tongKimServerRejected(callback) {
+		controller.bot.rejectActivityOccurrence(window, now,
+			"server_"+callback.Status+":"+callback.Reason)
+		return true
+	}
+	if !controller.hasEquivalentEvidence(callback) {
+		controller.observeCallback(callback, now)
+	}
+	return true
+}
+
+func (controller *TongKimController) observeCallback(callback gsscript.TongKimCallback,
+	now time.Time) {
+
+	if controller == nil || controller.bot == nil || callback.RunID == "" || callback.Epoch == 0 {
+		return
+	}
+	binding := gsactivity.RunBinding{
+		Activity: gsactivity.ActivityTongKim, OccurrenceID: callback.Occurrence,
+		RunID: callback.RunID, Epoch: callback.Epoch,
+	}
+	var kind gsactivity.EvidenceKind
+	switch callback.Phase {
+	case "ADMISSION":
+		kind = gsactivity.EvidenceAdmissionStarted
+	case "ACTIVE":
+		kind = gsactivity.EvidenceRoleActive
+	case "CLOSING":
+		kind = gsactivity.EvidenceRoleClosing
+	case "RELEASED":
+		kind = gsactivity.EvidenceRoleReleased
+	case "SELECTED", "IDLE":
+		// SELECTED is the server's query result for this calendar occurrence.
+		// It does not prove that this role owns a native battlefield run.
+		return
+	default:
+		return
+	}
+	_, accepted := controller.bot.ObservePhase7Evidence(gsactivity.Evidence{
+		Kind: kind, Activity: gsactivity.ActivityTongKim,
+		OccurrenceID: callback.Occurrence, Binding: binding,
+		Revision: callback.Revision, ObservedAt: now,
+	}, now)
+	if !accepted {
+		controller.event("TONG_KIM_EVIDENCE_REJECTED", "kind", kind,
+			"run_id", callback.RunID, "revision", callback.Revision)
+	}
+}
+
+func (controller *TongKimController) register() error {
+	if controller == nil || controller.bot == nil || controller.bot.scheduler == nil ||
+		!controller.bot.config.Phase7Enabled || !controller.bot.config.Phase7TongKimEnabled {
+		return nil
+	}
+	for _, id := range tongKimTaskIDs {
+		definition, ok := FutureTaskDefinition(id)
+		if !ok {
+			return fmt.Errorf("Tong Kim task definition missing: %s", id)
+		}
+		definition.Dependencies = nil
+		definition.SafeZoneRequired = false
+		definition.WatchdogTimeout = tongKimWatchdog
+		definition.Priority = tongKimPriority(id)
+		if id == TaskIDFutureTKCreateTeam || id == TaskIDFutureTKRegister {
+			// Bootstrap query/register runs from the selected calendar occurrence;
+			// the exact activity binding only exists after the authoritative reply.
+			definition.RequiredActivityType = ActivityNone
+			definition.EventConflictPolicy = EventConflictAllow
+		}
+		if err := controller.bot.scheduler.Register(TaskRegistration{
+			Definition: definition,
+			Reconcile: func(context TaskContext) TaskEvaluation {
+				return controller.reconcile(id, context)
+			},
+			Step: func(context TaskStepContext) TaskStepResult {
+				return controller.step(id, context)
+			},
+			Recover: controller.recover,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (controller *TongKimController) reconcile(id TaskID, context TaskContext) TaskEvaluation {
+	if controller == nil || controller.bot == nil || controller.send == nil {
+		return taskParked("tong_kim_controller_unavailable")
+	}
+	window, selected := controller.occurrenceWindow()
+	owned := controller.bindingOwned()
+	if !selected {
+		return taskNotApplicable("tong_kim_occurrence_inactive")
+	}
+	if !owned {
+		serverNow, clockReason := controller.authoritativeServerNow(context.Now)
+		if clockReason != "" {
+			return taskWaitingData(clockReason)
+		}
+		if !tongKimWindowAdmissionOpen(window, serverNow) {
+			return taskNotApplicable("tong_kim_occurrence_inactive")
+		}
+		readiness := controller.bot.refreshActivityReadiness(window, serverNow, context.Now)
+		if readiness.Decision == activityReadinessPending {
+			return taskWaitingData(readiness.Reason)
+		}
+		if readiness.Decision != activityReadinessReady {
+			return taskNotApplicable("tong_kim_occurrence_skipped:" + readiness.Reason)
+		}
+	}
+	if controller.hasReply && (controller.callback.Occurrence != window.OccurrenceID ||
+		controller.callback.ScheduleRevision != window.ScheduleRevision) {
+		controller.reset(window)
+	}
+	if controller.waiting != "" {
+		if id != controller.waitingTask {
+			return taskParked("tong_kim_request_owned_by:" + string(controller.waitingTask))
+		}
+		if !controller.deadline.IsZero() && !context.Now.Before(controller.deadline) {
+			controller.waiting = ""
+			controller.waitingTask = ""
+			controller.deadline = time.Time{}
+			return controller.readyAction(window, "tong_kim_receipt_timeout_inspect", "INSPECT")
+		}
+		return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+			TriggerReason: "tong_kim_receipt_pending", BlockReason: controller.waiting,
+			NextEligibleAt: minTime(context.Now.Add(tongKimPollInterval), controller.deadline),
+			PeriodKey:      window.OccurrenceID, PendingOperation: "tong_kim:" + controller.waiting,
+			Receipt: controller.waiting}
+	}
+	if (id == TaskIDFutureTKCombat || id == TaskIDFutureTKReward) && owned &&
+		!window.EndAt.IsZero() && !context.Now.Before(window.EndAt) &&
+		controller.callback.Phase != "CLOSING" && controller.callback.Phase != "RELEASED" &&
+		(controller.nextPoll.IsZero() || !context.Now.Before(controller.nextPoll)) {
+		return controller.readyAction(window, "tong_kim_owned_run_inspect_after_schedule", "INSPECT")
+	}
+
+	switch id {
+	case TaskIDFutureTKCreateTeam:
+		if !controller.hasReply {
+			return controller.ready(window, "tong_kim_query_required")
+		}
+		if controller.terminalFailure() {
+			return taskNotApplicable("tong_kim_admission_rejected:" + controller.callback.Status)
+		}
+		return taskDone(window.OccurrenceID, "tong_kim_server_state_known")
+	case TaskIDFutureTKRegister:
+		if !controller.hasReply {
+			return taskParked("tong_kim_query_pending")
+		}
+		if controller.terminalFailure() {
+			return taskNotApplicable("tong_kim_admission_rejected:" + controller.callback.Status)
+		}
+		if controller.callback.Phase == "SELECTED" || controller.callback.Phase == "IDLE" {
+			if controller.callback.Status == "MOVED" {
+				if controller.nextPoll.IsZero() || !context.Now.Before(controller.nextPoll) {
+					return controller.readyAction(window, "tong_kim_move_inspect", "INSPECT")
+				}
+				return TaskEvaluation{Status: TaskStatusWaitingExternal,
+					TriggerReason: "tong_kim_map_transition_wait", BlockReason: "signup_map_pending",
+					NextEligibleAt: controller.nextPoll, PeriodKey: window.OccurrenceID}
+			}
+			if !controller.bot.phase7ReserveReady() {
+				return TaskEvaluation{Status: TaskStatusWaitingExternal,
+					TriggerReason: "tong_kim_pre_event_drain", BlockReason: "reserve_not_ready",
+					NextEligibleAt: context.Now.Add(tongKimPollInterval), PeriodKey: window.OccurrenceID}
+			}
+			if !controller.retryAt.IsZero() && context.Now.Before(controller.retryAt) {
+				return TaskEvaluation{Status: TaskStatusCooldown,
+					TriggerReason:  "tong_kim_registration_backoff",
+					NextEligibleAt: controller.retryAt, PeriodKey: window.OccurrenceID}
+			}
+			return controller.ready(window, "tong_kim_registration_required")
+		}
+		return taskDone(window.OccurrenceID, "tong_kim_registered")
+	case TaskIDFutureTKMove:
+		if !controller.bindingOwned() {
+			return taskParked("tong_kim_binding_pending")
+		}
+		if controller.callback.Phase == "ADMISSION" || controller.callback.Phase == "ACTIVE" {
+			return taskDone(window.OccurrenceID, "tong_kim_native_mission_owns_movement")
+		}
+		return taskParked("tong_kim_waiting_admission")
+	case TaskIDFutureTKCombat:
+		if controller.callback.Phase == "ACTIVE" {
+			if controller.nextPoll.IsZero() || !context.Now.Before(controller.nextPoll) {
+				return controller.readyAction(window, "tong_kim_active_inspect", "INSPECT")
+			}
+			return TaskEvaluation{Status: TaskStatusWaitingExternal,
+				TriggerReason: "tong_kim_combat_active", BlockReason: "phase6_combat_owns_actions",
+				NextEligibleAt: context.Now.Add(tongKimPollInterval), PeriodKey: window.OccurrenceID}
+		}
+		if controller.callback.Phase == "CLOSING" || controller.callback.Phase == "RELEASED" {
+			return taskDone(window.OccurrenceID, "tong_kim_combat_closed")
+		}
+		return taskParked("tong_kim_combat_not_active")
+	case TaskIDFutureTKReward:
+		if controller.callback.Phase == "CLOSING" {
+			return controller.readyAction(window, "tong_kim_leave_required", "LEAVE")
+		}
+		if controller.callback.Phase == "RELEASED" {
+			return taskDone(window.OccurrenceID, "tong_kim_released")
+		}
+		return taskParked("tong_kim_reward_not_ready")
+	default:
+		return taskNotApplicable("tong_kim_unknown_task")
+	}
+}
+
+func (controller *TongKimController) step(id TaskID, context TaskStepContext) TaskStepResult {
+	window, selected := controller.occurrenceWindow()
+	if !selected || !controller.bot.activityOccurrenceAccepted(window) {
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "tong_kim_occurrence_not_accepted"}
+	}
+	serverNow, clockReason := controller.authoritativeServerNow(context.Now)
+	if !controller.bindingOwned() && clockReason != "" {
+		return TaskStepResult{Status: TaskStatusWaitingData,
+			TriggerReason: "tong_kim_server_clock_unavailable", BlockReason: clockReason,
+			NextEligibleAt: context.Now.Add(tongKimPollInterval)}
+	}
+	if !controller.bindingOwned() && !tongKimWindowAdmissionOpen(window, serverNow) {
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "tong_kim_occurrence_inactive"}
+	}
+	action := context.State.Result
+	forcedAction := action == "INSPECT" || action == "LEAVE"
+	var packet []byte
+	var err error
+	if forcedAction {
+		if action == "LEAVE" {
+			packet, err = gsscript.BuildTongKimLeave(window.OccurrenceID,
+				window.ScheduleRevision, controller.bot.config.TongKimCamp)
+		} else {
+			packet, err = gsscript.BuildTongKimInspect(window.OccurrenceID,
+				window.ScheduleRevision, controller.bot.config.TongKimCamp)
+		}
+	} else {
+		switch id {
+		case TaskIDFutureTKCreateTeam:
+			action = "QUERY"
+			packet, err = gsscript.BuildTongKimQuery(window.OccurrenceID,
+				window.ScheduleRevision, controller.bot.config.TongKimCamp)
+		case TaskIDFutureTKRegister:
+			action = "REGISTER"
+			packet, err = gsscript.BuildTongKimRegister(window.OccurrenceID,
+				window.ScheduleRevision, controller.bot.config.TongKimCamp)
+		default:
+			action = "INSPECT"
+			packet, err = gsscript.BuildTongKimInspect(window.OccurrenceID,
+				window.ScheduleRevision, controller.bot.config.TongKimCamp)
+		}
+	}
+	if err != nil {
+		return TaskStepResult{Status: TaskStatusFailedSafe,
+			TriggerReason: "tong_kim_packet_invalid", BlockReason: err.Error()}
+	}
+	if err := controller.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason: "tong_kim_send_throttled", BlockReason: "packet_circuit_breaker",
+				NextEligibleAt: context.Now.Add(tongKimRetryInterval)}
+		}
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "tong_kim_send_failed", BlockReason: err.Error(),
+			NextEligibleAt: context.Now.Add(tongKimRetryInterval)}
+	}
+	controller.window = window
+	controller.waiting = action
+	controller.waitingTask = id
+	controller.deadline = context.Now.Add(tongKimSendTimeout)
+	controller.event("TONG_KIM_REQUEST_SENT", "action", action,
+		"occurrence_id", window.OccurrenceID, "schedule_revision", window.ScheduleRevision,
+		"camp", controller.bot.config.TongKimCamp, "outbound", true)
+	return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		TriggerReason: "tong_kim_request_sent", NextEligibleAt: context.Now.Add(tongKimPollInterval),
+		PeriodKey: window.OccurrenceID, PendingOperation: "tong_kim:" + action,
+		Receipt: action}
+}
+
+func (controller *TongKimController) recover(TaskRecoveryContext) TaskRecoveryResult {
+	if controller != nil {
+		controller.waiting = ""
+		controller.waitingTask = ""
+		controller.deadline = time.Time{}
+	}
+	return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "tong_kim_inspect_retry"}
+}
+
+func (controller *TongKimController) ready(window gsactivity.Window, reason string) TaskEvaluation {
+	return TaskEvaluation{Status: TaskStatusReady, TriggerReason: reason,
+		PeriodKey: window.OccurrenceID}
+}
+
+func (controller *TongKimController) readyAction(window gsactivity.Window, reason, action string) TaskEvaluation {
+	return TaskEvaluation{Status: TaskStatusReady, TriggerReason: reason,
+		PeriodKey: window.OccurrenceID, Result: action}
+}
+
+func (controller *TongKimController) occurrenceWindow() (gsactivity.Window, bool) {
+	if controller == nil || controller.bot == nil {
+		return gsactivity.Window{}, false
+	}
+	if window, selected := controller.bot.selectedActivityWindow(gsactivity.ActivityTongKim); selected {
+		return window, true
+	}
+	// ROLE_RELEASED deliberately returns the Director to IDLE. Retain the exact
+	// controller window long enough for the reward task to close this occurrence
+	// as DONE_FOR_PERIOD instead of losing it as occurrence_inactive.
+	if controller.hasReply && controller.callback.Phase == "RELEASED" &&
+		controller.window.Activity == gsactivity.ActivityTongKim &&
+		controller.window.OccurrenceID == controller.callback.Occurrence &&
+		controller.window.ScheduleRevision == controller.callback.ScheduleRevision {
+		return controller.window, true
+	}
+	return gsactivity.Window{}, false
+}
+
+func tongKimWindowAdmissionOpen(window gsactivity.Window, now time.Time) bool {
+	if window.OccurrenceID == "" || window.ScheduleRevision == 0 || now.IsZero() ||
+		window.ReserveAt.IsZero() || window.EndAt.IsZero() {
+		return false
+	}
+	return !now.Before(window.ReserveAt) && now.Before(window.EndAt)
+}
+
+func (controller *TongKimController) authoritativeServerNow(localNow time.Time) (time.Time, string) {
+	if controller == nil || controller.bot == nil {
+		return time.Time{}, "tong_kim_runtime_unavailable"
+	}
+	serverNow, reason := controller.bot.authoritativeActivityServerNow(localNow)
+	if reason != "" {
+		return time.Time{}, "tong_kim_" + reason
+	}
+	return serverNow, ""
+}
+
+func (controller *TongKimController) hasEquivalentEvidence(callback gsscript.TongKimCallback) bool {
+	if controller == nil || controller.bot == nil || controller.bot.activityDirector == nil ||
+		callback.RunID == "" || callback.Epoch == 0 || callback.Phase == "IDLE" ||
+		callback.Phase == "SELECTED" {
+		return false
+	}
+	state := controller.bot.activityDirector.Snapshot()
+	if !state.HasBinding || state.Binding.Activity != gsactivity.ActivityTongKim ||
+		state.Binding.OccurrenceID != callback.Occurrence || state.Binding.RunID != callback.RunID ||
+		state.Binding.Epoch != callback.Epoch {
+		return false
+	}
+	return state.LastRoleRevision >= callback.Revision
+}
+
+func (controller *TongKimController) applyRetryPolicy(callback gsscript.TongKimCallback, now time.Time) {
+	if controller == nil {
+		return
+	}
+	switch callback.Status {
+	case "BUSY":
+		controller.retries++
+		delay := tongKimBusyRetryBase
+		for attempt := 1; attempt < controller.retries && delay < tongKimBusyRetryCap; attempt++ {
+			delay *= 2
+			if delay > tongKimBusyRetryCap {
+				delay = tongKimBusyRetryCap
+			}
+		}
+		controller.retryAt = now.Add(delay)
+	default:
+		controller.retryAt = time.Time{}
+		controller.retries = 0
+	}
+}
+
+func tongKimPriority(id TaskID) int {
+	// Scheduled PK must beat emergency guild assistance after atomic item/dialog
+	// work drains; snapshot tasks remain read-only and do not contend for leases.
+	switch id {
+	case TaskIDFutureTKCreateTeam:
+		return TaskPrioritySelfDefense + 50
+	case TaskIDFutureTKRegister:
+		return TaskPrioritySelfDefense + 40
+	case TaskIDFutureTKMove:
+		return TaskPrioritySelfDefense + 30
+	case TaskIDFutureTKCombat:
+		return TaskPrioritySelfDefense + 20
+	case TaskIDFutureTKReward:
+		return TaskPrioritySelfDefense + 10
+	default:
+		return TaskPrioritySelfDefense + 1
+	}
+}
+
+func (controller *TongKimController) terminalFailure() bool {
+	if controller == nil || !controller.hasReply {
+		return false
+	}
+	switch controller.callback.Status {
+	case "NOT_READY", "WINDOW_CLOSED", "CAMP_MISMATCH", "REJECTED":
+		return true
+	default:
+		return false
+	}
+}
+
+func tongKimServerRejected(callback gsscript.TongKimCallback) bool {
+	switch callback.Status {
+	case "NOT_READY", "WINDOW_CLOSED", "CAMP_MISMATCH", "REJECTED":
+		return true
+	default:
+		return false
+	}
+}
+
+func (controller *TongKimController) Active() bool {
+	return controller != nil && (controller.waiting != "" || controller.bindingOwned())
+}
+
+func (controller *TongKimController) roleBound() bool {
+	return controller != nil && controller.hasReply && controller.callback.RunID != "" &&
+		controller.callback.Epoch != 0 && controller.callback.Phase != "SELECTED" &&
+		controller.callback.Phase != "IDLE"
+}
+
+func (controller *TongKimController) bindingOwned() bool {
+	return controller.roleBound() && controller.callback.Phase != "RELEASED"
+}
+
+func (controller *TongKimController) reset(window gsactivity.Window) {
+	controller.window = window
+	controller.callback = gsscript.TongKimCallback{}
+	controller.hasReply = false
+	controller.waiting = ""
+	controller.waitingTask = ""
+	controller.deadline = time.Time{}
+	controller.nextPoll = time.Time{}
+	controller.retryAt = time.Time{}
+	controller.retries = 0
+}
+
+func (controller *TongKimController) event(name string, fields ...any) {
+	if controller != nil && controller.bot != nil && controller.bot.log != nil {
+		controller.bot.log.Event(name, fields...)
+	}
+}

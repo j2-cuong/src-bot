@@ -1,0 +1,622 @@
+package botbehavior
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/gsactivity"
+	"kiemthe/bot-platform/bot-runtime/gsfightplan"
+	"kiemthe/bot-platform/bot-runtime/gsitem"
+)
+
+const (
+	activityMinimumEnhance                     uint8 = 8
+	activityReadinessBoundaryObservationMaxAge       = 5 * time.Second
+	activityReadinessLedgerRetention                 = 2 * time.Hour
+)
+
+var activityCombatSlots = [...]uint8{
+	gsitem.SlotHead,
+	gsitem.SlotBody,
+	gsitem.SlotBelt,
+	gsitem.SlotWeapon,
+	gsitem.SlotFoot,
+	gsitem.SlotCuff,
+	gsitem.SlotAmulet,
+	gsitem.SlotRing,
+	gsitem.SlotNecklace,
+	gsitem.SlotPendant,
+}
+
+type activityReadinessDecision string
+
+const (
+	activityReadinessReady   activityReadinessDecision = "READY"
+	activityReadinessSkipped activityReadinessDecision = "SKIPPED_NOT_READY"
+	activityReadinessPending activityReadinessDecision = "WAITING_AUTHORITATIVE_SNAPSHOT"
+)
+
+type activityReadinessLatch struct {
+	OccurrenceID      string
+	ScheduleRevision  uint64
+	Decision          activityReadinessDecision
+	Reason            string
+	EvaluatedAt       time.Time
+	ServerEvaluatedAt time.Time
+	ObservedDecision  activityReadinessDecision
+	Source            string
+	RetainUntil       time.Time
+}
+
+func (latch activityReadinessLatch) matches(window gsactivity.Window) bool {
+	return latch.OccurrenceID == window.OccurrenceID &&
+		latch.ScheduleRevision == window.ScheduleRevision && latch.Decision != ""
+}
+
+func (latch activityReadinessLatch) decided() bool {
+	return latch.Decision == activityReadinessReady ||
+		latch.Decision == activityReadinessSkipped
+}
+
+type activityReadinessLedgerKey struct {
+	Role             string
+	OccurrenceID     string
+	ScheduleRevision uint64
+}
+
+var processActivityReadinessLedger = struct {
+	sync.RWMutex
+	decisions map[activityReadinessLedgerKey]activityReadinessLatch
+}{decisions: make(map[activityReadinessLedgerKey]activityReadinessLatch)}
+
+func activityReadinessKey(role string, window gsactivity.Window) (activityReadinessLedgerKey, bool) {
+	key := activityReadinessLedgerKey{
+		Role: strings.TrimSpace(role), OccurrenceID: window.OccurrenceID,
+		ScheduleRevision: window.ScheduleRevision,
+	}
+	return key, key.Role != "" && key.OccurrenceID != "" && key.ScheduleRevision != 0
+}
+
+func loadProcessActivityReadiness(role string, window gsactivity.Window) (activityReadinessLatch, bool) {
+	key, valid := activityReadinessKey(role, window)
+	if !valid {
+		return activityReadinessLatch{}, false
+	}
+	processActivityReadinessLedger.RLock()
+	decision, found := processActivityReadinessLedger.decisions[key]
+	processActivityReadinessLedger.RUnlock()
+	return decision, found && decision.decided()
+}
+
+func commitProcessActivityReadiness(role string, window gsactivity.Window,
+	decision activityReadinessLatch) (activityReadinessLatch, bool, bool) {
+
+	key, valid := activityReadinessKey(role, window)
+	if !valid {
+		return decision, true, false
+	}
+	processActivityReadinessLedger.Lock()
+	defer processActivityReadinessLedger.Unlock()
+	pruneProcessActivityReadinessLocked(decision.EvaluatedAt)
+	if existing, found := processActivityReadinessLedger.decisions[key]; found {
+		return existing, false, true
+	}
+	processActivityReadinessLedger.decisions[key] = decision
+	return decision, true, true
+}
+
+// rejectProcessActivityReadiness applies an authoritative server rejection even
+// when the local ReserveAt decision was READY. READY is optimistic client-side
+// admission; a native NOT_READY/REJECTED/WINDOW_CLOSED receipt is final for the
+// occurrence and must prevent reconnect from trying to join the same run again.
+func rejectProcessActivityReadiness(role string, window gsactivity.Window,
+	decision activityReadinessLatch) (activityReadinessLatch, bool, bool) {
+
+	key, valid := activityReadinessKey(role, window)
+	if !valid {
+		return decision, true, false
+	}
+	processActivityReadinessLedger.Lock()
+	defer processActivityReadinessLedger.Unlock()
+	pruneProcessActivityReadinessLocked(decision.EvaluatedAt)
+	existing, found := processActivityReadinessLedger.decisions[key]
+	if found && existing.Decision == activityReadinessSkipped {
+		return existing, false, true
+	}
+	processActivityReadinessLedger.decisions[key] = decision
+	return decision, true, true
+}
+
+func pruneProcessActivityReadinessLocked(now time.Time) {
+	if now.IsZero() {
+		return
+	}
+	for key, decision := range processActivityReadinessLedger.decisions {
+		if !decision.RetainUntil.IsZero() && !now.Before(decision.RetainUntil) {
+			delete(processActivityReadinessLedger.decisions, key)
+		}
+	}
+}
+
+func (b *Bot) decidedActivityReadiness(window gsactivity.Window) (activityReadinessLatch, bool) {
+	if b == nil {
+		return activityReadinessLatch{}, false
+	}
+	if b.activityReadiness.matches(window) && b.activityReadiness.decided() {
+		return b.activityReadiness, true
+	}
+	decision, found := loadProcessActivityReadiness(b.role, window)
+	if !found {
+		return activityReadinessLatch{}, false
+	}
+	b.activityReadiness = decision
+	if b.log != nil {
+		b.log.Event("ACTIVITY_READINESS_RESTORED",
+			"activity", window.Activity,
+			"occurrence_id", window.OccurrenceID,
+			"schedule_revision", window.ScheduleRevision,
+			"decision", decision.Decision,
+			"reason", decision.Reason,
+			"source", decision.Source,
+			"outbound", false)
+	}
+	return decision, true
+}
+
+func (b *Bot) evaluateActivityReadiness(window gsactivity.Window, now time.Time) activityReadinessLatch {
+	if decision, found := b.decidedActivityReadiness(window); found {
+		return decision
+	}
+	decision := activityReadinessLatch{
+		OccurrenceID: window.OccurrenceID, ScheduleRevision: window.ScheduleRevision,
+		Decision: activityReadinessSkipped, EvaluatedAt: now, Source: "profile_snapshot",
+	}
+	if b == nil || b.snapshots == nil {
+		decision.Decision = activityReadinessPending
+		decision.Reason = "snapshot_builder_unavailable"
+		return decision
+	}
+	if strings.TrimSpace(b.role) == "" {
+		decision.Reason = "role_identity_unavailable"
+		return decision
+	}
+	snapshot := b.snapshots.Capture(b, now, b.generation)
+	decision.Reason = activityReadinessBlockReason(snapshot, b, now)
+	if activityReadinessDataPending(decision.Reason) {
+		decision.Decision = activityReadinessPending
+		return decision
+	}
+	if decision.Reason != "" {
+		return decision
+	}
+	decision.Decision = activityReadinessReady
+	decision.Reason = "minimum_combat_profile_ready"
+	return decision
+}
+
+// refreshActivityReadiness observes readiness during the drain window and
+// commits one immutable decision at ReserveAt. Before that deadline normal
+// profile work may continue; after it, every blocker (including unknown data)
+// skips the whole occurrence so a late-ready role cannot join midway.
+func (b *Bot) refreshActivityReadiness(window gsactivity.Window, _ time.Time, localNow time.Time) activityReadinessLatch {
+	if decision, found := b.decidedActivityReadiness(window); found {
+		return decision
+	}
+	if window.ReserveAt.IsZero() {
+		return b.commitActivityReadiness(window, activityReadinessLatch{
+			OccurrenceID: window.OccurrenceID, ScheduleRevision: window.ScheduleRevision,
+			Decision: activityReadinessSkipped, Reason: "activity_reserve_deadline_invalid",
+			EvaluatedAt: localNow, Source: "reserve_deadline",
+		})
+	}
+	serverNow, clockReason := b.authoritativeActivityServerNow(localNow)
+	if clockReason != "" {
+		decision := activityReadinessLatch{
+			OccurrenceID: window.OccurrenceID, ScheduleRevision: window.ScheduleRevision,
+			Decision: activityReadinessPending, Reason: clockReason, EvaluatedAt: localNow,
+			Source: "server_clock",
+		}
+		// A clock gap invalidates the last pre-boundary observation. Once time is
+		// unknown we cannot prove that observation still represents ReserveAt.
+		if b != nil {
+			b.activityReadiness = decision
+		}
+		return decision
+	}
+	previous := b.activityReadiness
+	current := b.evaluateActivityReadiness(window, localNow)
+	current.ServerEvaluatedAt = serverNow
+	if serverNow.Before(window.ReserveAt) {
+		current.ObservedDecision = current.Decision
+		current.Decision = activityReadinessPending
+		if b != nil {
+			b.activityReadiness = current
+		}
+		return current
+	}
+	if !activityReadinessBoundaryObserved(previous, window) {
+		current.Decision = activityReadinessSkipped
+		current.Reason = "readiness_not_observed_at_reserve"
+		current.Source = "reserve_deadline"
+		return b.commitActivityReadiness(window, current)
+	}
+	decision := previous
+	decision.EvaluatedAt = localNow
+	decision.Source = "reserve_deadline"
+	if decision.ObservedDecision == activityReadinessReady &&
+		current.Decision == activityReadinessReady {
+		decision.Decision = activityReadinessReady
+	} else {
+		decision.Decision = activityReadinessSkipped
+		if current.Decision != activityReadinessReady {
+			decision.Reason = current.Reason
+		}
+		if decision.Reason == "" || decision.Reason == "minimum_combat_profile_ready" {
+			decision.Reason = "authoritative_readiness_unavailable_at_reserve"
+		}
+	}
+	return b.commitActivityReadiness(window, decision)
+}
+
+func (b *Bot) authoritativeActivityServerNow(localNow time.Time) (time.Time, string) {
+	if b == nil || b.serverClock == nil {
+		return time.Time{}, "server_clock_unavailable"
+	}
+	clock := b.serverClock.Snapshot(localNow)
+	switch {
+	case clock.Stale:
+		return time.Time{}, "server_clock_stale"
+	case clock.Unstable:
+		return time.Time{}, "server_clock_unstable"
+	case !clock.Known:
+		return time.Time{}, "server_clock_unknown"
+	case clock.ServerTime.IsZero():
+		return time.Time{}, "server_clock_time_unknown"
+	default:
+		return clock.ServerTime, ""
+	}
+}
+
+func activityReadinessBoundaryObserved(observation activityReadinessLatch,
+	window gsactivity.Window) bool {
+
+	if !observation.matches(window) || observation.Decision != activityReadinessPending ||
+		observation.ObservedDecision == "" ||
+		observation.ServerEvaluatedAt.IsZero() ||
+		!observation.ServerEvaluatedAt.Before(window.ReserveAt) {
+		return false
+	}
+	age := window.ReserveAt.Sub(observation.ServerEvaluatedAt)
+	return age >= 0 && age <= activityReadinessBoundaryObservationMaxAge
+}
+
+func activityReadinessBlockReason(snapshot ServerSnapshot, bot *Bot, now time.Time) string {
+	if reason := minimumCombatProfileBlockReason(snapshot); reason != "" {
+		return reason
+	}
+	if reason := requiredSocialProfileBlockReason(snapshot, bot); reason != "" {
+		return reason
+	}
+	if bot != nil && bot.organizer != nil {
+		if pending, reason := bot.organizer.TaskPending(now); pending {
+			return "organization_profile_pending:" + reason
+		}
+	}
+	if settled, taskID := requiredCharacterProfileWorkSettled(bot); !settled {
+		return "profile_task_pending:" + string(taskID)
+	}
+	if reason := mandatorySkillProfileBlockReason(snapshot, bot); reason != "" {
+		return reason
+	}
+	if reason := combatAdmissionTransactionBlockReason(bot); reason != "" {
+		return reason
+	}
+	return ""
+}
+
+func requiredProfileWorkSettled(bot *Bot) (bool, TaskID) {
+	return requiredCharacterProfileWorkSettled(bot)
+}
+
+func requiredCombatProfileBlockReason(bot *Bot, now time.Time) string {
+	if bot == nil || bot.snapshots == nil {
+		return "snapshot_builder_unavailable"
+	}
+	snapshot := bot.snapshots.Capture(bot, now, bot.generation)
+	return activityReadinessBlockReason(snapshot, bot, now)
+}
+
+func combatAdmissionTransactionBlockReason(bot *Bot) string {
+	if bot == nil {
+		return "runtime_unavailable"
+	}
+	if bot.itemWorkflowInFlight() || bot.phase8CheckpointPendingSet ||
+		bot.youlong != nil && bot.youlong.Active() || bot.planner != nil && bot.planner.Blocking() ||
+		bot.contextGate != nil && bot.contextGate.State().Held() {
+		return "item_or_instance_transaction_in_flight"
+	}
+	if bot.scheduler != nil {
+		leases := bot.scheduler.Leases()
+		if leases.ItemLease.Held() || leases.DialogLease.Held() {
+			return "item_or_dialog_lease_in_flight"
+		}
+	}
+	if busy, owner := bot.schedulerAtomicTransactionInFlight(); busy {
+		return "scheduler_transaction_in_flight:" + string(owner)
+	}
+	return ""
+}
+
+// minimumCombatProfileBlockReason is the reusable admission contract for any
+// PK flow. Social/profile completion may continue later, but a role cannot be
+// sent into combat before faction, route, and the ten +8 combat slots are
+// authoritative.
+func minimumCombatProfileBlockReason(snapshot ServerSnapshot) string {
+	character := snapshot.Character
+	if !character.LoginCompleted || !character.IdentityKnown {
+		return "character_snapshot_not_authoritative"
+	}
+	if !character.LevelKnown {
+		return "character_level_not_authoritative"
+	}
+	// The native server defines a fresh player as level < 50 or camp_begin.
+	// Such a role cannot enter PK modes, so reject it before any combat flow
+	// acquires ownership or moves to a battlefield.
+	if character.Level < 50 || character.Camp == 0 {
+		return "fresh_player_protection_active"
+	}
+	if character.Faction == 0 || character.Route == 0 {
+		return "faction_or_route_incomplete"
+	}
+	if !snapshot.Equipment.Meta.Known || !snapshot.Equipment.FieldsKnown {
+		return "equipment_snapshot_not_authoritative"
+	}
+	wornBySlot := make(map[uint8]EquipmentItemSnapshot, len(snapshot.Equipment.Worn))
+	for _, worn := range snapshot.Equipment.Worn {
+		if worn.Item.Room == gsitem.RoomEquip && worn.Item.HasSyncFields(gsitem.SyncEquipmentFields) {
+			wornBySlot[worn.Slot] = worn
+		}
+	}
+	missing := make([]string, 0)
+	under := make([]string, 0)
+	for _, slot := range activityCombatSlots {
+		worn, ok := wornBySlot[slot]
+		if !ok {
+			missing = append(missing, gsitem.SlotName(slot))
+			continue
+		}
+		if worn.Item.Enhance < activityMinimumEnhance {
+			under = append(under, fmt.Sprintf("%s:+%d", gsitem.SlotName(slot), worn.Item.Enhance))
+		}
+	}
+	if len(missing) != 0 {
+		return "combat_equipment_missing:" + strings.Join(missing, ",")
+	}
+	if len(under) != 0 {
+		return "combat_equipment_below_+8:" + strings.Join(under, ",")
+	}
+	return ""
+}
+
+func requiredSocialProfileBlockReason(snapshot ServerSnapshot, bot *Bot) string {
+	if bot == nil || bot.organizer == nil {
+		return "organization_controller_unavailable"
+	}
+	if !bot.organizer.Active() {
+		return "organization_profile_unregistered"
+	}
+	if !snapshot.Organization.Kin.Meta.Known || !snapshot.Organization.Tong.Meta.Known {
+		return "organization_membership_not_authoritative"
+	}
+	if !snapshot.Organization.Kin.HasKin || snapshot.Organization.Kin.KinID == 0 {
+		return "kin_membership_incomplete"
+	}
+	if !snapshot.Organization.Tong.HasTong || snapshot.Organization.Tong.TongID == 0 {
+		return "tong_membership_incomplete"
+	}
+	return ""
+}
+
+func mandatorySkillProfileBlockReason(snapshot ServerSnapshot, bot *Bot) string {
+	if bot == nil || bot.planner == nil {
+		return "skill_planner_unavailable"
+	}
+	if !bot.config.CombatAllocate {
+		return "mandatory_skill_policy_disabled"
+	}
+	if bot.planner.Blocking() {
+		return "mandatory_skill_profile_pending"
+	}
+	if !snapshot.Character.LevelKnown {
+		return "skill_profile_not_authoritative"
+	}
+	// Below level 10 the planner deliberately has no mandatory allocation yet.
+	if snapshot.Character.Level < 10 {
+		return ""
+	}
+	if !snapshot.Skills.Known || !snapshot.Skills.PointsKnown ||
+		snapshot.Skills.Generation != bot.sessionObserverGeneration() {
+		return "skill_profile_not_authoritative"
+	}
+	plan := SolveSkillPlan(gsfightplan.Canonical(), snapshot.Character.Faction,
+		snapshot.Character.Route, snapshot.Character.Level, bot.planner.quest110Done(),
+		skillLevels(snapshot.Skills), snapshot.Skills.RemainingPoints)
+	if plan.Blocked == SkillPlanBlockedRouteUnsupported {
+		return "mandatory_skill_route_unsupported"
+	}
+	if len(plan.Steps) != 0 || overAllocated(plan, snapshot.Skills) {
+		return "mandatory_skill_profile_pending"
+	}
+	return ""
+}
+
+var requiredCharacterProfileTaskIDs = [...]TaskID{
+	TaskIDOnboardGrantItems,
+	TaskIDOnboardInitializeCharacter,
+	TaskIDOnboardHorse,
+	TaskIDAutoEquip,
+	TaskIDEnsureMounted,
+}
+
+// requiredCharacterProfileWorkSettled checks the finite onboarding controller,
+// not the transient status of its multiplexed scheduler tasks. Those task IDs
+// are NOT_APPLICABLE whenever another onboarding phase owns the controller, so
+// their statuses cannot prove completion. Faction, route, and equipment remain
+// authoritative snapshot gates above.
+func requiredCharacterProfileWorkSettled(bot *Bot) (bool, TaskID) {
+	if bot == nil || bot.onboarder == nil {
+		return false, TaskIDOnboardGrantItems
+	}
+	switch bot.onboarder.Phase() {
+	case "done", "idle":
+		// Authoritative faction/route/equipment checks remain the actual success
+		// proof; controller phase only ensures an active/failed onboarding FSM is
+		// never mistaken for a settled profile by multiplexed task statuses.
+	case "failed", "profile_repair_pending":
+		return false, TaskIDOnboardGrantItems
+	default:
+		return false, onboardingTaskForPhase(bot.onboarder.Phase())
+	}
+	if bot.scheduler == nil {
+		return false, TaskIDOnboardGrantItems
+	}
+	for _, id := range requiredCharacterProfileTaskIDs {
+		if _, exists := bot.scheduler.State(id); !exists {
+			return false, id
+		}
+	}
+	return true, ""
+}
+
+func taskSetSettled(bot *Bot, ids []TaskID) (bool, TaskID) {
+	if bot == nil || bot.scheduler == nil {
+		if len(ids) != 0 {
+			return false, ids[0]
+		}
+		return false, ""
+	}
+	for _, id := range ids {
+		state, exists := bot.scheduler.State(id)
+		if !exists || !taskDependencySatisfied(state.Status) {
+			return false, id
+		}
+	}
+	return true, ""
+}
+
+func (b *Bot) latchActivityReadiness(window gsactivity.Window, now time.Time) activityReadinessLatch {
+	return b.refreshActivityReadiness(window, time.Time{}, now)
+}
+
+func (b *Bot) commitActivityReadiness(window gsactivity.Window,
+	decision activityReadinessLatch) activityReadinessLatch {
+
+	if b == nil || !decision.decided() {
+		return decision
+	}
+	if existing, found := b.decidedActivityReadiness(window); found {
+		return existing
+	}
+	decision.OccurrenceID = window.OccurrenceID
+	decision.ScheduleRevision = window.ScheduleRevision
+	if !window.EndAt.IsZero() {
+		decision.RetainUntil = window.EndAt.Add(activityReadinessLedgerRetention)
+	}
+	if decision.RetainUntil.IsZero() {
+		decision.RetainUntil = decision.EvaluatedAt.Add(activityReadinessLedgerRetention)
+	}
+	if strings.TrimSpace(b.role) == "" {
+		decision.Decision = activityReadinessSkipped
+		decision.Reason = "role_identity_unavailable"
+	}
+	canonical, first, shared := commitProcessActivityReadiness(b.role, window, decision)
+	b.activityReadiness = canonical
+	if first && b.log != nil {
+		b.log.Event("ACTIVITY_READINESS_DECISION",
+			"activity", window.Activity,
+			"occurrence_id", window.OccurrenceID,
+			"schedule_revision", window.ScheduleRevision,
+			"decision", canonical.Decision,
+			"reason", canonical.Reason,
+			"source", canonical.Source,
+			"process_shared", shared,
+			"minimum_enhance", activityMinimumEnhance,
+			"required_slots", len(activityCombatSlots),
+			"outbound", false)
+	}
+	return canonical
+}
+
+// rejectActivityOccurrence records an authoritative server-side admission
+// rejection before any callback can create role evidence. The occurrence key
+// is immutable once decided, so later equipment/profile changes cannot join a
+// battle that this role already skipped.
+func (b *Bot) rejectActivityOccurrence(window gsactivity.Window, now time.Time, reason string) activityReadinessLatch {
+	if b == nil {
+		return activityReadinessLatch{}
+	}
+	decision := activityReadinessLatch{
+		OccurrenceID: window.OccurrenceID, ScheduleRevision: window.ScheduleRevision,
+		Decision: activityReadinessSkipped, Reason: reason, EvaluatedAt: now,
+		Source: "gameserver",
+	}
+	if !window.EndAt.IsZero() {
+		decision.RetainUntil = window.EndAt.Add(activityReadinessLedgerRetention)
+	}
+	if decision.RetainUntil.IsZero() {
+		decision.RetainUntil = now.Add(activityReadinessLedgerRetention)
+	}
+	canonical, changed, shared := rejectProcessActivityReadiness(b.role, window, decision)
+	b.activityReadiness = canonical
+	if changed && b.log != nil {
+		b.log.Event("ACTIVITY_READINESS_REJECTED_BY_SERVER",
+			"activity", window.Activity,
+			"occurrence_id", window.OccurrenceID,
+			"schedule_revision", window.ScheduleRevision,
+			"decision", canonical.Decision,
+			"reason", canonical.Reason,
+			"source", canonical.Source,
+			"process_shared", shared,
+			"outbound", false)
+	}
+	return canonical
+}
+
+func activityReadinessDataPending(reason string) bool {
+	switch reason {
+	case "snapshot_builder_unavailable", "character_snapshot_not_authoritative",
+		"character_level_not_authoritative",
+		"equipment_snapshot_not_authoritative", "organization_membership_not_authoritative",
+		"skill_profile_not_authoritative":
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *Bot) activityOccurrenceAccepted(window gsactivity.Window) bool {
+	decision, found := b.decidedActivityReadiness(window)
+	return found && decision.Decision == activityReadinessReady
+}
+
+func (b *Bot) selectedActivityWindow(activity gsactivity.ActivityID) (gsactivity.Window, bool) {
+	if b == nil || b.activityDirector == nil {
+		return gsactivity.Window{}, false
+	}
+	state := b.activityDirector.Snapshot()
+	if state.HasCandidate && state.Candidate.Activity == activity {
+		return state.Candidate, true
+	}
+	if state.HasBinding && state.Binding.Activity == activity &&
+		b.activityReadiness.OccurrenceID == state.Binding.OccurrenceID &&
+		b.activityReadiness.ScheduleRevision != 0 &&
+		b.activityReadiness.Decision == activityReadinessReady {
+		return gsactivity.Window{
+			Activity: activity, OccurrenceID: state.Binding.OccurrenceID,
+			ScheduleRevision: b.activityReadiness.ScheduleRevision,
+		}, true
+	}
+	return gsactivity.Window{}, false
+}

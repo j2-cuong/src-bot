@@ -134,14 +134,14 @@ func (b *Bot) reconcilePhase6LifecycleShadow(id TaskID, context TaskContext) Tas
 		}
 		if snapshot.Character.LifeState == CharacterLifeReviving {
 			return TaskEvaluation{Status: TaskStatusWaitingData,
-				TriggerReason: "revive_hp_position_pending", PendingOperation: "post_revive_sync"}
+				TriggerReason: "revive_hp_position_pending"}
 		}
 		if !b.postRevivePending {
 			return taskNotApplicable("no_post_revive_recovery")
 		}
 		if !b.postReviveStable(context.Now, snapshot) {
 			return TaskEvaluation{Status: TaskStatusWaitingData,
-				TriggerReason: "post_revive_snapshot_not_stable", PendingOperation: "post_revive_sync"}
+				TriggerReason: "post_revive_snapshot_not_stable"}
 		}
 		if generation != 0 && b.reviveShadowGeneration == generation {
 			return taskDone(period, "revive_snapshot_stable")
@@ -187,7 +187,7 @@ func (b *Bot) stepPhase6LifecycleShadow(id TaskID, context TaskStepContext) Task
 	case TaskIDFutureReviveRecovery:
 		if !b.postReviveStable(context.Now, snapshot) {
 			return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "snapshot_pending",
-				BlockReason: "post_revive_snapshot_not_stable", PendingOperation: "post_revive_sync"}
+				BlockReason: "post_revive_snapshot_not_stable"}
 		}
 		b.reviveShadowGeneration = generation
 		b.log.Event("COMBAT_SHADOW_REVIVE_STABLE", "lifecycle_generation", generation)
@@ -703,7 +703,8 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 			Meta: phase6ObservationMeta(self.HasCurrentCamp, self.CurrentCampRevision,
 				generation, self.CurrentCampObservedAt),
 		},
-		AnchorX: leaderPosition.X, AnchorY: leaderPosition.Y,
+		SelfPlayerRelation: phase6PlayerRelationObservation(self),
+		AnchorX:            leaderPosition.X, AnchorY: leaderPosition.Y,
 		HardLeashRadius: phase6HardLeashRadius, SafeCastMax: phase6SafeCastMax,
 		ApproachBudget:  phase6CombatApproachBudget(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level),
 		LeaderLockNpcID: lockedNpcID, CandidateCap: b.config.CombatCandidateCap,
@@ -795,8 +796,17 @@ func (b *Bot) phase6TargetCandidateWithFullSync(snapshot ServerSnapshot, entity 
 			LifePermille: entity.LifePermille, CurrentLife: entity.CurrentLife, MaxLife: entity.MaxLife,
 			AbsoluteLifeKnown: entity.HasVitals && entity.MaxLife > 0, Meta: vitalsMeta,
 		},
-		MantleRank:  gscombat.Uint16Observation{Meta: phase6ObservationMeta(false, 0, generation, time.Time{})},
-		MatchupRank: gscombat.Uint8Observation{Meta: phase6ObservationMeta(false, 0, generation, time.Time{})},
+		MantleRank:     gscombat.Uint16Observation{Meta: phase6ObservationMeta(false, 0, generation, time.Time{})},
+		MatchupRank:    gscombat.Uint8Observation{Meta: phase6ObservationMeta(false, 0, generation, time.Time{})},
+		PlayerRelation: phase6PlayerRelationObservation(entity),
+	}
+}
+
+func phase6PlayerRelationObservation(entity gsworld.Entity) gscombat.PlayerRelationObservation {
+	return gscombat.PlayerRelationObservation{
+		PKMode: entity.PKMode, KinID: entity.KinID, TongID: entity.TongID, UnionID: entity.UnionID,
+		Meta: phase6ObservationMeta(entity.HasPlayerSync && entity.HasPKMode,
+			entity.PlayerSyncRevision, entity.Generation, entity.PlayerSyncObservedAt),
 	}
 }
 

@@ -229,11 +229,33 @@ func BuildTongSetViceMaster(kin KinID, captain KinMemberID) ([]byte, error) {
 // target đã online theo catalog — server tự từ chối bằng tin nhắn
 // "không có trên mạng" nếu sai, bot không tự đoán trạng thái đó.
 func BuildRelationAddFriend(targetName string) ([]byte, error) {
+	return BuildRelationAddFriendRequest(targetName, 0)
+}
+
+// BuildRelationAddFriendRequest adds a positive request identity to the normal
+// Relation RPC. Patched GS/GC scripts echo it in Relation:BotAddResult_C2 so a
+// delayed result cannot complete a newer retry or reconnect generation.
+func BuildRelationAddFriendRequest(targetName string, requestID uint32) ([]byte, error) {
 	if targetName == "" {
 		return nil, fmt.Errorf("gsscript: tên người nhận hảo hữu rỗng")
 	}
+	if requestID == 0 {
+		return BuildCall(Table(Str(commandRelation), Str("AddRelation_C2S"),
+			Str(targetName), Int(relationTypeTmpFriend)))
+	}
 	return BuildCall(Table(Str(commandRelation), Str("AddRelation_C2S"),
-		Str(targetName), Int(relationTypeTmpFriend)))
+		Str(targetName), Int(relationTypeTmpFriend), Int(1), Uint32(requestID)))
+}
+
+// BuildOrganizationMembershipQuery asks GS for the caller's authoritative Kin
+// and Tong identity. It replaces the unsafe inference that packet silence after
+// login means KinID=0.
+func BuildOrganizationMembershipQuery(requestID uint32) ([]byte, error) {
+	if requestID == 0 {
+		return nil, fmt.Errorf("gsscript: membership request id bằng 0")
+	}
+	return BuildCall(Table(Str(commandRelation), Str("BotMembershipQuery_C2S"),
+		Uint32(requestID)))
 }
 
 func boolToInt(value bool) int32 {

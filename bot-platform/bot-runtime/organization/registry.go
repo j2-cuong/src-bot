@@ -42,7 +42,8 @@ type Snapshot struct {
 	TeamKnown bool
 
 	// Kin là KINSTATE của chính bot; KinID = 0 nghĩa là chưa có tộc.
-	Kin gskin.State
+	Kin      gskin.State
+	KinKnown bool
 	// KinRoster là BASEINFO gần nhất, nil khi chưa xin được.
 	KinRoster         *gskin.BaseInfo
 	KinRosterRevision uint64

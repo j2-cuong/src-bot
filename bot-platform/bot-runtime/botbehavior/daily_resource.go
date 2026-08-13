@@ -156,6 +156,14 @@ func (controller *DailyResourceController) Active() bool {
 	return controller != nil && (controller.pendingID != "" || controller.receiptOK)
 }
 
+func (controller *DailyResourceController) InFlight() bool {
+	return controller != nil && controller.pendingID != ""
+}
+
+func (controller *DailyResourceController) AwaitingSnapshot() bool {
+	return controller != nil && controller.receiptOK && !controller.confirmed
+}
+
 func (controller *DailyResourceController) CanRequest() bool {
 	if controller == nil {
 		return false

@@ -3,6 +3,8 @@ package botbehavior
 import (
 	"fmt"
 	"math"
+	"strings"
+	"sync"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/adminqueue"
@@ -12,6 +14,17 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsworld"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
+
+var processDefenseDecisions = struct {
+	sync.RWMutex
+	byRole map[string]map[uint64]selfDefenseDecision
+}{byRole: make(map[string]map[uint64]selfDefenseDecision)}
+
+type selfDefenseDecision struct {
+	accepted bool
+	reason   string
+	decided  time.Time
+}
 
 const (
 	selfDefenseWatchdog       = 2 * time.Minute
@@ -38,6 +51,8 @@ const (
 	selfDefenseFormation
 	selfDefenseEnableButcher
 	selfDefenseCombat
+	selfDefenseReleasePK
+	selfDefenseReturnHome
 )
 
 func (stage selfDefenseStage) String() string {
@@ -52,6 +67,10 @@ func (stage selfDefenseStage) String() string {
 		return "enable_butcher"
 	case selfDefenseCombat:
 		return "combat_active"
+	case selfDefenseReleasePK:
+		return "release_pk"
+	case selfDefenseReturnHome:
+		return "return_home"
 	default:
 		return "inactive"
 	}
@@ -75,6 +94,10 @@ type selfDefenseController struct {
 	travelRetries       int
 	attackerLastSeenAt  time.Time
 	completedGeneration uint64
+	acceptedGeneration  uint64
+	retiringGeneration  uint64
+	retireReason        string
+	retireToHome        bool
 
 	pkMode                uint8
 	pkModeKnown           bool
@@ -103,6 +126,44 @@ func newSelfDefenseController(bot *Bot) *selfDefenseController {
 	return &selfDefenseController{bot: bot}
 }
 
+func loadSelfDefenseDecision(role string, generation uint64) (selfDefenseDecision, bool) {
+	key := strings.ToLower(strings.TrimSpace(role))
+	if key == "" || generation == 0 {
+		return selfDefenseDecision{}, false
+	}
+	processDefenseDecisions.RLock()
+	defer processDefenseDecisions.RUnlock()
+	decisions := processDefenseDecisions.byRole[key]
+	decision, found := decisions[generation]
+	return decision, found
+}
+
+func commitSelfDefenseDecision(role string, generation uint64, accepted bool,
+	reason string, now time.Time) selfDefenseDecision {
+	key := strings.ToLower(strings.TrimSpace(role))
+	decision := selfDefenseDecision{accepted: accepted, reason: reason, decided: now}
+	if key == "" || generation == 0 {
+		return decision
+	}
+	processDefenseDecisions.Lock()
+	defer processDefenseDecisions.Unlock()
+	decisions := processDefenseDecisions.byRole[key]
+	if decisions == nil {
+		decisions = make(map[uint64]selfDefenseDecision)
+		processDefenseDecisions.byRole[key] = decisions
+	}
+	if existing, found := decisions[generation]; found {
+		return existing
+	}
+	decisions[generation] = decision
+	for oldGeneration := range decisions {
+		if oldGeneration+2 < generation {
+			delete(decisions, oldGeneration)
+		}
+	}
+	return decision
+}
+
 func (d *selfDefenseController) register() error {
 	if d == nil || d.bot == nil || d.bot.scheduler == nil {
 		return nil
@@ -110,8 +171,11 @@ func (d *selfDefenseController) register() error {
 	return d.bot.scheduler.Register(TaskRegistration{
 		Definition: TaskDefinition{
 			TaskID: TaskIDSelfDefense, TaskGroup: TaskGroupEmergency,
-			Priority:            TaskPrioritySelfDefense,
-			RequiredSnapshots:   []SnapshotKind{SnapshotLogin, SnapshotCharacter, SnapshotWorld},
+			Priority: TaskPrioritySelfDefense,
+			RequiredSnapshots: []SnapshotKind{
+				SnapshotLogin, SnapshotCharacter, SnapshotEquipment,
+				SnapshotOrganization, SnapshotWorld, SnapshotSkills,
+			},
 			RequiredLeases:      []LeaseKind{LeaseAction, LeaseMovement},
 			EventConflictPolicy: EventConflictAllow,
 			WatchdogTimeout:     selfDefenseWatchdog,
@@ -170,33 +234,116 @@ func (d *selfDefenseController) reconcile(context TaskContext) TaskEvaluation {
 		d.teardown(context.Now, "feature_disabled")
 		return taskNotApplicable("self_defense_disabled")
 	}
+	if d.retiringGeneration != 0 {
+		if d.scheduledActivityPreempts() {
+			d.completedGeneration = d.retiringGeneration
+			d.teardown(context.Now, "scheduled_activity_preempted_retirement")
+			return taskNotApplicable("phase7_activity_has_priority")
+		}
+		return d.retirementEvaluation(context)
+	}
 	incident, active := d.bot.operations.ActiveDefenseIncident(context.Now)
 	if !active {
+		if d.scheduledActivityPreempts() {
+			if d.incident.Generation != 0 {
+				d.completedGeneration = d.incident.Generation
+				d.teardown(context.Now, "scheduled_activity_preempted")
+			}
+			return taskNotApplicable("phase7_activity_has_priority")
+		}
+		if d.ownsScheduler && d.incident.Generation != 0 {
+			d.beginRetirement(context.Now, "incident_expired", true)
+			return d.retirementEvaluation(context)
+		}
 		d.teardown(context.Now, "incident_expired")
 		return taskNotApplicable("no_active_defense_incident")
 	}
 	if incident.Generation == d.completedGeneration {
-		return taskNotApplicable("defense_incident_quiet_complete")
+		return taskNotApplicable("defense_incident_complete_or_skipped")
+	}
+	issuedAt := time.Unix(0, incident.IssuedAtUnixNano)
+	if !d.bot.loginReadyAt.IsZero() && issuedAt.Before(d.bot.loginReadyAt) {
+		const reason = "reconnected_after_incident_issued"
+		if _, found := loadSelfDefenseDecision(d.bot.role, incident.Generation); !found {
+			commitSelfDefenseDecision(d.bot.role, incident.Generation, false, reason, context.Now)
+		}
+		d.completedGeneration = incident.Generation
+		d.bot.log.Event("SELF_DEFENSE_READINESS_DECISION",
+			"generation", incident.Generation, "decision", activityReadinessSkipped,
+			"reason", reason, "incident_issued_at", issuedAt.Format(time.RFC3339Nano),
+			"login_ready_at", d.bot.loginReadyAt.Format(time.RFC3339Nano), "outbound", false)
+		return taskNotApplicable("defense_incident_skipped_not_ready:" + reason)
+	}
+	if decision, found := loadSelfDefenseDecision(d.bot.role, incident.Generation); found {
+		if !decision.accepted {
+			d.completedGeneration = incident.Generation
+			return taskNotApplicable("defense_incident_skipped_not_ready:" + decision.reason)
+		}
+		d.acceptedGeneration = incident.Generation
+	}
+	if d.scheduledActivityPreempts() {
+		if d.incident.Generation != 0 {
+			d.completedGeneration = d.incident.Generation
+			d.teardown(context.Now, "scheduled_activity_preempted")
+		}
+		return taskNotApplicable("phase7_activity_has_priority")
+	}
+	snapshot, snapshotKnown := taskServerSnapshot(context.Snapshot)
+	if !snapshotKnown {
+		return taskWaitingData("server_snapshot_unavailable")
+	}
+	if !snapshot.Organization.Tong.Meta.Known {
+		return taskWaitingData("organization_membership_unknown")
+	}
+	if incident.TongID == 0 || snapshot.Organization.Tong.TongID != incident.TongID {
+		if d.ownsScheduler {
+			d.teardown(context.Now, "different_tong_incident")
+		}
+		decision := commitSelfDefenseDecision(d.bot.role, incident.Generation, false,
+			"defense_incident_for_other_tong", context.Now)
+		d.completedGeneration = incident.Generation
+		d.bot.log.Event("SELF_DEFENSE_READINESS_DECISION",
+			"generation", incident.Generation, "decision", activityReadinessSkipped,
+			"reason", decision.reason, "outbound", false)
+		return taskNotApplicable("defense_incident_for_other_tong")
 	}
 	if incident.Generation != d.incident.Generation {
 		d.acceptIncident(incident, context.Now)
 	}
 	if !d.ownsScheduler {
-		if blocker := d.startBlocker(); blocker != "" {
-			return TaskEvaluation{Status: TaskStatusWaitingExternal,
-				TriggerReason: "defense_start_deferred", BlockReason: blocker,
-				NextEligibleAt: context.Now.Add(selfDefensePollInterval),
-				PeriodKey:      d.periodKey()}
+		if d.acceptedGeneration == incident.Generation {
+			d.activate(context.Now)
+		} else {
+			if blocker := d.startBlocker(context.Snapshot, context.Now); blocker != "" {
+				decision := commitSelfDefenseDecision(d.bot.role, incident.Generation,
+					false, blocker, context.Now)
+				d.completedGeneration = incident.Generation
+				d.bot.log.Event("SELF_DEFENSE_READINESS_DECISION",
+					"generation", incident.Generation, "decision", activityReadinessSkipped,
+					"reason", decision.reason, "outbound", false)
+				return taskNotApplicable("defense_incident_skipped_not_ready:" + decision.reason)
+			}
+			decision := commitSelfDefenseDecision(d.bot.role, incident.Generation,
+				true, "required_combat_profile_ready", context.Now)
+			if !decision.accepted {
+				d.completedGeneration = incident.Generation
+				return taskNotApplicable("defense_incident_skipped_not_ready:" + decision.reason)
+			}
+			d.acceptedGeneration = incident.Generation
+			d.bot.log.Event("SELF_DEFENSE_READINESS_DECISION",
+				"generation", incident.Generation, "decision", activityReadinessReady,
+				"reason", "required_combat_profile_ready", "outbound", false)
+			d.activate(context.Now)
 		}
-		d.activate(context.Now)
 	}
 	if context.Now.UnixNano() >= d.incident.DeadlineUnixNano {
-		d.teardown(context.Now, "incident_deadline")
-		return taskNotApplicable("defense_incident_deadline")
+		d.completedGeneration = d.incident.Generation
+		d.beginRetirement(context.Now, "incident_deadline", true)
+		return d.retirementEvaluation(context)
 	}
 	if d.bot.sessionRecoveryReason != "" || d.bot.lifecycleBlocked || d.bot.postRevivePending ||
 		d.bot.CharacterLifeState() != CharacterLifeAlive {
-		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+		return TaskEvaluation{Status: TaskStatusWaitingData,
 			TriggerReason: "defense_lifecycle_wait", BlockReason: "character_not_stable",
 			NextEligibleAt: context.Now.Add(selfDefensePollInterval), PeriodKey: d.periodKey()}
 	}
@@ -245,6 +392,8 @@ func (d *selfDefenseController) reconcile(context TaskContext) TaskEvaluation {
 		return d.readyEvaluation("enable_butcher_required")
 	case selfDefenseCombat:
 		return d.combatEvaluation(context)
+	case selfDefenseReleasePK, selfDefenseReturnHome:
+		return d.retirementEvaluation(context)
 	default:
 		return taskNotApplicable("defense_inactive")
 	}
@@ -257,18 +406,18 @@ func (d *selfDefenseController) combatEvaluation(context TaskContext) TaskEvalua
 		!context.Now.Before(d.attackerLastSeenAt.Add(selfDefenseCombatQuiet)) {
 		generation := d.incident.Generation
 		d.completedGeneration = generation
-		d.teardown(context.Now, "attacker_quiet_timeout")
+		d.beginRetirement(context.Now, "attacker_quiet_timeout", true)
 		if d.bot != nil && d.bot.log != nil {
 			d.bot.log.Event("SELF_DEFENSE_COMBAT_COMPLETE", "generation", generation,
 				"reason", "attacker_absent", "quiet_seconds", int(selfDefenseCombatQuiet.Seconds()))
 		}
-		return taskNotApplicable("defense_attacker_absent")
+		return d.retirementEvaluation(context)
 	}
 	if d.pollPKReset(context.Now) {
 		return d.readyEvaluation("pk_value_reset_required")
 	}
 	if d.pkResetRequestID != "" {
-		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+		return TaskEvaluation{Status: TaskStatusWaitingReceipt,
 			TriggerReason: "pk_reset_receipt_pending", BlockReason: "admin_operation_pending",
 			NextEligibleAt: context.Now.Add(selfDefensePollInterval), PeriodKey: d.periodKey(),
 			PendingOperation: d.pkResetRequestID, Receipt: d.pkResetRequestID,
@@ -280,10 +429,37 @@ func (d *selfDefenseController) combatEvaluation(context TaskContext) TaskEvalua
 		Result: fmt.Sprintf("attacker_player=%d", d.incident.AttackerPlayerID)}
 }
 
+func (d *selfDefenseController) retirementEvaluation(context TaskContext) TaskEvaluation {
+	if d == nil || !d.ownsScheduler || d.retiringGeneration == 0 {
+		return taskNotApplicable("defense_retirement_inactive")
+	}
+	if d.stage == selfDefenseReleasePK && d.pkModeKnown && d.pkMode == gspk.StatePractice {
+		if d.retireToHome && d.bot != nil && d.bot.config.HomeMapID > 0 && d.bot.world != nil &&
+			d.bot.world.MapTemplateID() != d.bot.config.HomeMapID {
+			d.transition(context.Now, selfDefenseReturnHome, "pk_mode_released")
+		} else {
+			d.finishRetirement(context.Now, "pk_mode_released")
+			return taskNotApplicable("defense_retirement_complete")
+		}
+	}
+	if d.stage == selfDefenseReturnHome && d.bot != nil && d.bot.world != nil &&
+		d.bot.world.MapTemplateID() == d.bot.config.HomeMapID {
+		d.finishRetirement(context.Now, "home_map_reached")
+		return taskNotApplicable("defense_home_reached")
+	}
+	return d.readyEvaluation("defense_" + d.stage.String())
+}
+
 func (d *selfDefenseController) step(context TaskStepContext) TaskStepResult {
-	if d == nil || !d.ownsScheduler || !d.incident.Active(context.Now) {
+	retiring := d != nil && d.retiringGeneration != 0 &&
+		(d.stage == selfDefenseReleasePK || d.stage == selfDefenseReturnHome)
+	if d == nil || !d.ownsScheduler || !retiring && !d.incident.Active(context.Now) {
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "defense_incident_inactive"}
+	}
+	if !retiring && d.acceptedGeneration != d.incident.Generation {
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "defense_incident_not_accepted"}
 	}
 	switch d.stage {
 	case selfDefenseStagger:
@@ -302,6 +478,10 @@ func (d *selfDefenseController) step(context TaskStepContext) TaskStepResult {
 		return d.stepEnableButcher(context)
 	case selfDefenseCombat:
 		return d.stepPKReset(context)
+	case selfDefenseReleasePK:
+		return d.stepReleasePK(context)
+	case selfDefenseReturnHome:
+		return d.stepReturnHome(context)
 	default:
 		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "defense_inactive"}
 	}
@@ -468,10 +648,87 @@ func (d *selfDefenseController) stepPKReset(context TaskStepContext) TaskStepRes
 	d.pkResetGeneration = generation
 	d.bot.log.Event("SELF_DEFENSE_PK_RESET_REQUESTED", "request", requestID,
 		"generation", generation, "expected_pk", d.pkValue, "outbound", false)
-	return TaskStepResult{Status: TaskStatusWaitingExternal,
+	return TaskStepResult{Status: TaskStatusWaitingReceipt,
 		TriggerReason: "pk_reset_receipt_pending", BlockReason: "admin_operation_pending",
 		NextEligibleAt: context.Now.Add(selfDefensePollInterval), PeriodKey: d.periodKey(),
 		PendingOperation: requestID, Receipt: requestID}
+}
+
+func (d *selfDefenseController) stepReleasePK(context TaskStepContext) TaskStepResult {
+	if d.pkModeKnown && d.pkMode == gspk.StatePractice {
+		return TaskStepResult{Status: TaskStatusReady,
+			TriggerReason: "defense_pk_mode_released", PeriodKey: d.periodKey()}
+	}
+	if !d.pkAckDeadline.IsZero() && context.Now.Before(d.pkAckDeadline) {
+		return d.waitStep("defense:release_pk_ack", "waiting_practice_mode_ack",
+			minTime(context.Now.Add(selfDefensePollInterval), d.pkAckDeadline), true)
+	}
+	if d.pkSendAttempts >= 3 {
+		d.bot.log.Event("SELF_DEFENSE_PK_RELEASE_TIMEOUT",
+			"generation", d.retiringGeneration, "attempts", d.pkSendAttempts,
+			"map_id", d.bot.world.MapTemplateID(), "outbound", false)
+		if d.retireToHome && d.bot.config.HomeMapID > 0 &&
+			d.bot.world.MapTemplateID() != d.bot.config.HomeMapID {
+			d.transition(context.Now, selfDefenseReturnHome, "pk_release_timeout_bounded")
+			return TaskStepResult{Status: TaskStatusReady,
+				TriggerReason: "defense_return_home_required", PeriodKey: d.periodKey()}
+		}
+		d.finishRetirement(context.Now, "pk_release_timeout_bounded")
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "defense_retirement_complete"}
+	}
+	packet := gspk.BuildFlag(gspk.StatePractice)
+	if err := d.bot.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason:  "defense_pk_release_throttled",
+				NextEligibleAt: context.Now.Add(250 * time.Millisecond), PeriodKey: d.periodKey()}
+		}
+		d.pkSendAttempts++
+		d.bot.log.Error("SELF_DEFENSE_PK_RELEASE_FAIL", "generation", d.retiringGeneration,
+			"attempt", d.pkSendAttempts, "error", err)
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "defense_pk_release_failed", BlockReason: err.Error(),
+			NextEligibleAt: context.Now.Add(selfDefensePKRetryGap), PeriodKey: d.periodKey()}
+	}
+	d.pkSendAttempts++
+	d.pkAckDeadline = context.Now.Add(selfDefensePKAckWait)
+	d.bot.log.Event("SELF_DEFENSE_PK_PRACTICE_SENT", "generation", d.retiringGeneration,
+		"attempt", d.pkSendAttempts, "outbound", true)
+	return d.waitStep("defense:release_pk_ack", "packet_sent",
+		context.Now.Add(selfDefensePollInterval), true)
+}
+
+func (d *selfDefenseController) stepReturnHome(context TaskStepContext) TaskStepResult {
+	if d.bot == nil || d.bot.world == nil || d.bot.traveler == nil || d.bot.config.HomeMapID <= 0 {
+		d.finishRetirement(context.Now, "home_map_unavailable")
+		return TaskStepResult{Status: TaskStatusParked,
+			TriggerReason: "defense_home_unavailable", BlockReason: "home_map_not_configured"}
+	}
+	if d.bot.world.MapTemplateID() == d.bot.config.HomeMapID {
+		d.finishRetirement(context.Now, "home_map_reached")
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "defense_home_reached", Result: d.bot.config.HomeMapName}
+	}
+	if !d.stageDeadline.IsZero() && !context.Now.Before(d.stageDeadline) {
+		d.bot.traveler.Reset(context.Now, "self_defense_return_home_retry")
+		d.bot.mover.Reset(context.Now, "self_defense_return_home_retry")
+		d.stageDeadline = context.Now.Add(selfDefenseTravelAttempt)
+		d.bot.log.Event("SELF_DEFENSE_RETURN_HOME_RETRY",
+			"generation", d.retiringGeneration, "map_id", d.bot.world.MapTemplateID(),
+			"home_map_id", d.bot.config.HomeMapID, "outbound", false)
+	}
+	d.bot.traveler.TickTo(context.Now, d.bot.config.HomeMapID)
+	d.bot.mover.Tick(context.Now)
+	if err := d.bot.traveler.TakeSendError(); err != nil {
+		d.bot.log.Error("SELF_DEFENSE_RETURN_HOME_ERROR", "generation", d.retiringGeneration,
+			"home_map_id", d.bot.config.HomeMapID, "error", err)
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "defense_return_home_failed", BlockReason: err.Error(),
+			NextEligibleAt: context.Now.Add(selfDefensePollInterval), PeriodKey: d.periodKey()}
+	}
+	return d.waitStep("defense:return_home", d.bot.traveler.Phase(),
+		context.Now.Add(selfDefensePollInterval), true)
 }
 
 func (d *selfDefenseController) pollPKReset(now time.Time) bool {
@@ -547,6 +804,16 @@ func (d *selfDefenseController) recover(context TaskRecoveryContext) TaskRecover
 	}
 	d.bot.traveler.Reset(context.Now, "self_defense_watchdog")
 	d.bot.mover.Reset(context.Now, "self_defense_watchdog")
+	if d.retiringGeneration != 0 {
+		if d.stage == selfDefenseReturnHome {
+			d.stageDeadline = context.Now.Add(selfDefenseTravelAttempt)
+		} else {
+			d.pkSendAttempts = 0
+			d.pkAckDeadline = time.Time{}
+			d.stageDeadline = context.Now.Add(3*selfDefensePKAckWait + 2*selfDefensePKRetryGap)
+		}
+		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "bounded_defense_retirement_retry"}
+	}
 	if d.bot.world.MapTemplateID() == d.incident.MapTemplateID {
 		d.transition(context.Now, selfDefenseFormation, "watchdog_retry")
 	} else {
@@ -558,6 +825,10 @@ func (d *selfDefenseController) recover(context TaskRecoveryContext) TaskRecover
 func (d *selfDefenseController) acceptIncident(incident adminqueue.DefenseIncident, now time.Time) {
 	if d.incident.Generation != 0 {
 		d.teardown(now, "incident_superseded")
+	}
+	d.acceptedGeneration = 0
+	if decision, found := loadSelfDefenseDecision(d.bot.role, incident.Generation); found && decision.accepted {
+		d.acceptedGeneration = incident.Generation
 	}
 	d.incident = incident
 	d.stage = selfDefenseStagger
@@ -571,6 +842,9 @@ func (d *selfDefenseController) acceptIncident(incident adminqueue.DefenseIncide
 
 func (d *selfDefenseController) activate(now time.Time) {
 	d.ownsScheduler = true
+	d.retiringGeneration = 0
+	d.retireReason = ""
+	d.retireToHome = false
 	d.travelRetries = 0
 	d.pkSendAttempts = 0
 	d.pkAckDeadline = time.Time{}
@@ -587,8 +861,73 @@ func (d *selfDefenseController) activate(now time.Time) {
 		"stagger_ms", delay.Milliseconds(), "map_id", d.incident.MapTemplateID)
 }
 
+func (d *selfDefenseController) beginRetirement(now time.Time, reason string, returnHome bool) {
+	if d == nil || d.bot == nil || d.incident.Generation == 0 {
+		return
+	}
+	if d.retiringGeneration == d.incident.Generation {
+		if returnHome {
+			d.retireToHome = true
+		}
+		return
+	}
+	d.retiringGeneration = d.incident.Generation
+	d.completedGeneration = d.incident.Generation
+	d.retireReason = reason
+	d.retireToHome = returnHome
+	if returnHome && (d.bot.config.HomeMapID <= 0 || d.bot.world == nil ||
+		d.bot.world.MapTemplateID() == d.bot.config.HomeMapID) {
+		d.retireToHome = false
+	}
+	d.ownsScheduler = true
+	d.pkSendAttempts = 0
+	d.pkAckDeadline = time.Time{}
+	d.pkNextEnsureAt = time.Time{}
+	if d.bot.world == nil || d.bot.world.MapTemplateID() != d.incident.MapTemplateID {
+		d.pkModeKnown = false
+	}
+	if d.bot.mover != nil && d.bot.mover.Busy() {
+		d.bot.mover.Stop(now, "self_defense_retire_"+reason)
+	}
+	if d.bot.traveler != nil {
+		d.bot.traveler.Reset(now, "self_defense_retire_"+reason)
+	}
+	d.transition(now, selfDefenseReleasePK, reason)
+	if d.bot.log != nil {
+		d.bot.log.Event("SELF_DEFENSE_RETIREMENT_STARTED",
+			"generation", d.retiringGeneration, "reason", reason,
+			"return_home", returnHome, "home_map_id", d.bot.config.HomeMapID,
+			"outbound", false)
+	}
+}
+
+func (d *selfDefenseController) finishRetirement(now time.Time, detail string) {
+	if d == nil {
+		return
+	}
+	generation := d.retiringGeneration
+	reason := d.retireReason
+	returnHome := d.retireToHome
+	d.teardown(now, reason+":"+detail)
+	if d.bot != nil && d.bot.log != nil {
+		d.bot.log.Event("SELF_DEFENSE_RETIREMENT_COMPLETE",
+			"generation", generation, "reason", reason, "detail", detail,
+			"returned_home", returnHome && d.bot.world != nil &&
+				d.bot.world.MapTemplateID() == d.bot.config.HomeMapID,
+			"outbound", false)
+	}
+}
+
 func (d *selfDefenseController) teardown(now time.Time, reason string) {
-	if d == nil || d.incident.Generation == 0 {
+	if d == nil {
+		return
+	}
+	if d.incident.Generation == 0 {
+		d.ownsScheduler = false
+		d.acceptedGeneration = 0
+		d.retiringGeneration = 0
+		d.retireReason = ""
+		d.retireToHome = false
 		return
 	}
 	old := d.incident
@@ -601,8 +940,12 @@ func (d *selfDefenseController) teardown(now time.Time, reason string) {
 			d.bot.traveler.Reset(now, "self_defense_"+reason)
 		}
 		if d.bot.log != nil {
+			resume := "profile_or_train"
+			if d.scheduledActivityPreempts() {
+				resume = "scheduled_activity"
+			}
 			d.bot.log.Event("SELF_DEFENSE_RELEASED", "generation", old.Generation,
-				"stage", oldStage.String(), "reason", reason, "resume", "normal_train")
+				"stage", oldStage.String(), "reason", reason, "resume", resume)
 		}
 	}
 	d.incident = adminqueue.DefenseIncident{}
@@ -616,6 +959,10 @@ func (d *selfDefenseController) teardown(now time.Time, reason string) {
 	d.pkAckDeadline = time.Time{}
 	d.pkNextEnsureAt = time.Time{}
 	d.attackerLastSeenAt = time.Time{}
+	d.acceptedGeneration = 0
+	d.retiringGeneration = 0
+	d.retireReason = ""
+	d.retireToHome = false
 }
 
 func (d *selfDefenseController) transition(now time.Time, stage selfDefenseStage, reason string) {
@@ -642,16 +989,29 @@ func (d *selfDefenseController) transition(now time.Time, stage selfDefenseStage
 		d.stageDeadline = time.Unix(0, d.incident.DeadlineUnixNano)
 		d.pkNextEnsureAt = now.Add(selfDefensePKEnsureGap)
 		d.attackerLastSeenAt = now
+	case selfDefenseReleasePK:
+		d.stageDeadline = now.Add(3*selfDefensePKAckWait + 2*selfDefensePKRetryGap)
+		d.pkAckDeadline = time.Time{}
+	case selfDefenseReturnHome:
+		d.stageDeadline = now.Add(selfDefenseTravelAttempt)
+		d.bot.traveler.Reset(now, "self_defense_return_home")
 	}
 	logFSMTransition(d.bot.log, "self_defense", previous.String(), stage.String(), reason,
 		now, enteredAt, "generation", d.incident.Generation,
 		"map_id", d.bot.world.MapTemplateID(), "target_map_id", d.incident.MapTemplateID)
 }
 
-func (d *selfDefenseController) startBlocker() string {
+func (d *selfDefenseController) startBlocker(view TaskSnapshotView, now time.Time) string {
 	b := d.bot
 	if !b.loginReady {
 		return "login_not_ready"
+	}
+	snapshot, ok := taskServerSnapshot(view)
+	if !ok {
+		return "server_snapshot_unavailable"
+	}
+	if reason := activityReadinessBlockReason(snapshot, b, now); reason != "" {
+		return reason
 	}
 	if _, known := b.world.Self(); !known || b.world.MapTemplateID() <= 0 {
 		return "world_snapshot_unknown"
@@ -660,26 +1020,22 @@ func (d *selfDefenseController) startBlocker() string {
 		b.CharacterLifeState() != CharacterLifeAlive {
 		return "character_not_stable"
 	}
-	if b.onboarder != nil && b.onboarder.Active() {
-		return "onboarding_active"
-	}
-	if b.planner != nil && b.planner.Blocking() {
-		return "skill_planner_transaction"
-	}
-	if b.contextGate != nil && b.contextGate.State().Held() {
-		return "runtime_context_active"
-	}
-	if b.itemWorkflowInFlight() || b.forge != nil && b.forge.Active() {
-		return "item_transaction_in_flight"
-	}
-	if busy, _ := b.schedulerAtomicTransactionInFlight(); busy {
-		return "scheduler_atomic_transaction_in_flight"
-	}
 	return ""
 }
 
+// scheduledActivityPreempts is deliberately tied to the exact occurrence
+// readiness latch. A merely configured window, or one skipped for an
+// incomplete combat profile, must not interrupt profile work or guild rescue.
+func (d *selfDefenseController) scheduledActivityPreempts() bool {
+	if d == nil || d.bot == nil {
+		return false
+	}
+	window, selected := d.bot.selectedActivityWindow(gsactivity.ActivityTongKim)
+	return selected && d.bot.activityOccurrenceAccepted(window)
+}
+
 func (d *selfDefenseController) BlocksTask(id TaskID, now time.Time) bool {
-	if d == nil || !d.ownsScheduler || !d.incident.Active(now) {
+	if d == nil || !d.OwnsScheduler(now) {
 		return false
 	}
 	switch id {
@@ -690,7 +1046,14 @@ func (d *selfDefenseController) BlocksTask(id TaskID, now time.Time) bool {
 }
 
 func (d *selfDefenseController) OwnsScheduler(now time.Time) bool {
-	return d != nil && d.ownsScheduler && d.incident.Active(now)
+	if d == nil || !d.ownsScheduler || d.scheduledActivityPreempts() {
+		return false
+	}
+	if d.retiringGeneration != 0 {
+		return d.stage == selfDefenseReleasePK || d.stage == selfDefenseReturnHome
+	}
+	return d.incident.Active(now) && (d.incident.Generation != d.completedGeneration ||
+		d.acceptedGeneration == d.incident.Generation)
 }
 
 func (d *selfDefenseController) attackerPresent(now time.Time) bool {
@@ -766,15 +1129,27 @@ func (d *selfDefenseController) readyEvaluation(reason string) TaskEvaluation {
 }
 
 func (d *selfDefenseController) waitOrReadyEvaluation(context TaskContext, operation string) TaskEvaluation {
-	if context.State.PendingOperation != "" {
+	if d.pkAckWaitActive(context.Now) {
 		return d.waitEvaluation(context, "defense:"+operation, d.stage.String(),
 			context.Now.Add(selfDefensePollInterval))
+	}
+	if d.stage == selfDefenseTravel || d.stage == selfDefenseFormation ||
+		d.stage == selfDefenseReturnHome {
+		return TaskEvaluation{Status: TaskStatusWaitingSnapshot,
+			TriggerReason: "defense_stage_wait", BlockReason: d.stage.String(),
+			NextEligibleAt: context.Now.Add(selfDefensePollInterval), PeriodKey: d.periodKey(),
+			RequiredLeases: context.State.RequiredLeases}
 	}
 	return d.readyEvaluation("defense_" + operation)
 }
 
 func (d *selfDefenseController) waitEvaluation(context TaskContext, operation, result string,
 	next time.Time) TaskEvaluation {
+	if !d.pkAckWaitActive(context.Now) {
+		return TaskEvaluation{Status: TaskStatusWaitingSnapshot, TriggerReason: "defense_stage_wait",
+			BlockReason: d.stage.String(), NextEligibleAt: next, PeriodKey: d.periodKey(),
+			Result: result, RequiredLeases: context.State.RequiredLeases}
+	}
 	return TaskEvaluation{Status: TaskStatusWaitingReceipt, TriggerReason: "defense_stage_wait",
 		BlockReason: d.stage.String(), NextEligibleAt: next, PeriodKey: d.periodKey(),
 		PendingOperation: operation, Result: result,
@@ -783,9 +1158,11 @@ func (d *selfDefenseController) waitEvaluation(context TaskContext, operation, r
 
 func (d *selfDefenseController) waitStep(operation, result string, next time.Time,
 	retain bool) TaskStepResult {
-	step := TaskStepResult{Status: TaskStatusWaitingReceipt,
+	_ = operation
+	status := TaskStatusWaitingSnapshot
+	step := TaskStepResult{Status: status,
 		TriggerReason: "defense_stage_wait", BlockReason: d.stage.String(),
-		NextEligibleAt: next, PeriodKey: d.periodKey(), PendingOperation: operation,
+		NextEligibleAt: next, PeriodKey: d.periodKey(),
 		Result: result}
 	if retain {
 		step.RetainLeases = []LeaseKind{LeaseAction, LeaseMovement}
@@ -793,7 +1170,17 @@ func (d *selfDefenseController) waitStep(operation, result string, next time.Tim
 	return step
 }
 
+func (d *selfDefenseController) pkAckWaitActive(now time.Time) bool {
+	if d == nil || d.pkAckDeadline.IsZero() || !now.Before(d.pkAckDeadline) {
+		return false
+	}
+	return d.stage == selfDefenseEnableButcher || d.stage == selfDefenseReleasePK
+}
+
 func (d *selfDefenseController) periodKey() string {
+	if d.retiringGeneration != 0 {
+		return fmt.Sprintf("defense:%d", d.retiringGeneration)
+	}
 	return fmt.Sprintf("defense:%d", d.incident.Generation)
 }
 
@@ -854,7 +1241,7 @@ func (b *Bot) selfDefenseTriggerEligible(now time.Time) bool {
 	if b == nil || b.operations == nil || !b.config.CombatShadow || !b.config.CombatCast ||
 		!b.loginReady || b.sessionRecoveryReason != "" || b.lifecycleBlocked ||
 		b.postRevivePending || b.CharacterLifeState() != CharacterLifeAlive ||
-		b.onboarder != nil && b.onboarder.Active() {
+		b.onboarder != nil && b.onboarder.Active() || b.phase7ActivityReservedLocally() {
 		return false
 	}
 	if b.activityDirector != nil && b.activityDirector.Snapshot().Gate != gsactivity.GateNormal {
@@ -963,16 +1350,22 @@ func (b *Bot) publishSelfDefenseIncident(castLauncher, targetNPCID uint32,
 	b.phase6DefenseDedupeAt = now
 	if active, found := b.operations.ActiveDefenseIncident(now); found &&
 		active.MapTemplateID == mapID && active.AttackerPlayerID == launcher.PlayerID &&
+		active.TongID != 0 && active.TongID == b.organizerTongID() &&
 		(b.selfDefense == nil || b.selfDefense.completedGeneration != active.Generation) {
 		b.log.Debug("SELF_DEFENSE_INCIDENT_COALESCED", "generation", active.Generation,
 			"map_id", mapID, "attacker_player_id", launcher.PlayerID,
 			"target_npc_id", targetNPCID)
 		return
 	}
+	tongID := b.organizerTongID()
+	if tongID == 0 {
+		return
+	}
 	incident := adminqueue.DefenseIncident{
 		MapTemplateID: mapID, X: target.Position.X, Y: target.Position.Y,
 		AttackerNPCID: launcher.ID, AttackerPlayerID: launcher.PlayerID,
 		TargetNPCID: targetNPCID, TargetPlayerID: target.PlayerID,
+		TongID:     tongID,
 		SourceRole: b.role, DeadlineUnixNano: now.Add(adminqueue.DefenseIncidentTTL).UnixNano(),
 	}
 	requestID, err := b.operations.PublishDefenseIncident(incident, now)
@@ -985,6 +1378,13 @@ func (b *Bot) publishSelfDefenseIncident(castLauncher, targetNPCID uint32,
 	b.log.Event("SELF_DEFENSE_INCIDENT_PUBLISHED", "request", requestID, "map_id", mapID,
 		"x", target.Position.X, "y", target.Position.Y,
 		"attacker_npc_id", launcher.ID, "attacker_player_id", launcher.PlayerID,
-		"target_npc_id", targetNPCID, "train_evidence", trainEvidence,
+		"target_npc_id", targetNPCID, "tong_id", tongID, "train_evidence", trainEvidence,
 		"train_target_npc_id", trainTargetNPCID)
+}
+
+func (b *Bot) organizerTongID() uint32 {
+	if b == nil || b.organizer == nil || !b.organizer.MembershipKnown() || !b.organizer.hasKinState {
+		return 0
+	}
+	return uint32(b.organizer.kinState.TongID)
 }

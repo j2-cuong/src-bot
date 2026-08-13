@@ -19,7 +19,6 @@ import (
 
 const (
 	shardAffinityOrganization = "organization"
-	shardAffinityTeam         = "team"
 )
 
 type shardConfig struct {
@@ -46,16 +45,8 @@ func configureRuntimeShard(arguments []string) error {
 	if err != nil {
 		return err
 	}
-	affinity := strings.ToLower(strings.TrimSpace(os.Getenv("BOT_SHARD_AFFINITY")))
-	if affinity == "" {
-		affinity = shardAffinityOrganization
-	}
-	configuredMaxActiveBots, err := configuredInt("BOT_FLEET_MAX_ACTIVE_BOTS", 0, 0, 960)
-	if err != nil {
-		return err
-	}
-	maxActiveBots := configuredMaxActiveBots
-	maxActiveBotsArgumentSet := false
+	affinity := shardAffinityOrganization
+	maxActiveBots := 0
 	seenArguments := make(map[string]struct{})
 
 	for position := 0; position < len(arguments); position++ {
@@ -102,16 +93,6 @@ func configureRuntimeShard(arguments []string) error {
 			if valueErr != nil {
 				return valueErr
 			}
-		case "--shard-affinity":
-			if _, duplicate := seenArguments[normalizedName]; duplicate {
-				return errors.New("--shard-affinity may only be specified once")
-			}
-			seenArguments[normalizedName] = struct{}{}
-			raw, valueErr := readValue()
-			if valueErr != nil {
-				return valueErr
-			}
-			affinity = strings.ToLower(strings.TrimSpace(raw))
 		case "--admin-base-port":
 			if _, duplicate := seenArguments[normalizedName]; duplicate {
 				return errors.New("--admin-base-port may only be specified once")
@@ -138,7 +119,6 @@ func configureRuntimeShard(arguments []string) error {
 			if valueErr != nil {
 				return valueErr
 			}
-			maxActiveBotsArgumentSet = true
 		default:
 			return fmt.Errorf("unknown argument %q", arguments[position])
 		}
@@ -146,12 +126,6 @@ func configureRuntimeShard(arguments []string) error {
 
 	if index >= count {
 		return fmt.Errorf("BOT_SHARD_INDEX/--shard-index must be between 0 and shard count minus 1")
-	}
-	if affinity != shardAffinityOrganization && affinity != shardAffinityTeam {
-		return errors.New("BOT_SHARD_AFFINITY/--shard-affinity must be organization or team")
-	}
-	if maxActiveBotsArgumentSet && maxActiveBots != configuredMaxActiveBots {
-		return errors.New("BOT_FLEET_MAX_ACTIVE_BOTS and --fleet-max-active-bots must match")
 	}
 	runtimeShardConfig = shardConfig{Index: index, Count: count, Affinity: affinity}
 	runtimeFleetMaxActiveBots = maxActiveBots
@@ -315,66 +289,54 @@ func validateShardFleetCeilings(partition *shardPartition) error {
 	if partition != nil && partition.active > 0 {
 		active = partition.active
 	}
-	allowUnbounded, err := configuredBool("BOT_FLEET_ALLOW_UNBOUNDED", false)
-	if err != nil {
-		return err
-	}
-	if releaseBuild && allowUnbounded {
-		return fmt.Errorf("BOT_FLEET_ALLOW_UNBOUNDED is forbidden in release builds")
-	}
 	behavior := botbehavior.DefaultConfig()
 	if active > 1 {
 		organizationConfig := organization.DefaultConfig()
 		type ceiling struct {
-			name               string
-			fallback, min, max int
+			name     string
+			fallback int
 		}
 		ceilings := []ceiling{
-			{name: "BOT_LOGIN_MAX_CONCURRENT", fallback: 4, min: 1, max: 32},
-			{name: "BOT_GS_HANDOFF_MAX_CONCURRENT", fallback: 16, min: 1, max: 64},
-			{name: "BOT_ORG_FRIEND_PACKET_BURST", fallback: organizationConfig.FriendshipPacketBurst, min: 1, max: 1000},
-			{name: "BOT_SKILL_RESET_START_BURST", fallback: behavior.SkillResetStartBurst, min: 1, max: 20},
-			{name: "BOT_ITEM_ACTIONS_PER_SECOND", fallback: behavior.ItemActionsPerSecond, min: 1, max: 100},
-			{name: "BOT_ITEM_ACTION_BURST", fallback: behavior.ItemActionBurst, min: 1, max: 500},
+			{name: "login concurrency", fallback: 4},
+			{name: "GS handoff concurrency", fallback: 16},
+			{name: "friendship packet burst", fallback: organizationConfig.FriendshipPacketBurst},
+			{name: "skill reset burst", fallback: behavior.SkillResetStartBurst},
+			{name: "item actions per second", fallback: behavior.ItemActionsPerSecond},
+			{name: "item action burst", fallback: behavior.ItemActionBurst},
 		}
 		for _, item := range ceilings {
-			value := effectiveShardCeiling(item.name, item.fallback, item.min, item.max)
-			if value < active {
-				return fmt.Errorf("%s=%d is smaller than %d active shards; increase the fleet total or reduce shard count", item.name, value, active)
+			if item.fallback < active {
+				return fmt.Errorf("%s=%d is smaller than %d active shards; reduce shard count", item.name, item.fallback, active)
 			}
 		}
 		optional := []ceiling{
-			{name: "BOT_COMBAT_AURA_DAMAGE_QUOTA", fallback: behavior.AuraDamageQuota, min: 0, max: 300},
-			{name: "BOT_COMBAT_MAX_CONCURRENT_ENGAGED", fallback: behavior.MaxConcurrentEngaged, min: 0, max: 1000},
+			{name: "combat aura quota", fallback: behavior.AuraDamageQuota},
+			{name: "combat engagement quota", fallback: behavior.MaxConcurrentEngaged},
 		}
 		for _, item := range optional {
-			value := effectiveShardCeiling(item.name, item.fallback, item.min, item.max)
-			if value > 0 && value < active {
-				return fmt.Errorf("%s=%d cannot be divided across %d active shards without exceeding the fleet ceiling", item.name, value, active)
+			if item.fallback > 0 && item.fallback < active {
+				return fmt.Errorf("%s=%d cannot be divided across %d active shards", item.name, item.fallback, active)
 			}
 		}
 	}
-	if err := validateShardCeilingPair("BOT_PACKETS_PER_SECOND", behavior.PacketsPerSecond,
-		"BOT_PACKET_BURST", behavior.PacketBurst, 100000, active, allowUnbounded); err != nil {
+	if err := validateShardCeilingPair("process packet rate", behavior.PacketsPerSecond,
+		"process packet burst", behavior.PacketBurst, active); err != nil {
 		return err
 	}
-	if err := validateShardCeilingPair("BOT_GS_PACKETS_PER_SECOND", 72,
-		"BOT_GS_PACKET_BURST", 16, 100000, active, allowUnbounded); err != nil {
+	if err := validateShardCeilingPair("GS packet rate", runtimeGSPacketRate,
+		"GS packet burst", runtimeGSPacketBurst, active); err != nil {
 		return err
 	}
-	return validateShardCeilingPair("BOT_GS_COMBAT_COST_PER_SECOND", 36,
-		"BOT_GS_COMBAT_COST_BURST", 16, 100000, active, allowUnbounded)
+	return validateShardCeilingPair("GS combat cost rate", runtimeGSCombatCostRate,
+		"GS combat cost burst", runtimeGSCombatCostBurst, active)
 }
 
 func validateShardCeilingPair(rateName string, rateFallback int, burstName string, burstFallback int,
-	maximum, active int, allowUnbounded bool) error {
-	rate := effectiveShardCeiling(rateName, rateFallback, 0, maximum)
-	burst := effectiveShardCeiling(burstName, burstFallback, 0, maximum)
+	active int) error {
+	rate := rateFallback
+	burst := burstFallback
 	if rate <= 0 || burst <= 0 {
-		if allowUnbounded && rate <= 0 && burst <= 0 {
-			return nil
-		}
-		return fmt.Errorf("%s=%d and %s=%d must both be positive for %d active shards; set BOT_FLEET_ALLOW_UNBOUNDED=true only for an intentional unbounded run",
+		return fmt.Errorf("%s=%d and %s=%d must both be positive for %d active shards",
 			rateName, rate, burstName, burst, active)
 	}
 	if rate < active {
@@ -384,18 +346,6 @@ func validateShardCeilingPair(rateName string, rateFallback int, burstName strin
 		return fmt.Errorf("%s=%d is smaller than %d active shards", burstName, burst, active)
 	}
 	return nil
-}
-
-func effectiveShardCeiling(name string, fallback, minimum, maximum int) int {
-	raw := strings.TrimSpace(os.Getenv(name))
-	if raw == "" {
-		return fallback
-	}
-	value, err := strconv.Atoi(raw)
-	if err != nil || value < minimum || value > maximum {
-		return fallback
-	}
-	return value
 }
 
 func configureShardProcessRuntime(partition *shardPartition) error {

@@ -69,7 +69,7 @@ func handleLicenseCommand(arguments []string) (bool, error) {
 		return true, nil
 	case "--help", "-h", "/?":
 		fmt.Println("Usage:")
-		fmt.Println("  loginprobe.exe [--shard-count N --shard-index I --shard-affinity organization|team --admin-base-port P]")
+		fmt.Println("  loginprobe.exe [--shard-count N --shard-index I --admin-base-port P --fleet-max-active-bots N]")
 		if releaseBuild {
 			fmt.Println("  loginprobe.exe --machine-request   write activation-request.ktact for the issuer")
 		} else {

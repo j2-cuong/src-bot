@@ -71,10 +71,13 @@ type credentialBlock struct {
 	Until     time.Time
 }
 
-// roleCreateWarnAfter là số lần tạo nhân vật hỏng liên tiếp trước khi in một
-// dòng cảnh báo cho người vận hành. Đây CHỈ là chẩn đoán — nó không chặn tài
-// khoản, vì lý do UNKNOWN không chứng minh được tên hỏng.
-const roleCreateWarnAfter = 3
+// Unknown create failures are bounded per worker run. A manual start clears
+// the quarantine, but automatic reconciliation must not loop forever.
+const (
+	roleCreateWarnAfter       = 3
+	roleCreateQuarantineAfter = 5
+	roleCreateQuarantine      = 30 * time.Minute
+)
 
 type botWorkerLease struct {
 	account *processLease
@@ -101,7 +104,7 @@ func newBotController(vault *accountvault.Vault, registrar *registration.Registr
 	partition *shardPartition, desired *desiredStateStore, adminRoute adminRoutingConfig,
 	leaseScope string, port int, gameVersion int32, nativePlace uint16) *botController {
 	workerCtx, stopWorkers := context.WithCancel(context.Background())
-	policy := loginPolicyFromEnvironment()
+	policy := loginPolicyFromCode()
 	return &botController{
 		vault:       vault,
 		registrar:   registrar,
@@ -135,31 +138,13 @@ type loginPolicy struct {
 	StableAfter   time.Duration
 }
 
-func loginPolicyFromEnvironment() loginPolicy {
+func loginPolicyFromCode() loginPolicy {
 	policy := loginPolicy{
 		MaxConcurrent: 4,
 		StartInterval: 500 * time.Millisecond,
 		BackoffMin:    5 * time.Second,
 		BackoffMax:    5 * time.Minute,
 		StableAfter:   2 * time.Minute,
-	}
-	if value := envInt("BOT_LOGIN_MAX_CONCURRENT", policy.MaxConcurrent); value >= 1 && value <= 32 {
-		policy.MaxConcurrent = value
-	}
-	if value := envInt("BOT_LOGIN_START_INTERVAL_MS", int(policy.StartInterval/time.Millisecond)); value >= 100 && value <= 10000 {
-		policy.StartInterval = time.Duration(value) * time.Millisecond
-	}
-	if value := envInt("BOT_RECONNECT_MIN_SECONDS", int(policy.BackoffMin/time.Second)); value >= 1 {
-		policy.BackoffMin = time.Duration(value) * time.Second
-	}
-	if value := envInt("BOT_RECONNECT_MAX_SECONDS", int(policy.BackoffMax/time.Second)); value >= 1 {
-		policy.BackoffMax = time.Duration(value) * time.Second
-	}
-	if policy.BackoffMax < policy.BackoffMin {
-		policy.BackoffMax = policy.BackoffMin
-	}
-	if value := envInt("BOT_RECONNECT_STABLE_SECONDS", int(policy.StableAfter/time.Second)); value >= 1 {
-		policy.StableAfter = time.Duration(value) * time.Second
 	}
 	baseInterval := policy.StartInterval
 	policy.MaxConcurrent = shardFleetInt(policy.MaxConcurrent)
@@ -463,7 +448,7 @@ func (controller *botController) StartBatch(ctx context.Context, count int) (bat
 	if _, ok := batchSizes[count]; !ok {
 		return batchStartResult{}, adminapi.ErrConflict
 	}
-	return controller.startSelection(ctx, count, fmt.Sprintf("batch_%d", count), true, count == 10 || count == 20)
+	return controller.startSelection(ctx, count, fmt.Sprintf("batch_%d", count), true, true)
 }
 
 // teamCounts là các mốc số PT được phép, khớp danh sách trắng của Thẻ Admin.
@@ -579,7 +564,7 @@ type organizationSeedSelection struct {
 }
 
 func selectOrganizationSeed20(metadata []accountvault.Account) (organizationSeedSelection, error) {
-	config := organizationConfigFromEnvironment()
+	config := organizationConfigFromCode()
 	if config.KinPartySize < 1 || config.KinPartySize > 2 {
 		return organizationSeedSelection{}, fmt.Errorf("%w: batch 20 requires KinPartySize in 1..2",
 			adminapi.ErrConflict)
@@ -781,6 +766,81 @@ func uniqueSelectedAccounts(metadata []accountvault.Account) bool {
 	return true
 }
 
+// selectOrganizationCompleteBatch prevents a sequential catalog slice from
+// cutting the founding roster at exactly the roles needed by Kin/Tong rituals.
+// Every selected Kin leader brings the whole configured team (including the
+// assistant); remaining slots retain stable catalog order.
+func selectOrganizationCompleteBatch(metadata []accountvault.Account, count int) ([]accountvault.Account, error) {
+	if count <= 0 || count > len(metadata) {
+		return nil, fmt.Errorf("%w: invalid organization-aware batch size %d", adminapi.ErrConflict, count)
+	}
+	ordered := append([]accountvault.Account(nil), metadata...)
+	sort.SliceStable(ordered, func(left, right int) bool {
+		if ordered[left].Sequence != ordered[right].Sequence {
+			return ordered[left].Sequence < ordered[right].Sequence
+		}
+		return strings.ToLower(ordered[left].Username) < strings.ToLower(ordered[right].Username)
+	})
+
+	leaders := make([]accountvault.Account, 0)
+	for _, account := range ordered {
+		if account.TeamPosition == 1 && account.KinName != "" && account.TongName != "" &&
+			account.KinLeaderName != "" && strings.EqualFold(account.RoleName, account.KinLeaderName) {
+			leaders = append(leaders, account)
+		}
+	}
+	sort.SliceStable(leaders, func(left, right int) bool {
+		if leaders[left].KinLeaderOffice != leaders[right].KinLeaderOffice {
+			return leaders[left].KinLeaderOffice > leaders[right].KinLeaderOffice
+		}
+		return leaders[left].Sequence < leaders[right].Sequence
+	})
+
+	selected := make([]accountvault.Account, 0, count)
+	seen := make(map[string]struct{}, count)
+	selectedTeams := make(map[uint16]struct{})
+	appendAccount := func(account accountvault.Account) {
+		key := strings.ToLower(strings.TrimSpace(account.Username))
+		if key == "" {
+			return
+		}
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		selected = append(selected, account)
+	}
+
+	for _, leader := range leaders {
+		if _, exists := selectedTeams[leader.TeamNumber]; exists {
+			continue
+		}
+		team, complete := completeConfiguredTeam(ordered, leader)
+		if !complete {
+			return nil, fmt.Errorf("%w: Kin leader %s has no complete configured team",
+				adminapi.ErrConflict, leader.RoleName)
+		}
+		if len(selected)+len(team) > count {
+			break
+		}
+		for _, account := range team {
+			appendAccount(account)
+		}
+		selectedTeams[leader.TeamNumber] = struct{}{}
+	}
+	for _, account := range ordered {
+		if len(selected) >= count {
+			break
+		}
+		appendAccount(account)
+	}
+	if len(selected) != count || !uniqueSelectedAccounts(selected) {
+		return nil, fmt.Errorf("%w: cannot build a unique organization-aware batch of %d",
+			adminapi.ErrConflict, count)
+	}
+	return selected, nil
+}
+
 func logOrganizationSeed(selection organizationSeedSelection, selected []accountvault.Account, requested int) {
 	sequences := make([]string, 0, len(selected))
 	for _, account := range selected {
@@ -862,6 +922,7 @@ func (controller *botController) startSelection(ctx context.Context, count int, 
 	}
 	selectedMetadata := metadata[:selectedCount]
 	useOrganizationSeed := preferOrganizationSeed && selectedCount <= 20
+	useOrganizationCompleteBatch := preferOrganizationSeed && selectedCount > 20
 	if useOrganizationSeed {
 		seed, selectErr := selectOrganizationSeed20(metadata)
 		if selectErr != nil {
@@ -869,6 +930,13 @@ func (controller *botController) startSelection(ctx context.Context, count int, 
 		}
 		selectedMetadata = seed.accounts[:selectedCount]
 		logOrganizationSeed(seed, selectedMetadata, count)
+	} else if useOrganizationCompleteBatch {
+		selection, selectErr := selectOrganizationCompleteBatch(metadata, selectedCount)
+		if selectErr != nil {
+			return batchStartResult{}, selectErr
+		}
+		selectedMetadata = selection
+		fmt.Printf("BOT_BATCH_ORG_COMPLETE requested=%d selected=%d\n", count, len(selectedMetadata))
 	}
 	if len(explicit) > 0 {
 		// Lựa chọn theo PT đã chốt danh sách tài khoản từ trước; trần quota vẫn
@@ -900,7 +968,7 @@ func (controller *botController) startSelection(ctx context.Context, count int, 
 		return result, fmt.Errorf("%w: selection is missing %d catalog credentials",
 			adminapi.ErrConflict, result.Missing)
 	}
-	if useOrganizationSeed && len(credentials) > 0 &&
+	if (useOrganizationSeed || useOrganizationCompleteBatch) && len(credentials) > 0 &&
 		(controller.partition.config.Affinity != shardAffinityOrganization || runtimeCoordinator == nil) {
 		return result, fmt.Errorf("%w: organization seed requires organization shard affinity and coordinator",
 			adminapi.ErrConflict)
@@ -1197,6 +1265,17 @@ func (controller *botController) startCredentialWithLeases(credential accountvau
 						"ROLE_CREATE_PERSISTENT_FAILURE account=%s role=%s attempts=%d reason=%s hint=%q\n",
 						record.Username, record.RoleName, roleCreateStreak, result.Reason,
 						"server từ chối tạo nhân vật nhiều lần mà không nêu lý do xác định; kiểm tra tên trong data_account rồi chạy lại tools/accountpack nếu vẫn lặp")
+				}
+				if roleCreateStreak >= roleCreateQuarantineAfter {
+					until := time.Now().Add(roleCreateQuarantine)
+					controller.mu.Lock()
+					controller.blocked[usernameKey] = credentialBlock{Until: until}
+					controller.mu.Unlock()
+					fmt.Fprintf(os.Stderr,
+						"ROLE_CREATE_QUARANTINED account=%s role=%s attempts=%d reason=%s until=%s\n",
+						record.Username, record.RoleName, roleCreateStreak, result.Reason,
+						until.Format(time.RFC3339))
+					return
 				}
 			} else {
 				roleCreateStreak = 0

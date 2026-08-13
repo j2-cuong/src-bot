@@ -335,8 +335,8 @@ func (controller *PrestigeController) Reconcile(context TaskContext) TaskEvaluat
 		return controller.reconcileConversion(context.Now)
 	case prestigePhaseUseToken:
 		if !controller.unknownSince.IsZero() && !context.Now.Before(controller.reconnectDeadline()) {
-			return prestigeEvaluation(TaskStatusWaitingReceipt, "prestige_prewrite_snapshot_recovery",
-				"reconnect_required", controller.reconnectDeadline(), controller.period, []LeaseKind{LeaseItem})
+			return prestigeEvaluation(TaskStatusWaitingData, "prestige_prewrite_snapshot_recovery",
+				"reconnect_required", controller.reconnectDeadline(), controller.period, nil)
 		}
 		if !controller.nextTry.IsZero() && context.Now.Before(controller.nextTry) {
 			return prestigeEvaluation(TaskStatusCooldown, "prestige_use_backoff", "item_send_backoff",
@@ -348,8 +348,8 @@ func (controller *PrestigeController) Reconcile(context TaskContext) TaskEvaluat
 		return controller.reconcileUse(context.Now)
 	case prestigePhaseRelease:
 		if !controller.unknownSince.IsZero() {
-			return prestigeEvaluation(TaskStatusWaitingReceipt, "prestige_context_release_recovery", "reconnect_required",
-				controller.reconnectDeadline(), controller.period, []LeaseKind{LeaseItem})
+			return prestigeEvaluation(TaskStatusWaitingExternal, "prestige_context_release_recovery", "reconnect_required",
+				controller.reconnectDeadline(), controller.period, nil)
 		}
 		return prestigeEvaluation(TaskStatusReady, "prestige_terminal_release", "", time.Time{}, controller.period, []LeaseKind{})
 	default:
@@ -631,9 +631,9 @@ func (controller *PrestigeController) reconcileConversion(now time.Time) TaskEva
 	summary := controller.snapshotInventory()
 	state, reputeKnown := controller.repute.Get(controller.selected.Repute.Camp, controller.selected.Repute.Class)
 	if level >= uint8(len(summary.TokenKnown)) || !summary.TokenKnown[level] || !summary.MoneyKnown || !reputeKnown {
-		return prestigeEvaluation(TaskStatusWaitingReceipt, "prestige_convert_snapshot_unknown", "",
+		return prestigeEvaluation(TaskStatusWaitingData, "prestige_convert_snapshot_unknown", "",
 			now.Add(taskPollInterval),
-			controller.period, []LeaseKind{LeaseItem})
+			controller.period, nil)
 	}
 	baseline := controller.conversion.Baseline
 	converted := baseline.CurrencyCount >= PrestigeConvertCost &&
@@ -807,9 +807,9 @@ func (controller *PrestigeController) reconcileUse(now time.Time) TaskEvaluation
 	summary := controller.snapshotInventory()
 	state, known := controller.repute.Get(controller.selected.Repute.Camp, controller.selected.Repute.Class)
 	if level >= uint8(len(summary.TokenKnown)) || !summary.TokenKnown[level] || !known {
-		return prestigeEvaluation(TaskStatusWaitingReceipt, "prestige_use_snapshot_unknown", "",
+		return prestigeEvaluation(TaskStatusWaitingData, "prestige_use_snapshot_unknown", "",
 			now.Add(taskPollInterval),
-			controller.period, []LeaseKind{LeaseItem})
+			controller.period, nil)
 	}
 	baseline := controller.use.Baseline
 	inventoryAdvanced := summary.Revision > baseline.InventoryRevision || controller.reconnectAdopted
@@ -881,8 +881,8 @@ func (controller *PrestigeController) stepRelease(now time.Time) TaskStepResult 
 				controller.unknownSince = now.Add(-controller.config.ReconnectAfter)
 				controller.event("PRESTIGE_CONTEXT_RELEASE_FAILED", "period", controller.period,
 					"reason", controller.terminalReason, "observed_at", now.Format(time.RFC3339Nano))
-				return prestigeStep(TaskStatusWaitingReceipt, "prestige_context_release_recovery", "reconnect_required",
-					controller.reconnectDeadline(), controller.period, []LeaseKind{LeaseItem})
+				return prestigeStep(TaskStatusFailedSafe, "prestige_context_release_recovery", "context_release_failed",
+					time.Time{}, controller.period, nil)
 			}
 		} else {
 			controller.event("PRESTIGE_CONTEXT_RELEASE_LOST", "period", controller.period,
@@ -908,8 +908,8 @@ func (controller *PrestigeController) stepDataUnknown(now time.Time, reason stri
 	if controller.unknownSince.IsZero() {
 		controller.unknownSince = now
 	}
-	return prestigeStep(TaskStatusWaitingReceipt, reason, "active_context_waiting_authoritative_snapshot",
-		controller.reconnectDeadline(), controller.period, []LeaseKind{LeaseItem})
+	return prestigeStep(TaskStatusWaitingData, reason, "active_context_waiting_authoritative_snapshot",
+		controller.reconnectDeadline(), controller.period, nil)
 }
 
 func (controller *PrestigeController) ensureOwnership(generation uint64, now time.Time, phase string) bool {

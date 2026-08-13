@@ -118,6 +118,18 @@ func (r *RepairController) Active() bool {
 	return r != nil && (r.active || r.waiting != repairWaitNone)
 }
 
+func (r *RepairController) InFlight() bool {
+	if r == nil {
+		return false
+	}
+	switch r.waiting {
+	case repairWaitGrant, repairWaitPrepare, repairWaitDurability:
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *RepairController) HasDamagedEquipment() bool {
 	if r == nil || r.inventory == nil {
 		return false

@@ -48,27 +48,28 @@ type Organizer struct {
 	rallyNeedTeam   bool
 	rallyPriorityAt time.Time
 
-	lastCashRequest   time.Time
-	cashRequestID     string
-	lastState         string
-	lastStateAt       time.Time
-	pendingFriends    []pendingFriendRequest
-	friends           map[uint32]gsfriend.State
-	friendsKnown      bool
-	pendingPlan       *pendingOrganizationPlan
-	holding           bool
-	stateRevision     uint64
-	kinRosterRevision uint64
-	tongBaseRevision  uint64
-	lastStepError     error
-	pendingMemoAt     time.Time
-	pendingMemoOK     bool
-	pendingMemoReason string
-	pendingMemoValid  bool
-	loginReadyAt      time.Time
-	membershipProbeAt time.Time
-	membershipRetryAt time.Time
-	teamBindingToken  TeamBindingToken
+	lastCashRequest     time.Time
+	cashRequestID       string
+	lastState           string
+	lastStateAt         time.Time
+	pendingFriends      []pendingFriendRequest
+	friends             map[uint32]gsfriend.State
+	friendsKnown        bool
+	pendingPlan         *pendingOrganizationPlan
+	holding             bool
+	stateRevision       uint64
+	kinRosterRevision   uint64
+	tongBaseRevision    uint64
+	lastStepError       error
+	pendingMemoAt       time.Time
+	pendingMemoOK       bool
+	pendingMemoReason   string
+	pendingMemoValid    bool
+	loginReadyAt        time.Time
+	membershipProbeAt   time.Time
+	membershipRetryAt   time.Time
+	membershipRequestID uint32
+	teamBindingToken    TeamBindingToken
 
 	// Keep organization packets in the session as well as the shared
 	// coordinator. snapshot() is rebuilt every Tick, so omitting these fields
@@ -279,16 +280,15 @@ func (o *Organizer) MembershipKnown() bool {
 
 func (o *Organizer) MarkLoginReady(now time.Time) {
 	if o != nil {
-		o.friendsKnown = true
+		// The legacy friend stream has no end marker. Login completion therefore
+		// cannot prove that an empty local list is an authoritative empty list.
 		o.loginReadyAt = now
 		o.invalidateTaskPendingMemo()
 	}
 }
 
-// SettleMembership bootstraps the authoritative no-Kin state that the server
-// does not send for characters without a Kin. A full roster probe protects
-// reconnecting members whose KINSTATE is merely late; after the bounded login
-// window, silence means this session can safely start organization work.
+// SettleMembership asks GS for authoritative membership. Packet silence is not
+// evidence of KinID=0 and therefore never opens organization mutation.
 func (o *Organizer) SettleMembership(now time.Time) {
 	if !o.Active() || o.hasKinState || o.loginReadyAt.IsZero() {
 		return
@@ -297,29 +297,39 @@ func (o *Organizer) SettleMembership(now time.Time) {
 	if o.hasKinState {
 		return
 	}
-	if o.membershipProbeAt.IsZero() && !now.Before(o.membershipRetryAt) {
-		if err := o.send.Send(gskin.BuildRefreshFull()); err != nil {
+	if (o.membershipProbeAt.IsZero() || now.Sub(o.membershipProbeAt) >= loginSnapshotHardDeadline) &&
+		!now.Before(o.membershipRetryAt) {
+		o.membershipRequestID = organizationRequestID(o.generation,
+			uint32(now.UnixNano()), o.role)
+		packet, buildErr := gsscript.BuildOrganizationMembershipQuery(o.membershipRequestID)
+		if buildErr != nil {
+			o.membershipRetryAt = now.Add(taskPollInterval)
+			o.log.Error("ORG_MEMBERSHIP_PROBE_BUILD_FAIL", "error", buildErr)
+			return
+		}
+		if err := o.send.Send(packet); err != nil {
 			o.membershipRetryAt = now.Add(taskPollInterval)
 			if !SendThrottled(err) {
 				o.log.Error("ORG_MEMBERSHIP_PROBE_FAIL", "error", err)
 			}
 		} else {
 			o.membershipProbeAt = now
-			o.log.Event("ORG_MEMBERSHIP_PROBE_SENT")
+			o.membershipRetryAt = now.Add(loginSnapshotHardDeadline)
+			o.log.Event("ORG_MEMBERSHIP_PROBE_SENT", "request_id", o.membershipRequestID)
 		}
 	}
-	if now.Before(o.loginReadyAt.Add(loginSnapshotHardDeadline)) {
-		return
-	}
+}
 
-	o.kinState = gskin.State{}
-	o.hasKinState = true
-	o.stateRevision++
-	o.coordinator.ObserveKinState(o.role, o.generation, o.kinState)
-	o.invalidateTaskPendingMemo()
-	o.log.Event("ORG_MEMBERSHIP_ASSUMED_NONE",
-		"waited_ms", now.Sub(o.loginReadyAt).Milliseconds(),
-		"probe_sent", !o.membershipProbeAt.IsZero())
+func organizationRequestID(generation uint64, nonce uint32, role string) uint32 {
+	value := uint32(generation) ^ uint32(generation>>32) ^ nonce
+	for _, char := range []byte(strings.ToLower(strings.TrimSpace(role))) {
+		value ^= uint32(char)
+		value *= 16777619
+	}
+	if value == 0 {
+		return 1
+	}
+	return value
 }
 
 func (o *Organizer) FriendSnapshot() ([]gsfriend.State, bool) {
@@ -513,6 +523,7 @@ func (o *Organizer) handleFriendAdded(payload []byte) {
 		return
 	}
 	o.coordinator.ConfirmFriendship(o.role, o.generation, added.Name)
+	o.friendsKnown = true
 	o.friends[added.PlayerID] = gsfriend.State{
 		PlayerID: added.PlayerID, PlayerIndex: added.PlayerIndex,
 		Name: added.Name, Online: added.PlayerIndex != 0,
@@ -597,6 +608,7 @@ func (o *Organizer) recordFriendState(friend gsfriend.State) {
 		return
 	}
 	o.friends[friend.PlayerID] = friend
+	o.friendsKnown = true
 	if friend.Name != "" && o.coordinator != nil {
 		o.coordinator.ConfirmFriendship(o.role, o.generation, friend.Name)
 	}
@@ -615,17 +627,7 @@ func (o *Organizer) handleKin(payload []byte, now time.Time) {
 			o.log.Error("ORG_KIN_STATE_PARSE_FAIL", "error", err)
 			return
 		}
-		o.kinState = state
-		o.hasKinState = true
-		if state.KinID == 0 {
-			o.kinRoster = nil
-			o.tongBase = nil
-			o.tongKins = nil
-		} else if state.TongID == 0 {
-			o.tongBase = nil
-			o.tongKins = nil
-		}
-		o.coordinator.ObserveKinState(o.role, o.generation, state)
+		o.applyAuthoritativeMembership(state, "kinstate")
 		o.log.Event("ORG_KIN_SYNC",
 			"kin_id", uint32(state.KinID), "member_id", uint32(state.MemberID),
 			"tong_id", uint32(state.TongID), "figure", state.Figure.Name())
@@ -737,7 +739,7 @@ func (o *Organizer) onCallback(callback gsscript.CallbackEvent, source string, n
 	// Chỉ ghi mức Event cho callback của tộc/bang. `CallClientScript` là đường
 	// chung của rất nhiều thứ trong game, ghi hết ở mức Event là log ngập.
 	organizationCallback := strings.HasPrefix(name, "Kin:") ||
-		strings.HasPrefix(name, "Tong:")
+		strings.HasPrefix(name, "Tong:") || strings.HasPrefix(name, "Relation:Bot")
 	if organizationCallback {
 		o.stateRevision++
 		o.log.Event("ORG_CALLBACK", "source", source, "name", name, "args", debug)
@@ -746,6 +748,39 @@ func (o *Organizer) onCallback(callback gsscript.CallbackEvent, source string, n
 	}
 
 	switch name {
+	case "Relation:BotMembership_C2":
+		requestID, okRequest := callback.Uint32(0)
+		kinID, okKin := callback.Uint32(1)
+		memberID, okMember := callback.Uint32(2)
+		tongID, okTong := callback.Uint32(3)
+		figure, okFigure := callback.Int(4)
+		if !okRequest || !okKin || !okMember || !okTong || !okFigure {
+			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", name, "args", debug)
+			return
+		}
+		if requestID != o.membershipRequestID || requestID == 0 {
+			o.log.Event("ORG_MEMBERSHIP_RESULT_STALE", "request_id", requestID,
+				"expected_request_id", o.membershipRequestID)
+			return
+		}
+		state := gskin.State{KinID: gsscript.KinID(kinID),
+			MemberID: gsscript.KinMemberID(memberID), TongID: gsscript.TongID(tongID),
+			Figure: gskin.Figure(figure)}
+		o.applyAuthoritativeMembership(state, "query")
+		o.membershipRequestID = 0
+		o.membershipRetryAt = time.Time{}
+
+	case "Relation:BotAddResult_C2":
+		requestID, okRequest := callback.Uint32(0)
+		target, okTarget := callback.String(1)
+		relationType, okType := callback.Int(2)
+		result, okResult := callback.Int(3)
+		if !okRequest || !okTarget || !okType || !okResult || relationType != 0 {
+			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", name, "args", debug)
+			return
+		}
+		o.coordinator.OnFriendshipResult(o.role, o.generation, target, requestID, result, now)
+
 	case "Kin:CreateKinResult_C2":
 		// Kin:CreateKinResult_C2(szKinName, nAttempt, nResult, szReason)
 		kinName, okName := callback.String(0)
@@ -1077,6 +1112,7 @@ func (o *Organizer) snapshot() organization.Snapshot {
 		TeamMembers:       o.team.MemberNames(),
 		TeamKnown:         o.team.SnapshotKnown(),
 		Kin:               o.kinState,
+		KinKnown:          o.hasKinState,
 		KinRoster:         o.kinRoster,
 		KinRosterRevision: o.kinRosterRevision,
 		TongBase:          o.tongBase,
@@ -1114,10 +1150,34 @@ func (o *Organizer) refreshMembershipFromViews() {
 	if state == o.kinState {
 		return
 	}
+	o.applyAuthoritativeMembership(state, "derived_view")
+}
+
+func (o *Organizer) applyAuthoritativeMembership(state gskin.State, source string) {
+	if o == nil || !o.registered {
+		return
+	}
+	changed := !o.hasKinState || state != o.kinState
 	o.kinState = state
 	o.hasKinState = true
-	o.stateRevision++
+	if state.KinID == 0 {
+		o.kinRoster = nil
+		o.tongBase = nil
+		o.tongKins = nil
+	} else if state.TongID == 0 {
+		o.tongBase = nil
+		o.tongKins = nil
+	}
+	if changed {
+		o.stateRevision++
+	}
 	o.coordinator.ObserveKinState(o.role, o.generation, state)
+	o.invalidateTaskPendingMemo()
+	if o.log != nil {
+		o.log.Event("ORG_MEMBERSHIP_AUTHORITATIVE", "source", source,
+			"kin_id", uint32(state.KinID), "member_id", uint32(state.MemberID),
+			"tong_id", uint32(state.TongID), "figure", state.Figure.Name())
+	}
 }
 
 // drainEvents ghi các sự kiện coordinator sinh ra vào log của phiên này.

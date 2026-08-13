@@ -140,6 +140,28 @@ func (controller *ShellTradeController) Active() bool {
 	return controller != nil && (controller.state != shellTradeIdle || len(controller.outbox) != 0)
 }
 
+// InFlight excludes packets that are merely queued behind the outbound
+// limiter. Once onSent advances the protocol, the server owns the outcome.
+func (controller *ShellTradeController) InFlight() bool {
+	if controller == nil {
+		return false
+	}
+	switch controller.state {
+	case shellTradePeerLock:
+		return !controller.ownLockSent.IsZero()
+	case shellTradeResult:
+		return true
+	case shellTradeWaiting:
+		return controller.requestSent
+	default:
+		return false
+	}
+}
+
+func (controller *ShellTradeController) AwaitingSnapshot() bool {
+	return controller != nil && controller.state == shellTradeInventorySync
+}
+
 func (controller *ShellTradeController) CompletedForPeriod(now time.Time) bool {
 	return controller != nil && controller.completedPeriod == now.Format("20060102")
 }

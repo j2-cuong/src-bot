@@ -96,11 +96,14 @@ const (
 )
 
 type FriendMutation struct {
-	Target    string
-	Scope     string
-	ScopeName string
-	Attempt   int
-	NextAt    time.Time
+	Target     string
+	Scope      string
+	ScopeName  string
+	Attempt    int
+	Sequence   uint64
+	NextAt     time.Time
+	RequestID  uint32
+	Generation uint64
 }
 
 type RitualMutation struct {
@@ -144,6 +147,7 @@ type Coordinator struct {
 	// friendRetries is shared by persistent-team and ritual friendship stars so
 	// an overlapping edge uses one bounded retry budget per direction.
 	friendRetries    map[string]map[string]friendRetry
+	friendSequences  map[string]map[string]uint64
 	lastFriendAction map[string]time.Time
 	friendTokens     float64
 	friendRefillAt   time.Time
@@ -164,6 +168,7 @@ func New(config Config, catalog *Catalog) *Coordinator {
 		kins:             make(map[string]*kinRuntime),
 		tongs:            make(map[string]*tongRuntime),
 		friendRetries:    make(map[string]map[string]friendRetry),
+		friendSequences:  make(map[string]map[string]uint64),
 		lastFriendAction: make(map[string]time.Time),
 		friendTokens:     float64(config.FriendshipPacketBurst),
 		startedAt:        time.Now(),
@@ -414,39 +419,53 @@ func (c *Coordinator) ConfirmPlanSent(role string, generation uint64, plan Plan,
 	if plan.FriendMutation.Target != "" {
 		roleKey := friendshipKey(role)
 		targetKey := friendshipKey(plan.FriendMutation.Target)
-		if c.friendRetries[roleKey] == nil {
-			c.friendRetries[roleKey] = make(map[string]friendRetry)
+		if !c.commitFriendshipSequence(roleKey, targetKey, plan.FriendMutation.Sequence) {
+			c.log("ORG_FRIEND_SEQUENCE_STALE",
+				"from", role,
+				"to", plan.FriendMutation.Target,
+				"sequence", plan.FriendMutation.Sequence,
+				"request_id", plan.FriendMutation.RequestID)
+		} else {
+			if c.friendRetries[roleKey] == nil {
+				c.friendRetries[roleKey] = make(map[string]friendRetry)
+			}
+			c.friendRetries[roleKey][targetKey] = friendRetry{
+				attempts:      plan.FriendMutation.Attempt,
+				sequence:      plan.FriendMutation.Sequence,
+				nextAt:        plan.FriendMutation.NextAt,
+				requestID:     plan.FriendMutation.RequestID,
+				generation:    plan.FriendMutation.Generation,
+				ackDeadline:   plan.FriendMutation.NextAt,
+				awaitingReply: true,
+			}
+			c.lastFriendAction[roleKey] = now
+			c.log("ORG_FRIEND_ADD_SENT",
+				"scope", plan.FriendMutation.Scope,
+				"name", plan.FriendMutation.ScopeName,
+				"from", role,
+				"to", plan.FriendMutation.Target,
+				"attempt", plan.FriendMutation.Attempt,
+				"sequence", plan.FriendMutation.Sequence,
+				"request_id", plan.FriendMutation.RequestID,
+				"retry_at", plan.FriendMutation.NextAt.Format(time.RFC3339))
 		}
-		c.friendRetries[roleKey][targetKey] = friendRetry{
-			attempts: plan.FriendMutation.Attempt,
-			nextAt:   plan.FriendMutation.NextAt,
-		}
-		c.lastFriendAction[roleKey] = now
-		c.log("ORG_FRIEND_ADD_SENT",
-			"scope", plan.FriendMutation.Scope,
-			"name", plan.FriendMutation.ScopeName,
-			"from", role,
-			"to", plan.FriendMutation.Target,
-			"attempt", plan.FriendMutation.Attempt,
-			"max_attempts", friendshipMaxAttempts,
-			"retry_at", plan.FriendMutation.NextAt.Format(time.RFC3339))
 	}
 	switch plan.RitualMutation.Kind {
 	case RitualMutationResetKinParty:
 		if kin := c.kins[strings.ToLower(plan.RitualMutation.Name)]; kin != nil {
-			kin.party = nil
+			clearKinParty(kin)
 			clear(kin.friendDone)
 			c.setKinState(kin, kinWaitParty, now, plan.RitualMutation.Reason)
 		}
 	case RitualMutationResetTongParty:
 		if tong := c.tongs[strings.ToLower(plan.RitualMutation.Name)]; tong != nil {
-			tong.party = nil
+			clearTongParty(tong)
 			clear(tong.friendDone)
 			c.setTongState(tong, tongWaitKins, now, plan.RitualMutation.Reason)
 		}
 	case RitualMutationBeginKinParty:
 		if kin := c.kins[strings.ToLower(plan.RitualMutation.Name)]; kin != nil && len(plan.RitualMutation.Party) != 0 {
-			kin.party = append([]string(nil), plan.RitualMutation.Party...)
+			c.freezeKinParty(kin, plan.RitualMutation.Party)
 			clear(kin.friendDone)
 			members := ""
 			if len(kin.party) > 1 {
@@ -895,6 +914,7 @@ func (c *Coordinator) ObserveKinState(role string, generation uint64, state gski
 		return
 	}
 	entry.snapshot.Kin = state
+	entry.snapshot.KinKnown = true
 	if state.KinID == 0 {
 		entry.snapshot.KinRoster = nil
 		c.resetCompletedKinForRole(role, "server_kin_missing")
@@ -902,7 +922,7 @@ func (c *Coordinator) ObserveKinState(role string, generation uint64, state gski
 			(kin.state == kinCreateReconcile ||
 				kin.state == kinBlocked && kin.blockedReason == "create_result_unconfirmed") &&
 			entry.snapshot.Generation != kin.createGeneration {
-			kin.party = nil
+			clearKinParty(kin)
 			kin.blockedReason = ""
 			kin.createConfirmed = false
 			kin.createGeneration = 0
@@ -919,7 +939,7 @@ func (c *Coordinator) ObserveKinState(role string, generation uint64, state gski
 			(tong.state == tongCreateReconcile ||
 				tong.state == tongBlocked && tong.blockedReason == "create_result_unconfirmed") &&
 			entry.snapshot.Generation != tong.createGeneration {
-			tong.party = nil
+			clearTongParty(tong)
 			tong.blockedReason = ""
 			tong.createConfirmed = false
 			tong.createGeneration = 0
@@ -1390,7 +1410,7 @@ func (c *Coordinator) RequestTeamDismiss(kind, name string) (TeamSummary, error)
 		c.log("ORG_PARTY_DISMISSED_BY_ADMIN", "kind", "kin", "kin", kin.spec.Name,
 			"members", strings.Join(kin.party, ","))
 		if kin.state <= kinCreate {
-			kin.party = nil
+			clearKinParty(kin)
 			c.setKinState(kin, kinWaitParty, time.Now(), "admin_dismiss")
 		}
 		return summary, nil
@@ -1414,7 +1434,7 @@ func (c *Coordinator) RequestTeamDismiss(kind, name string) (TeamSummary, error)
 		c.log("ORG_PARTY_DISMISSED_BY_ADMIN", "kind", "tong", "tong", tong.spec.Name,
 			"members", strings.Join(tong.party, ","))
 		if tong.state <= tongCreate {
-			tong.party = nil
+			clearTongParty(tong)
 			c.setTongState(tong, tongWaitKins, time.Now(), "admin_dismiss")
 		}
 		return summary, nil

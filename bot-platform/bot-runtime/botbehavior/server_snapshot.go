@@ -1587,6 +1587,8 @@ func buildEventSnapshot(bot *Bot, now time.Time) EventSnapshot {
 		return event
 	}
 	state := bot.activityDirector.Snapshot()
+	localReservation := !state.HasBinding && state.HasCandidate &&
+		bot.activityOccurrenceAccepted(state.Candidate)
 	// The role-local gate remains authoritative even while the shared calendar
 	// clock is warming up or stale. Clock uncertainty blocks candidate planning
 	// and admission; it must not pause normal work for an unselected role.
@@ -1594,7 +1596,16 @@ func buildEventSnapshot(bot *Bot, now time.Time) EventSnapshot {
 	event.WindowKnown = state.TimeKnown || state.HasCandidate || state.HasBinding
 	event.ActivityType = activityTypeFromProvider(state.Activity)
 	event.ActivityGate = ActivityGate(state.Gate)
+	if localReservation {
+		// A READY ReserveAt decision blocks fresh profile/training work while the
+		// native registration receipt is pending, but leaves ActivityBinding empty
+		// until authoritative role evidence supplies the exact run identity.
+		event.ActivityGate = ActivityGateEventReserved
+	}
 	event.Active = state.Gate != gsactivity.GateNormal && (state.HasCandidate || state.HasBinding)
+	if localReservation {
+		event.Active = true
+	}
 	if state.HasCandidate {
 		event.Window = EventWindowSnapshot{
 			ID: state.Candidate.OccurrenceID, Active: event.Active,

@@ -22,36 +22,23 @@ import (
 	"kiemthe/bot-platform/bot-runtime/registration"
 )
 
+const (
+	runtimeBishopPort        = 3517
+	runtimeCommandMaximumAge = 30 * time.Minute
+	runtimeGameProtocol      = 79
+	runtimeNativePlace       = 1
+)
+
 func runApplication() error {
-	port, err := configuredInt("BOT_BISHOP_PORT", 3517, 1, 65535)
-	if err != nil {
-		return err
-	}
-	handshakeOnly, err := configuredBool("BOT_HANDSHAKE_ONLY", false)
-	if err != nil {
-		return err
-	}
-	if handshakeOnly {
-		runHandshake(port)
-		return nil
-	}
+	port := runtimeBishopPort
 	_, runtimeMaxBots, err := effectiveRuntimeBotQuota()
 	if err != nil {
 		return err
 	}
-	commandMaxAgeSeconds, err := configuredInt("BOT_COMMAND_MAX_AGE_SECONDS", 1800, 300, 3600)
-	if err != nil {
-		return err
-	}
-	commandMaxAge := time.Duration(commandMaxAgeSeconds) * time.Second
-	gameVersion, err := configuredInt("BOT_GAME_PROTOCOL_VERSION", 79, 0, 255)
-	if err != nil {
-		return err
-	}
-	nativePlace, err := configuredInt("BOT_NATIVE_PLACE", 1, 1, 8)
-	if err != nil {
-		return err
-	}
+	commandMaxAge := runtimeCommandMaximumAge
+	commandMaxAgeSeconds := int(commandMaxAge / time.Second)
+	gameVersion := runtimeGameProtocol
+	nativePlace := runtimeNativePlace
 
 	databaseConfig, err := registrationConfigFromEnvironment()
 	if err != nil {
@@ -72,6 +59,7 @@ func runApplication() error {
 		return fmt.Errorf("open account catalog: %w", err)
 	}
 	catalog := vault.List()
+	fmt.Printf("ROLE_NAME_CATALOG_OK records=%d policy=cp_utf8_width16\n", len(catalog))
 	partition := newShardPartition(catalog, runtimeShardConfig)
 	chatRoleOwners := make(map[string]int, len(catalog))
 	for _, account := range catalog {

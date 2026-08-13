@@ -45,7 +45,6 @@ type loggerIdentity struct {
 // Logger attaches a stable, non-reversible bot ID to each line.
 type Logger struct {
 	identity *loggerIdentity
-	verbose  bool
 }
 
 var consoleMutex sync.Mutex
@@ -70,14 +69,13 @@ func SetConsoleFilter(filter func(string) bool) {
 
 // New creates a logger for one live bot session. Sampling is claimed only when
 // this session reaches a configured runtime state.
-func New(verbose bool) *Logger {
+func New() *Logger {
 	sessionID := loggerSequence.Add(1)
 	return &Logger{
 		identity: &loggerIdentity{
 			sessionID: sessionID,
 			botID:     fmt.Sprintf("p%d-s%06d", os.Getpid(), sessionID),
 		},
-		verbose: verbose,
 	}
 }
 
@@ -147,9 +145,6 @@ func (l *Logger) ObserveState(states ...string) {
 func (l *Logger) Verbose() bool {
 	if l == nil || l.identity == nil || !l.sampled() {
 		return false
-	}
-	if l.verbose {
-		return true
 	}
 	return activeConfig().hasDetailLevel()
 }
@@ -244,9 +239,6 @@ func (l *Logger) enabled(group logGroup, required logLevel) bool {
 		return false
 	}
 	configured := activeConfig().level(group)
-	if l.verbose && configured < levelDetail {
-		configured = levelDetail
-	}
 	if configured < required {
 		return false
 	}
@@ -436,14 +428,14 @@ func filterTaskTransition(mode taskTransitionMode, keyValues []any) (bool, []any
 	switch newStatus {
 	case "FAILED_SAFE", "FAILED_RETRYABLE":
 		keep = true
-	case "WAITING_RECEIPT":
+	case "WAITING_RECEIPT", "WAITING_SNAPSHOT":
 		keep = true
 	case "DONE_FOR_PERIOD", "WAITING_DATA", "WAITING_EXTERNAL", "PARKED":
 		keep = oldStatus != newStatus
 	case "READY", "COOLDOWN", "NOT_APPLICABLE":
 		keep = oldStatus == "FAILED_SAFE" || oldStatus == "FAILED_RETRYABLE" ||
 			oldStatus == "WAITING_DATA" || oldStatus == "WAITING_EXTERNAL" ||
-			oldStatus == "WAITING_RECEIPT"
+			oldStatus == "WAITING_RECEIPT" || oldStatus == "WAITING_SNAPSHOT"
 	}
 	if !keep {
 		return false, nil

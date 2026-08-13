@@ -36,6 +36,9 @@ type Config struct {
 	Phase7ScheduleTimezone          string
 	Phase7ScheduleRevision          string
 	Phase7Schedule                  gsactivity.ScheduleConfig
+	// TongKimCamp is immutable character catalog data: 1 is Song, 2 is Jin.
+	// It is not a behavior switch and cannot be overridden by the client env.
+	TongKimCamp uint8
 	// Phase7ClockScope identifies one authoritative GS endpoint inside this
 	// process. Runtime code supplies it; it is not a user-facing setting.
 	Phase7ClockScope              string
@@ -84,6 +87,10 @@ type Config struct {
 	// leases so mass login cannot mutate many skill tables in one frame.
 	SkillResetStartsPerSecond float64
 	SkillResetStartBurst      int
+	// SkillAllocationScope identifies the connected GameServer endpoint. Skill
+	// reset admission and point packets are limited per GS, not across unrelated
+	// GameServers in the same bot process.
+	SkillAllocationScope string
 	// Shadow budgets bound passive target planning and post-revive stabilization.
 	CombatCandidateCap   int
 	CombatProposalTTL    time.Duration
@@ -328,20 +335,21 @@ type Config struct {
 // nặng chứ không làm bot lần lượt nghỉ combat.
 func DefaultConfig() Config {
 	return Config{
-		Phase7Enabled:                   false,
-		Phase7ClockEnabled:              false,
+		Phase7Enabled:                   true,
+		Phase7ClockEnabled:              true,
 		Phase7WorldBossEnabled:          false,
-		Phase7TongKimEnabled:            false,
+		Phase7TongKimEnabled:            true,
 		Phase7QinEnabled:                false,
 		Phase7BHDEnabled:                false,
 		Phase7TerritoryEnabled:          false,
 		Phase7SiegeEnabled:              false,
 		Phase7AcceptUnscheduledEvidence: false,
-		Phase7ScheduleTimezone:          "",
+		Phase7ScheduleTimezone:          "Asia/Bangkok",
 		Phase7ClockRefreshInterval:      5 * time.Minute,
 		Phase7ClockStaleAfter:           15 * time.Minute,
 		Phase7ClockDiscontinuityLimit:   2 * time.Minute,
-		ServerClockEnabled:              false,
+		ServerClockEnabled:              true,
+		ServerClockTimezone:             "Asia/Bangkok",
 		ServerClockRefreshInterval:      5 * time.Minute,
 		ServerClockStaleAfter:           15 * time.Minute,
 		ServerClockDiscontinuityLimit:   2 * time.Minute,
@@ -355,13 +363,13 @@ func DefaultConfig() Config {
 		Phase8YoulongDirectEnabled:      false,
 		Phase8YoulongHooksReady:         false,
 		ChatEnabled:                     false,
-		CombatShadow:                    false,
-		CombatCast:                      false,
-		CombatBuff:                      false,
-		CombatAllocate:                  false,
-		CombatBook:                      false,
-		CombatFormation:                 false,
-		CombatViewEquip:                 false,
+		CombatShadow:                    true,
+		CombatCast:                      true,
+		CombatBuff:                      true,
+		CombatAllocate:                  true,
+		CombatBook:                      true,
+		CombatFormation:                 true,
+		CombatViewEquip:                 true,
 		SkillPointBudgetPerSecond:       SkillPointBudgetPerSecondDefault,
 		SkillResetStartsPerSecond:       4,
 		SkillResetStartBurst:            2,

@@ -20,7 +20,7 @@ func effectiveRuntimeBotQuota() (string, uint32, error) {
 	}
 	configuredMaxBots := runtimeFleetMaxActiveBots
 	if configuredMaxBots < 0 || configuredMaxBots > int(licensedMaxBots) {
-		return "", 0, fmt.Errorf("BOT_FLEET_MAX_ACTIVE_BOTS must be between 0 and %d", licensedMaxBots)
+		return "", 0, fmt.Errorf("--fleet-max-active-bots must be between 0 and %d", licensedMaxBots)
 	}
 	// The machine marker stores the configured policy. Zero must stay zero so a
 	// live license ceiling change does not look like a conflicting fleet config.

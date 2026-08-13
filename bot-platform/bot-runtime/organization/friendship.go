@@ -8,11 +8,22 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsscript"
 )
 
-const friendshipMaxAttempts = 3
+const (
+	friendResultFailed    int32 = 0
+	friendResultSucceeded int32 = 1
+	friendResultExists    int32 = 2
+	friendResultOffline   int32 = 3
+)
 
 type friendRetry struct {
-	attempts int
-	nextAt   time.Time
+	attempts      int
+	sequence      uint64
+	nextAt        time.Time
+	requestID     uint32
+	generation    uint64
+	ackDeadline   time.Time
+	awaitingReply bool
+	confirmed     bool
 }
 
 type friendshipScope struct {
@@ -58,10 +69,61 @@ func (c *Coordinator) ConfirmFriendship(role string, generation uint64, friend s
 		c.friendRetries[roleKey] = make(map[string]friendRetry)
 	}
 	retry := c.friendRetries[roleKey][friendKey]
-	retry.attempts = friendshipMaxAttempts
+	retry.attempts = 0
 	retry.nextAt = time.Time{}
+	retry.awaitingReply = false
+	retry.ackDeadline = time.Time{}
+	retry.confirmed = true
 	c.friendRetries[roleKey][friendKey] = retry
 	c.log("ORG_FRIEND_ADD_CONFIRMED", "role", role, "friend", friend)
+}
+
+// OnFriendshipResult consumes one exact GS/GC relation result. Delayed replies
+// from an older retry or reconnect cannot complete the current flight.
+func (c *Coordinator) OnFriendshipResult(role string, generation uint64, friend string,
+	requestID uint32, result int32, now time.Time) {
+
+	if c == nil || requestID == 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.roleForGenerationLocked(role, generation) == nil {
+		return
+	}
+	roleKey, friendKey := friendshipKey(role), friendshipKey(friend)
+	retries := c.friendRetries[roleKey]
+	if retries == nil {
+		return
+	}
+	retry, exists := retries[friendKey]
+	if !exists || retry.generation != generation || retry.requestID != requestID {
+		c.log("ORG_FRIEND_ADD_RESULT_STALE", "role", role, "friend", friend,
+			"request_id", requestID, "result", result)
+		return
+	}
+	retry.awaitingReply = false
+	retry.ackDeadline = time.Time{}
+	switch result {
+	case friendResultSucceeded, friendResultExists:
+		retry.attempts = 0
+		retry.nextAt = time.Time{}
+		retry.confirmed = true
+		retries[friendKey] = retry
+		c.log("ORG_FRIEND_ADD_CONFIRMED", "role", role, "friend", friend,
+			"request_id", requestID, "result", result)
+	case friendResultFailed, friendResultOffline:
+		retry.nextAt = now.Add(c.friendshipRetryDelay(retry.attempts))
+		retries[friendKey] = retry
+		c.log("ORG_FRIEND_ADD_REJECTED", "role", role, "friend", friend,
+			"request_id", requestID, "result", result, "attempt", retry.attempts,
+			"retry_at", retry.nextAt.Format(time.RFC3339))
+	default:
+		retry.nextAt = now.Add(c.friendshipRetryDelay(retry.attempts))
+		retries[friendKey] = retry
+		c.log("ORG_FRIEND_ADD_RESULT_UNKNOWN", "role", role, "friend", friend,
+			"request_id", requestID, "result", result)
+	}
 }
 
 // ForgetFriendship invalidates a relation removed by the authoritative friend
@@ -215,15 +277,21 @@ func (c *Coordinator) stepFriendship(scope, scopeName string, targets []string,
 	for _, name := range targets {
 		targetKey := friendshipKey(name)
 		retry := retries[targetKey]
-		if retry.attempts >= friendshipMaxAttempts {
+		if retry.confirmed {
 			continue
 		}
 		allComplete = false
 		target := c.roleSnapshot(name)
-		if !c.friendshipReady(target, now) || (!retry.nextAt.IsZero() && now.Before(retry.nextAt)) {
+		if !c.friendshipReady(target, now) || retry.awaitingReply && now.Before(retry.ackDeadline) ||
+			(!retry.nextAt.IsZero() && now.Before(retry.nextAt)) {
 			continue
 		}
-		packet, err := gsscript.BuildRelationAddFriend(name)
+		// The sequence is only committed after the socket accepts this plan.
+		// Rebuilding a throttled/discarded plan therefore keeps the same request id.
+		sequence := c.peekFriendshipSequence(roleKey, targetKey)
+		requestID := friendshipRequestID(state.snapshot.Generation, sequence,
+			state.info.RoleName, name)
+		packet, err := gsscript.BuildRelationAddFriendRequest(name, requestID)
 		if err != nil {
 			c.log("ORG_FRIEND_ADD_BUILD_ERROR", "scope", scope, "name", scopeName,
 				"from", state.info.RoleName, "to", name, "error", err)
@@ -238,13 +306,55 @@ func (c *Coordinator) stepFriendship(scope, scopeName string, targets []string,
 			Reason: scope + ":" + scopeName + ":" + name,
 			FriendMutation: FriendMutation{
 				Target: name, Scope: scope, ScopeName: scopeName,
-				Attempt: attempt, NextAt: nextAt,
+				Attempt: attempt, Sequence: sequence, NextAt: nextAt, RequestID: requestID,
+				Generation: state.snapshot.Generation,
 			}}, true
 	}
 	if allComplete {
 		done[roleKey] = true
 	}
 	return Plan{}, false
+}
+
+func friendshipRequestID(generation, sequence uint64, role, target string) uint32 {
+	value := uint32(generation) ^ uint32(generation>>32) ^
+		uint32(sequence) ^ uint32(sequence>>32)*0x9e3779b9
+	for _, text := range []string{friendshipKey(role), friendshipKey(target)} {
+		for _, char := range []byte(text) {
+			value ^= uint32(char)
+			value *= 16777619
+		}
+	}
+	if value == 0 {
+		return 1
+	}
+	return value
+}
+
+func (c *Coordinator) commitFriendshipSequence(roleKey, targetKey string, sequence uint64) bool {
+	if c.friendSequences[roleKey] == nil {
+		c.friendSequences[roleKey] = make(map[string]uint64)
+	}
+	expected := c.friendSequences[roleKey][targetKey] + 1
+	if expected == 0 {
+		expected = 1
+	}
+	if sequence != expected {
+		return false
+	}
+	c.friendSequences[roleKey][targetKey] = sequence
+	return true
+}
+
+func (c *Coordinator) peekFriendshipSequence(roleKey, targetKey string) uint64 {
+	sequence := uint64(1)
+	if targets := c.friendSequences[roleKey]; targets != nil {
+		sequence = targets[targetKey] + 1
+	}
+	if sequence == 0 {
+		return 1
+	}
+	return sequence
 }
 
 func (c *Coordinator) takeFriendshipToken(now time.Time) bool {
@@ -279,6 +389,12 @@ func (c *Coordinator) friendshipRetryDelay(attempt int) time.Duration {
 	if base <= 0 {
 		base = time.Second
 	}
+	if attempt < 1 {
+		attempt = 1
+	}
+	if attempt > 6 {
+		attempt = 6
+	}
 	return base * time.Duration(1<<(attempt-1))
 }
 
@@ -289,6 +405,9 @@ func (c *Coordinator) resetFriendshipGeneration(roleKey string) {
 	roleKey = friendshipKey(roleKey)
 	delete(c.friendRetries, roleKey)
 	delete(c.lastFriendAction, roleKey)
+	// Sequence counters deliberately survive reconnects. Generation is also
+	// folded into the request id, while the monotonic sequence keeps old
+	// callbacks from matching later flights after retries resume.
 	for sender, retries := range c.friendRetries {
 		delete(retries, roleKey)
 		if len(retries) == 0 {

@@ -338,7 +338,8 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 	var endpoint string
 	var budget *gsPacketBudget
 	if conn != nil && conn.RemoteAddr() != nil {
-		endpoint = conn.RemoteAddr().String()
+		endpoint = strings.ToLower(conn.RemoteAddr().Network() + ":" + conn.RemoteAddr().String())
+		config.SkillAllocationScope = endpoint
 		budget = runtimeGSPacketBudgets.For(conn.RemoteAddr())
 	}
 	accountHash := md5Sum(strings.ToLower(account))
@@ -389,6 +390,7 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 			log.Error("PHASE8_CHECKPOINT_STAGE_REJECTED", "error", err)
 		} else {
 			log.Event("PHASE8_CHECKPOINT_STAGED",
+				"forge_phase", checkpoint.Forge.Phase,
 				"prestige_phase", checkpoint.Prestige.Phase,
 				"buyback_phase", checkpoint.ActivityBuyback.Phase,
 				"youlong_phase", checkpoint.Youlong.Phase)

@@ -1,6 +1,9 @@
 package botbehavior
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 const (
 	homeReturnPollInterval    = time.Second
@@ -28,14 +31,17 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 		return taskNotApplicable("already_on_home_map")
 	}
 	onboardingRecovery := b.onboarder != nil && b.onboarder.Active() && !b.itemWorkflowSafeMap()
+	homeTransaction := context.State.PendingOperation == "home_travel" &&
+		b.traveler.targetMapID == b.config.HomeMapID
 	if context.State.PendingOperation == "home_travel" &&
 		(hasLeaseKind(context.State.HeldLeases, LeaseItem) ||
 			hasLeaseKind(context.State.HeldLeases, LeaseDialog)) {
 		if retained, pending := b.organizationTravelWaitLeases(TaskIDReturnHome); pending {
-			// Once an item/dialog stage has started, drain its bounded receipt/map
-			// transition before an event takes ownership. Cancelling here cannot
-			// revoke the packet and would leave a late map change in another FSM.
-			return taskWaitingReceiptWithLeases(context, "home_travel_transaction_pending", retained)
+			// Travel is reconciled from dialog/map snapshots. There is no request ID
+			// or packet receipt that can complete this state.
+			return TaskEvaluation{Status: TaskStatusWaitingSnapshot,
+				TriggerReason: "home_travel_transaction_pending", BlockReason: "travel_state_in_progress",
+				NextEligibleAt: context.Now.Add(homeReturnPollInterval), RequiredLeases: retained}
 		}
 	}
 	if activity, provided := activityStateFromSnapshot(context.Snapshot); provided && activity.Known && !activity.Normal() {
@@ -48,8 +54,12 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 		return taskParked("onboarding_active")
 	}
 	if b.team != nil {
-		if (b.team.InTeam() || b.team.RequestPending()) && !onboardingRecovery {
+		teamMutation := b.organizer != nil && organizationTeamMutationPending(b.organizer, context.Now)
+		if b.team.InTeam() && !onboardingRecovery && teamMutation {
 			return taskParked("team_active")
+		}
+		if b.team.RequestPending() && !onboardingRecovery && homeTransaction {
+			return taskParked("team_request_pending")
 		}
 		purpose := b.team.ReservedPurpose()
 		if purpose != TeamPurposeNone && purpose != TeamPurposeNormalGroup && !onboardingRecovery {
@@ -60,7 +70,8 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 		if (b.organizer.RitualActive() || b.organizer.pendingPlan != nil) && !onboardingRecovery {
 			return taskParked("organization_workflow_active")
 		}
-		if pending, reason := b.organizer.TaskPending(context.Now); pending && !onboardingRecovery {
+		if pending, reason := b.organizer.TaskPending(context.Now); pending &&
+			!onboardingRecovery && organizationMutationBlocksHomeReturn(reason) {
 			return taskParked("organization_task_pending:" + reason)
 		}
 	}
@@ -75,7 +86,9 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	}
 	if context.State.PendingOperation == "home_travel" && b.traveler.targetMapID == b.config.HomeMapID {
 		if retained, pending := b.organizationTravelWaitLeases(TaskIDReturnHome); pending {
-			return taskWaitingReceiptWithLeases(context, "home_travel_pending", retained)
+			return TaskEvaluation{Status: TaskStatusWaitingSnapshot,
+				TriggerReason: "home_travel_pending", BlockReason: "travel_state_in_progress",
+				NextEligibleAt: context.Now.Add(homeReturnPollInterval), RequiredLeases: retained}
 		}
 	}
 	if onboardingRecovery {
@@ -83,6 +96,37 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 			[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem})
 	}
 	return taskReady("idle_home_return_due")
+}
+
+func organizationTeamMutationPending(organizer *Organizer, now time.Time) bool {
+	if organizer == nil || !organizer.Active() {
+		return false
+	}
+	if organizer.RitualActive() || organizer.pendingPlan != nil {
+		return true
+	}
+	pending, reason := organizer.TaskPending(now)
+	if !pending {
+		return false
+	}
+	return strings.HasPrefix(reason, "team_") || strings.Contains(reason, "founding_ritual") ||
+		strings.Contains(reason, "release")
+}
+
+func organizationMutationBlocksHomeReturn(reason string) bool {
+	switch {
+	case reason == "pending_reply", reason == "friend_reply":
+		return true
+	case strings.HasPrefix(reason, "kin_"), strings.HasPrefix(reason, "tong_"):
+		return !strings.Contains(reason, "wait_self") &&
+			!strings.Contains(reason, "wait_party") &&
+			!strings.Contains(reason, "wait_kins")
+	case reason == "team_dismissing", reason == "team_orphaned_dismiss",
+		strings.HasPrefix(reason, "team_relocate"):
+		return true
+	default:
+		return false
+	}
 }
 
 func (b *Bot) cancelHomeReturn(now time.Time, reason string) bool {
@@ -131,9 +175,9 @@ func (b *Bot) stepHomeReturn(context TaskStepContext) TaskStepResult {
 			TriggerReason: "home_map_reached", Result: b.config.HomeMapName}
 	}
 	if retained, pending := b.organizationTravelWaitLeases(TaskIDReturnHome); pending {
-		return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		return TaskStepResult{Status: TaskStatusWaitingSnapshot,
 			TriggerReason: "home_travel_pending", NextEligibleAt: context.Now.Add(homeReturnPollInterval),
-			PendingOperation: "home_travel", RetainLeases: retained,
+			BlockReason: "travel_state_in_progress", RetainLeases: retained,
 			Result: b.config.HomeMapName}
 	}
 	return TaskStepResult{Status: TaskStatusCooldown,

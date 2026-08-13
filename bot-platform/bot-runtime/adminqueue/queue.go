@@ -41,12 +41,18 @@ const (
 	maxReceiptCache        = 16384
 	receiptCacheTrim       = 1024
 	dailyLedgerCheck       = time.Second
+	receiptShardPrefix     = "bot_ops_done_gs_"
+	receiptShardSuffix     = ".tsv"
+	dailyShardPrefix       = "bot_ops_daily_gs_"
+	dailyShardSuffix       = ".tsv"
+	receiptLedgerVersion   = "v2"
+	maxReceiptLineBytes    = 256 * 1024
 	defenseIncidentCheck   = 250 * time.Millisecond
 	// A single AOE can be observed by hundreds of bots before their shared
 	// incident cache catches up. Keep that publish burst on one generation.
 	DefenseIncidentDedupe = 5 * time.Second
-	DefenseIncidentTTL    = 12 * time.Minute
-	DefenseIncidentMaxTTL = 15 * time.Minute
+	DefenseIncidentTTL    = 30 * time.Minute
+	DefenseIncidentMaxTTL = 30 * time.Minute
 )
 
 type Operation string
@@ -86,6 +92,7 @@ type DefenseIncident struct {
 	AttackerPlayerID uint32 `json:"attacker_player_id"`
 	TargetNPCID      uint32 `json:"target_npc_id"`
 	TargetPlayerID   uint32 `json:"target_player_id"`
+	TongID           uint32 `json:"tong_id"`
 	SourceRole       string `json:"source_role"`
 	IssuedAtUnixNano int64  `json:"issued_at_unix_nano"`
 	DeadlineUnixNano int64  `json:"deadline_unix_nano"`
@@ -115,6 +122,33 @@ type Receipt struct {
 	Status    string
 	Detail    string
 	UnixTime  int64
+
+	ledgerVersion int
+	serverID      int
+	generation    string
+	sequence      uint64
+	source        string
+	fileOrder     uint64
+}
+
+type receiptFileState struct {
+	offset            int64
+	tail              string
+	mod               time.Time
+	discardUntilBreak bool
+	sequences         map[string]uint64
+}
+
+type receiptSource struct {
+	path             string
+	name             string
+	expectedServerID int
+	info             os.FileInfo
+}
+
+type dailyFileState struct {
+	size int64
+	mod  time.Time
 }
 
 type Queue struct {
@@ -129,9 +163,7 @@ type Queue struct {
 	lastHeartbeat  time.Time
 	receipts       map[string]Receipt
 	receiptOrder   []string
-	receiptOffset  int64
-	receiptTail    string
-	receiptMod     time.Time
+	receiptFiles   map[string]*receiptFileState
 	receiptChecked time.Time
 	compactPending bool
 	// pending là số dòng yêu cầu chưa có biên nhận trong RequestFileName, đếm
@@ -141,8 +173,7 @@ type Queue struct {
 	lastRecountAt  time.Time
 	dailyGranted   map[string]struct{}
 	dailyDay       string
-	dailySize      int64
-	dailyMod       time.Time
+	dailyFiles     map[string]dailyFileState
 	dailyChecked   time.Time
 	defense        DefenseIncident
 	defenseLoaded  bool
@@ -168,7 +199,9 @@ func Open(directory string) (*Queue, error) {
 		bootID:       hex.EncodeToString(boot[:]),
 		online:       make(map[string]time.Time),
 		receipts:     make(map[string]Receipt),
+		receiptFiles: make(map[string]*receiptFileState),
 		dailyGranted: make(map[string]struct{}),
+		dailyFiles:   make(map[string]dailyFileState),
 	}
 	if err := queue.normalizeRequestFile(); err != nil {
 		return nil, fmt.Errorf("normalize request queue: %w", err)
@@ -197,41 +230,135 @@ func (q *Queue) refreshDailyLedgerLocked(day string, now time.Time) {
 	if q.dailyDay != day {
 		q.dailyGranted = make(map[string]struct{})
 		q.dailyDay = day
-		q.dailySize = 0
-		q.dailyMod = time.Time{}
+		q.dailyFiles = make(map[string]dailyFileState)
 		q.dailyChecked = time.Time{}
 	}
 	if !q.dailyChecked.IsZero() && now.Sub(q.dailyChecked) < dailyLedgerCheck {
 		return
 	}
 	q.dailyChecked = now
-	path := filepath.Join(q.directory, DailyFileName)
-	info, err := os.Stat(path)
+	sources, err := q.dailySourcesLocked()
 	if err != nil {
 		return
 	}
-	if info.Size() == q.dailySize && info.ModTime().Equal(q.dailyMod) {
-		return
+	unchanged := len(sources) == len(q.dailyFiles)
+	for _, source := range sources {
+		state, exists := q.dailyFiles[source.name]
+		if !exists || state.size != source.info.Size() || !state.mod.Equal(source.info.ModTime()) {
+			unchanged = false
+			break
+		}
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
+	if unchanged {
 		return
 	}
 	granted := make(map[string]struct{})
-	lines := strings.Split(string(data), "\n")
-	for _, line := range lines {
-		fields := strings.Split(strings.TrimSpace(line), "\t")
-		if len(fields) < 4 || fields[0] != "MEMBER_DONE" || fields[1] != day {
-			continue
+	files := make(map[string]dailyFileState, len(sources))
+	for _, source := range sources {
+		data, readErr := os.ReadFile(source.path)
+		if readErr != nil {
+			return
 		}
-		value, err := strconv.ParseUint(fields[2], 10, 16)
-		if err == nil && value != 0 && strings.TrimSpace(fields[3]) != "" {
-			granted[dailyGrantKey(day, uint16(value), fields[3])] = struct{}{}
+		sequences := make(map[string]uint64)
+		for _, line := range strings.Split(string(data), "\n") {
+			fields := strings.Split(strings.TrimSuffix(line, "\r"), "\t")
+			kind, rowDay, teamText, role, generation, sequence, ok := parseDailyLedgerFields(fields, source)
+			if !ok {
+				continue
+			}
+			if generation != "" {
+				if sequence <= sequences[generation] {
+					continue
+				}
+				sequences[generation] = sequence
+			}
+			if kind != "MEMBER_DONE" || rowDay != day {
+				continue
+			}
+			value, parseErr := strconv.ParseUint(teamText, 10, 16)
+			if parseErr == nil && value != 0 && strings.TrimSpace(role) != "" {
+				granted[dailyGrantKey(day, uint16(value), role)] = struct{}{}
+			}
 		}
+		files[source.name] = dailyFileState{size: source.info.Size(), mod: source.info.ModTime()}
 	}
 	q.dailyGranted = granted
-	q.dailySize = info.Size()
-	q.dailyMod = info.ModTime()
+	q.dailyFiles = files
+}
+
+func (q *Queue) dailySourcesLocked() ([]receiptSource, error) {
+	entries, err := os.ReadDir(q.directory)
+	if err != nil {
+		return nil, err
+	}
+	sources := make([]receiptSource, 0, 10)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		expectedServerID := 0
+		if name != DailyFileName {
+			if !strings.HasPrefix(name, dailyShardPrefix) || !strings.HasSuffix(name, dailyShardSuffix) {
+				continue
+			}
+			value := strings.TrimSuffix(strings.TrimPrefix(name, dailyShardPrefix), dailyShardSuffix)
+			parsed, parseErr := strconv.Atoi(value)
+			if parseErr != nil || parsed <= 0 {
+				continue
+			}
+			expectedServerID = parsed
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			return nil, infoErr
+		}
+		sources = append(sources, receiptSource{
+			path: filepath.Join(q.directory, name), name: name,
+			expectedServerID: expectedServerID, info: info,
+		})
+	}
+	sort.Slice(sources, func(i, j int) bool {
+		leftLegacy := sources[i].name == DailyFileName
+		rightLegacy := sources[j].name == DailyFileName
+		if leftLegacy != rightLegacy {
+			return leftLegacy
+		}
+		return sources[i].name < sources[j].name
+	})
+	return sources, nil
+}
+
+func parseDailyLedgerFields(fields []string, source receiptSource) (kind, day, team, role, generation string, sequence uint64, ok bool) {
+	if len(fields) == 0 || fields[0] == "" || fields[0] == "Kind" || fields[0] == "Version" {
+		return "", "", "", "", "", 0, false
+	}
+	if source.expectedServerID == 0 {
+		if fields[0] == receiptLedgerVersion || len(fields) < 8 {
+			return "", "", "", "", "", 0, false
+		}
+		return fields[0], fields[1], fields[2], fields[3], "", 0, true
+	}
+	if len(fields) != 13 || fields[0] != receiptLedgerVersion {
+		return "", "", "", "", "", 0, false
+	}
+	serverID, err := strconv.Atoi(strings.TrimSpace(fields[1]))
+	if err != nil || serverID != source.expectedServerID {
+		return "", "", "", "", "", 0, false
+	}
+	generation = strings.TrimSpace(fields[2])
+	if !validLedgerGeneration(generation) {
+		return "", "", "", "", "", 0, false
+	}
+	sequence, err = strconv.ParseUint(strings.TrimSpace(fields[3]), 10, 64)
+	if err != nil || sequence == 0 {
+		return "", "", "", "", "", 0, false
+	}
+	payload := strings.Join(fields[:len(fields)-1], "\t")
+	if strings.ToLower(strings.TrimSpace(fields[len(fields)-1])) != ledgerChecksum(payload) {
+		return "", "", "", "", "", 0, false
+	}
+	return fields[4], fields[5], fields[6], fields[7], generation, sequence, true
 }
 
 func dailyGrantKey(day string, team uint16, role string) string {
@@ -462,7 +589,7 @@ func (q *Queue) publishDefenseIncident(requestID string, incident DefenseInciden
 		return "", err
 	}
 	if incident.MapTemplateID <= 0 || incident.AttackerNPCID == 0 ||
-		incident.AttackerPlayerID == 0 || incident.TargetNPCID == 0 {
+		incident.AttackerPlayerID == 0 || incident.TargetNPCID == 0 || incident.TongID == 0 {
 		return "", fmt.Errorf("defense incident identity is incomplete")
 	}
 	deadline := time.Unix(0, incident.DeadlineUnixNano)
@@ -573,7 +700,7 @@ func (q *Queue) refreshDefenseIncidentLocked(now time.Time, force bool) {
 
 func sameDefenseIncidentBurst(left, right DefenseIncident) bool {
 	return left.MapTemplateID == right.MapTemplateID &&
-		left.AttackerPlayerID == right.AttackerPlayerID
+		left.AttackerPlayerID == right.AttackerPlayerID && left.TongID == right.TongID
 }
 
 func absInt64(value int64) int64 {
@@ -785,57 +912,167 @@ func (q *Queue) refreshReceiptsLockedForce(force bool) error {
 		return nil
 	}
 	q.receiptChecked = now
-	path := filepath.Join(q.directory, DoneFileName)
-	info, err := os.Stat(path)
+	sources, err := q.receiptSourcesLocked()
 	if err != nil {
-		if os.IsNotExist(err) {
-			q.receipts = make(map[string]Receipt)
-			q.receiptOrder = nil
-			q.receiptOffset = 0
-			q.receiptTail = ""
-			q.receiptMod = time.Time{}
-			return nil
-		}
 		return err
 	}
-	if info.Size() == q.receiptOffset && info.ModTime().Equal(q.receiptMod) {
-		return nil
+	if q.receiptFiles == nil {
+		q.receiptFiles = make(map[string]*receiptFileState)
 	}
-	if info.Size() < q.receiptOffset ||
-		(info.Size() == q.receiptOffset && !q.receiptMod.IsZero() && !info.ModTime().Equal(q.receiptMod)) {
+	active := make(map[string]struct{}, len(sources))
+	rebuild := false
+	for _, source := range sources {
+		active[source.name] = struct{}{}
+		state := q.receiptFiles[source.name]
+		if state != nil && (source.info.Size() < state.offset ||
+			(source.info.Size() == state.offset && !state.mod.IsZero() &&
+				!source.info.ModTime().Equal(state.mod))) {
+			rebuild = true
+			break
+		}
+	}
+	if !rebuild {
+		for name := range q.receiptFiles {
+			if _, exists := active[name]; !exists {
+				rebuild = true
+				break
+			}
+		}
+	}
+	if rebuild {
 		q.receipts = make(map[string]Receipt)
 		q.receiptOrder = nil
-		q.receiptOffset = 0
-		q.receiptTail = ""
+		q.receiptFiles = make(map[string]*receiptFileState)
 	}
+	for _, source := range sources {
+		if err := q.refreshReceiptSourceLocked(source); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
-	file, err := os.Open(path)
+func (q *Queue) receiptSourcesLocked() ([]receiptSource, error) {
+	entries, err := os.ReadDir(q.directory)
+	if err != nil {
+		return nil, err
+	}
+	sources := make([]receiptSource, 0, 10)
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		expectedServerID := 0
+		if name != DoneFileName {
+			if !strings.HasPrefix(name, receiptShardPrefix) ||
+				!strings.HasSuffix(name, receiptShardSuffix) {
+				continue
+			}
+			value := strings.TrimSuffix(strings.TrimPrefix(name, receiptShardPrefix), receiptShardSuffix)
+			parsed, parseErr := strconv.Atoi(value)
+			if parseErr != nil || parsed <= 0 {
+				continue
+			}
+			expectedServerID = parsed
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			return nil, infoErr
+		}
+		sources = append(sources, receiptSource{
+			path: filepath.Join(q.directory, name), name: name,
+			expectedServerID: expectedServerID, info: info,
+		})
+	}
+	sort.Slice(sources, func(i, j int) bool {
+		leftLegacy := sources[i].name == DoneFileName
+		rightLegacy := sources[j].name == DoneFileName
+		if leftLegacy != rightLegacy {
+			return leftLegacy
+		}
+		return sources[i].name < sources[j].name
+	})
+	return sources, nil
+}
+
+func (q *Queue) refreshReceiptSourceLocked(source receiptSource) error {
+	state := q.receiptFiles[source.name]
+	if state == nil {
+		state = &receiptFileState{sequences: make(map[string]uint64)}
+		q.receiptFiles[source.name] = state
+	}
+	if source.info.Size() == state.offset && source.info.ModTime().Equal(state.mod) {
+		return nil
+	}
+	file, err := os.Open(source.path)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	if _, err := file.Seek(q.receiptOffset, io.SeekStart); err != nil {
+	if _, err := file.Seek(state.offset, io.SeekStart); err != nil {
 		return err
 	}
 	raw, err := io.ReadAll(file)
 	if err != nil {
 		return err
 	}
-	q.receiptOffset += int64(len(raw))
-	data := q.receiptTail + string(raw)
+	state.offset += int64(len(raw))
+	data := state.tail + string(raw)
+	if state.discardUntilBreak {
+		newline := strings.IndexByte(data, '\n')
+		if newline < 0 {
+			state.mod = source.info.ModTime()
+			return nil
+		}
+		data = data[newline+1:]
+		state.discardUntilBreak = false
+	}
 	lastNewline := strings.LastIndexByte(data, '\n')
 	if lastNewline < 0 {
-		q.receiptTail = data
-	} else {
-		q.receiptTail = data[lastNewline+1:]
-		for _, line := range strings.Split(data[:lastNewline], "\n") {
-			receipt, ok := parseReceiptLine(line)
-			if ok {
-				q.storeReceiptLocked(receipt)
-			}
+		if len(data) > maxReceiptLineBytes {
+			state.tail = ""
+			state.discardUntilBreak = true
+		} else {
+			state.tail = data
 		}
+		state.mod = source.info.ModTime()
+		return nil
 	}
-	q.receiptMod = info.ModTime()
+	complete := data[:lastNewline]
+	state.tail = data[lastNewline+1:]
+	if len(state.tail) > maxReceiptLineBytes {
+		state.tail = ""
+		state.discardUntilBreak = true
+	}
+	startOffset := state.offset - int64(len(raw)) - int64(len(data)-len(raw))
+	if startOffset < 0 {
+		startOffset = 0
+	}
+	lineOffset := uint64(startOffset)
+	for _, line := range strings.Split(complete, "\n") {
+		if len(line) > maxReceiptLineBytes {
+			lineOffset += uint64(len(line) + 1)
+			continue
+		}
+		receipt, ok := parseReceiptLineFromSource(line, source)
+		if !ok {
+			lineOffset += uint64(len(line) + 1)
+			continue
+		}
+		if receipt.ledgerVersion >= 2 {
+			lastSequence := state.sequences[receipt.generation]
+			if receipt.sequence <= lastSequence {
+				lineOffset += uint64(len(line) + 1)
+				continue
+			}
+			state.sequences[receipt.generation] = receipt.sequence
+		}
+		receipt.fileOrder = lineOffset
+		q.storeReceiptLocked(receipt)
+		lineOffset += uint64(len(line) + 1)
+	}
+	state.mod = source.info.ModTime()
 	return nil
 }
 
@@ -887,7 +1124,11 @@ func (q *Queue) normalizeRequestFile() error {
 }
 
 func (q *Queue) storeReceiptLocked(receipt Receipt) {
-	if _, exists := q.receipts[receipt.RequestID]; !exists {
+	existing, exists := q.receipts[receipt.RequestID]
+	if exists && !receiptSupersedes(receipt, existing) {
+		return
+	}
+	if !exists {
 		q.receiptOrder = append(q.receiptOrder, receipt.RequestID)
 	}
 	q.receipts[receipt.RequestID] = receipt
@@ -903,8 +1144,23 @@ func (q *Queue) storeReceiptLocked(receipt Receipt) {
 }
 
 func parseReceiptLine(line string) (Receipt, bool) {
+	return parseReceiptLineFromSource(line, receiptSource{name: DoneFileName})
+}
+
+func parseReceiptLineFromSource(line string, source receiptSource) (Receipt, bool) {
 	fields := strings.Split(strings.TrimSuffix(line, "\r"), "\t")
-	if len(fields) < 6 || fields[0] == "" || fields[0] == "RequestId" {
+	if len(fields) == 0 || fields[0] == "" || fields[0] == "RequestId" || fields[0] == "Version" {
+		return Receipt{}, false
+	}
+	if fields[0] == receiptLedgerVersion {
+		return parseReceiptV2(fields, source)
+	}
+	if len(fields) < 6 {
+		return Receipt{}, false
+	}
+	if len(line) > maxReceiptLineBytes || !validRequestID(fields[0]) ||
+		validateRole(fields[1]) != nil || strings.TrimSpace(fields[2]) == "" ||
+		strings.TrimSpace(fields[3]) == "" {
 		return Receipt{}, false
 	}
 	unixTime, err := strconv.ParseInt(strings.TrimSpace(fields[len(fields)-1]), 10, 64)
@@ -914,7 +1170,84 @@ func parseReceiptLine(line string) (Receipt, bool) {
 	return Receipt{
 		RequestID: fields[0], RoleName: fields[1], Operation: Operation(fields[2]),
 		Status: fields[3], Detail: strings.Join(fields[4:len(fields)-1], "\t"), UnixTime: unixTime,
+		ledgerVersion: 1, source: source.name,
 	}, true
+}
+
+func parseReceiptV2(fields []string, source receiptSource) (Receipt, bool) {
+	if len(fields) != 11 || source.expectedServerID <= 0 ||
+		validateRole(fields[5]) != nil || strings.TrimSpace(fields[6]) == "" ||
+		strings.TrimSpace(fields[7]) == "" {
+		return Receipt{}, false
+	}
+	serverID, err := strconv.Atoi(strings.TrimSpace(fields[1]))
+	if err != nil || serverID != source.expectedServerID {
+		return Receipt{}, false
+	}
+	generation := strings.TrimSpace(fields[2])
+	if !validLedgerGeneration(generation) {
+		return Receipt{}, false
+	}
+	sequence, err := strconv.ParseUint(strings.TrimSpace(fields[3]), 10, 64)
+	if err != nil || sequence == 0 {
+		return Receipt{}, false
+	}
+	payload := strings.Join(fields[:len(fields)-1], "\t")
+	checksum := strings.ToLower(strings.TrimSpace(fields[len(fields)-1]))
+	if checksum != ledgerChecksum(payload) {
+		return Receipt{}, false
+	}
+	unixTime, err := strconv.ParseInt(strings.TrimSpace(fields[len(fields)-2]), 10, 64)
+	if err != nil || !validRequestID(fields[4]) {
+		return Receipt{}, false
+	}
+	return Receipt{
+		RequestID: fields[4], RoleName: fields[5], Operation: Operation(fields[6]),
+		Status: fields[7], Detail: strings.Join(fields[8:len(fields)-2], "\t"), UnixTime: unixTime,
+		ledgerVersion: 2, serverID: serverID, generation: generation,
+		sequence: sequence, source: source.name,
+	}, true
+}
+
+func receiptSupersedes(candidate, current Receipt) bool {
+	if candidate.UnixTime != current.UnixTime {
+		return candidate.UnixTime > current.UnixTime
+	}
+	if candidate.source == current.source && candidate.generation == current.generation {
+		return candidate.sequence > current.sequence
+	}
+	if candidate.source == current.source {
+		return candidate.fileOrder > current.fileOrder
+	}
+	if candidate.ledgerVersion != current.ledgerVersion {
+		return candidate.ledgerVersion > current.ledgerVersion
+	}
+	return candidate.source > current.source
+}
+
+func validLedgerGeneration(value string) bool {
+	if len(value) < 1 || len(value) > 64 {
+		return false
+	}
+	for index := 0; index < len(value); index++ {
+		character := value[index]
+		if character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' ||
+			character >= '0' && character <= '9' || character == '-' || character == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func ledgerChecksum(value string) string {
+	a := uint32(1)
+	b := uint32(0)
+	for index := 0; index < len(value); index++ {
+		a = (a + uint32(value[index])) % 65521
+		b = (b + a) % 65521
+	}
+	return fmt.Sprintf("%08x", b<<16|a)
 }
 
 func (q *Queue) Completed(requestID string) bool {

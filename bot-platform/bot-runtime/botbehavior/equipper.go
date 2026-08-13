@@ -210,6 +210,18 @@ func (e *Equipper) NextEligibleAt(now time.Time) (time.Time, bool) {
 
 // Tick rà lại túi đồ theo chu kỳ và mặc món tốt hơn nếu có.
 func (e *Equipper) Tick(now time.Time) {
+	e.tick(now, nil)
+}
+
+func (e *Equipper) TickCombatSlots(now time.Time, slots []uint8) {
+	allowed := make(map[uint8]bool, len(slots))
+	for _, slot := range slots {
+		allowed[slot] = true
+	}
+	e.tick(now, allowed)
+}
+
+func (e *Equipper) tick(now time.Time, allowedSlots map[uint8]bool) {
 	if e == nil {
 		return
 	}
@@ -248,14 +260,14 @@ func (e *Equipper) Tick(now time.Time) {
 		return
 	}
 	e.nextScan = now.Add(e.config.AutoEquipInterval)
-	e.scan(now, state)
+	e.scan(now, state, allowedSlots)
 }
 
 // scan tìm ô trang bị đầu tiên có món tốt hơn trong túi và gửi lệnh mặc.
 //
 // Mỗi nhịp chỉ xử lý MỘT ô: lệnh mặc làm đổi vị trí ô của cả hai món liên quan,
 // nên mọi tính toán dựa trên ảnh chụp túi cũ đều hết hiệu lực ngay sau đó.
-func (e *Equipper) scan(now time.Time, state gschar.State) {
+func (e *Equipper) scan(now time.Time, state gschar.State, allowedSlots map[uint8]bool) {
 	who := characterFor(state)
 	snapshot := e.inventory.Snapshot()
 	e.pruneItemState(snapshot)
@@ -292,6 +304,9 @@ func (e *Equipper) scan(now time.Time, state gschar.State) {
 		}
 		slot, ok := gsitem.EquipSlot(item.Template.Detail)
 		if !ok {
+			continue
+		}
+		if allowedSlots != nil && !allowedSlots[slot] {
 			continue
 		}
 		switch {

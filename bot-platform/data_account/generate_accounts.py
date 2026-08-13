@@ -158,7 +158,7 @@ SEED_ROLE_RENAMES = {
     "Nappa": "GeneralNappa",
     "KeflaAI": "KeflaSaiyan",
     "Kefla": "KeflaSaiyan",
-    "SonGoku": "NgộKhôngRồng",
+    "SonGoku": "NgộKhôngR",
     "LuffyAI": "MonkeyLuffy",
     "Luffy": "MonkeyLuffy",
     "SanjiAI": "VinsmokeSanji",
@@ -884,9 +884,9 @@ def server_allowed_characters() -> set[str] | None:
 
 
 def display_width(value: str) -> int:
-    # Conservative relative to the server: ASCII is one cell and all other
-    # Unicode characters are counted as two.
-    return sum(1 if ord(character) <= 0x7F else 2 for character in value)
+    # Mirror the Windows server's UTF-16 width rule: code units 0..255 use one
+    # display cell; higher values use CharShowWidth=2.
+    return sum(1 if ord(character) <= 0xFF else 2 for character in value)
 
 
 def validate(rows: list[list[str]]) -> dict[str, object]:

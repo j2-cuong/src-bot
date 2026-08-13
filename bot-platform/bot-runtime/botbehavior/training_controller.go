@@ -245,12 +245,16 @@ func (c *TrainingController) evaluateAdmission(snapshot ServerSnapshot, now time
 		admission.reason = "activity_gate_" + string(activity.Gate)
 		return admission
 	}
-	if settled, taskID := c.onboardingSettled(); !settled {
-		admission.reason = "onboarding_pending_" + string(taskID)
+	if reason := minimumCombatProfileBlockReason(snapshot); reason != "" {
+		admission.reason = reason
 		return admission
 	}
-	if c.bot.onboarder != nil && c.bot.onboarder.Active() {
-		admission.reason = "onboarding_controller_active"
+	if reason := requiredSocialProfileBlockReason(snapshot, c.bot); reason != "" {
+		admission.reason = reason
+		return admission
+	}
+	if settled, taskID := c.profileWorkSettled(); !settled {
+		admission.reason = "profile_task_pending_" + string(taskID)
 		return admission
 	}
 	if c.bot.planner != nil && (c.bot.planner.Blocking() || c.bot.planner.MandatoryPending(now)) {
@@ -299,24 +303,21 @@ func (c *TrainingController) evaluateAdmission(snapshot ServerSnapshot, now time
 	return admission
 }
 
+// profileWorkSettled keeps training behind the finite character-state work.
+// These tasks reconcile from authoritative snapshots and therefore become
+// terminal without needing a separate runtime profile or ENV switch.
+func (c *TrainingController) profileWorkSettled() (bool, TaskID) {
+	if c == nil {
+		return false, TaskIDRepairEquipment
+	}
+	return requiredCharacterProfileWorkSettled(c.bot)
+}
+
 func (c *TrainingController) onboardingSettled() (bool, TaskID) {
-	if c.bot == nil || c.bot.scheduler == nil {
+	if c == nil {
 		return false, TaskIDOnboardGrantItems
 	}
-	ids := [...]TaskID{
-		TaskIDOnboardGrantItems,
-		TaskIDOnboardInitializeCharacter,
-		TaskIDOnboardHorse,
-		TaskIDAutoEquip,
-		TaskIDEnsureMounted,
-	}
-	for _, id := range ids {
-		state, exists := c.bot.scheduler.State(id)
-		if !exists || !taskDependencySatisfied(state.Status) {
-			return false, id
-		}
-	}
-	return true, ""
+	return taskSetSettled(c.bot, requiredCharacterProfileTaskIDs[:])
 }
 
 func (c *TrainingController) itemWorkflowBlock() string {
@@ -460,9 +461,8 @@ func (c *TrainingController) reconcileMoveRoute(context TaskContext) TaskEvaluat
 		if strings.Contains(c.admission.reason, "unknown") {
 			return taskWaitingData(c.admission.reason)
 		}
-		return TaskEvaluation{Status: TaskStatusWaitingExternal,
-			TriggerReason: "training_admission_pending", BlockReason: c.admission.reason,
-			PendingOperation: "training_wait_recovery"}
+		return TaskEvaluation{Status: TaskStatusWaitingSnapshot,
+			TriggerReason: "training_admission_pending", BlockReason: c.admission.reason}
 	}
 	period := c.periodKey()
 	if c.bot.world.MapTemplateID() == c.admission.target.MapID {
@@ -476,14 +476,16 @@ func (c *TrainingController) reconcileMoveRoute(context TaskContext) TaskEvaluat
 			return taskReadyWithLeases("training_rally_confirmation_due", []LeaseKind{LeaseMovement})
 		}
 	}
-	if context.State.Status == TaskStatusWaitingReceipt {
-		if retained, pending := c.bot.organizationTravelWaitLeases(TaskIDFutureTrainMoveRoute); pending {
-			return taskWaitingReceiptWithLeases(context, "training_travel_pending", retained)
-		}
-		if c.bot.mover != nil && c.bot.mover.Busy() &&
-			c.bot.scheduler.Leases().MovementLease.Owner == TaskIDFutureTrainMoveRoute {
-			return taskWaitingReceiptWithLeases(context, "training_rally_pending", []LeaseKind{LeaseMovement})
-		}
+	if retained, pending := c.bot.organizationTravelWaitLeases(TaskIDFutureTrainMoveRoute); pending {
+		return TaskEvaluation{Status: TaskStatusWaitingSnapshot,
+			TriggerReason: "training_travel_pending", BlockReason: "travel_state_in_progress",
+			NextEligibleAt: context.Now.Add(taskPollInterval), RequiredLeases: retained}
+	}
+	if c.bot.mover != nil && c.bot.mover.Busy() &&
+		c.bot.scheduler.Leases().MovementLease.Owner == TaskIDFutureTrainMoveRoute {
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason: "training_rally_pending", BlockReason: "movement_in_progress",
+			NextEligibleAt: context.Now.Add(taskPollInterval), RequiredLeases: []LeaseKind{LeaseMovement}}
 	}
 	return taskReadyWithLeases("training_route_due",
 		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem})
@@ -518,9 +520,9 @@ func (c *TrainingController) stepMoveRoute(context TaskStepContext) TaskStepResu
 			if !pending {
 				retained = []LeaseKind{LeaseAction, LeaseMovement, LeaseItem}
 			}
-			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+			return TaskStepResult{Status: TaskStatusWaitingSnapshot,
 				TriggerReason: "training_travel_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
-				PendingOperation: "training_travel", RetainLeases: retained,
+				BlockReason: "travel_state_in_progress", RetainLeases: retained,
 				Result: fmt.Sprintf("map:%d", c.admission.target.MapID)}
 		}
 	}
@@ -552,9 +554,9 @@ func (c *TrainingController) stepMoveRoute(context TaskStepContext) TaskStepResu
 				return TaskStepResult{Status: TaskStatusFailedRetryable,
 					TriggerReason: "training_dismount_failed", BlockReason: err.Error()}
 			}
-			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+			return TaskStepResult{Status: TaskStatusWaitingSnapshot,
 				TriggerReason: "training_dismount_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
-				PendingOperation: "training_dismount", RetainLeases: []LeaseKind{LeaseMovement}}
+				BlockReason: "mounted_snapshot_pending", RetainLeases: []LeaseKind{LeaseMovement}}
 		}
 		c.publishRally(context.Now)
 		c.setPhase(trainingPhaseActive, context.Now, "training_rally_reached")
@@ -576,9 +578,9 @@ func (c *TrainingController) stepMoveRoute(context TaskStepContext) TaskStepResu
 		return TaskStepResult{Status: TaskStatusFailedRetryable,
 			TriggerReason: "training_rally_send_failed", BlockReason: err.Error()}
 	}
-	return TaskStepResult{Status: TaskStatusWaitingReceipt,
+	return TaskStepResult{Status: TaskStatusWaitingSnapshot,
 		TriggerReason: "training_rally_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
-		PendingOperation: "training_rally", RetainLeases: []LeaseKind{LeaseMovement},
+		BlockReason: "movement_in_progress", RetainLeases: []LeaseKind{LeaseMovement},
 		Result: fmt.Sprintf("map:%d,x:%d,y:%d", c.admission.target.MapID,
 			c.admission.target.Anchor.X, c.admission.target.Anchor.Y)}
 }
@@ -646,7 +648,7 @@ func (c *TrainingController) stepClearMonsters(context TaskStepContext) TaskStep
 	c.Observe(snapshot, context.Now)
 	if c.phase != trainingPhaseFollowing || !c.followerRallyAvailable(context.Now) {
 		c.followerRallied = false
-		return TaskStepResult{Status: TaskStatusWaitingExternal,
+		return TaskStepResult{Status: TaskStatusWaitingSnapshot,
 			TriggerReason: "training_follower_waiting", BlockReason: "leader_rally_pending"}
 	}
 	if !c.followerRallyReady(context.Now) {
@@ -670,9 +672,9 @@ func (c *TrainingController) stepClearMonsters(context TaskStepContext) TaskStep
 			return TaskStepResult{Status: TaskStatusFailedRetryable,
 				TriggerReason: "training_follower_rally_send_failed", BlockReason: err.Error()}
 		}
-		return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		return TaskStepResult{Status: TaskStatusWaitingSnapshot,
 			TriggerReason: "training_follower_rally_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
-			PendingOperation: "training_follower_rally", RetainLeases: []LeaseKind{LeaseMovement},
+			BlockReason: "movement_in_progress", RetainLeases: []LeaseKind{LeaseMovement},
 			Result: fmt.Sprintf("map:%d,x:%d,y:%d", c.admission.target.MapID,
 				c.admission.target.Anchor.X, c.admission.target.Anchor.Y)}
 	}
@@ -699,9 +701,9 @@ func (c *TrainingController) stepClearMonsters(context TaskStepContext) TaskStep
 			return TaskStepResult{Status: TaskStatusFailedRetryable,
 				TriggerReason: "training_dismount_failed", BlockReason: err.Error()}
 		}
-		return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
 			TriggerReason: "training_dismount_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
-			PendingOperation: "training_dismount", RetainLeases: []LeaseKind{LeaseMovement}}
+			BlockReason: "mounted_snapshot_pending", RetainLeases: []LeaseKind{LeaseMovement}}
 	}
 	c.setPhase(trainingPhaseActive, context.Now, "follower_joined_training_rally")
 	c.ready = c.configuredRosterWithinLeaderLeash()
@@ -742,8 +744,10 @@ func (c *TrainingController) reconcileRepeat(context TaskContext) TaskEvaluation
 	}
 	if c.bot.mover.Busy() {
 		if c.bot.scheduler.Leases().MovementLease.Owner == TaskIDFutureTrainRepeat {
-			return taskWaitingReceiptWithLeases(context, "training_wander_pending",
-				[]LeaseKind{LeaseMovement})
+			return TaskEvaluation{Status: TaskStatusWaitingSnapshot,
+				TriggerReason: "training_wander_pending", BlockReason: "movement_in_progress",
+				NextEligibleAt: context.Now.Add(taskPollInterval),
+				RequiredLeases: []LeaseKind{LeaseMovement}}
 		}
 		return taskParked("training_movement_owned_by_other_task")
 	}

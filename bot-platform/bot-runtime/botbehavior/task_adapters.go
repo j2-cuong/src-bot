@@ -75,6 +75,14 @@ func (b *Bot) registerTaskAdapters() {
 			b.log.Error("TASK_REGISTER_FAIL", "task_id", TaskIDSelfDefense, "error", err)
 		}
 	}
+	if b.tongKim != nil {
+		if err := b.tongKim.register(); err != nil {
+			if registrationErr == nil {
+				registrationErr = err
+			}
+			b.log.Error("TASK_REGISTER_FAIL", "task_group", TaskGroupFutureTongKim, "error", err)
+		}
+	}
 	if err := b.registerPhase8TaskAdapters(); err != nil {
 		if registrationErr == nil {
 			registrationErr = err
@@ -222,6 +230,9 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 	if !ok {
 		return taskWaitingData("server_snapshot_unavailable")
 	}
+	if b.onboarder != nil {
+		b.onboarder.ReconcileProfileSnapshot(snapshot, context.Now)
+	}
 	if b.selfDefense != nil && b.selfDefense.BlocksTask(id, context.Now) {
 		return taskParked("self_defense_active")
 	}
@@ -246,15 +257,19 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 			status := TaskStatusWaitingExternal
 			reason := "clock_request_owned_by_peer"
 			if request.Owned {
-				status = TaskStatusWaitingReceipt
+				status = TaskStatusWaitingSnapshot
 				reason = "clock_request_pending"
 			}
 			return TaskEvaluation{Status: status,
 				TriggerReason: reason, BlockReason: "daytime_response_pending",
-				NextEligibleAt: request.Deadline, PendingOperation: "server_daytime"}
+				NextEligibleAt: request.Deadline}
 		}
 		return taskReady("clock_refresh_due")
 	case TaskIDRefreshNPCSnapshot:
+		if !b.npcSnapshotConsumerActive(context.Now) {
+			b.clearNPCSnapshotRequests()
+			return taskNotApplicable("npc_snapshot_consumer_inactive")
+		}
 		if context.Now.Before(b.npcSnapshotBudgetNextAt) {
 			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "npc_snapshot_budget",
 				BlockReason: "governor_snapshot_budget_exhausted", NextEligibleAt: b.npcSnapshotBudgetNextAt}
@@ -266,9 +281,9 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 				Result: context.State.Result, RequiredLeases: []LeaseKind{}}
 		}
 		if pending {
-			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+			return TaskEvaluation{Status: TaskStatusWaitingSnapshot,
 				TriggerReason: "npc_full_snapshot_pending", BlockReason: "full_npc_sync_pending",
-				NextEligibleAt: next, PendingOperation: "npc_full_snapshot",
+				NextEligibleAt: next,
 				RequiredLeases: []LeaseKind{}}
 		}
 		return taskNotApplicable("no_npc_snapshot_request")
@@ -293,17 +308,17 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if !b.teamSnapshotRequestedAt.IsZero() {
 			next := b.teamSnapshotRequestedAt.Add(teamSnapshotRetry)
 			if context.Now.Before(next) {
-				return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+				return TaskEvaluation{Status: TaskStatusWaitingSnapshot,
 					TriggerReason: "team_snapshot_pending", BlockReason: "team_sync_pending",
-					NextEligibleAt: next, PendingOperation: "team_snapshot",
+					NextEligibleAt: next,
 					RequiredLeases: []LeaseKind{}}
 			}
 		}
 		if (b.team.MembershipObservedPending() || b.team.MemberMutationPending()) &&
 			b.teamSnapshotAttempts >= teamSnapshotMaxAttempts {
-			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+			return TaskEvaluation{Status: TaskStatusWaitingSnapshot,
 				TriggerReason: "team_membership_sync_missing", BlockReason: "session_recovery_required",
-				NextEligibleAt: context.Now.Add(teamSnapshotRetry), PendingOperation: "team_snapshot",
+				NextEligibleAt: context.Now.Add(teamSnapshotRetry),
 				RequiredLeases: []LeaseKind{}}
 		}
 		reason := "team_snapshot_required"
@@ -319,11 +334,33 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		return b.reconcileOnboarding(id, context)
 	case TaskIDAutoEquip:
 		if b.onboarder != nil && b.onboarder.Phase() == "equip" {
-			if context.State.Status == TaskStatusWaitingReceipt {
+			if b.onboarder.InFlight() {
 				return taskWaitingReceiptWithLeases(context, "onboarding_equip_pending",
 					[]LeaseKind{LeaseAction, LeaseItem})
 			}
 			return taskReady("onboarding_equipment_pending")
+		}
+		if b.onboarder != nil && b.onboarder.Phase() == "profile_repair_pending" {
+			if b.equipper == nil {
+				return taskParked("equip_controller_unavailable")
+			}
+			if b.equipper.Active() {
+				return taskWaitingReceiptWithLeases(context, "profile_repair_equipment_switch_pending",
+					[]LeaseKind{LeaseAction, LeaseItem})
+			}
+			missing := mandatoryCombatEquipmentMissingSlots(snapshot)
+			if len(missing) != 0 && (len(snapshot.Equipment.Upgrades) != 0 || b.equipper.Queued()) {
+				if next, waiting := b.equipper.NextEligibleAt(context.Now); waiting {
+					return TaskEvaluation{Status: TaskStatusCooldown,
+						TriggerReason: "profile_repair_equipment_scan_cooldown", BlockReason: "next_eligible_at",
+						NextEligibleAt: next}
+				}
+				return taskReady("profile_repair_equipment_pending")
+			}
+			if len(missing) != 0 {
+				return taskParked("minimum_combat_equipment_pending:no_usable_bag_candidate:" +
+					equipmentSlotNames(missing))
+			}
 		}
 		return taskNotApplicable("onboarding_auto_equip_complete")
 	case TaskIDRallyBattlefield:
@@ -367,10 +404,9 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 				[]LeaseKind{LeaseMovement})
 		}
 		if b.mover.mountSendPending && context.Now.Before(b.mover.mountRetryAt) {
-			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+			return TaskEvaluation{Status: TaskStatusCooldown,
 				TriggerReason: "mount_send_throttled", BlockReason: "packet_circuit_breaker",
-				NextEligibleAt: b.mover.mountRetryAt, PendingOperation: "mount_send_retry",
-				RequiredLeases: []LeaseKind{LeaseMovement}}
+				NextEligibleAt: b.mover.mountRetryAt}
 		}
 		if context.Now.Before(b.mover.mountRetryAt) {
 			return TaskEvaluation{Status: TaskStatusCooldown,
@@ -388,9 +424,12 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		return b.reconcileOrganizationTask(id, snapshot, context)
 	case TaskIDRepairEquipment:
-		if b.repairer != nil && b.repairer.Active() {
+		if b.repairer != nil && b.repairer.InFlight() {
 			return taskWaitingReceiptWithLeases(context, "repair_receipt_pending",
 				[]LeaseKind{LeaseAction, LeaseItem})
+		}
+		if b.repairer != nil && b.repairer.Active() {
+			return taskReady("repair_controller_step_due")
 		}
 		if snapshot.Equipment.DamagedCount == 0 {
 			return taskNotApplicable("no_damaged_equipment")
@@ -406,9 +445,12 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.daily.Done() || snapshot.Resources.DailyGrantDone {
 			return taskDone(snapshot.Resources.PeriodKey, "daily_resource_confirmed")
 		}
-		if b.daily.Active() {
+		if b.daily.InFlight() {
 			return taskWaitingReceiptWithLeases(context, "daily_resource_receipt_pending",
 				[]LeaseKind{})
+		}
+		if b.daily.AwaitingSnapshot() {
+			return taskWaitingSnapshot("daily_resource_snapshot_pending", context.Now)
 		}
 		if next, waiting := b.daily.NextEligibleAt(context.Now); waiting {
 			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "daily_resource_retry_backoff",
@@ -453,18 +495,21 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		return taskNotApplicable("no_equipment_upgrade")
 	case TaskIDTransferEnhancement:
-		if context.State.Status == TaskStatusWaitingReceipt &&
-			context.State.PendingOperation == "forge_station" {
-			return taskWaitingReceiptWithLeases(context, "forge_station",
-				context.State.RequiredLeases)
-		}
 		if b.forge == nil {
 			return taskParked("forge_controller_unavailable")
 		}
+		if reason, parked := b.forge.Blocked(); parked && b.forge.isTransferActive() {
+			return TaskEvaluation{Status: TaskStatusCooldown,
+				TriggerReason: "enhancement_transfer_reconcile_backoff", BlockReason: reason,
+				NextEligibleAt: b.forge.blockedUntil, RequiredLeases: []LeaseKind{}}
+		}
 		if owner := b.forge.taskOwner(); owner != "" {
-			if owner == id && b.forge.Active() {
+			if owner == id && b.forge.InFlight() {
 				return taskWaitingReceiptWithLeases(context, "enhancement_transfer_pending",
 					[]LeaseKind{LeaseAction, LeaseItem})
+			}
+			if owner == id && b.forge.AwaitingSnapshot() {
+				return taskWaitingSnapshot("enhancement_transfer_snapshot_pending", context.Now)
 			}
 			if owner == id {
 				return taskReady("enhancement_transfer_queued")
@@ -476,11 +521,6 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		return taskNotApplicable("no_enhancement_transfer")
 	case TaskIDEnhanceEquipment:
-		if context.State.Status == TaskStatusWaitingReceipt &&
-			context.State.PendingOperation == "forge_station" {
-			return taskWaitingReceiptWithLeases(context, "forge_station",
-				context.State.RequiredLeases)
-		}
 		if b.forge == nil {
 			return taskParked("forge_controller_unavailable")
 		}
@@ -493,9 +533,12 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 			return taskParked("enhancement_admin_unavailable")
 		}
 		if owner := b.forge.taskOwner(); owner != "" {
-			if owner == id && b.forge.Active() {
+			if owner == id && b.forge.InFlight() {
 				return taskWaitingReceiptWithLeases(context, "enhancement_receipt_pending",
 					[]LeaseKind{LeaseAction, LeaseItem})
+			}
+			if owner == id && b.forge.AwaitingSnapshot() {
+				return taskWaitingSnapshot("enhancement_snapshot_pending", context.Now)
 			}
 			if owner == id {
 				return taskReady("enhancement_queued")
@@ -507,11 +550,6 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		return taskNotApplicable("no_enhancement_plan")
 	case TaskIDConvertCrystals:
-		if context.State.Status == TaskStatusWaitingReceipt &&
-			context.State.PendingOperation == "forge_station" {
-			return taskWaitingReceiptWithLeases(context, "forge_station",
-				context.State.RequiredLeases)
-		}
 		if b.forge == nil {
 			return taskParked("forge_controller_unavailable")
 		}
@@ -524,9 +562,12 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 			return taskParked("crystal_exchange_admin_unavailable")
 		}
 		if owner := b.forge.taskOwner(); owner != "" {
-			if owner == id && b.forge.Active() {
+			if owner == id && b.forge.InFlight() {
 				return taskWaitingReceiptWithLeases(context, "crystal_exchange_receipt_pending",
 					[]LeaseKind{LeaseAction, LeaseItem})
+			}
+			if owner == id && b.forge.AwaitingSnapshot() {
+				return taskWaitingSnapshot("crystal_exchange_snapshot_pending", context.Now)
 			}
 			if owner == id {
 				return taskReady("crystal_exchange_queued")
@@ -562,6 +603,15 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 	case TaskIDReturnHome:
 		return b.reconcileHomeReturn(context)
 	case TaskIDMove:
+		if b.config.HomeMapID > 0 && b.world != nil {
+			mapID := b.world.MapTemplateID()
+			if mapID <= 0 {
+				return taskWaitingData("wander_current_map_unknown")
+			}
+			if mapID != b.config.HomeMapID {
+				return taskNotApplicable("home_return_has_priority")
+			}
+		}
 		if b.team != nil && b.team.InTeam() || b.spreader != nil && b.spreader.armed {
 			return taskNotApplicable("specialized_movement_has_priority")
 		}
@@ -578,12 +628,25 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.organizer != nil && b.organizer.RitualActive() {
 			return taskNotApplicable("organization_ritual_active")
 		}
+		if b.organizer != nil {
+			if !b.organizer.MembershipKnown() {
+				return taskNotApplicable("organization_membership_unknown")
+			}
+			if pending, reason := b.organizer.TaskPending(context.Now); pending {
+				return taskNotApplicable("organization_task_pending:" + reason)
+			}
+		}
+		if b.planner != nil && (b.planner.Blocking() || b.planner.MandatoryPending(context.Now)) {
+			return taskNotApplicable("profile_skill_planner_pending")
+		}
+		if b.itemWorkflowInFlight() {
+			return taskNotApplicable("profile_item_workflow_pending")
+		}
 		if b.mover != nil && b.mover.Busy() {
 			if owner := b.scheduler.Leases().MovementLease.Owner; owner != "" && owner != id {
 				return taskNotApplicable("movement_owned_by:" + string(owner))
 			}
-			return taskWaitingReceiptWithLeases(context, "movement_in_progress",
-				[]LeaseKind{LeaseMovement})
+			return taskMovementPolling(context, "movement_in_progress")
 		}
 		if b.mover != nil && !b.mover.nextAction.IsZero() && context.Now.Before(b.mover.nextAction) {
 			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "wander_rest",
@@ -606,13 +669,15 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 			if owner := b.scheduler.Leases().MovementLease.Owner; owner != "" && owner != id {
 				return taskNotApplicable("movement_owned_by:" + string(owner))
 			}
-			return taskWaitingReceiptWithLeases(context, "formation_spread_pending",
-				[]LeaseKind{LeaseMovement})
+			return taskMovementPolling(context, "formation_spread_pending")
 		}
 		return taskReady("formation_step_due")
 	case TaskIDFollowLeader:
 		if b.training != nil && b.training.RouteOwnsMovement() {
 			return taskNotApplicable("training_route_owns_movement")
+		}
+		if reason := requiredCombatProfileBlockReason(b, context.Now); reason != "" {
+			return taskNotApplicable("profile_not_ready:" + reason)
 		}
 		if !b.shouldFollowLeader() {
 			return taskNotApplicable("no_remote_team_leader")
@@ -624,13 +689,18 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 			return taskNotApplicable("talisman_prefetch_due")
 		}
 		if b.mover != nil && b.mover.Busy() {
-			return taskWaitingReceiptWithLeases(context, "follow_movement_pending",
-				[]LeaseKind{LeaseMovement})
+			return taskMovementPolling(context, "follow_movement_pending")
 		}
 		return taskReady("remote_team_leader")
 	case TaskIDUseQianKunTalisman:
 		if b.follower == nil {
 			return taskParked("follower_controller_unavailable")
+		}
+		if reason := requiredCombatProfileBlockReason(b, context.Now); reason != "" {
+			if b.follower.phase != phaseIdle {
+				b.follower.cancelTeleport(context.Now, "profile_not_ready:"+reason)
+			}
+			return taskNotApplicable("profile_not_ready:" + reason)
 		}
 		if b.training != nil && b.training.BlocksLeaderTeleport() {
 			b.follower.cancelTeleport(context.Now, "training_route_blocks_leader_teleport")
@@ -672,9 +742,15 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.trader.CompletedForPeriod(context.Now) {
 			return taskDone(context.Now.Format("20060102"), "shell_trade_server_confirmed")
 		}
-		if b.trader.Active() {
+		if b.trader.InFlight() {
 			return taskWaitingReceiptWithLeases(context, "shell_trade_receipt_pending",
 				[]LeaseKind{LeaseAction, LeaseItem, LeaseDialog})
+		}
+		if b.trader.AwaitingSnapshot() {
+			return taskWaitingSnapshot("shell_trade_inventory_snapshot_pending", context.Now)
+		}
+		if b.trader.Active() {
+			return taskReady("shell_trade_controller_step_due")
 		}
 		if b.trader.PendingRequest() {
 			return taskReady("validated_shell_trade_request")
@@ -709,7 +785,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			request := b.serverClockHub.requestState(b, context.Now, clockResponseTimeout)
 			return TaskStepResult{Status: TaskStatusWaitingExternal,
 				TriggerReason: "clock_request_owned_by_peer", BlockReason: "daytime_response_pending",
-				NextEligibleAt: request.Deadline, PendingOperation: "server_daytime"}
+				NextEligibleAt: request.Deadline}
 		}
 		if err := b.send.Send(gsclock.BuildRequest()); err != nil {
 			b.serverClockHub.release(b)
@@ -721,9 +797,9 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			return TaskStepResult{Status: TaskStatusFailedRetryable,
 				TriggerReason: "clock_request_failed", BlockReason: err.Error()}
 		}
-		return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		return TaskStepResult{Status: TaskStatusWaitingSnapshot,
 			TriggerReason: "clock_request_sent", NextEligibleAt: context.Now.Add(clockResponseTimeout),
-			PendingOperation: "server_daytime"}
+			Result: "server_daytime"}
 	case TaskIDRefreshNPCSnapshot:
 		requestID, _, ready, _ := b.nextNPCSnapshotRequest(context.Now)
 		if !ready || requestID == 0 {
@@ -739,9 +815,9 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			return TaskStepResult{Status: TaskStatusFailedRetryable,
 				TriggerReason: "npc_snapshot_request_failed", BlockReason: err.Error()}
 		}
-		return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		return TaskStepResult{Status: TaskStatusWaitingSnapshot,
 			TriggerReason: "npc_snapshot_requested", NextEligibleAt: context.Now.Add(npcRequestRetry),
-			PendingOperation: "npc_full_snapshot", Result: fmt.Sprintf("npc_id=%d", requestID)}
+			Result: fmt.Sprintf("npc_id=%d", requestID)}
 	case TaskIDRefreshTeamSnapshot:
 		if b.assumeSoloTeamSnapshot(context.Now) {
 			return TaskStepResult{Status: TaskStatusNotApplicable,
@@ -761,17 +837,30 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			return TaskStepResult{Status: TaskStatusNotApplicable,
 				TriggerReason: "team_snapshot_request_changed"}
 		}
-		return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		return TaskStepResult{Status: TaskStatusWaitingSnapshot,
 			TriggerReason: "team_snapshot_requested", NextEligibleAt: context.Now.Add(teamSnapshotRetry),
-			PendingOperation: "team_snapshot"}
+			Result: "team_snapshot"}
 	case TaskIDOnboardGrantItems, TaskIDOnboardInitializeCharacter, TaskIDOnboardHorse:
 		b.onboarder.Tick(context.Now)
-		return b.controllerStepResult(b.onboarder.Active(), "onboarding", context.Now,
+		return b.controllerStepResult(b.onboarder.Active(), b.onboarder.InFlight(), false,
+			"onboarding", context.Now,
 			[]LeaseKind{LeaseAction, LeaseItem, LeaseDialog}, b.taskWatchdogProgress(id))
 	case TaskIDAutoEquip, TaskIDEquipNewEquipment:
 		if b.onboarder != nil && b.onboarder.Phase() == "equip" {
 			b.onboarder.Tick(context.Now)
-			return b.controllerStepResult(b.onboarder.Active(), "onboarding_equip", context.Now,
+			return b.controllerStepResult(b.onboarder.Active(), b.onboarder.InFlight(), false,
+				"onboarding_equip", context.Now,
+				[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
+		}
+		if id == TaskIDAutoEquip && b.onboarder != nil && b.onboarder.Phase() == "profile_repair_pending" {
+			snapshot, ok := taskServerSnapshot(context.Snapshot)
+			if !ok {
+				return TaskStepResult{Status: TaskStatusWaitingData,
+					TriggerReason: "profile_repair_snapshot_unavailable"}
+			}
+			b.equipper.TickCombatSlots(context.Now, mandatoryCombatEquipmentMissingSlots(snapshot))
+			return b.controllerStepResult(b.equipper.Active(), b.equipper.Active(), false,
+				"profile_repair_equip", context.Now,
 				[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 		}
 		b.equipper.Tick(context.Now)
@@ -782,7 +871,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 					NextEligibleAt: next}
 			}
 		}
-		return b.controllerStepResult(b.equipper.Active(), "equip", context.Now,
+		return b.controllerStepResult(b.equipper.Active(), b.equipper.Active(), false,
+			"equip", context.Now,
 			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 	case TaskIDRallyBattlefield:
 		rallySnapshot, ok := taskServerSnapshot(context.Snapshot)
@@ -809,9 +899,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				RetainLeases: []LeaseKind{LeaseMovement}}
 		}
 		if b.mover.mountSendPending && context.Now.Before(b.mover.mountRetryAt) {
-			return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "mount_send_throttled",
+			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "mount_send_throttled",
 				BlockReason: "packet_circuit_breaker", NextEligibleAt: b.mover.mountRetryAt,
-				PendingOperation: "mount_send_retry", RetainLeases: []LeaseKind{LeaseMovement},
 				Result: "not_sent_retry"}
 		}
 		if context.Now.Before(b.mover.mountRetryAt) {
@@ -871,20 +960,21 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				TriggerReason: "organization_step_failed", BlockReason: detail}
 		}
 		if b.organizer.Holding() {
-			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+			return TaskStepResult{Status: TaskStatusWaitingSnapshot,
 				TriggerReason: "organization_hold", NextEligibleAt: context.Now.Add(taskPollInterval),
-				PendingOperation: "organization_hold", RetainLeases: []LeaseKind{LeaseMovement}}
+				Result: "controller_poll_required"}
 		}
-		if retained, pending := b.organizationTravelWaitLeases(id); pending {
-			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		if _, pending := b.organizationTravelWaitLeases(id); pending {
+			return TaskStepResult{Status: TaskStatusWaitingSnapshot,
 				TriggerReason: "organization_travel_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
-				PendingOperation: "organization_travel", RetainLeases: retained}
+				Result: "movement_poll_required"}
 		}
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "organization_step_complete",
 			NextEligibleAt: context.Now.Add(taskPollInterval), Result: "observed_or_sent"}
 	case TaskIDRepairEquipment:
 		b.repairer.Tick(context.Now)
-		return b.controllerStepResult(b.repairer.Active(), "repair", context.Now,
+		return b.controllerStepResult(b.repairer.Active(), b.repairer.InFlight(), false,
+			"repair", context.Now,
 			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 	case TaskIDClaimDailyEnergy:
 		b.daily.Tick(context.Now)
@@ -901,7 +991,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				TriggerReason: "daily_resource_retry_backoff", BlockReason: "next_eligible_at",
 				NextEligibleAt: next}
 		}
-		return b.controllerStepResult(b.daily.Active(), "daily_resource", context.Now, nil,
+		return b.controllerStepResult(b.daily.Active(), b.daily.InFlight(), b.daily.AwaitingSnapshot(),
+			"daily_resource", context.Now, nil,
 			b.taskWatchdogProgress(id))
 	case TaskIDClaimCash:
 		key, cost, needed := b.crafter.CashRequirement()
@@ -999,7 +1090,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "craft_current_backoff",
 				BlockReason: "controller_backoff", NextEligibleAt: next}
 		}
-		return b.controllerStepResult(b.crafter.Active(), "craft_current_equipment", context.Now,
+		return b.controllerStepResult(b.crafter.Active(), b.crafter.InFlight(), b.crafter.AwaitingSnapshot(),
+			"craft_current_equipment", context.Now,
 			b.craftControllerRetainedLeases(), b.taskWatchdogProgress(id))
 	case TaskIDCraftFutureEquipment:
 		if reason, failed := b.crafter.TakeFailure(craftGoalFutureEquipment); failed {
@@ -1028,7 +1120,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "craft_future_backoff",
 				BlockReason: "controller_backoff", NextEligibleAt: next}
 		}
-		return b.controllerStepResult(b.crafter.Active(), "craft_future_equipment", context.Now,
+		return b.controllerStepResult(b.crafter.Active(), b.crafter.InFlight(), b.crafter.AwaitingSnapshot(),
+			"craft_future_equipment", context.Now,
 			b.craftControllerRetainedLeases(), b.taskWatchdogProgress(id))
 	case TaskIDCraftShell:
 		period := context.Now.Format("20060102")
@@ -1072,7 +1165,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				TriggerReason: "shell_craft_attempt_completed", PeriodKey: period,
 				Result: "bounded_attempt_complete"}
 		}
-		result := b.controllerStepResult(b.crafter.Active(), "craft_shell", context.Now,
+		result := b.controllerStepResult(b.crafter.Active(), b.crafter.InFlight(), b.crafter.AwaitingSnapshot(),
+			"craft_shell", context.Now,
 			b.craftControllerRetainedLeases(), b.taskWatchdogProgress(id))
 		result.PeriodKey = period
 		return result
@@ -1090,7 +1184,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				TriggerReason: "enhancement_transfer_plan_changed", Result: "reconcile_required"}
 		}
 		b.forge.Tick(context.Now)
-		return b.controllerStepResult(b.forge.Active(), "enhancement_transfer", context.Now,
+		return b.controllerStepResult(b.forge.Active(), b.forge.InFlight(), b.forge.AwaitingSnapshot(),
+			"enhancement_transfer", context.Now,
 			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 	case TaskIDEnhanceEquipment:
 		if !b.forge.Active() {
@@ -1115,7 +1210,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				TriggerReason: "enhancement_plan_changed", Result: "reconcile_required"}
 		}
 		b.forge.Tick(context.Now)
-		return b.controllerStepResult(b.forge.Active(), "equipment_enhancement", context.Now,
+		return b.controllerStepResult(b.forge.Active(), b.forge.InFlight(), b.forge.AwaitingSnapshot(),
+			"equipment_enhancement", context.Now,
 			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 	case TaskIDConvertCrystals:
 		if b.forge.operations == nil {
@@ -1153,7 +1249,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				TriggerReason: "crystal_exchange_queued", NextEligibleAt: context.Now.Add(taskPollInterval),
 				Result: "retry_controller_step"}
 		}
-		return b.controllerStepResult(b.forge.Active(), "crystal_exchange", context.Now,
+		return b.controllerStepResult(b.forge.Active(), b.forge.InFlight(), b.forge.AwaitingSnapshot(),
+			"crystal_exchange", context.Now,
 			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 	case TaskIDAutoAcceptNormalTeam:
 		if b.team != nil && b.team.MemberMutationPending() {
@@ -1188,11 +1285,11 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				return TaskStepResult{Status: TaskStatusFailedRetryable,
 					TriggerReason: "organization_step_failed", BlockReason: detail}
 			}
-			if retained, pending := b.organizationTravelWaitLeases(id); pending {
-				return TaskStepResult{Status: TaskStatusWaitingReceipt,
-					TriggerReason:    "organization_travel_pending",
-					NextEligibleAt:   context.Now.Add(taskPollInterval),
-					PendingOperation: "organization_travel", RetainLeases: retained}
+			if _, pending := b.organizationTravelWaitLeases(id); pending {
+				return TaskStepResult{Status: TaskStatusWaitingSnapshot,
+					TriggerReason:  "organization_travel_pending",
+					NextEligibleAt: context.Now.Add(taskPollInterval),
+					Result:         "movement_poll_required"}
 			}
 		} else if b.team.ActionReady(context.Now) {
 			b.team.Tick(context.Now)
@@ -1230,6 +1327,13 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			return TaskStepResult{Status: TaskStatusNotApplicable,
 				TriggerReason: "training_route_owns_movement", Result: "movement_released"}
 		}
+		if reason := requiredCombatProfileBlockReason(b, context.Now); reason != "" {
+			if b.mover != nil && b.mover.Busy() {
+				b.mover.Stop(context.Now, "profile_not_ready:"+reason)
+			}
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "profile_not_ready:" + reason, Result: "movement_released"}
+		}
 		b.follower.Observe(context.Now, b.phase6FollowerCombatActive(context.Now), phase6SafeCastMax)
 		if b.mover.Busy() && !b.follower.followDecisionDue(context.Now) {
 			b.mover.Tick(context.Now)
@@ -1238,6 +1342,13 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		return b.movementStepResult("follow", context.Now)
 	case TaskIDUseQianKunTalisman:
+		if reason := requiredCombatProfileBlockReason(b, context.Now); reason != "" {
+			if b.follower != nil {
+				b.follower.cancelTeleport(context.Now, "profile_not_ready:"+reason)
+			}
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "profile_not_ready:" + reason, Result: "teleport_cancelled"}
+		}
 		if b.training != nil && b.training.BlocksLeaderTeleport() {
 			if b.follower != nil {
 				b.follower.cancelTeleport(context.Now, "training_route_blocks_leader_teleport")
@@ -1296,7 +1407,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 					NextEligibleAt: next}
 			}
 		}
-		return b.controllerStepResult(b.trader.Active(), "shell_trade", context.Now,
+		return b.controllerStepResult(b.trader.Active(), b.trader.InFlight(), b.trader.AwaitingSnapshot(),
+			"shell_trade", context.Now,
 			[]LeaseKind{LeaseAction, LeaseItem, LeaseDialog}, b.taskWatchdogProgress(id))
 	default:
 		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "no_action_adapter",
@@ -1319,9 +1431,12 @@ func (b *Bot) reconcileOnboarding(id TaskID, context TaskContext) TaskEvaluation
 	if phase == "done" {
 		return taskDone("login", "onboarding_complete")
 	}
+	if phase == "profile_repair_pending" {
+		return taskParked("minimum_combat_profile_pending")
+	}
 	wanted := onboardingTaskForPhase(phase)
 	if wanted == id {
-		if context.State.Status == TaskStatusWaitingReceipt {
+		if b.onboarder.InFlight() {
 			return taskWaitingReceiptWithLeases(context,
 				"onboarding_phase_pending", []LeaseKind{LeaseAction, LeaseItem, LeaseDialog})
 		}
@@ -1350,13 +1465,13 @@ func (b *Bot) reconcileOrganizationTask(id TaskID, snapshot ServerSnapshot,
 	if b.organizer == nil || !b.organizer.Active() {
 		return taskNotApplicable("organization_not_configured")
 	}
-	if context.State.Status == TaskStatusWaitingReceipt &&
+	if context.State.Status == TaskStatusCooldown &&
 		!context.State.NextEligibleAt.IsZero() && now.Before(context.State.NextEligibleAt) {
 		if b.organizer.Holding() {
-			return taskWaitingReceiptWithLeases(context, "organization_hold", []LeaseKind{LeaseMovement})
+			return taskMovementPolling(context, "organization_hold")
 		}
-		if retained, waiting := b.organizationTravelWaitLeases(id); waiting {
-			return taskWaitingReceiptWithLeases(context, "organization_travel_pending", retained)
+		if _, waiting := b.organizationTravelWaitLeases(id); waiting {
+			return taskMovementPolling(context, "organization_travel_pending")
 		}
 	}
 	pending, reason := b.organizer.TaskPending(now)
@@ -1407,6 +1522,8 @@ func (b *Bot) reconcileOrganizationTask(id TaskID, snapshot ServerSnapshot,
 
 func organizationTaskForReason(reason string, snapshot ServerSnapshot) TaskID {
 	switch {
+	case reason == "membership_snapshot_pending":
+		return TaskIDClanJoinCreateTeam
 	case reason == "kin_friendship":
 		return TaskIDClanFriendship
 	case reason == "friend_reply" || reason == "team_friendship":
@@ -1648,8 +1765,8 @@ func (b *Bot) reconcileCashClaim(snapshot ServerSnapshot, context TaskContext) T
 	if !deadline.IsZero() && !context.Now.Before(deadline) {
 		return TaskEvaluation{Status: TaskStatusWaitingData,
 			TriggerReason: "cash_snapshot_stale", BlockReason: "fresh_cash_snapshot_required",
-			PendingOperation: requestID, Receipt: context.State.Receipt,
-			Result: context.State.Result, RequiredLeases: []LeaseKind{}}
+			Receipt: context.State.Receipt, Result: context.State.Result,
+			RequiredLeases: []LeaseKind{}}
 	}
 	if deadline.IsZero() {
 		deadline = context.Now.Add(craftAdminSyncTimeout)
@@ -1708,7 +1825,18 @@ func (b *Bot) reconcileCurrentEquipmentCraft(snapshot ServerSnapshot, context Ta
 				BlockReason: "controller_backoff", NextEligibleAt: next}
 		}
 		leases := b.craftControllerLeases()
-		return taskWaitingReceiptWithLeases(context, "craft_receipt_pending", leases)
+		if b.crafter.InFlight() {
+			return taskWaitingReceiptWithLeases(context, "craft_receipt_pending", leases)
+		}
+		if b.crafter.AwaitingSnapshot() {
+			return taskWaitingSnapshot("craft_inventory_snapshot_pending", context.Now)
+		}
+		return taskReady("craft_controller_step_due")
+	}
+	if missing := mandatoryCombatEquipmentMissingSlots(snapshot); len(missing) != 0 &&
+		len(snapshot.Crafting.CurrentLevelMissingSlots) == 0 {
+		return taskParked("minimum_combat_equipment_pending:no_matching_equipment_recipe:" +
+			equipmentSlotNames(missing))
 	}
 	if len(snapshot.Crafting.CurrentLevelMissingSlots) == 0 {
 		return taskNotApplicable("current_level_equipment_complete")
@@ -1721,9 +1849,30 @@ func (b *Bot) reconcileCurrentEquipmentCraft(snapshot ServerSnapshot, context Ta
 		if craftReadinessUnknown(readiness.reason) {
 			return taskWaitingData(readiness.reason)
 		}
-		return taskNotApplicable(readiness.reason)
+		// Missing combat slots are mandatory profile work. A temporary resource,
+		// recipe, catalog, or admin limitation must remain visibly pending instead
+		// of satisfying dependencies through NOT_APPLICABLE and letting unrelated
+		// maintenance/training advance as if the set were complete.
+		return taskParked("minimum_combat_equipment_pending:" + readiness.reason)
 	}
 	return taskReady("current_level_craft_plan")
+}
+
+func mandatoryCombatEquipmentMissingSlots(snapshot ServerSnapshot) []uint8 {
+	worn := make(map[uint8]bool, len(primaryEquipmentSlots))
+	for _, item := range snapshot.Equipment.Worn {
+		if item.Item.Room == gsitem.RoomEquip && isPrimaryEquipmentSlot(item.Slot) &&
+			matrixEnhanceLimit(item.Item) >= minimumCombatEnhanceTarget {
+			worn[item.Slot] = true
+		}
+	}
+	missing := make([]uint8, 0, len(primaryEquipmentSlots))
+	for _, slot := range primaryEquipmentSlots {
+		if !worn[slot] {
+			missing = append(missing, slot)
+		}
+	}
+	return missing
 }
 
 func (b *Bot) reconcileFutureEquipmentCraft(snapshot ServerSnapshot, context TaskContext) TaskEvaluation {
@@ -1743,7 +1892,13 @@ func (b *Bot) reconcileFutureEquipmentCraft(snapshot ServerSnapshot, context Tas
 				BlockReason: "controller_backoff", NextEligibleAt: next}
 		}
 		leases := b.craftControllerLeases()
-		return taskWaitingReceiptWithLeases(context, "future_craft_receipt_pending", leases)
+		if b.crafter.InFlight() {
+			return taskWaitingReceiptWithLeases(context, "future_craft_receipt_pending", leases)
+		}
+		if b.crafter.AwaitingSnapshot() {
+			return taskWaitingSnapshot("future_craft_inventory_snapshot_pending", context.Now)
+		}
+		return taskReady("future_craft_controller_step_due")
 	}
 	if len(snapshot.Crafting.CurrentLevelMissingSlots) != 0 {
 		return taskParked("current_level_equipment_has_priority")
@@ -1787,7 +1942,13 @@ func (b *Bot) reconcileShellCraft(snapshot ServerSnapshot, context TaskContext) 
 				PeriodKey: snapshot.Resources.PeriodKey}
 		}
 		leases := b.craftControllerLeases()
-		return taskWaitingReceiptWithLeases(context, "shell_craft_receipt_pending", leases)
+		if b.crafter.InFlight() {
+			return taskWaitingReceiptWithLeases(context, "shell_craft_receipt_pending", leases)
+		}
+		if b.crafter.AwaitingSnapshot() {
+			return taskWaitingSnapshot("shell_craft_inventory_snapshot_pending", context.Now)
+		}
+		return taskReady("shell_craft_controller_step_due")
 	}
 	if context.State.Status == TaskStatusDoneForPeriod &&
 		context.State.PeriodKey == snapshot.Resources.PeriodKey {
@@ -1960,16 +2121,25 @@ func (b *Bot) taskWatchdogProgress(id TaskID) string {
 	return ""
 }
 
-func (b *Bot) controllerStepResult(active bool, operation string, now time.Time,
+func (b *Bot) controllerStepResult(active, inFlight, awaitingSnapshot bool, operation string, now time.Time,
 	retained []LeaseKind, progress ...string) TaskStepResult {
 	result := ""
 	if len(progress) != 0 {
 		result = progress[0]
 	}
-	if active {
+	if inFlight {
 		return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: operation + "_pending",
 			NextEligibleAt: now.Add(taskPollInterval), PendingOperation: operation,
 			RetainLeases: retained, Result: result}
+	}
+	if awaitingSnapshot {
+		return TaskStepResult{Status: TaskStatusWaitingSnapshot,
+			TriggerReason: operation + "_snapshot_pending", BlockReason: "authoritative_snapshot_pending",
+			NextEligibleAt: now.Add(taskPollInterval), Result: result}
+	}
+	if active {
+		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: operation + "_step_pending",
+			NextEligibleAt: now.Add(taskPollInterval), Result: result}
 	}
 	return TaskStepResult{Status: TaskStatusReady, TriggerReason: operation + "_step_complete",
 		Result: "reconcile_required"}
@@ -1983,9 +2153,8 @@ func (b *Bot) movementStepResult(operation string, now time.Time) TaskStepResult
 		}
 	}
 	if b.mover != nil && b.mover.Busy() {
-		return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: operation + "_pending",
-			NextEligibleAt: now.Add(taskPollInterval), PendingOperation: operation,
-			RetainLeases: []LeaseKind{LeaseMovement}}
+		return TaskStepResult{Status: TaskStatusWaitingSnapshot, TriggerReason: operation + "_pending",
+			NextEligibleAt: now.Add(taskPollInterval), Result: "movement_poll_required"}
 	}
 	return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: operation + "_step_complete",
 		NextEligibleAt: now.Add(taskPollInterval), Result: "reconcile_required"}
@@ -2207,6 +2376,17 @@ func taskReadyWithLeases(reason string, leases []LeaseKind) TaskEvaluation {
 	return TaskEvaluation{Status: TaskStatusReady, TriggerReason: reason, RequiredLeases: leases}
 }
 
+func taskWaitingSnapshot(reason string, now time.Time) TaskEvaluation {
+	return TaskEvaluation{Status: TaskStatusWaitingSnapshot, TriggerReason: "snapshot_pending",
+		BlockReason: reason, NextEligibleAt: now.Add(taskPollInterval), RequiredLeases: []LeaseKind{}}
+}
+
+func taskMovementPolling(context TaskContext, reason string) TaskEvaluation {
+	return TaskEvaluation{Status: TaskStatusWaitingSnapshot, TriggerReason: reason,
+		BlockReason: "movement_in_progress", NextEligibleAt: context.Now.Add(taskPollInterval),
+		RequiredLeases: []LeaseKind{LeaseMovement}}
+}
+
 func taskWaitingReceipt(context TaskContext, operation string) TaskEvaluation {
 	return taskWaitingReceiptWithLeases(context, operation, context.State.RequiredLeases)
 }
@@ -2218,7 +2398,8 @@ func taskWaitingReceiptWithLeases(context TaskContext, operation string, leases 
 	}
 	pendingOperation := context.State.PendingOperation
 	if pendingOperation == "" {
-		pendingOperation = operation
+		return TaskEvaluation{Status: TaskStatusFailedSafe, TriggerReason: "scheduler_invariant",
+			BlockReason: "receipt_wait_without_outbound:" + operation, Result: "failed_safe"}
 	}
 	return TaskEvaluation{Status: TaskStatusWaitingReceipt, TriggerReason: "receipt_pending",
 		BlockReason: operation, NextEligibleAt: next, PeriodKey: context.State.PeriodKey,

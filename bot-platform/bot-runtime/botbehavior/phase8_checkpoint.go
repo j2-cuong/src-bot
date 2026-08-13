@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const phase8CheckpointVersion uint8 = 1
+const phase8CheckpointVersion uint8 = 2
 
 // Phase8Checkpoint is a bounded process-lifetime handoff between two GS
 // sessions. Server ledgers and authoritative snapshots remain completion
@@ -15,13 +15,14 @@ type Phase8Checkpoint struct {
 	Version            uint8
 	Role               string
 	CapturedAtUnixNano int64
+	Forge              ForgeCheckpoint
 	Prestige           PrestigeCheckpoint
 	ActivityBuyback    ActivityBuybackCheckpoint
 	Youlong            YoulongCheckpoint
 }
 
 func (checkpoint Phase8Checkpoint) HasState() bool {
-	return prestigeCheckpointHasState(checkpoint.Prestige) ||
+	return checkpoint.Forge.HasState() || prestigeCheckpointHasState(checkpoint.Prestige) ||
 		activityBuybackCheckpointHasState(checkpoint.ActivityBuyback) ||
 		youlongCheckpointHasState(checkpoint.Youlong)
 }
@@ -40,6 +41,9 @@ func youlongCheckpointHasState(checkpoint YoulongCheckpoint) bool {
 
 func phase8ActiveCheckpointCount(checkpoint Phase8Checkpoint) int {
 	count := 0
+	if checkpoint.Forge.HasState() {
+		count++
+	}
 	if checkpoint.Prestige.Phase != "" && checkpoint.Prestige.Phase != "IDLE" {
 		count++
 	}
@@ -59,7 +63,7 @@ func (b *Bot) StagePhase8Checkpoint(checkpoint Phase8Checkpoint) error {
 	if b == nil || !checkpoint.HasState() {
 		return nil
 	}
-	if checkpoint.Version != phase8CheckpointVersion {
+	if checkpoint.Version != 1 && checkpoint.Version != phase8CheckpointVersion {
 		return fmt.Errorf("phase8 checkpoint version %d is unsupported", checkpoint.Version)
 	}
 	if checkpoint.Role != "" && !strings.EqualFold(strings.TrimSpace(checkpoint.Role), strings.TrimSpace(b.role)) {
@@ -89,6 +93,9 @@ func (b *Bot) Phase8CheckpointSnapshot(now time.Time) Phase8Checkpoint {
 	checkpoint := Phase8Checkpoint{
 		Version: phase8CheckpointVersion, Role: b.role, CapturedAtUnixNano: unixNano(now),
 	}
+	if b.forge != nil {
+		checkpoint.Forge = b.forge.Checkpoint(now)
+	}
 	if b.prestige != nil {
 		checkpoint.Prestige = b.prestige.Checkpoint()
 	}
@@ -114,7 +121,7 @@ func (b *Bot) restorePhase8CheckpointIfReady(snapshot ServerSnapshot, now time.T
 		return
 	}
 	checkpoint := b.phase8CheckpointPending
-	if b.prestige == nil || b.activityBuyback == nil || b.youlong == nil {
+	if b.forge == nil || b.prestige == nil || b.activityBuyback == nil || b.youlong == nil {
 		b.rejectPhase8Checkpoint("controller_unavailable", nil)
 		return
 	}
@@ -129,8 +136,16 @@ func (b *Bot) restorePhase8CheckpointIfReady(snapshot ServerSnapshot, now time.T
 		return
 	}
 	insideYoulong := youlongMap(snapshot.Character.MapID)
+	forgeActive := checkpoint.Forge.HasState()
 	prestigeActive := checkpoint.Prestige.Phase != "" && checkpoint.Prestige.Phase != "IDLE"
 	buybackActive := checkpoint.ActivityBuyback.Phase != "" && checkpoint.ActivityBuyback.Phase != "IDLE"
+	if forgeActive && !snapshot.Inventory.Meta.Known {
+		return
+	}
+	if insideYoulong && forgeActive {
+		b.rejectPhase8Checkpoint("forge_map", fmt.Errorf("forge replacement cannot resume on map %d", snapshot.Character.MapID))
+		return
+	}
 	if insideYoulong && (prestigeActive || buybackActive) {
 		if b.log != nil {
 			b.log.Event("PHASE8_CHECKPOINT_OWNER_MAP_FENCED",
@@ -173,6 +188,9 @@ func (b *Bot) restorePhase8CheckpointIfReady(snapshot ServerSnapshot, now time.T
 		restore  func() error
 	}
 	steps := []restoreStep{
+		{stage: "forge_restore", active: forgeActive,
+			hasState: checkpoint.Forge.HasState(),
+			restore:  func() error { return b.forge.Restore(checkpoint.Forge, b.generation, now) }},
 		{stage: "prestige_restore",
 			active:   prestigeActive,
 			hasState: prestigeCheckpointHasState(checkpoint.Prestige),
@@ -205,6 +223,7 @@ func (b *Bot) restorePhase8CheckpointIfReady(snapshot ServerSnapshot, now time.T
 	b.phase8CheckpointPending = Phase8Checkpoint{}
 	if b.log != nil {
 		b.log.Event("PHASE8_CHECKPOINT_RESTORED", "generation", b.generation,
+			"forge_phase", checkpoint.Forge.Phase,
 			"prestige_phase", checkpoint.Prestige.Phase,
 			"buyback_phase", checkpoint.ActivityBuyback.Phase,
 			"youlong_phase", checkpoint.Youlong.Phase,

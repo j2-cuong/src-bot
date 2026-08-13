@@ -56,6 +56,14 @@ type VitalsObservation struct {
 	Meta              ObservationMeta
 }
 
+type PlayerRelationObservation struct {
+	PKMode  uint8
+	KinID   uint32
+	TongID  uint32
+	UnionID uint32
+	Meta    ObservationMeta
+}
+
 // HostilityResolver must interpret current camps for the active game mode. Its
 // known result keeps unknown camp/relation fail-closed.
 type HostilityResolver func(leaderCurrentCamp, targetCurrentCamp uint8) (hostile bool, known bool)
@@ -78,6 +86,7 @@ type TargetCandidate struct {
 	Vitals             VitalsObservation
 	MantleRank         Uint16Observation
 	MatchupRank        Uint8Observation
+	PlayerRelation     PlayerRelationObservation
 	ActivityPolicyRank uint8
 }
 
@@ -91,6 +100,7 @@ type TargetFreshnessPolicy struct {
 	StatusMaxAge         time.Duration
 	MantleMaxAge         time.Duration
 	MatchupMaxAge        time.Duration
+	PlayerRelationMaxAge time.Duration
 }
 
 func DefaultTargetFreshnessPolicy() TargetFreshnessPolicy {
@@ -104,6 +114,7 @@ func DefaultTargetFreshnessPolicy() TargetFreshnessPolicy {
 		StatusMaxAge:         5 * time.Second,
 		MantleMaxAge:         5 * time.Minute,
 		MatchupMaxAge:        5 * time.Minute,
+		PlayerRelationMaxAge: time.Hour,
 	}
 }
 
@@ -112,13 +123,14 @@ type TargetSelectionInput struct {
 	SnapshotRevision uint64
 	BuiltAt          time.Time
 
-	MapID             int32
-	SubWorldID        int32
-	LeaderNpcID       uint32
-	MemberNpcIDs      []uint32
-	SelfPosition      PositionObservation
-	LeaderPosition    PositionObservation
-	LeaderCurrentCamp Uint8Observation
+	MapID              int32
+	SubWorldID         int32
+	LeaderNpcID        uint32
+	MemberNpcIDs       []uint32
+	SelfPosition       PositionObservation
+	LeaderPosition     PositionObservation
+	LeaderCurrentCamp  Uint8Observation
+	SelfPlayerRelation PlayerRelationObservation
 
 	AnchorX         int32
 	AnchorY         int32
@@ -364,6 +376,12 @@ func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPoli
 	if !known || !hostile {
 		return 0, 0, false
 	}
+	if candidate.Kind == 1 {
+		if !playerRelationAllowsTarget(input.SelfPlayerRelation, candidate.PlayerRelation,
+			input.Generation, input.BuiltAt, policy.PlayerRelationMaxAge) {
+			return 0, 0, false
+		}
+	}
 	leashDistanceSquared := squaredDistance(input.AnchorX, input.AnchorY, candidate.Position.X, candidate.Position.Y)
 	hardLeashSquared := saturatingSquare(uint64(input.HardLeashRadius))
 	if leashDistanceSquared > hardLeashSquared {
@@ -379,6 +397,28 @@ func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPoli
 		}
 	}
 	return selfDistanceSquared, leashDistanceSquared, true
+}
+
+func playerRelationAllowsTarget(self, target PlayerRelationObservation, generation uint64,
+	builtAt time.Time, maxAge time.Duration) bool {
+	if !observationFresh(self.Meta, generation, builtAt, maxAge) ||
+		!observationFresh(target.Meta, generation, builtAt, maxAge) {
+		return false
+	}
+	// Practice mode is never a legal player target in the original relation
+	// table. Group IDs use zero as authoritative "not a member".
+	if self.PKMode == 0 || target.PKMode == 0 {
+		return false
+	}
+	if self.PKMode > 4 {
+		return false
+	}
+	if self.KinID != 0 && self.KinID == target.KinID ||
+		self.TongID != 0 && self.TongID == target.TongID ||
+		self.UnionID != 0 && self.UnionID == target.UnionID {
+		return false
+	}
+	return true
 }
 
 func prepareTargetKeys(targets []rankedTarget, input TargetSelectionInput, workspace *TargetSelectionWorkspace) {
@@ -601,6 +641,9 @@ func normalizeFreshnessPolicy(policy TargetFreshnessPolicy) TargetFreshnessPolic
 	}
 	if policy.MatchupMaxAge <= 0 {
 		policy.MatchupMaxAge = defaults.MatchupMaxAge
+	}
+	if policy.PlayerRelationMaxAge <= 0 {
+		policy.PlayerRelationMaxAge = defaults.PlayerRelationMaxAge
 	}
 	return policy
 }

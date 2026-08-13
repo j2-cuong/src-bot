@@ -10,6 +10,7 @@
 package botbehavior
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -65,22 +66,33 @@ func (budget *SkillPointBudget) Allow(now time.Time) bool {
 
 // processSkillPointBudget là bản dùng chung cả tiến trình, tạo một lần.
 // Nhiều bot dùng chung nên việc "cả đàn cùng lên cấp" không thể vượt trần.
-var processSkillPointBudget = &SkillPointBudget{
-	perSecond: SkillPointBudgetPerSecondDefault,
-	tokens:    1,
-}
+var processSkillPointBudgets = struct {
+	sync.Mutex
+	lanes map[string]*SkillPointBudget
+}{lanes: make(map[string]*SkillPointBudget)}
 
 // GetProcessSkillPointBudget trả về ngân sách toàn tiến trình. Lần gọi đầu
 // tiên chốt tốc độ theo config của phiên đầu — các phiên sau đều dùng chung.
-func GetProcessSkillPointBudget(perSecond int) *SkillPointBudget {
-	if perSecond < 1 {
-		return processSkillPointBudget
+func GetProcessSkillPointBudget(perSecond int, scopes ...string) *SkillPointBudget {
+	scope := "process"
+	if len(scopes) != 0 && strings.TrimSpace(scopes[0]) != "" {
+		scope = strings.ToLower(strings.TrimSpace(scopes[0]))
 	}
-	processSkillPointBudget.mu.Lock()
-	defer processSkillPointBudget.mu.Unlock()
-	if int(processSkillPointBudget.perSecond) != perSecond {
-		processSkillPointBudget.perSecond = float64(perSecond)
-		processSkillPointBudget.tokens = 1
+	processSkillPointBudgets.Lock()
+	defer processSkillPointBudgets.Unlock()
+	budget := processSkillPointBudgets.lanes[scope]
+	if budget == nil {
+		budget = NewSkillPointBudget(perSecond)
+		processSkillPointBudgets.lanes[scope] = budget
+		return budget
 	}
-	return processSkillPointBudget
+	if perSecond > 0 {
+		budget.mu.Lock()
+		if int(budget.perSecond) != perSecond {
+			budget.perSecond = float64(perSecond)
+			budget.tokens = 1
+		}
+		budget.mu.Unlock()
+	}
+	return budget
 }

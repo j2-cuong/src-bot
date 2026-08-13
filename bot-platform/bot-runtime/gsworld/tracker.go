@@ -8,8 +8,10 @@ package gsworld
 
 import (
 	"sort"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"kiemthe/bot-platform/bot-runtime/gsmove"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -18,6 +20,7 @@ import (
 // Id các protocol mà tracker quan tâm.
 const (
 	ProtocolSyncWorld            uint8 = 73  // s2c_syncworld: map hiện tại
+	ProtocolSyncPlayer           uint8 = 74  // s2c_syncplayer: PK mode và quan hệ người chơi
 	ProtocolSyncNpc              uint8 = 78  // s2c_syncnpc: vị trí đầy đủ của một NPC
 	ProtocolSyncNpcMin           uint8 = 79  // s2c_syncnpcmin: đồng bộ vị trí định kỳ
 	ProtocolSyncNpcMin2          uint8 = 80  // s2c_syncnpcmin2: bản đầy đủ hơn, cùng phần đầu
@@ -75,6 +78,12 @@ type Entity struct {
 	HasVitals      bool
 	FightMode      bool
 	HasFightMode   bool
+	PKMode         uint8
+	HasPKMode      bool
+	KinID          uint32
+	TongID         uint32
+	UnionID        uint32
+	HasPlayerSync  bool
 	Dead           bool
 	Reviving       bool
 	ReviveType     uint8
@@ -93,6 +102,7 @@ type Entity struct {
 	CurrentCampRevision   uint64
 	VitalsRevision        uint64
 	FightModeRevision     uint64
+	PlayerSyncRevision    uint64
 	LifecycleGeneration   uint64
 	Generation            uint64
 	ObservedAt            time.Time
@@ -100,6 +110,7 @@ type Entity struct {
 	CurrentCampObservedAt time.Time
 	VitalsObservedAt      time.Time
 	FightModeObservedAt   time.Time
+	PlayerSyncObservedAt  time.Time
 	LastFullSyncAt        time.Time
 	LastMiniSyncAt        time.Time
 	LastMiniProtocol      uint8
@@ -260,6 +271,8 @@ func (w *World) ApplyAt(packet gsprotocol.Packet, observedAt time.Time) bool {
 		return w.setSelfID(gsprotocol.U32(packet.Payload, 1))
 	case ProtocolSyncWorld:
 		return w.applyWorldSync(packet.Payload)
+	case ProtocolSyncPlayer:
+		return w.applyPlayerSync(packet.Payload, observedAt)
 	case ProtocolSyncNpc:
 		return w.applyNpcSync(packet.Payload, observedAt)
 	case ProtocolSyncNpcMin:
@@ -286,6 +299,42 @@ func (w *World) ApplyAt(packet gsprotocol.Packet, observedAt time.Time) bool {
 		return w.removeEntity(gsprotocol.U32(packet.Payload, 1), observedAt)
 	}
 	return false
+}
+
+func (w *World) applyPlayerSync(payload []byte, observedAt time.Time) bool {
+	sync, err := gsprotocol.ParsePlayerSync(payload)
+	if err != nil || sync.NpcID == 0 {
+		return false
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	revision := w.nextRevisionLocked()
+	entity := w.entities[sync.NpcID]
+	entity.ID = sync.NpcID
+	entity.PlayerID = w.owners[sync.NpcID]
+	entity.Kind = 1
+	entity.PKMode = sync.PKMode
+	entity.HasPKMode = sync.PKModeKnown
+	entity.KinID = sync.KinID
+	entity.TongID = sync.TongID
+	entity.UnionID = sync.UnionID
+	entity.HasPlayerSync = true
+	entity.FightMode = sync.FightMode
+	entity.HasFightMode = true
+	entity.Revision = revision
+	entity.PlayerSyncRevision = revision
+	entity.FightModeRevision = revision
+	entity.Generation = w.combatGeneration
+	entity.ObservedAt = observedAt
+	entity.PlayerSyncObservedAt = observedAt
+	entity.FightModeObservedAt = observedAt
+	w.entities[sync.NpcID] = entity
+	if sync.NpcID == w.selfID {
+		w.self = entity
+		w.hasSelf = true
+	}
+	return true
 }
 
 // applyMoveSync records the destination carried by the server's walk/run
@@ -382,12 +431,12 @@ func (w *World) applyWorldSync(payload []byte) bool {
 	templateID := gsprotocol.I32(payload, 1)
 	subWorldID := gsprotocol.I32(payload, 5)
 	region := gsprotocol.I32(payload, 9)
-	mapName := gsprotocol.CString(payload, 18, 16)
+	mapName := cleanFixedUTF8Name(gsprotocol.CString(payload, 18, 16))
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	mapChanged := w.templateID != templateID || w.subWorldID != subWorldID
-	changed := mapChanged || w.region != region || w.mapName != mapName
+	changed := mapChanged || w.region != region
 	w.templateID = templateID
 	w.subWorldID = subWorldID
 	w.region = region
@@ -413,6 +462,14 @@ func (w *World) applyWorldSync(payload []byte) bool {
 	w.mapChanges++
 	w.combatGeneration++
 	return true
+}
+
+func cleanFixedUTF8Name(value string) string {
+	value = strings.TrimSpace(value)
+	for value != "" && !utf8.ValidString(value) {
+		value = value[:len(value)-1]
+	}
+	return value
 }
 
 // applyNpcSync đọc phần đầu đã đóng gói của KNPC_SYNC.
@@ -447,6 +504,11 @@ func (w *World) applyNpcSync(payload []byte, observedAt time.Time) bool {
 	entity := w.entities[id]
 	previousKind := entity.Kind
 	previousPlayerID := entity.PlayerID
+	samePlayerIdentity := kind == 1 && previousKind == 1 &&
+		(previousPlayerID == 0 || previousPlayerID == playerID)
+	if !samePlayerIdentity {
+		clearPlayerSyncObservation(&entity)
+	}
 	w.markEntityRegionVisibleLocked(id, &entity)
 	if previous, bound := w.owners[id]; bound && previous != playerID {
 		if w.players[previous] == id {
@@ -527,6 +589,20 @@ func (w *World) applyNpcSync(payload []byte, observedAt time.Time) bool {
 		w.hasSelf = true
 	}
 	return true
+}
+
+func clearPlayerSyncObservation(entity *Entity) {
+	if entity == nil {
+		return
+	}
+	entity.PKMode = 0
+	entity.HasPKMode = false
+	entity.KinID = 0
+	entity.TongID = 0
+	entity.UnionID = 0
+	entity.HasPlayerSync = false
+	entity.PlayerSyncRevision = 0
+	entity.PlayerSyncObservedAt = time.Time{}
 }
 
 // validNpcSyncPayload checks KNPC_SYNC's 54-byte fixed prefix and the dynamic

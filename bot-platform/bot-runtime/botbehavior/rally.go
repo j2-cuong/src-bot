@@ -103,6 +103,8 @@ const (
 	// (hồi quy trên log thật: R²=0,937), nên chùm này đáng ngại đúng như chùm
 	// dịch chuyển. Rải đều theo băm tên nhân vật.
 	rallyAdvanceSpread = 20 * time.Second
+	// Manual guild PK is bounded to one 30-minute occurrence.
+	rallyCombatLimit = 30 * time.Minute
 )
 
 // rallySpreadRadius là bán kính rải quanh điểm tập kết của bang. Sáu người một
@@ -153,15 +155,27 @@ type RallyState struct {
 	enabled    atomic.Bool
 	generation atomic.Uint64
 
-	mu       sync.RWMutex
-	mapID    int32
-	since    time.Time
-	requests map[string]time.Time // role đã gửi yêu cầu dịch chuyển -> lúc gửi
-	guilds   map[string]*rallyGuild
+	mu        sync.RWMutex
+	mapID     int32
+	since     time.Time
+	requests  map[string]time.Time // role đã gửi yêu cầu dịch chuyển -> lúc gửi
+	guilds    map[string]*rallyGuild
+	decisions map[rallyDecisionKey]rallyDecision
 	// admission rải các cú dịch chuyển ra theo thời gian. Xem ghi chú ở
 	// rallyTeleportsPerSecond: chùm NewWorld đồng thời là thứ đã làm sập GS
 	// thật lúc kết thúc trận Tống Kim, không phải tải thường xuyên.
 	admission *OperationLimiter
+}
+
+type rallyDecisionKey struct {
+	role       string
+	generation uint64
+}
+
+type rallyDecision struct {
+	accepted bool
+	reason   string
+	decided  time.Time
 }
 
 // rallyGuild theo dõi tiến độ tập hợp của một bang.
@@ -180,6 +194,7 @@ type rallyGuild struct {
 var processRally = &RallyState{
 	requests:  make(map[string]time.Time),
 	guilds:    make(map[string]*rallyGuild),
+	decisions: make(map[rallyDecisionKey]rallyDecision),
 	admission: NewOperationLimiter(rallyTeleportsPerSecond, rallyTeleportBurst),
 }
 
@@ -189,14 +204,16 @@ func ProcessRally() *RallyState { return processRally }
 // Enable bật chế độ tập kết cho một bản đồ. Mỗi lần bật là một generation mới
 // nên các phiên đang chạy biết là phải đi lại từ đầu.
 func (state *RallyState) Enable(mapID int32, now time.Time) uint64 {
+	generation := state.generation.Add(1)
 	state.mu.Lock()
 	state.mapID = mapID
 	state.since = now
 	state.requests = make(map[string]time.Time)
 	state.guilds = make(map[string]*rallyGuild)
+	state.pruneDecisionsLocked(generation)
 	state.mu.Unlock()
 	state.enabled.Store(true)
-	return state.generation.Add(1)
+	return generation
 }
 
 // MarkStaged ghi nhận một nhân vật đã đứng tới điểm tập kết của bang mình, và
@@ -313,13 +330,16 @@ func (state *RallyState) DropStaged(tongName, role string) {
 
 // Disable tắt chế độ tập kết. Các phiên sẽ tự quay về bản đồ nhà.
 func (state *RallyState) Disable(now time.Time) uint64 {
+	generation := state.generation.Add(1)
 	state.mu.Lock()
 	state.mapID = 0
 	state.since = now
 	state.requests = make(map[string]time.Time)
+	state.guilds = make(map[string]*rallyGuild)
+	state.pruneDecisionsLocked(generation)
 	state.mu.Unlock()
 	state.enabled.Store(false)
-	return state.generation.Add(1)
+	return generation
 }
 
 // Active cho biết chế độ đang bật và bản đồ đích.
@@ -343,6 +363,87 @@ func (state *RallyState) Generation() uint64 {
 		return 0
 	}
 	return state.generation.Load()
+}
+
+// Expire atomically closes only the generation whose combat budget elapsed.
+// A stale session cannot disable a newer administrator request.
+func (state *RallyState) Expire(generation uint64, now time.Time) bool {
+	if state == nil || generation == 0 {
+		return false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !state.enabled.Load() || state.generation.Load() != generation ||
+		state.since.IsZero() || now.Before(state.since.Add(rallyCombatLimit)) {
+		return false
+	}
+	state.mapID = 0
+	state.since = now
+	state.requests = make(map[string]time.Time)
+	state.guilds = make(map[string]*rallyGuild)
+	state.enabled.Store(false)
+	current := state.generation.Add(1)
+	state.pruneDecisionsLocked(current)
+	return true
+}
+
+func (state *RallyState) Deadline(generation uint64) (time.Time, bool) {
+	if state == nil || generation == 0 {
+		return time.Time{}, false
+	}
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if !state.enabled.Load() || state.generation.Load() != generation || state.since.IsZero() {
+		return time.Time{}, false
+	}
+	return state.since.Add(rallyCombatLimit), true
+}
+
+func (state *RallyState) Decision(role string, generation uint64) (rallyDecision, bool) {
+	if state == nil || generation == 0 {
+		return rallyDecision{}, false
+	}
+	key := rallyDecisionKey{role: strings.ToLower(strings.TrimSpace(role)), generation: generation}
+	if key.role == "" {
+		return rallyDecision{}, false
+	}
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	decision, found := state.decisions[key]
+	return decision, found
+}
+
+func (state *RallyState) CommitDecision(role string, generation uint64,
+	accepted bool, reason string, now time.Time) rallyDecision {
+	key := rallyDecisionKey{role: strings.ToLower(strings.TrimSpace(role)), generation: generation}
+	decision := rallyDecision{accepted: accepted, reason: reason, decided: now}
+	if state == nil || key.role == "" || generation == 0 {
+		return decision
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if existing, found := state.decisions[key]; found {
+		return existing
+	}
+	state.decisions[key] = decision
+	return decision
+}
+
+func (state *RallyState) pruneDecisionsLocked(current uint64) {
+	if state.decisions == nil {
+		state.decisions = make(map[rallyDecisionKey]rallyDecision)
+		return
+	}
+	for key := range state.decisions {
+		if key.generation+2 < current {
+			delete(state.decisions, key)
+		}
+	}
+}
+
+func processRallyDecisionAccepted(role string, generation uint64) bool {
+	decision, found := ProcessRally().Decision(role, generation)
+	return found && decision.accepted
 }
 
 // MarkRequested ghi nhận một nhân vật vừa được yêu cầu dịch chuyển, và trả về

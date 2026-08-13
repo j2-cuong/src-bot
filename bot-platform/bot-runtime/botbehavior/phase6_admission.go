@@ -1,16 +1,36 @@
 package botbehavior
 
-import "time"
+import (
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/gsactivity"
+)
 
 // phase6ContextBlockReason closes the gap between the generic task adapters
 // and the independently registered Phase 6 controllers. Lifecycle reducers
 // remain live, but no fresh combat mutation may overlap a business context.
 func (b *Bot) phase6ContextBlockReason(now time.Time) string {
 	if b == nil {
-		return ""
+		return "bot_unavailable"
 	}
+	combatOwner := false
 	if b.selfDefense != nil && b.selfDefense.OwnsScheduler(now) {
-		return ""
+		combatOwner = true
+	}
+	if !combatOwner && b.activityDirector != nil {
+		state := b.activityDirector.Snapshot()
+		if state.HasBinding && state.Gate.OwnsActivity() &&
+			b.activityBindingReadinessAccepted(state.Binding) {
+			combatOwner = true
+		}
+	}
+	if !combatOwner && b.rallyCombatAdmissionOpen(now) {
+		combatOwner = true
+	}
+	if !combatOwner {
+		if reason := b.downstreamProfileBlockReason(now); reason != "" {
+			return reason
+		}
 	}
 	if b.contextGate != nil {
 		state := b.contextGate.State()
@@ -18,8 +38,86 @@ func (b *Bot) phase6ContextBlockReason(now time.Time) string {
 			return "runtime_context_owned_by:" + string(state.Owner)
 		}
 	}
-	if b.training != nil {
-		return b.training.AdmissionBlockReason()
+	if combatOwner {
+		return ""
+	}
+	if b.training == nil {
+		return "training_controller_unavailable"
+	}
+	if reason := b.training.AdmissionBlockReason(); reason != "" {
+		return reason
+	}
+	if !b.training.CombatReady() {
+		return "training_combat_not_admitted"
+	}
+	return ""
+}
+
+// rallyCombatAdmissionOpen admits generic Phase 6 combat only after this role
+// accepted the current rally generation and its guild left the staging phase.
+// Reaching the PK map alone is not evidence that the role may fight.
+func (b *Bot) rallyCombatAdmissionOpen(now time.Time) bool {
+	if b == nil || b.world == nil {
+		return false
+	}
+	rally := ProcessRally()
+	mapID, active := rally.Active()
+	generation := rally.Generation()
+	if !active || generation == 0 || b.world.MapTemplateID() != mapID ||
+		b.rallyAcceptedGeneration != generation || b.rallySkippedGeneration == generation {
+		return false
+	}
+	if !processRallyDecisionAccepted(b.role, generation) {
+		return false
+	}
+	if b.snapshots == nil {
+		return false
+	}
+	snapshot := b.snapshots.Capture(b, now, b.generation)
+	guild := snapshot.Organization.Tong.Name
+	if guild == "" {
+		return false
+	}
+	phase, _ := rally.GuildPhase(guild)
+	return phase == rallyPhaseAdvancing
+}
+
+func (b *Bot) activityBindingReadinessAccepted(binding gsactivity.RunBinding) bool {
+	if b == nil || binding.Validate() != nil {
+		return false
+	}
+	window, selected := b.selectedActivityWindow(binding.Activity)
+	return selected && window.OccurrenceID == binding.OccurrenceID &&
+		b.activityOccurrenceAccepted(window)
+}
+
+// downstreamProfileBlockReason is shared by PK and non-training combat entry.
+// It keeps every FSM registered while the earlier authoritative stages finish.
+func (b *Bot) downstreamProfileBlockReason(now time.Time) string {
+	if b == nil {
+		return "bot_unavailable"
+	}
+	if b.onboarder != nil && b.onboarder.Active() {
+		return "onboarding_active"
+	}
+	if b.training != nil && b.training.Enabled() {
+		if settled, taskID := b.training.onboardingSettled(); !settled {
+			return "onboarding_pending_" + string(taskID)
+		}
+		if settled, taskID := b.training.profileWorkSettled(); !settled {
+			return "profile_task_pending_" + string(taskID)
+		}
+	}
+	if b.planner != nil && (b.planner.Blocking() || b.planner.MandatoryPending(now)) {
+		return "mandatory_skill_planner_pending"
+	}
+	if b.organizer != nil {
+		if !b.organizer.MembershipKnown() {
+			return "organization_membership_unknown"
+		}
+		if pending, reason := b.organizer.TaskPending(now); pending {
+			return "organization_task_pending_" + reason
+		}
 	}
 	return ""
 }

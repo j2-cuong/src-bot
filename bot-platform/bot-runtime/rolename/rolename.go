@@ -23,8 +23,9 @@ var (
 )
 
 // ValidateCreate accepts Unicode letters only. The display-width calculation
-// is deliberately conservative for non-ASCII runes, and the raw name must fit
-// in the server's 32-byte NUL-terminated field.
+// mirrors the Windows server after CP_UTF8 conversion: UTF-16 values up to 255
+// use one display cell and higher values use CharShowWidth=2. The raw name must
+// also fit in the server's 32-byte NUL-terminated field.
 func ValidateCreate(name string) error {
 	if !utf8.ValidString(name) || len(name) < MinPacketBytes || len(name) > MaxPacketBytes {
 		return ErrLength
@@ -38,7 +39,7 @@ func ValidateCreate(name string) error {
 		if !unicode.IsLetter(value) {
 			return ErrCharacters
 		}
-		if value <= unicode.MaxASCII {
+		if value <= 255 {
 			displayWidth++
 		} else {
 			displayWidth += 2

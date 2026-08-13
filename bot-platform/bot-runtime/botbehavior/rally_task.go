@@ -44,11 +44,17 @@ const (
 func (b *Bot) rallyEvaluate(snapshot ServerSnapshot, context TaskContext) TaskEvaluation {
 	rally := ProcessRally()
 	mapID, active := rally.Active()
-	if !active {
-		if b.rallyGeneration != 0 {
-			b.rallyGeneration = 0
-			b.log.Event("RALLY_DISENGAGED", "reason", "rally_stopped", "outbound", false)
+	activeGeneration := rally.Generation()
+	if active {
+		if deadline, known := rally.Deadline(activeGeneration); known && !context.Now.Before(deadline) {
+			if rally.Expire(activeGeneration, context.Now) {
+				b.log.Event("RALLY_AUTO_STOP", "generation", activeGeneration,
+					"reason", "combat_limit_30m", "outbound", false)
+			}
+			mapID, active = rally.Active()
 		}
+	}
+	if !active {
 		// KẸT #6: tắt chế độ mà chỉ cho task biến mất thì bot NẰM LẠI map 88
 		// vĩnh viễn. RETURN_HOME không cứu được: nó park ngay ở "team_active",
 		// mà mọi bot tập kết đều đang ở trong PT — nên không con nào tự về.
@@ -58,24 +64,69 @@ func (b *Bot) rallyEvaluate(snapshot ServerSnapshot, context TaskContext) TaskEv
 		if b.rallyOnBattlefield() {
 			return taskReady("rally_return_home")
 		}
+		if b.rallyGeneration != 0 {
+			b.rallyGeneration = 0
+			b.rallyAcceptedGeneration = 0
+			b.rallySkippedGeneration = 0
+			b.log.Event("RALLY_DISENGAGED", "reason", "rally_stopped", "outbound", false)
+		}
 		return taskNotApplicable("rally_disabled")
 	}
 	if b.operations == nil {
 		return taskParked("admin_bridge_unavailable")
 	}
-	// Chưa onboarding xong thì chưa ra trận: ném một nhân vật chưa mặc đồ ra
-	// bãi chiến chỉ để nó chết ngay, không đo được gì.
-	if b.onboarder != nil && b.onboarder.Active() {
-		return taskParked("onboarding_active")
-	}
 	if !snapshot.Character.IdentityKnown {
 		return taskWaitingData("identity_unknown")
 	}
 
-	if generation := rally.Generation(); generation != b.rallyGeneration {
+	generation := activeGeneration
+	if generation != b.rallyGeneration {
 		b.rallyGeneration = generation
+		b.rallyAcceptedGeneration = 0
+		b.rallySkippedGeneration = 0
 		b.rallyArrivedAt = time.Time{}
+		b.rallyOrgWaitSince = time.Time{}
+		b.rallyOrgTimedOut = false
 		b.log.Event("RALLY_ENGAGED", "map_id", mapID, "generation", generation, "outbound", false)
+	}
+	if decision, found := rally.Decision(b.role, generation); found {
+		if decision.accepted {
+			b.rallyAcceptedGeneration = generation
+			b.rallySkippedGeneration = 0
+		} else {
+			b.rallyAcceptedGeneration = 0
+			b.rallySkippedGeneration = generation
+		}
+	}
+	if b.rallySkippedGeneration == generation {
+		return taskNotApplicable("rally_generation_skipped_not_ready")
+	}
+	if b.rallyAcceptedGeneration != generation {
+		if reason := activityReadinessBlockReason(snapshot, b, context.Now); reason != "" {
+			if activityReadinessDataPending(reason) {
+				decision := rally.CommitDecision(b.role, generation, false,
+					"authoritative_readiness_unavailable_at_admission:"+reason, context.Now)
+				b.rallySkippedGeneration = generation
+				b.log.Event("RALLY_READINESS_DECISION", "generation", generation,
+					"decision", activityReadinessSkipped, "reason", decision.reason, "outbound", false)
+				return taskNotApplicable("rally_generation_skipped_not_ready:" + decision.reason)
+			}
+			decision := rally.CommitDecision(b.role, generation, false, reason, context.Now)
+			b.rallySkippedGeneration = generation
+			b.log.Event("RALLY_READINESS_DECISION", "generation", generation,
+				"decision", activityReadinessSkipped, "reason", decision.reason, "outbound", false)
+			return taskNotApplicable("rally_generation_skipped_not_ready:" + decision.reason)
+		}
+		decision := rally.CommitDecision(b.role, generation, true,
+			"required_combat_profile_ready", context.Now)
+		if !decision.accepted {
+			b.rallySkippedGeneration = generation
+			return taskNotApplicable("rally_generation_skipped_not_ready:" + decision.reason)
+		}
+		b.rallyAcceptedGeneration = generation
+		b.log.Event("RALLY_READINESS_DECISION", "generation", generation,
+			"decision", activityReadinessReady, "reason", "required_combat_profile_ready",
+			"outbound", false)
 	}
 
 	// Đang chết: chờ hồi sinh trước. Bản thân cú dịch chuyển cũng hồi sinh hộ
@@ -116,13 +167,18 @@ func (b *Bot) rallyStep(snapshot ServerSnapshot, context TaskContext) TaskStepRe
 	if !active {
 		return b.rallyReturnHome(context.Now)
 	}
+	generation := rally.Generation()
+	if generation == 0 || b.rallyAcceptedGeneration != generation ||
+		b.rallySkippedGeneration == generation {
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "rally_generation_not_accepted"}
+	}
 
 	readiness := b.rallyReadiness(snapshot, context.Now)
 	if readiness != RallyReady {
-		// KẸT #2: nếu Coordinator không bao giờ xếp được bot này vào PT/bang thì
-		// vòng thúc-rồi-chờ này lặp vô tận và bot đứng trong thành cả phiên —
-		// im lặng, không có dấu hiệu gì. Thúc trong một khoảng ân hạn, hết hạn
-		// thì cứ ra trận với bang thay thế.
+		// Membership is a hard readiness requirement. Nudge organization for a
+		// bounded period, then skip this rally generation instead of fabricating a
+		// fallback guild and sending an unassigned character into PK.
 		if b.rallyOrgWaitSince.IsZero() {
 			b.rallyOrgWaitSince = context.Now
 		}
@@ -131,10 +187,24 @@ func (b *Bot) rallyStep(snapshot ServerSnapshot, context TaskContext) TaskStepRe
 		}
 		if !b.rallyOrgTimedOut {
 			b.rallyOrgTimedOut = true
-			b.log.Event("RALLY_ORG_TIMEOUT", "missing", readiness.String(),
+			decision := rally.CommitDecision(b.role, generation, false,
+				"organization_timeout:"+readiness.String(), context.Now)
+			if decision.accepted {
+				b.rallyAcceptedGeneration = generation
+				b.rallySkippedGeneration = 0
+				return TaskStepResult{Status: TaskStatusCooldown,
+					TriggerReason:  "rally_organization_snapshot_retry",
+					NextEligibleAt: context.Now.Add(rallyOrgNudgeInterval)}
+			}
+			b.rallySkippedGeneration = generation
+			b.log.Event("RALLY_READINESS_DECISION", "generation", generation,
+				"decision", activityReadinessSkipped,
+				"reason", decision.reason,
 				"waited_seconds", int(context.Now.Sub(b.rallyOrgWaitSince).Seconds()),
-				"action", "ra trận với bang thay thế", "outbound", false)
+				"outbound", false)
 		}
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "rally_generation_skipped_not_ready:" + readiness.String()}
 	} else if !b.rallyOrgWaitSince.IsZero() {
 		b.rallyOrgWaitSince = time.Time{}
 		b.rallyOrgTimedOut = false
@@ -282,6 +352,14 @@ func (b *Bot) rallyRequestTeleport(mapID int32, spot mapdata.Point, guild string
 		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "rally_teleport_failed",
 			BlockReason: err.Error(), NextEligibleAt: now.Add(rallyTeleportCooldown)}
 	}
+	if requestID == "" {
+		rally.ClearRequest(b.role)
+		b.rallyTeleportFails++
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason:  "rally_teleport_receipt_missing",
+			BlockReason:    "admin_bridge_returned_empty_request_id",
+			NextEligibleAt: now.Add(rallyTeleportCooldown)}
+	}
 	b.rallyTeleportFails = 0
 	// KẸT #7: gửi THÀNH CÔNG nhưng GameServer từ chối lặng lẽ (vai không có
 	// trong roster, token phiên lệch, IsAlive sai) thì bot không bao giờ tới
@@ -300,7 +378,7 @@ func (b *Bot) rallyRequestTeleport(mapID int32, spot mapdata.Point, guild string
 		"x", spot.X, "y", spot.Y, "tong", guild, "after_death", afterDeath, "outbound", true)
 	return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "rally_teleport_requested",
 		NextEligibleAt:   now.Add(rallyTeleportCooldown),
-		PendingOperation: "rally_teleport", Receipt: requestID}
+		PendingOperation: requestID, Receipt: requestID}
 }
 
 // rallyReadiness đọc trạng thái PT/bang từ ảnh chụp.
@@ -451,9 +529,10 @@ func (b *Bot) rallyNear(spot mapdata.Point) bool {
 	return mapdata.Distance(here, spot) <= rallyArriveRadius
 }
 
-// rallyGuildName là bang dùng để chia toạ độ. Bot chưa vào bang nào vẫn được
-// gán một bang thay thế theo số PT, để nó có chỗ đứng và theo được nhịp tập
-// kết/tiến quân thay vì bị bỏ lại.
+// rallyGuildName is called only after the authoritative readiness gate has
+// confirmed Tong membership. Keep the configured fallback solely as a
+// defensive coordinate fallback for a catalog-name mismatch, never as PK
+// admission for a character without a guild.
 func (b *Bot) rallyGuildName(snapshot ServerSnapshot) string {
 	if tong := snapshot.Organization.Tong.Name; RallyGuildKnown(tong) {
 		return tong

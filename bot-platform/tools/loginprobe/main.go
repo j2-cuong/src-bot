@@ -19,11 +19,8 @@ import (
 
 // loadLocalEnvironment nạp file cấu hình nằm cạnh executable.
 //
-// Điều kiện nhận là TIỀN TỐ `BOT_`, không phải danh sách liệt kê tay. Mục đích
-// của bộ lọc là chặn file này đụng tới biến môi trường của hệ thống (PATH, TEMP)
-// — tiền tố làm đúng việc đó mà không thể lạc hậu so với cấu hình.
-//
-// Danh sách trắng viết tay rất dễ bỏ sót tham số vận hành mới.
+// Only deployment and diagnostics keys are accepted. Character behavior is
+// code-owned, so a stale or edited client env file cannot alter an FSM.
 func loadLocalEnvironment() {
 	executable, err := os.Executable()
 	if err != nil {
@@ -47,12 +44,12 @@ func loadLocalEnvironment() {
 		if !found {
 			continue
 		}
-		if !strings.HasPrefix(key, "BOT_") {
+		if !localEnvironmentKeyAllowed(key) {
 			skipped = append(skipped, key)
 			continue
 		}
-		// Biến đặt sẵn ở tiến trình thắng file: đó là đường tạm thời đổi một tham số
-		// cho đúng một lần chạy mà không phải sửa file.
+		// Process overrides are accepted only for the same narrow allowlist. The
+		// supervisor applies this rule before it starts workers as well.
 		if os.Getenv(key) != "" {
 			continue
 		}
@@ -64,7 +61,22 @@ func loadLocalEnvironment() {
 	fmt.Printf("ENV_FILE_OK path=%q applied=%d keys=%s\n", path, len(applied), strings.Join(applied, ","))
 	if len(skipped) > 0 {
 		fmt.Fprintf(os.Stderr, "ENV_FILE_IGNORED keys=%s reason=%q\n",
-			strings.Join(skipped, ","), "chỉ nhận khoá bắt đầu bằng BOT_")
+			strings.Join(skipped, ","), "key is not deployment or diagnostics configuration")
+	}
+}
+
+func localEnvironmentKeyAllowed(key string) bool {
+	if strings.HasPrefix(key, "BOT_LOG_") || strings.HasPrefix(key, "BOT_CAPTURE_") {
+		return true
+	}
+	switch key {
+	case "BOT_DB_HOST", "BOT_DB_PORT", "BOT_DB_USER", "BOT_DB_PASSWORD", "BOT_DB_NAME",
+		"BOT_GAMESERVER_DIR", "BOT_LICENSE_DIR",
+		"BOT_SHARD_COUNT", "BOT_SHARD_INDEX", "BOT_ADMIN_BASE_PORT",
+		"BOT_GOMAXPROCS", "BOT_GOMEMLIMIT_MB":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -130,25 +142,6 @@ func sendLicensedSecurityFrame(stream *securityStream, payload []byte, licenseCh
 		return fmt.Errorf("LICENSE_GUARD: %w", err)
 	}
 	return stream.send(payload)
-}
-
-func runHandshake(port int) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	d := net.Dialer{}
-	c, err := d.DialContext(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
-		logLoginError("", "", "bishop_connect", err)
-		return
-	}
-	defer c.Close()
-	_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
-	_, err = acceptSecurity(c)
-	if err != nil {
-		logLoginError("", "", "bishop_security", err)
-		return
-	}
-	fmt.Println("HANDSHAKE_OK service=bishop")
 }
 
 func runBot(record accounts.Account, port int, gameVersion int32, nativePlace uint16,
@@ -503,7 +496,7 @@ func runGameServerTarget(record accounts.Account, roleName string, target gameSe
 	}
 	session := newGameSession(record.Username, roleName, gsConn, gsSecure, runtimeProtocolTable,
 		runtimeRouter, runtimeGranter, behaviorForAccount(record),
-		botlog.New(runtimeVerboseLog), roleCreated,
+		botlog.New(), roleCreated,
 		organizationHooks(), markTargetReady, licenseCheck)
 	defer session.log.Close()
 	err = session.run()

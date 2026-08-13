@@ -282,8 +282,8 @@ func NewSkillPlanner(config Config, log *botlog.Logger, send Sender, quiesce Ski
 		granter:             granter,
 		limiter:             limiter,
 		send:                send,
-		budget:              GetProcessSkillPointBudget(config.SkillPointBudgetPerSecond),
-		allocationAdmission: GetProcessSkillAllocationAdmission(),
+		budget:              GetProcessSkillPointBudget(config.SkillPointBudgetPerSecond, config.SkillAllocationScope),
+		allocationAdmission: GetProcessSkillAllocationAdmission(config.SkillAllocationScope),
 		state:               SkillPlannerIDLE,
 	}
 }

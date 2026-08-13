@@ -486,7 +486,7 @@ func (controller *YoulongController) Reconcile(context TaskContext) TaskEvaluati
 			return youlongEvaluation(TaskStatusWaitingData, "youlong_snapshot_unavailable", "", time.Time{}, controller.day, nil)
 		}
 		controller.markUnknown(context.Now, "active_snapshot_unavailable")
-		return youlongEvaluation(TaskStatusWaitingReceipt, "youlong_snapshot_unavailable", "",
+		return youlongEvaluation(TaskStatusWaitingData, "youlong_snapshot_unavailable", "",
 			controller.reconnectDeadline(), controller.day, nil)
 	}
 	controller.clearUnknown("active_snapshot_unavailable")
@@ -501,7 +501,7 @@ func (controller *YoulongController) Reconcile(context TaskContext) TaskEvaluati
 		controller.acquireRecoveryContext(context.State.Generation, context.Now)
 		if !controller.context.Valid() {
 			controller.markUnknown(context.Now, "youlong_context_unavailable")
-			return youlongEvaluation(TaskStatusWaitingReceipt, "youlong_context_recovery",
+			return youlongEvaluation(TaskStatusWaitingExternal, "youlong_context_recovery",
 				"authoritative_reconnect_required", controller.reconnectDeadline(), controller.day, nil)
 		}
 	}
@@ -552,7 +552,7 @@ func (controller *YoulongController) Reconcile(context TaskContext) TaskEvaluati
 			day, known := controller.serverDay(context.Now)
 			if !known {
 				controller.markUnknown(context.Now, "server_day_unknown_inside")
-				return youlongEvaluation(TaskStatusWaitingReceipt, "youlong_server_day_unknown_inside", "",
+				return youlongEvaluation(TaskStatusWaitingData, "youlong_server_day_unknown_inside", "",
 					controller.reconnectDeadline(), "", nil)
 			}
 			controller.clearUnknown("server_day_unknown_inside")
@@ -598,8 +598,8 @@ func (controller *YoulongController) Reconcile(context TaskContext) TaskEvaluati
 		return youlongEvaluation(TaskStatusReady, "youlong_release_due", "", time.Time{}, controller.day, nil)
 	default:
 		controller.markUnknown(context.Now, "youlong_phase_invalid")
-		return youlongEvaluation(TaskStatusWaitingReceipt, "youlong_phase_invalid",
-			"authoritative_reconnect_required", controller.reconnectDeadline(), controller.day, nil)
+		return youlongEvaluation(TaskStatusFailedSafe, "youlong_phase_invalid",
+			controller.phase.String(), time.Time{}, controller.day, nil)
 	}
 }
 
@@ -634,6 +634,30 @@ func (controller *YoulongController) reconcileIdle(snapshot ServerSnapshot, now 
 	}
 	if controller.doneFor == day {
 		return youlongEvaluation(TaskStatusDoneForPeriod, "youlong_day_terminal", "", time.Time{}, day, nil)
+	}
+	if reason := minimumCombatProfileBlockReason(snapshot); reason != "" {
+		if activityReadinessDataPending(reason) {
+			return youlongEvaluation(TaskStatusWaitingData, "youlong_profile_snapshot_unknown",
+				reason, time.Time{}, day, nil)
+		}
+		return youlongEvaluation(TaskStatusParked, "youlong_profile_incomplete", reason,
+			now.Add(taskPollInterval), day, nil)
+	}
+	if reason := requiredSocialProfileBlockReason(snapshot, controller.bot); reason != "" {
+		if activityReadinessDataPending(reason) {
+			return youlongEvaluation(TaskStatusWaitingData, "youlong_social_snapshot_unknown",
+				reason, time.Time{}, day, nil)
+		}
+		return youlongEvaluation(TaskStatusParked, "youlong_social_profile_incomplete", reason,
+			now.Add(taskPollInterval), day, nil)
+	}
+	if pending, detail := controller.bot.organizer.TaskPending(now); pending {
+		return youlongEvaluation(TaskStatusParked, "youlong_social_profile_pending",
+			detail, now.Add(taskPollInterval), day, nil)
+	}
+	if settled, taskID := requiredCharacterProfileWorkSettled(controller.bot); !settled {
+		return youlongEvaluation(TaskStatusParked, "youlong_profile_task_pending",
+			string(taskID), now.Add(taskPollInterval), day, nil)
 	}
 	if !snapshot.Inventory.Meta.Known || !snapshot.Character.IdentityKnown ||
 		!snapshot.Character.LevelKnown || !snapshot.Character.SafeZoneKnown {
@@ -984,7 +1008,7 @@ func (controller *YoulongController) reconcileInside(snapshot ServerSnapshot, no
 		}
 		if !snapshot.Inventory.CapacityKnown {
 			controller.markUnknown(now, "bag_capacity_unknown_inside")
-			return youlongEvaluation(TaskStatusWaitingReceipt, "youlong_bag_capacity_unknown_inside", "",
+			return youlongEvaluation(TaskStatusWaitingData, "youlong_bag_capacity_unknown_inside", "",
 				controller.reconnectDeadline(), controller.day, nil)
 		}
 		controller.clearUnknown("bag_capacity_unknown_inside")
@@ -1116,7 +1140,7 @@ func (controller *YoulongController) reconcileCombat(snapshot ServerSnapshot, no
 	}
 	if status == TaskStatusWaitingData {
 		controller.markUnknown(now, "combat_state_unknown")
-		return youlongEvaluation(TaskStatusWaitingReceipt, "youlong_combat_guard", reason,
+		return youlongEvaluation(TaskStatusWaitingData, "youlong_combat_guard", reason,
 			controller.reconnectDeadline(), controller.day, nil)
 	}
 	controller.clearUnknown("combat_state_unknown")
@@ -1180,7 +1204,7 @@ func (controller *YoulongController) reconcileAward(snapshot ServerSnapshot, now
 	if controller.awardSet && controller.showReceiptConfirmed {
 		if !snapshot.Inventory.CapacityKnown {
 			controller.markUnknown(now, "claim_bag_capacity_unknown")
-			return youlongEvaluation(TaskStatusWaitingReceipt, "youlong_claim_bag_unknown", "",
+			return youlongEvaluation(TaskStatusWaitingData, "youlong_claim_bag_unknown", "",
 				controller.reconnectDeadline(), controller.day, nil)
 		}
 		controller.clearUnknown("claim_bag_capacity_unknown")
@@ -1333,7 +1357,7 @@ func (controller *YoulongController) Step(context TaskStepContext) TaskStepResul
 				time.Time{}, controller.day, nil)
 		}
 		controller.markUnknown(context.Now, "active_step_snapshot_unavailable")
-		return youlongStep(TaskStatusWaitingReceipt, "youlong_snapshot_unavailable", "",
+		return youlongStep(TaskStatusWaitingData, "youlong_snapshot_unavailable", "",
 			controller.reconnectDeadline(), controller.day, nil)
 	}
 	controller.clearUnknown("active_step_snapshot_unavailable")
@@ -1424,8 +1448,8 @@ func (controller *YoulongController) stepInspect(context TaskStepContext) TaskSt
 	if !youlongLeaseHeld(context, LeaseAction) {
 		if controller.context.Valid() {
 			controller.markUnknown(context.Now, "inspect_scheduler_lease_missing")
-			return youlongStep(TaskStatusWaitingReceipt, "youlong_inspect_lease_missing", "",
-				controller.reconnectDeadline(), controller.day, nil)
+			return youlongStep(TaskStatusFailedSafe, "youlong_inspect_lease_missing",
+				"active_context_without_action_lease", time.Time{}, controller.day, nil)
 		}
 		return youlongStep(TaskStatusFailedSafe, "youlong_inspect_lease_missing", "",
 			time.Time{}, controller.day, nil)
@@ -1434,8 +1458,8 @@ func (controller *YoulongController) stepInspect(context TaskStepContext) TaskSt
 	packet, err := gsscript.BuildYoulongInspect(controller.day)
 	if err != nil {
 		controller.markUnknown(context.Now, "inspect_payload_invalid")
-		return youlongStep(TaskStatusWaitingReceipt, "youlong_inspect_payload_invalid", err.Error(),
-			controller.reconnectDeadline(), controller.day, nil)
+		return youlongStep(TaskStatusFailedSafe, "youlong_inspect_payload_invalid", err.Error(),
+			time.Time{}, controller.day, nil)
 	}
 	next := youlongRecoverInspectWait
 	if controller.phase == youlongAdmissionInspectSend {
@@ -1448,20 +1472,20 @@ func (controller *YoulongController) stepInspect(context TaskStepContext) TaskSt
 func (controller *YoulongController) stepStart(context TaskStepContext) TaskStepResult {
 	if !youlongLeaseHeld(context, LeaseAction) || !youlongLeaseHeld(context, LeaseItem) {
 		controller.markUnknown(context.Now, "start_scheduler_lease_missing")
-		return youlongStep(TaskStatusWaitingReceipt, "youlong_start_lease_missing", "",
-			controller.reconnectDeadline(), controller.day, nil)
+		return youlongStep(TaskStatusFailedSafe, "youlong_start_lease_missing", "",
+			time.Time{}, controller.day, nil)
 	}
 	controller.clearUnknown("start_scheduler_lease_missing")
 	if !controller.ensureContext(context.State.Generation, context.Now, "start") {
 		controller.markUnknown(context.Now, "start_context_busy")
-		return youlongStep(TaskStatusWaitingReceipt, "youlong_start_context_busy", "",
-			controller.reconnectDeadline(), controller.day, nil)
+		return youlongStep(TaskStatusParked, "youlong_start_context_busy", "",
+			context.Now.Add(taskPollInterval), controller.day, nil)
 	}
 	controller.clearUnknown("start_context_busy")
 	if !controller.acquireItemOwner(context.Now) {
 		controller.markUnknown(context.Now, "start_item_owner_busy")
-		return youlongStep(TaskStatusWaitingReceipt, "youlong_start_owner_busy", "",
-			controller.reconnectDeadline(), controller.day, nil)
+		return youlongStep(TaskStatusParked, "youlong_start_owner_busy", "",
+			context.Now.Add(taskPollInterval), controller.day, nil)
 	}
 	controller.clearUnknown("start_item_owner_busy")
 	packet, err := gsscript.BuildYoulongStartFight(controller.day, controller.startIntent, controller.round)
@@ -1478,8 +1502,8 @@ func (controller *YoulongController) stepStart(context TaskStepContext) TaskStep
 func (controller *YoulongController) stepShow(context TaskStepContext) TaskStepResult {
 	if !youlongLeaseHeld(context, LeaseAction) || !youlongLeaseHeld(context, LeaseDialog) {
 		controller.markUnknown(context.Now, "show_scheduler_lease_missing")
-		return youlongStep(TaskStatusWaitingReceipt, "youlong_show_lease_missing", "",
-			controller.reconnectDeadline(), controller.day, nil)
+		return youlongStep(TaskStatusFailedSafe, "youlong_show_lease_missing", "",
+			time.Time{}, controller.day, nil)
 	}
 	controller.clearUnknown("show_scheduler_lease_missing")
 	if controller.round < 1 || controller.round > 4 {
@@ -1507,14 +1531,14 @@ func (controller *YoulongController) stepClaim(context TaskStepContext) TaskStep
 	if !youlongLeaseHeld(context, LeaseAction) || !youlongLeaseHeld(context, LeaseItem) ||
 		!youlongLeaseHeld(context, LeaseDialog) {
 		controller.markUnknown(context.Now, "claim_scheduler_lease_missing")
-		return youlongStep(TaskStatusWaitingReceipt, "youlong_claim_lease_missing", "",
-			controller.reconnectDeadline(), controller.day, nil)
+		return youlongStep(TaskStatusFailedSafe, "youlong_claim_lease_missing", "",
+			time.Time{}, controller.day, nil)
 	}
 	controller.clearUnknown("claim_scheduler_lease_missing")
 	if !controller.acquireItemOwner(context.Now) {
 		controller.markUnknown(context.Now, "claim_item_owner_busy")
-		return youlongStep(TaskStatusWaitingReceipt, "youlong_claim_item_owner_busy", "",
-			controller.reconnectDeadline(), controller.day, nil)
+		return youlongStep(TaskStatusParked, "youlong_claim_item_owner_busy", "",
+			context.Now.Add(taskPollInterval), controller.day, nil)
 	}
 	controller.clearUnknown("claim_item_owner_busy")
 	packet, err := gsscript.BuildYoulongClaim(controller.day, controller.claimIntent,
@@ -1532,8 +1556,8 @@ func (controller *YoulongController) stepClaim(context TaskStepContext) TaskStep
 func (controller *YoulongController) stepFinish(context TaskStepContext) TaskStepResult {
 	if !youlongLeaseHeld(context, LeaseAction) || !youlongLeaseHeld(context, LeaseDialog) {
 		controller.markUnknown(context.Now, "finish_scheduler_lease_missing")
-		return youlongStep(TaskStatusWaitingReceipt, "youlong_finish_lease_missing", "",
-			controller.reconnectDeadline(), controller.day, nil)
+		return youlongStep(TaskStatusFailedSafe, "youlong_finish_lease_missing", "",
+			time.Time{}, controller.day, nil)
 	}
 	controller.clearUnknown("finish_scheduler_lease_missing")
 	controller.ensureTerminalOutcome(controller.outcomeFromLedger())
@@ -1544,8 +1568,8 @@ func (controller *YoulongController) stepFinish(context TaskStepContext) TaskSte
 		controller.terminalOutcome)
 	if err != nil {
 		controller.markUnknown(context.Now, "finish_payload_invalid")
-		return youlongStep(TaskStatusWaitingReceipt, "youlong_finish_payload_invalid", err.Error(),
-			controller.reconnectDeadline(), controller.day, nil)
+		return youlongStep(TaskStatusFailedSafe, "youlong_finish_payload_invalid", err.Error(),
+			time.Time{}, controller.day, nil)
 	}
 	return controller.sendMutation(packet, context.Now, youlongExitWait, youlongFinishTimeout,
 		"youlong_finish_sent", nil)
@@ -1555,7 +1579,7 @@ func (controller *YoulongController) stepCombat(context TaskStepContext,
 	snapshot ServerSnapshot) TaskStepResult {
 	target, state := controller.boundFightTarget()
 	if state != youlongTargetValid {
-		return youlongStep(TaskStatusWaitingReceipt, "youlong_combat_target_pending", "",
+		return youlongStep(TaskStatusWaitingData, "youlong_combat_target_pending", "",
 			context.Now.Add(taskPollInterval), controller.day, nil)
 	}
 	plan, status, reason := controller.combatPlan(snapshot, target, context.Now, true)
@@ -1566,7 +1590,7 @@ func (controller *YoulongController) stepCombat(context TaskStepContext,
 	}
 	if status == TaskStatusWaitingData {
 		controller.markUnknown(context.Now, "combat_state_unknown")
-		return youlongStep(TaskStatusWaitingReceipt, "youlong_combat_guard", reason,
+		return youlongStep(TaskStatusWaitingData, "youlong_combat_guard", reason,
 			controller.reconnectDeadline(), controller.day, nil)
 	}
 	controller.clearUnknown("combat_state_unknown")
@@ -1579,8 +1603,8 @@ func (controller *YoulongController) stepCombat(context TaskStepContext,
 	if distance > phase6DistanceSquaredLimit(plan.RangeMPS) {
 		if !youlongLeaseHeld(context, LeaseMovement) {
 			controller.markUnknown(context.Now, "combat_movement_lease_missing")
-			return youlongStep(TaskStatusWaitingReceipt, "youlong_movement_lease_missing", "",
-				controller.reconnectDeadline(), controller.day, nil)
+			return youlongStep(TaskStatusFailedSafe, "youlong_movement_lease_missing", "",
+				time.Time{}, controller.day, nil)
 		}
 		controller.clearUnknown("combat_movement_lease_missing")
 		if controller.bot.mover == nil {
@@ -1613,8 +1637,8 @@ func (controller *YoulongController) stepCombat(context TaskStepContext,
 		}
 		if !youlongLeaseHeld(context, LeaseMovement) {
 			controller.markUnknown(context.Now, "combat_movement_lease_missing")
-			return youlongStep(TaskStatusWaitingReceipt, "youlong_dismount_unavailable", "",
-				controller.reconnectDeadline(), controller.day, nil)
+			return youlongStep(TaskStatusFailedSafe, "youlong_dismount_unavailable", "",
+				time.Time{}, controller.day, nil)
 		}
 		controller.clearUnknown("combat_movement_lease_missing")
 		controller.bot.mover.Dismount(context.Now, "youlong_cast_range")
@@ -1623,8 +1647,8 @@ func (controller *YoulongController) stepCombat(context TaskStepContext,
 	}
 	if !youlongLeaseHeld(context, LeaseAction) {
 		controller.markUnknown(context.Now, "combat_action_lease_missing")
-		return youlongStep(TaskStatusWaitingReceipt, "youlong_cast_lease_missing", "",
-			controller.reconnectDeadline(), controller.day, nil)
+		return youlongStep(TaskStatusFailedSafe, "youlong_cast_lease_missing", "",
+			time.Time{}, controller.day, nil)
 	}
 	controller.clearUnknown("combat_action_lease_missing")
 	return controller.sendCombatCast(context, snapshot, plan)
@@ -1714,8 +1738,8 @@ func (controller *YoulongController) sendMutation(packet []byte, now time.Time,
 			controller.releaseItemOwner()
 		}
 		controller.markUnknown(now, "mutation_sender_unavailable")
-		return youlongStep(TaskStatusWaitingReceipt, reason+"_sender_unavailable", "",
-			controller.reconnectDeadline(), controller.day, nil)
+		return youlongStep(TaskStatusFailedSafe, reason+"_sender_unavailable", "",
+			time.Time{}, controller.day, nil)
 	}
 	controller.clearUnknown("mutation_sender_unavailable")
 	err := controller.send.Send(packet)
@@ -1747,8 +1771,8 @@ func (controller *YoulongController) sendReadOnly(packet []byte, now time.Time,
 	}
 	if controller.send == nil {
 		controller.markUnknown(now, "readonly_sender_unavailable")
-		return youlongStep(TaskStatusWaitingReceipt, reason+"_sender_unavailable", "",
-			controller.reconnectDeadline(), controller.day, nil)
+		return youlongStep(TaskStatusFailedSafe, reason+"_sender_unavailable", "",
+			time.Time{}, controller.day, nil)
 	}
 	controller.clearUnknown("readonly_sender_unavailable")
 	if err := controller.send.Send(packet); err != nil {
@@ -1772,7 +1796,7 @@ func (controller *YoulongController) stepRelease(snapshot ServerSnapshot, now ti
 	outside := snapshot.Character.Meta.Known && !youlongMap(snapshot.Character.MapID)
 	if !outside || !controller.boardCleared {
 		controller.markUnknown(now, "release_without_outside_cleanup_proof")
-		return youlongStep(TaskStatusWaitingReceipt, "youlong_release_proof_missing", "",
+		return youlongStep(TaskStatusWaitingData, "youlong_release_proof_missing", "",
 			controller.reconnectDeadline(), controller.day, nil)
 	}
 	if controller.context.Valid() {
@@ -1781,8 +1805,8 @@ func (controller *YoulongController) stepRelease(snapshot ServerSnapshot, now ti
 				TerminalObserved: true, OutsideInstance: true, Reason: controller.terminalOutcome,
 			}) {
 				controller.markUnknown(now, "context_release_cas_failed")
-				return youlongStep(TaskStatusWaitingReceipt, "youlong_context_release_pending", "",
-					controller.reconnectDeadline(), controller.day, nil)
+				return youlongStep(TaskStatusFailedSafe, "youlong_context_release_pending",
+					"context_release_cas_failed", time.Time{}, controller.day, nil)
 			}
 		}
 	}
@@ -2599,7 +2623,7 @@ func youlongStep(status TaskStatus, reason, block string, next time.Time,
 }
 
 func youlongPendingOperation(status TaskStatus, reason string) string {
-	if status == TaskStatusWaitingReceipt || status == TaskStatusWaitingExternal {
+	if status == TaskStatusWaitingReceipt {
 		return string(TaskIDYoulongInstance) + ":" + reason
 	}
 	return ""

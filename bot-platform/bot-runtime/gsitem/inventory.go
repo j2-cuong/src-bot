@@ -191,11 +191,50 @@ func (i *Inventory) applySync(payload []byte) {
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if previous, exists := i.items[id]; exists && previous == item {
-		return
+	if previous, exists := i.items[id]; exists {
+		// The native client regenerates an existing item from packet 98 but does
+		// not move it. A successful packet 126 is the position authority. This
+		// also makes a late bind-on-equip packet harmless after a switch.
+		item.Room = previous.Room
+		item.X = previous.X
+		item.Y = previous.Y
+		mergeMissingSyncFields(&item, previous)
+		if previous == item {
+			return
+		}
 	}
 	i.items[id] = item
 	i.revision++
+}
+
+func mergeMissingSyncFields(item *Item, previous Item) {
+	if item == nil {
+		return
+	}
+	if !item.HasSyncFields(SyncGenInfo) {
+		item.GenInfo = previous.GenInfo
+	}
+	if !item.HasSyncFields(SyncCount) {
+		item.Count = previous.Count
+	}
+	if !item.HasSyncFields(SyncRandomMagic) {
+		item.RandomMagic = previous.RandomMagic
+	}
+	if !item.HasSyncFields(SyncEnhance) {
+		item.Enhance = previous.Enhance
+		item.Strengthen = previous.Strengthen
+	}
+	if !item.HasSyncFields(SyncPacked) {
+		item.Series = previous.Series
+		item.Bound = previous.Bound
+		item.MaxDurability = previous.MaxDurability
+		item.Durability = previous.Durability
+	}
+	if !item.HasSyncFields(SyncCustom) {
+		item.CustomType = previous.CustomType
+		item.Custom = previous.Custom
+	}
+	item.Synced |= previous.Synced
 }
 
 // applyCount đọc KITEM_COUNT_SYNC (7 byte): item id và số lượng stack mới.
@@ -282,13 +321,26 @@ func (i *Inventory) FindAt(room, x, y uint8) (Item, bool) {
 // (98), nên nơi xử lý kết quả phải tự cập nhật túi cục bộ nếu không muốn chờ
 // đợi vô ích. Kiểm tra và đổi chỗ diễn ra trong cùng một critical section để
 // không thể cập nhật nửa chừng khi inventory đổi giữa hai lần tra cứu.
-func (i *Inventory) ApplySwitch(result SwitchResult, expectedPickID, expectedDropID uint32) (uint32, uint32) {
+type SwitchReconcileResult uint8
+
+const (
+	SwitchConflict SwitchReconcileResult = iota
+	SwitchApplied
+	SwitchAlreadyApplied
+)
+
+// ReconcileSwitch applies packet 126 exactly once. Duplicate results are
+// accepted when both expected items are already in their post-switch slots.
+func (i *Inventory) ReconcileSwitch(result SwitchResult, expectedPickID, expectedDropID uint32) SwitchReconcileResult {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	fromPick, pickOK := i.findAt(result.PickRoom, result.PickX, result.PickY)
 	fromDrop, dropOK := i.findAt(result.DropRoom, result.DropX, result.DropY)
+	if pickOK && dropOK && fromPick.ID == expectedDropID && fromDrop.ID == expectedPickID {
+		return SwitchAlreadyApplied
+	}
 	if !pickOK || !dropOK || fromPick.ID != expectedPickID || fromDrop.ID != expectedDropID {
-		return 0, 0
+		return SwitchConflict
 	}
 	fromPick.Room = result.DropRoom
 	fromPick.X = result.DropX
@@ -299,7 +351,14 @@ func (i *Inventory) ApplySwitch(result SwitchResult, expectedPickID, expectedDro
 	fromDrop.Y = result.PickY
 	i.items[fromDrop.ID] = fromDrop
 	i.revision++
-	return fromPick.ID, fromDrop.ID
+	return SwitchApplied
+}
+
+func (i *Inventory) ApplySwitch(result SwitchResult, expectedPickID, expectedDropID uint32) (uint32, uint32) {
+	if i.ReconcileSwitch(result, expectedPickID, expectedDropID) == SwitchConflict {
+		return 0, 0
+	}
+	return expectedPickID, expectedDropID
 }
 
 // ApplyEquipResult applies a successful equip result when the server does not
@@ -307,6 +366,10 @@ func (i *Inventory) ApplySwitch(result SwitchResult, expectedPickID, expectedDro
 func (i *Inventory) ApplyEquipResult(result SwitchResult, expectedPickID uint32) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if atDrop, ok := i.findAt(result.DropRoom, result.DropX, result.DropY); ok &&
+		atDrop.ID == expectedPickID && result.DropRoom == RoomEquip {
+		return true
+	}
 	fromPick, pickOK := i.findAt(result.PickRoom, result.PickX, result.PickY)
 	if !pickOK || fromPick.ID != expectedPickID || result.DropRoom != RoomEquip {
 		return false

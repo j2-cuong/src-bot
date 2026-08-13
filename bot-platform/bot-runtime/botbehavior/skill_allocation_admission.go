@@ -1,6 +1,7 @@
 package botbehavior
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -51,19 +52,47 @@ func NewSkillAllocationAdmission() *SkillAllocationAdmission {
 	}
 }
 
-var processSkillAllocationAdmission = NewSkillAllocationAdmission()
+var processSkillAllocationAdmissions = struct {
+	sync.Mutex
+	lanes      map[string]*SkillAllocationAdmission
+	startRate  float64
+	startBurst int
+}{
+	lanes:      make(map[string]*SkillAllocationAdmission),
+	startRate:  4,
+	startBurst: 2,
+}
 
 // GetProcessSkillAllocationAdmission returns the process-wide reset/allocate
 // lane. A small bounded set of concurrent leases fills the process-wide point
 // budget without letting hundreds of bots reset at once.
-func GetProcessSkillAllocationAdmission() *SkillAllocationAdmission {
-	return processSkillAllocationAdmission
+func GetProcessSkillAllocationAdmission(scopes ...string) *SkillAllocationAdmission {
+	scope := "process"
+	if len(scopes) != 0 && strings.TrimSpace(scopes[0]) != "" {
+		scope = strings.ToLower(strings.TrimSpace(scopes[0]))
+	}
+	processSkillAllocationAdmissions.Lock()
+	defer processSkillAllocationAdmissions.Unlock()
+	lane := processSkillAllocationAdmissions.lanes[scope]
+	if lane == nil {
+		lane = NewSkillAllocationAdmission()
+		lane.Configure(processSkillAllocationAdmissions.startRate,
+			processSkillAllocationAdmissions.startBurst)
+		processSkillAllocationAdmissions.lanes[scope] = lane
+	}
+	return lane
 }
 
 // ConfigureProcessSkillAllocationAdmission changes only the rate at which new
 // reset cycles begin. The existing cap of 20 active planners is unchanged.
 func ConfigureProcessSkillAllocationAdmission(startsPerSecond float64, burst int) {
-	processSkillAllocationAdmission.Configure(startsPerSecond, burst)
+	processSkillAllocationAdmissions.Lock()
+	defer processSkillAllocationAdmissions.Unlock()
+	processSkillAllocationAdmissions.startRate = startsPerSecond
+	processSkillAllocationAdmissions.startBurst = burst
+	for _, lane := range processSkillAllocationAdmissions.lanes {
+		lane.Configure(startsPerSecond, burst)
+	}
 }
 
 func (a *SkillAllocationAdmission) Configure(startsPerSecond float64, burst int) {

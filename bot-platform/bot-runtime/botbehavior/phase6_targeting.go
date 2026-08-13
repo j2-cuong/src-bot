@@ -299,7 +299,7 @@ func (b *Bot) phase6PartyMemberNpcID(npcID uint32) bool {
 // causes needless contention when many bots share the same party registry.
 func (b *Bot) phase6ApplyHostilePlayerPolicy(candidates []gscombat.TargetCandidate,
 	leaderHit uint32, leaderHitValid bool, defenseTarget uint32, defenseTargetValid bool,
-	now time.Time) {
+	allowRelationHostility bool, now time.Time) {
 	if b == nil || len(candidates) == 0 {
 		return
 	}
@@ -312,6 +312,15 @@ func (b *Bot) phase6ApplyHostilePlayerPolicy(candidates []gscombat.TargetCandida
 		}
 	}
 	if !hasPlayer {
+		return
+	}
+	if allowRelationHostility {
+		for index := range candidates {
+			if candidates[index].Kind == 1 {
+				candidates[index].KindAllowed = true
+				candidates[index].Denied = false
+			}
+		}
 		return
 	}
 	value, found := phase6HostilePlayers.Load(key)
@@ -455,8 +464,14 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 			}
 		}
 	}
+	allowActivityHostility := snapshot.Event.Active && snapshot.Event.ActivityKnown &&
+		snapshot.Event.ActivityType == ActivityTongKim &&
+		snapshot.Event.ActivityGate == ActivityGateEventActive &&
+		snapshot.Event.ActivityBinding.Type == ActivityTongKim &&
+		snapshot.Event.ActivityBinding.Complete()
+	allowRelationHostility := allowActivityHostility || b.rallyCombatAdmissionOpen(now)
 	b.phase6ApplyHostilePlayerPolicy(input.Candidates, leaderHit, leaderHitValid,
-		defenseTarget, defenseTargetValid, now)
+		defenseTarget, defenseTargetValid, allowRelationHostility, now)
 	if b.training != nil && b.training.NPCOnlyTargeting(now) {
 		for index := range input.Candidates {
 			candidate := &input.Candidates[index]

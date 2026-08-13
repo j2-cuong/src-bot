@@ -8,10 +8,15 @@ import (
 // TickInput contains normalized observations. TimeKnown must come from an
 // authoritative server clock; setting it false never releases an owned run.
 type TickInput struct {
-	Now                       time.Time
-	TimeKnown                 bool
-	Windows                   []Window
-	ReserveReady              bool
+	Now          time.Time
+	TimeKnown    bool
+	Windows      []Window
+	ReserveReady bool
+	// SkipWindow excludes one occurrence for this role without affecting the
+	// shared calendar. The caller latches it during the drain window, with
+	// ReserveAt as the final fail-closed deadline for unknown observations.
+	SkipOccurrenceID          string
+	SkipScheduleRevision      uint64
 	Evidence                  *Evidence
 	AcceptUnscheduledEvidence bool
 }
@@ -100,6 +105,20 @@ func Advance(current State, input TickInput) (State, Decision) {
 	}
 
 	window, found := SelectWindow(input.Windows, input.Now)
+	if found && input.SkipOccurrenceID == window.OccurrenceID &&
+		input.SkipScheduleRevision == window.ScheduleRevision {
+		if next.HasCandidate && sameWindow(next.Candidate, window) {
+			lastWindowRevision := next.LastWindowRevision
+			lastRoleRevision := next.LastRoleRevision
+			next = IdleState()
+			next.TimeKnown = true
+			next.LastWindowRevision = lastWindowRevision
+			next.LastRoleRevision = lastRoleRevision
+			next.Reason = "candidate_skipped_not_ready"
+			decision.Reason = next.Reason
+		}
+		return finishAdvance(current, next, decision)
+	}
 	if !found {
 		if next.HasCandidate {
 			lastWindowRevision := next.LastWindowRevision

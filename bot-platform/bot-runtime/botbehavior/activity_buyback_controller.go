@@ -175,14 +175,14 @@ func (controller *ActivityBuybackController) Reconcile(context TaskContext) Task
 	if controller.phase != activityBuybackRelease && controller.context.Valid() &&
 		controller.context.Generation != context.State.Generation {
 		controller.forceAuthoritativeReconnect(context.Now, "context_generation_changed")
-		return activityBuybackEvaluation(TaskStatusWaitingReceipt, "buyback_reconnect_adoption_required",
-			"context_generation_changed", controller.reconnectDeadline(), controller.period, []LeaseKind{LeaseItem})
+		return activityBuybackEvaluation(TaskStatusWaitingExternal, "buyback_reconnect_adoption_required",
+			"context_generation_changed", controller.reconnectDeadline(), controller.period, nil)
 	}
 	if controller.phase != activityBuybackRelease && controller.context.Valid() &&
 		(controller.contextGate == nil || !controller.contextGate.OwnedBy(controller.context)) {
 		controller.forceAuthoritativeReconnect(context.Now, "runtime_context_token_not_owned")
-		return activityBuybackEvaluation(TaskStatusWaitingReceipt, "buyback_context_orphaned",
-			"runtime_context_token_not_owned", controller.reconnectDeadline(), controller.period, []LeaseKind{LeaseItem})
+		return activityBuybackEvaluation(TaskStatusWaitingExternal, "buyback_context_orphaned",
+			"runtime_context_token_not_owned", controller.reconnectDeadline(), controller.period, nil)
 	}
 
 	switch controller.phase {
@@ -200,8 +200,8 @@ func (controller *ActivityBuybackController) Reconcile(context TaskContext) Task
 			controller.period, []LeaseKind{})
 	default:
 		controller.forceAuthoritativeReconnect(context.Now, "phase_invalid")
-		return activityBuybackEvaluation(TaskStatusWaitingReceipt, "buyback_phase_invalid",
-			controller.phase.String(), controller.reconnectDeadline(), controller.period, []LeaseKind{LeaseItem})
+		return activityBuybackEvaluation(TaskStatusFailedSafe, "buyback_phase_invalid",
+			controller.phase.String(), time.Time{}, controller.period, nil)
 	}
 }
 
@@ -322,9 +322,8 @@ func (controller *ActivityBuybackController) stepSubmit(context TaskStepContext)
 	if !activityBuybackLeaseHeld(context, LeaseAction) || !activityBuybackLeaseHeld(context, LeaseItem) {
 		if controller.context.Valid() {
 			controller.forceAuthoritativeReconnect(context.Now, "scheduler_lease_missing")
-			return activityBuybackStep(TaskStatusWaitingReceipt, "buyback_lease_missing",
-				"submit_requires_action_item", controller.reconnectDeadline(), controller.period,
-				[]LeaseKind{LeaseItem})
+			return activityBuybackStep(TaskStatusFailedSafe, "buyback_lease_missing",
+				"submit_requires_action_item", time.Time{}, controller.period, nil)
 		}
 		return activityBuybackStep(TaskStatusFailedSafe, "buyback_lease_missing", "submit_requires_action_item",
 			time.Time{}, controller.period, nil)
@@ -351,9 +350,8 @@ func (controller *ActivityBuybackController) stepSubmit(context TaskStepContext)
 	if controller.operations == nil {
 		controller.event("ACTIVITY_BUYBACK_SUBMIT_UNKNOWN", "period", controller.period,
 			"request_id", controller.requestID, "error", "operation_dependency_missing")
-		return activityBuybackStep(TaskStatusWaitingReceipt, "buyback_submit_unknown",
-			"operation_dependency_missing", controller.reconnectDeadline(), controller.period,
-			[]LeaseKind{LeaseItem})
+		return activityBuybackStep(TaskStatusFailedSafe, "buyback_submit_unavailable",
+			"operation_dependency_missing", time.Time{}, controller.period, nil)
 	}
 	requestID, err := controller.operations.RequestActivityBuybackDay(controller.config.Role,
 		controller.candidate, context.Now)
@@ -433,9 +431,8 @@ func (controller *ActivityBuybackController) stepRelease(now time.Time) TaskStep
 			if !controller.contextGate.Release(controller.context,
 				RuntimeContextReleaseProof{TerminalObserved: true, Reason: controller.terminalReason}) {
 				controller.unknownSince = now.Add(-controller.config.ReconnectAfter)
-				return activityBuybackStep(TaskStatusWaitingReceipt, "buyback_context_release_failed",
-					controller.terminalReason, controller.reconnectDeadline(), controller.period,
-					[]LeaseKind{LeaseItem})
+				return activityBuybackStep(TaskStatusFailedSafe, "buyback_context_release_failed",
+					controller.terminalReason, time.Time{}, controller.period, nil)
 			}
 		} else {
 			controller.event("ACTIVITY_BUYBACK_CONTEXT_RELEASE_LOST", "period", controller.period,

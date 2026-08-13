@@ -71,12 +71,14 @@ type Bot struct {
 	prestige            *PrestigeController
 	activityBuyback     *ActivityBuybackController
 	youlong             *YoulongController
+	tongKim             *TongKimController
 	contextGate         *RuntimeContextGate
 	scriptCallbacks     []scriptCallbackSubscriber
 	serverClockLocation *time.Location
 	phase7Windows       []gsactivity.Window
 	phase7WindowsFrom   time.Time
 	phase7WindowsUntil  time.Time
+	activityReadiness   activityReadinessLatch
 	phase7WatchBinding  gsactivity.RunBinding
 	phase7WatchPhase    gsactivity.Phase
 	phase7WatchRevision uint64
@@ -110,7 +112,9 @@ type Bot struct {
 	lastDialog                 time.Time
 	lastMoveSnapshotRequest    time.Time
 	moveSnapshotBudgetNextAt   time.Time
+	moveSnapshotBudgetBackoff  time.Duration
 	npcSnapshotBudgetNextAt    time.Time
+	npcSnapshotBudgetBackoff   time.Duration
 	npcRequests                map[uint32]npcSnapshotRequest
 	itemStationary             bool // Used only by inert compatibility helpers.
 	teamSnapshotRequestedAt    time.Time
@@ -136,9 +140,11 @@ type Bot struct {
 	// Trạng thái tập kết PK của riêng phiên này. rallyGeneration nhận ra một
 	// lượt tập kết mới (admin bấm lại), rallyArrivedAt chặn ghi log tới nơi
 	// lặp lại, rallyNudgedAt giãn nhịp báo còn thiếu PT/bang.
-	rallyGeneration uint64
-	rallyArrivedAt  time.Time
-	rallyNudgedAt   time.Time
+	rallyGeneration         uint64
+	rallyAcceptedGeneration uint64
+	rallySkippedGeneration  uint64
+	rallyArrivedAt          time.Time
+	rallyNudgedAt           time.Time
 	// rallyOrgWaitSince/rallyOrgTimedOut bao thời gian chờ ghép PT/bang, để
 	// một bot không bao giờ được xếp vẫn ra được trận thay vì đứng trong thành.
 	rallyOrgWaitSince time.Time
@@ -204,6 +210,7 @@ const (
 	protocolNpcRequestFail        uint8 = 138
 	protocolPlayerLoginEnd        uint8 = 165
 	npcRequestRetry                     = 5 * time.Second
+	npcSnapshotBudgetMaxBackoff         = 15 * time.Second
 	maxNpcRequestAttempts               = 2
 	maxTrackedNpcRequests               = 64
 	moveSnapshotStaleAfter              = 3 * time.Second
@@ -328,6 +335,7 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 		bot.chat = NewChatController(log, governedSend, role, seed)
 	}
 	bot.selfDefense = newSelfDefenseController(bot)
+	bot.tongKim = NewTongKimController(bot, governedSend)
 	bot.scheduler.SetFatalHandler(bot.requestTaskFatalRecovery)
 	bot.addPhase6CastDriver(newRotationCastDriver(bot))
 	bot.addPhase6CastDriver(newPhase6CanaryDriver(bot, config.CombatCanaryPartyMax))
@@ -340,7 +348,8 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	bot.daily = NewDailyResourceController(config, log, operations, limiter, team, role, character)
 	bot.repairer = NewRepairController(log, governedSend, inventory, operations, role, arbiter, limiter)
 	bot.forge = NewForgeController(ForgeControllerConfig{
-		Role: role, ActionTimeout: config.AdminRequestWait, RetryDelay: config.AdminRequestCooldown,
+		Role: role, Generation: organization.Generation,
+		ActionTimeout: config.AdminRequestWait, RetryDelay: config.AdminRequestCooldown,
 	}, log, governedSend, character, inventory, operations, arbiter, limiter, world, mover,
 		config.ForgeMasterSpots)
 	bot.forge.SetCraftCatalog(craftCatalog)
@@ -367,6 +376,7 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	bot.training = NewTrainingController(bot)
 	bot.addScriptCallbackSubscriber(bot.organizer)
 	bot.addScriptCallbackSubscriber(bot.youlong)
+	bot.addScriptCallbackSubscriber(bot.tongKim)
 	bot.registerTaskAdapters()
 	// SkillPlanner dựng sau cùng: nó cần Bot làm nguồn "đã yên cast chưa"
 	// (SkillCombatQuiesce) và arbiter để giữ khoá túi đồ khi chạy mật tịch /
@@ -711,6 +721,10 @@ func (b *Bot) handleNpcDiscovery(packet gsprotocol.Packet, now time.Time) {
 	if id == 0 || id == b.world.SelfID() || b.world.HasFullNpc(id) {
 		return
 	}
+	if !b.npcSnapshotConsumerActive(now) {
+		b.clearNPCSnapshotRequests()
+		return
+	}
 	if request, pending := b.npcRequests[id]; pending {
 		if request.attempts >= maxNpcRequestAttempts || request.requestedAt.IsZero() ||
 			now.Sub(request.requestedAt) < npcRequestRetry {
@@ -730,8 +744,76 @@ func (b *Bot) handleNpcDiscovery(packet gsprotocol.Packet, now time.Time) {
 	b.npcRequests[id] = npcSnapshotRequest{}
 }
 
+// npcSnapshotConsumerActive admits the expensive mini-sync recovery path only
+// while a controller can consume a newly resolved NPC identity. Normal idle,
+// onboarding, organization, and item work rely on the server's regular full
+// sync stream and must not turn every unknown mini-sync into a request storm.
+func (b *Bot) npcSnapshotConsumerActive(now time.Time) bool {
+	if b == nil || b.world == nil {
+		return false
+	}
+	if b.npcSnapshotFollowerConsumerActive() {
+		return true
+	}
+	if b.training != nil && b.training.TargetingActive() {
+		return true
+	}
+	if b.selfDefense != nil && b.selfDefense.OwnsScheduler(now) {
+		return true
+	}
+	if b.contextGate != nil {
+		state := b.contextGate.State()
+		if state.Held() && (state.Owner == ContextEvent || state.Owner == ContextYoulong) {
+			return true
+		}
+	}
+	if b.activityDirector != nil {
+		state := b.activityDirector.Snapshot()
+		if state.HasBinding && activityGateOwnsRun(ActivityGate(state.Gate)) {
+			return true
+		}
+	}
+	if mapID, active := ProcessRally().Active(); active && b.world.MapTemplateID() == mapID &&
+		processRallyDecisionAccepted(b.role, ProcessRally().Generation()) {
+		return true
+	}
+	if b.youlong != nil && b.youlong.Active() {
+		return true
+	}
+	return b.phase6EngagedClaimed || b.phase6FollowerCombatActive(now) ||
+		b.phase6CombatAttemptPending()
+}
+
+func (b *Bot) npcSnapshotFollowerConsumerActive() bool {
+	if !b.shouldFollowLeader() || b.team.LeaderID() == 0 {
+		return false
+	}
+	if _, visible := b.world.EntityByPlayerID(b.team.LeaderID()); visible {
+		return false
+	}
+	leaderMapID, _, known := b.team.LeaderMapID()
+	selfMapID := uint32(b.world.MapIndex())
+	return known && leaderMapID != 0 && selfMapID != 0 && leaderMapID == selfMapID
+}
+
+func (b *Bot) clearNPCSnapshotRequests() {
+	if b == nil {
+		return
+	}
+	clear(b.npcRequests)
+	b.npcSnapshotBudgetNextAt = time.Time{}
+	b.npcSnapshotBudgetBackoff = 0
+}
+
 func (b *Bot) nextNPCSnapshotRequest(now time.Time) (uint32, time.Time, bool, bool) {
-	if b == nil || b.send == nil || b.world == nil || len(b.npcRequests) == 0 {
+	if b == nil || b.send == nil || b.world == nil {
+		return 0, time.Time{}, false, false
+	}
+	if !b.npcSnapshotConsumerActive(now) {
+		b.clearNPCSnapshotRequests()
+		return 0, time.Time{}, false, false
+	}
+	if len(b.npcRequests) == 0 {
 		return 0, time.Time{}, false, false
 	}
 	var candidate uint32
@@ -775,13 +857,22 @@ func (b *Bot) sendNPCSnapshotRequest(id uint32, now time.Time) error {
 	}
 	if err := b.send.Send(buildRequestNpc(id)); err != nil {
 		if SendThrottled(err) {
-			b.npcSnapshotBudgetNextAt = now.Add(taskPollInterval)
+			if b.npcSnapshotBudgetBackoff < taskPollInterval {
+				b.npcSnapshotBudgetBackoff = taskPollInterval
+			} else {
+				b.npcSnapshotBudgetBackoff *= 2
+				if b.npcSnapshotBudgetBackoff > npcSnapshotBudgetMaxBackoff {
+					b.npcSnapshotBudgetBackoff = npcSnapshotBudgetMaxBackoff
+				}
+			}
+			b.npcSnapshotBudgetNextAt = now.Add(b.npcSnapshotBudgetBackoff)
 			return err
 		}
 		b.log.Error("NPC_FULL_SYNC_REQUEST_FAIL", "npc_id", id, "error", err)
 		return err
 	}
 	b.npcSnapshotBudgetNextAt = time.Time{}
+	b.npcSnapshotBudgetBackoff = 0
 	request := b.npcRequests[id]
 	request.requestedAt = now
 	request.attempts++
@@ -827,6 +918,9 @@ func (b *Bot) onWorldSync(now time.Time) {
 	b.abortPhase6Cast(now, "map_changed")
 	b.abortPhase6Buff(now, "map_changed")
 	b.mover.Reset(now, "map_changed")
+	b.moveSnapshotBudgetNextAt = time.Time{}
+	b.moveSnapshotBudgetBackoff = 0
+	b.lastMoveSnapshotRequest = time.Time{}
 	b.follower.OnMapChanged(now)
 	b.organizer.OnMapChanged(now)
 	if b.training != nil {
@@ -901,6 +995,13 @@ func (b *Bot) refreshPhase7Activity(now time.Time) {
 				input.TimeKnown = false
 			} else {
 				input.Windows = windows
+				if window, found := gsactivity.SelectWindow(windows, clock.ServerTime); found {
+					readiness := b.refreshActivityReadiness(window, clock.ServerTime, now)
+					if readiness.Decision == activityReadinessSkipped {
+						input.SkipOccurrenceID = window.OccurrenceID
+						input.SkipScheduleRevision = window.ScheduleRevision
+					}
+				}
 			}
 		}
 	}
@@ -971,6 +1072,27 @@ func (b *Bot) ObservePhase7Evidence(evidence gsactivity.Evidence, now time.Time)
 		// create role ownership or gameplay gates from their evidence yet.
 		return b.activityDirector.Snapshot(), false
 	}
+	if evidence.Kind == gsactivity.EvidenceRoleSelected ||
+		evidence.Kind == gsactivity.EvidenceAdmissionStarted ||
+		evidence.Kind == gsactivity.EvidenceRoleActive {
+		window, selected := b.selectedActivityWindow(evidence.Activity)
+		if !selected || window.OccurrenceID != evidence.Binding.OccurrenceID {
+			return b.activityDirector.Snapshot(), false
+		}
+		decision := b.refreshActivityReadiness(window, b.phase7EvidenceServerNow(now), now)
+		if decision.Decision != activityReadinessReady {
+			if b.log != nil {
+				b.log.Event("PHASE7_ROLE_EVIDENCE_REJECTED",
+					"activity", evidence.Activity,
+					"occurrence_id", evidence.Binding.OccurrenceID,
+					"kind", evidence.Kind,
+					"readiness", decision.Decision,
+					"reason", decision.Reason,
+					"outbound", false)
+			}
+			return b.activityDirector.Snapshot(), false
+		}
+	}
 	input := gsactivity.TickInput{
 		Now: now, Evidence: &evidence,
 		AcceptUnscheduledEvidence: b.config.Phase7AcceptUnscheduledEvidence,
@@ -985,6 +1107,16 @@ func (b *Bot) ObservePhase7Evidence(evidence gsactivity.Evidence, now time.Time)
 	b.watchPhase7Binding(state, now)
 	b.syncPhase7DrainPolicy(state)
 	return state, decision.EvidenceAccepted
+}
+
+func (b *Bot) phase7EvidenceServerNow(localNow time.Time) time.Time {
+	if b != nil && b.serverClock != nil {
+		clock := b.serverClock.Snapshot(localNow)
+		if clock.Known && !clock.ServerTime.IsZero() && !clock.Stale && !clock.Unstable {
+			return clock.ServerTime
+		}
+	}
+	return localNow
 }
 
 func (b *Bot) cancelHomeReturnForPhase7(state gsactivity.State, now time.Time) {
@@ -1048,6 +1180,29 @@ func (b *Bot) phase7ReserveReady() bool {
 	leases := b.scheduler.Leases()
 	return !leases.ActionLease.Held() && !leases.MovementLease.Held() &&
 		!leases.ItemLease.Held() && !leases.DialogLease.Held()
+}
+
+func (b *Bot) phase7ActivityOwnsRole() bool {
+	if b == nil || b.activityDirector == nil {
+		return false
+	}
+	state := b.activityDirector.Snapshot()
+	return state.HasBinding && state.Gate.OwnsActivity()
+}
+
+// phase7ActivityReservedLocally covers the short admission interval after the
+// immutable ReserveAt decision is READY but before GameServer returns the exact
+// native run binding. This is a local no-new-profile-work gate only; it never
+// fabricates role ownership or an activity binding.
+func (b *Bot) phase7ActivityReservedLocally() bool {
+	if b == nil || b.activityDirector == nil {
+		return false
+	}
+	state := b.activityDirector.Snapshot()
+	if state.HasBinding || !state.HasCandidate {
+		return false
+	}
+	return b.activityOccurrenceAccepted(state.Candidate)
 }
 
 // Tick chạy một nhịp quyết định. Gọi định kỳ từ vòng lặp đọc packet.
@@ -1130,10 +1285,12 @@ func (b *Bot) Tick(now time.Time) {
 	forgeActive := b.forge != nil && b.forge.Active()
 	castSettled := b.SkillPlannerCastSettled()
 	onboardingActive := b.onboarder != nil && b.onboarder.Active()
+	activityOwnsRole := b.phase7ActivityOwnsRole()
+	activityReserved := b.phase7ActivityReservedLocally()
 	schedulerTransactionBusy, schedulerTransactionOwner := b.schedulerTransactionInFlight()
 	plannerTicked := false
 	if b.planner != nil && (b.planner.Blocking() ||
-		!defensePriority && !onboardingActive && !itemLaneBusy && !forgeActive &&
+		!activityOwnsRole && !activityReserved && !defensePriority && !onboardingActive && !itemLaneBusy && !forgeActive &&
 			!schedulerTransactionBusy && castSettled) {
 		plannerTicked = true
 		skillBlocking = b.planner.Tick(now, b.sessionObserverGeneration())
@@ -1141,6 +1298,10 @@ func (b *Bot) Tick(now time.Time) {
 	if b.planner != nil && b.config.CombatAllocate && !plannerTicked {
 		reason := "planner_gate_closed"
 		switch {
+		case activityOwnsRole:
+			reason = "activity_role_owned"
+		case activityReserved:
+			reason = "activity_occurrence_reserved"
 		case defensePriority:
 			reason = "self_defense_active"
 		case onboardingActive:
@@ -1157,7 +1318,8 @@ func (b *Bot) Tick(now time.Time) {
 		b.planner.guardSummary(now, reason, "item_owner", b.itemWorkflowOwner(),
 			"task_owner", schedulerTransactionOwner)
 	}
-	mandatoryPending := b.planner != nil && !defensePriority && !onboardingActive && b.planner.MandatoryPending(now)
+	mandatoryPending := b.planner != nil && !activityOwnsRole && !activityReserved && !defensePriority &&
+		!onboardingActive && b.planner.MandatoryPending(now)
 	if skillBlocking {
 		b.mover.ResetMovement(now, "skill_alloc")
 	} else if mandatoryPending {
@@ -1383,12 +1545,22 @@ func (b *Bot) requestMovingSelfSnapshot(now time.Time) {
 	}
 	if err := b.send.Send(buildRequestNpc(id)); err != nil {
 		if SendThrottled(err) {
-			b.moveSnapshotBudgetNextAt = now.Add(taskPollInterval)
+			if b.moveSnapshotBudgetBackoff < taskPollInterval {
+				b.moveSnapshotBudgetBackoff = taskPollInterval
+			} else {
+				b.moveSnapshotBudgetBackoff *= 2
+				if b.moveSnapshotBudgetBackoff > npcSnapshotBudgetMaxBackoff {
+					b.moveSnapshotBudgetBackoff = npcSnapshotBudgetMaxBackoff
+				}
+			}
+			b.moveSnapshotBudgetNextAt = now.Add(b.moveSnapshotBudgetBackoff)
 		} else {
 			b.log.Error("MOVE_SELF_SNAPSHOT_REQUEST_FAIL", "npc_id", id, "error", err)
 		}
 		return
 	}
+	b.moveSnapshotBudgetBackoff = 0
+	b.moveSnapshotBudgetNextAt = time.Time{}
 	b.lastMoveSnapshotRequest = now
 	b.log.Debug("MOVE_SELF_SNAPSHOT_REQUESTED", "npc_id", id)
 }
@@ -1580,9 +1752,9 @@ func (task taskDefinition) enabled(config Config) bool {
 	return false
 }
 
-// periodicTaskPriority is the registration point for snapshot-derived work on
-// the three-hour safe-zone cadence. Environment flags only admit a task to this
-// list; the shared snapshot and the task-specific readiness check decide work.
+// periodicTaskPriority is the code-owned ordering for snapshot-derived item
+// work. The scheduler adapters use the same character-state policy; no ENV key
+// can admit, suppress, or reorder these workflows.
 var periodicTaskPriority = []taskDefinition{
 	{itemWorkflowCraftEquipment, []taskCapability{taskCapabilityCraftEquipment}, (*Bot).tryStartCraftEquipment},
 	{itemWorkflowForge, []taskCapability{
@@ -1963,12 +2135,12 @@ func (b *Bot) itemWorkflowInFlight() bool {
 	}
 	arbiterBusy := b.arbiter != nil && b.arbiter.Busy() && b.arbiter.Owner() != "equipper"
 	return arbiterBusy ||
-		b.forge != nil && b.forge.Active() ||
-		b.repairer != nil && b.repairer.Active() ||
+		b.forge != nil && (b.forge.InFlight() || b.forge.AwaitingSnapshot()) ||
+		b.repairer != nil && b.repairer.InFlight() ||
 		b.crafter != nil && b.crafter.InFlight() ||
-		b.trader != nil && b.trader.Active() ||
+		b.trader != nil && (b.trader.InFlight() || b.trader.AwaitingSnapshot()) ||
 		b.equipper != nil && b.equipper.Active() ||
-		b.daily != nil && b.daily.Active()
+		b.daily != nil && (b.daily.InFlight() || b.daily.AwaitingSnapshot())
 }
 
 func (b *Bot) itemWorkflowClaimsLane() bool {

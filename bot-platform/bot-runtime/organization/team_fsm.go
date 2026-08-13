@@ -25,6 +25,9 @@ type teamRuntime struct {
 }
 
 func (c *Coordinator) dispersalMapForRole(role string, offset int) int32 {
+	if info, ok := c.catalog.Role(role); ok && info.HomeMapID > 0 {
+		return info.HomeMapID
+	}
 	maps := c.config.DispersalMapIDs
 	if len(maps) == 0 {
 		return c.config.YangzhouMapID
@@ -225,7 +228,7 @@ func (c *Coordinator) pauseRitualsForConfiguredTeam(team *teamRuntime, now time.
 		}
 		c.log("ORG_RITUAL_PAUSED_BY_ADMIN", "kind", "kin", "kin", kin.spec.Name,
 			"team", team.spec.Number)
-		kin.party = nil
+		clearKinParty(kin)
 		c.setKinState(kin, kinWaitParty, now, "admin_team_cooldown")
 	}
 	for _, tong := range c.tongs {
@@ -235,7 +238,7 @@ func (c *Coordinator) pauseRitualsForConfiguredTeam(team *teamRuntime, now time.
 		}
 		c.log("ORG_RITUAL_PAUSED_BY_ADMIN", "kind", "tong", "tong", tong.spec.Name,
 			"team", team.spec.Number)
-		tong.party = nil
+		clearTongParty(tong)
 		c.setTongState(tong, tongWaitKins, now, "admin_team_cooldown")
 	}
 }
@@ -617,7 +620,7 @@ func (c *Coordinator) finalizeReleasedRitualParties(now time.Time) {
 			!c.ritualPartyReleased(kin.party) {
 			continue
 		}
-		kin.party = nil
+		clearKinParty(kin)
 		leader := c.roleSnapshot(kin.spec.LeaderName)
 		if leader != nil && leader.snapshot.Kin.KinID != 0 {
 			kin.relocationDone = true
@@ -639,7 +642,7 @@ func (c *Coordinator) finalizeReleasedRitualParties(now time.Time) {
 			}
 			c.markConfiguredTeamsForRelocation(tong.party, now, reason)
 		}
-		tong.party = nil
+		clearTongParty(tong)
 		c.log("ORG_PARTY_RELEASED", "kind", "tong", "tong", tong.spec.Name,
 			"reason", "server_team_teardown_confirmed")
 	}

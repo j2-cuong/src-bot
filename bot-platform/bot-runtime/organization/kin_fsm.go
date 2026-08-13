@@ -76,7 +76,8 @@ type kinRuntime struct {
 	since time.Time
 
 	// party là đội hình đã đóng băng: tên tộc trưởng đứng đầu.
-	party []string
+	party            []string
+	partyGenerations map[string]uint64
 	// invited remembers the last invite sent to each live character session.
 	// A new generation has no pending server invite and must be retried at once.
 	invited map[string]kinInviteAttempt
@@ -162,7 +163,7 @@ func (c *Coordinator) resetCompletedKinForRole(role, reason string) {
 	if kin == nil || kin.state != kinDone {
 		return
 	}
-	kin.party = nil
+	clearKinParty(kin)
 	clear(kin.invited)
 	clear(kin.asked)
 	kin.lastRefresh = time.Time{}
@@ -194,10 +195,74 @@ func (c *Coordinator) activeKinIntentFor(role string) *kinRuntime {
 			continue
 		}
 		if containsFold(kin.party, role) {
+			state := c.roleSnapshot(role)
+			if state == nil || kin.partyGenerations == nil ||
+				kin.partyGenerations[friendshipKey(role)] != state.snapshot.Generation {
+				continue
+			}
 			return kin
 		}
 	}
 	return nil
+}
+
+func (c *Coordinator) freezePartyGenerations(party []string) map[string]uint64 {
+	generations := make(map[string]uint64, len(party))
+	for _, role := range party {
+		if state := c.roleSnapshot(role); state != nil && state.online {
+			generations[friendshipKey(role)] = state.snapshot.Generation
+		}
+	}
+	return generations
+}
+
+func (c *Coordinator) ritualPartyGenerationValid(party []string, generations map[string]uint64) bool {
+	if len(party) == 0 || len(generations) != len(party) {
+		return false
+	}
+	for _, role := range party {
+		state := c.roleSnapshot(role)
+		if state == nil || !state.online || state.snapshot.Generation == 0 ||
+			generations[friendshipKey(role)] != state.snapshot.Generation {
+			return false
+		}
+	}
+	return true
+}
+
+// resetKinPartyGeneration fences a frozen founding party from newer login
+// sessions. Before CreateKin is sent the old intent is safe to tear down and
+// rebuild; after that point only authoritative create reconciliation may move
+// the FSM because the server mutation can no longer be revoked locally.
+func (c *Coordinator) resetKinPartyGeneration(kin *kinRuntime, now time.Time) Plan {
+	if kin == nil || len(kin.party) == 0 ||
+		c.ritualPartyGenerationValid(kin.party, kin.partyGenerations) {
+		return Plan{}
+	}
+	if kin.state >= kinWaitSync && kin.state <= kinCreateReconcile {
+		return Plan{Hold: true, State: kin.state.String(), Reason: "wait_create_after_party_generation_change"}
+	}
+	c.log("ORG_RITUAL_GENERATION_CHANGED", "kind", "kin", "kin", kin.spec.Name,
+		"members", strings.Join(kin.party, ","), "state", kin.state.String())
+	c.queueRitualTeamTeardown(kin.party, "kin", kin.spec.Name)
+	c.setKinState(kin, kinWaitParty, now, "party_generation_changed")
+	return Plan{Hold: true, State: kin.state.String(), Reason: "wait_party_teardown"}
+}
+
+func (c *Coordinator) freezeKinParty(kin *kinRuntime, party []string) {
+	if kin == nil {
+		return
+	}
+	kin.party = append(kin.party[:0], party...)
+	kin.partyGenerations = c.freezePartyGenerations(kin.party)
+}
+
+func clearKinParty(kin *kinRuntime) {
+	if kin == nil {
+		return
+	}
+	kin.party = nil
+	kin.partyGenerations = nil
 }
 
 // dropIntentsFor huỷ mọi đội hình đã đóng băng có chứa nhân vật vừa rớt mạng.
@@ -335,10 +400,10 @@ func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time
 					c.setKinState(kin, kinInviteMembers, now, "preexisting_kin_outside_yangzhou")
 					return c.stepKinPostCreate(kin, leader, now)
 				}
-				kin.party = c.recoverKinTransportParty(kin, leader)
+				c.freezeKinParty(kin, c.recoverKinTransportParty(kin, leader))
 			}
 			if len(kin.party) == 0 {
-				kin.party = []string{kin.spec.LeaderName}
+				c.freezeKinParty(kin, []string{kin.spec.LeaderName})
 			}
 			if kin.state < kinReturnBuildParty || kin.state > kinReturnRelease {
 				kin.blockedReason = ""
@@ -355,7 +420,7 @@ func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time
 	}
 	if kin.state == kinBlocked || kin.state == kinDone {
 		if kin.state == kinBlocked && len(kin.party) != 0 && c.ritualPartyReleased(kin.party) {
-			kin.party = nil
+			clearKinParty(kin)
 		}
 		return Plan{State: kin.state.String(), Reason: kin.blockedReason}
 	}
@@ -384,11 +449,11 @@ func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time
 				// Bỏ đội hình cũ và chọn lại từ đầu. Thành viên còn kẹt trong PT cũ
 				// sẽ không được selectKinParty lấy lại (TeamID != 0), nên nghi thức
 				// tự né họ thay vì đứng chờ mãi.
-				kin.party = nil
+				clearKinParty(kin)
 				clear(kin.friendDone)
 				kin.since = now
 			case teardownReleased:
-				kin.party = nil
+				clearKinParty(kin)
 				clear(kin.friendDone)
 				kin.since = now
 			}
@@ -406,13 +471,13 @@ func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time
 			return Plan{State: kin.state.String(), Reason: "leader_manual_team"}
 		}
 		if snapshot.TeamID != 0 {
-			kin.party = party
+			c.freezeKinParty(kin, party)
 			c.log("ORG_PARTY_SELECTED", "kind", "kin", "kin", kin.spec.Name,
 				"key", kin.spec.LeaderName, "members", strings.Join(party[1:], ","), "size", len(party))
 			c.setKinState(kin, kinBuildParty, now, "party_selected")
 			return Plan{Hold: true, State: kin.state.String(), Reason: "adopt_existing_team"}
 		}
-		kin.party = append([]string(nil), party...)
+		c.freezeKinParty(kin, party)
 		clear(kin.friendDone)
 		c.log("ORG_PARTY_SELECTED", "kind", "kin", "kin", kin.spec.Name,
 			"key", kin.spec.LeaderName, "members", strings.Join(party[1:], ","), "size", len(party))
@@ -421,6 +486,9 @@ func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time
 			Reason: "create_ritual_team"}
 
 	case kinBuildParty:
+		if plan := c.resetKinPartyGeneration(kin, now); !plan.Empty() {
+			return plan
+		}
 		if now.Sub(kin.since) > c.config.PartyAssembleTimeout {
 			c.queueRitualTeamTeardown(kin.party, "kin", kin.spec.Name)
 			c.setKinState(kin, kinWaitParty, now, "assemble_timeout_teardown")
@@ -435,6 +503,9 @@ func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time
 			kin.state.String())
 
 	case kinTravel:
+		if plan := c.resetKinPartyGeneration(kin, now); !plan.Empty() {
+			return plan
+		}
 		if now.Sub(kin.since) > c.config.TravelTimeout {
 			c.queueRitualTeamTeardown(kin.party, "kin", kin.spec.Name)
 			c.setKinState(kin, kinWaitParty, now, "travel_timeout_teardown")
@@ -448,6 +519,9 @@ func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time
 			State: kin.state.String(), Reason: "rally_yangzhou"}
 
 	case kinEnsureCash:
+		if plan := c.resetKinPartyGeneration(kin, now); !plan.Empty() {
+			return plan
+		}
 		if !snapshot.HasCash {
 			return Plan{Hold: true, State: kin.state.String(), Reason: "wait_cash_sync"}
 		}
@@ -462,6 +536,9 @@ func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time
 		return Plan{Hold: true, CashTarget: c.config.CashCreateKin, State: kin.state.String()}
 
 	case kinCreate:
+		if plan := c.resetKinPartyGeneration(kin, now); !plan.Empty() {
+			return plan
+		}
 		if c.config.RequireYangzhou && !c.partyAtEnvoy(kin.party) {
 			c.setKinState(kin, kinTravel, now, "party_left_envoy")
 			return Plan{}
@@ -511,6 +588,16 @@ func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time
 // stepBuildParty là phần dùng chung của việc dựng PT nghi thức cho tộc và bang.
 func (c *Coordinator) stepKinReturn(kin *kinRuntime, leader *roleState, now time.Time) Plan {
 	snapshot := leader.snapshot
+	if !c.ritualPartyGenerationValid(kin.party, kin.partyGenerations) {
+		c.log("ORG_RITUAL_GENERATION_CHANGED", "kind", "kin_return", "kin", kin.spec.Name,
+			"members", strings.Join(kin.party, ","), "state", kin.state.String())
+		c.freezeKinParty(kin, c.recoverKinTransportParty(kin, leader))
+		kin.since = now
+		if kin.state != kinReturnBuildParty {
+			c.setKinState(kin, kinReturnBuildParty, now, "transport_party_generation_changed")
+		}
+		return Plan{Hold: true, State: kin.state.String(), Reason: "transport_party_generation_refreshed"}
+	}
 	switch kin.state {
 	case kinReturnBuildParty:
 		if now.Sub(kin.since) > c.config.PartyAssembleTimeout {
@@ -520,7 +607,7 @@ func (c *Coordinator) stepKinReturn(kin *kinRuntime, leader *roleState, now time
 					present = append(present, name)
 				}
 			}
-			kin.party = present
+			c.freezeKinParty(kin, present)
 			kin.since = now
 			c.log("ORG_KIN_RETURN_PARTY_TIMEOUT", "kin", kin.spec.Name,
 				"continuing_size", len(present))
@@ -531,7 +618,7 @@ func (c *Coordinator) stepKinReturn(kin *kinRuntime, leader *roleState, now time
 		}
 		if snapshot.TeamLeaderID != 0 && snapshot.TeamLeaderID != snapshot.PlayerID ||
 			rosterHasOutsider(snapshot.TeamMembers, kin.party) {
-			kin.party = []string{kin.spec.LeaderName}
+			c.freezeKinParty(kin, []string{kin.spec.LeaderName})
 			kin.since = now
 			packet := gsteam.BuildLeave()
 			if snapshot.TeamLeaderID == snapshot.PlayerID {
@@ -593,7 +680,7 @@ func (c *Coordinator) stepKinReturn(kin *kinRuntime, leader *roleState, now time
 
 	case kinReturnRelease:
 		if c.ritualPartyReleased(kin.party) {
-			kin.party = nil
+			clearKinParty(kin)
 			kin.relocationDone = true
 			c.setKinState(kin, kinInviteMembers, now, "transport_team_dismissed")
 			return c.stepKinPostCreate(kin, leader, now)
@@ -651,7 +738,7 @@ func (c *Coordinator) pruneUnavailableReturnMembers(kin *kinRuntime, leaderTeamI
 			kept = append(kept, name)
 		}
 	}
-	kin.party = kept
+	c.freezeKinParty(kin, kept)
 }
 
 func (c *Coordinator) recoverKinTransportParty(kin *kinRuntime, leader *roleState) []string {

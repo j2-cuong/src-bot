@@ -7,6 +7,11 @@ param(
 
     [string]$EnvironmentPath = '',
 
+    # Trusted launch-time hard cap. This is deliberately not read from ENV so
+    # editing a client-side key cannot silently change fleet admission.
+    [ValidateRange(0, 960)]
+    [int]$MaxActiveBots = 0,
+
     [switch]$ValidateOnly,
 
     # -Stop dừng mọi worker đang chạy rồi thoát, không start gì cả. Đây là cách
@@ -37,6 +42,47 @@ $script:SupervisorMaxLineBytes = 256KB
 $script:FleetLogFailureReported = $false
 $script:ShutdownRequested = $false
 $script:SensitiveBotSettingNamePattern = '(?i)(?:PASSWORD|PASSPHRASE|PASS|SECRET|TOKEN|PRIVATE_KEY|API_KEY|AUTH|CREDENTIAL|COOKIE|DSN)'
+$script:AllowedEnvironmentPrefixes = @('BOT_LOG_', 'BOT_CAPTURE_')
+$script:AllowedEnvironmentKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+foreach ($name in @(
+    'BOT_DB_HOST', 'BOT_DB_PORT', 'BOT_DB_USER', 'BOT_DB_PASSWORD', 'BOT_DB_NAME',
+    'BOT_GAMESERVER_DIR', 'BOT_LICENSE_DIR',
+    'BOT_SHARD_COUNT', 'BOT_SHARD_INDEX', 'BOT_ADMIN_BASE_PORT',
+    'BOT_GOMAXPROCS', 'BOT_GOMEMLIMIT_MB', 'BOT_SUPERVISOR_LOG_BUDGET_PER_SHARD',
+    'BOT_FLEET_SHARD_COUNT', 'BOT_FLEET_START_INTERVAL_SECONDS',
+    'BOT_FLEET_SHARD0_SETTLE_SECONDS', 'BOT_FLEET_MONITOR_SECONDS',
+    'BOT_FLEET_STATUS_SECONDS', 'BOT_FLEET_RESTART_MIN_SECONDS',
+    'BOT_FLEET_RESTART_MAX_SECONDS', 'BOT_FLEET_RESTART_STABLE_SECONDS',
+    'BOT_FLEET_RESTART_WINDOW_SECONDS', 'BOT_FLEET_RESTART_MAX_PER_WINDOW',
+    'BOT_FLEET_PRESSURE_RETRY_SECONDS', 'BOT_FLEET_PRESSURE_CLEAR_SECONDS',
+    'BOT_FLEET_MEMORY_RESERVE_MB',
+    'BOT_FLEET_START_CPU_MAX_PERCENT', 'BOT_FLEET_PROCESS_MEMORY_WARN_MB',
+    'BOT_FLEET_TOTAL_MEMORY_WARN_MB', 'BOT_GS_PRIVATE_MEMORY_START_MAX_MB',
+    'BOT_FLEET_METRICS_ENABLED', 'BOT_FLEET_LOG_MAX_FILE_MB',
+    'BOT_FLEET_LOG_MAX_TOTAL_MB', 'BOT_FLEET_METRICS_MAX_FILE_MB',
+    'BOT_FLEET_METRICS_MAX_TOTAL_MB', 'BOT_FLEET_CONSOLE_QUEUE_LINES',
+    'BOT_FLEET_STDOUT_MAX_FILE_MB', 'BOT_FLEET_STDOUT_MAX_TOTAL_MB',
+    'BOT_FLEET_STDERR_MAX_FILE_MB', 'BOT_FLEET_STDERR_MAX_TOTAL_MB',
+    'BOT_SOAK_ENABLED', 'BOT_SOAK_PROFILE', 'BOT_SOAK_EXPECTED_BOTS',
+    'BOT_SOAK_RUN_ID', 'BOT_SOAK_RUN_ROOT', 'BOT_SOAK_DISK_RESERVE_MB',
+    'BOT_SOAK_OBSERVED_PROCESSES'
+)) {
+    [void]$script:AllowedEnvironmentKeys.Add($name)
+}
+
+function Test-AllowedEnvironmentKey {
+    param([string]$Name)
+
+    if ($script:AllowedEnvironmentKeys.Contains($Name)) {
+        return $true
+    }
+    foreach ($prefix in $script:AllowedEnvironmentPrefixes) {
+        if ($Name.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
 
 function Initialize-WindowsJobApi {
     if ('KiemThe.LoginProbe.NativeJob' -as [type]) {
@@ -332,6 +378,10 @@ function Read-EnvironmentFile {
         if ($key -notmatch '^BOT_[A-Z0-9_]+$') {
             throw "Dòng ENV $lineNumber có khóa không hợp lệ: $key"
         }
+        if (-not (Test-AllowedEnvironmentKey -Name $key)) {
+            Write-Warning "Bỏ qua khóa ENV không thuộc deployment/log ở dòng ${lineNumber}: $key"
+            continue
+        }
         $values[$key] = $line.Substring($separator + 1).Trim()
     }
     return $values
@@ -496,17 +546,17 @@ function Assert-SoakProfile {
     )
 
     switch ($Profile) {
-        'phase1-10-fsm' {
+        'character-state-10' {
             if ($ExpectedBots -ne 10) {
-                throw 'Profile phase1-10-fsm yêu cầu BOT_SOAK_EXPECTED_BOTS=10.'
+                throw 'Profile character-state-10 yêu cầu BOT_SOAK_EXPECTED_BOTS=10.'
             }
             if ($ShardCount -gt 3) {
-                throw 'Profile phase1-10-fsm chỉ hỗ trợ tối đa 3 shard để BOT_LOG_SAMPLE_SIZE=32 bao phủ đủ cả 10 bot trong trường hợp phân bố lệch.'
+                throw 'Profile character-state-10 chỉ hỗ trợ tối đa 3 shard để BOT_LOG_SAMPLE_SIZE=32 bao phủ đủ cả 10 bot trong trường hợp phân bố lệch.'
             }
             foreach ($setting in @(
                 @('BOT_LOG_TASK_TRANSITIONS', 'audit'),
                 @('BOT_LOG_TASK', 'detail'),
-                @('BOT_LOG_COMBAT', 'detail'),
+                @('BOT_LOG_COMBAT', 'off'),
                 @('BOT_LOG_ORG', 'detail'),
                 @('BOT_LOG_ITEM', 'detail'),
                 @('BOT_LOG_MOVEMENT', 'detail'),
@@ -521,14 +571,14 @@ function Assert-SoakProfile {
                 Assert-SoakSetting -Values $Values -Name $setting[0] -Expected $setting[1]
             }
         }
-        'phase2-300-load-pk' {
+        'character-state-300' {
             if ($ExpectedBots -ne 300) {
-                throw 'Profile phase2-300-load-pk yêu cầu BOT_SOAK_EXPECTED_BOTS=300.'
+                throw 'Profile character-state-300 yêu cầu BOT_SOAK_EXPECTED_BOTS=300.'
             }
             foreach ($setting in @(
                 @('BOT_LOG_TASK_TRANSITIONS', 'minimal'),
                 @('BOT_LOG_TASK', 'summary'),
-                @('BOT_LOG_COMBAT', 'summary'),
+                @('BOT_LOG_COMBAT', 'off'),
                 @('BOT_LOG_ORG', 'summary'),
                 @('BOT_LOG_ITEM', 'summary'),
                 @('BOT_LOG_MOVEMENT', 'summary'),
@@ -537,48 +587,24 @@ function Assert-SoakProfile {
                 @('BOT_LOG_QUEUE_LINES', '8192'),
                 @('BOT_FLEET_CONSOLE_QUEUE_LINES', '1024'),
                 @('BOT_LOG_SAMPLE_SIZE', '8'),
-                @('BOT_CAPTURE_PHASE6', 'true'),
+                @('BOT_CAPTURE_PHASE6', 'false'),
                 @('BOT_CAPTURE_SLOTS', '1'),
-                @('BOT_CAPTURE_STATES', 'task:self_defense:running,lifecycle:dead')
+                @('BOT_CAPTURE_STATES', 'lifecycle:login_sync')
             )) {
                 Assert-SoakSetting -Values $Values -Name $setting[0] -Expected $setting[1]
             }
             $sampleStates = ',' + (Get-Setting -Values $Values -Name 'BOT_LOG_SAMPLE_STATES').ToUpperInvariant().Replace(' ', '') + ','
             foreach ($required in @('TASK:FAILED_SAFE', 'TASK:FAILED_RETRYABLE', 'LIFECYCLE:DEAD', 'LIFECYCLE:REVIVING')) {
                 if (-not $sampleStates.Contains(',' + $required + ',')) {
-                    throw "Profile phase2-300-load-pk thiếu state lấy mẫu bắt buộc: $required"
+                    throw "Profile character-state-300 thiếu state lấy mẫu bắt buộc: $required"
                 }
             }
             if ($sampleStates.Contains(',ANY,')) {
-                throw 'Profile phase2-300-load-pk không cho BOT_LOG_SAMPLE_STATES=ANY vì sẽ khuếch đại detail ở tải 300 bot.'
+                throw 'Profile character-state-300 không cho BOT_LOG_SAMPLE_STATES=ANY vì sẽ khuếch đại detail ở tải 300 bot.'
             }
         }
         default {
-            throw "BOT_SOAK_PROFILE không hỗ trợ: $Profile. Dùng phase1-10-fsm hoặc phase2-300-load-pk."
-        }
-    }
-}
-
-function Assert-BoundedFleetBudgets {
-    param(
-        [Collections.Generic.Dictionary[string,string]]$Values,
-        [bool]$AllowUnbounded
-    )
-
-    if ($AllowUnbounded) {
-        Write-FleetLog -Level WARN -Message 'Cho phép ngân sách packet không giới hạn theo cấu hình quản trị.'
-        return
-    }
-    $pairs = @(
-        @('BOT_PACKETS_PER_SECOND', 'BOT_PACKET_BURST', 600, 48),
-        @('BOT_GS_PACKETS_PER_SECOND', 'BOT_GS_PACKET_BURST', 72, 16),
-        @('BOT_GS_COMBAT_COST_PER_SECOND', 'BOT_GS_COMBAT_COST_BURST', 36, 16)
-    )
-    foreach ($pair in $pairs) {
-        $rate = Get-IntegerSetting -Values $Values -Name $pair[0] -DefaultValue $pair[2] -Minimum 0 -Maximum 100000
-        $burst = Get-IntegerSetting -Values $Values -Name $pair[1] -DefaultValue $pair[3] -Minimum 0 -Maximum 100000
-        if ($rate -le 0 -or $burst -le 0) {
-            throw ("Fleet nhiều process yêu cầu {0} và {1} đều lớn hơn 0; chỉ bật BOT_FLEET_ALLOW_UNBOUNDED khi đã chấp nhận rủi ro." -f $pair[0], $pair[1])
+            throw "BOT_SOAK_PROFILE không hỗ trợ: $Profile. Dùng character-state-10 hoặc character-state-300."
         }
     }
 }
@@ -702,7 +728,7 @@ function Get-EffectiveEnvironmentValues {
     }
     foreach ($key in [Environment]::GetEnvironmentVariables([EnvironmentVariableTarget]::Process).Keys) {
         $name = [string]$key
-        if ($name -match '^BOT_[A-Z0-9_]+$') {
+        if ($name -match '^BOT_[A-Z0-9_]+$' -and (Test-AllowedEnvironmentKey -Name $name)) {
             $effective[$name] = [string][Environment]::GetEnvironmentVariable($name, [EnvironmentVariableTarget]::Process)
         }
     }
@@ -949,11 +975,28 @@ function Get-RequiredWorkerIntegerArgument {
     return $value
 }
 
+function Get-OptionalWorkerArgument {
+    param(
+        [string]$CommandLine,
+        [string]$Name,
+        [int]$ProcessId
+    )
+
+    $escapedName = [regex]::Escape($Name)
+    $occurrences = [regex]::Matches($CommandLine, '(?i)(?:^|\s)--' + $escapedName + '(?==|\s|$)')
+    if ($occurrences.Count -eq 0) {
+        return $null
+    }
+    if ($occurrences.Count -ne 1) {
+        throw "Process ID $ProcessId must contain at most one explicit --$Name argument; found $($occurrences.Count)."
+    }
+    return Get-RequiredWorkerArgument -CommandLine $CommandLine -Name $Name -ProcessId $ProcessId
+}
+
 function Find-ExistingWorkers {
     param(
         [string]$Executable,
         [int]$ExpectedCount,
-        [string]$ExpectedAffinity,
         [int]$ExpectedAdminBasePort,
         [int]$ExpectedMaxActiveBots
     )
@@ -975,14 +1018,14 @@ function Find-ExistingWorkers {
         }
         $count = Get-RequiredWorkerIntegerArgument -CommandLine $commandLine -Name 'shard-count' -ProcessId ([int]$candidate.ProcessId)
         $index = Get-RequiredWorkerIntegerArgument -CommandLine $commandLine -Name 'shard-index' -ProcessId ([int]$candidate.ProcessId)
-        $affinity = (Get-RequiredWorkerArgument -CommandLine $commandLine -Name 'shard-affinity' -ProcessId ([int]$candidate.ProcessId)).ToLowerInvariant()
         $adminBasePort = Get-RequiredWorkerIntegerArgument -CommandLine $commandLine -Name 'admin-base-port' -ProcessId ([int]$candidate.ProcessId)
         $maxActiveBots = Get-RequiredWorkerIntegerArgument -CommandLine $commandLine -Name 'fleet-max-active-bots' -ProcessId ([int]$candidate.ProcessId)
+        $legacyAffinity = Get-OptionalWorkerArgument -CommandLine $commandLine -Name 'shard-affinity' -ProcessId ([int]$candidate.ProcessId)
+        if ($null -ne $legacyAffinity -and $legacyAffinity -ne 'organization') {
+            throw "Process ID $($candidate.ProcessId) dùng shard-affinity=$legacyAffinity; supervisor chỉ nhận organization để không tách Gia tộc/Bang hội/đội liên quan."
+        }
         if ($count -ne $ExpectedCount) {
             throw "Đã có loginprobe.exe cùng đường dẫn chạy shard-count=$count; supervisor từ chối tạo fleet shard-count=$ExpectedCount để tránh chồng ownership."
-        }
-        if ($affinity -ne $ExpectedAffinity) {
-            throw "Process ID $($candidate.ProcessId) dùng shard-affinity=$affinity, khác cấu hình supervisor $ExpectedAffinity; không đổi ownership khi bot đang online."
         }
         if ($adminBasePort -ne $ExpectedAdminBasePort) {
             throw "Process ID $($candidate.ProcessId) dùng admin-base-port=$adminBasePort, khác cấu hình supervisor $ExpectedAdminBasePort; không trộn route giữa worker cũ và mới."
@@ -1236,7 +1279,6 @@ function New-WorkerProcess {
         [string]$WorkingDirectory,
         [int]$Index,
         [int]$Count,
-        [string]$Affinity,
         [int]$AdminBasePort,
         [int]$MaxActiveBots,
         [string]$LogRoot,
@@ -1257,20 +1299,24 @@ function New-WorkerProcess {
     $stderrPath = Join-Path $workerLogDirectory 'worker-stderr.log'
     $startInfo = New-Object Diagnostics.ProcessStartInfo
     $startInfo.FileName = $Executable
-    $startInfo.Arguments = '--shard-count {0} --shard-index {1} --shard-affinity {2} --admin-base-port {3} --fleet-max-active-bots {4}' -f $Count, $Index, $Affinity, $AdminBasePort, $MaxActiveBots
+    $startInfo.Arguments = '--shard-count {0} --shard-index {1} --admin-base-port {2} --fleet-max-active-bots {3}' -f $Count, $Index, $AdminBasePort, $MaxActiveBots
     $startInfo.WorkingDirectory = $WorkingDirectory
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
+    foreach ($key in @($startInfo.EnvironmentVariables.Keys)) {
+        $name = [string]$key
+        if ($name -match '^BOT_[A-Z0-9_]+$' -and -not (Test-AllowedEnvironmentKey -Name $name)) {
+            $startInfo.EnvironmentVariables.Remove($name)
+        }
+    }
     foreach ($entry in $EffectiveEnvironment.GetEnumerator()) {
         $startInfo.EnvironmentVariables[$entry.Key] = $entry.Value
     }
     $startInfo.EnvironmentVariables['BOT_SHARD_COUNT'] = [string]$Count
     $startInfo.EnvironmentVariables['BOT_SHARD_INDEX'] = [string]$Index
-    $startInfo.EnvironmentVariables['BOT_SHARD_AFFINITY'] = $Affinity
     $startInfo.EnvironmentVariables['BOT_ADMIN_BASE_PORT'] = [string]$AdminBasePort
-    $startInfo.EnvironmentVariables['BOT_FLEET_MAX_ACTIVE_BOTS'] = [string]$MaxActiveBots
     $startInfo.EnvironmentVariables['BOT_LOG_DIR'] = $workerLogDirectory
     $startInfo.EnvironmentVariables['BOT_CAPTURE_DIR'] = (Join-Path $CaptureRoot $tag)
     if (-not [string]::IsNullOrWhiteSpace($RunId)) {
@@ -1440,10 +1486,7 @@ $effectiveEnvironment = Get-EffectiveEnvironmentValues -FileValues $environmentV
 if ($ShardCount -eq 0) {
     $ShardCount = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_SHARD_COUNT' -DefaultValue 2 -Minimum 1 -Maximum 64
 }
-$affinity = (Get-Setting -Values $environmentValues -Name 'BOT_SHARD_AFFINITY' -DefaultValue 'organization').ToLowerInvariant()
-if ($affinity -notin @('organization', 'team')) {
-    throw 'BOT_SHARD_AFFINITY phải là organization hoặc team.'
-}
+$affinity = 'organization'
 $adminBasePort = Get-IntegerSetting -Values $environmentValues -Name 'BOT_ADMIN_BASE_PORT' -DefaultValue 18080 -Minimum 1024 -Maximum 65535
 if (($adminBasePort + $ShardCount - 1) -gt 65535) {
     throw 'BOT_ADMIN_BASE_PORT cộng số shard vượt quá cổng 65535.'
@@ -1461,20 +1504,12 @@ $restartMaximumPerWindow = Get-IntegerSetting -Values $environmentValues -Name '
 $pressureRetrySeconds = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_PRESSURE_RETRY_SECONDS' -DefaultValue 30 -Minimum 5 -Maximum 3600
 $pressureClearSeconds = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_PRESSURE_CLEAR_SECONDS' -DefaultValue 30 -Minimum 0 -Maximum 3600
 $memoryReserveMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_MEMORY_RESERVE_MB' -DefaultValue 2048 -Minimum 256 -Maximum 1048576
-$maxActiveBots = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_MAX_ACTIVE_BOTS' -DefaultValue 0 -Minimum 0 -Maximum 960
-$smallFleetMemoryReserveMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_SMALL_MEMORY_RESERVE_MB' -DefaultValue 768 -Minimum 256 -Maximum 1048576
-$smallFleetShardLimit = 4
-$smallFleetAdmission = $maxActiveBots -gt 0 -and $maxActiveBots -le 20 -and $ShardCount -le $smallFleetShardLimit
-$effectiveMemoryReserveMB = if ($smallFleetAdmission) {
-    [math]::Min($memoryReserveMB, $smallFleetMemoryReserveMB)
-} else {
-    $memoryReserveMB
-}
+$maxActiveBots = $MaxActiveBots
+$effectiveMemoryReserveMB = $memoryReserveMB
 $systemCpuCeiling = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_START_CPU_MAX_PERCENT' -DefaultValue 80 -Minimum 10 -Maximum 100
 $processMemoryWarningMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_PROCESS_MEMORY_WARN_MB' -DefaultValue 1024 -Minimum 64 -Maximum 1048576
 $fleetMemoryWarningMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_TOTAL_MEMORY_WARN_MB' -DefaultValue 4096 -Minimum 128 -Maximum 1048576
 $gsPrivateMemoryStartMaxMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_GS_PRIVATE_MEMORY_START_MAX_MB' -DefaultValue 2800 -Minimum 512 -Maximum 3800
-$allowUnbounded = Get-BooleanSetting -Values $environmentValues -Name 'BOT_FLEET_ALLOW_UNBOUNDED' -DefaultValue $false
 $metricsEnabled = Get-BooleanSetting -Values $environmentValues -Name 'BOT_FLEET_METRICS_ENABLED' -DefaultValue $false
 $fleetLogMaxFileMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_LOG_MAX_FILE_MB' -DefaultValue 16 -Minimum 1 -Maximum 4096
 $fleetLogMaxTotalMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_LOG_MAX_TOTAL_MB' -DefaultValue 64 -Minimum $fleetLogMaxFileMB -Maximum 1048576
@@ -1553,8 +1588,6 @@ $aggregateLogMaxTotalMB = $runtimeLogAggregateMaxTotalMB + $nonRuntimeAggregateM
 if ($aggregateLogMaxTotalMB -gt $script:FleetAggregateLogMaxTotalMB) {
     throw ('Lỗi nội bộ khi chia quota log: tổng {0}MB vượt trần {1}MB.' -f $aggregateLogMaxTotalMB, $script:FleetAggregateLogMaxTotalMB)
 }
-Assert-BoundedFleetBudgets -Values $environmentValues -AllowUnbounded $allowUnbounded
-
 $script:FleetLogMaxFileBytes = [long]$fleetLogMaxFileMB * 1MB
 $script:FleetLogMaxTotalBytes = [long]$fleetLogMaxTotalMB * 1MB
 $metricsMaxFileBytes = [long]$metricsMaxFileMB * 1MB
@@ -1600,12 +1633,7 @@ if ($soakEnabled) {
 }
 
 Write-FleetLog -Level INFO -Message ("Cấu hình hợp lệ: shards={0}, affinity={1}, admin_ports={2}..{3}, env={4}" -f $ShardCount, $affinity, $adminBasePort, ($adminBasePort + $ShardCount - 1), $EnvironmentPath)
-Write-FleetLog -Level INFO -Message 'Ngân sách đăng nhập/packet trong ENV là trần toàn fleet và được runtime chia theo shard; supervisor không chia lần hai.'
-if ($smallFleetAdmission) {
-    Write-FleetLog -Level NOTICE -Message ("Chế độ fleet nhỏ: hard_cap={0} bot, RAM reserve start/restart={1}MB; fleet lớn vẫn yêu cầu {2}MB." -f $maxActiveBots, $effectiveMemoryReserveMB, $memoryReserveMB)
-} elseif ($maxActiveBots -gt 0 -and $maxActiveBots -le 20 -and $ShardCount -gt $smallFleetShardLimit) {
-    Write-FleetLog -Level NOTICE -Message ("Hard cap {0} bot nhưng shard_count={1}>{2}; không hạ RAM reserve {3}MB." -f $maxActiveBots, $ShardCount, $smallFleetShardLimit, $memoryReserveMB)
-}
+Write-FleetLog -Level INFO -Message 'Ngân sách đăng nhập/packet nằm trong profile code và là trần toàn fleet; runtime chia theo shard, supervisor không chia lần hai.'
 Write-FleetLog -Level INFO -Message ("Quota log runtime: yêu_cầu={0}MB, fleet_hiệu_lực={1}MB; mỗi shard file={2}MB, total={3}MB; tổng worker tối đa={4}MB." -f $runtimeLogRequestedFleetMaxTotalMB, $runtimeLogFleetMaxTotalMB, $runtimeLogMaxFileMB, $runtimeLogMaxTotalMB, $runtimeLogAggregateMaxTotalMB)
 Write-FleetLog -Level INFO -Message ("Quota disk chẩn đoán toàn fleet: runtime={0}MB, supervisor={1}MB, metrics={2}MB/{3} luồng, stdout={4}MB, stderr={5}MB, capture={6}MB; content={7}MB/{8}MB, disk_ceiling={9}MB, overhead_headroom={10}MB." -f $runtimeLogAggregateMaxTotalMB, $fleetLogMaxTotalMB, $metricsAggregateMaxTotalMB, $metricsStreamCount, $stdoutAggregateMaxTotalMB, $stderrAggregateMaxTotalMB, $captureFleetMaxTotalMB, $aggregateLogMaxTotalMB, $script:FleetAggregateLogMaxTotalMB, $script:FleetDiagnosticDiskCeilingMB, $script:FleetDiagnosticHeadroomMB)
 if ($soakEnabled) {
@@ -1617,12 +1645,10 @@ if ($ValidateOnly) {
 }
 
 if (-not $soakEnabled) {
-    # Validation phải tuyệt đối read-only. Chỉ lượt start thật mới dọn log/capture
-    # cũ; BOT_KEEP_PREVIOUS_LOGS=1 vẫn giữ nguyên hành vi lưu lịch sử.
-    if ((Get-Setting -Values $environmentValues -Name 'BOT_KEEP_PREVIOUS_LOGS') -ne '1') {
-        Clear-RuntimeLogDirectory -Path $logRoot -Label 'log'
-        Clear-RuntimeLogDirectory -Path $captureRoot -Label 'capture'
-    }
+    # Validation phải tuyệt đối read-only. Lượt start thường luôn tạo một bộ
+    # chẩn đoán sạch; muốn giữ lịch sử thì dùng soak run_id riêng.
+    Clear-RuntimeLogDirectory -Path $logRoot -Label 'log'
+    Clear-RuntimeLogDirectory -Path $captureRoot -Label 'capture'
     [void][IO.Directory]::CreateDirectory($logRoot)
     [void][IO.Directory]::CreateDirectory($captureRoot)
     $script:FleetLogPath = Join-Path $logRoot 'fleet-supervisor.log'
@@ -1669,7 +1695,7 @@ try {
         Write-FleetLog -Level INFO -Message 'Đã tạo Windows Job Object với KILL_ON_JOB_CLOSE; worker mới sẽ không thể sống sót khi supervisor bị đóng cưỡng bức.'
     }
 
-    $existingWorkers = Find-ExistingWorkers -Executable $ExecutablePath -ExpectedCount $ShardCount -ExpectedAffinity $affinity -ExpectedAdminBasePort $adminBasePort -ExpectedMaxActiveBots $maxActiveBots
+    $existingWorkers = Find-ExistingWorkers -Executable $ExecutablePath -ExpectedCount $ShardCount -ExpectedAdminBasePort $adminBasePort -ExpectedMaxActiveBots $maxActiveBots
     if ($null -ne $script:WorkerJob -and $existingWorkers.Count -gt 0) {
         throw 'Worker cũ đang chạy không có bảo đảm cùng Job Object. Hãy dùng stop-loginprobe.bat để dừng fleet cũ rồi khởi động lại.'
     }
@@ -1956,7 +1982,7 @@ try {
                 continue
             }
             try {
-                $worker = New-WorkerProcess -Executable $ExecutablePath -WorkingDirectory $runtimeRoot -Index $state.Index -Count $ShardCount -Affinity $affinity -AdminBasePort $adminBasePort -MaxActiveBots $maxActiveBots -LogRoot $logRoot -CaptureRoot $captureRoot -RunId $runId -EffectiveEnvironment $effectiveEnvironment -StdoutMaxFileBytes $stdoutMaxFileBytes -StdoutMaxTotalBytes $stdoutMaxTotalBytes -StderrMaxFileBytes $stderrMaxFileBytes -StderrMaxTotalBytes $stderrMaxTotalBytes -ConsoleQueueLines $consoleQueueLines
+                $worker = New-WorkerProcess -Executable $ExecutablePath -WorkingDirectory $runtimeRoot -Index $state.Index -Count $ShardCount -AdminBasePort $adminBasePort -MaxActiveBots $maxActiveBots -LogRoot $logRoot -CaptureRoot $captureRoot -RunId $runId -EffectiveEnvironment $effectiveEnvironment -StdoutMaxFileBytes $stdoutMaxFileBytes -StdoutMaxTotalBytes $stdoutMaxTotalBytes -StderrMaxFileBytes $stderrMaxFileBytes -StderrMaxTotalBytes $stderrMaxTotalBytes -ConsoleQueueLines $consoleQueueLines
                 $state.Process = $worker
                 $state.StartedAt = $now
                 $state.LastCpuTime = [TimeSpan]::Zero

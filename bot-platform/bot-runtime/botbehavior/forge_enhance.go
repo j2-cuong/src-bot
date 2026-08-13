@@ -9,7 +9,11 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 )
 
-const minimumEnhanceFailureBackoff = 5 * time.Minute
+const (
+	minimumEnhanceFailureBackoff = 5 * time.Minute
+	forgeEnhancementSliceLimit   = 3
+	forgeEnhancementSliceYield   = 15 * time.Second
+)
 
 // enhanceBands là các MỐC ĐỒNG ĐỀU của cả bộ đồ. Kế hoạch cường hoá chỉ được
 // nâng một món vượt qua mốc hiện tại SAU KHI mọi món khác đã tới mốc đó.
@@ -21,7 +25,9 @@ const minimumEnhanceFailureBackoff = 5 * time.Minute
 //
 // Trong cùng một mốc, món có cấp cường hoá thấp nhất luôn đi trước. Chỉ khi
 // bằng cấp mới dùng thứ tự vũ khí → trang sức → phòng cụ.
-var enhanceBands = [...]uint8{8, 12, 14, 16}
+var enhanceBands = [...]uint8{3, 5, 8, 12, 14, 16}
+
+const minimumCombatEnhanceTarget uint8 = 8
 
 type equipmentEnhancePlan struct {
 	equipmentID   uint32
@@ -86,17 +92,51 @@ func (c *ForgeController) enhancementWorkflowRetryAt() time.Time {
 	if c == nil {
 		return time.Time{}
 	}
-	if c.exchangeRetryAt.After(c.enhanceRetryAt) {
-		return c.exchangeRetryAt
+	retryAt := c.enhanceRetryAt
+	if c.exchangeRetryAt.After(retryAt) {
+		retryAt = c.exchangeRetryAt
 	}
-	return c.enhanceRetryAt
+	if c.enhanceYieldUntil.After(retryAt) {
+		retryAt = c.enhanceYieldUntil
+	}
+	return retryAt
+}
+
+func (c *ForgeController) recordEnhancementMutation(now time.Time, operation string) {
+	if c == nil {
+		return
+	}
+	c.enhanceSliceMutations++
+	if c.enhanceSliceMutations < forgeEnhancementSliceLimit {
+		return
+	}
+	c.enhanceSliceMutations = 0
+	c.enhanceYieldUntil = now.Add(forgeEnhancementSliceYield)
+	c.logEvent("FORGE_ENHANCEMENT_SLICE_YIELD", "operation", operation,
+		"yield_seconds", int(forgeEnhancementSliceYield.Seconds()))
 }
 
 // planNextEnhancementAction keeps crystal conversion and direct enhancement on
 // the same item. Replanning after every successful step walks the set up one
 // band at a time, always repairing the lowest enhancement level first.
 func planNextEnhancementAction(items []gsitem.Item) (enhancementAction, bool) {
-	ordered := orderedEnhanceEquipment(items)
+	// The minimum combat profile is not allowed to compete with horses, masks,
+	// books, or other optional equipment. Raise the exact ten combat slots to
+	// +8 first; only then resume the wider enhancement bands.
+	combat := orderedEnhanceEquipment(items, true)
+	for _, band := range enhanceBands {
+		if band > minimumCombatEnhanceTarget {
+			break
+		}
+		if action, ok := planEnhancementWithinBand(items, combat, band); ok {
+			return action, true
+		}
+	}
+	if !minimumCombatEquipmentEnhanceReady(items) {
+		return enhancementAction{}, false
+	}
+
+	ordered := orderedEnhanceEquipment(items, false)
 	// Duyệt từng mốc từ thấp lên cao. Nếu ở mốc này không món nào còn việc làm
 	// được thì đi tiếp mốc sau, KHÔNG dừng hẳn: một món hỏng bảng cường hoá
 	// (PlanDetail lỗi) hoặc thiếu đúng loại đá sẽ ghim mốc ở mức thấp mãi và
@@ -107,6 +147,24 @@ func planNextEnhancementAction(items []gsitem.Item) (enhancementAction, bool) {
 		}
 	}
 	return enhancementAction{}, false
+}
+
+func minimumCombatEquipmentEnhanceReady(items []gsitem.Item) bool {
+	ready := make(map[uint8]bool, len(primaryEquipmentSlots))
+	for _, item := range items {
+		if item.Room == gsitem.RoomEquip && isPrimaryEquipmentSlot(item.X) &&
+			gsitem.IsEquipGenre(item.Template.Genre) &&
+			item.HasSyncFields(gsitem.SyncEquipmentFields) &&
+			item.Enhance >= minimumCombatEnhanceTarget {
+			ready[item.X] = true
+		}
+	}
+	for _, slot := range primaryEquipmentSlots {
+		if !ready[slot] {
+			return false
+		}
+	}
+	return true
 }
 
 func planEnhancementWithinBand(items, ordered []gsitem.Item, band uint8) (enhancementAction, bool) {
@@ -156,10 +214,11 @@ func planEnhancementWithinBand(items, ordered []gsitem.Item, band uint8) (enhanc
 	return enhancementAction{}, false
 }
 
-func orderedEnhanceEquipment(items []gsitem.Item) []gsitem.Item {
+func orderedEnhanceEquipment(items []gsitem.Item, combatOnly bool) []gsitem.Item {
 	result := make([]gsitem.Item, 0, len(items))
 	for _, item := range items {
-		if isEnhanceExchangeCandidate(item) && item.ID != 0 {
+		if isEnhanceExchangeCandidate(item) && item.ID != 0 &&
+			(!combatOnly || isPrimaryEquipmentSlot(item.X)) {
 			result = append(result, item)
 		}
 	}
@@ -427,6 +486,7 @@ func (c *ForgeController) reconcileEnhanceInventory(now time.Time) bool {
 		c.enhanceSuppressed = nil
 		c.enhanceSuppressedUntil = time.Time{}
 		c.enhanceRetryAt = now
+		c.recordEnhancementMutation(now, "enhance")
 		c.reset()
 		c.arbiter.Release(forgeOwner)
 		return true

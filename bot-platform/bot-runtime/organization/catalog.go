@@ -51,6 +51,7 @@ type RoleInfo struct {
 	TeamPosition byte
 	KinName      string
 	TongName     string
+	HomeMapID    int32
 }
 
 // Catalog là toàn bộ cấu hình tổ chức đã kiểm chứng, dựng một lần lúc khởi động.
@@ -107,6 +108,7 @@ func BuildCatalog(records []accounts.Account, config Config) (*Catalog, error) {
 			TeamPosition: record.TeamPosition,
 			KinName:      kinName,
 			TongName:     strings.TrimSpace(record.TongName),
+			HomeMapID:    record.HomeMapID,
 		}
 		if record.TeamNumber != 0 {
 			teamMembers[record.TeamNumber] = append(teamMembers[record.TeamNumber], member{
