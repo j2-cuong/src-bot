@@ -1129,27 +1129,23 @@ func (d *selfDefenseController) readyEvaluation(reason string) TaskEvaluation {
 }
 
 func (d *selfDefenseController) waitOrReadyEvaluation(context TaskContext, operation string) TaskEvaluation {
+	if context.State.PendingOperation != "" {
+		return d.waitEvaluation(context, context.State.PendingOperation, d.stage.String(),
+			context.Now.Add(selfDefensePollInterval))
+	}
 	if d.pkAckWaitActive(context.Now) {
 		return d.waitEvaluation(context, "defense:"+operation, d.stage.String(),
 			context.Now.Add(selfDefensePollInterval))
 	}
 	if d.stage == selfDefenseTravel || d.stage == selfDefenseFormation ||
 		d.stage == selfDefenseReturnHome {
-		return TaskEvaluation{Status: TaskStatusWaitingSnapshot,
-			TriggerReason: "defense_stage_wait", BlockReason: d.stage.String(),
-			NextEligibleAt: context.Now.Add(selfDefensePollInterval), PeriodKey: d.periodKey(),
-			RequiredLeases: context.State.RequiredLeases}
+		return d.readyEvaluation("defense_" + operation)
 	}
 	return d.readyEvaluation("defense_" + operation)
 }
 
 func (d *selfDefenseController) waitEvaluation(context TaskContext, operation, result string,
 	next time.Time) TaskEvaluation {
-	if !d.pkAckWaitActive(context.Now) {
-		return TaskEvaluation{Status: TaskStatusWaitingSnapshot, TriggerReason: "defense_stage_wait",
-			BlockReason: d.stage.String(), NextEligibleAt: next, PeriodKey: d.periodKey(),
-			Result: result, RequiredLeases: context.State.RequiredLeases}
-	}
 	return TaskEvaluation{Status: TaskStatusWaitingReceipt, TriggerReason: "defense_stage_wait",
 		BlockReason: d.stage.String(), NextEligibleAt: next, PeriodKey: d.periodKey(),
 		PendingOperation: operation, Result: result,
@@ -1158,12 +1154,10 @@ func (d *selfDefenseController) waitEvaluation(context TaskContext, operation, r
 
 func (d *selfDefenseController) waitStep(operation, result string, next time.Time,
 	retain bool) TaskStepResult {
-	_ = operation
-	status := TaskStatusWaitingSnapshot
-	step := TaskStepResult{Status: status,
+	step := TaskStepResult{Status: TaskStatusWaitingReceipt,
 		TriggerReason: "defense_stage_wait", BlockReason: d.stage.String(),
 		NextEligibleAt: next, PeriodKey: d.periodKey(),
-		Result: result}
+		PendingOperation: operation, Result: result}
 	if retain {
 		step.RetainLeases = []LeaseKind{LeaseAction, LeaseMovement}
 	}

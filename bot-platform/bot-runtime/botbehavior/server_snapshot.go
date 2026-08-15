@@ -1049,7 +1049,24 @@ func equipmentUpgradeSnapshots(bot *Bot, items []gsitem.Item) []EquipmentUpgrade
 	}
 	who := characterFor(bot.character.State())
 	worn := make(map[uint8]candidate)
+	ambiguousWorn := make(map[uint8]bool)
 	best := make(map[uint8]candidate)
+	bestDirect := make(map[uint8]candidate)
+	for _, item := range items {
+		slot, valid := exactWornEquipmentSlot(item)
+		if !valid {
+			continue
+		}
+		if ambiguousWorn[slot] {
+			continue
+		}
+		if _, duplicate := worn[slot]; duplicate {
+			delete(worn, slot)
+			ambiguousWorn[slot] = true
+			continue
+		}
+		worn[slot] = scoreCandidate(item, who)
+	}
 	for _, item := range items {
 		if !gsitem.IsEquipGenre(item.Template.Genre) {
 			continue
@@ -1058,44 +1075,70 @@ func equipmentUpgradeSnapshots(bot *Bot, items []gsitem.Item) []EquipmentUpgrade
 		if !ok {
 			continue
 		}
-		entry := scoreCandidate(item, who)
 		if item.Room == gsitem.RoomEquip {
-			worn[item.X] = entry
 			continue
 		}
-		if !gsitem.IsBagRoom(item.Room) || !entry.known || !entry.usable() ||
-			!exactWeaponAllowed(item, who) {
+		entry, candidateSlot, _, eligible := classifyBagEquipmentCandidate(item, who, catalog)
+		if !eligible {
 			continue
 		}
-		if allowed, _ := craftedEquipmentAllowed(item, catalog); !allowed {
+		slot = candidateSlot
+		if ambiguousWorn[slot] {
+			continue
+		}
+		current, occupied := worn[slot]
+		if occupied && (!current.item.HasSyncFields(gsitem.SyncEquipmentFields) ||
+			!entry.known || !entry.better(current)) {
+			continue
+		}
+		oldItem := gsitem.Item{}
+		if occupied {
+			oldItem = current.item
+		}
+		limit, required, supported := replacementEnhanceCapacity(oldItem, entry.item, slot)
+		if !supported {
+			if bot.forge != nil {
+				bot.forge.rejectReplacementCapacity(oldItem, entry.item, slot, limit, required)
+			}
 			continue
 		}
 		if previous, exists := best[slot]; !exists || entry.better(previous) {
 			best[slot] = entry
 		}
+		if !occupied || entry.item.Enhance >= current.item.Enhance {
+			if previous, exists := bestDirect[slot]; !exists || entry.better(previous) {
+				bestDirect[slot] = entry
+			}
+		}
 	}
-	result := make([]EquipmentUpgradeSnapshot, 0, len(best))
+	result := make([]EquipmentUpgradeSnapshot, 0, len(best)+len(bestDirect))
 	for _, slot := range slotOrder {
-		entry, exists := best[slot]
-		if !exists {
-			continue
-		}
 		current, occupied := worn[slot]
-		if occupied && (!current.known || !entry.better(current)) {
-			continue
+		appendUpgrade := func(entry candidate) {
+			requirement, _ := gsequip.Lookup(entry.item.Template.Genre, entry.item.Template.Detail,
+				entry.item.Template.Particular, entry.item.Template.Level)
+			upgrade := EquipmentUpgradeSnapshot{
+				Slot: slot, CandidateItemID: entry.item.ID,
+				CandidateRequiredLevel: requirement.Level,
+			}
+			if occupied {
+				upgrade.CurrentItemID = current.item.ID
+				upgrade.TransferRequired = entry.item.Enhance < current.item.Enhance
+				_, _, capacitySupported := replacementEnhanceCapacity(current.item, entry.item, slot)
+				upgrade.TransferAvailable = upgrade.TransferRequired && bot.operations != nil &&
+					current.item.Enhance > 0 && current.item.Enhance <= maxTransferEnhance &&
+					capacitySupported
+			}
+			result = append(result, upgrade)
 		}
-		requirement, _ := gsequip.Lookup(entry.item.Template.Genre, entry.item.Template.Detail,
-			entry.item.Template.Particular, entry.item.Template.Level)
-		upgrade := EquipmentUpgradeSnapshot{
-			Slot: slot, CandidateItemID: entry.item.ID,
-			CandidateRequiredLevel: requirement.Level,
+		entry, exists := best[slot]
+		if exists {
+			appendUpgrade(entry)
 		}
-		if occupied {
-			upgrade.CurrentItemID = current.item.ID
-			upgrade.TransferRequired = entry.item.Enhance < current.item.Enhance
-			upgrade.TransferAvailable = upgrade.TransferRequired && bot.operations != nil
+		if direct, directExists := bestDirect[slot]; directExists &&
+			(!exists || direct.item.ID != entry.item.ID) {
+			appendUpgrade(direct)
 		}
-		result = append(result, upgrade)
 	}
 	return result
 }

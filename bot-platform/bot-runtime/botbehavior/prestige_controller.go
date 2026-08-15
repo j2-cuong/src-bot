@@ -512,6 +512,11 @@ func (controller *PrestigeController) Step(context TaskStepContext) TaskStepResu
 	if controller == nil {
 		return prestigeStep(TaskStatusFailedSafe, "prestige_controller_unavailable", "", time.Time{}, "", nil)
 	}
+	if controller.phase != prestigePhaseRelease &&
+		(!controller.config.DirectEnabled || !controller.config.SharedPeriodLedgerReady) {
+		return prestigeStep(TaskStatusFailedSafe, "prestige_mutation_gate_closed", "",
+			time.Time{}, controller.period, nil)
+	}
 	switch controller.phase {
 	case prestigePhaseSubmitConvert:
 		return controller.stepConvert(context)
@@ -1071,6 +1076,9 @@ func (controller *PrestigeController) Restore(checkpoint PrestigeCheckpoint, gen
 	if phase == prestigePhaseIdle {
 		controller.doneFor = checkpoint.DoneFor
 		return nil
+	}
+	if !controller.config.DirectEnabled || !controller.config.SharedPeriodLedgerReady {
+		return fmt.Errorf("prestige active checkpoint is disabled by mutation policy")
 	}
 	entry, found := prestigeCatalogEntryByLevel(checkpoint.Level)
 	if !found || entry.Priority != checkpoint.Priority || checkpoint.Period == "" {

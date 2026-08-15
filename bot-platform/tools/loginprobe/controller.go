@@ -538,6 +538,11 @@ func (controller *botController) SetRally(ctx context.Context, target string, en
 		fmt.Printf("BOT_RALLY_STOP target=%s generation=%d\n", target, generation)
 		return nil
 	}
+	if !runtimeBehavior.CombatShadow || !runtimeBehavior.CombatCast {
+		fmt.Printf("BOT_RALLY_REJECT target=%s reason=behavior_profile_disabled profile=%s\n",
+			target, botbehavior.BehaviorProfileCharacterStateOnly)
+		return adminapi.ErrConflict
+	}
 	generation := rally.Enable(botbehavior.RallyMapHanThuy, now)
 	fmt.Printf("BOT_RALLY_START target=%s map_id=%d generation=%d\n",
 		target, botbehavior.RallyMapHanThuy, generation)
@@ -1564,6 +1569,19 @@ func (processor luaCommandProcessor) Process(ctx context.Context, command contro
 		if errors.Is(err, adminapi.ErrNotFound) && processor.controller.partition.config.Count > 1 {
 			return nil
 		}
+	case controlqueue.ActionBuyMantle:
+		start, startErr := botbehavior.ProcessMantleFleet().Start(botbehavior.MantleFleetCommand{
+			RequestID: command.RequestID, RunID: command.RunID, LadderEpoch: command.LadderEpoch,
+			SourceGS: command.ServerID, IssuedAt: time.Unix(command.IssuedAtUnix, 0),
+		}, time.Now())
+		if startErr != nil {
+			err = fmt.Errorf("%w: %v", adminapi.ErrConflict, startErr)
+			break
+		}
+		fmt.Printf("BOT_MANTLE_FLEET_ACCEPT request=%s run=%s epoch=%d source_gs=%d online=%d started=%t joined=%t shard=%d/%d\n",
+			command.RequestID, command.RunID, command.LadderEpoch, command.ServerID,
+			start.Online, start.Started, start.Joined,
+			processor.controller.partition.config.Index, processor.controller.partition.config.Count)
 	default:
 		err = adminapi.ErrConflict
 	}

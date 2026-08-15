@@ -88,7 +88,7 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 	if reason := b.phase6ContextBlockReason(context.Now); reason != "" {
 		return taskParked(reason)
 	}
-	if b.onboarder != nil && b.onboarder.Active() {
+	if b.onboarder != nil && b.onboarder.BlocksProgression() {
 		return taskParked("onboarding_active")
 	}
 	b.preparePhase6CastCadence(snapshot.Character.CombatGeneration, context.Now)
@@ -140,7 +140,7 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "combat_context_blocked",
 			BlockReason: reason}
 	}
-	if b.onboarder != nil && b.onboarder.Active() {
+	if b.onboarder != nil && b.onboarder.BlocksProgression() {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",
 			BlockReason: "onboarding_owns_combat_admission"}
 	}

@@ -18,10 +18,13 @@ package grantqueue
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,13 +33,38 @@ import (
 // Tên các file trong thư mục bot-control. Đặt tên khác hẳn hàng đợi lệnh
 // (commands_gs_*.tsv) vì hai kênh chạy ngược chiều nhau.
 const (
-	requestFileName = "grants.tsv"     // Go ghi, Lua đọc
-	rosterFileName  = "bot_roster.tsv" // Go ghi, Lua đọc để biết đâu là bot
-	doneFileName    = "grants_done.tsv"
+	requestFileName              = "grants.tsv"     // Go ghi, Lua đọc
+	rosterFileName               = "bot_roster.tsv" // Go ghi, Lua đọc để biết đâu là bot
+	doneFileName                 = "grants_done.tsv"
+	mantleReceiptRefreshInterval = 250 * time.Millisecond
+	mantleReceiptTailProbeBytes  = int64(4096)
 
 	// MaxCountPerRequest chặn số lượng mỗi lần xin. Phía Lua chặn lần nữa;
 	// đây chỉ là lớp đầu tiên.
 	MaxCountPerRequest = 5
+
+	MantleGenre         = 1
+	MantleDetail        = 17
+	MantleEquipSlot     = 15
+	MantleTimeoutPolicy = 43200
+)
+
+const (
+	MantleStatusOK                   = "OK"
+	MantleStatusOKEquipped           = "OK_EQUIPPED"
+	MantleStatusAlreadyEquipped      = "ALREADY_EQUIPPED"
+	MantleStatusAlreadyOwned         = "ALREADY_OWNED"
+	MantleStatusAlreadyOwnedEquipped = "ALREADY_OWNED_EQUIPPED"
+	MantleStatusGrantedWaitingSync   = "GRANTED_WAITING_SYNC"
+	MantleStatusNoHonorLevel         = "NO_HONOR_LEVEL"
+	MantleStatusNoSeries             = "NO_SERIES"
+	MantleStatusInvalidSex           = "INVALID_SEX"
+	MantleStatusCatalogMissing       = "CATALOG_MAPPING_MISSING"
+	MantleStatusNotAtMoneyBank       = "NOT_AT_MONEY_BANK"
+	MantleStatusBagFull              = "BAG_FULL"
+	MantleStatusStaleEpoch           = "STALE_EPOCH"
+	MantleStatusSessionChanged       = "SESSION_CHANGED"
+	MantleStatusRequestIDCollision   = "REQUEST_ID_COLLISION"
 )
 
 // Hai mốc bạc DUY NHẤT được phép xin, khớp hằng số của server:
@@ -65,6 +93,49 @@ type Template struct {
 	Level      int
 }
 
+// MantleRequest carries only identity and epoch fencing. The GameServer must
+// derive series, sex, wealth rank, and the concrete item tuple authoritatively.
+type MantleRequest struct {
+	RoleID            uint32
+	RoleName          string
+	SessionGeneration uint64
+	// ExpectedGS is zero when any GameServer may accept the online role. It must
+	// never be populated from the source GS that emitted the Admin command.
+	ExpectedGS  int
+	RunID       string
+	LadderEpoch uint64
+}
+
+// SessionPresence is the authoritative online fence published for MANTLE.
+// GSID may be zero when the client runtime cannot map its network endpoint to a
+// server id; the local Lua consumer then uses GetServerId while still fencing
+// RoleID and SessionGeneration.
+type SessionPresence struct {
+	RoleName          string
+	RoleID            uint32
+	SessionGeneration uint64
+	GSID              int
+}
+
+// MantleReceipt is the authoritative v3 result written by GameServer. ItemDWID
+// is the immutable item identity used for the later inventory/equip fence.
+type MantleReceipt struct {
+	RequestID         string
+	RoleID            uint32
+	SessionGeneration uint64
+	GSID              int
+	RunID             string
+	LadderEpoch       uint64
+	Status            string
+	Template          Template
+	Bound             bool
+	TimeoutPolicy     int64
+	ItemDWID          uint32
+	PayloadSHA256     string
+	AppliedAtUnix     int64
+	Message           string
+}
+
 // String trả về dạng chuỗi gọn để ghi log.
 func (t Template) String() string {
 	return fmt.Sprintf("%d/%d/%d/%d", t.Genre, t.Detail, t.Particular, t.Level)
@@ -78,8 +149,18 @@ type Queue struct {
 
 	mu            sync.Mutex
 	sequence      int64
-	online        map[string]time.Time
+	online        map[string]sessionPresence
 	lastHeartbeat time.Time
+
+	mantleReceiptCheckedAt time.Time
+	mantleReceiptSize      int64
+	mantleReceiptModTime   time.Time
+	mantleReceiptLoaded    bool
+	mantleReceiptLineCount int
+	mantleReceiptTailStart int64
+	mantleReceiptTailHash  [sha256.Size]byte
+	mantleReceipts         map[string]MantleReceipt
+	mantleReceiptErrors    map[string]error
 }
 
 // Open mở kênh trên thư mục bot-control đã có sẵn.
@@ -96,9 +177,11 @@ func Open(directory string) (*Queue, error) {
 		return nil, fmt.Errorf("sinh boot id: %w", err)
 	}
 	return &Queue{
-		directory: directory,
-		bootID:    hex.EncodeToString(boot[:]),
-		online:    make(map[string]time.Time),
+		directory:           directory,
+		bootID:              hex.EncodeToString(boot[:]),
+		online:              make(map[string]sessionPresence),
+		mantleReceipts:      make(map[string]MantleReceipt),
+		mantleReceiptErrors: make(map[string]error),
 	}, nil
 }
 
@@ -162,6 +245,92 @@ func (q *Queue) requestItemWithID(requestID, role string, template Template, cou
 		return "", err
 	}
 	return requestID, nil
+}
+
+// RequestMantle emits the v3 semantic request used by the Admin mantle run.
+func (q *Queue) RequestMantle(request MantleRequest, now time.Time) (string, string, error) {
+	return q.requestMantleWithID("", request, now)
+}
+
+// RequestMantleWithID keeps one identity across ambiguous shard-bridge retries.
+func (q *Queue) RequestMantleWithID(requestID string, request MantleRequest, now time.Time) (string, string, error) {
+	return q.requestMantleWithID(requestID, request, now)
+}
+
+func (q *Queue) requestMantleWithID(requestID string, request MantleRequest, now time.Time) (string, string, error) {
+	request.RoleName = strings.TrimSpace(request.RoleName)
+	request.RunID = strings.TrimSpace(request.RunID)
+	if err := validateRole(request.RoleName); err != nil {
+		return "", "", err
+	}
+	if request.RoleID == 0 {
+		return "", "", fmt.Errorf("role id must be positive")
+	}
+	if request.SessionGeneration == 0 {
+		return "", "", fmt.Errorf("session generation must be positive")
+	}
+	if request.ExpectedGS < 0 {
+		return "", "", fmt.Errorf("expected GS must be zero or positive")
+	}
+	if !validRequestID(request.RunID) {
+		return "", "", fmt.Errorf("run id is invalid")
+	}
+	if request.LadderEpoch == 0 {
+		return "", "", fmt.Errorf("ladder epoch must be positive")
+	}
+	if now.IsZero() {
+		return "", "", fmt.Errorf("issued-at time is required")
+	}
+	if requestID != "" && !validRequestID(requestID) {
+		return "", "", fmt.Errorf("request id is invalid")
+	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if requestID == "" {
+		requestID = q.nextRequestIDLocked(request.RoleName, now)
+	}
+	// Publish the exact session fence before making the semantic request
+	// visible to Lua. A newly connected proxy shard may not have reached its
+	// periodic presence flush yet; appending first would produce a false
+	// SESSION_CHANGED terminal for an otherwise valid bot session.
+	if q.online == nil {
+		q.online = make(map[string]sessionPresence)
+	}
+	presenceGS := request.ExpectedGS
+	if previous, exists := q.online[request.RoleName]; exists && presenceGS == 0 &&
+		previous.roleID == request.RoleID && previous.sessionGeneration == request.SessionGeneration {
+		// ExpectedGS=0 is a wildcard request, not evidence that a previously
+		// known session lost its actual GameServer identity.
+		presenceGS = previous.gsID
+	}
+	q.online[request.RoleName] = sessionPresence{
+		roleName: request.RoleName, seen: now, roleID: request.RoleID,
+		sessionGeneration: request.SessionGeneration, gsID: presenceGS,
+	}
+	q.lastHeartbeat = now
+	if err := q.flushHeartbeatLocked(now); err != nil {
+		return "", "", fmt.Errorf("publish mantle session fence: %w", err)
+	}
+	canonical := mantleCanonicalPayload(requestID, request, now)
+	payloadSHA256 := MantlePayloadSHA256(requestID, request, now)
+	if err := q.appendLocked(canonical + "\t" + payloadSHA256 + "\n"); err != nil {
+		return "", "", err
+	}
+	return requestID, payloadSHA256, nil
+}
+
+// MantlePayloadSHA256 computes the request fingerprint shared by a direct
+// queue writer and the shard bridge proxy.
+func MantlePayloadSHA256(requestID string, request MantleRequest, now time.Time) string {
+	payloadHash := sha256.Sum256([]byte(mantleCanonicalPayload(requestID, request, now)))
+	return hex.EncodeToString(payloadHash[:])
+}
+
+func mantleCanonicalPayload(requestID string, request MantleRequest, now time.Time) string {
+	return fmt.Sprintf("v3\t%s\t%d\t%s\t%d\t%d\tMANTLE\t%s\t%d\t%d",
+		requestID, request.RoleID, strings.TrimSpace(request.RoleName), request.SessionGeneration,
+		request.ExpectedGS, strings.TrimSpace(request.RunID), request.LadderEpoch, now.Unix())
 }
 
 // RequestCash xin nâng số bạc thường của nhân vật lên một MỐC TUYỆT ĐỐI.
@@ -276,6 +445,302 @@ func (q *Queue) Completed(requestID string) bool {
 	return false
 }
 
+// MantleReceipt returns the immutable v3 receipt for requestID. Every line is
+// parsed; a repeated request with a different payload is rejected as a ledger
+// collision instead of waking the current task with stale data.
+func (q *Queue) MantleReceipt(requestID string) (MantleReceipt, bool, error) {
+	if !validRequestID(requestID) {
+		return MantleReceipt{}, false, fmt.Errorf("request id is invalid")
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if err := q.refreshMantleReceiptsLocked(time.Now()); err != nil {
+		return MantleReceipt{}, false, err
+	}
+	if receiptErr := q.mantleReceiptErrors[requestID]; receiptErr != nil {
+		return MantleReceipt{}, false, receiptErr
+	}
+	receipt, found := q.mantleReceipts[requestID]
+	return receipt, found, nil
+}
+
+func (q *Queue) refreshMantleReceiptsLocked(now time.Time) error {
+	if q.mantleReceipts == nil {
+		q.mantleReceipts = make(map[string]MantleReceipt)
+	}
+	if q.mantleReceiptErrors == nil {
+		q.mantleReceiptErrors = make(map[string]error)
+	}
+	if !q.mantleReceiptCheckedAt.IsZero() &&
+		now.Sub(q.mantleReceiptCheckedAt) < mantleReceiptRefreshInterval {
+		return nil
+	}
+	q.mantleReceiptCheckedAt = now
+	path := filepath.Join(q.directory, doneFileName)
+	info, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			q.mantleReceiptSize = 0
+			q.mantleReceiptModTime = time.Time{}
+			q.mantleReceiptLoaded = true
+			q.mantleReceiptLineCount = 0
+			q.mantleReceiptTailStart = 0
+			q.mantleReceiptTailHash = [sha256.Size]byte{}
+			clear(q.mantleReceipts)
+			clear(q.mantleReceiptErrors)
+			return nil
+		}
+		return err
+	}
+	if info.Size() == q.mantleReceiptSize && info.ModTime().Equal(q.mantleReceiptModTime) {
+		return nil
+	}
+	if q.mantleReceiptLoaded && info.Size() > q.mantleReceiptSize {
+		appended, stable, appendErr := q.readMantleReceiptAppend(path, info)
+		if appendErr != nil {
+			return appendErr
+		}
+		if stable {
+			applyMantleReceiptLedger(appended, q.mantleReceiptLineCount,
+				q.mantleReceipts, q.mantleReceiptErrors)
+			q.mantleReceiptLineCount += strings.Count(string(appended), "\n")
+			return nil
+		}
+	}
+	return q.rebuildMantleReceiptCache(path)
+}
+
+func parseMantleReceiptLedger(raw []byte) (map[string]MantleReceipt, map[string]error) {
+	receipts := make(map[string]MantleReceipt)
+	receiptErrors := make(map[string]error)
+	applyMantleReceiptLedger(raw, 0, receipts, receiptErrors)
+	return receipts, receiptErrors
+}
+
+func applyMantleReceiptLedger(raw []byte, lineBase int, receipts map[string]MantleReceipt,
+	receiptErrors map[string]error) {
+
+	for lineNumber, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) < 2 || fields[0] != "v3" || !validRequestID(fields[1]) {
+			continue
+		}
+		requestID := fields[1]
+		receipt, err := parseMantleReceipt(fields)
+		if err != nil {
+			delete(receipts, requestID)
+			receiptErrors[requestID] = fmt.Errorf("parse mantle receipt line %d: %w", lineBase+lineNumber+1, err)
+			continue
+		}
+		if receiptErrors[requestID] != nil {
+			continue
+		}
+		if matched, found := receipts[requestID]; found && matched != receipt {
+			delete(receipts, requestID)
+			receiptErrors[requestID] = fmt.Errorf("conflicting mantle receipts for request %s", requestID)
+			continue
+		}
+		receipts[requestID] = receipt
+	}
+}
+
+func (q *Queue) rebuildMantleReceiptCache(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	// Lua appends one complete TSV line. If this read overlaps that append,
+	// retain the previous stable cache and retry instead of classifying a
+	// partial terminal receipt as malformed.
+	if len(raw) != 0 && raw[len(raw)-1] != '\n' {
+		q.mantleReceiptCheckedAt = time.Time{}
+		return nil
+	}
+	infoAfter, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) != infoAfter.Size() {
+		q.mantleReceiptCheckedAt = time.Time{}
+		return nil
+	}
+	q.mantleReceipts, q.mantleReceiptErrors = parseMantleReceiptLedger(raw)
+	q.mantleReceiptSize = infoAfter.Size()
+	q.mantleReceiptModTime = infoAfter.ModTime()
+	q.mantleReceiptLoaded = true
+	q.mantleReceiptLineCount = strings.Count(string(raw), "\n")
+	q.setMantleReceiptTail(raw)
+	return nil
+}
+
+func (q *Queue) readMantleReceiptAppend(path string, before os.FileInfo) ([]byte, bool, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer file.Close()
+	if q.mantleReceiptSize > 0 {
+		probeLength := q.mantleReceiptSize - q.mantleReceiptTailStart
+		probe, readErr := io.ReadAll(io.NewSectionReader(file, q.mantleReceiptTailStart, probeLength))
+		if readErr != nil {
+			return nil, false, readErr
+		}
+		if int64(len(probe)) != probeLength || sha256.Sum256(probe) != q.mantleReceiptTailHash {
+			return nil, false, nil
+		}
+	}
+	deltaLength := before.Size() - q.mantleReceiptSize
+	delta, err := io.ReadAll(io.NewSectionReader(file, q.mantleReceiptSize, deltaLength))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(delta)) != deltaLength || len(delta) == 0 || delta[len(delta)-1] != '\n' {
+		q.mantleReceiptCheckedAt = time.Time{}
+		return nil, true, nil
+	}
+	after, err := file.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()) {
+		q.mantleReceiptCheckedAt = time.Time{}
+		return nil, true, nil
+	}
+	q.mantleReceiptSize = after.Size()
+	q.mantleReceiptModTime = after.ModTime()
+	q.mantleReceiptLoaded = true
+	tailLength := q.mantleReceiptSize
+	if tailLength > mantleReceiptTailProbeBytes {
+		tailLength = mantleReceiptTailProbeBytes
+	}
+	tail, err := io.ReadAll(io.NewSectionReader(file, q.mantleReceiptSize-tailLength, tailLength))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(tail)) != tailLength {
+		return nil, false, io.ErrUnexpectedEOF
+	}
+	q.mantleReceiptTailStart = q.mantleReceiptSize - tailLength
+	q.mantleReceiptTailHash = sha256.Sum256(tail)
+	return delta, true, nil
+}
+
+func (q *Queue) setMantleReceiptTail(raw []byte) {
+	start := 0
+	if int64(len(raw)) > mantleReceiptTailProbeBytes {
+		start = len(raw) - int(mantleReceiptTailProbeBytes)
+	}
+	q.mantleReceiptTailStart = int64(start)
+	q.mantleReceiptTailHash = sha256.Sum256(raw[start:])
+}
+
+func parseMantleReceipt(fields []string) (MantleReceipt, error) {
+	if len(fields) != 18 {
+		return MantleReceipt{}, fmt.Errorf("expected 18 TSV fields, got %d", len(fields))
+	}
+	roleID, err := parseUint32Field("role id", fields[2])
+	if err != nil {
+		return MantleReceipt{}, err
+	}
+	generation, err := strconv.ParseUint(fields[3], 10, 64)
+	if err != nil || generation == 0 {
+		return MantleReceipt{}, fmt.Errorf("invalid session generation %q", fields[3])
+	}
+	gsID, err := strconv.Atoi(fields[4])
+	if err != nil || gsID < 1 {
+		return MantleReceipt{}, fmt.Errorf("invalid GS id %q", fields[4])
+	}
+	if !validRequestID(fields[5]) {
+		return MantleReceipt{}, fmt.Errorf("invalid run id")
+	}
+	epoch, err := strconv.ParseUint(fields[6], 10, 64)
+	if err != nil || epoch == 0 {
+		return MantleReceipt{}, fmt.Errorf("invalid ladder epoch %q", fields[6])
+	}
+	if fields[7] == "" || strings.ContainsAny(fields[7], "\r\n\t") {
+		return MantleReceipt{}, fmt.Errorf("invalid mantle status")
+	}
+	genre, err := parseIntField("genre", fields[8], 0, 255)
+	if err != nil {
+		return MantleReceipt{}, err
+	}
+	detail, err := parseIntField("detail", fields[9], 0, 65535)
+	if err != nil {
+		return MantleReceipt{}, err
+	}
+	particular, err := parseIntField("particular", fields[10], 0, 65535)
+	if err != nil {
+		return MantleReceipt{}, err
+	}
+	level, err := parseIntField("level", fields[11], 0, 255)
+	if err != nil {
+		return MantleReceipt{}, err
+	}
+	bind, err := strconv.Atoi(fields[12])
+	if err != nil || bind < 0 || bind > 1 {
+		return MantleReceipt{}, fmt.Errorf("invalid bind flag %q", fields[12])
+	}
+	timeoutPolicy, err := strconv.ParseInt(fields[13], 10, 64)
+	if err != nil || timeoutPolicy < 0 {
+		return MantleReceipt{}, fmt.Errorf("invalid timeout policy %q", fields[13])
+	}
+	itemID, err := parseUint32FieldAllowZero("item id", fields[14])
+	if err != nil {
+		return MantleReceipt{}, err
+	}
+	if len(fields[15]) != sha256.Size*2 {
+		return MantleReceipt{}, fmt.Errorf("invalid payload sha256")
+	}
+	if _, err := hex.DecodeString(fields[15]); err != nil {
+		return MantleReceipt{}, fmt.Errorf("invalid payload sha256: %w", err)
+	}
+	appliedAt, err := strconv.ParseInt(fields[16], 10, 64)
+	if err != nil || appliedAt < 1 {
+		return MantleReceipt{}, fmt.Errorf("invalid applied-at value %q", fields[16])
+	}
+	if strings.ContainsAny(fields[17], "\r\n\t") {
+		return MantleReceipt{}, fmt.Errorf("invalid receipt message")
+	}
+	return MantleReceipt{
+		RequestID: fields[1], RoleID: roleID, SessionGeneration: generation, GSID: gsID,
+		RunID: fields[5], LadderEpoch: epoch, Status: fields[7],
+		Template: Template{Genre: genre, Detail: detail, Particular: particular, Level: level},
+		Bound:    bind == 1, TimeoutPolicy: timeoutPolicy, ItemDWID: itemID,
+		PayloadSHA256: strings.ToLower(fields[15]), AppliedAtUnix: appliedAt, Message: fields[17],
+	}, nil
+}
+
+func parseIntField(name, value string, minimum, maximum int) (int, error) {
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed < minimum || parsed > maximum {
+		return 0, fmt.Errorf("invalid %s %q", name, value)
+	}
+	return parsed, nil
+}
+
+func parseUint32Field(name, value string) (uint32, error) {
+	parsed, err := parseUint32FieldAllowZero(name, value)
+	if err != nil || parsed == 0 {
+		if err != nil {
+			return 0, err
+		}
+		return 0, fmt.Errorf("invalid %s %q", name, value)
+	}
+	return parsed, nil
+}
+
+func parseUint32FieldAllowZero(name, value string) (uint32, error) {
+	parsed, err := strconv.ParseUint(value, 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s %q", name, value)
+	}
+	return uint32(parsed), nil
+}
+
 // Cleanup xoá sạch file yêu cầu. Chỉ gọi khi không còn yêu cầu nào đang chờ,
 // vì Go là người ghi duy nhất nên việc dọn cũng là của Go.
 func (q *Queue) Cleanup() error {
@@ -345,21 +810,53 @@ const heartbeatInterval = 5 * time.Second
 //
 // Phía Lua chỉ cấp đồ khi nhịp tim của nhân vật còn tươi.
 func (q *Queue) MarkOnline(role string, now time.Time) {
-	role = strings.TrimSpace(role)
+	q.markOnlineSession(SessionPresence{RoleName: role}, now)
+}
+
+// MarkOnlineSession publishes the immutable role/session fence required by a
+// semantic mantle request.
+func (q *Queue) MarkOnlineSession(role string, roleID uint32, generation uint64, gsID int, now time.Time) {
+	q.markOnlineSession(SessionPresence{
+		RoleName: role, RoleID: roleID, SessionGeneration: generation, GSID: gsID,
+	}, now)
+}
+
+type sessionPresence struct {
+	roleName          string
+	seen              time.Time
+	roleID            uint32
+	sessionGeneration uint64
+	gsID              int
+}
+
+func (q *Queue) markOnlineSession(presence SessionPresence, now time.Time) {
+	role := strings.TrimSpace(presence.RoleName)
 	if role == "" {
+		return
+	}
+	if presence.GSID < 0 {
 		return
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.online == nil {
-		q.online = make(map[string]time.Time)
+		q.online = make(map[string]sessionPresence)
 	}
-	q.online[role] = now
+	if previous, exists := q.online[role]; exists && presence.RoleID == 0 &&
+		presence.SessionGeneration == 0 && presence.GSID == 0 {
+		presence.RoleID = previous.roleID
+		presence.SessionGeneration = previous.sessionGeneration
+		presence.GSID = previous.gsID
+	}
+	q.online[role] = sessionPresence{
+		roleName: role, seen: now, roleID: presence.RoleID,
+		sessionGeneration: presence.SessionGeneration, gsID: presence.GSID,
+	}
 	if now.Sub(q.lastHeartbeat) < heartbeatInterval {
 		return
 	}
 	q.lastHeartbeat = now
-	q.flushHeartbeatLocked(now)
+	_ = q.flushHeartbeatLocked(now)
 }
 
 // MarkOffline xoá nhịp tim của một nhân vật ngay khi phiên game kết thúc, để
@@ -389,19 +886,20 @@ func (q *Queue) MarkOfflineBatch(roles []string, now time.Time) {
 		delete(q.online, role)
 	}
 	q.lastHeartbeat = now
-	q.flushHeartbeatLocked(now)
+	_ = q.flushHeartbeatLocked(now)
 }
 
 // flushHeartbeatLocked ghi file nhịp tim. Người gọi phải đang giữ khoá.
-func (q *Queue) flushHeartbeatLocked(now time.Time) {
+func (q *Queue) flushHeartbeatLocked(now time.Time) error {
 	var builder strings.Builder
-	builder.WriteString("RoleName\tUnixTime\n")
-	for role, seen := range q.online {
+	builder.WriteString("RoleName\tUnixTime\tRoleID\tSessionGeneration\tGSID\n")
+	for role, presence := range q.online {
 		// Bỏ qua bản ghi đã quá cũ: phiên đó chắc chắn đã chết.
-		if now.Sub(seen) > 2*heartbeatInterval {
+		if now.Sub(presence.seen) > 2*heartbeatInterval {
 			continue
 		}
-		fmt.Fprintf(&builder, "%s\t%d\n", role, seen.Unix())
+		fmt.Fprintf(&builder, "%s\t%d\t%d\t%d\t%d\n", role, presence.seen.Unix(),
+			presence.roleID, presence.sessionGeneration, presence.gsID)
 	}
-	_ = writeFileAtomic(filepath.Join(q.directory, heartbeatFileName), builder.String())
+	return writeFileAtomic(filepath.Join(q.directory, heartbeatFileName), builder.String())
 }

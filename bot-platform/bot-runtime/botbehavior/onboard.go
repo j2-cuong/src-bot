@@ -1,6 +1,7 @@
 package botbehavior
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -232,6 +233,26 @@ func (p pendingUIOperation) active() bool {
 	return p.kind != pendingUINone
 }
 
+// OnboardRecoveryDetail identifies an item switch whose final server state can
+// no longer be inferred safely from the current session.
+type OnboardRecoveryDetail struct {
+	Reason           string
+	Operation        string
+	ItemID           uint32
+	ReplacedItemID   uint32
+	PickRoom         uint8
+	PickX            uint8
+	PickY            uint8
+	DropRoom         uint8
+	DropX            uint8
+	DropY            uint8
+	SendRevision     uint64
+	ConflictRevision uint64
+	BlockedRevision  uint64
+	ReceiptSeen      bool
+	ReceiptSuccess   bool
+}
+
 // Onboarder lo phần khởi tạo nhân vật, chạy MỘT LẦN ở lần đăng nhập đầu tiên,
 // đúng thứ tự thao tác của người chơi:
 //
@@ -260,13 +281,14 @@ func (p pendingUIOperation) active() bool {
 // hai mốc quan trọng — đã nhập môn và đã chốt hệ — đều xác nhận bằng gói
 // s2c_playerfactiondata chứ không suy từ "đã bấm nút".
 type Onboarder struct {
-	config    Config
-	log       *botlog.Logger
-	send      Sender
-	character *gschar.Tracker
-	skills    *gsskill.Tracker
-	inventory *gsitem.Inventory
-	team      *TeamState
+	config       Config
+	log          *botlog.Logger
+	send         Sender
+	character    *gschar.Tracker
+	skills       *gsskill.Tracker
+	inventory    *gsitem.Inventory
+	team         *TeamState
+	craftCatalog *CraftCatalog
 
 	faction gsfaction.Faction
 	route   gsfaction.Route
@@ -300,22 +322,48 @@ type Onboarder struct {
 	equipQueue []gsitem.Item
 	equipIndex int
 	// equipSent là lúc gửi lệnh mặc gần nhất; chờ s2c_switchitem rồi mới gửi tiếp.
-	equipSent        time.Time
-	equipWait        bool
-	equipWaitingID   uint32
-	equipWaitingRoom uint8
-	equipWaitingX    uint8
-	equipWaitingY    uint8
-	equipWaitingSlot uint8
-	equipOK          int
-	equipFailed      int
+	equipSent             time.Time
+	equipWait             bool
+	equipWaitingID        uint32
+	equipWaitingRoom      uint8
+	equipWaitingX         uint8
+	equipWaitingY         uint8
+	equipWaitingSlot      uint8
+	equipWaitingDropID    uint32
+	equipWaitingRevision  uint64
+	equipReceiptSeen      bool
+	equipReceiptAt        time.Time
+	equipTerminalUntil    time.Time
+	equipReceiptConflict  bool
+	equipResult           gsitem.SwitchResult
+	equipConfirmed        bool
+	equipConfirmation     string
+	equipConflictRevision uint64
+	equipConflictLogged   bool
+	equipOK               int
+	equipFailed           int
 
 	// switchWait đánh dấu đang chờ kết quả một lệnh gắn túi mở rộng.
 	switchWait bool
 	switchSent time.Time
 	// switchItemID là id túi vừa gửi lệnh gắn. Nhớ id chứ không tra ngược theo
 	// toạ độ trong gói trả về: hai ô túi có thể đã đổi chỗ trong lúc chờ.
-	switchItemID uint32
+	switchItemID           uint32
+	switchWaitingRoom      uint8
+	switchWaitingX         uint8
+	switchWaitingY         uint8
+	switchWaitingSlot      uint8
+	switchWaitingDropID    uint32
+	switchWaitingRevision  uint64
+	switchReceiptSeen      bool
+	switchReceiptAt        time.Time
+	switchTerminalUntil    time.Time
+	switchReceiptConflict  bool
+	switchResult           gsitem.SwitchResult
+	switchConfirmed        bool
+	switchConfirmation     string
+	switchConflictRevision uint64
+	switchConflictLogged   bool
 	// extBagsOn đếm số túi đã gắn được, chỉ để ghi log.
 	extBagsOn int
 	// extBagFails nhớ id những túi server đã từ chối, để không thử lại mãi.
@@ -334,6 +382,11 @@ type Onboarder struct {
 	// xoá dây cương rồi mới AddItem, và cả hai việc đó về bằng gói riêng — đếm
 	// ngựa tăng lên là dấu hiệu duy nhất chắc chắn rằng đổi đã xong.
 	horsesBefore int
+
+	recoveryRequired bool
+	recoveryDetail   OnboardRecoveryDetail
+
+	profileUpgradeLogKey string
 }
 
 // maxRouteTries là số lần tối đa gửi lệnh chốt hệ phái.
@@ -391,10 +444,43 @@ func NewOnboarder(config Config, log *botlog.Logger, send Sender, character *gsc
 	return onboarder
 }
 
+func (o *Onboarder) SetCraftCatalog(catalog *CraftCatalog) {
+	if o != nil {
+		o.craftCatalog = catalog
+	}
+}
+
 // Active cho biết quá trình còn đang chạy. Khi true, bot không đi lang thang:
 // hộp thoại script khoá thao tác nhân vật, và đi lại giữa chừng chỉ làm rối.
 func (o *Onboarder) Active() bool {
 	return o != nil && o.state.active()
+}
+
+// BlocksProgression remains true until the authoritative equipment snapshot
+// confirms the complete minimum profile. profile_repair_pending deliberately
+// does not count as Active because repair controllers must run in that phase.
+func (o *Onboarder) BlocksProgression() bool {
+	if o == nil {
+		return false
+	}
+	return o.state != onboardIdle && o.state != onboardDone
+}
+
+func (o *Onboarder) ProfileRepairPending() bool {
+	return o != nil && o.state == onboardProfileRepairPending
+}
+
+// RecoveryRequired reports a fail-closed onboarding switch that needs a fresh
+// authoritative login snapshot before any item workflow may continue.
+func (o *Onboarder) RecoveryRequired() bool {
+	return o != nil && o.recoveryRequired
+}
+
+func (o *Onboarder) RecoveryDetail() (OnboardRecoveryDetail, bool) {
+	if o == nil || !o.recoveryRequired {
+		return OnboardRecoveryDetail{}, false
+	}
+	return o.recoveryDetail, true
 }
 
 // InFlight reports only requests that have already left the client and still
@@ -409,10 +495,14 @@ func (o *Onboarder) InFlight() bool {
 	}
 	switch o.state {
 	case onboardJoinRoot, onboardJoinPick, onboardJoinConfirm, onboardJoinAck,
-		onboardJoinVerify, onboardRouteVerify, onboardGearRoot, onboardGearSupport,
+		onboardJoinVerify, onboardGearRoot, onboardGearSupport,
 		onboardGearFaction, onboardGearRoute, onboardGearWait, onboardHorsePick,
 		onboardHorseConfirm, onboardHorseWait:
 		return !o.pendingUI.active()
+	case onboardRouteVerify:
+		// Recovery enters route_verify locally when faction/route data is already
+		// present. Only a sent skill-point request owns an outbound receipt.
+		return o.routeTries > 0
 	default:
 		return false
 	}
@@ -429,14 +519,19 @@ func (o *Onboarder) Phase() string {
 // Handle nhận các gói mà Onboarder quan tâm ngoài hộp thoại: kết quả đổi chỗ
 // vật phẩm khi đang mặc đồ. Trả về true nếu gói đã được xử lý ở đây.
 func (o *Onboarder) Handle(packet gsprotocol.Packet, now time.Time) bool {
-	if o == nil || !o.state.active() {
+	if o == nil {
 		return false
 	}
 	switch packet.Protocol {
 	case gsitem.ProtocolSwitchResult:
-		o.onSwitchResult(packet.Payload, now)
-		return true
+		if !o.switchWait && !o.equipWait {
+			return false
+		}
+		return o.onSwitchResult(packet.Payload, now)
 	case gsitem.ProtocolSwitchEnd:
+		if !o.switchWait && !o.equipWait {
+			return false
+		}
 		// "Đã xử lý xong", không phải "đã thành công". Server luôn gửi gói này,
 		// còn s2c_switchitem thì KHÔNG: hai nhánh đầu của c2sSwitchItem
 		// (m_bForbidMoveAndThrowItem, IsDupedItem) thoát trước khi gọi
@@ -559,11 +654,11 @@ func (o *Onboarder) tickWaitReady(character gschar.State, now time.Time) {
 				"route", character.Route,
 				"missing_slots", equipmentSlotNames(missing))
 		} else {
-			o.log.Event("ONBOARD_SKIPPED",
-				"reason", "already_joined",
-				"faction", character.Faction,
-				"route", character.Route)
-			o.advance(now, onboardIdle)
+			o.fail(now, "existing_profile_mismatch",
+				"expected_faction", o.faction.ID,
+				"expected_route", o.route.ID,
+				"observed_faction", character.Faction,
+				"observed_route", character.Route)
 			return
 		}
 	}
@@ -596,16 +691,31 @@ func (o *Onboarder) tickWaitReady(character gschar.State, now time.Time) {
 // Không có túi nào để gắn cũng KHÔNG phải lỗi — nhân vật cũ có thể đã gắn sẵn.
 func (o *Onboarder) tickExtBags(character gschar.State, now time.Time) {
 	if o.switchWait {
-		if now.Sub(o.switchSent) < o.config.OnboardStepTimeout {
+		deadline := o.switchSent.Add(o.config.OnboardStepTimeout)
+		if o.switchReceiptSeen {
+			deadline = o.switchTerminalUntil
+		}
+		if now.Before(deadline) {
 			return
 		}
-		o.log.Error("ONBOARD_EXTBAG_TIMEOUT", "item_id", o.switchItemID, "attached", o.extBagsOn)
-		// Hết giờ cũng coi như trượt: thử lại cùng một túi mà server đang im
-		// chỉ tạo vòng lặp.
-		if o.switchItemID != 0 {
-			o.extBagFails[o.switchItemID] = true
+		reason := "switch_result_and_end_timeout"
+		if o.switchReceiptSeen {
+			reason = "switch_end_timeout"
+			if o.switchReceiptConflict {
+				reason = "conflicting_switch_results_end_timeout"
+			}
 		}
-		o.switchWait = false
+		o.log.Error("ONBOARD_EXTBAG_TERMINAL_TIMEOUT",
+			"item_id", o.switchItemID,
+			"slot", o.switchWaitingSlot,
+			"attached", o.extBagsOn,
+			"receipt_seen", o.switchReceiptSeen,
+			"receipt_at", o.switchReceiptAt,
+			"terminal_deadline", deadline,
+			"postcondition_confirmed", o.switchConfirmed,
+			"action", "request_authoritative_reconnect")
+		o.requireExtBagRecovery(now, reason)
+		return
 	}
 	if now.Sub(o.lastAction) < o.config.OnboardEquipDelay {
 		return
@@ -621,7 +731,30 @@ func (o *Onboarder) tickExtBags(character gschar.State, now time.Time) {
 		o.fail(now, "extbag_workflow_timeout", "attached", o.extBagsOn)
 		return
 	}
-	if err := o.send.Send(gsitem.BuildAttachExtBag(item.Room, item.X, item.Y, slot)); err != nil {
+	pick, drop, dropOccupied, sendRevision, prepared := o.inventory.SwitchEndpoints(
+		item.ID, gsitem.RoomExtBagBar, slot, 0)
+	if !prepared {
+		o.log.Error("ONBOARD_EXTBAG_PREPARE_CONFLICT",
+			"item_id", item.ID, "slot", slot, "inventory_revision", o.inventory.Revision())
+		o.lastAction = now
+		return
+	}
+	if dropOccupied {
+		// The bar changed after nextExtBag took its snapshot. Do not turn an attach
+		// into an accidental swap; the next tick will choose another empty slot.
+		o.barClaimed[slot] = true
+		o.log.Event("ONBOARD_EXTBAG_SLOT_ALREADY_OCCUPIED",
+			"slot", slot, "occupant_item_id", drop.ID, "inventory_revision", sendRevision)
+		o.lastAction = now
+		return
+	}
+	if !gsitem.IsExtBag(pick.Template.Genre) || !gsitem.IsBagRoom(pick.Room) {
+		o.log.Error("ONBOARD_EXTBAG_PREPARE_CONFLICT",
+			"item_id", item.ID, "slot", slot, "reason", "source_changed")
+		o.lastAction = now
+		return
+	}
+	if err := o.send.Send(gsitem.BuildAttachExtBag(pick.Room, pick.X, pick.Y, slot)); err != nil {
 		if SendThrottled(err) {
 			o.pauseThrottleClock(now)
 			return
@@ -630,10 +763,19 @@ func (o *Onboarder) tickExtBags(character gschar.State, now time.Time) {
 		return
 	}
 	o.log.Event("ONBOARD_EXTBAG_SENT",
-		"slot", slot, "room", item.Room, "x", item.X, "y", item.Y,
-		"detail", item.Template.Detail)
+		"item_id", pick.ID,
+		"slot", slot, "room", pick.Room, "x", pick.X, "y", pick.Y,
+		"replaces_item_id", uint32(0),
+		"send_revision", sendRevision,
+		"detail", pick.Template.Detail)
 	o.barClaimed[slot] = true
-	o.switchItemID = item.ID
+	o.switchItemID = pick.ID
+	o.switchWaitingRoom = pick.Room
+	o.switchWaitingX = pick.X
+	o.switchWaitingY = pick.Y
+	o.switchWaitingSlot = slot
+	o.switchWaitingDropID = 0
+	o.switchWaitingRevision = sendRevision
 	o.lastAction = now
 	o.switchSent = now
 	o.switchWait = true
@@ -992,9 +1134,18 @@ func (o *Onboarder) bestHorseAlreadyAvailable() bool {
 		if !ok || slot != gsitem.SlotHorse {
 			continue
 		}
-		entry := scoreCandidate(item, who)
-		if !entry.usable() {
-			continue
+		entry := candidate{}
+		if gsitem.IsBagRoom(item.Room) {
+			classified, candidateSlot, _, eligible := classifyBagEquipmentCandidate(item, who, o.craftCatalog)
+			if !eligible || candidateSlot != gsitem.SlotHorse {
+				continue
+			}
+			entry = classified
+		} else {
+			entry = scoreCandidate(item, who)
+			if !entry.usable() {
+				continue
+			}
 		}
 		if !found || entry.better(best) {
 			best = entry
@@ -1052,6 +1203,10 @@ func (o *Onboarder) startEquip(now time.Time) {
 	o.equipIndex = 0
 	o.clearEquipWait()
 	o.log.Event("ONBOARD_EQUIP_QUEUED", "items", len(o.equipQueue))
+	if o.state == onboardEquip {
+		o.resetStateClock(now)
+		return
+	}
 	o.advance(now, onboardEquip)
 }
 
@@ -1074,6 +1229,33 @@ func firstActionableOption(options []string) (int, bool) {
 
 // tickEquip gửi lần lượt lệnh mặc từng món, mỗi lần một gói và chờ kết quả.
 func (o *Onboarder) tickEquip(now time.Time) {
+	if o.equipWait {
+		deadline := o.equipSent.Add(o.config.OnboardStepTimeout)
+		if o.equipReceiptSeen {
+			deadline = o.equipTerminalUntil
+		}
+		if now.Before(deadline) {
+			return
+		}
+		reason := "switch_result_and_end_timeout"
+		if o.equipReceiptSeen {
+			reason = "switch_end_timeout"
+			if o.equipReceiptConflict {
+				reason = "conflicting_switch_results_end_timeout"
+			}
+		}
+		o.log.Error("ONBOARD_EQUIP_TERMINAL_TIMEOUT",
+			"index", o.equipIndex,
+			"item_id", o.equipWaitingID,
+			"slot", gsitem.SlotName(o.equipWaitingSlot),
+			"receipt_seen", o.equipReceiptSeen,
+			"receipt_at", o.equipReceiptAt,
+			"terminal_deadline", deadline,
+			"postcondition_confirmed", o.equipConfirmed,
+			"action", "request_authoritative_reconnect")
+		o.requireEquipRecovery(now, reason)
+		return
+	}
 	if o.stateExpired(now) {
 		remaining := len(o.equipQueue) - o.equipIndex
 		if remaining < 0 {
@@ -1082,7 +1264,6 @@ func (o *Onboarder) tickEquip(now time.Time) {
 		o.log.Error("ONBOARD_EQUIP_WORKFLOW_TIMEOUT",
 			"index", o.equipIndex, "remaining", remaining)
 		o.equipFailed += remaining
-		o.clearEquipWait()
 		if o.profileRecovery {
 			o.log.Event("ONBOARD_PROFILE_REPAIR_DELEGATED",
 				"reason", "equip_workflow_timeout",
@@ -1090,22 +1271,8 @@ func (o *Onboarder) tickEquip(now time.Time) {
 				"missing_slots", equipmentSlotNames(o.missingCombatEquipmentSlots()))
 		}
 		o.equipIndex = len(o.equipQueue)
-	}
-	if o.equipWait {
-		if now.Sub(o.equipSent) < o.config.OnboardStepTimeout {
-			return
-		}
-		o.log.Error("ONBOARD_EQUIP_TIMEOUT", "index", o.equipIndex)
-		o.equipFailed++
-		o.clearEquipWait()
-		if o.profileRecovery {
-			// Continuous auto-equip owns retries and backoff after recovery. Rebuilding
-			// the same queue here would resend the same silent request forever.
-			o.equipIndex++
-			o.lastAction = now
-			return
-		}
-		o.equipIndex++
+		o.finishOrDeferProfile(now, "onboarding_equip_workflow_timeout")
+		return
 	}
 	if o.equipIndex >= len(o.equipQueue) {
 		o.finishOrDeferProfile(now, "onboarding_equip_complete")
@@ -1134,7 +1301,33 @@ func (o *Onboarder) tickEquip(now time.Time) {
 		o.equipIndex++
 		return
 	}
-	packet := gsitem.BuildEquip(current.Room, current.X, current.Y, slot)
+	pick, drop, dropOccupied, sendRevision, prepared := o.inventory.EquipEndpoints(current.ID, slot)
+	if !prepared {
+		o.log.Error("ONBOARD_EQUIP_PREPARE_CONFLICT",
+			"item_id", current.ID,
+			"slot", gsitem.SlotName(slot),
+			"inventory_revision", o.inventory.Revision())
+		if o.profileRecovery {
+			o.startEquip(now)
+		} else {
+			o.equipIndex++
+		}
+		return
+	}
+	actualSlot, slotOK := gsitem.EquipSlot(pick.Template.Detail)
+	if !slotOK || actualSlot != slot {
+		o.log.Error("ONBOARD_EQUIP_PREPARE_CONFLICT",
+			"item_id", pick.ID,
+			"slot", gsitem.SlotName(slot),
+			"reason", "candidate_slot_changed")
+		o.equipIndex++
+		return
+	}
+	expectedDropID := uint32(0)
+	if dropOccupied {
+		expectedDropID = drop.ID
+	}
+	packet := gsitem.BuildEquip(pick.Room, pick.X, pick.Y, slot)
 	if err := o.send.Send(packet); err != nil {
 		if SendThrottled(err) {
 			o.pauseThrottleClock(now)
@@ -1142,7 +1335,7 @@ func (o *Onboarder) tickEquip(now time.Time) {
 		}
 		if o.profileRecovery {
 			o.log.Error("ONBOARD_RECOVERY_EQUIP_SEND_FAILED",
-				"item_id", current.ID, "slot", gsitem.SlotName(slot), "error", err.Error())
+				"item_id", pick.ID, "slot", gsitem.SlotName(slot), "error", err.Error())
 			o.equipFailed++
 			o.equipIndex++
 			o.lastAction = now
@@ -1152,119 +1345,532 @@ func (o *Onboarder) tickEquip(now time.Time) {
 		return
 	}
 	o.log.Event("ONBOARD_EQUIP_SENT",
-		"index", o.equipIndex, "slot", gsitem.SlotName(slot),
-		"genre", current.Template.Genre, "detail", current.Template.Detail,
-		"particular", current.Template.Particular, "level", current.Template.Level)
+		"index", o.equipIndex, "item_id", pick.ID,
+		"room", pick.Room, "x", pick.X, "y", pick.Y,
+		"slot", gsitem.SlotName(slot),
+		"replaces_item_id", expectedDropID,
+		"send_revision", sendRevision,
+		"genre", pick.Template.Genre, "detail", pick.Template.Detail,
+		"particular", pick.Template.Particular, "level", pick.Template.Level)
 	o.lastAction = now
 	o.equipSent = now
 	o.equipWait = true
-	o.equipWaitingID = current.ID
-	o.equipWaitingRoom = current.Room
-	o.equipWaitingX = current.X
-	o.equipWaitingY = current.Y
+	o.equipWaitingID = pick.ID
+	o.equipWaitingDropID = expectedDropID
+	o.equipWaitingRoom = pick.Room
+	o.equipWaitingX = pick.X
+	o.equipWaitingY = pick.Y
 	o.equipWaitingSlot = slot
+	o.equipWaitingRevision = sendRevision
 }
 
-// onSwitchResult đọc s2c_switchitem — kết quả THẬT của một lệnh mặc đồ.
-//
-// bSuccess = 0 gần như luôn là TestInvalid: thiếu cấp hoặc sai giới tính. Thử
-// lại chỉ tốn gói tin, nên bỏ qua món đó và đi tiếp.
-func (o *Onboarder) onSwitchResult(payload []byte, now time.Time) {
+// onSwitchResult retains packet 126 as the authoritative switch outcome, but
+// does not release the item lane until packet 141 closes the server operation.
+func (o *Onboarder) onSwitchResult(payload []byte, now time.Time) bool {
 	result, ok := gsitem.ParseSwitchResult(payload)
 	if !ok {
 		o.log.Error("ONBOARD_SWITCH_PARSE_FAIL", "bytes", len(payload))
-		return
+		switch {
+		case o.state == onboardExtBags && o.switchWait:
+			o.requireExtBagRecovery(now, "malformed_switch_result")
+		case o.state == onboardEquip && o.equipWait:
+			o.requireEquipRecovery(now, "malformed_switch_result")
+		}
+		return true
 	}
 	if o.state == onboardExtBags && o.switchWait {
+		if !o.matchesExtBagResult(result) {
+			o.logExtBagResultMismatch(result)
+			o.requireExtBagRecovery(now, "switch_result_endpoint_mismatch")
+			return true
+		}
 		o.onExtBagResult(result, now)
-		return
+		return true
 	}
 	if o.state != onboardEquip || !o.equipWait {
-		return
+		return false
 	}
-	if result.PickRoom != o.equipWaitingRoom || result.PickX != o.equipWaitingX ||
-		result.PickY != o.equipWaitingY || result.DropRoom != gsitem.RoomEquip ||
-		result.DropX != o.equipWaitingSlot || result.DropY != 0 {
-		o.log.Error("ONBOARD_EQUIP_RESULT_MISMATCH",
+	if !o.matchesEquipResult(result) {
+		o.logEquipResultMismatch(result)
+		o.requireEquipRecovery(now, "switch_result_endpoint_mismatch")
+		return true
+	}
+	if o.equipReceiptSeen {
+		if result.Success != o.equipResult.Success {
+			o.equipReceiptConflict = true
+			o.log.Error("ONBOARD_EQUIP_RECEIPT_CONFLICT",
+				"item_id", o.equipWaitingID,
+				"slot", gsitem.SlotName(o.equipWaitingSlot),
+				"first_success", o.equipResult.Success,
+				"duplicate_success", result.Success,
+				"action", "wait_switch_end_then_reconnect")
+		} else if result.Success && !o.equipConfirmed {
+			o.confirmEquipResult()
+		}
+		return true
+	}
+	o.equipReceiptSeen = true
+	o.equipReceiptAt = now
+	o.equipTerminalUntil = now.Add(o.config.OnboardStepTimeout)
+	o.equipResult = result
+	if !result.Success {
+		o.log.Event("ONBOARD_EQUIP_RECEIPT_REJECTED",
 			"item_id", o.equipWaitingID,
-			"pick_room", result.PickRoom, "pick_x", result.PickX, "pick_y", result.PickY,
-			"drop_room", result.DropRoom, "drop_x", result.DropX, "drop_y", result.DropY)
-		return
+			"slot", gsitem.SlotName(o.equipWaitingSlot),
+			"terminal_pending", true)
+		return true
 	}
-	if result.Success {
-		o.inventory.ApplyEquipResult(result, o.equipWaitingID)
-		o.equipOK++
-		o.log.Event("ONBOARD_EQUIP_OK", "slot", gsitem.SlotName(result.DropX))
-	} else {
-		o.equipFailed++
-		o.log.Error("ONBOARD_EQUIP_REJECTED",
-			"slot", gsitem.SlotName(result.DropX),
-			"hint", "thường là thiếu cấp hoặc sai giới tính (TestInvalid)")
-	}
-	o.clearEquipWait()
-	if o.profileRecovery && result.Success {
-		o.startEquip(now)
-	} else {
-		o.equipIndex++
-	}
-	o.lastAction = now
+	o.log.Event("ONBOARD_EQUIP_ACK",
+		"item_id", o.equipWaitingID,
+		"slot", gsitem.SlotName(o.equipWaitingSlot),
+		"replaces_item_id", o.equipWaitingDropID,
+		"terminal_pending", true,
+		"outbound", false)
+	o.confirmEquipResult()
+	return true
 }
 
-// onSwitchEnd xử lý s2c_switchitem_end khi bot vẫn đang chờ kết quả.
-//
-// Tới được đây nghĩa là server đã xử lý xong lệnh mà KHÔNG gửi s2c_switchitem —
-// chỉ xảy ra ở hai nhánh thoát sớm của c2sSwitchItem. Coi như trượt.
+// onSwitchEnd is the only place that finalizes a sent onboarding switch.
 func (o *Onboarder) onSwitchEnd(now time.Time) {
 	switch {
 	case o.state == onboardExtBags && o.switchWait:
-		o.log.Error("ONBOARD_EXTBAG_NO_RESULT", "item_id", o.switchItemID)
-		o.switchWait = false
-		o.lastAction = now
-		if o.switchItemID != 0 {
-			o.extBagFails[o.switchItemID] = true
-		}
+		o.finishExtBagSwitch(now)
 	case o.state == onboardEquip && o.equipWait:
-		o.log.Error("ONBOARD_EQUIP_NO_RESULT", "index", o.equipIndex)
-		o.equipFailed++
-		o.clearEquipWait()
-		// ProtocolSwitchEnd without a matching result is terminal for this
-		// onboarding attempt. Advance once; the continuous Equipper retries the
-		// same candidate later with its normal per-item backoff.
-		o.equipIndex++
-		o.lastAction = now
+		o.finishEquipSwitch(now)
 	}
 }
 
 func (o *Onboarder) clearEquipWait() {
 	o.equipWait = false
+	o.equipSent = time.Time{}
 	o.equipWaitingID = 0
+	o.equipWaitingDropID = 0
 	o.equipWaitingRoom = 0
 	o.equipWaitingX = 0
 	o.equipWaitingY = 0
 	o.equipWaitingSlot = 0
+	o.equipWaitingRevision = 0
+	o.equipReceiptSeen = false
+	o.equipReceiptAt = time.Time{}
+	o.equipTerminalUntil = time.Time{}
+	o.equipReceiptConflict = false
+	o.equipResult = gsitem.SwitchResult{}
+	o.equipConfirmed = false
+	o.equipConfirmation = ""
+	o.equipConflictRevision = 0
+	o.equipConflictLogged = false
 }
 
-// onExtBagResult đọc kết quả một lệnh gắn túi mở rộng.
-//
-// Thất bại không dừng cả quá trình: túi mở rộng chỉ để nới chỗ chứa, thiếu một
-// cái vẫn còn hai cái. Nhớ id đã trượt để vòng sau không thử lại chính nó.
-func (o *Onboarder) onExtBagResult(result gsitem.SwitchResult, now time.Time) {
-	o.switchWait = false
-	o.lastAction = now
-	if result.Success {
-		o.extBagsOn++
-		o.log.Event("ONBOARD_EXTBAG_OK", "slot", result.DropX, "attached", o.extBagsOn)
+func (o *Onboarder) matchesEquipResult(result gsitem.SwitchResult) bool {
+	return result.PickRoom == o.equipWaitingRoom && result.PickX == o.equipWaitingX &&
+		result.PickY == o.equipWaitingY && result.DropRoom == gsitem.RoomEquip &&
+		result.DropX == o.equipWaitingSlot && result.DropY == 0
+}
+
+func (o *Onboarder) logEquipResultMismatch(result gsitem.SwitchResult) {
+	o.log.Error("ONBOARD_EQUIP_RESULT_MISMATCH",
+		"item_id", o.equipWaitingID,
+		"expected_pick_room", o.equipWaitingRoom,
+		"expected_pick_x", o.equipWaitingX,
+		"expected_pick_y", o.equipWaitingY,
+		"expected_drop_room", gsitem.RoomEquip,
+		"expected_drop_x", o.equipWaitingSlot,
+		"expected_drop_y", uint8(0),
+		"pick_room", result.PickRoom,
+		"pick_x", result.PickX,
+		"pick_y", result.PickY,
+		"drop_room", result.DropRoom,
+		"drop_x", result.DropX,
+		"drop_y", result.DropY)
+}
+
+func (o *Onboarder) confirmEquipResult() bool {
+	if !o.equipWait || !o.equipReceiptSeen || !o.equipResult.Success {
+		return false
+	}
+	if o.equipConfirmed {
+		return true
+	}
+	reconciled := o.inventory.ReconcileEquipResult(
+		o.equipResult, o.equipWaitingID, o.equipWaitingDropID)
+	if reconciled == gsitem.SwitchConflict || !o.inventory.EquipTransactionConfirmed(
+		o.equipWaitingID, o.equipWaitingDropID,
+		o.equipWaitingRoom, o.equipWaitingX, o.equipWaitingY, o.equipWaitingSlot) {
+
+		o.equipConflictRevision = o.inventory.Revision()
+		if !o.equipConflictLogged {
+			o.equipConflictLogged = true
+			atPick, pickFound := o.inventory.FindAt(
+				o.equipWaitingRoom, o.equipWaitingX, o.equipWaitingY)
+			atDrop, dropFound := o.inventory.FindAt(
+				gsitem.RoomEquip, o.equipWaitingSlot, 0)
+			o.log.Error("ONBOARD_EQUIP_RECONCILE_CONFLICT",
+				"item_id", o.equipWaitingID,
+				"slot", gsitem.SlotName(o.equipWaitingSlot),
+				"replaces_item_id", o.equipWaitingDropID,
+				"pick_found", pickFound,
+				"pick_item_id", atPick.ID,
+				"drop_found", dropFound,
+				"drop_item_id", atDrop.ID,
+				"send_revision", o.equipWaitingRevision,
+				"conflict_revision", o.equipConflictRevision,
+				"terminal_pending", true)
+		}
+		return false
+	}
+	reason := "already_confirmed"
+	if reconciled == gsitem.SwitchApplied {
+		reason = "receipt_reconciled"
+	}
+	o.equipConfirmed = true
+	o.equipConfirmation = reason
+	o.log.Event("ONBOARD_EQUIP_POSTCONDITION_READY",
+		"item_id", o.equipWaitingID,
+		"slot", gsitem.SlotName(o.equipWaitingSlot),
+		"replaces_item_id", o.equipWaitingDropID,
+		"confirmation", reason,
+		"terminal_pending", true)
+	return true
+}
+
+func (o *Onboarder) finishEquipSwitch(now time.Time) {
+	itemID := o.equipWaitingID
+	slot := o.equipWaitingSlot
+	dropID := o.equipWaitingDropID
+	if !o.equipReceiptSeen {
+		o.log.Error("ONBOARD_EQUIP_NO_RESULT",
+			"index", o.equipIndex,
+			"item_id", itemID,
+			"slot", gsitem.SlotName(slot),
+			"reason", "terminal_without_result")
+		o.equipFailed++
+		o.clearEquipWait()
+		o.equipIndex++
+		o.lastAction = now
 		return
 	}
-	// Trả ô lại cho túi kế tiếp: lệnh trượt thì ô vẫn trống.
-	if result.DropX < gsitem.ExtBagBarSlots {
-		o.barClaimed[result.DropX] = false
+	o.log.Event("ONBOARD_EQUIP_SWITCH_END",
+		"item_id", itemID,
+		"slot", gsitem.SlotName(slot),
+		"receipt_success", o.equipResult.Success,
+		"postcondition_confirmed", o.equipConfirmed)
+	if o.equipReceiptConflict {
+		o.requireEquipRecovery(now, "conflicting_switch_results")
+		return
 	}
-	if o.switchItemID != 0 {
-		o.extBagFails[o.switchItemID] = true
+	if !o.equipResult.Success {
+		o.equipFailed++
+		o.log.Error("ONBOARD_EQUIP_REJECTED",
+			"item_id", itemID,
+			"slot", gsitem.SlotName(slot),
+			"hint", "thường là thiếu cấp hoặc sai giới tính (TestInvalid)")
+		o.clearEquipWait()
+		o.equipIndex++
+		o.lastAction = now
+		return
 	}
-	o.log.Error("ONBOARD_EXTBAG_REJECTED",
-		"item_id", o.switchItemID, "slot", result.DropX)
+	if !o.equipConfirmed {
+		o.confirmEquipResult()
+	}
+	if !o.equipConfirmed {
+		o.requireEquipRecovery(now, "postcondition_unresolved_after_switch_end")
+		return
+	}
+	confirmation := o.equipConfirmation
+	o.equipOK++
+	o.log.Event("ONBOARD_EQUIP_OK",
+		"item_id", itemID,
+		"slot", gsitem.SlotName(slot),
+		"replaces_item_id", dropID,
+		"confirmation", confirmation,
+		"terminal_received", true)
+	o.clearEquipWait()
+	o.lastAction = now
+	if o.profileRecovery {
+		o.startEquip(now)
+		return
+	}
+	o.equipIndex++
+}
+
+// onExtBagResult records packet 126 and reconciles the exact source/destination
+// identities captured before send. Completion still waits for packet 141.
+func (o *Onboarder) onExtBagResult(result gsitem.SwitchResult, now time.Time) {
+	if !o.matchesExtBagResult(result) {
+		o.logExtBagResultMismatch(result)
+		return
+	}
+	if o.switchReceiptSeen {
+		if result.Success != o.switchResult.Success {
+			o.switchReceiptConflict = true
+			o.log.Error("ONBOARD_EXTBAG_RECEIPT_CONFLICT",
+				"item_id", o.switchItemID,
+				"slot", o.switchWaitingSlot,
+				"first_success", o.switchResult.Success,
+				"duplicate_success", result.Success,
+				"action", "wait_switch_end_then_reconnect")
+		} else if result.Success && !o.switchConfirmed {
+			o.confirmExtBagResult()
+		}
+		return
+	}
+	o.switchReceiptSeen = true
+	o.switchReceiptAt = now
+	o.switchTerminalUntil = now.Add(o.config.OnboardStepTimeout)
+	o.switchResult = result
+	if !result.Success {
+		o.log.Event("ONBOARD_EXTBAG_RECEIPT_REJECTED",
+			"item_id", o.switchItemID,
+			"slot", o.switchWaitingSlot,
+			"terminal_pending", true)
+		return
+	}
+	o.log.Event("ONBOARD_EXTBAG_ACK",
+		"item_id", o.switchItemID,
+		"slot", o.switchWaitingSlot,
+		"replaces_item_id", o.switchWaitingDropID,
+		"terminal_pending", true,
+		"outbound", false)
+	o.confirmExtBagResult()
+}
+
+func (o *Onboarder) matchesExtBagResult(result gsitem.SwitchResult) bool {
+	return result.PickRoom == o.switchWaitingRoom && result.PickX == o.switchWaitingX &&
+		result.PickY == o.switchWaitingY && result.DropRoom == gsitem.RoomExtBagBar &&
+		result.DropX == o.switchWaitingSlot && result.DropY == 0
+}
+
+func (o *Onboarder) logExtBagResultMismatch(result gsitem.SwitchResult) {
+	o.log.Error("ONBOARD_EXTBAG_RESULT_MISMATCH",
+		"item_id", o.switchItemID,
+		"expected_pick_room", o.switchWaitingRoom,
+		"expected_pick_x", o.switchWaitingX,
+		"expected_pick_y", o.switchWaitingY,
+		"expected_drop_room", gsitem.RoomExtBagBar,
+		"expected_drop_x", o.switchWaitingSlot,
+		"expected_drop_y", uint8(0),
+		"pick_room", result.PickRoom,
+		"pick_x", result.PickX,
+		"pick_y", result.PickY,
+		"drop_room", result.DropRoom,
+		"drop_x", result.DropX,
+		"drop_y", result.DropY)
+}
+
+func (o *Onboarder) confirmExtBagResult() bool {
+	if !o.switchWait || !o.switchReceiptSeen || !o.switchResult.Success {
+		return false
+	}
+	if o.switchConfirmed {
+		return true
+	}
+	reconciled := o.inventory.ReconcileSwitch(
+		o.switchResult, o.switchItemID, o.switchWaitingDropID)
+	if reconciled == gsitem.SwitchConflict || !o.switchTransactionConfirmed(
+		o.switchItemID, o.switchWaitingDropID,
+		o.switchWaitingRoom, o.switchWaitingX, o.switchWaitingY,
+		gsitem.RoomExtBagBar, o.switchWaitingSlot, 0) {
+
+		o.switchConflictRevision = o.inventory.Revision()
+		if !o.switchConflictLogged {
+			o.switchConflictLogged = true
+			atPick, pickFound := o.inventory.FindAt(
+				o.switchWaitingRoom, o.switchWaitingX, o.switchWaitingY)
+			atDrop, dropFound := o.inventory.FindAt(
+				gsitem.RoomExtBagBar, o.switchWaitingSlot, 0)
+			o.log.Error("ONBOARD_EXTBAG_RECONCILE_CONFLICT",
+				"item_id", o.switchItemID,
+				"slot", o.switchWaitingSlot,
+				"replaces_item_id", o.switchWaitingDropID,
+				"pick_found", pickFound,
+				"pick_item_id", atPick.ID,
+				"drop_found", dropFound,
+				"drop_item_id", atDrop.ID,
+				"send_revision", o.switchWaitingRevision,
+				"conflict_revision", o.switchConflictRevision,
+				"terminal_pending", true)
+		}
+		return false
+	}
+	reason := "already_confirmed"
+	if reconciled == gsitem.SwitchApplied {
+		reason = "receipt_reconciled"
+	}
+	o.switchConfirmed = true
+	o.switchConfirmation = reason
+	o.log.Event("ONBOARD_EXTBAG_POSTCONDITION_READY",
+		"item_id", o.switchItemID,
+		"slot", o.switchWaitingSlot,
+		"confirmation", reason,
+		"terminal_pending", true)
+	return true
+}
+
+func (o *Onboarder) finishExtBagSwitch(now time.Time) {
+	itemID := o.switchItemID
+	slot := o.switchWaitingSlot
+	if !o.switchReceiptSeen {
+		o.log.Error("ONBOARD_EXTBAG_NO_RESULT",
+			"item_id", itemID,
+			"slot", slot,
+			"reason", "terminal_without_result")
+		o.rejectExtBagSwitch(now, itemID, slot)
+		return
+	}
+	o.log.Event("ONBOARD_EXTBAG_SWITCH_END",
+		"item_id", itemID,
+		"slot", slot,
+		"receipt_success", o.switchResult.Success,
+		"postcondition_confirmed", o.switchConfirmed)
+	if o.switchReceiptConflict {
+		o.requireExtBagRecovery(now, "conflicting_switch_results")
+		return
+	}
+	if !o.switchResult.Success {
+		o.log.Error("ONBOARD_EXTBAG_REJECTED", "item_id", itemID, "slot", slot)
+		o.rejectExtBagSwitch(now, itemID, slot)
+		return
+	}
+	if !o.switchConfirmed {
+		o.confirmExtBagResult()
+	}
+	if !o.switchConfirmed {
+		o.requireExtBagRecovery(now, "postcondition_unresolved_after_switch_end")
+		return
+	}
+	o.extBagsOn++
+	o.log.Event("ONBOARD_EXTBAG_OK",
+		"item_id", itemID,
+		"slot", slot,
+		"attached", o.extBagsOn,
+		"confirmation", o.switchConfirmation,
+		"terminal_received", true)
+	o.clearExtBagWait()
+	o.lastAction = now
+}
+
+func (o *Onboarder) rejectExtBagSwitch(now time.Time, itemID uint32, slot uint8) {
+	if slot < gsitem.ExtBagBarSlots {
+		o.barClaimed[slot] = false
+	}
+	if itemID != 0 {
+		o.extBagFails[itemID] = true
+	}
+	o.clearExtBagWait()
+	o.lastAction = now
+}
+
+func (o *Onboarder) clearExtBagWait() {
+	o.switchWait = false
+	o.switchSent = time.Time{}
+	o.switchItemID = 0
+	o.switchWaitingRoom = 0
+	o.switchWaitingX = 0
+	o.switchWaitingY = 0
+	o.switchWaitingSlot = 0
+	o.switchWaitingDropID = 0
+	o.switchWaitingRevision = 0
+	o.switchReceiptSeen = false
+	o.switchReceiptAt = time.Time{}
+	o.switchTerminalUntil = time.Time{}
+	o.switchReceiptConflict = false
+	o.switchResult = gsitem.SwitchResult{}
+	o.switchConfirmed = false
+	o.switchConfirmation = ""
+	o.switchConflictRevision = 0
+	o.switchConflictLogged = false
+}
+
+func (o *Onboarder) switchTransactionConfirmed(itemID, replacedID uint32,
+	pickRoom, pickX, pickY, dropRoom, dropX, dropY uint8) bool {
+
+	if itemID == 0 {
+		return false
+	}
+	items := o.inventory.Snapshot()
+	if !uniqueItemAt(items, dropRoom, dropX, dropY, itemID) {
+		return false
+	}
+	return replacedID == 0 || uniqueItemAt(items, pickRoom, pickX, pickY, replacedID)
+}
+
+func uniqueItemAt(items []gsitem.Item, room, x, y uint8, itemID uint32) bool {
+	found := uint32(0)
+	count := 0
+	for _, item := range items {
+		if item.Room != room || item.X != x || item.Y != y {
+			continue
+		}
+		found = item.ID
+		count++
+	}
+	return count == 1 && found == itemID
+}
+
+func (o *Onboarder) requireEquipRecovery(now time.Time, reason string) {
+	detail := OnboardRecoveryDetail{
+		Reason:           reason,
+		Operation:        "equip",
+		ItemID:           o.equipWaitingID,
+		ReplacedItemID:   o.equipWaitingDropID,
+		PickRoom:         o.equipWaitingRoom,
+		PickX:            o.equipWaitingX,
+		PickY:            o.equipWaitingY,
+		DropRoom:         gsitem.RoomEquip,
+		DropX:            o.equipWaitingSlot,
+		SendRevision:     o.equipWaitingRevision,
+		ConflictRevision: o.equipConflictRevision,
+		ReceiptSeen:      o.equipReceiptSeen,
+		ReceiptSuccess:   o.equipReceiptSeen && o.equipResult.Success,
+	}
+	o.requireItemRecovery(now, detail)
+}
+
+func (o *Onboarder) requireExtBagRecovery(now time.Time, reason string) {
+	detail := OnboardRecoveryDetail{
+		Reason:           reason,
+		Operation:        "ext_bag",
+		ItemID:           o.switchItemID,
+		ReplacedItemID:   o.switchWaitingDropID,
+		PickRoom:         o.switchWaitingRoom,
+		PickX:            o.switchWaitingX,
+		PickY:            o.switchWaitingY,
+		DropRoom:         gsitem.RoomExtBagBar,
+		DropX:            o.switchWaitingSlot,
+		SendRevision:     o.switchWaitingRevision,
+		ConflictRevision: o.switchConflictRevision,
+		ReceiptSeen:      o.switchReceiptSeen,
+		ReceiptSuccess:   o.switchReceiptSeen && o.switchResult.Success,
+	}
+	o.requireItemRecovery(now, detail)
+}
+
+func (o *Onboarder) requireItemRecovery(now time.Time, detail OnboardRecoveryDetail) {
+	detail.BlockedRevision = o.inventory.Revision()
+	if !o.recoveryRequired {
+		o.recoveryRequired = true
+		o.recoveryDetail = detail
+		o.log.Error("ONBOARD_ITEM_RECOVERY_REQUIRED",
+			"reason", detail.Reason,
+			"operation", detail.Operation,
+			"item_id", detail.ItemID,
+			"replaces_item_id", detail.ReplacedItemID,
+			"pick_room", detail.PickRoom,
+			"pick_x", detail.PickX,
+			"pick_y", detail.PickY,
+			"drop_room", detail.DropRoom,
+			"drop_x", detail.DropX,
+			"drop_y", detail.DropY,
+			"send_revision", detail.SendRevision,
+			"conflict_revision", detail.ConflictRevision,
+			"blocked_revision", detail.BlockedRevision,
+			"receipt_seen", detail.ReceiptSeen,
+			"receipt_success", detail.ReceiptSuccess,
+			"action", "request_authoritative_reconnect")
+	}
+	o.clearEquipWait()
+	o.clearExtBagWait()
+	o.advance(now, onboardFailed)
 }
 
 // HandleDialog trả lời hộp thoại script. Trả về true khi hộp thoại này thuộc về
@@ -1661,28 +2267,57 @@ func (o *Onboarder) pendingEquipment() []gsitem.Item {
 	who := characterFor(o.character.State())
 
 	best := make(map[uint8]candidate)
-	worn := make(map[uint8]bool, len(primaryEquipmentSlots))
-	for _, item := range o.inventory.Snapshot() {
+	complete := make(map[uint8]bool, len(primaryEquipmentSlots))
+	worn := make(map[uint8]candidate, len(primaryEquipmentSlots))
+	items := o.inventory.Snapshot()
+	equipped := make(map[uint8][]gsitem.Item, len(primaryEquipmentSlots))
+	for _, item := range items {
+		if item.Room != gsitem.RoomEquip || !isPrimaryEquipmentSlot(item.X) {
+			continue
+		}
+		equipped[item.X] = append(equipped[item.X], item)
+	}
+	for slot, equippedItems := range equipped {
+		if len(equippedItems) != 1 {
+			continue
+		}
+		item := equippedItems[0]
+		templateSlot, slotKnown := gsitem.EquipSlot(item.Template.Detail)
+		if item.Y != 0 || !gsitem.IsEquipGenre(item.Template.Genre) ||
+			!slotKnown || templateSlot != slot {
+			continue
+		}
+		worn[slot] = scoreCandidate(item, who)
+		if item.HasSyncFields(gsitem.SyncEquipmentFields) && item.Enhance >= minimumCombatEnhanceTarget {
+			complete[slot] = true
+		}
+	}
+	for _, item := range items {
 		if !gsitem.IsEquipGenre(item.Template.Genre) {
 			continue
 		}
 		if item.Room == gsitem.RoomEquip && isPrimaryEquipmentSlot(item.X) {
-			worn[item.X] = true
 			continue
 		}
-		if !gsitem.IsBagRoom(item.Room) {
+		entry, slot, _, eligible := classifyBagEquipmentCandidate(item, who, o.craftCatalog)
+		if !eligible {
 			continue
 		}
-		slot, ok := gsitem.EquipSlot(item.Template.Detail)
-		if !ok {
+		if isPrimaryEquipmentSlot(slot) && entry.item.Enhance < minimumCombatEnhanceTarget &&
+			matrixEnhanceLimit(entry.item) < minimumCombatEnhanceTarget {
 			continue
 		}
-		if o.profileRecovery && isPrimaryEquipmentSlot(slot) && worn[slot] {
+		if o.profileRecovery && isPrimaryEquipmentSlot(slot) && complete[slot] {
 			continue
 		}
-		entry := scoreCandidate(item, who)
-		if !entry.usable() {
-			continue
+		if o.profileRecovery {
+			if current, occupied := worn[slot]; occupied {
+				if !current.item.HasSyncFields(gsitem.SyncEquipmentFields) ||
+					entry.item.Enhance < current.item.Enhance ||
+					!entry.known || !entry.better(current) {
+					continue
+				}
+			}
 		}
 		if current, exists := best[slot]; exists && !entry.better(current) {
 			continue
@@ -1696,7 +2331,7 @@ func (o *Onboarder) pendingEquipment() []gsitem.Item {
 		// book work belongs to the continuous equip controller and must not delay
 		// the ten-slot profile handoff.
 		for _, slot := range primaryEquipmentSlots {
-			if worn[slot] {
+			if complete[slot] {
 				continue
 			}
 			if entry, ok := best[slot]; ok {
@@ -1724,53 +2359,175 @@ func (o *Onboarder) combatProfileStatus() (ready bool, missing, unknown, under [
 	if !character.HasCurPlayer || character.Faction == 0 || character.Route == 0 {
 		return false, nil, nil, nil
 	}
-	worn := make(map[uint8]gsitem.Item, len(primaryEquipmentSlots))
+	worn := make(map[uint8][]gsitem.Item, len(primaryEquipmentSlots))
 	for _, item := range o.inventory.Snapshot() {
-		if item.Room == gsitem.RoomEquip && gsitem.IsEquipGenre(item.Template.Genre) &&
-			isPrimaryEquipmentSlot(item.X) {
-			worn[item.X] = item
+		if item.Room == gsitem.RoomEquip && isPrimaryEquipmentSlot(item.X) {
+			worn[item.X] = append(worn[item.X], item)
 		}
 	}
 	for _, slot := range primaryEquipmentSlots {
-		item, exists := worn[slot]
+		items := worn[slot]
 		switch {
-		case !exists:
+		case len(items) == 0:
 			missing = append(missing, slot)
-		case !item.HasSyncFields(gsitem.SyncEquipmentFields):
+		case len(items) != 1:
 			unknown = append(unknown, slot)
-		case item.Enhance < minimumCombatEnhanceTarget:
-			under = append(under, slot)
+		default:
+			item := items[0]
+			templateSlot, slotKnown := gsitem.EquipSlot(item.Template.Detail)
+			switch {
+			case item.Y != 0 || !gsitem.IsEquipGenre(item.Template.Genre) ||
+				!slotKnown || templateSlot != slot ||
+				!item.HasSyncFields(gsitem.SyncEquipmentFields):
+				unknown = append(unknown, slot)
+			case item.Enhance < minimumCombatEnhanceTarget:
+				under = append(under, slot)
+			}
 		}
 	}
 	return len(missing) == 0 && len(unknown) == 0 && len(under) == 0, missing, unknown, under
 }
 
-func (o *Onboarder) ReconcileProfileSnapshot(snapshot ServerSnapshot, now time.Time) {
-	if o == nil || o.state != onboardProfileRepairPending {
+func (o *Onboarder) ReconcileProfileSnapshot(snapshot ServerSnapshot, now time.Time,
+	itemTransactionsSettled bool) {
+	if o == nil || !itemTransactionsSettled || o.recoveryRequired || o.equipWait || o.switchWait {
 		return
 	}
 	if !snapshot.Character.LoginCompleted || !snapshot.Character.IdentityKnown ||
-		snapshot.Character.Faction == 0 || snapshot.Character.Route == 0 ||
-		!snapshot.Equipment.Meta.Known || !snapshot.Equipment.FieldsKnown {
+		o.faction.ID == 0 || o.route.ID == 0 ||
+		snapshot.Character.Faction != o.faction.ID || snapshot.Character.Route != o.route.ID {
 		return
 	}
-	worn := make(map[uint8]gsitem.Item, len(snapshot.Equipment.Worn))
-	for _, entry := range snapshot.Equipment.Worn {
-		if entry.Item.Room == gsitem.RoomEquip && entry.Item.HasSyncFields(gsitem.SyncEquipmentFields) {
-			worn[entry.Slot] = entry.Item
-		}
-	}
-	for _, slot := range primaryEquipmentSlots {
-		item, exists := worn[slot]
-		if !exists || item.Enhance < minimumCombatEnhanceTarget {
+	ready, missing, unknown, under := profileSnapshotStatus(snapshot)
+	if !ready {
+		o.profileUpgradeLogKey = ""
+		if o.state != onboardDone && o.state != onboardIdle {
 			return
 		}
+		previous := o.state.name()
+		o.profileRecovery = true
+		o.log.Event("ONBOARD_PROFILE_REPAIR_REOPENED",
+			"reason", "equipment_profile_incomplete",
+			"previous_phase", previous,
+			"missing_slots", equipmentSlotNames(missing),
+			"unknown_slots", equipmentSlotNames(unknown),
+			"below_minimum_slots", equipmentSlotNames(under),
+			"minimum_enhance", minimumCombatEnhanceTarget,
+			"snapshot_known", snapshot.Equipment.Meta.Known,
+			"snapshot_revision", snapshot.Equipment.Meta.Revision,
+			"outbound", false)
+		o.advance(now, onboardProfileRepairPending)
+		return
+	}
+	direct, transfer, unavailable := profileUpgradeStatus(snapshot)
+	if len(direct) != 0 || len(transfer) != 0 || len(unavailable) != 0 {
+		if o.state != onboardProfileRepairPending && o.state != onboardDone && o.state != onboardIdle {
+			return
+		}
+		if o.state == onboardDone || o.state == onboardIdle {
+			previous := o.state.name()
+			o.profileRecovery = true
+			o.log.Event("ONBOARD_PROFILE_REPAIR_REOPENED",
+				"reason", "better_equipment_pending",
+				"previous_phase", previous,
+				"direct_upgrades", equipmentUpgradeSummary(direct),
+				"transfer_upgrades", equipmentUpgradeSummary(transfer),
+				"transfer_unavailable", equipmentUpgradeSummary(unavailable),
+				"snapshot_revision", snapshot.Equipment.Meta.Revision,
+				"outbound", false)
+			o.advance(now, onboardProfileRepairPending)
+		}
+		key := equipmentUpgradeSummary(direct) + "|" +
+			equipmentUpgradeSummary(transfer) + "|" + equipmentUpgradeSummary(unavailable)
+		if key != o.profileUpgradeLogKey {
+			o.profileUpgradeLogKey = key
+			o.log.Event("ONBOARD_PROFILE_UPGRADE_PENDING",
+				"direct_upgrades", equipmentUpgradeSummary(direct),
+				"transfer_upgrades", equipmentUpgradeSummary(transfer),
+				"transfer_unavailable", equipmentUpgradeSummary(unavailable),
+				"snapshot_revision", snapshot.Equipment.Meta.Revision,
+				"outbound", false)
+			if len(unavailable) != 0 {
+				o.log.Error("ONBOARD_PROFILE_UPGRADE_PARKED",
+					"reason", "better_equipment_requires_unavailable_transfer",
+					"upgrades", equipmentUpgradeSummary(unavailable),
+					"action", "keep_profile_repair_pending")
+			}
+		}
+		return
+	}
+	o.profileUpgradeLogKey = ""
+	if o.state != onboardProfileRepairPending && o.state != onboardIdle {
+		return
 	}
 	o.log.Event("ONBOARD_PROFILE_REPAIR_CONFIRMED",
 		"minimum_enhance", minimumCombatEnhanceTarget,
 		"snapshot_revision", snapshot.Equipment.Meta.Revision,
 		"outbound", false)
 	o.advance(now, onboardDone)
+}
+
+func profileSnapshotStatus(snapshot ServerSnapshot) (ready bool, missing, unknown, under []uint8) {
+	worn := make(map[uint8][]gsitem.Item, len(snapshot.Equipment.Worn))
+	for _, entry := range snapshot.Equipment.Worn {
+		if isPrimaryEquipmentSlot(entry.Slot) {
+			worn[entry.Slot] = append(worn[entry.Slot], entry.Item)
+		}
+		if entry.Item.X != entry.Slot && isPrimaryEquipmentSlot(entry.Item.X) {
+			worn[entry.Item.X] = append(worn[entry.Item.X], entry.Item)
+		}
+	}
+	for _, slot := range primaryEquipmentSlots {
+		items := worn[slot]
+		switch {
+		case len(items) == 0:
+			missing = append(missing, slot)
+		case len(items) != 1:
+			unknown = append(unknown, slot)
+		default:
+			item := items[0]
+			templateSlot, slotKnown := gsitem.EquipSlot(item.Template.Detail)
+			switch {
+			case item.Room != gsitem.RoomEquip || item.X != slot || item.Y != 0 ||
+				!gsitem.IsEquipGenre(item.Template.Genre) || !slotKnown || templateSlot != slot ||
+				!item.HasSyncFields(gsitem.SyncEquipmentFields):
+				unknown = append(unknown, slot)
+			case item.Enhance < minimumCombatEnhanceTarget:
+				under = append(under, slot)
+			}
+		}
+	}
+	return len(missing) == 0 && len(unknown) == 0 && len(under) == 0,
+		missing, unknown, under
+}
+
+func profileUpgradeStatus(snapshot ServerSnapshot) (direct, transfer, unavailable []EquipmentUpgradeSnapshot) {
+	for _, upgrade := range snapshot.Equipment.Upgrades {
+		if !isPrimaryEquipmentSlot(upgrade.Slot) {
+			continue
+		}
+		switch {
+		case !upgrade.TransferRequired:
+			direct = append(direct, upgrade)
+		case upgrade.TransferAvailable:
+			transfer = append(transfer, upgrade)
+		default:
+			unavailable = append(unavailable, upgrade)
+		}
+	}
+	return direct, transfer, unavailable
+}
+
+func equipmentUpgradeSummary(upgrades []EquipmentUpgradeSnapshot) string {
+	if len(upgrades) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(upgrades))
+	for _, upgrade := range upgrades {
+		parts = append(parts, fmt.Sprintf("%s:%d->%d", gsitem.SlotName(upgrade.Slot),
+			upgrade.CurrentItemID, upgrade.CandidateItemID))
+	}
+	return strings.Join(parts, ",")
 }
 
 func (o *Onboarder) missingCombatEquipmentSlots() []uint8 {

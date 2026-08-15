@@ -774,6 +774,14 @@ func groupForEvent(event string) logGroup {
 func detailedEvent(group logGroup, event string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(event))
 	switch group {
+	case groupTask:
+		// Per-step outcomes and short-lived lease edges dominate fleet logs. Keep
+		// them for sampled detail sessions; TASK_STATE_CHANGE plus the periodic
+		// progress summary remains the authoritative fleet-wide timeline.
+		return hasAnyPrefix(upper,
+			"TASK_STEP_OUTCOME",
+			"TASK_SCHEDULER_LEASE_CHANGE",
+		)
 	case groupMovement:
 		return !hasAnySuffix(upper, "_ARRIVED", "_TIMEOUT", "_STUCK", "_UNAVAILABLE")
 	case groupOrg:

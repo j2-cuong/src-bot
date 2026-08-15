@@ -23,7 +23,8 @@ import (
 //
 // Trang bị thường được xếp theo YÊU CẦU CẤP đọc từ setting của server. Riêng
 // ngựa xếp theo ItemValue vì tài phú mới phân biệt đúng các ngựa cùng Level=4.
-// Bot không cộng toàn bộ chỉ số vì còn phụ thuộc cường hoá, ngọc và bộ.
+// Bot không cộng toàn bộ chỉ số; cường hoá chỉ là tie-breaker cuối cùng sau
+// phẩm chất nền, còn ngọc và hiệu ứng bộ không được suy đoán.
 type Equipper struct {
 	config       Config
 	log          *botlog.Logger
@@ -38,13 +39,28 @@ type Equipper struct {
 	lastLevel byte
 	started   bool
 
-	// waiting là món đang chờ server trả kết quả. Mỗi lần chỉ một món: c2s_switchitem
-	// định danh vật phẩm bằng VỊ TRÍ Ô, mà một lệnh thành công làm xáo trộn vị
-	// trí của cả ô nguồn lẫn ô đích. Gửi chồng nhau là chỉ vào ô sai.
-	waiting     bool
-	waitingID   uint32
-	waitingSlot uint8
-	waitingSent time.Time
+	// waiting covers the whole transaction, from request through authoritative
+	// inventory confirmation. A successful receipt alone must not release the
+	// item lane because a resend on stale positions can swap the equipment back.
+	waiting                bool
+	waitingID              uint32
+	waitingDropID          uint32
+	waitingPickRoom        uint8
+	waitingPickX           uint8
+	waitingPickY           uint8
+	waitingSlot            uint8
+	waitingSent            time.Time
+	waitingRevision        uint64
+	waitingReceipt         bool
+	waitingReceiptAt       time.Time
+	waitingTerminalUntil   time.Time
+	waitingReceiptConflict bool
+	waitingConflictReason  string
+	waitingResult          gsitem.SwitchResult
+	waitingConfirmed       bool
+	waitingConfirmation    string
+	waitingConflictRev     uint64
+	waitingConflictLog     bool
 
 	// inventoryDirty đánh thức vòng quét khi vật phẩm đến muộn. Các gói sync của
 	// một đợt cấp đồ đến rời nhau, nên chờ AutoEquipDelay kể từ gói cuối cùng để
@@ -52,12 +68,11 @@ type Equipper struct {
 	inventoryDirty   bool
 	inventoryChanged time.Time
 
-	// retryAt chặn tạm từng món sau lỗi hoặc sau khi server đã báo thành công mà
-	// s2c_syncitem chưa kịp phản ánh vị trí mới. Không được gửi lại trên ảnh túi
-	// cũ: ô nguồn lúc đó có thể đã chứa món bị thay ra và lệnh lặp sẽ mặc ngược.
+	// retryAt chặn tạm từng món sau lỗi. Không được gửi lại trên ảnh túi cũ: ô
+	// nguồn lúc đó có thể đã chứa món bị thay ra và lệnh lặp sẽ mặc ngược.
 	retryAt         map[uint32]time.Time
 	failures        map[uint32]int
-	pendingSlot     map[uint8]pendingEquipSync
+	reconcileFence  map[uint8]equipReconcileFence
 	qualityRejected map[uint32]struct{}
 
 	equipped int
@@ -76,18 +91,41 @@ var genreRank = map[uint8]int{
 // candidate là một món đang xét cho một ô trang bị, kèm điểm để so sánh.
 type candidate struct {
 	item          gsitem.Item
-	score         [4]int64
+	score         [5]int64
 	requiredLevel uint8
 	itemValue     uint32
 	known         bool
 }
 
-// pendingEquipSync giữ cả ô trang bị sau một kết quả thành công. Chặn theo item
-// id là chưa đủ: trên ảnh túi cũ, món tốt thứ hai cùng ô vẫn có thể bị chọn và
-// đổi ngược món server vừa mặc nhưng chưa kịp sync về.
-type pendingEquipSync struct {
-	itemID uint32
-	until  time.Time
+// equipReconcileFence blocks one slot after an unknown switch outcome. A seen
+// terminal packet may allow exact postcondition recovery; a missing terminal
+// packet always requires a rebuilt session because server unlock is unknown.
+type equipReconcileFence struct {
+	reason                  string
+	postconditionCanRecover bool
+	itemID                  uint32
+	dropID                  uint32
+	pickRoom                uint8
+	pickX                   uint8
+	pickY                   uint8
+	sendRevision            uint64
+	conflictRev             uint64
+	blockedRev              uint64
+}
+
+// EquipRecoveryDetail identifies the exact switch that cannot be made safe
+// from the current local inventory and therefore requires a fresh login snapshot.
+type EquipRecoveryDetail struct {
+	Reason           string
+	ItemID           uint32
+	ReplacedItemID   uint32
+	Slot             uint8
+	PickRoom         uint8
+	PickX            uint8
+	PickY            uint8
+	SendRevision     uint64
+	ConflictRevision uint64
+	BlockedRevision  uint64
 }
 
 // better cho biết món này có hơn hẳn món kia không.
@@ -126,7 +164,7 @@ func NewControlledEquipper(config Config, log *botlog.Logger, send Sender,
 		limiter:         limiter,
 		retryAt:         make(map[uint32]time.Time),
 		failures:        make(map[uint32]int),
-		pendingSlot:     make(map[uint8]pendingEquipSync),
+		reconcileFence:  make(map[uint8]equipReconcileFence),
 		qualityRejected: make(map[uint32]struct{}),
 	}
 }
@@ -137,14 +175,18 @@ func (e *Equipper) SetCraftCatalog(catalog *CraftCatalog) {
 	}
 }
 
-// OnInventoryChanged báo rằng ảnh túi vừa đổi. Equipper không xử lý ngay trong
-// Handle để một đợt AddItem/switch gồm nhiều gói có thời gian đồng bộ xong.
+// OnInventoryChanged wakes the normal scanner after a quiet delay. An active
+// acknowledged transaction is the exception: every authoritative inventory
+// mutation is immediately checked against its exact item/slot postcondition.
 func (e *Equipper) OnInventoryChanged(now time.Time) {
 	if e == nil {
 		return
 	}
 	e.inventoryDirty = true
 	e.inventoryChanged = now
+	if e.waiting && e.waitingReceipt {
+		e.confirmWaiting(now)
+	}
 }
 
 // Handle nhận kết quả của lệnh mặc đồ. Trả về true khi gói này thuộc về Equipper.
@@ -156,20 +198,114 @@ func (e *Equipper) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	case gsitem.ProtocolSwitchResult:
 		result, ok := gsitem.ParseSwitchResult(packet.Payload)
 		if !ok {
-			return false
+			e.markWaitingProtocolConflict("malformed_switch_result")
+			e.log.Error("EQUIP_RECEIPT_MALFORMED",
+				"item_id", e.waitingID,
+				"slot", gsitem.SlotName(e.waitingSlot),
+				"bytes", len(packet.Payload),
+				"action", "keep_lane_and_request_authoritative_reconnect")
+			return true
 		}
-		if result.Success {
-			// Some server builds acknowledge the switch without sending a follow-up
-			// item sync. Reconcile the two slots before the next scan.
-			e.inventory.ApplyEquipResult(result, e.waitingID)
+		if !e.matchesWaitingResult(result) {
+			e.markWaitingProtocolConflict("switch_result_endpoint_mismatch")
+			e.log.Error("EQUIP_RECEIPT_MISMATCH",
+				"item_id", e.waitingID,
+				"slot", gsitem.SlotName(e.waitingSlot),
+				"expected_pick_room", e.waitingPickRoom,
+				"expected_pick_x", e.waitingPickX,
+				"expected_pick_y", e.waitingPickY,
+				"pick_room", result.PickRoom,
+				"pick_x", result.PickX,
+				"pick_y", result.PickY,
+				"drop_room", result.DropRoom,
+				"drop_x", result.DropX,
+				"drop_y", result.DropY,
+				"action", "keep_lane_and_request_authoritative_reconnect")
+			return true
 		}
-		e.finish(now, result.Success, "server_result")
+		if e.waitingReceipt {
+			if result.Success != e.waitingResult.Success {
+				e.markWaitingProtocolConflict("conflicting_switch_results")
+				e.log.Error("EQUIP_RECEIPT_CONFLICT",
+					"item_id", e.waitingID,
+					"slot", gsitem.SlotName(e.waitingSlot),
+					"first_success", e.waitingResult.Success,
+					"duplicate_success", result.Success,
+					"action", "wait_switch_end_then_reconnect")
+			} else if result.Success && !e.waitingConfirmed {
+				e.confirmWaiting(now)
+			}
+			return true
+		}
+		e.waitingReceipt = true
+		e.waitingReceiptAt = now
+		e.waitingTerminalUntil = now.Add(positiveDuration(e.config.AutoEquipTimeout, 5*time.Second))
+		e.waitingResult = result
+		if !result.Success {
+			e.log.Event("EQUIP_RECEIPT_REJECTED",
+				"item_id", e.waitingID,
+				"slot", gsitem.SlotName(e.waitingSlot),
+				"terminal_pending", true)
+			return true
+		}
+		e.log.Event("EQUIP_RECEIPT_OK",
+			"item_id", e.waitingID,
+			"slot", gsitem.SlotName(e.waitingSlot),
+			"replaces_item_id", e.waitingDropID,
+			"terminal_pending", true)
+		e.log.Event("EQUIP_CONFIRM_PENDING",
+			"item_id", e.waitingID,
+			"slot", gsitem.SlotName(e.waitingSlot),
+			"until", e.waitingTerminalUntil)
+		e.confirmWaiting(now)
 		return true
 	case gsitem.ProtocolSwitchEnd:
-		// Server luôn gửi gói "đã xử lý xong" này, còn s2c_switchitem thì không:
-		// hai nhánh thoát sớm của c2sSwitchItem bỏ qua nó. Nhận 141 mà chưa thấy
-		// 126 nghĩa là lệnh đã trượt.
-		e.finish(now, false, "no_result")
+		if e.waitingReceiptConflict {
+			reason := e.waitingConflictReason
+			if reason == "" {
+				reason = "conflicting_switch_results"
+			}
+			e.fenceWaiting(reason, false)
+			e.log.Error("EQUIP_SWITCH_END_CONFLICT",
+				"item_id", e.waitingID,
+				"slot", gsitem.SlotName(e.waitingSlot),
+				"reason", reason,
+				"receipt_seen", e.waitingReceipt,
+				"action", "request_authoritative_reconnect")
+			e.finish(now, false, "session_recovery_required")
+			return true
+		}
+		if !e.waitingReceipt {
+			e.log.Event("EQUIP_SWITCH_END_NO_RESULT",
+				"item_id", e.waitingID,
+				"slot", gsitem.SlotName(e.waitingSlot))
+			e.finish(now, false, "no_result")
+			return true
+		}
+		e.log.Event("EQUIP_SWITCH_END",
+			"item_id", e.waitingID,
+			"slot", gsitem.SlotName(e.waitingSlot),
+			"receipt_success", e.waitingResult.Success,
+			"postcondition_confirmed", e.waitingConfirmed)
+		if !e.waitingResult.Success {
+			e.finish(now, false, "server_result")
+			return true
+		}
+		if !e.waitingConfirmed {
+			e.confirmWaiting(now)
+		}
+		if e.waitingConfirmed {
+			e.finish(now, true, e.waitingConfirmation)
+			return true
+		}
+		e.fenceWaiting("postcondition_unresolved_after_switch_end", true)
+		e.log.Error("EQUIP_CONFIRM_UNRESOLVED",
+			"item_id", e.waitingID,
+			"slot", gsitem.SlotName(e.waitingSlot),
+			"send_revision", e.waitingRevision,
+			"conflict_revision", e.waitingConflictRev,
+			"action", "release_lane_and_request_authoritative_reconnect")
+		e.finish(now, false, "reconcile_required")
 		return true
 	}
 	return false
@@ -179,6 +315,48 @@ func (e *Equipper) Handle(packet gsprotocol.Packet, now time.Time) bool {
 // inventory alone is only queued work and must not interrupt PK/activity maps.
 func (e *Equipper) Active() bool {
 	return e != nil && e.waiting
+}
+
+// RecoveryRequired reports a fail-closed switch that released the shared item
+// lane but must rebuild inventory from a fresh authoritative login snapshot.
+func (e *Equipper) RecoveryRequired() bool {
+	_, required := e.RecoveryDetail()
+	return required
+}
+
+// RecoveryDetail returns the lowest fenced slot deterministically for logging
+// and session-recovery routing. An exact late postcondition needs no reconnect.
+func (e *Equipper) RecoveryDetail() (EquipRecoveryDetail, bool) {
+	if e == nil || e.inventory == nil || len(e.reconcileFence) == 0 {
+		return EquipRecoveryDetail{}, false
+	}
+	selected := -1
+	var selectedFence equipReconcileFence
+	for slot, fence := range e.reconcileFence {
+		if fence.postconditionCanRecover && e.inventory.EquipTransactionConfirmed(fence.itemID, fence.dropID,
+			fence.pickRoom, fence.pickX, fence.pickY, slot) {
+			continue
+		}
+		if selected < 0 || int(slot) < selected {
+			selected = int(slot)
+			selectedFence = fence
+		}
+	}
+	if selected < 0 {
+		return EquipRecoveryDetail{}, false
+	}
+	return EquipRecoveryDetail{
+		Reason:           selectedFence.reason,
+		ItemID:           selectedFence.itemID,
+		ReplacedItemID:   selectedFence.dropID,
+		Slot:             uint8(selected),
+		PickRoom:         selectedFence.pickRoom,
+		PickX:            selectedFence.pickX,
+		PickY:            selectedFence.pickY,
+		SendRevision:     selectedFence.sendRevision,
+		ConflictRevision: selectedFence.conflictRev,
+		BlockedRevision:  selectedFence.blockedRev,
+	}, true
 }
 
 func (e *Equipper) Queued() bool {
@@ -210,7 +388,7 @@ func (e *Equipper) NextEligibleAt(now time.Time) (time.Time, bool) {
 
 // Tick rà lại túi đồ theo chu kỳ và mặc món tốt hơn nếu có.
 func (e *Equipper) Tick(now time.Time) {
-	e.tick(now, nil)
+	e.tick(now, nil, 0)
 }
 
 func (e *Equipper) TickCombatSlots(now time.Time, slots []uint8) {
@@ -218,18 +396,54 @@ func (e *Equipper) TickCombatSlots(now time.Time, slots []uint8) {
 	for _, slot := range slots {
 		allowed[slot] = true
 	}
-	e.tick(now, allowed)
+	e.tick(now, allowed, 0)
 }
 
-func (e *Equipper) tick(now time.Time, allowedSlots map[uint8]bool) {
+// TickMinimumCombatProfile scans only the ten mandatory combat slots and
+// rejects equipment whose enhancement matrix cannot reach the +8 profile.
+func (e *Equipper) TickMinimumCombatProfile(now time.Time) {
+	allowed := make(map[uint8]bool, len(primaryEquipmentSlots))
+	for _, slot := range primaryEquipmentSlots {
+		allowed[slot] = true
+	}
+	e.tick(now, allowed, minimumCombatEnhanceTarget)
+}
+
+func (e *Equipper) tick(now time.Time, allowedSlots map[uint8]bool, minimumEnhanceCapacity uint8) {
 	if e == nil {
 		return
 	}
 	if e.waiting {
-		if now.Sub(e.waitingSent) < e.config.AutoEquipTimeout {
+		if e.waitingReceipt && e.waitingResult.Success && !e.waitingConfirmed {
+			e.confirmWaiting(now)
+		}
+		deadline := e.waitingSent.Add(positiveDuration(e.config.AutoEquipTimeout, 5*time.Second))
+		if e.waitingReceipt {
+			deadline = e.waitingTerminalUntil
+		}
+		if now.Before(deadline) {
 			return
 		}
-		e.finish(now, false, "timeout")
+		recoveryReason := "switch_end_timeout"
+		if e.waitingReceiptConflict {
+			recoveryReason = e.waitingConflictReason
+			if recoveryReason == "" {
+				recoveryReason = "conflicting_switch_results_end_timeout"
+			}
+		} else if !e.waitingReceipt {
+			recoveryReason = "switch_result_and_end_timeout"
+		}
+		e.fenceWaiting(recoveryReason, false)
+		e.log.Error("EQUIP_TERMINAL_TIMEOUT",
+			"item_id", e.waitingID,
+			"slot", gsitem.SlotName(e.waitingSlot),
+			"receipt_seen", e.waitingReceipt,
+			"receipt_at", e.waitingReceiptAt,
+			"terminal_deadline", deadline,
+			"receipt_success", e.waitingReceipt && e.waitingResult.Success,
+			"postcondition_confirmed", e.waitingConfirmed,
+			"action", "request_authoritative_reconnect")
+		e.finish(now, false, "session_recovery_required")
 		return
 	}
 	if e.inventoryDirty {
@@ -260,42 +474,56 @@ func (e *Equipper) tick(now time.Time, allowedSlots map[uint8]bool) {
 		return
 	}
 	e.nextScan = now.Add(e.config.AutoEquipInterval)
-	e.scan(now, state, allowedSlots)
+	e.scan(now, state, allowedSlots, minimumEnhanceCapacity)
 }
 
 // scan tìm ô trang bị đầu tiên có món tốt hơn trong túi và gửi lệnh mặc.
 //
 // Mỗi nhịp chỉ xử lý MỘT ô: lệnh mặc làm đổi vị trí ô của cả hai món liên quan,
 // nên mọi tính toán dựa trên ảnh chụp túi cũ đều hết hiệu lực ngay sau đó.
-func (e *Equipper) scan(now time.Time, state gschar.State, allowedSlots map[uint8]bool) {
+func (e *Equipper) scan(now time.Time, state gschar.State, allowedSlots map[uint8]bool,
+	minimumEnhanceCapacity uint8) {
 	who := characterFor(state)
-	snapshot := e.inventory.Snapshot()
+	snapshot, inventoryRevision := e.inventory.SnapshotWithRevision()
 	e.pruneItemState(snapshot)
 
 	worn := make(map[uint8]candidate)
+	ambiguousWorn := make(map[uint8]bool)
 	best := make(map[uint8]candidate)
 	var earliestRetry time.Time
-
-	// Mở khoá ô ngay khi inventory xác nhận đúng món đã nằm trên người. Nếu gói
-	// sync bị mất, timeout vẫn mở khoá để vòng tự chữa được phép gửi lại.
-	for slot, pending := range e.pendingSlot {
-		confirmed := false
-		for _, item := range snapshot {
-			if item.ID == pending.itemID && item.Room == gsitem.RoomEquip && item.X == slot {
-				confirmed = true
-				break
-			}
-		}
-		if confirmed || !now.Before(pending.until) {
-			delete(e.pendingSlot, slot)
-			if confirmed {
-				delete(e.retryAt, pending.itemID)
-			}
+	for slot, fence := range e.reconcileFence {
+		if !fence.postconditionCanRecover || !e.inventory.EquipTransactionConfirmed(fence.itemID, fence.dropID,
+			fence.pickRoom, fence.pickX, fence.pickY, slot) {
 			continue
 		}
-		if earliestRetry.IsZero() || pending.until.Before(earliestRetry) {
-			earliestRetry = pending.until
+		delete(e.reconcileFence, slot)
+		delete(e.retryAt, fence.itemID)
+		e.log.Event("EQUIP_RECONCILE_RECOVERED",
+			"reason", fence.reason,
+			"item_id", fence.itemID,
+			"slot", gsitem.SlotName(slot),
+			"send_revision", fence.sendRevision,
+			"conflict_revision", fence.conflictRev,
+			"blocked_revision", fence.blockedRev,
+			"inventory_revision", inventoryRevision)
+	}
+
+	// Inventory iteration order is unstable, so learn every worn slot before
+	// filtering direct candidates by the current enhancement level.
+	for _, item := range snapshot {
+		slot, valid := exactWornEquipmentSlot(item)
+		if !valid || allowedSlots != nil && !allowedSlots[slot] {
+			continue
 		}
+		if ambiguousWorn[slot] {
+			continue
+		}
+		if _, duplicate := worn[slot]; duplicate {
+			delete(worn, slot)
+			ambiguousWorn[slot] = true
+			continue
+		}
+		worn[slot] = scoreCandidate(item, who)
 	}
 
 	for _, item := range snapshot {
@@ -311,14 +539,13 @@ func (e *Equipper) scan(now time.Time, state gschar.State, allowedSlots map[uint
 		}
 		switch {
 		case item.Room == gsitem.RoomEquip:
-			// Ô X của phòng trang bị chính là số hiệu ô, tin theo server chứ
-			// không suy lại từ DetailType.
-			worn[item.X] = scoreCandidate(item, who)
+			continue
 		case gsitem.IsBagRoom(item.Room):
-			if !exactWeaponAllowed(item, who) {
-				continue
-			}
-			if allowed, reason := craftedEquipmentAllowed(item, e.craftCatalog); !allowed {
+			entry, candidateSlot, reason, eligible := classifyBagEquipmentCandidate(item, who, e.craftCatalog)
+			if !eligible {
+				if reason != "maker_sync_incomplete" && reason != "not_f8_orange_4_percent" {
+					continue
+				}
 				if _, logged := e.qualityRejected[item.ID]; !logged {
 					e.qualityRejected[item.ID] = struct{}{}
 					e.log.Event("EQUIP_CRAFTED_SKIPPED", "item_id", item.ID,
@@ -329,8 +556,22 @@ func (e *Equipper) scan(now time.Time, state gschar.State, allowedSlots map[uint
 				}
 				continue
 			}
-			if _, pending := e.pendingSlot[slot]; pending {
+			slot = candidateSlot
+			if ambiguousWorn[slot] {
 				continue
+			}
+			if minimumEnhanceCapacity != 0 && entry.item.Enhance < minimumEnhanceCapacity &&
+				matrixEnhanceLimit(entry.item) < minimumEnhanceCapacity {
+				continue
+			}
+			if _, blocked := e.reconcileFence[slot]; blocked {
+				continue
+			}
+			if current, occupied := worn[slot]; occupied {
+				if !current.item.HasSyncFields(gsitem.SyncEquipmentFields) ||
+					entry.item.Enhance < current.item.Enhance {
+					continue
+				}
 			}
 			if retry, seen := e.retryAt[item.ID]; seen && now.Before(retry) {
 				if earliestRetry.IsZero() || retry.Before(earliestRetry) {
@@ -339,10 +580,6 @@ func (e *Equipper) scan(now time.Time, state gschar.State, allowedSlots map[uint
 				continue
 			}
 			delete(e.retryAt, item.ID)
-			entry := scoreCandidate(item, who)
-			if !entry.usable() {
-				continue
-			}
 			if current, exists := best[slot]; exists && !entry.better(current) {
 				continue
 			}
@@ -357,6 +594,9 @@ func (e *Equipper) scan(now time.Time, state gschar.State, allowedSlots map[uint
 		}
 		current, occupied := worn[target]
 		if occupied {
+			if !current.item.HasSyncFields(gsitem.SyncEquipmentFields) {
+				continue
+			}
 			// Món chưa có trong bảng setting thì không có cơ sở nào để nói nó
 			// hơn món đang mặc. Đừng cởi đồ tốt ra vì một dấu hỏi.
 			if !entry.known || !entry.better(current) {
@@ -378,6 +618,16 @@ func (e *Equipper) scan(now time.Time, state gschar.State, allowedSlots map[uint
 	if !earliestRetry.IsZero() && earliestRetry.Before(e.nextScan) {
 		e.nextScan = earliestRetry
 	}
+}
+
+func exactWornEquipmentSlot(item gsitem.Item) (uint8, bool) {
+	if item.Room != gsitem.RoomEquip || item.Y != 0 ||
+		!gsitem.IsEquipGenre(item.Template.Genre) ||
+		!item.HasSyncFields(gsitem.SyncEquipmentFields) {
+		return 0, false
+	}
+	slot, known := gsitem.EquipSlot(item.Template.Detail)
+	return slot, known && slot == item.X
 }
 
 func (e *Equipper) pruneItemState(snapshot []gsitem.Item) {
@@ -407,6 +657,38 @@ func (e *Equipper) pruneItemState(snapshot []gsitem.Item) {
 
 // usable loại sớm những món chắc chắn không mặc được ở trạng thái hiện tại.
 func (c candidate) usable() bool { return c.score[0] >= 0 }
+
+// classifyBagEquipmentCandidate is the single policy gate shared by onboarding,
+// continuous auto-equip, snapshots, and forge replacement. It is deliberately
+// pure so every caller reaches the same decision without hidden controller state.
+func classifyBagEquipmentCandidate(item gsitem.Item, who gsequip.Character,
+	catalog *CraftCatalog) (candidate, uint8, string, bool) {
+
+	if !gsitem.IsEquipGenre(item.Template.Genre) {
+		return candidate{}, 0, "not_equipment", false
+	}
+	if !gsitem.IsBagRoom(item.Room) {
+		return candidate{}, 0, "not_in_bag", false
+	}
+	slot, ok := gsitem.EquipSlot(item.Template.Detail)
+	if !ok {
+		return candidate{}, 0, "unknown_equipment_slot", false
+	}
+	if !item.HasSyncFields(gsitem.SyncEquipmentFields) {
+		return candidate{}, slot, "equipment_sync_incomplete", false
+	}
+	if !exactWeaponAllowed(item, who) {
+		return candidate{}, slot, "weapon_category_mismatch", false
+	}
+	if allowed, reason := craftedEquipmentAllowed(item, catalog); !allowed {
+		return candidate{}, slot, reason, false
+	}
+	entry := scoreCandidate(item, who)
+	if !entry.usable() {
+		return entry, slot, "requirements_not_met", false
+	}
+	return entry, slot, "", true
+}
 
 // characterFor đổi trạng thái nhân vật sang dạng gsequip dùng để đối chiếu điều
 // kiện mặc. Ngũ hành không có trong gói nào của server mà suy ra từ môn phái.
@@ -472,23 +754,25 @@ func scoreCandidate(item gsitem.Item, who gsequip.Character) candidate {
 		itemValue:     requirement.ItemValue,
 	}
 	if known && !requirement.Allows(who) {
-		entry.score = [4]int64{-1, 0, 0, 0}
+		entry.score = [5]int64{-1, 0, 0, 0, 0}
 		return entry
 	}
 	if slot, ok := gsitem.EquipSlot(item.Template.Detail); ok && slot == gsitem.SlotHorse {
-		entry.score = [4]int64{
+		entry.score = [5]int64{
 			int64(requirement.ItemValue),
 			int64(requirement.Level),
 			int64(genreRank[item.Template.Genre]),
 			int64(item.Template.Level),
+			int64(item.Enhance),
 		}
 		return entry
 	}
-	entry.score = [4]int64{
+	entry.score = [5]int64{
 		int64(requirement.Level),
 		int64(genreRank[item.Template.Genre]),
 		int64(item.Template.Level),
 		0,
+		int64(item.Enhance),
 	}
 	return entry
 }
@@ -496,10 +780,42 @@ func scoreCandidate(item gsitem.Item, who gsequip.Character) candidate {
 // equip gửi lệnh mặc một món và chuyển sang trạng thái chờ kết quả.
 func (e *Equipper) equip(now time.Time, entry, current candidate, occupied bool, slot uint8) {
 	// Tra lại vị trí ô theo id ngay trước khi gửi: ảnh chụp túi có thể đã cũ.
-	item, ok := e.inventory.FindID(entry.item.ID)
-	if !ok || !gsitem.IsBagRoom(item.Room) {
+	item, dropItem, dropOccupied, sendRevision, ok := e.inventory.EquipEndpoints(entry.item.ID, slot)
+	if !ok {
 		e.nextScan = now.Add(e.config.AutoEquipDelay)
 		return
+	}
+	actualSlot, slotOK := gsitem.EquipSlot(item.Template.Detail)
+	if !slotOK || actualSlot != slot {
+		e.log.Error("EQUIP_PREPARE_CONFLICT",
+			"item_id", item.ID,
+			"slot", gsitem.SlotName(slot),
+			"reason", "candidate_slot_changed")
+		e.nextScan = now.Add(e.config.AutoEquipDelay)
+		return
+	}
+	expectedDropID := uint32(0)
+	switch {
+	case occupied && (!dropOccupied || current.item.ID == 0 || dropItem.ID != current.item.ID):
+		e.log.Error("EQUIP_PREPARE_CONFLICT",
+			"item_id", item.ID,
+			"slot", gsitem.SlotName(slot),
+			"reason", "worn_item_changed",
+			"expected_item_id", current.item.ID,
+			"observed_item_id", dropItem.ID,
+			"observed", dropOccupied)
+		e.nextScan = now.Add(e.config.AutoEquipDelay)
+		return
+	case !occupied && dropOccupied:
+		e.log.Error("EQUIP_PREPARE_CONFLICT",
+			"item_id", item.ID,
+			"slot", gsitem.SlotName(slot),
+			"reason", "empty_slot_became_occupied",
+			"observed_item_id", dropItem.ID)
+		e.nextScan = now.Add(e.config.AutoEquipDelay)
+		return
+	case dropOccupied:
+		expectedDropID = dropItem.ID
 	}
 	if e.arbiter != nil && !e.arbiter.Acquire("equipper", now) {
 		e.nextScan = now.Add(e.config.AutoEquipDelay)
@@ -525,11 +841,16 @@ func (e *Equipper) equip(now time.Time, entry, current candidate, occupied bool,
 		return
 	}
 	fields := []any{
+		"item_id", item.ID,
 		"slot", gsitem.SlotName(slot),
+		"pick_room", item.Room,
+		"pick_x", item.X,
+		"pick_y", item.Y,
 		"genre", item.Template.Genre,
 		"detail", item.Template.Detail,
 		"particular", item.Template.Particular,
 		"item_level", item.Template.Level,
+		"enhance", item.Enhance,
 		"req_level", entry.requiredLevel,
 		"char_level", e.lastLevel,
 		"known", entry.known,
@@ -538,7 +859,14 @@ func (e *Equipper) equip(now time.Time, entry, current candidate, occupied bool,
 		fields = append(fields, "item_value", entry.itemValue)
 	}
 	if occupied {
-		fields = append(fields, "replaces_req_level", current.requiredLevel)
+		fields = append(fields,
+			"replaces_item_id", expectedDropID,
+			"replaces_genre", current.item.Template.Genre,
+			"replaces_detail", current.item.Template.Detail,
+			"replaces_particular", current.item.Template.Particular,
+			"replaces_item_level", current.item.Template.Level,
+			"replaces_enhance", current.item.Enhance,
+			"replaces_req_level", current.requiredLevel)
 		if slot == gsitem.SlotHorse {
 			fields = append(fields, "replaces_item_value", current.itemValue)
 		}
@@ -547,29 +875,135 @@ func (e *Equipper) equip(now time.Time, entry, current candidate, occupied bool,
 
 	e.waiting = true
 	e.waitingID = item.ID
+	e.waitingDropID = expectedDropID
+	e.waitingPickRoom = item.Room
+	e.waitingPickX = item.X
+	e.waitingPickY = item.Y
 	e.waitingSlot = slot
 	e.waitingSent = now
+	e.waitingRevision = sendRevision
+}
+
+func (e *Equipper) matchesWaitingResult(result gsitem.SwitchResult) bool {
+	return result.PickRoom == e.waitingPickRoom && result.PickX == e.waitingPickX &&
+		result.PickY == e.waitingPickY && result.DropRoom == gsitem.RoomEquip &&
+		result.DropX == e.waitingSlot && result.DropY == 0
+}
+
+// confirmWaiting reconciles the authoritative switch receipt with the exact
+// pick/drop identities captured before send. It deliberately keeps waiting on
+// a conflict so a late inventory sync can resolve the transaction safely.
+func (e *Equipper) confirmWaiting(_ time.Time) bool {
+	if e == nil || !e.waiting || !e.waitingReceipt || !e.waitingResult.Success {
+		return false
+	}
+	if e.waitingConfirmed {
+		return true
+	}
+	reconciled := e.inventory.ReconcileEquipResult(e.waitingResult, e.waitingID, e.waitingDropID)
+	if reconciled == gsitem.SwitchConflict {
+		e.waitingConflictRev = e.inventory.Revision()
+		if !e.waitingConflictLog {
+			e.waitingConflictLog = true
+			candidate, candidateFound := e.inventory.FindID(e.waitingID)
+			atPick, pickFound := e.inventory.FindAt(e.waitingPickRoom, e.waitingPickX, e.waitingPickY)
+			atDrop, dropFound := e.inventory.FindAt(gsitem.RoomEquip, e.waitingSlot, 0)
+			e.log.Error("EQUIP_RECONCILE_CONFLICT",
+				"item_id", e.waitingID,
+				"slot", gsitem.SlotName(e.waitingSlot),
+				"replaces_item_id", e.waitingDropID,
+				"candidate_found", candidateFound,
+				"candidate_room", candidate.Room,
+				"candidate_x", candidate.X,
+				"candidate_y", candidate.Y,
+				"pick_found", pickFound,
+				"pick_item_id", atPick.ID,
+				"drop_found", dropFound,
+				"drop_item_id", atDrop.ID)
+		}
+		return false
+	}
+	if !e.waitingTransactionConfirmed() {
+		e.waitingConflictRev = e.inventory.Revision()
+		if !e.waitingConflictLog {
+			e.waitingConflictLog = true
+			e.log.Error("EQUIP_RECONCILE_CONFLICT",
+				"item_id", e.waitingID,
+				"slot", gsitem.SlotName(e.waitingSlot),
+				"reason", "postcondition_not_met")
+		}
+		return false
+	}
+	reason := "already_confirmed"
+	if reconciled == gsitem.SwitchApplied {
+		reason = "receipt_reconciled"
+	}
+	e.waitingConfirmed = true
+	e.waitingConfirmation = reason
+	e.log.Event("EQUIP_POSTCONDITION_READY",
+		"item_id", e.waitingID,
+		"slot", gsitem.SlotName(e.waitingSlot),
+		"confirmation", reason,
+		"terminal_pending", true)
+	return true
+}
+
+func (e *Equipper) fenceWaiting(reason string, postconditionCanRecover bool) {
+	if e == nil || e.waitingID == 0 {
+		return
+	}
+	if e.reconcileFence == nil {
+		e.reconcileFence = make(map[uint8]equipReconcileFence)
+	}
+	if existing, ok := e.reconcileFence[e.waitingSlot]; ok && !existing.postconditionCanRecover {
+		return
+	}
+	e.reconcileFence[e.waitingSlot] = equipReconcileFence{
+		reason:                  reason,
+		postconditionCanRecover: postconditionCanRecover,
+		itemID:                  e.waitingID,
+		dropID:                  e.waitingDropID,
+		pickRoom:                e.waitingPickRoom,
+		pickX:                   e.waitingPickX,
+		pickY:                   e.waitingPickY,
+		sendRevision:            e.waitingRevision,
+		conflictRev:             e.waitingConflictRev,
+		blockedRev:              e.inventory.Revision(),
+	}
+}
+
+func (e *Equipper) markWaitingProtocolConflict(reason string) {
+	if e == nil || !e.waiting {
+		return
+	}
+	e.waitingReceiptConflict = true
+	if e.waitingConflictReason == "" {
+		e.waitingConflictReason = reason
+	}
+	// Keep the arbiter and transaction open until packet 141 or session teardown,
+	// but expose recovery immediately so no stale source coordinate can be retried.
+	e.fenceWaiting(e.waitingConflictReason, false)
 }
 
 // finish đóng lại một lệnh mặc đang chờ.
 func (e *Equipper) finish(now time.Time, success bool, reason string) {
 	id := e.waitingID
+	slot := e.waitingSlot
+	dropID := e.waitingDropID
+	if success && !e.waitingTransactionConfirmed() {
+		e.fenceWaiting("postcondition_lost_after_switch_end", true)
+		success = false
+		reason = "postcondition_lost"
+	}
 	if success {
 		e.equipped++
-		e.log.Event("EQUIP_OK", "slot", gsitem.SlotName(e.waitingSlot))
+		e.log.Event("EQUIP_CONFIRMED",
+			"item_id", id,
+			"slot", gsitem.SlotName(slot),
+			"replaces_item_id", dropID,
+			"confirmation", reason)
 		delete(e.failures, id)
-		// s2c_switchitem và s2c_syncitem không có thứ tự bảo đảm. Giữ cả ô ngoài
-		// vòng chọn tới khi inventory xác nhận đúng món đã ở RoomEquip; hết timeout
-		// vẫn thử lại để tự chữa trường hợp mất gói đồng bộ.
-		item, found := e.inventory.FindID(id)
-		if found && item.Room == gsitem.RoomEquip && item.X == e.waitingSlot {
-			delete(e.retryAt, id)
-			delete(e.pendingSlot, e.waitingSlot)
-		} else {
-			until := now.Add(e.config.AutoEquipTimeout)
-			e.retryAt[id] = until
-			e.pendingSlot[e.waitingSlot] = pendingEquipSync{itemID: id, until: until}
-		}
+		delete(e.retryAt, id)
 		// Vừa đổi đồ xong thì ảnh chụp túi đã khác; rà lại ngay ở nhịp sau để
 		// mặc nốt những ô còn lại thay vì đợi hết chu kỳ.
 		e.nextScan = now.Add(e.config.AutoEquipDelay)
@@ -579,17 +1013,46 @@ func (e *Equipper) finish(now time.Time, success bool, reason string) {
 		retryDelay := e.retryDelay(reason, e.failures[id])
 		e.retryAt[id] = now.Add(retryDelay)
 		e.log.Event("EQUIP_REJECTED",
-			"slot", gsitem.SlotName(e.waitingSlot),
+			"item_id", id,
+			"slot", gsitem.SlotName(slot),
+			"replaces_item_id", dropID,
 			"reason", reason,
+			"receipt_seen", e.waitingReceipt,
 			"char_level", e.lastLevel,
 			"retry_in", retryDelay)
 		e.nextScan = now.Add(e.config.AutoEquipDelay)
 	}
-	e.waiting = false
-	e.waitingID = 0
+	e.clearWaiting()
 	if e.arbiter != nil {
 		e.arbiter.Release("equipper")
 	}
+}
+
+func (e *Equipper) waitingTransactionConfirmed() bool {
+	return e.inventory.EquipTransactionConfirmed(e.waitingID, e.waitingDropID,
+		e.waitingPickRoom, e.waitingPickX, e.waitingPickY, e.waitingSlot)
+}
+
+func (e *Equipper) clearWaiting() {
+	e.waiting = false
+	e.waitingID = 0
+	e.waitingDropID = 0
+	e.waitingPickRoom = 0
+	e.waitingPickX = 0
+	e.waitingPickY = 0
+	e.waitingSlot = 0
+	e.waitingSent = time.Time{}
+	e.waitingRevision = 0
+	e.waitingReceipt = false
+	e.waitingReceiptAt = time.Time{}
+	e.waitingTerminalUntil = time.Time{}
+	e.waitingReceiptConflict = false
+	e.waitingConflictReason = ""
+	e.waitingResult = gsitem.SwitchResult{}
+	e.waitingConfirmed = false
+	e.waitingConfirmation = ""
+	e.waitingConflictRev = 0
+	e.waitingConflictLog = false
 }
 
 // retryDelay phân biệt từ chối thật với lỗi vận chuyển tạm thời. bSuccess=0 có

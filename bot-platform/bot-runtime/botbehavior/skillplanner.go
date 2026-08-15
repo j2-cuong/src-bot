@@ -251,7 +251,17 @@ type SkillPlanner struct {
 	formationDeadline time.Time
 	formationRetries  int
 	lastFormationLog  time.Time
-	itemSwitchSeen    bool
+
+	// Native item switches are one transaction spanning result 126 through
+	// terminal 141. Keep both exact item identities and the original source
+	// coordinates until the terminal marker drains the operation.
+	itemSwitchPick     gsitem.Item
+	itemSwitchDropID   uint32
+	itemSwitchSlot     uint8
+	itemSwitchRevision uint64
+	itemSwitchSeen     bool
+	itemSwitchResult   gsitem.SwitchResult
+	itemSwitchRecovery string
 
 	// Allocation admission is deliberately separate from the item arbiter. A
 	// queued planner keeps its old skill table and may continue combat; only an
@@ -321,6 +331,12 @@ func (p *SkillPlanner) Tick(now time.Time, sessionGeneration uint64) bool {
 	if p.state != SkillPlannerIDLE && p.state != SkillPlannerFailedSafe && p.quiesce != nil {
 		safe, known := p.quiesce.SkillPlannerSafeZone()
 		if !known || !safe {
+			if _, waiting := p.pendingEquip(); waiting && p.itemSwitchPick.ID != 0 {
+				// A sent native switch still owns terminal 141. Releasing the item
+				// lane here would let its late terminal end a newer transaction.
+				p.requestPendingEquipRecovery(now, "equip_safe_zone_lost")
+				return p.holdStill()
+			}
 			// Khi reset đã được gửi, server có thể đã áp dụng dù biên nhận chưa
 			// tới. Giữ nguyên FSM và đứng yên cho tới khi trở lại khu an toàn.
 			if !p.dangerous && p.resetRequestID == "" {
@@ -345,50 +361,69 @@ func (p *SkillPlanner) Tick(now time.Time, sessionGeneration uint64) bool {
 // FAILED_SAFE TRƯỚC tẩy tủy không giữ bot (an toàn để chơi tiếp, thử lại sau
 // backoff); FAILED_SAFE SAU tẩy tủy thì giữ đứng yên — thà đứng yên còn hơn
 // đánh với bảng kỹ năng nửa chừng.
-// Handle consumes equip acknowledgements for manual/formation operations sent
-// directly by the planner. Some server builds send only s2c_switchitem and no
-// follow-up item sync, so the local inventory must apply the confirmed swap.
+// Handle consumes the complete native switch transaction for manual/formation
+// equipment. Result 126 is authoritative for the swap, but operation ownership
+// is retained until terminal 141 so a late end marker cannot terminate a newer
+// request.
 func (p *SkillPlanner) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	if p == nil || p.inventory == nil {
 		return false
 	}
-	template, slot, waiting := p.pendingEquip()
-	if !waiting {
+	slot, waiting := p.pendingEquip()
+	if !waiting || p.itemSwitchPick.ID == 0 || p.itemSwitchSlot != slot {
 		return false
 	}
 	switch packet.Protocol {
 	case gsitem.ProtocolSwitchResult:
 		result, ok := gsitem.ParseSwitchResult(packet.Payload)
 		if !ok {
-			return false
+			p.requestPendingEquipRecovery(now, "equip_malformed_result")
+			return true
+		}
+		if !p.matchesPendingEquipResult(result) {
+			p.requestPendingEquipRecovery(now, "equip_result_endpoint_mismatch")
+			return true
+		}
+		if p.itemSwitchSeen {
+			if result != p.itemSwitchResult {
+				p.requestPendingEquipRecovery(now, "equip_contradictory_result")
+				return true
+			}
+			if result.Success {
+				p.reconcilePendingEquip()
+			}
+			return true
 		}
 		p.itemSwitchSeen = true
-		if !result.Success {
-			p.finishPendingEquip(now, false, "equip_rejected")
-			return true
+		p.itemSwitchResult = result
+		p.armPendingEquipTerminalDeadline(now)
+		reconciled, confirmed := gsitem.SwitchConflict, false
+		if result.Success {
+			reconciled, confirmed = p.reconcilePendingEquip()
 		}
-		_, bag, hasEquipped, hasBag := p.findItem(template)
-		if hasEquipped {
-			return true
-		}
-		if !hasBag || result.PickRoom != bag.Room || result.PickX != bag.X ||
-			result.PickY != bag.Y || result.DropRoom != gsitem.RoomEquip ||
-			result.DropX != slot || result.DropY != 0 {
-			p.finishPendingEquip(now, false, "equip_result_mismatch")
-			return true
-		}
-		if !p.inventory.ApplyEquipResult(result, bag.ID) {
-			p.finishPendingEquip(now, false, "equip_inventory_changed")
-			return true
-		}
-		p.log.Event("SKILL_ITEM_SWITCH_APPLIED", "item_id", bag.ID,
-			"slot", gsitem.SlotName(slot), "outbound", false)
+		p.log.Event("SKILL_ITEM_SWITCH_RECEIPT", "item_id", p.itemSwitchPick.ID,
+			"replaces_item_id", p.itemSwitchDropID, "slot", gsitem.SlotName(slot),
+			"success", result.Success, "reconcile", reconciled,
+			"confirmed", confirmed, "outbound", false)
 		return true
 	case gsitem.ProtocolSwitchEnd:
-		// Two early server rejection paths emit only the end marker. A successful
-		// switch always emitted protocol 126 first.
-		if !p.itemSwitchSeen {
+		switch {
+		case p.itemSwitchRecovery != "":
+			return true
+		case !p.itemSwitchSeen:
 			p.finishPendingEquip(now, false, "equip_result_missing")
+		case !p.itemSwitchResult.Success:
+			p.finishPendingEquip(now, false, "equip_rejected")
+		default:
+			reconciled, confirmed := p.reconcilePendingEquip()
+			if reconciled == gsitem.SwitchConflict || !confirmed {
+				p.requestPendingEquipRecovery(now, "equip_reconcile_conflict")
+				return true
+			}
+			p.log.Event("SKILL_ITEM_SWITCH_CONFIRMED", "item_id", p.itemSwitchPick.ID,
+				"replaces_item_id", p.itemSwitchDropID, "slot", gsitem.SlotName(slot),
+				"reconcile", reconciled, "outbound", false)
+			p.confirmPendingEquip(now)
 		}
 		return true
 	default:
@@ -396,23 +431,103 @@ func (p *SkillPlanner) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	}
 }
 
-func (p *SkillPlanner) pendingEquip() (gsitem.Template, uint8, bool) {
+func (p *SkillPlanner) pendingEquip() (uint8, bool) {
 	switch {
 	case p.state == SkillPlannerBookEnsure && p.bookStage == bookStageWaitEquip:
-		return p.bookWanted, gsitem.SlotBook, true
+		return gsitem.SlotBook, true
 	case p.state == SkillPlannerFormationEnsure && p.formationStage == formationStageWaitEquip:
-		return formationTemplate, gsitem.SlotZhen, true
+		return gsitem.SlotZhen, true
 	default:
-		return gsitem.Template{}, 0, false
+		return 0, false
 	}
 }
 
 func (p *SkillPlanner) finishPendingEquip(now time.Time, success bool, reason string) {
+	p.clearPendingEquip()
 	if p.state == SkillPlannerBookEnsure {
 		p.finishBook(now, success, reason)
 		return
 	}
 	p.finishFormation(now, success, reason)
+}
+
+func (p *SkillPlanner) confirmPendingEquip(now time.Time) {
+	state := p.state
+	p.clearPendingEquip()
+	if state == SkillPlannerBookEnsure {
+		// Training is a separate operation. Return to the normal book tick so it
+		// can start only after terminal 141 has drained this native switch.
+		p.bookStage = bookStageNone
+		return
+	}
+	p.finishFormation(now, true, "equipped")
+}
+
+func (p *SkillPlanner) beginPendingEquip(pick gsitem.Item, dropID uint32, slot uint8, revision uint64) {
+	p.itemSwitchPick = pick
+	p.itemSwitchDropID = dropID
+	p.itemSwitchSlot = slot
+	p.itemSwitchRevision = revision
+	p.itemSwitchSeen = false
+	p.itemSwitchResult = gsitem.SwitchResult{}
+	p.itemSwitchRecovery = ""
+}
+
+func (p *SkillPlanner) armPendingEquipTerminalDeadline(now time.Time) {
+	switch {
+	case p.state == SkillPlannerBookEnsure && p.bookStage == bookStageWaitEquip:
+		p.bookDeadline = now.Add(skillPlannerItemTimeout)
+	case p.state == SkillPlannerFormationEnsure && p.formationStage == formationStageWaitEquip:
+		p.formationDeadline = now.Add(skillPlannerItemTimeout)
+	}
+}
+
+func (p *SkillPlanner) clearPendingEquip() {
+	p.itemSwitchPick = gsitem.Item{}
+	p.itemSwitchDropID = 0
+	p.itemSwitchSlot = 0
+	p.itemSwitchRevision = 0
+	p.itemSwitchSeen = false
+	p.itemSwitchResult = gsitem.SwitchResult{}
+	p.itemSwitchRecovery = ""
+}
+
+func (p *SkillPlanner) matchesPendingEquipResult(result gsitem.SwitchResult) bool {
+	return result.PickRoom == p.itemSwitchPick.Room && result.PickX == p.itemSwitchPick.X &&
+		result.PickY == p.itemSwitchPick.Y && result.DropRoom == gsitem.RoomEquip &&
+		result.DropX == p.itemSwitchSlot && result.DropY == 0
+}
+
+func (p *SkillPlanner) reconcilePendingEquip() (gsitem.SwitchReconcileResult, bool) {
+	if p.inventory == nil || !p.itemSwitchSeen || !p.itemSwitchResult.Success ||
+		p.itemSwitchPick.ID == 0 {
+		return gsitem.SwitchConflict, false
+	}
+	reconciled := p.inventory.ReconcileEquipResult(p.itemSwitchResult,
+		p.itemSwitchPick.ID, p.itemSwitchDropID)
+	if reconciled == gsitem.SwitchConflict {
+		return reconciled, false
+	}
+	confirmed := p.inventory.EquipTransactionConfirmed(p.itemSwitchPick.ID,
+		p.itemSwitchDropID, p.itemSwitchPick.Room, p.itemSwitchPick.X,
+		p.itemSwitchPick.Y, p.itemSwitchSlot)
+	return reconciled, confirmed
+}
+
+func (p *SkillPlanner) requestPendingEquipRecovery(now time.Time, reason string) {
+	if p == nil || p.itemSwitchRecovery != "" {
+		return
+	}
+	p.itemSwitchRecovery = reason
+	p.recoveryRequested = true
+	p.log.Error("SKILL_ITEM_SWITCH_RECOVERY_REQUIRED", "reason", reason,
+		"item_id", p.itemSwitchPick.ID, "replaces_item_id", p.itemSwitchDropID,
+		"slot", gsitem.SlotName(p.itemSwitchSlot),
+		"send_revision", p.itemSwitchRevision,
+		"inventory_revision", p.inventory.Revision(), "outbound", false)
+	if p.quiesce != nil {
+		p.quiesce.SkillPlannerRequestRecovery(reason)
+	}
 }
 
 func (p *SkillPlanner) holdStill() bool {
@@ -1182,7 +1297,7 @@ func (p *SkillPlanner) enterBookEnsure(now time.Time) {
 	p.bookTrainDeadline = time.Time{}
 	p.bookTrained = false
 	p.bookDeferredUntil = time.Time{}
-	p.itemSwitchSeen = false
+	p.clearPendingEquip()
 	p.bookDeadline = now.Add(skillPlannerBagTimeout)
 	p.acquireArbiter(now)
 }
@@ -1211,7 +1326,7 @@ func (p *SkillPlanner) tickBookEnsure(now time.Time) {
 		return
 	}
 	_, _, hasEquipped, hasBag := p.findItem(p.bookWanted)
-	if hasEquipped {
+	if hasEquipped && p.bookStage != bookStageWaitEquip {
 		p.tickBookTrain(now)
 		return
 	}
@@ -1276,24 +1391,30 @@ func (p *SkillPlanner) tickBookEnsure(now time.Time) {
 			p.finishBook(now, false, "book_missing_before_use")
 			return
 		}
-		p.itemSwitchSeen = false
 		if p.limiter != nil && !p.limiter.Allow(now) {
 			return
 		}
-		if !p.sendPacket(gsitem.BuildUseItem(bag.Room, bag.X, bag.Y), "book_use") {
+		pick, drop, dropOccupied, revision, endpointsOK := p.inventory.EquipEndpoints(bag.ID, gsitem.SlotBook)
+		if !endpointsOK || pick.Template != p.bookWanted {
+			p.finishBook(now, false, "book_equip_endpoint_conflict")
 			return
 		}
+		dropID := uint32(0)
+		if dropOccupied {
+			dropID = drop.ID
+		}
+		if !p.sendPacket(gsitem.BuildUseItem(pick.Room, pick.X, pick.Y), "book_use") {
+			return
+		}
+		p.beginPendingEquip(pick, dropID, gsitem.SlotBook, revision)
 		p.bookStage = bookStageWaitEquip
 		p.bookDeadline = now.Add(skillPlannerItemTimeout)
-		p.log.Event("SKILL_BOOK_USE_SENT", "room", bag.Room, "x", bag.X, "y", bag.Y, "outbound", true)
+		p.log.Event("SKILL_BOOK_USE_SENT", "item_id", pick.ID,
+			"replaces_item_id", dropID, "room", pick.Room, "x", pick.X, "y", pick.Y,
+			"inventory_revision", revision, "outbound", true)
 	case bookStageWaitEquip:
-		_, _, hasEquipped, _ := p.findItem(p.bookWanted)
-		if hasEquipped {
-			p.tickBookTrain(now)
-			return
-		}
 		if now.After(p.bookDeadline) {
-			p.finishBook(now, false, "book_equip_timeout")
+			p.requestPendingEquipRecovery(now, "book_equip_terminal_timeout")
 		}
 	}
 }
@@ -1450,7 +1571,7 @@ func (p *SkillPlanner) enterFormationEnsure(now time.Time) {
 	p.setState(now, SkillPlannerFormationEnsure)
 	p.formationStage = formationStageNone
 	p.formationRetries = 0
-	p.itemSwitchSeen = false
+	p.clearPendingEquip()
 	p.formationDeadline = now.Add(skillPlannerBagTimeout)
 	p.acquireArbiter(now)
 }
@@ -1468,7 +1589,7 @@ func (p *SkillPlanner) tickFormationEnsure(now time.Time) {
 		return
 	}
 	_, _, hasEquipped, _ := p.findItem(formationTemplate)
-	if hasEquipped {
+	if hasEquipped && p.formationStage != formationStageWaitEquip {
 		p.finishFormation(now, true, "already_equipped")
 		return
 	}
@@ -1534,24 +1655,29 @@ func (p *SkillPlanner) tickFormationEnsure(now time.Time) {
 			p.finishFormation(now, false, "formation_missing_before_equip")
 			return
 		}
-		p.itemSwitchSeen = false
 		if p.limiter != nil && !p.limiter.Allow(now) {
 			return
 		}
-		if !p.sendPacket(gsitem.BuildEquip(item.Room, item.X, item.Y, gsitem.SlotZhen), "formation_equip") {
+		pick, drop, dropOccupied, revision, endpointsOK := p.inventory.EquipEndpoints(item.ID, gsitem.SlotZhen)
+		if !endpointsOK || pick.Template != formationTemplate {
+			p.finishFormation(now, false, "formation_equip_endpoint_conflict")
 			return
 		}
+		dropID := uint32(0)
+		if dropOccupied {
+			dropID = drop.ID
+		}
+		if !p.sendPacket(gsitem.BuildEquip(pick.Room, pick.X, pick.Y, gsitem.SlotZhen), "formation_equip") {
+			return
+		}
+		p.beginPendingEquip(pick, dropID, gsitem.SlotZhen, revision)
 		p.formationStage = formationStageWaitEquip
 		p.formationDeadline = now.Add(skillPlannerItemTimeout)
-		p.log.Event("SKILL_FORMATION_EQUIP_SENT", "outbound", true)
+		p.log.Event("SKILL_FORMATION_EQUIP_SENT", "item_id", pick.ID,
+			"replaces_item_id", dropID, "inventory_revision", revision, "outbound", true)
 	case formationStageWaitEquip:
-		_, _, hasEquipped, _ := p.findItem(formationTemplate)
-		if hasEquipped {
-			p.finishFormation(now, true, "equipped")
-			return
-		}
 		if now.After(p.formationDeadline) {
-			p.finishFormation(now, false, "formation_equip_timeout")
+			p.requestPendingEquipRecovery(now, "formation_equip_terminal_timeout")
 		}
 	}
 }
@@ -1623,6 +1749,7 @@ func (p *SkillPlanner) requestDangerousRecovery(now time.Time) {
 func (p *SkillPlanner) abortRun(now time.Time, reason string) {
 	p.releaseArbiter()
 	p.releaseAllocationAdmission(now)
+	p.clearPendingEquip()
 	p.log.Event("SKILL_ALLOC_ABORTED", "reason", reason, "state", p.state, "outbound", false)
 	p.resetRequestID = ""
 	p.resolvedKey = ""
@@ -1639,6 +1766,7 @@ func (p *SkillPlanner) Close(now time.Time) {
 	}
 	p.releaseArbiter()
 	p.releaseAllocationAdmission(now)
+	p.clearPendingEquip()
 }
 
 // MandatoryPending reports whether a safe, fully identified character still
@@ -1852,11 +1980,12 @@ func (p *SkillPlanner) findItem(template gsitem.Template) (equipped, bag gsitem.
 	if p.inventory == nil {
 		return gsitem.Item{}, gsitem.Item{}, false, false
 	}
+	slot, slotKnown := gsitem.EquipSlot(template.Detail)
 	for _, item := range p.inventory.Snapshot() {
 		if item.Template != template {
 			continue
 		}
-		if item.Room == gsitem.RoomEquip && !hasEquipped {
+		if item.Room == gsitem.RoomEquip && item.Y == 0 && (!slotKnown || item.X == slot) && !hasEquipped {
 			equipped, hasEquipped = item, true
 		}
 		if isBagRoom(item.Room) && !hasBag {

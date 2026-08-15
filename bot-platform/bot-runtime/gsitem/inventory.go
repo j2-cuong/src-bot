@@ -95,9 +95,25 @@ func (item Item) HasSyncFields(fields SyncFields) bool {
 
 // Inventory giữ toàn bộ vật phẩm bot biết. An toàn khi dùng từ nhiều goroutine.
 type Inventory struct {
-	mu       sync.RWMutex
-	items    map[uint32]Item
-	revision uint64
+	mu               sync.RWMutex
+	items            map[uint32]Item
+	revision         uint64
+	recoveryRequired bool
+	recoveryDetail   InventoryRecoveryDetail
+}
+
+// InventoryRecoveryDetail records an authoritative packet that cannot be
+// represented without violating the native one-item-per-coordinate invariant.
+type InventoryRecoveryDetail struct {
+	Reason           string
+	IncomingItemID   uint32
+	OccupantItemID   uint32
+	OccupantCount    int
+	Room             uint8
+	X                uint8
+	Y                uint8
+	IncomingTemplate Template
+	Revision         uint64
 }
 
 // NewInventory tạo một túi đồ rỗng.
@@ -202,9 +218,52 @@ func (i *Inventory) applySync(payload []byte) {
 		if previous == item {
 			return
 		}
+	} else if occupantID, occupantCount := i.coordinateOccupant(item.Room, item.X, item.Y, id); occupantCount != 0 {
+		// Match native KItemRoom::DropItemDirectly: an occupied destination rejects
+		// the incoming item. Never evict the existing occupant or fabricate a move;
+		// only a fresh login snapshot can rebuild the missing switch history safely.
+		detail := InventoryRecoveryDetail{
+			Reason:           "new_item_coordinate_occupied",
+			IncomingItemID:   id,
+			OccupantItemID:   occupantID,
+			OccupantCount:    occupantCount,
+			Room:             item.Room,
+			X:                item.X,
+			Y:                item.Y,
+			IncomingTemplate: item.Template,
+		}
+		if !i.recoveryRequired || !sameInventoryRecovery(i.recoveryDetail, detail) {
+			i.revision++
+			detail.Revision = i.revision
+			i.recoveryDetail = detail
+			i.recoveryRequired = true
+		}
+		return
 	}
 	i.items[id] = item
 	i.revision++
+}
+
+func (i *Inventory) coordinateOccupant(room, x, y uint8, exceptID uint32) (uint32, int) {
+	var selected uint32
+	count := 0
+	for id, existing := range i.items {
+		if id == exceptID || existing.Room != room || existing.X != x || existing.Y != y {
+			continue
+		}
+		count++
+		if selected == 0 || id < selected {
+			selected = id
+		}
+	}
+	return selected, count
+}
+
+func sameInventoryRecovery(left, right InventoryRecoveryDetail) bool {
+	return left.Reason == right.Reason && left.IncomingItemID == right.IncomingItemID &&
+		left.OccupantItemID == right.OccupantItemID && left.OccupantCount == right.OccupantCount &&
+		left.Room == right.Room && left.X == right.X && left.Y == right.Y &&
+		left.IncomingTemplate == right.IncomingTemplate
 }
 
 func mergeMissingSyncFields(item *Item, previous Item) {
@@ -314,13 +373,37 @@ func (i *Inventory) FindAt(room, x, y uint8) (Item, bool) {
 	return Item{}, false
 }
 
-// ApplySwitch đổi chỗ đúng hai vật phẩm kỳ vọng theo kết quả của gói
+// SwitchEndpoints captures the source item and current destination occupant
+// under one lock so a switch transaction never combines two revisions.
+func (i *Inventory) SwitchEndpoints(itemID uint32, dropRoom, dropX, dropY uint8) (pick Item, drop Item, dropOccupied bool, revision uint64, ok bool) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	pick, ok = i.items[itemID]
+	if !ok || !IsBagRoom(pick.Room) {
+		return Item{}, Item{}, false, i.revision, false
+	}
+	atPick, pickFound, pickUnique := i.findUniqueAt(pick.Room, pick.X, pick.Y)
+	if !pickFound || !pickUnique || atPick.ID != itemID {
+		return Item{}, Item{}, false, i.revision, false
+	}
+	drop, dropOccupied, ok = i.findUniqueAt(dropRoom, dropX, dropY)
+	if !ok {
+		return Item{}, Item{}, false, i.revision, false
+	}
+	return pick, drop, dropOccupied, i.revision, true
+}
+
+// EquipEndpoints is the equipment-slot specialization of SwitchEndpoints.
+func (i *Inventory) EquipEndpoints(itemID uint32, slot uint8) (pick Item, drop Item, dropOccupied bool, revision uint64, ok bool) {
+	return i.SwitchEndpoints(itemID, RoomEquip, slot, 0)
+}
+
+// ReconcileSwitch đổi chỗ đúng hai vật phẩm kỳ vọng theo kết quả của gói
 // s2c_switchitem (126): item ở pick chuyển về drop, item ở drop chuyển về pick.
 //
-// Server chỉ gửi gói kết quả này sau lệnh mặc đồ, KHÔNG gửi thêm s2c_syncitem
-// (98), nên nơi xử lý kết quả phải tự cập nhật túi cục bộ nếu không muốn chờ
-// đợi vô ích. Kiểm tra và đổi chỗ diễn ra trong cùng một critical section để
-// không thể cập nhật nửa chừng khi inventory đổi giữa hai lần tra cứu.
+// Packet 126 is the position authority and may not be followed by s2c_syncitem
+// (98), so the caller must apply it locally. expectedDropID may be zero for an
+// empty destination such as an unused equipment or extended-bag slot.
 type SwitchReconcileResult uint8
 
 const (
@@ -334,62 +417,172 @@ const (
 func (i *Inventory) ReconcileSwitch(result SwitchResult, expectedPickID, expectedDropID uint32) SwitchReconcileResult {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	fromPick, pickOK := i.findAt(result.PickRoom, result.PickX, result.PickY)
-	fromDrop, dropOK := i.findAt(result.DropRoom, result.DropX, result.DropY)
-	if pickOK && dropOK && fromPick.ID == expectedDropID && fromDrop.ID == expectedPickID {
+	if !result.Success || expectedPickID == 0 {
+		return SwitchConflict
+	}
+	fromPick, pickOK := i.items[expectedPickID]
+	if !pickOK {
+		return SwitchConflict
+	}
+	if fromPick.Room == result.DropRoom && fromPick.X == result.DropX && fromPick.Y == result.DropY {
+		atDrop, dropFound, dropUnique := i.findUniqueAt(result.DropRoom, result.DropX, result.DropY)
+		if !dropFound || !dropUnique || atDrop.ID != expectedPickID {
+			return SwitchConflict
+		}
+		if expectedDropID != 0 {
+			displaced, displacedOK := i.items[expectedDropID]
+			if !displacedOK || displaced.Room != result.PickRoom || displaced.X != result.PickX ||
+				displaced.Y != result.PickY {
+				return SwitchConflict
+			}
+			atPick, pickFound, pickUnique := i.findUniqueAt(result.PickRoom, result.PickX, result.PickY)
+			if !pickFound || !pickUnique || atPick.ID != expectedDropID {
+				return SwitchConflict
+			}
+		} else if _, pickFound, pickUnique := i.findUniqueAt(result.PickRoom, result.PickX, result.PickY); pickFound || !pickUnique {
+			return SwitchConflict
+		}
 		return SwitchAlreadyApplied
 	}
-	if !pickOK || !dropOK || fromPick.ID != expectedPickID || fromDrop.ID != expectedDropID {
+	if fromPick.Room != result.PickRoom || fromPick.X != result.PickX || fromPick.Y != result.PickY {
+		return SwitchConflict
+	}
+	atPick, pickFound, pickUnique := i.findUniqueAt(result.PickRoom, result.PickX, result.PickY)
+	if !pickFound || !pickUnique || atPick.ID != expectedPickID {
+		return SwitchConflict
+	}
+	fromDrop, dropFound, dropUnique := i.findUniqueAt(result.DropRoom, result.DropX, result.DropY)
+	if !dropUnique {
+		return SwitchConflict
+	}
+	if expectedDropID == 0 {
+		if dropFound {
+			return SwitchConflict
+		}
+	} else if !dropFound || fromDrop.ID != expectedDropID {
 		return SwitchConflict
 	}
 	fromPick.Room = result.DropRoom
 	fromPick.X = result.DropX
 	fromPick.Y = result.DropY
 	i.items[fromPick.ID] = fromPick
-	fromDrop.Room = result.PickRoom
-	fromDrop.X = result.PickX
-	fromDrop.Y = result.PickY
-	i.items[fromDrop.ID] = fromDrop
-	i.revision++
-	return SwitchApplied
-}
-
-func (i *Inventory) ApplySwitch(result SwitchResult, expectedPickID, expectedDropID uint32) (uint32, uint32) {
-	if i.ReconcileSwitch(result, expectedPickID, expectedDropID) == SwitchConflict {
-		return 0, 0
-	}
-	return expectedPickID, expectedDropID
-}
-
-// ApplyEquipResult applies a successful equip result when the server does not
-// follow it with an item-sync packet. The destination slot may be empty.
-func (i *Inventory) ApplyEquipResult(result SwitchResult, expectedPickID uint32) bool {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	if atDrop, ok := i.findAt(result.DropRoom, result.DropX, result.DropY); ok &&
-		atDrop.ID == expectedPickID && result.DropRoom == RoomEquip {
-		return true
-	}
-	fromPick, pickOK := i.findAt(result.PickRoom, result.PickX, result.PickY)
-	if !pickOK || fromPick.ID != expectedPickID || result.DropRoom != RoomEquip {
-		return false
-	}
-	fromDrop, dropOK := i.findAt(result.DropRoom, result.DropX, result.DropY)
-	if dropOK && fromDrop.ID == expectedPickID {
-		return false
-	}
-	fromPick.Room = result.DropRoom
-	fromPick.X = result.DropX
-	fromPick.Y = result.DropY
-	i.items[fromPick.ID] = fromPick
-	if dropOK {
+	if expectedDropID != 0 {
 		fromDrop.Room = result.PickRoom
 		fromDrop.X = result.PickX
 		fromDrop.Y = result.PickY
 		i.items[fromDrop.ID] = fromDrop
 	}
 	i.revision++
-	return true
+	return SwitchApplied
+}
+
+// ReconcileEquipResult applies a successful equipment switch against the exact
+// items observed when the request was sent. expectedDropID is zero only when
+// the equipment slot was empty. This prevents a late receipt from swapping an
+// unrelated item after the bag or the currently worn equipment has changed.
+func (i *Inventory) ReconcileEquipResult(result SwitchResult, expectedPickID, expectedDropID uint32) SwitchReconcileResult {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.reconcileEquipResult(result, expectedPickID, expectedDropID)
+}
+
+func (i *Inventory) reconcileEquipResult(result SwitchResult, expectedPickID, expectedDropID uint32) SwitchReconcileResult {
+	if !result.Success || expectedPickID == 0 || result.DropRoom != RoomEquip || result.DropY != 0 {
+		return SwitchConflict
+	}
+
+	fromPick, pickOK := i.items[expectedPickID]
+	if !pickOK {
+		return SwitchConflict
+	}
+	// The result can be delivered twice. Once the exact item is uniquely in the
+	// exact equipment slot, never replay the swap and put it back in bag.
+	if fromPick.Room == result.DropRoom && fromPick.X == result.DropX && fromPick.Y == result.DropY {
+		atDrop, dropOK, dropUnique := i.findUniqueAt(result.DropRoom, result.DropX, result.DropY)
+		if !dropOK || !dropUnique || atDrop.ID != expectedPickID {
+			return SwitchConflict
+		}
+		if expectedDropID != 0 {
+			displaced, displacedOK := i.items[expectedDropID]
+			if !displacedOK || displaced.Room != result.PickRoom || displaced.X != result.PickX ||
+				displaced.Y != result.PickY {
+				return SwitchConflict
+			}
+			atPick, pickFound, pickUnique := i.findUniqueAt(result.PickRoom, result.PickX, result.PickY)
+			if !pickFound || !pickUnique || atPick.ID != expectedDropID {
+				return SwitchConflict
+			}
+		} else if _, pickFound, pickUnique := i.findUniqueAt(result.PickRoom, result.PickX, result.PickY); pickFound || !pickUnique {
+			return SwitchConflict
+		}
+		return SwitchAlreadyApplied
+	}
+	if fromPick.Room != result.PickRoom || fromPick.X != result.PickX || fromPick.Y != result.PickY {
+		return SwitchConflict
+	}
+	atPick, pickFound, pickUnique := i.findUniqueAt(result.PickRoom, result.PickX, result.PickY)
+	if !pickFound || !pickUnique || atPick.ID != expectedPickID {
+		return SwitchConflict
+	}
+	fromDrop, dropOK, dropUnique := i.findUniqueAt(result.DropRoom, result.DropX, result.DropY)
+	if !dropUnique {
+		return SwitchConflict
+	}
+	if expectedDropID == 0 {
+		if dropOK {
+			return SwitchConflict
+		}
+	} else if !dropOK || fromDrop.ID != expectedDropID {
+		return SwitchConflict
+	}
+
+	fromPick.Room = result.DropRoom
+	fromPick.X = result.DropX
+	fromPick.Y = result.DropY
+	i.items[fromPick.ID] = fromPick
+	if expectedDropID != 0 {
+		fromDrop.Room = result.PickRoom
+		fromDrop.X = result.PickX
+		fromDrop.Y = result.PickY
+		i.items[fromDrop.ID] = fromDrop
+	}
+	i.revision++
+	return SwitchApplied
+}
+
+// IsEquipped verifies the transaction's only success condition: the exact item
+// id occupies the exact equipment slot reported to the server.
+func (i *Inventory) IsEquipped(itemID uint32, slot uint8) bool {
+	if itemID == 0 {
+		return false
+	}
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	item, ok := i.items[itemID]
+	return ok && item.Room == RoomEquip && item.X == slot && item.Y == 0
+}
+
+// EquipTransactionConfirmed verifies both sides of a replacement. For an empty
+// destination expectedDropID is zero, the original source cell must be empty.
+// For a replacement, the exact old item must occupy that original source cell.
+func (i *Inventory) EquipTransactionConfirmed(expectedPickID, expectedDropID uint32,
+	pickRoom, pickX, pickY, slot uint8) bool {
+
+	if expectedPickID == 0 {
+		return false
+	}
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	atDrop, dropFound, dropUnique := i.findUniqueAt(RoomEquip, slot, 0)
+	if !dropFound || !dropUnique || atDrop.ID != expectedPickID {
+		return false
+	}
+	if expectedDropID == 0 {
+		_, pickFound, pickUnique := i.findUniqueAt(pickRoom, pickX, pickY)
+		return !pickFound && pickUnique
+	}
+	atPick, pickFound, pickUnique := i.findUniqueAt(pickRoom, pickX, pickY)
+	return pickFound && pickUnique && atPick.ID == expectedDropID
 }
 
 // findAt tra item theo vị trí, gọi khi đã giữ mu.
@@ -400,6 +593,23 @@ func (i *Inventory) findAt(room, x, y uint8) (Item, bool) {
 		}
 	}
 	return Item{}, false
+}
+
+// findUniqueAt distinguishes an empty position from a corrupted local view
+// containing multiple item IDs at the same coordinates.
+func (i *Inventory) findUniqueAt(room, x, y uint8) (item Item, found bool, unique bool) {
+	unique = true
+	for _, candidate := range i.items {
+		if candidate.Room != room || candidate.X != x || candidate.Y != y {
+			continue
+		}
+		if found {
+			return Item{}, true, false
+		}
+		item = candidate
+		found = true
+	}
+	return item, found, unique
 }
 
 // Snapshot trả về bản sao toàn bộ vật phẩm đang theo dõi.
@@ -436,9 +646,37 @@ func (i *Inventory) SnapshotIfChanged(revision uint64) (items []Item, current ui
 
 // Revision returns the current mutation revision without copying the bag.
 func (i *Inventory) Revision() uint64 {
+	if i == nil {
+		return 0
+	}
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	return i.revision
+}
+
+// RecoveryRequired reports a coordinate conflict that the current incremental
+// inventory can no longer reconcile safely.
+func (i *Inventory) RecoveryRequired() bool {
+	if i == nil {
+		return false
+	}
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.recoveryRequired
+}
+
+// RecoveryDetail returns a stable copy suitable for logging and reconnect
+// routing. Recovery state intentionally lasts for the lifetime of this session.
+func (i *Inventory) RecoveryDetail() (InventoryRecoveryDetail, bool) {
+	if i == nil {
+		return InventoryRecoveryDetail{}, false
+	}
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	if !i.recoveryRequired {
+		return InventoryRecoveryDetail{}, false
+	}
+	return i.recoveryDetail, true
 }
 
 func snapshotItemsLocked(itemsByID map[uint32]Item) []Item {

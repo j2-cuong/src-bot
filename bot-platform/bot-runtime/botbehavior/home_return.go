@@ -30,18 +30,19 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	if currentMapID == b.config.HomeMapID {
 		return taskNotApplicable("already_on_home_map")
 	}
-	onboardingRecovery := b.onboarder != nil && b.onboarder.Active() && !b.itemWorkflowSafeMap()
+	onboardingRecovery := b.onboarder != nil && b.onboarder.BlocksProgression() && !b.itemWorkflowSafeMap()
 	homeTransaction := context.State.PendingOperation == "home_travel" &&
 		b.traveler.targetMapID == b.config.HomeMapID
 	if context.State.PendingOperation == "home_travel" &&
 		(hasLeaseKind(context.State.HeldLeases, LeaseItem) ||
 			hasLeaseKind(context.State.HeldLeases, LeaseDialog)) {
 		if retained, pending := b.organizationTravelWaitLeases(TaskIDReturnHome); pending {
-			// Travel is reconciled from dialog/map snapshots. There is no request ID
-			// or packet receipt that can complete this state.
-			return TaskEvaluation{Status: TaskStatusWaitingSnapshot,
+			// Travel is an active bounded operation. Poll it under the same stable
+			// operation fence until the dialog/map snapshots confirm completion.
+			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
 				TriggerReason: "home_travel_transaction_pending", BlockReason: "travel_state_in_progress",
-				NextEligibleAt: context.Now.Add(homeReturnPollInterval), RequiredLeases: retained}
+				NextEligibleAt: context.Now.Add(homeReturnPollInterval), PendingOperation: "home_travel",
+				RequiredLeases: retained}
 		}
 	}
 	if activity, provided := activityStateFromSnapshot(context.Snapshot); provided && activity.Known && !activity.Normal() {
@@ -50,8 +51,8 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	if b.lifecycleBlocked {
 		return taskParked("character_lifecycle_blocked")
 	}
-	if b.onboarder != nil && b.onboarder.Active() && !onboardingRecovery {
-		return taskParked("onboarding_active")
+	if b.onboarder != nil && b.onboarder.BlocksProgression() && !onboardingRecovery {
+		return taskParked("onboarding_progression_blocked:" + b.onboarder.Phase())
 	}
 	if b.team != nil {
 		teamMutation := b.organizer != nil && organizationTeamMutationPending(b.organizer, context.Now)
@@ -86,9 +87,10 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	}
 	if context.State.PendingOperation == "home_travel" && b.traveler.targetMapID == b.config.HomeMapID {
 		if retained, pending := b.organizationTravelWaitLeases(TaskIDReturnHome); pending {
-			return TaskEvaluation{Status: TaskStatusWaitingSnapshot,
+			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
 				TriggerReason: "home_travel_pending", BlockReason: "travel_state_in_progress",
-				NextEligibleAt: context.Now.Add(homeReturnPollInterval), RequiredLeases: retained}
+				NextEligibleAt: context.Now.Add(homeReturnPollInterval), PendingOperation: "home_travel",
+				RequiredLeases: retained}
 		}
 	}
 	if onboardingRecovery {
@@ -175,10 +177,11 @@ func (b *Bot) stepHomeReturn(context TaskStepContext) TaskStepResult {
 			TriggerReason: "home_map_reached", Result: b.config.HomeMapName}
 	}
 	if retained, pending := b.organizationTravelWaitLeases(TaskIDReturnHome); pending {
-		return TaskStepResult{Status: TaskStatusWaitingSnapshot,
+		return TaskStepResult{Status: TaskStatusWaitingReceipt,
 			TriggerReason: "home_travel_pending", NextEligibleAt: context.Now.Add(homeReturnPollInterval),
-			BlockReason: "travel_state_in_progress", RetainLeases: retained,
-			Result: b.config.HomeMapName}
+			BlockReason: "travel_state_in_progress", PendingOperation: "home_travel",
+			RetainLeases: retained,
+			Result:       b.config.HomeMapName}
 	}
 	return TaskStepResult{Status: TaskStatusCooldown,
 		TriggerReason: "home_talisman_pending", NextEligibleAt: context.Now.Add(homeReturnPollInterval),

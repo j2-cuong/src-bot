@@ -41,6 +41,7 @@ type shardBridgeRequest struct {
 	Online          []shardBridgeOnline                 `json:"online,omitempty"`
 	Offline         []shardBridgeOnline                 `json:"offline,omitempty"`
 	Template        grantqueue.Template                 `json:"template,omitempty"`
+	Mantle          grantqueue.MantleRequest            `json:"mantle,omitempty"`
 	Count           int                                 `json:"count,omitempty"`
 	Target          uint64                              `json:"target,omitempty"`
 	RecipeID        uint16                              `json:"recipe_id,omitempty"`
@@ -78,21 +79,26 @@ type shardBridgeRequest struct {
 }
 
 type shardBridgeOnline struct {
-	Role        string `json:"role"`
-	NowUnixNano int64  `json:"now_unix_nano"`
+	Role              string `json:"role"`
+	NowUnixNano       int64  `json:"now_unix_nano"`
+	RoleID            uint32 `json:"role_id,omitempty"`
+	SessionGeneration uint64 `json:"session_generation,omitempty"`
+	GSID              int    `json:"gs_id,omitempty"`
 }
 
 type shardBridgeResponse struct {
-	RequestID   string                              `json:"request_id,omitempty"`
-	Status      string                              `json:"status,omitempty"`
-	Detail      string                              `json:"detail,omitempty"`
-	Found       bool                                `json:"found,omitempty"`
-	Granted     bool                                `json:"granted,omitempty"`
-	Incident    adminqueue.DefenseIncident          `json:"incident,omitempty"`
-	Buyback     adminqueue.ActivityBuybackCandidate `json:"buyback,omitempty"`
-	Reason      string                              `json:"reason,omitempty"`
-	EffectPhase int                                 `json:"effect_phase,omitempty"`
-	Error       string                              `json:"error,omitempty"`
+	RequestID     string                              `json:"request_id,omitempty"`
+	PayloadSHA256 string                              `json:"payload_sha256,omitempty"`
+	Status        string                              `json:"status,omitempty"`
+	Detail        string                              `json:"detail,omitempty"`
+	Found         bool                                `json:"found,omitempty"`
+	Granted       bool                                `json:"granted,omitempty"`
+	Incident      adminqueue.DefenseIncident          `json:"incident,omitempty"`
+	Buyback       adminqueue.ActivityBuybackCandidate `json:"buyback,omitempty"`
+	Reason        string                              `json:"reason,omitempty"`
+	Mantle        grantqueue.MantleReceipt            `json:"mantle,omitempty"`
+	EffectPhase   int                                 `json:"effect_phase,omitempty"`
+	Error         string                              `json:"error,omitempty"`
 }
 
 type shardBridgeBroker struct {
@@ -208,6 +214,9 @@ func (broker *shardBridgeBroker) process(input shardBridgeRequest) (response sha
 		return response
 	case "grant_item":
 		requestID, err = broker.grant.RequestItemWithID(input.IdempotencyKey, input.Role, input.Template, input.Count, now)
+	case "grant_mantle":
+		requestID, response.PayloadSHA256, err = broker.grant.RequestMantleWithID(
+			input.IdempotencyKey, input.Mantle, now)
 	case "grant_cash":
 		requestID, err = broker.grant.RequestCashWithID(input.IdempotencyKey, input.Role, input.Target, now)
 	case "admin_lifeskill":
@@ -270,6 +279,12 @@ func (broker *shardBridgeBroker) process(input shardBridgeRequest) (response sha
 	case "admin_daily_granted":
 		response.Granted = broker.admin.DailyResourceGranted(input.TeamNumber, input.Role, now)
 		return response
+	case "mantle_receipt":
+		response.Mantle, response.Found, err = broker.grant.MantleReceipt(input.RequestID)
+		if err != nil {
+			response.Error = err.Error()
+		}
+		return response
 	default:
 		err = errors.New("unsupported shard bridge action")
 	}
@@ -301,7 +316,7 @@ func (broker *shardBridgeBroker) finishMutation(requestID string, done chan stru
 
 func shardBridgeMutation(action string) bool {
 	switch action {
-	case "grant_item", "grant_cash", "admin_lifeskill", "admin_daily", "admin_craft_cash",
+	case "grant_item", "grant_mantle", "grant_cash", "admin_lifeskill", "admin_daily", "admin_craft_cash",
 		"admin_recycle", "admin_kimte", "admin_exchange", "admin_exchange_from", "admin_enhance",
 		"admin_transfer", "admin_reset_skill", "admin_book_purchase", "admin_book_train",
 		"admin_reset_pk", "activity_buyback_request", "defense_publish",
@@ -322,7 +337,7 @@ func (broker *shardBridgeBroker) applyOnline(entries []shardBridgeOnline) {
 		}
 		broker.presence[strings.ToLower(role)] = entry.NowUnixNano
 		now := time.Unix(0, entry.NowUnixNano)
-		broker.grant.MarkOnline(role, now)
+		broker.grant.MarkOnlineSession(role, entry.RoleID, entry.SessionGeneration, entry.GSID, now)
 		broker.admin.MarkOnline(role, now)
 	}
 }
@@ -466,7 +481,25 @@ func (client *shardBridgeClient) MarkOnline(role string, now time.Time) {
 	}
 	client.mu.Lock()
 	key := strings.ToLower(role)
-	client.online[key] = shardBridgeOnline{Role: role, NowUnixNano: now.UnixNano()}
+	entry := client.online[key]
+	entry.Role = role
+	entry.NowUnixNano = now.UnixNano()
+	client.online[key] = entry
+	delete(client.offline, key)
+	client.mu.Unlock()
+}
+
+func (client *shardBridgeClient) MarkOnlineSession(role string, roleID uint32, generation uint64, gsID int, now time.Time) {
+	role = strings.TrimSpace(role)
+	if role == "" || gsID < 0 {
+		return
+	}
+	client.mu.Lock()
+	key := strings.ToLower(role)
+	client.online[key] = shardBridgeOnline{
+		Role: role, NowUnixNano: now.UnixNano(), RoleID: roleID,
+		SessionGeneration: generation, GSID: gsID,
+	}
 	delete(client.offline, key)
 	client.mu.Unlock()
 }
@@ -697,6 +730,13 @@ func (client *shardBridgeClient) refreshRead(ctx context.Context, pending shardB
 		} else {
 			entry.refreshAt = now.Add(time.Second)
 		}
+	case "mantle_receipt":
+		if output.Found {
+			client.releaseMutationFenceLocked(pending.input.RequestID)
+			entry.refreshAt = now.Add(10 * time.Minute)
+		} else {
+			entry.refreshAt = now.Add(250 * time.Millisecond)
+		}
 	default:
 		entry.refreshAt = now.Add(time.Second)
 	}
@@ -908,6 +948,24 @@ func (client *shardBridgeClient) cleanupStatuses(now time.Time) {
 
 func (client *shardBridgeClient) RequestItem(role string, template grantqueue.Template, count int, now time.Time) (string, error) {
 	return client.request(shardBridgeRequest{Action: "grant_item", Role: role, Template: template, Count: count}, now)
+}
+func (client *shardBridgeClient) RequestMantle(request grantqueue.MantleRequest, now time.Time) (string, string, error) {
+	requestID, err := client.request(shardBridgeRequest{Action: "grant_mantle", Role: request.RoleName, Mantle: request}, now)
+	if err != nil {
+		return "", "", err
+	}
+	return requestID, grantqueue.MantlePayloadSHA256(requestID, request, now), nil
+}
+func (client *shardBridgeClient) MantleReceipt(requestID string) (grantqueue.MantleReceipt, bool, error) {
+	if strings.TrimSpace(requestID) == "" {
+		return grantqueue.MantleReceipt{}, false, errors.New("request id is required")
+	}
+	output, valid := client.cachedRead("mantle:"+requestID,
+		shardBridgeRequest{Action: "mantle_receipt", RequestID: requestID})
+	if !valid {
+		return grantqueue.MantleReceipt{}, false, nil
+	}
+	return output.Mantle, output.Found, nil
 }
 func (client *shardBridgeClient) RequestCash(role string, target uint64, now time.Time) (string, error) {
 	return client.request(shardBridgeRequest{Action: "grant_cash", Role: role, Target: target}, now)

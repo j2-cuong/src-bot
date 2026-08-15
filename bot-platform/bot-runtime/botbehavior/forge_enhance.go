@@ -151,16 +151,17 @@ func planNextEnhancementAction(items []gsitem.Item) (enhancementAction, bool) {
 
 func minimumCombatEquipmentEnhanceReady(items []gsitem.Item) bool {
 	ready := make(map[uint8]bool, len(primaryEquipmentSlots))
+	counts := make(map[uint8]int, len(primaryEquipmentSlots))
 	for _, item := range items {
-		if item.Room == gsitem.RoomEquip && isPrimaryEquipmentSlot(item.X) &&
-			gsitem.IsEquipGenre(item.Template.Genre) &&
-			item.HasSyncFields(gsitem.SyncEquipmentFields) &&
-			item.Enhance >= minimumCombatEnhanceTarget {
-			ready[item.X] = true
+		slot, valid := exactWornEquipmentSlot(item)
+		if !valid || !isPrimaryEquipmentSlot(slot) {
+			continue
 		}
+		counts[slot]++
+		ready[slot] = item.Enhance >= minimumCombatEnhanceTarget
 	}
 	for _, slot := range primaryEquipmentSlots {
-		if !ready[slot] {
+		if counts[slot] != 1 || !ready[slot] {
 			return false
 		}
 	}
@@ -216,10 +217,35 @@ func planEnhancementWithinBand(items, ordered []gsitem.Item, band uint8) (enhanc
 
 func orderedEnhanceEquipment(items []gsitem.Item, combatOnly bool) []gsitem.Item {
 	result := make([]gsitem.Item, 0, len(items))
-	for _, item := range items {
-		if isEnhanceExchangeCandidate(item) && item.ID != 0 &&
-			(!combatOnly || isPrimaryEquipmentSlot(item.X)) {
-			result = append(result, item)
+	if combatOnly {
+		bySlot := make(map[uint8]gsitem.Item, len(primaryEquipmentSlots))
+		ambiguous := make(map[uint8]bool)
+		for _, item := range items {
+			slot, valid := exactWornEquipmentSlot(item)
+			if !valid || !isPrimaryEquipmentSlot(slot) ||
+				!isEnhanceExchangeCandidate(item) || item.ID == 0 {
+				continue
+			}
+			if ambiguous[slot] {
+				continue
+			}
+			if _, duplicate := bySlot[slot]; duplicate {
+				delete(bySlot, slot)
+				ambiguous[slot] = true
+				continue
+			}
+			bySlot[slot] = item
+		}
+		for _, slot := range primaryEquipmentSlots {
+			if item, ok := bySlot[slot]; ok {
+				result = append(result, item)
+			}
+		}
+	} else {
+		for _, item := range items {
+			if isEnhanceExchangeCandidate(item) && item.ID != 0 {
+				result = append(result, item)
+			}
 		}
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -413,6 +439,9 @@ func validateEquipmentEnhancePlan(items []gsitem.Item, plan equipmentEnhancePlan
 }
 
 func (c *ForgeController) startEnhance(now time.Time) bool {
+	if c == nil || !c.validStationProof(now) {
+		return false
+	}
 	items := c.inventory.Snapshot()
 	action, ok := c.nextEnhancementAction(items, now)
 	if !ok || action.kind != enhancementActionApply || !c.arbiter.Acquire(forgeOwner, now) {
@@ -421,6 +450,9 @@ func (c *ForgeController) startEnhance(now time.Time) bool {
 	plan := action.enhance
 	c.enhancePlan = plan
 	c.enhanceRequest = ""
+	c.enhanceReceiptDeadline = time.Time{}
+	c.enhanceSyncDeadline = time.Time{}
+	c.enhanceReceiptConfirmed = false
 	c.setState(forgeSubmitEnhance, now)
 	c.logEvent("FORGE_ENHANCE_START", "equipment_id", plan.equipmentID,
 		"from", plan.fromEnhance, "target", plan.targetEnhance,
@@ -429,6 +461,10 @@ func (c *ForgeController) startEnhance(now time.Time) bool {
 }
 
 func (c *ForgeController) submitEnhance(now time.Time) {
+	if !c.validStationProof(now) {
+		c.failEnhance(now, "forge_station_proof_invalid")
+		return
+	}
 	if !validateEquipmentEnhancePlan(c.inventory.Snapshot(), c.enhancePlan) {
 		c.failEnhance(now, "enhance_inventory_changed")
 		return
@@ -444,6 +480,7 @@ func (c *ForgeController) submitEnhance(now time.Time) {
 		return
 	}
 	c.enhanceRequest = requestID
+	c.enhanceReceiptDeadline = now.Add(c.config.ActionTimeout)
 	c.logEvent("FORGE_ENHANCE_DIRECT_REQUESTED", "request_id", requestID,
 		"equipment_id", c.enhancePlan.equipmentID, "from", c.enhancePlan.fromEnhance,
 		"target", c.enhancePlan.targetEnhance, "crystals", len(c.enhancePlan.crystalIDs))
@@ -453,7 +490,7 @@ func (c *ForgeController) submitEnhance(now time.Time) {
 func (c *ForgeController) waitEnhanceReceipt(now time.Time) {
 	status, detail, found := c.operations.OperationStatus(c.enhanceRequest)
 	if !found {
-		if c.expired(now) {
+		if deadlineReached(now, c.enhanceReceiptDeadline) {
 			c.suppressEnhance(now, "enhance_direct_receipt_timeout", c.inventory.Snapshot())
 		}
 		return
@@ -464,6 +501,8 @@ func (c *ForgeController) waitEnhanceReceipt(now time.Time) {
 	}
 	c.logEvent("FORGE_ENHANCE_DIRECT_RECEIPT_OK", "request_id", c.enhanceRequest,
 		"detail", detail)
+	c.enhanceReceiptConfirmed = true
+	c.enhanceSyncDeadline = now.Add(c.config.ActionTimeout)
 	c.setState(forgeWaitEnhanceSync, now)
 }
 
@@ -471,18 +510,18 @@ func (c *ForgeController) waitEnhanceSync(now time.Time) {
 	if c.reconcileEnhanceInventory(now) {
 		return
 	}
-	if c.expired(now) {
-		c.suppressEnhance(now, "enhance_inventory_timeout", c.inventory.Snapshot())
+	if deadlineReached(now, c.enhanceSyncDeadline) {
+		c.fenceEnhanceReceipt(now, "enhance_inventory_timeout", c.inventory.Snapshot())
 	}
 }
 
 func (c *ForgeController) reconcileEnhanceInventory(now time.Time) bool {
-	equipment, ok := c.inventory.FindID(c.enhancePlan.equipmentID)
-	if ok && equipment.HasSyncFields(gsitem.SyncEquipmentFields) &&
-		equipment.Room == gsitem.RoomEquip && equipment.Enhance == c.enhancePlan.targetEnhance &&
-		c.enhanceMaterialsConsumed() {
+	items := c.inventory.Snapshot()
+	equipment, applied := enhancementPlanInventorySynced(items, c.enhancePlan, false)
+	if applied {
 		c.logEvent("FORGE_ENHANCE_OK", "equipment_id", equipment.ID,
 			"enhance", equipment.Enhance)
+		c.enhanceReceiptFence = nil
 		c.enhanceSuppressed = nil
 		c.enhanceSuppressedUntil = time.Time{}
 		c.enhanceRetryAt = now
@@ -491,6 +530,7 @@ func (c *ForgeController) reconcileEnhanceInventory(now time.Time) bool {
 		c.arbiter.Release(forgeOwner)
 		return true
 	}
+	equipment, ok := c.inventory.FindID(c.enhancePlan.equipmentID)
 	if ok && equipment.HasSyncFields(gsitem.SyncEquipmentFields) &&
 		equipment.Enhance > c.enhancePlan.targetEnhance {
 		c.failEnhance(now, "enhance_exceeded_target")
@@ -534,7 +574,36 @@ func (c *ForgeController) suppressEnhance(now time.Time, reason string, items []
 	c.enhanceRetryAt = now.Add(delay)
 }
 
+// fenceEnhanceReceipt terminates controller ownership after an authoritative OK
+// receipt even when the expected inventory packets never arrive. The fence is
+// session-local and blocks replay until a later snapshot proves the mutation.
+func (c *ForgeController) fenceEnhanceReceipt(now time.Time, reason string, items []gsitem.Item) {
+	plan := cloneEquipmentEnhancePlan(c.enhancePlan)
+	c.logError("FORGE_ENHANCE_SYNC_FENCED", "reason", reason,
+		"request_id", c.enhanceRequest, "receipt_ok", c.enhanceReceiptConfirmed,
+		"equipment_id", plan.equipmentID, "target", plan.targetEnhance)
+	c.enhanceReceiptFence = &plan
+	c.enhanceSuppressed = snapshotEquipmentEnhanceInventory(items)
+	c.enhanceSuppressedUntil = time.Time{}
+	c.enhanceRetryAt = now
+	c.reset()
+	c.arbiter.Release(forgeOwner)
+}
+
 func (c *ForgeController) enhanceStateSuppressed(items []gsitem.Item, now time.Time) bool {
+	if c.enhanceReceiptFence != nil {
+		if equipment, applied := enhancementPlanInventorySynced(items, *c.enhanceReceiptFence, true); applied {
+			c.logEvent("FORGE_ENHANCE_LATE_SYNC_OK", "equipment_id", equipment.ID,
+				"enhance", equipment.Enhance)
+			c.enhanceReceiptFence = nil
+			c.enhanceSuppressed = nil
+			c.enhanceSuppressedUntil = time.Time{}
+			c.enhanceRetryAt = now
+			c.recordEnhancementMutation(now, "enhance_late_sync")
+		} else {
+			return true
+		}
+	}
 	if len(c.enhanceSuppressed) == 0 {
 		return false
 	}
@@ -550,6 +619,62 @@ func (c *ForgeController) enhanceStateSuppressed(items []gsitem.Item, now time.T
 	c.enhanceSuppressed = nil
 	c.enhanceSuppressedUntil = time.Time{}
 	return false
+}
+
+func deadlineReached(now, deadline time.Time) bool {
+	return !deadline.IsZero() && !now.Before(deadline)
+}
+
+func cloneEquipmentEnhancePlan(plan equipmentEnhancePlan) equipmentEnhancePlan {
+	result := plan
+	result.crystalIDs = append([]uint32(nil), plan.crystalIDs...)
+	result.crystalLevels = append([]uint8(nil), plan.crystalLevels...)
+	result.crystalAfter = make(map[uint32]uint16, len(plan.crystalAfter))
+	for id, count := range plan.crystalAfter {
+		result.crystalAfter[id] = count
+	}
+	return result
+}
+
+func enhancementPlanInventorySynced(items []gsitem.Item, plan equipmentEnhancePlan,
+	allowFurtherMutation bool) (gsitem.Item, bool) {
+
+	byID := make(map[uint32]gsitem.Item, len(items))
+	for _, item := range items {
+		byID[item.ID] = item
+	}
+	equipment, ok := byID[plan.equipmentID]
+	if !ok || !equipment.HasSyncFields(gsitem.SyncEquipmentFields) ||
+		equipment.Room != gsitem.RoomEquip {
+		return gsitem.Item{}, false
+	}
+	if allowFurtherMutation {
+		if equipment.Enhance < plan.targetEnhance {
+			return gsitem.Item{}, false
+		}
+	} else if equipment.Enhance != plan.targetEnhance {
+		return gsitem.Item{}, false
+	}
+	for id, target := range plan.crystalAfter {
+		item, found := byID[id]
+		if target == 0 {
+			if found && (!item.HasSyncFields(gsitem.SyncCount) || item.Count != 0) {
+				return gsitem.Item{}, false
+			}
+			continue
+		}
+		if !found || !item.HasSyncFields(gsitem.SyncCount) {
+			return gsitem.Item{}, false
+		}
+		if allowFurtherMutation {
+			if item.Count > target {
+				return gsitem.Item{}, false
+			}
+		} else if item.Count != target {
+			return gsitem.Item{}, false
+		}
+	}
+	return equipment, true
 }
 
 func snapshotEquipmentEnhanceInventory(items []gsitem.Item) []equipmentEnhanceInventoryKey {

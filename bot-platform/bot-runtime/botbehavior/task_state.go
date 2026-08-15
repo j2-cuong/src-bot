@@ -296,6 +296,30 @@ type TaskLease struct {
 	Epoch      uint64
 }
 
+// TaskOperationFence keeps one in-flight operation stable while scheduler
+// policy and authoritative snapshots are reconciled. The fence is scoped to a
+// login generation so stale callbacks cannot wake a new session.
+type TaskOperationFence struct {
+	ID                        string
+	Kind                      TaskStatus
+	SessionGeneration         uint64
+	SentAt                    time.Time
+	ReceiptAt                 time.Time
+	Deadline                  time.Time
+	SnapshotRevisionAtSend    uint64
+	SnapshotRevisionAtReceipt uint64
+	ExpectedDeltaFingerprint  string
+}
+
+// TaskRetryFence is independent from the displayed scheduler status. A task
+// parked by cross-task policy therefore cannot lose or shorten its retry delay.
+type TaskRetryFence struct {
+	Attempt        int
+	NextEligibleAt time.Time
+	Cause          string
+	Generation     uint64
+}
+
 func (lease TaskLease) Held() bool {
 	return lease.Kind != "" && lease.Owner != ""
 }
@@ -375,6 +399,9 @@ type TaskRuntimeState struct {
 	BlockReason          string
 	PendingOperation     string
 	Receipt              string
+	OperationFence       TaskOperationFence
+	RetryFence           TaskRetryFence
+	SnapshotWakePending  bool
 	ActionLease          TaskLease
 	HeldLeases           []LeaseKind
 	Result               string

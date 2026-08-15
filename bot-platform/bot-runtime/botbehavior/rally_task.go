@@ -43,18 +43,27 @@ const (
 // rallyEvaluate quyết định task RALLY_BATTLEFIELD có được chạy nhịp này không.
 func (b *Bot) rallyEvaluate(snapshot ServerSnapshot, context TaskContext) TaskEvaluation {
 	rally := ProcessRally()
-	mapID, active := rally.Active()
-	activeGeneration := rally.Generation()
-	if active {
-		if deadline, known := rally.Deadline(activeGeneration); known && !context.Now.Before(deadline) {
-			if rally.Expire(activeGeneration, context.Now) {
-				b.log.Event("RALLY_AUTO_STOP", "generation", activeGeneration,
+	guild := b.rallyGuildName(snapshot)
+	rallyState := rally.Snapshot(guild)
+	if !b.config.CombatShadow || !b.config.CombatCast {
+		if b.rallyOnBattlefield() {
+			if b.operations == nil {
+				return taskParked("admin_bridge_unavailable")
+			}
+			return taskReady("rally_profile_return_home")
+		}
+		return taskNotApplicable("rally_profile_disabled")
+	}
+	if rallyState.Active {
+		if !rallyState.Deadline.IsZero() && !context.Now.Before(rallyState.Deadline) {
+			if rally.Expire(rallyState.Generation, context.Now) {
+				b.log.Event("RALLY_AUTO_STOP", "generation", rallyState.Generation,
 					"reason", "combat_limit_30m", "outbound", false)
 			}
-			mapID, active = rally.Active()
+			rallyState = rally.Snapshot(guild)
 		}
 	}
-	if !active {
+	if !rallyState.Active {
 		// KẸT #6: tắt chế độ mà chỉ cho task biến mất thì bot NẰM LẠI map 88
 		// vĩnh viễn. RETURN_HOME không cứu được: nó park ngay ở "team_active",
 		// mà mọi bot tập kết đều đang ở trong PT — nên không con nào tự về.
@@ -79,7 +88,8 @@ func (b *Bot) rallyEvaluate(snapshot ServerSnapshot, context TaskContext) TaskEv
 		return taskWaitingData("identity_unknown")
 	}
 
-	generation := activeGeneration
+	mapID := rallyState.MapID
+	generation := rallyState.Generation
 	if generation != b.rallyGeneration {
 		b.rallyGeneration = generation
 		b.rallyAcceptedGeneration = 0
@@ -146,8 +156,7 @@ func (b *Bot) rallyEvaluate(snapshot ServerSnapshot, context TaskContext) TaskEv
 	}
 
 	// Đã đứng đúng chỗ của pha hiện tại thì nghỉ; combat lo phần còn lại.
-	guild := b.rallyGuildName(snapshot)
-	phase, _ := ProcessRally().GuildPhase(guild)
+	phase := rallyState.GuildPhase
 	target := RallyStagingSpot(guild, b.config.TeamPosition)
 	if phase == rallyPhaseAdvancing {
 		target = RallyEngageSpot(guild, b.config.TeamPosition)
@@ -162,12 +171,17 @@ func (b *Bot) rallyEvaluate(snapshot ServerSnapshot, context TaskContext) TaskEv
 
 // rallyStep thực hiện một nhịp: thúc tổ chức, hoặc xin dịch chuyển.
 func (b *Bot) rallyStep(snapshot ServerSnapshot, context TaskContext) TaskStepResult {
-	rally := ProcessRally()
-	mapID, active := rally.Active()
-	if !active {
+	if !b.config.CombatShadow || !b.config.CombatCast {
 		return b.rallyReturnHome(context.Now)
 	}
-	generation := rally.Generation()
+	rally := ProcessRally()
+	guild := b.rallyGuildName(snapshot)
+	rallyState := rally.Snapshot(guild)
+	if !rallyState.Active {
+		return b.rallyReturnHome(context.Now)
+	}
+	mapID := rallyState.MapID
+	generation := rallyState.Generation
 	if generation == 0 || b.rallyAcceptedGeneration != generation ||
 		b.rallySkippedGeneration == generation {
 		return TaskStepResult{Status: TaskStatusNotApplicable,
@@ -210,7 +224,6 @@ func (b *Bot) rallyStep(snapshot ServerSnapshot, context TaskContext) TaskStepRe
 		b.rallyOrgTimedOut = false
 	}
 
-	guild := b.rallyGuildName(snapshot)
 	dead := snapshot.Character.LifeStateKnown && snapshot.Character.LifeState == CharacterLifeDead
 	staging := RallyStagingSpot(guild, b.config.TeamPosition)
 
@@ -274,7 +287,7 @@ func (b *Bot) rallyStep(snapshot ServerSnapshot, context TaskContext) TaskStepRe
 		return b.rallyAdvance(guild, context.Now)
 	}
 
-	phase, assembled := rally.GuildPhase(guild)
+	phase, assembled := rallyState.GuildPhase, rallyState.GuildAssembled
 	if phase == rallyPhaseAdvancing {
 		return b.rallyAdvance(guild, context.Now)
 	}
@@ -303,7 +316,9 @@ func (b *Bot) rallyAdvance(guild string, now time.Time) TaskStepResult {
 	// rải thì hàng chục bot cùng dựng đường A* trên map 190k ô rồi cùng bắn
 	// lệnh chạy — một chùm di chuyển đồng thời, mà di chuyển mới là thứ tốn
 	// khung GS nhất theo số đo trên log thật.
-	if startedAt, ok := ProcessRally().AdvanceStartedAt(guild); ok {
+	guildState := ProcessRally().Snapshot(guild)
+	if startedAt, ok := guildState.GuildAdvanceAt, guildState.GuildKnown &&
+		guildState.GuildPhase == rallyPhaseAdvancing; ok {
 		if delay := AdvanceDelayFor(b.role); now.Sub(startedAt) < delay {
 			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "rally_advance_staggered",
 				NextEligibleAt: startedAt.Add(delay), Result: "waiting_turn"}

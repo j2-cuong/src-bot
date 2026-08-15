@@ -40,6 +40,7 @@ type loggerIdentity struct {
 	sampleMu      sync.Mutex
 	observerMu    sync.RWMutex
 	stateObserver func([]string)
+	progress      taskProgressTracker
 }
 
 // Logger attaches a stable, non-reversible bot ID to each line.
@@ -157,6 +158,7 @@ func (l *Logger) BeginTaskScope(taskID string, generation uint64) func() {
 	}
 	current := &taskScope{taskID: taskID, generation: generation}
 	previous := l.identity.scope.Swap(current)
+	l.writeProgressReports(l.identity.progress.beginStep(time.Now(), taskID, generation))
 	l.ObserveState(
 		"TASK:"+taskID+":RUNNING",
 		taskID+":RUNNING",
@@ -170,6 +172,28 @@ func (l *Logger) BeginTaskScope(taskID string, generation uint64) func() {
 
 // Event writes a normal event when its group level permits it.
 func (l *Logger) Event(event string, keyValues ...any) {
+	if l == nil || l.identity == nil {
+		return
+	}
+	if trackedTaskProgressEvent(event) {
+		scopeTaskID := ""
+		scopeGeneration := uint64(0)
+		if scope := l.identity.scope.Load(); scope != nil {
+			scopeTaskID = scope.taskID
+			scopeGeneration = scope.generation
+		}
+		keep, reports := l.identity.progress.observeEvent(
+			time.Now(), event, keyValues, scopeTaskID, scopeGeneration,
+		)
+		l.writeProgressReports(reports)
+		if !keep {
+			return
+		}
+	} else if event == "BOT_STATS" {
+		// BOT_STATS is already once per minute and wakes quiet receipt/snapshot
+		// waits without putting the tracker lock on ordinary runtime events.
+		l.writeProgressReports(l.identity.progress.maybeReports(time.Now()))
+	}
 	l.observeSamplingState(event, keyValues)
 	if event == "TASK_STATE_CHANGE" {
 		keep, compact := filterTaskTransition(activeConfig().taskTransitions, keyValues)
@@ -189,6 +213,21 @@ func (l *Logger) Event(event string, keyValues ...any) {
 		return
 	}
 	l.write(os.Stdout, level, group, event, keyValues...)
+}
+
+func (l *Logger) writeProgressReports(reports []taskProgressReport) {
+	if l == nil || l.identity == nil {
+		return
+	}
+	for _, report := range reports {
+		if report.error {
+			l.write(os.Stderr, "error", groupTask, report.event, report.keyValues...)
+			continue
+		}
+		if l.enabled(groupTask, levelSummary) {
+			l.write(os.Stdout, "summary", groupTask, report.event, report.keyValues...)
+		}
+	}
 }
 
 // Debug writes a detailed event only for bots selected by sampling.
@@ -415,15 +454,12 @@ func filterTaskTransition(mode taskTransitionMode, keyValues []any) (bool, []any
 	oldStatus := strings.ToUpper(logValue(keyValues, "old_status"))
 	newStatus := strings.ToUpper(logValue(keyValues, "new_status"))
 	if mode == taskTransitionsAudit {
-		// Soak audit keeps every real edge while rejecting controller heartbeats.
-		return oldStatus != newStatus || newStatus == "FAILED_SAFE" || newStatus == "FAILED_RETRYABLE", keyValues
+		// The logger-level semantic tracker already rejects controller heartbeats.
+		return true, keyValues
 	}
 	// Minimal mode reports lifecycle edges, not controller poll heartbeats.
 	// WAITING_RECEIPT -> WAITING_RECEIPT was the main craft log amplifier:
 	// only NextEligibleAt changed every 500 ms while the operation itself did not.
-	if oldStatus == newStatus && newStatus != "FAILED_SAFE" && newStatus != "FAILED_RETRYABLE" {
-		return false, nil
-	}
 	keep := false
 	switch newStatus {
 	case "FAILED_SAFE", "FAILED_RETRYABLE":
@@ -443,7 +479,8 @@ func filterTaskTransition(mode taskTransitionMode, keyValues []any) (bool, []any
 	keys := [...]string{
 		"task_id", "old_status", "new_status", "trigger_reason", "block_reason",
 		"snapshot_revision", "generation", "lease_owner", "period_key", "waiting_since",
-		"next_eligible_at", "pending_operation", "receipt", "result",
+		"next_eligible_at", "pending_operation", "receipt", "result", "activity_type",
+		"activity_run_id", "activity_epoch", "activity_participation_revision",
 	}
 	compact := make([]any, 0, len(keys)*2)
 	for _, key := range keys {

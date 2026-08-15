@@ -167,6 +167,22 @@ type RallyState struct {
 	admission *OperationLimiter
 }
 
+// RallySnapshot is one coherent view of the process rally and, optionally,
+// one guild. Generation, map and guild phase are read under the same lock so a
+// caller never combines a new administrator run with state from the old run.
+type RallySnapshot struct {
+	Enabled        bool
+	Active         bool
+	Generation     uint64
+	MapID          int32
+	Since          time.Time
+	Deadline       time.Time
+	GuildKnown     bool
+	GuildPhase     rallyPhase
+	GuildAssembled int
+	GuildAdvanceAt time.Time
+}
+
 type rallyDecisionKey struct {
 	role       string
 	generation uint64
@@ -195,24 +211,55 @@ var processRally = &RallyState{
 	requests:  make(map[string]time.Time),
 	guilds:    make(map[string]*rallyGuild),
 	decisions: make(map[rallyDecisionKey]rallyDecision),
-	admission: NewOperationLimiter(rallyTeleportsPerSecond, rallyTeleportBurst),
+	admission: NewOperationLimiter(true, rallyTeleportsPerSecond, rallyTeleportBurst),
 }
 
 // ProcessRally trả về trạng thái tập kết dùng chung.
 func ProcessRally() *RallyState { return processRally }
 
+func (state *RallyState) Snapshot(tongName string) RallySnapshot {
+	if state == nil {
+		return RallySnapshot{}
+	}
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+
+	snapshot := RallySnapshot{
+		Enabled:    state.enabled.Load(),
+		Generation: state.generation.Load(),
+		MapID:      state.mapID,
+		Since:      state.since,
+	}
+	snapshot.Active = snapshot.Enabled && snapshot.MapID > 0
+	if snapshot.Active && !snapshot.Since.IsZero() {
+		snapshot.Deadline = snapshot.Since.Add(rallyCombatLimit)
+	}
+	if key := strings.TrimSpace(tongName); key != "" {
+		if guild := state.guilds[key]; guild != nil {
+			snapshot.GuildKnown = true
+			snapshot.GuildPhase = guild.phase
+			snapshot.GuildAssembled = len(guild.arrived)
+			snapshot.GuildAdvanceAt = guild.advanceAt
+		}
+	}
+	return snapshot
+}
+
 // Enable bật chế độ tập kết cho một bản đồ. Mỗi lần bật là một generation mới
 // nên các phiên đang chạy biết là phải đi lại từ đầu.
 func (state *RallyState) Enable(mapID int32, now time.Time) uint64 {
-	generation := state.generation.Add(1)
+	if state == nil {
+		return 0
+	}
 	state.mu.Lock()
+	generation := state.generation.Add(1)
 	state.mapID = mapID
 	state.since = now
 	state.requests = make(map[string]time.Time)
 	state.guilds = make(map[string]*rallyGuild)
 	state.pruneDecisionsLocked(generation)
-	state.mu.Unlock()
 	state.enabled.Store(true)
+	state.mu.Unlock()
 	return generation
 }
 
@@ -288,30 +335,20 @@ func AdvanceDelayFor(role string) time.Duration {
 // AdvanceStartedAt là lúc một bang chuyển sang pha tiến quân, dùng làm mốc cho
 // độ trễ rải của từng bot.
 func (state *RallyState) AdvanceStartedAt(tongName string) (time.Time, bool) {
-	if state == nil {
+	snapshot := state.Snapshot(tongName)
+	if !snapshot.GuildKnown || snapshot.GuildPhase != rallyPhaseAdvancing {
 		return time.Time{}, false
 	}
-	state.mu.RLock()
-	defer state.mu.RUnlock()
-	guild := state.guilds[strings.TrimSpace(tongName)]
-	if guild == nil || guild.phase != rallyPhaseAdvancing {
-		return time.Time{}, false
-	}
-	return guild.advanceAt, true
+	return snapshot.GuildAdvanceAt, true
 }
 
 // GuildPhase đọc pha của một bang mà không ghi nhận thêm ai.
 func (state *RallyState) GuildPhase(tongName string) (rallyPhase, int) {
-	if state == nil {
+	snapshot := state.Snapshot(tongName)
+	if !snapshot.GuildKnown {
 		return rallyPhaseStaging, 0
 	}
-	state.mu.RLock()
-	defer state.mu.RUnlock()
-	guild := state.guilds[strings.TrimSpace(tongName)]
-	if guild == nil {
-		return rallyPhaseStaging, 0
-	}
-	return guild.phase, len(guild.arrived)
+	return snapshot.GuildPhase, snapshot.GuildAssembled
 }
 
 // DropStaged xoá một nhân vật khỏi danh sách đã tập kết (chết, rời map). Không
@@ -330,39 +367,35 @@ func (state *RallyState) DropStaged(tongName, role string) {
 
 // Disable tắt chế độ tập kết. Các phiên sẽ tự quay về bản đồ nhà.
 func (state *RallyState) Disable(now time.Time) uint64 {
-	generation := state.generation.Add(1)
+	if state == nil {
+		return 0
+	}
 	state.mu.Lock()
+	generation := state.generation.Add(1)
 	state.mapID = 0
 	state.since = now
 	state.requests = make(map[string]time.Time)
 	state.guilds = make(map[string]*rallyGuild)
 	state.pruneDecisionsLocked(generation)
-	state.mu.Unlock()
 	state.enabled.Store(false)
+	state.mu.Unlock()
 	return generation
 }
 
 // Active cho biết chế độ đang bật và bản đồ đích.
 func (state *RallyState) Active() (int32, bool) {
-	if state == nil || !state.enabled.Load() {
-		return 0, false
-	}
-	state.mu.RLock()
-	defer state.mu.RUnlock()
-	return state.mapID, state.mapID > 0
+	snapshot := state.Snapshot("")
+	return snapshot.MapID, snapshot.Active
 }
 
 // Enabled cho biết chế độ tập kết PK có đang bật không, không quan tâm bản đồ.
 func (state *RallyState) Enabled() bool {
-	return state != nil && state.enabled.Load()
+	return state.Snapshot("").Enabled
 }
 
 // Generation dùng để nhận ra một lượt tập kết mới.
 func (state *RallyState) Generation() uint64 {
-	if state == nil {
-		return 0
-	}
-	return state.generation.Load()
+	return state.Snapshot("").Generation
 }
 
 // Expire atomically closes only the generation whose combat budget elapsed.
@@ -388,15 +421,14 @@ func (state *RallyState) Expire(generation uint64, now time.Time) bool {
 }
 
 func (state *RallyState) Deadline(generation uint64) (time.Time, bool) {
-	if state == nil || generation == 0 {
+	if generation == 0 {
 		return time.Time{}, false
 	}
-	state.mu.RLock()
-	defer state.mu.RUnlock()
-	if !state.enabled.Load() || state.generation.Load() != generation || state.since.IsZero() {
+	snapshot := state.Snapshot("")
+	if !snapshot.Active || snapshot.Generation != generation || snapshot.Deadline.IsZero() {
 		return time.Time{}, false
 	}
-	return state.since.Add(rallyCombatLimit), true
+	return snapshot.Deadline, true
 }
 
 func (state *RallyState) Decision(role string, generation uint64) (rallyDecision, bool) {

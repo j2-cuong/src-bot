@@ -8,6 +8,7 @@ import (
 
 	"kiemthe/bot-platform/bot-runtime/botlog"
 	"kiemthe/bot-platform/bot-runtime/gschar"
+	"kiemthe/bot-platform/bot-runtime/gsdialog"
 	"kiemthe/bot-platform/bot-runtime/gsenhance"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -21,6 +22,7 @@ const (
 	minAutomaticCrystalExchangeLevel = 4
 	maxTransferEnhance               = 16
 	forgeCheckpointVersion           = 1
+	forgeStationProofTTL             = 5 * time.Second
 )
 
 // ForgeControllerConfig contains the independent replacement and crystal
@@ -75,6 +77,29 @@ type ForgeCheckpoint struct {
 	CapturedAtUnixNano int64
 }
 
+// ForgeSwitchRecoveryDetail describes an equipment switch whose native
+// terminal packet was not observed or whose exact old/new item pair could not
+// be reconciled. The connection supervisor must rebuild the session before
+// any item lane is allowed to continue.
+type ForgeSwitchRecoveryDetail struct {
+	Reason            string
+	Phase             string
+	Slot              uint8
+	OldID             uint32
+	NewID             uint32
+	PickRoom          uint8
+	PickX             uint8
+	PickY             uint8
+	SendRevision      uint64
+	TerminalDeadline  time.Time
+	ResultSeen        bool
+	ResultSuccess     bool
+	ResultReconciled  bool
+	TerminalSeen      bool
+	Generation        uint64
+	InventoryRevision uint64
+}
+
 func (checkpoint ForgeCheckpoint) HasState() bool {
 	return checkpoint.OldID != 0 && checkpoint.NewID != 0 && checkpoint.Phase != "" &&
 		checkpoint.Phase != forgeIdle.name()
@@ -127,20 +152,25 @@ func (state forgeState) name() string {
 // standalone crystal exchange. Replacement equips the candidate first, then
 // asks the internal GameServer bridge to transfer the old enhancement.
 type ForgeController struct {
-	config         ForgeControllerConfig
-	log            *botlog.Logger
-	send           Sender
-	character      *gschar.Tracker
-	inventory      *gsitem.Inventory
-	operations     AdminOperations
-	arbiter        *ItemOperationArbiter
-	limiter        *OperationLimiter
-	craftCatalog   *CraftCatalog
-	world          *gsworld.World
-	mover          *Mover
-	stationSpots   map[int32][]mapdata.Point
-	stationReady   bool
-	stationErrorAt time.Time
+	config                    ForgeControllerConfig
+	log                       *botlog.Logger
+	send                      Sender
+	character                 *gschar.Tracker
+	inventory                 *gsitem.Inventory
+	operations                AdminOperations
+	arbiter                   *ItemOperationArbiter
+	limiter                   *OperationLimiter
+	craftCatalog              *CraftCatalog
+	world                     *gsworld.World
+	mover                     *Mover
+	stationSpots              map[int32][]mapdata.Point
+	stationReady              bool
+	stationErrorAt            time.Time
+	stationProofAt            time.Time
+	stationProofMapGeneration uint64
+	stationProofMapTemplateID int32
+	stationProofSubWorldID    int32
+	stationProofSelfID        uint32
 
 	state      forgeState
 	stateSince time.Time
@@ -151,28 +181,42 @@ type ForgeController struct {
 	newID           uint32
 	expectedEnhance uint8
 
-	switchResultSeen bool
-	switchResultOK   bool
-	switchResult     gsitem.SwitchResult
-	transferRequest  string
-	rollbackReason   string
-	intentGeneration uint64
+	switchResultSeen       bool
+	switchResultOK         bool
+	switchResultReconciled bool
+	switchEndSeen          bool
+	switchReconcileReason  string
+	switchRecoveryReason   string
+	switchResult           gsitem.SwitchResult
+	switchPickRoom         uint8
+	switchPickX            uint8
+	switchPickY            uint8
+	switchSendRevision     uint64
+	switchTerminalDeadline time.Time
+	transferRequest        string
+	rollbackReason         string
+	intentGeneration       uint64
 
-	pendingExchange *CrystalExchangeRequest
-	pendingOrigin   string
-	exchangeFlight  *crystalExchangeFlight
-	exchangeRetryAt time.Time
-	skippedUntil    map[uint32]time.Time
-	qualityRejected map[uint32]struct{}
-	blockedUntil    time.Time
+	pendingExchange  *CrystalExchangeRequest
+	pendingOrigin    string
+	exchangeFlight   *crystalExchangeFlight
+	exchangeRetryAt  time.Time
+	skippedUntil     map[uint32]time.Time
+	qualityRejected  map[uint32]struct{}
+	transferRejected map[uint32]uint8
+	blockedUntil     time.Time
 
-	enhancePlan            equipmentEnhancePlan
-	enhanceRequest         string
-	enhanceRetryAt         time.Time
-	enhanceSuppressed      []equipmentEnhanceInventoryKey
-	enhanceSuppressedUntil time.Time
-	enhanceSliceMutations  int
-	enhanceYieldUntil      time.Time
+	enhancePlan             equipmentEnhancePlan
+	enhanceRequest          string
+	enhanceReceiptDeadline  time.Time
+	enhanceSyncDeadline     time.Time
+	enhanceReceiptConfirmed bool
+	enhanceReceiptFence     *equipmentEnhancePlan
+	enhanceRetryAt          time.Time
+	enhanceSuppressed       []equipmentEnhanceInventoryKey
+	enhanceSuppressedUntil  time.Time
+	enhanceSliceMutations   int
+	enhanceYieldUntil       time.Time
 }
 
 func (c *ForgeController) SetCraftCatalog(catalog *CraftCatalog) {
@@ -193,19 +237,20 @@ func NewForgeController(config ForgeControllerConfig, log *botlog.Logger, send S
 		config.RetryDelay = 5 * time.Minute
 	}
 	return &ForgeController{
-		config:          config,
-		log:             log,
-		send:            send,
-		character:       character,
-		inventory:       inventory,
-		operations:      operations,
-		arbiter:         arbiter,
-		limiter:         limiter,
-		world:           world,
-		mover:           mover,
-		stationSpots:    stationSpots,
-		skippedUntil:    make(map[uint32]time.Time),
-		qualityRejected: make(map[uint32]struct{}),
+		config:           config,
+		log:              log,
+		send:             send,
+		character:        character,
+		inventory:        inventory,
+		operations:       operations,
+		arbiter:          arbiter,
+		limiter:          limiter,
+		world:            world,
+		mover:            mover,
+		stationSpots:     stationSpots,
+		skippedUntil:     make(map[uint32]time.Time),
+		qualityRejected:  make(map[uint32]struct{}),
+		transferRejected: make(map[uint32]uint8),
 	}
 }
 
@@ -250,6 +295,44 @@ func (c *ForgeController) ParkedReplacement() bool {
 	return c != nil && c.blockedBy != "" && c.isTransferActive()
 }
 
+// RecoveryRequired reports a fail-closed native switch. The Forge controller
+// intentionally keeps the item arbiter until the connection is rebuilt, so a
+// late packet from the old request cannot be mistaken for a later workflow.
+func (c *ForgeController) RecoveryRequired() bool {
+	_, required := c.RecoveryDetail()
+	return required
+}
+
+// RecoveryDetail exposes enough transaction identity for the Bot/session
+// supervisor to log and request an authoritative reconnect.
+func (c *ForgeController) RecoveryDetail() (ForgeSwitchRecoveryDetail, bool) {
+	if c == nil || c.switchRecoveryReason == "" {
+		return ForgeSwitchRecoveryDetail{}, false
+	}
+	revision := uint64(0)
+	if c.inventory != nil {
+		revision = c.inventory.Revision()
+	}
+	return ForgeSwitchRecoveryDetail{
+		Reason:            c.switchRecoveryReason,
+		Phase:             c.state.name(),
+		Slot:              c.slot,
+		OldID:             c.oldID,
+		NewID:             c.newID,
+		PickRoom:          c.switchPickRoom,
+		PickX:             c.switchPickX,
+		PickY:             c.switchPickY,
+		SendRevision:      c.switchSendRevision,
+		TerminalDeadline:  c.switchTerminalDeadline,
+		ResultSeen:        c.switchResultSeen,
+		ResultSuccess:     c.switchResultSeen && c.switchResultOK,
+		ResultReconciled:  c.switchResultReconciled,
+		TerminalSeen:      c.switchEndSeen,
+		Generation:        c.intentGeneration,
+		InventoryRevision: revision,
+	}, true
+}
+
 func (c *ForgeController) EnsureStation(now time.Time) (bool, error) {
 	if c == nil {
 		return false, errors.New("forge controller is nil")
@@ -257,7 +340,7 @@ func (c *ForgeController) EnsureStation(now time.Time) (bool, error) {
 	ready, err := ensureNearNPCStation(c.world, c.mover, c.stationSpots,
 		forgeMasterTemplateID, now, "at_forge_master")
 	if err != nil {
-		c.stationReady = false
+		c.invalidateStationProof()
 		if c.stationErrorAt.IsZero() || now.Sub(c.stationErrorAt) >= 30*time.Second {
 			c.stationErrorAt = now
 			c.logError("FORGE_STATION_UNAVAILABLE", "error", err)
@@ -265,7 +348,12 @@ func (c *ForgeController) EnsureStation(now time.Time) (bool, error) {
 		return false, err
 	}
 	if !ready {
-		c.stationReady = false
+		c.invalidateStationProof()
+		return false, nil
+	}
+	self, known := c.world.Self()
+	if !known || !c.nearForgeStation(self) {
+		c.invalidateStationProof()
 		return false, nil
 	}
 	if !c.stationReady {
@@ -273,7 +361,71 @@ func (c *ForgeController) EnsureStation(now time.Time) (bool, error) {
 		c.stationErrorAt = time.Time{}
 		c.logEvent("FORGE_STATION_READY", "template", forgeMasterTemplateID)
 	}
+	c.recordStationProof(now)
 	return true, nil
+}
+
+func (c *ForgeController) recordStationProof(now time.Time) {
+	if c == nil || c.world == nil {
+		return
+	}
+	self, ok := c.world.Self()
+	if !ok {
+		c.invalidateStationProof()
+		return
+	}
+	c.stationProofAt = now
+	c.stationProofMapGeneration = c.world.MapGeneration()
+	c.stationProofMapTemplateID = c.world.MapTemplateID()
+	c.stationProofSubWorldID = c.world.MapIndex()
+	c.stationProofSelfID = self.ID
+}
+
+func (c *ForgeController) invalidateStationProof() {
+	if c == nil {
+		return
+	}
+	c.stationReady = false
+	c.stationProofAt = time.Time{}
+	c.stationProofMapGeneration = 0
+	c.stationProofMapTemplateID = 0
+	c.stationProofSubWorldID = 0
+	c.stationProofSelfID = 0
+}
+
+func (c *ForgeController) validStationProof(now time.Time) bool {
+	if c == nil || c.world == nil || !c.stationReady || c.stationProofAt.IsZero() ||
+		c.world.MapGeneration() != c.stationProofMapGeneration ||
+		c.world.MapTemplateID() != c.stationProofMapTemplateID ||
+		c.world.MapIndex() != c.stationProofSubWorldID {
+		if c != nil {
+			c.invalidateStationProof()
+		}
+		return false
+	}
+	if now.Before(c.stationProofAt) {
+		c.invalidateStationProof()
+		return false
+	}
+	self, ok := c.world.Self()
+	if !ok || self.ID != c.stationProofSelfID || !c.nearForgeStation(self) {
+		c.invalidateStationProof()
+		return false
+	}
+	if now.Sub(c.stationProofAt) > forgeStationProofTTL {
+		c.recordStationProof(now)
+	}
+	return true
+}
+
+func (c *ForgeController) nearForgeStation(self gsworld.Entity) bool {
+	npc, found := c.world.NearestByTemplate(forgeMasterTemplateID, self.Position)
+	if !found {
+		return false
+	}
+	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+	target := mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}
+	return mapdata.Distance(from, target) <= gsdialog.InteractRadius
 }
 
 // QueueCrystalExchange schedules one adjacent-level exchange.
@@ -317,41 +469,70 @@ func (c *ForgeController) Handle(packet gsprotocol.Packet, now time.Time) bool {
 		}
 		result, ok := gsitem.ParseSwitchResult(packet.Payload)
 		if !ok {
-			return false
+			c.requireSwitchRecovery(now, "malformed_switch_result")
+			return true
+		}
+		if c.switchEndSeen {
+			c.logError("FORGE_SWITCH_RESULT_AFTER_END", "phase", c.state.name(),
+				"old_id", c.oldID, "new_id", c.newID, "success", result.Success)
+			return true
+		}
+		if c.switchResultSeen {
+			if result != c.switchResult {
+				c.switchReconcileReason = "conflicting_switch_results"
+				c.logError("FORGE_SWITCH_RESULT_CONFLICT", "phase", c.state.name(),
+					"old_id", c.oldID, "new_id", c.newID,
+					"first_success", c.switchResult.Success, "duplicate_success", result.Success)
+			} else if result.Success && !c.switchResultReconciled &&
+				c.switchReconcileReason != "conflicting_switch_results" {
+				c.switchResultReconciled = c.applySwitchLocal()
+				if c.switchResultReconciled {
+					c.switchReconcileReason = ""
+				}
+			}
+			return true
 		}
 		c.switchResultSeen = true
 		c.switchResultOK = result.Success
 		c.switchResult = result
-		if c.blockedBy != "" {
-			if !result.Success {
-				c.abort(now, "switch_rejected_late")
-				return true
+		c.switchTerminalDeadline = now.Add(c.config.ActionTimeout)
+		if result.Success {
+			c.switchResultReconciled = c.applySwitchLocal()
+			if !c.switchResultReconciled {
+				c.switchReconcileReason = "switch_inventory_changed"
 			}
-			if !c.applySwitchLocal(now) {
-				return true
-			}
-			if c.arbiter != nil && c.arbiter.Acquire(forgeOwner, now) {
-				c.clearBlock()
-				c.reconcileRestoredReplacement(now, c.intentGeneration != c.config.Generation)
-			} else {
-				c.parkReplacementConflict(now, "late_switch_applied_item_lane_busy")
-			}
+		} else if !c.switchResultMatchesRequest(result) {
+			c.switchReconcileReason = "switch_rejected_tuple_mismatch"
 		}
+		c.logEvent("FORGE_SWITCH_RESULT", "phase", c.state.name(), "old_id", c.oldID,
+			"new_id", c.newID, "success", result.Success,
+			"reconciled", c.switchResultReconciled, "terminal_pending", true)
 		return true
 	case gsitem.ProtocolSwitchEnd:
-		// Server luôn gửi gói "đã xử lý xong" này sau mỗi gói 85, kể cả khi
-		// thất bại. Hai nhánh thoát sớm của c2sSwitchItem (ForbitTrade /
-		// IsDupedItem) chỉ gửi 141 mà KHÔNG gửi 126, nên nhận 141 mà chưa thấy
-		// 126 nghĩa là lệnh đã trượt.
-		if (c.state == forgeWaitSwitch || c.state == forgeWaitRollback) && !c.switchResultSeen {
-			c.switchResultSeen = true
-			c.switchResultOK = false
-			if c.blockedBy != "" {
-				c.abort(now, "switch_no_result_late")
-			}
+		if c.state != forgeWaitSwitch && c.state != forgeWaitRollback {
+			return false
+		}
+		if c.switchEndSeen {
 			return true
 		}
-		return false
+		// Native code unlocks the switch context only here. A 141 without 126 is
+		// its explicit early-rejection path; it must never be inferred as success.
+		c.switchEndSeen = true
+		if c.switchResultSeen && c.switchResultOK && !c.switchResultReconciled &&
+			c.switchReconcileReason != "conflicting_switch_results" {
+			c.switchResultReconciled = c.applySwitchLocal()
+			if c.switchResultReconciled {
+				c.switchReconcileReason = ""
+			}
+		}
+		c.logEvent("FORGE_SWITCH_END", "phase", c.state.name(), "old_id", c.oldID,
+			"new_id", c.newID, "result_seen", c.switchResultSeen,
+			"result_success", c.switchResultSeen && c.switchResultOK,
+			"reconciled", c.switchResultReconciled)
+		if c.blockedBy != "" {
+			c.resumeParkedSwitchTerminal(now)
+		}
+		return true
 	}
 	return false
 }
@@ -359,6 +540,9 @@ func (c *ForgeController) Handle(packet gsprotocol.Packet, now time.Time) bool {
 // Tick advances at most one packet or internal admin request.
 func (c *ForgeController) Tick(now time.Time) {
 	if c == nil || now.IsZero() || c.inventory == nil || c.arbiter == nil {
+		return
+	}
+	if c.switchRecoveryReason != "" {
 		return
 	}
 	if c.blockedBy != "" && !now.Before(c.blockedUntil) {
@@ -451,9 +635,7 @@ func (c *ForgeController) Restore(checkpoint ForgeCheckpoint, generation uint64,
 	c.intentGeneration = checkpoint.Generation
 	c.blockedBy = ""
 	c.blockedUntil = time.Time{}
-	c.switchResultSeen = false
-	c.switchResultOK = false
-	c.switchResult = gsitem.SwitchResult{}
+	c.clearSwitchAttempt()
 	c.state = state
 	c.stateSince = now
 	c.logEvent("FORGE_REPLACEMENT_RESTORED", "phase", state.name(), "old_id", c.oldID,
@@ -515,6 +697,9 @@ func (c *ForgeController) tickExchange(now time.Time) {
 	if c.pendingExchange == nil {
 		return
 	}
+	if !c.validStationProof(now) {
+		return
+	}
 	if c.operations == nil {
 		c.logError("FORGE_EXCHANGE_FAIL", "error", "admin operations unavailable")
 		c.pendingExchange = nil
@@ -537,6 +722,10 @@ func (c *ForgeController) tickExchange(now time.Time) {
 }
 
 func (c *ForgeController) submitExchange(request CrystalExchangeRequest, origin string, now time.Time) {
+	if !c.validStationProof(now) {
+		c.failExchange(now, "forge_station_proof_invalid")
+		return
+	}
 	snapshot := c.inventory.Snapshot()
 	inputBefore := crystalBoundCount(snapshot, request.FromLevel, request.Bind)
 	outputBefore := crystalBoundCount(snapshot, request.ToLevel, request.Bind)
@@ -641,15 +830,31 @@ func (c *ForgeController) failExchange(now time.Time, reason string) {
 }
 
 func (c *ForgeController) startReplacement(now time.Time) bool {
-	if c.character == nil {
+	return c.startReplacementAllowed(now, nil)
+}
+
+// startProfileReplacement restricts strict onboarding repair to the ten
+// primary combat slots. Optional horse/mask/book/zhen/signet/mantle/chop work
+// remains available after the profile gate is complete.
+func (c *ForgeController) startProfileReplacement(now time.Time) bool {
+	return c.startReplacementAllowed(now, isPrimaryEquipmentSlot)
+}
+
+func (c *ForgeController) startReplacementAllowed(now time.Time, allowed func(uint8) bool) bool {
+	if c.character == nil || !c.validStationProof(now) {
 		return false
 	}
 	state := c.character.State()
 	if !state.HasLevel {
 		return false
 	}
-	oldItem, newItem, slot, ok := c.findReplacement(now, state)
+	oldItem, newItem, slot, ok := c.findReplacementAllowed(now, state, allowed)
 	if !ok {
+		return false
+	}
+	limit, required, capacitySupported := replacementEnhanceCapacity(oldItem, newItem, slot)
+	if !capacitySupported {
+		c.rejectReplacementCapacity(oldItem, newItem, slot, limit, required)
 		return false
 	}
 	needsTransfer := newItem.Enhance < oldItem.Enhance
@@ -680,43 +885,107 @@ func (c *ForgeController) startReplacement(now time.Time) bool {
 	return true
 }
 
+// replacementEnhanceCapacity rejects only limits proven by the matrix data.
+// Enhance 13..16 also depends on refine fields not present in the inventory
+// model, so those levels retain the existing direct-transfer policy.
+func replacementEnhanceCapacity(oldItem, newItem gsitem.Item, slot uint8) (limit, required uint8, supported bool) {
+	limit = matrixEnhanceLimit(newItem)
+	required = oldItem.Enhance
+	if isPrimaryEquipmentSlot(slot) && required < minimumCombatEnhanceTarget {
+		required = minimumCombatEnhanceTarget
+	}
+	if newItem.Enhance >= required || required > gsenhance.MaxEnhanceTarget {
+		return limit, required, true
+	}
+	return limit, required, limit >= required
+}
+
+func (c *ForgeController) rejectReplacementCapacity(oldItem, newItem gsitem.Item, slot uint8,
+	limit, required uint8) {
+
+	if c == nil {
+		return
+	}
+	if c.transferRejected == nil {
+		c.transferRejected = make(map[uint32]uint8)
+	}
+	if previous, logged := c.transferRejected[newItem.ID]; logged && previous == required {
+		return
+	}
+	c.transferRejected[newItem.ID] = required
+	c.logEvent("FORGE_REPLACEMENT_SKIPPED",
+		"item_id", newItem.ID,
+		"current_item_id", oldItem.ID,
+		"slot", gsitem.SlotName(slot),
+		"reason", "replacement_enhance_capacity_unsupported",
+		"old_enhance", oldItem.Enhance,
+		"new_enhance", newItem.Enhance,
+		"required_enhance", required,
+		"matrix_enhance_limit", limit)
+}
+
 func (c *ForgeController) findReplacement(now time.Time, state gschar.State) (gsitem.Item, gsitem.Item, uint8, bool) {
+	return c.findReplacementAllowed(now, state, nil)
+}
+
+func (c *ForgeController) findReplacementAllowed(now time.Time, state gschar.State,
+	allowed func(uint8) bool) (gsitem.Item, gsitem.Item, uint8, bool) {
+
 	who := characterFor(state)
 	worn := make(map[uint8]candidate)
+	ambiguousWorn := make(map[uint8]bool)
 	best := make(map[uint8]candidate)
 	snapshot := c.inventory.Snapshot()
 	c.pruneReplacementState(snapshot, now)
 	for _, item := range snapshot {
-		if !gsitem.IsEquipGenre(item.Template.Genre) || !item.HasSyncFields(gsitem.SyncEquipmentFields) {
+		slot, valid := exactWornEquipmentSlot(item)
+		if !valid {
 			continue
 		}
-		slot, ok := gsitem.EquipSlot(item.Template.Detail)
-		if !ok {
+		if ambiguousWorn[slot] {
 			continue
 		}
-		if gsitem.IsBagRoom(item.Room) {
-			if !exactWeaponAllowed(item, who) {
+		if _, duplicate := worn[slot]; duplicate {
+			delete(worn, slot)
+			ambiguousWorn[slot] = true
+			continue
+		}
+		worn[slot] = scoreCandidate(item, who)
+	}
+	for _, item := range snapshot {
+		if !gsitem.IsBagRoom(item.Room) || !gsitem.IsEquipGenre(item.Template.Genre) ||
+			!item.HasSyncFields(gsitem.SyncEquipmentFields) {
+			continue
+		}
+		classified, slot, reason, eligible := classifyBagEquipmentCandidate(item, who, c.craftCatalog)
+		if !eligible {
+			if reason != "maker_sync_incomplete" && reason != "not_f8_orange_4_percent" {
 				continue
 			}
-			if allowed, reason := craftedEquipmentAllowed(item, c.craftCatalog); !allowed {
-				if _, logged := c.qualityRejected[item.ID]; !logged {
-					c.qualityRejected[item.ID] = struct{}{}
-					c.logEvent("FORGE_REPLACEMENT_SKIPPED", "item_id", item.ID,
-						"reason", reason)
-				}
-				continue
+			if _, logged := c.qualityRejected[item.ID]; !logged {
+				c.qualityRejected[item.ID] = struct{}{}
+				c.logEvent("FORGE_REPLACEMENT_SKIPPED", "item_id", item.ID,
+					"reason", reason)
 			}
-		}
-		entry := scoreCandidate(item, who)
-		if item.Room == gsitem.RoomEquip {
-			worn[item.X] = entry
 			continue
 		}
-		if !gsitem.IsBagRoom(item.Room) || !entry.usable() {
+		if allowed != nil && !allowed(slot) {
 			continue
 		}
+		if ambiguousWorn[slot] {
+			continue
+		}
+		entry := classified
 		if until := c.skippedUntil[item.ID]; now.Before(until) {
 			continue
+		}
+		if oldEntry, occupied := worn[slot]; occupied && entry.known && entry.better(oldEntry) {
+			limit, required, supported := replacementEnhanceCapacity(oldEntry.item, entry.item, slot)
+			if !supported {
+				c.rejectReplacementCapacity(oldEntry.item, entry.item, slot, limit, required)
+				continue
+			}
+			delete(c.transferRejected, entry.item.ID)
 		}
 		if current, exists := best[slot]; !exists || entry.better(current) {
 			best[slot] = entry
@@ -739,7 +1008,7 @@ func (c *ForgeController) pruneReplacementState(snapshot []gsitem.Item, now time
 			delete(c.skippedUntil, itemID)
 		}
 	}
-	if len(c.qualityRejected) == 0 {
+	if len(c.qualityRejected) == 0 && len(c.transferRejected) == 0 {
 		return
 	}
 	present := make(map[uint32]struct{}, len(snapshot))
@@ -751,12 +1020,19 @@ func (c *ForgeController) pruneReplacementState(snapshot []gsitem.Item, now time
 			delete(c.qualityRejected, itemID)
 		}
 	}
+	for itemID := range c.transferRejected {
+		if _, exists := present[itemID]; !exists {
+			delete(c.transferRejected, itemID)
+		}
+	}
 }
 
 func (c *ForgeController) sendSwitchNew(now time.Time) {
-	item, ok := c.inventory.FindID(c.newID)
-	if !ok || !gsitem.IsBagRoom(item.Room) || !item.HasSyncFields(gsitem.SyncEquipmentFields) {
-		c.block(now, "new_item_not_in_bag")
+	item, worn, occupied, revision, ok := c.inventory.EquipEndpoints(c.newID, c.slot)
+	if !ok || !occupied || worn.ID != c.oldID ||
+		!item.HasSyncFields(gsitem.SyncEquipmentFields) ||
+		!worn.HasSyncFields(gsitem.SyncEquipmentFields) {
+		c.block(now, "switch_endpoints_changed")
 		return
 	}
 	if !c.allow(now) {
@@ -774,48 +1050,62 @@ func (c *ForgeController) sendSwitchNew(now time.Time) {
 		return
 	}
 	c.intentGeneration = c.config.Generation
-	c.switchResultSeen = false
-	c.switchResultOK = false
+	c.clearSwitchAttempt()
+	c.switchPickRoom = item.Room
+	c.switchPickX = item.X
+	c.switchPickY = item.Y
+	c.switchSendRevision = revision
 	c.setState(forgeWaitSwitch, now)
 }
 
 func (c *ForgeController) waitSwitch(now time.Time) {
-	position := c.replacementPosition()
-	newItem, _ := c.inventory.FindID(c.newID)
-	if position == replacementPostSwitch {
-		if newItem.Enhance >= c.expectedEnhance {
-			c.complete("FORGE_REPLACEMENT_OK")
-			return
-		}
-		c.setState(forgeSubmitTransfer, now)
+	if c.switchRecoveryReason != "" {
 		return
 	}
-	// Server không gửi s2c_syncitem sau lệnh mặc đồ: túi chỉ thay đổi qua gói
-	// kết quả 126 (mang vị trí pick/drop). Nhận 126 thành công là đủ để xác
-	// nhận lệnh, áp dụng cục bộ rồi đi tiếp thay vì chờ một gói không bao giờ tới.
-	if c.switchResultSeen && c.switchResultOK {
-		if !c.applySwitchLocal(now) {
-			return
+	if !c.switchEndSeen {
+		if c.switchTerminalWaitExpired(now) {
+			reason := "switch_result_and_end_timeout"
+			if c.switchResultSeen {
+				reason = "switch_end_timeout"
+			}
+			c.requireSwitchRecovery(now, reason)
 		}
-		if c.replacementPosition() != replacementPostSwitch {
-			c.parkReplacementConflict(now, "switch_inventory_changed")
-			return
-		}
-		newItem, _ = c.inventory.FindID(c.newID)
-		if newItem.Enhance >= c.expectedEnhance {
-			c.complete("FORGE_REPLACEMENT_OK")
-			return
-		}
-		c.setState(forgeSubmitTransfer, now)
 		return
 	}
-	if c.switchResultSeen && !c.switchResultOK {
+	if !c.switchResultSeen {
+		if c.replacementPosition() != replacementPreSwitch {
+			c.requireSwitchRecovery(now, "switch_no_result_inventory_changed")
+			return
+		}
+		c.abort(now, "switch_no_result")
+		return
+	}
+	if c.switchReconcileReason != "" {
+		c.requireSwitchRecovery(now, c.switchReconcileReason)
+		return
+	}
+	if !c.switchResultOK {
+		if c.replacementPosition() != replacementPreSwitch {
+			c.requireSwitchRecovery(now, "switch_rejected_inventory_changed")
+			return
+		}
 		c.abort(now, "switch_rejected")
 		return
 	}
-	if c.expired(now) {
-		c.block(now, "switch_sync_timeout")
+	if !c.switchResultReconciled || c.replacementPosition() != replacementPostSwitch {
+		c.requireSwitchRecovery(now, "switch_postcondition_unresolved")
+		return
 	}
+	newItem, ok := c.inventory.FindID(c.newID)
+	if !ok {
+		c.requireSwitchRecovery(now, "switch_new_item_missing_after_terminal")
+		return
+	}
+	if newItem.Enhance >= c.expectedEnhance {
+		c.complete("FORGE_REPLACEMENT_OK")
+		return
+	}
+	c.setState(forgeSubmitTransfer, now)
 }
 
 type replacementPositionState uint8
@@ -836,24 +1126,43 @@ func (c *ForgeController) replacementPosition() replacementPositionState {
 	if !newOK || !newItem.HasSyncFields(gsitem.SyncEquipmentFields) {
 		return replacementConflict
 	}
-	if !oldOK && newItem.Room == gsitem.RoomEquip && newItem.X == c.slot &&
-		newItem.Enhance == c.expectedEnhance {
+	newSlot, newWorn := exactWornEquipmentSlot(newItem)
+	if !oldOK && newWorn && newSlot == c.slot && newItem.Enhance == c.expectedEnhance {
 		return replacementTransferred
 	}
 	if !oldOK || !oldItem.HasSyncFields(gsitem.SyncEquipmentFields) {
 		return replacementConflict
 	}
-	if oldItem.Room == gsitem.RoomEquip && oldItem.X == c.slot && gsitem.IsBagRoom(newItem.Room) {
+	oldSlot, oldWorn := exactWornEquipmentSlot(oldItem)
+	if oldWorn && oldSlot == c.slot && c.matchesSwitchSource(newItem) {
 		return replacementPreSwitch
 	}
-	if newItem.Room == gsitem.RoomEquip && newItem.X == c.slot && gsitem.IsBagRoom(oldItem.Room) {
+	if newWorn && newSlot == c.slot && c.matchesSwitchSource(oldItem) {
 		return replacementPostSwitch
 	}
 	return replacementConflict
 }
 
+func (c *ForgeController) matchesSwitchSource(item gsitem.Item) bool {
+	if !gsitem.IsBagRoom(item.Room) {
+		return false
+	}
+	// A restored checkpoint comes from a rebuilt authoritative session and may
+	// predate source-coordinate persistence. Live transactions always require
+	// the displaced item in the exact source cell captured before the send.
+	if c.switchPickRoom == 0 {
+		return true
+	}
+	return item.Room == c.switchPickRoom && item.X == c.switchPickX && item.Y == c.switchPickY
+}
+
 func (c *ForgeController) reconcileRestoredReplacement(now time.Time, freshGeneration bool) {
 	if c == nil || !c.isTransferActive() {
+		return
+	}
+	if (c.state == forgeWaitSwitch || c.state == forgeWaitRollback) &&
+		!freshGeneration && !c.switchEndSeen {
+		c.requireSwitchRecovery(now, "same_session_switch_terminal_unknown")
 		return
 	}
 	switch c.replacementPosition() {
@@ -909,6 +1218,14 @@ func (c *ForgeController) reconcileParkedReplacement(now time.Time) {
 		c.blockedUntil = now.Add(c.config.RetryDelay)
 		return
 	}
+	if c.switchEndSeen && (c.state == forgeWaitSwitch || c.state == forgeWaitRollback) {
+		if c.state == forgeWaitRollback {
+			c.waitRollback(now)
+		} else {
+			c.waitSwitch(now)
+		}
+		return
+	}
 	position := c.replacementPosition()
 	if position == replacementConflict {
 		c.parkReplacementConflict(now, reason)
@@ -922,24 +1239,58 @@ func (c *ForgeController) reconcileParkedReplacement(now time.Time) {
 	c.reconcileRestoredReplacement(now, c.intentGeneration != c.config.Generation)
 }
 
-// applySwitchLocal áp dụng kết quả gói 126 vào túi cục bộ. Trả về false khi
-// kết quả không khớp kỳ vọng (pick phải là đồ trong túi, drop phải là ô trang
-// bị) hoặc khi item tại hai ô không phải cặp đang xử lý.
-func (c *ForgeController) applySwitchLocal(now time.Time) bool {
+func (c *ForgeController) expectedSwitchIDs() (pickID, dropID uint32) {
+	if c.state == forgeWaitRollback {
+		return c.oldID, c.newID
+	}
+	return c.newID, c.oldID
+}
+
+// switchResultMatchesRequest validates a rejected 126 without mutating the
+// inventory. Both request coordinates must still contain the exact item IDs;
+// a coordinate collision is treated as an unsafe local view.
+func (c *ForgeController) switchResultMatchesRequest(result gsitem.SwitchResult) bool {
+	if c == nil || c.inventory == nil || !gsitem.IsBagRoom(result.PickRoom) ||
+		result.PickRoom != c.switchPickRoom || result.PickX != c.switchPickX ||
+		result.PickY != c.switchPickY || result.DropRoom != gsitem.RoomEquip ||
+		result.DropX != c.slot || result.DropY != 0 {
+		return false
+	}
+	expectedPick, expectedDrop := c.expectedSwitchIDs()
+	pickMatches := 0
+	dropMatches := 0
+	pickOccupants := 0
+	dropOccupants := 0
+	for _, item := range c.inventory.Snapshot() {
+		if item.Room == result.PickRoom && item.X == result.PickX && item.Y == result.PickY {
+			pickOccupants++
+			if item.ID == expectedPick {
+				pickMatches++
+			}
+		}
+		if item.Room == result.DropRoom && item.X == result.DropX && item.Y == result.DropY {
+			dropOccupants++
+			if item.ID == expectedDrop {
+				dropMatches++
+			}
+		}
+	}
+	return pickOccupants == 1 && pickMatches == 1 && dropOccupants == 1 && dropMatches == 1
+}
+
+// applySwitchLocal applies packet 126 exactly once to the local inventory.
+// It never advances the FSM: native switch ownership remains locked until 141.
+func (c *ForgeController) applySwitchLocal() bool {
 	result := c.switchResult
-	if !gsitem.IsBagRoom(result.PickRoom) || result.DropRoom != gsitem.RoomEquip {
+	if !gsitem.IsBagRoom(result.PickRoom) || result.DropRoom != gsitem.RoomEquip ||
+		result.PickRoom != c.switchPickRoom || result.PickX != c.switchPickX ||
+		result.PickY != c.switchPickY || result.DropX != c.slot || result.DropY != 0 {
 		c.logEvent("FORGE_SWITCH_UNEXPECTED_POSITIONS", "pick_room", result.PickRoom,
 			"pick_x", result.PickX, "pick_y", result.PickY, "drop_room", result.DropRoom,
 			"drop_x", result.DropX, "drop_y", result.DropY)
-		c.block(now, "switch_inventory_changed")
 		return false
 	}
-	expectedPick := c.newID
-	expectedDrop := c.oldID
-	if c.state == forgeWaitRollback {
-		expectedPick = c.oldID
-		expectedDrop = c.newID
-	}
+	expectedPick, expectedDrop := c.expectedSwitchIDs()
 	switch c.inventory.ReconcileSwitch(result, expectedPick, expectedDrop) {
 	case gsitem.SwitchApplied:
 		return true
@@ -950,7 +1301,6 @@ func (c *ForgeController) applySwitchLocal(now time.Time) bool {
 	default:
 		c.logEvent("FORGE_SWITCH_INVENTORY_MISMATCH", "expected_pick", expectedPick,
 			"expected_drop", expectedDrop)
-		c.parkReplacementConflict(now, "switch_inventory_changed")
 		return false
 	}
 }
@@ -960,11 +1310,15 @@ func (c *ForgeController) submitTransfer(now time.Time) {
 		c.block(now, "enhance_transfer_admin_unavailable")
 		return
 	}
+	if !c.validStationProof(now) {
+		c.block(now, "forge_station_proof_invalid")
+		return
+	}
 	newItem, newOK := c.inventory.FindID(c.newID)
 	oldItem, oldOK := c.inventory.FindID(c.oldID)
-	if !newOK || !newItem.HasSyncFields(gsitem.SyncEquipmentFields) ||
-		newItem.Room != gsitem.RoomEquip || newItem.X != c.slot || !oldOK ||
-		!oldItem.HasSyncFields(gsitem.SyncEquipmentFields) || !gsitem.IsBagRoom(oldItem.Room) {
+	newSlot, newWorn := exactWornEquipmentSlot(newItem)
+	if !newOK || !newWorn || newSlot != c.slot || !oldOK ||
+		!oldItem.HasSyncFields(gsitem.SyncEquipmentFields) || !c.matchesSwitchSource(oldItem) {
 		c.block(now, "enhance_transfer_inventory_changed")
 		return
 	}
@@ -996,9 +1350,9 @@ func (c *ForgeController) waitTransferReceipt(now time.Time) {
 	if !found {
 		newItem, newOK := c.inventory.FindID(c.newID)
 		_, oldExists := c.inventory.FindID(c.oldID)
-		if newOK && newItem.HasSyncFields(gsitem.SyncEquipmentFields) &&
-			newItem.Room == gsitem.RoomEquip && newItem.X == c.slot &&
-			!oldExists && newItem.Enhance == c.expectedEnhance {
+		newSlot, newWorn := exactWornEquipmentSlot(newItem)
+		if newOK && newWorn && newSlot == c.slot && !oldExists &&
+			newItem.Enhance == c.expectedEnhance {
 			c.logEvent("FORGE_TRANSFER_RECONCILED", "request_id", c.transferRequest,
 				"reason", "authoritative_inventory_without_receipt")
 			c.complete("FORGE_TRANSFER_OK")
@@ -1015,7 +1369,7 @@ func (c *ForgeController) waitTransferReceipt(now time.Time) {
 	if status != "OK" {
 		reason := "enhance_transfer_rejected: " + detail
 		oldItem, oldExists := c.inventory.FindID(c.oldID)
-		if oldExists && gsitem.IsBagRoom(oldItem.Room) {
+		if oldExists && c.matchesSwitchSource(oldItem) {
 			c.rollbackReason = reason
 			c.setState(forgeRollbackOld, now)
 			return
@@ -1030,9 +1384,9 @@ func (c *ForgeController) waitTransferReceipt(now time.Time) {
 func (c *ForgeController) waitTransferSync(now time.Time) {
 	newItem, newOK := c.inventory.FindID(c.newID)
 	_, oldExists := c.inventory.FindID(c.oldID)
-	if newOK && newItem.HasSyncFields(gsitem.SyncEquipmentFields) &&
-		newItem.Room == gsitem.RoomEquip && newItem.X == c.slot &&
-		!oldExists && newItem.Enhance == c.expectedEnhance {
+	newSlot, newWorn := exactWornEquipmentSlot(newItem)
+	if newOK && newWorn && newSlot == c.slot && !oldExists &&
+		newItem.Enhance == c.expectedEnhance {
 		c.complete("FORGE_TRANSFER_OK")
 		return
 	}
@@ -1046,10 +1400,11 @@ func (c *ForgeController) waitTransferSync(now time.Time) {
 }
 
 func (c *ForgeController) sendRollbackOld(now time.Time) {
-	oldItem, oldOK := c.inventory.FindID(c.oldID)
-	newItem, newOK := c.inventory.FindID(c.newID)
-	if !oldOK || !gsitem.IsBagRoom(oldItem.Room) || !newOK ||
-		newItem.Room != gsitem.RoomEquip || newItem.X != c.slot {
+	oldItem, newItem, occupied, revision, ok := c.inventory.EquipEndpoints(c.oldID, c.slot)
+	newSlot, newWorn := exactWornEquipmentSlot(newItem)
+	if !ok || !occupied || newItem.ID != c.newID ||
+		!oldItem.HasSyncFields(gsitem.SyncEquipmentFields) ||
+		!c.matchesSwitchSource(oldItem) || !newWorn || newSlot != c.slot {
 		c.block(now, c.rollbackReason+": rollback_inventory_changed")
 		return
 	}
@@ -1068,44 +1423,54 @@ func (c *ForgeController) sendRollbackOld(now time.Time) {
 		return
 	}
 	c.intentGeneration = c.config.Generation
-	c.switchResultSeen = false
-	c.switchResultOK = false
+	c.clearSwitchAttempt()
+	c.switchPickRoom = oldItem.Room
+	c.switchPickX = oldItem.X
+	c.switchPickY = oldItem.Y
+	c.switchSendRevision = revision
 	c.setState(forgeWaitRollback, now)
 }
 
 func (c *ForgeController) waitRollback(now time.Time) {
-	oldItem, oldOK := c.inventory.FindID(c.oldID)
-	newItem, newOK := c.inventory.FindID(c.newID)
-	if oldOK && oldItem.Room == gsitem.RoomEquip && oldItem.X == c.slot &&
-		newOK && gsitem.IsBagRoom(newItem.Room) {
-		c.logEvent("FORGE_TRANSFER_ROLLBACK_OK", "old_id", c.oldID, "new_id", c.newID)
-		c.finishRollback(now, c.rollbackReason)
+	if c.switchRecoveryReason != "" {
 		return
 	}
-	// Cùng nguyên tắc waitSwitch: server không gửi syncitem sau lệnh mặc đồ,
-	// kết quả 126 thành công là tín hiệu hoàn tất.
-	if c.switchResultSeen && c.switchResultOK {
-		if !c.applySwitchLocal(now) {
-			return
+	if !c.switchEndSeen {
+		if c.switchTerminalWaitExpired(now) {
+			reason := "rollback_result_and_end_timeout"
+			if c.switchResultSeen {
+				reason = "rollback_end_timeout"
+			}
+			c.requireSwitchRecovery(now, reason)
 		}
-		oldItem, oldOK = c.inventory.FindID(c.oldID)
-		newItem, newOK = c.inventory.FindID(c.newID)
-		if !oldOK || oldItem.Room != gsitem.RoomEquip || oldItem.X != c.slot ||
-			!newOK || !gsitem.IsBagRoom(newItem.Room) {
-			c.block(now, c.rollbackReason+": rollback_inventory_changed")
-			return
-		}
-		c.logEvent("FORGE_TRANSFER_ROLLBACK_OK", "old_id", c.oldID, "new_id", c.newID)
-		c.finishRollback(now, c.rollbackReason)
 		return
 	}
-	if c.switchResultSeen && !c.switchResultOK {
+	if !c.switchResultSeen {
+		if c.replacementPosition() != replacementPostSwitch {
+			c.requireSwitchRecovery(now, "rollback_no_result_inventory_changed")
+			return
+		}
+		c.block(now, c.rollbackReason+": rollback_no_result")
+		return
+	}
+	if c.switchReconcileReason != "" {
+		c.requireSwitchRecovery(now, "rollback_"+c.switchReconcileReason)
+		return
+	}
+	if !c.switchResultOK {
+		if c.replacementPosition() != replacementPostSwitch {
+			c.requireSwitchRecovery(now, "rollback_rejected_inventory_changed")
+			return
+		}
 		c.block(now, c.rollbackReason+": rollback_rejected")
 		return
 	}
-	if c.expired(now) {
-		c.block(now, c.rollbackReason+": rollback_sync_timeout")
+	if !c.switchResultReconciled || c.replacementPosition() != replacementPreSwitch {
+		c.requireSwitchRecovery(now, "rollback_postcondition_unresolved")
+		return
 	}
+	c.logEvent("FORGE_TRANSFER_ROLLBACK_OK", "old_id", c.oldID, "new_id", c.newID)
+	c.finishRollback(now, c.rollbackReason)
 }
 
 func (c *ForgeController) complete(event string) {
@@ -1145,12 +1510,15 @@ func (c *ForgeController) parkReplacementConflict(now time.Time, reason string) 
 	if c == nil {
 		return
 	}
+	if (c.state == forgeWaitSwitch || c.state == forgeWaitRollback) &&
+		c.intentGeneration == c.config.Generation && !c.switchEndSeen {
+		c.requireSwitchRecovery(now, "terminal_pending:"+reason)
+		return
+	}
 	previous := c.state
 	enteredAt := c.stateSince
 	c.stateSince = now
-	c.switchResultSeen = false
-	c.switchResultOK = false
-	c.switchResult = gsitem.SwitchResult{}
+	c.clearSwitchAttempt()
 	c.blockedBy = reason
 	c.blockedUntil = now.Add(c.config.RetryDelay)
 	c.arbiter.Release(forgeOwner)
@@ -1174,9 +1542,82 @@ func (c *ForgeController) finishRollback(now time.Time, reason string) {
 	c.arbiter.Release(forgeOwner)
 }
 
+func (c *ForgeController) requireSwitchRecovery(now time.Time, reason string) {
+	if c == nil || c.switchRecoveryReason != "" {
+		return
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "switch_outcome_unknown"
+	}
+	c.switchRecoveryReason = reason
+	revision := uint64(0)
+	itemLaneHeld := false
+	if c.inventory != nil {
+		revision = c.inventory.Revision()
+	}
+	if c.arbiter != nil {
+		itemLaneHeld = c.arbiter.OwnedBy(forgeOwner)
+	}
+	c.logError("FORGE_SWITCH_RECOVERY_REQUIRED",
+		"reason", reason,
+		"phase", c.state.name(),
+		"slot", gsitem.SlotName(c.slot),
+		"old_id", c.oldID,
+		"new_id", c.newID,
+		"pick_room", c.switchPickRoom,
+		"pick_x", c.switchPickX,
+		"pick_y", c.switchPickY,
+		"send_revision", c.switchSendRevision,
+		"terminal_deadline", c.switchTerminalDeadline.Format(time.RFC3339Nano),
+		"result_seen", c.switchResultSeen,
+		"result_success", c.switchResultSeen && c.switchResultOK,
+		"result_reconciled", c.switchResultReconciled,
+		"terminal_seen", c.switchEndSeen,
+		"inventory_revision", revision,
+		"item_lane_held", itemLaneHeld,
+		"generation", c.intentGeneration,
+		"detected_at", now.Format(time.RFC3339Nano),
+		"action", "request_authoritative_session_rebuild")
+}
+
+func (c *ForgeController) resumeParkedSwitchTerminal(now time.Time) {
+	if c == nil || !c.switchEndSeen ||
+		(c.state != forgeWaitSwitch && c.state != forgeWaitRollback) {
+		return
+	}
+	if c.switchReconcileReason != "" {
+		c.requireSwitchRecovery(now, c.switchReconcileReason)
+		return
+	}
+	if c.arbiter == nil || !c.arbiter.Acquire(forgeOwner, now) {
+		return
+	}
+	c.clearBlock()
+	if c.state == forgeWaitRollback {
+		c.waitRollback(now)
+		return
+	}
+	c.waitSwitch(now)
+}
+
 func (c *ForgeController) clearBlock() {
 	c.blockedBy = ""
 	c.blockedUntil = time.Time{}
+}
+
+func (c *ForgeController) clearSwitchAttempt() {
+	c.switchResultSeen = false
+	c.switchResultOK = false
+	c.switchResultReconciled = false
+	c.switchEndSeen = false
+	c.switchReconcileReason = ""
+	c.switchRecoveryReason = ""
+	c.switchResult = gsitem.SwitchResult{}
+	c.switchPickRoom = 0
+	c.switchPickX = 0
+	c.switchPickY = 0
+	c.switchSendRevision = 0
+	c.switchTerminalDeadline = time.Time{}
 }
 
 func (c *ForgeController) reset() {
@@ -1190,9 +1631,7 @@ func (c *ForgeController) reset() {
 	c.oldID = 0
 	c.newID = 0
 	c.expectedEnhance = 0
-	c.switchResultSeen = false
-	c.switchResultOK = false
-	c.switchResult = gsitem.SwitchResult{}
+	c.clearSwitchAttempt()
 	c.transferRequest = ""
 	c.rollbackReason = ""
 	c.intentGeneration = 0
@@ -1201,6 +1640,9 @@ func (c *ForgeController) reset() {
 	c.exchangeFlight = nil
 	c.enhancePlan = equipmentEnhancePlan{}
 	c.enhanceRequest = ""
+	c.enhanceReceiptDeadline = time.Time{}
+	c.enhanceSyncDeadline = time.Time{}
+	c.enhanceReceiptConfirmed = false
 	logFSMTransition(c.log, "forge", previous.name(), forgeIdle.name(), "reset",
 		time.Now(), enteredAt)
 }
@@ -1221,6 +1663,20 @@ func (c *ForgeController) setState(state forgeState, now time.Time) {
 
 func (c *ForgeController) expired(now time.Time) bool {
 	return !c.stateSince.IsZero() && now.Sub(c.stateSince) >= c.config.ActionTimeout
+}
+
+func (c *ForgeController) switchTerminalWaitExpired(now time.Time) bool {
+	if c == nil {
+		return false
+	}
+	deadline := time.Time{}
+	if !c.stateSince.IsZero() {
+		deadline = c.stateSince.Add(c.config.ActionTimeout)
+	}
+	if c.switchResultSeen && !c.switchTerminalDeadline.IsZero() {
+		deadline = c.switchTerminalDeadline
+	}
+	return !deadline.IsZero() && !now.Before(deadline)
 }
 
 func (c *ForgeController) allow(now time.Time) bool {

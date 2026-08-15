@@ -117,6 +117,9 @@ type Mover struct {
 	// lại đường hay không khi đội trưởng nhích đi vài bước.
 	goal    mapdata.Point
 	hasGoal bool
+	// exactGoal requires the final leg to enter the destination cell instead of
+	// accepting the normal broad arrival radius used for following players.
+	exactGoal bool
 	// keepMounted giữ bot trên lưng ngựa sau khi tới nơi. Bám theo đội trưởng
 	// thì xuống ngựa mỗi lần đuổi kịp là vô nghĩa, vài giây sau lại phải lên.
 	keepMounted bool
@@ -452,17 +455,23 @@ func (m *Mover) hangoutTarget(mapID int32) (mapdata.Point, bool) {
 // keepMounted = true nghĩa là không xuống ngựa khi tới nơi, dùng cho chế độ bám
 // đội trưởng vì gần như chắc chắn vài giây nữa lại phải đi tiếp.
 func (m *Mover) GoTo(now time.Time, destination mapdata.Point, keepMounted bool) bool {
-	return m.goTo(now, destination, keepMounted, false)
+	return m.goTo(now, destination, keepMounted, false, false)
+}
+
+// GoToExactCell is for service stations whose server-side proof requires the
+// character to occupy one specific map cell.
+func (m *Mover) GoToExactCell(now time.Time, destination mapdata.Point, keepMounted bool) bool {
+	return m.goTo(now, destination, keepMounted, false, true)
 }
 
 // GoToMounted giống GoTo nhưng không cho phép xuất phát trước khi server xác
 // nhận đã lên ngựa. Follower dùng đường này: ở xa đội trưởng thì hoặc cưỡi ngựa,
 // hoặc tiếp tục chờ và thử lại; không có trạng thái chạy bộ đuổi theo.
 func (m *Mover) GoToMounted(now time.Time, destination mapdata.Point, keepMounted bool) bool {
-	return m.goTo(now, destination, keepMounted, true)
+	return m.goTo(now, destination, keepMounted, true, false)
 }
 
-func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requireMounted bool) bool {
+func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requireMounted, exactCell bool) bool {
 	if m == nil || now.Before(m.nextAction) {
 		return false
 	}
@@ -479,6 +488,7 @@ func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requ
 	// dưới đất (đội trưởng ở gần) không còn đúng khi đã có đích mới.
 	m.ReleaseDismountHold("journey_started")
 	m.keepMounted = keepMounted
+	m.exactGoal = exactCell
 	// Only callers that explicitly need mounted travel may block on the ride ACK.
 	// Ordinary city movement still tries to mount, then falls back to running so
 	// a character without an equipped horse cannot hold the movement lease forever.
@@ -868,7 +878,11 @@ func (m *Mover) advance(now time.Time, self gsworld.Entity) {
 	}
 	target := m.path[m.legIndex]
 	current := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if mapdata.Distance(current, target) <= m.config.ArriveRadius {
+	reached := mapdata.Distance(current, target) <= m.config.ArriveRadius
+	if m.exactGoal && m.legIndex == len(m.path)-1 {
+		reached = mapdata.PointToCell(current) == mapdata.PointToCell(target)
+	}
+	if reached {
 		m.legIndex++
 		m.sendLeg(now)
 		return
@@ -985,6 +999,7 @@ func (m *Mover) rest(now time.Time, reason string) {
 	m.legAckedAt = time.Time{}
 	m.legProtocol = 0
 	m.hasGoal = false
+	m.exactGoal = false
 	m.requireMounted = false
 	m.mountDeadline = time.Time{}
 	m.selfMissingSince = time.Time{}
@@ -1016,6 +1031,7 @@ func (m *Mover) Stop(now time.Time, reason string) {
 	m.legAckedAt = time.Time{}
 	m.legProtocol = 0
 	m.hasGoal = false
+	m.exactGoal = false
 	m.requireMounted = false
 	m.mountDeadline = time.Time{}
 	m.selfMissingSince = time.Time{}

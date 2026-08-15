@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +15,6 @@ import (
 	"kiemthe/bot-platform/bot-runtime/adminqueue"
 	"kiemthe/bot-platform/bot-runtime/botbehavior"
 	"kiemthe/bot-platform/bot-runtime/grantqueue"
-	"kiemthe/bot-platform/bot-runtime/gsactivity"
 	"kiemthe/bot-platform/bot-runtime/gschat"
 	"kiemthe/bot-platform/bot-runtime/gsfightplan"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -27,7 +28,7 @@ import (
 var (
 	runtimeProtocolTable          = gsprotocol.NewTable()
 	runtimeRouter                 botbehavior.Router
-	runtimeBehavior               = botbehavior.DefaultConfig()
+	runtimeBehavior               = botbehavior.CharacterStateOnlyConfig()
 	runtimeGameEnterTimeout       = 60 * time.Second
 	runtimeGSHandoffMax           = 3
 	runtimeGSHandoffTimeout       = 45 * time.Second
@@ -128,10 +129,18 @@ func organizationConfigFromCode() organization.Config {
 // database packaged beside the executable.
 func initRuntime() error {
 	runtimeBehavior = behaviorConfigFromCode()
+	if !runtimeBehavior.IsCharacterStateOnly() {
+		return fmt.Errorf("behavior profile %q violated its fail-closed feature set",
+			botbehavior.BehaviorProfileCharacterStateOnly)
+	}
 	fmt.Printf("ROLE_NAME_POLICY_OK windows_code_page=65001 max_display_width=%d char_show_width=2 width_rule=codepoint_lte_255_one\n",
 		rolename.MaxServerDisplayWidth)
 	enforceReleaseBehaviorSafety(&runtimeBehavior)
 	applyShardFleetBehaviorBudget(&runtimeBehavior)
+	if !runtimeBehavior.IsCharacterStateOnly() {
+		return fmt.Errorf("behavior profile %q was widened during runtime normalization",
+			botbehavior.BehaviorProfileCharacterStateOnly)
+	}
 	if runtimeBehavior.CombatCast {
 		if err := verifyCombatCostSources(); err != nil {
 			return err
@@ -155,6 +164,7 @@ func initRuntime() error {
 	botbehavior.ConfigureProcessSkillAllocationAdmission(
 		runtimeBehavior.SkillResetStartsPerSecond, runtimeBehavior.SkillResetStartBurst)
 	runtimeItemLimiter = botbehavior.NewOperationLimiter(
+		runtimeBehavior.ItemActionLimiterEnabled,
 		runtimeBehavior.ItemActionsPerSecond, runtimeBehavior.ItemActionBurst)
 	runtimePacketLimiter = botbehavior.NewPacketLimiter(
 		runtimeBehavior.PacketsPerSecond, runtimeBehavior.PacketBurst)
@@ -185,18 +195,24 @@ func initRuntime() error {
 		fmt.Fprintln(stderrTarget,
 			"PACKET_BUDGET_WARN process=disabled gs=disabled gs_combat_cost=disabled risk=outbound_burst_unbounded")
 	}
-	plan := gsfightplan.Canonical()
-	if err := gsfightplan.Validate(*plan); err != nil {
-		fmt.Fprintf(stderrTarget, "FIGHTPLAN_INVALID error=%q\n", clean(err))
-	} else {
-		runtimeFightPlan = plan
-		fmt.Printf("FIGHTPLAN_OK schema=%s source_sha256=%s profiles=%d catalog_rows=%d unsupported_rows=%d\n",
-			plan.SchemaVersion, plan.SourceSHA256, len(plan.Profiles), len(plan.Catalog), len(plan.UnsupportedCatalog))
+	runtimeFightPlan = nil
+	if runtimeBehavior.CombatShadow || runtimeBehavior.CombatCast {
+		plan := gsfightplan.Canonical()
+		if err := gsfightplan.Validate(*plan); err != nil {
+			fmt.Fprintf(stderrTarget, "FIGHTPLAN_INVALID error=%q\n", clean(err))
+		} else {
+			runtimeFightPlan = plan
+			fmt.Printf("FIGHTPLAN_OK schema=%s source_sha256=%s profiles=%d catalog_rows=%d unsupported_rows=%d\n",
+				plan.SchemaVersion, plan.SourceSHA256, len(plan.Profiles), len(plan.Catalog), len(plan.UnsupportedCatalog))
+		}
 	}
 	initOrganizationDriverSpots()
 	initMaterialVendorSpots()
 	initForgeMasterSpots()
 	initMoneyBankSpots()
+	if err := logBehaviorProfile(runtimeBehavior); err != nil {
+		return err
+	}
 	initChatKnowledge()
 
 	fixed, dynamic := runtimeProtocolTable.Counts()
@@ -238,23 +254,51 @@ func enforceReleaseBehaviorSafety(config *botbehavior.Config) {
 		return
 	}
 	defaults := botbehavior.DefaultConfig()
-	adjusted := make([]string, 0, 9)
+	adjusted := make([]string, 0, 12)
 	clampFloat := func(name string, current *float64, ceiling float64) {
-		if *current <= 0 || *current > ceiling {
+		if *current < 0 {
+			*current = 0
+			adjusted = append(adjusted, name)
+		} else if *current > ceiling {
 			*current = ceiling
 			adjusted = append(adjusted, name)
 		}
 	}
-	if config.MaxConcurrentEngaged <= 0 || config.MaxConcurrentEngaged > defaults.MaxConcurrentEngaged {
+	clampLane := func(name string, enabled bool, current *float64, ceiling float64) {
+		if !enabled {
+			if *current != 0 {
+				*current = 0
+				adjusted = append(adjusted, name)
+			}
+			return
+		}
+		clampFloat(name, current, ceiling)
+	}
+	if !config.CombatShadow || !config.CombatCast {
+		config.MaxConcurrentEngaged = 0
+		config.AuraDamageQuota = 0
+	} else if config.MaxConcurrentEngaged <= 0 ||
+		config.MaxConcurrentEngaged > defaults.MaxConcurrentEngaged {
 		config.MaxConcurrentEngaged = defaults.MaxConcurrentEngaged
 		adjusted = append(adjusted, "MaxConcurrentEngaged")
 	}
-	clampFloat("CombatBudgetPerSecond", &config.CombatBudgetPerSecond, defaults.CombatBudgetPerSecond)
-	clampFloat("MovementBudgetPerSecond", &config.MovementBudgetPerSecond, defaults.MovementBudgetPerSecond)
-	clampFloat("DialogBudgetPerSecond", &config.DialogBudgetPerSecond, defaults.DialogBudgetPerSecond)
-	clampFloat("ItemBudgetPerSecond", &config.ItemBudgetPerSecond, defaults.ItemBudgetPerSecond)
-	clampFloat("SnapshotBudgetPerSecond", &config.SnapshotBudgetPerSecond, defaults.SnapshotBudgetPerSecond)
-	clampFloat("GovernorBurst", &config.GovernorBurst, defaults.GovernorBurst)
+	clampLane("CombatBudgetPerSecond", config.CombatGovernorEnabled,
+		&config.CombatBudgetPerSecond, defaults.CombatBudgetPerSecond)
+	clampLane("MovementBudgetPerSecond", config.MovementGovernorEnabled,
+		&config.MovementBudgetPerSecond, defaults.MovementBudgetPerSecond)
+	clampLane("DialogBudgetPerSecond", config.DialogGovernorEnabled,
+		&config.DialogBudgetPerSecond, defaults.DialogBudgetPerSecond)
+	clampLane("ItemBudgetPerSecond", config.ItemGovernorEnabled,
+		&config.ItemBudgetPerSecond, defaults.ItemBudgetPerSecond)
+	clampLane("SnapshotBudgetPerSecond", config.SnapshotGovernorEnabled,
+		&config.SnapshotBudgetPerSecond, defaults.SnapshotBudgetPerSecond)
+	if config.CombatGovernorEnabled || config.MovementGovernorEnabled ||
+		config.DialogGovernorEnabled || config.ItemGovernorEnabled ||
+		config.SnapshotGovernorEnabled {
+		clampFloat("GovernorBurst", &config.GovernorBurst, defaults.GovernorBurst)
+	} else {
+		config.GovernorBurst = 0
+	}
 	config.PacketsPerSecond, config.PacketBurst = releaseBudgetPair(
 		"process_packet_budget", config.PacketsPerSecond, config.PacketBurst,
 		defaults.PacketsPerSecond, defaults.PacketBurst)
@@ -499,39 +543,18 @@ func closeRuntime() {
 // behaviorConfigFromCode is the single ordered source of character behavior.
 // Machine-local env files remain limited to deployment and diagnostics.
 func behaviorConfigFromCode() botbehavior.Config {
-	config := botbehavior.DefaultConfig()
-	executable, err := os.Executable()
+	return botbehavior.CharacterStateOnlyConfig()
+}
+
+func logBehaviorProfile(config botbehavior.Config) error {
+	encoded, err := json.Marshal(config)
 	if err != nil {
-		fmt.Fprintf(stderrTarget, "ACTIVITY_SCHEDULE_ERROR error=%q\n", clean(err))
-		config.Phase7Enabled = false
-		config.Phase7TongKimEnabled = false
-		return config
+		return fmt.Errorf("encode behavior profile: %w", err)
 	}
-	path := filepath.Join(filepath.Dir(executable), "activity-schedule.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		fmt.Fprintf(stderrTarget, "ACTIVITY_SCHEDULE_ERROR path=%q error=%q\n", path, clean(err))
-		config.Phase7Enabled = false
-		config.Phase7TongKimEnabled = false
-		return config
-	}
-	schedule, err := gsactivity.ParseScheduleJSON(data)
-	if err != nil {
-		fmt.Fprintf(stderrTarget, "ACTIVITY_SCHEDULE_ERROR path=%q error=%q\n", path, clean(err))
-		config.Phase7Enabled = false
-		config.Phase7TongKimEnabled = false
-		return config
-	}
-	config.Phase7ScheduleFile = path
-	config.Phase7Schedule = schedule
-	config.Phase7ScheduleTimezone = schedule.Timezone
-	config.Phase7ScheduleRevision = fmt.Sprintf("%d", schedule.Revision)
-	config.ServerClockTimezone = schedule.Timezone
-	fmt.Printf("ACTIVITY_SCHEDULE_OK path=%q revision=%d timezone=%s activities=%d\n",
-		path, schedule.Revision, schedule.Timezone, len(schedule.Activities))
-	fmt.Printf("RUNTIME_PROFILE_OK source=code profile=full_pipeline training=true combat=true pk=registered activities=code_gated chat=%t\n",
-		config.ChatEnabled)
-	return config
+	digest := sha256.Sum256(encoded)
+	fmt.Printf("BEHAVIOR_PROFILE_OK source=code profile=%s sha256=%x combat=false pk=false tong_kim=false activities=false chat=false\n",
+		botbehavior.BehaviorProfileCharacterStateOnly, digest)
+	return nil
 }
 
 func applyShardFleetBehaviorBudget(config *botbehavior.Config) {

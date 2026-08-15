@@ -197,7 +197,7 @@ func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation 
 			return taskParked(reason)
 		}
 	}
-	if b.onboarder != nil && b.onboarder.Active() && context.State.Status != TaskStatusWaitingReceipt {
+	if b.onboarder != nil && b.onboarder.BlocksProgression() && context.State.Status != TaskStatusWaitingReceipt {
 		return taskParked("onboarding_active")
 	}
 	state, reason := b.phase6CombatControllerState(snapshot, context.Now)
@@ -262,7 +262,7 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 				TriggerReason: "combat_approach_context_blocked", BlockReason: reason}
 		}
 	}
-	if b.onboarder != nil && b.onboarder.Active() && context.State.PendingOperation == "" {
+	if b.onboarder != nil && b.onboarder.BlocksProgression() && context.State.PendingOperation == "" {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",
 			BlockReason: "onboarding_owns_combat_admission"}
 	}
@@ -282,9 +282,9 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 			// Dismount only after reaching cast range; doing it while approaching
 			// would make the generic mover mount again before sending its run leg.
 			b.mover.Dismount(now, "combat_cast_range")
-			return TaskStepResult{Status: TaskStatusWaitingSnapshot, TriggerReason: "combat_dismount_pending",
-				NextEligibleAt: now.Add(taskPollInterval),
-				RetainLeases:   []LeaseKind{LeaseMovement}}
+			return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "combat_dismount_pending",
+				NextEligibleAt: now.Add(taskPollInterval), PendingOperation: "combat_dismount",
+				RetainLeases: []LeaseKind{LeaseMovement}}
 		}
 		if b.mover != nil && b.mover.Busy() {
 			b.mover.Stop(now, "combat_in_cast_range")
@@ -305,9 +305,9 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 	}
 	if b.mover != nil && b.mover.Busy() {
 		b.mover.Tick(now)
-		return TaskStepResult{Status: TaskStatusWaitingSnapshot, TriggerReason: "combat_approach_pending",
-			NextEligibleAt: now.Add(taskPollInterval),
-			RetainLeases:   []LeaseKind{LeaseMovement}}
+		return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "combat_approach_pending",
+			NextEligibleAt: now.Add(taskPollInterval), PendingOperation: "combat_approach",
+			RetainLeases: []LeaseKind{LeaseMovement}}
 	}
 	character := snapshot.Character
 	destination, ok := b.phase6CombatApproachDestination(character.Position, plan.Target.Position, plan.RangeMPS)
@@ -322,9 +322,9 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 	b.log.Event("COMBAT_APPROACH", "target_npc_id", plan.Target.ID,
 		"destination_x", destination.X, "destination_y", destination.Y,
 		"range_mps", plan.RangeMPS, "outbound", true)
-	return TaskStepResult{Status: TaskStatusWaitingSnapshot, TriggerReason: "combat_approach_pending",
+	return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "combat_approach_pending",
 		NextEligibleAt: now.Add(taskPollInterval), BlockReason: "movement_in_progress",
-		RetainLeases: []LeaseKind{LeaseMovement}}
+		PendingOperation: "combat_approach", RetainLeases: []LeaseKind{LeaseMovement}}
 }
 
 // phase6CombatApproachDestination tính điểm dừng: cách mục tiêu một khoảng

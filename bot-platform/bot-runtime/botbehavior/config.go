@@ -18,6 +18,8 @@ import (
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
 
+const BehaviorProfileCharacterStateOnly = "character-state-only"
+
 // Config gom mọi tham số điều chỉnh hành vi. Tất cả đều sửa được ở một chỗ,
 // không rải hằng số trong thân hàm, để siết tải về gần 0 mà không phải sửa code.
 type Config struct {
@@ -105,9 +107,14 @@ type Config struct {
 	// startup apportions this value before each process creates its local quota.
 	// Zero disables this additional cap.
 	MaxConcurrentEngaged int
-	// Governor rates là trần gói theo nhóm hành động (spec 09 §3.4): combat,
-	// movement, dialog, item, snapshot mỗi nhóm một thùng token riêng. GovernorBurst
-	// <= 0 hoặc toàn bộ lane rate <= 0 thì governors tắt hoàn toàn (nil).
+	// Each governor lane has an explicit fail-closed switch. A disabled lane is
+	// never inferred from a numeric rate, and runtime normalization must keep its
+	// effective rate at zero.
+	CombatGovernorEnabled   bool
+	MovementGovernorEnabled bool
+	DialogGovernorEnabled   bool
+	ItemGovernorEnabled     bool
+	SnapshotGovernorEnabled bool
 	CombatBudgetPerSecond   float64
 	MovementBudgetPerSecond float64
 	DialogBudgetPerSecond   float64
@@ -325,15 +332,93 @@ type Config struct {
 	// trả lời, gửi lại request mới, làm hàng đợi phình thêm - rồi chính cái phình
 	// đó đẩy request cũ quá hạn. Vòng tự khuếch đại này là nguồn reconnect lớn
 	// nhất của skill planner.
-	AdminRequestWait     time.Duration
-	ItemActionsPerSecond int
-	ItemActionBurst      int
+	AdminRequestWait         time.Duration
+	ItemActionLimiterEnabled bool
+	ItemActionsPerSecond     int
+	ItemActionBurst          int
 }
 
-// DefaultConfig trả về cấu hình mặc định cho fleet lớn; các governor khác vẫn
-// chịu trách nhiệm giới hạn từng lane, còn limiter item chỉ san tải thao tác
-// nặng chứ không làm bot lần lượt nghỉ combat.
+// DefaultConfig is intentionally the current production profile. A future
+// combat rollout must use a separately named constructor instead of silently
+// widening this safe default.
 func DefaultConfig() Config {
+	return CharacterStateOnlyConfig()
+}
+
+// CharacterStateOnlyConfig keeps the current soak focused on authoritative
+// character state. No combat, PK, scheduled activity, or activity clock may be
+// admitted by this profile.
+func CharacterStateOnlyConfig() Config {
+	config := baseConfig()
+	config.Phase7Enabled = false
+	config.Phase7ClockEnabled = false
+	config.Phase7WorldBossEnabled = false
+	config.Phase7TongKimEnabled = false
+	config.Phase7QinEnabled = false
+	config.Phase7BHDEnabled = false
+	config.Phase7TerritoryEnabled = false
+	config.Phase7SiegeEnabled = false
+	config.Phase7AcceptUnscheduledEvidence = false
+	config.Phase7ScheduleFile = ""
+	config.Phase7ScheduleRevision = ""
+	config.Phase7Schedule = gsactivity.ScheduleConfig{}
+	config.ServerClockEnabled = false
+	config.Phase8ClockEnabled = false
+	config.Phase8ShadowEnabled = false
+	config.Phase8PrestigeDirectEnabled = false
+	config.Phase8PrestigeLedgerReady = false
+	config.Phase8BuybackDirectEnabled = false
+	config.Phase8BuybackHooksReady = false
+	config.Phase8BuybackLedgerReady = false
+	config.Phase8YoulongDirectEnabled = false
+	config.Phase8YoulongHooksReady = false
+	config.ChatEnabled = false
+	config.CombatShadow = false
+	config.CombatCast = false
+	config.CombatBuff = false
+	config.CombatAllocate = false
+	config.CombatBook = false
+	config.CombatFormation = false
+	config.CombatViewEquip = false
+	config.CombatGovernorEnabled = false
+	config.MovementGovernorEnabled = true
+	config.DialogGovernorEnabled = true
+	config.ItemGovernorEnabled = true
+	config.SnapshotGovernorEnabled = true
+	config.ItemActionLimiterEnabled = true
+	config.CombatBudgetPerSecond = 0
+	config.AuraDamageQuota = 0
+	config.MaxConcurrentEngaged = 0
+	return config
+}
+
+// IsCharacterStateOnly verifies the fail-closed feature set before any bot
+// session is created.
+func (config Config) IsCharacterStateOnly() bool {
+	return !config.Phase7Enabled && !config.Phase7ClockEnabled &&
+		!config.Phase7WorldBossEnabled && !config.Phase7TongKimEnabled &&
+		!config.Phase7QinEnabled && !config.Phase7BHDEnabled &&
+		!config.Phase7TerritoryEnabled && !config.Phase7SiegeEnabled &&
+		!config.Phase7AcceptUnscheduledEvidence && config.Phase7ScheduleFile == "" &&
+		config.Phase7ScheduleRevision == "" && config.Phase7Schedule.Revision == 0 &&
+		config.Phase7Schedule.Timezone == "" && len(config.Phase7Schedule.Activities) == 0 &&
+		!config.ServerClockEnabled &&
+		!config.Phase8ClockEnabled && !config.Phase8ShadowEnabled &&
+		!config.Phase8PrestigeDirectEnabled && !config.Phase8PrestigeLedgerReady &&
+		!config.Phase8BuybackDirectEnabled && !config.Phase8BuybackHooksReady &&
+		!config.Phase8BuybackLedgerReady && !config.Phase8YoulongDirectEnabled &&
+		!config.Phase8YoulongHooksReady && !config.ChatEnabled &&
+		!config.CombatShadow && !config.CombatCast && !config.CombatBuff &&
+		!config.CombatAllocate && !config.CombatBook && !config.CombatFormation &&
+		!config.CombatViewEquip && !config.CombatGovernorEnabled &&
+		config.MovementGovernorEnabled && config.DialogGovernorEnabled &&
+		config.ItemGovernorEnabled && config.SnapshotGovernorEnabled &&
+		config.ItemActionLimiterEnabled &&
+		config.CombatBudgetPerSecond == 0 && config.AuraDamageQuota == 0 &&
+		config.MaxConcurrentEngaged == 0
+}
+
+func baseConfig() Config {
 	return Config{
 		Phase7Enabled:                   true,
 		Phase7ClockEnabled:              true,
@@ -384,6 +469,11 @@ func DefaultConfig() Config {
 		// Every bot may gather and enable PK, while only a fair rotating subset
 		// can create active combat work on the 32-bit GameServer at once.
 		MaxConcurrentEngaged:    60,
+		CombatGovernorEnabled:   true,
+		MovementGovernorEnabled: true,
+		DialogGovernorEnabled:   true,
+		ItemGovernorEnabled:     true,
+		SnapshotGovernorEnabled: true,
 		CombatBudgetPerSecond:   300,
 		MovementBudgetPerSecond: 180,
 		DialogBudgetPerSecond:   24,
@@ -451,13 +541,14 @@ func DefaultConfig() Config {
 		// 3 lần thử x 120s = 360s > 300s của server, nên request nào thật sự
 		// quá hạn cũng kịp về tới bot dưới dạng biên nhận REJECTED thay vì bị
 		// đoán mò thành "mất biên nhận" rồi ép reconnect.
-		AdminRequestWait:     120 * time.Second,
-		ItemActionsPerSecond: 100,
-		ItemActionBurst:      100,
-		CraftCount:           1,
-		ShellCraftCount:      1,
-		ItemWorkflowInterval: 3 * time.Hour,
-		LoginSnapshotSettle:  0,
+		AdminRequestWait:         120 * time.Second,
+		ItemActionLimiterEnabled: true,
+		ItemActionsPerSecond:     100,
+		ItemActionBurst:          100,
+		CraftCount:               1,
+		ShellCraftCount:          1,
+		ItemWorkflowInterval:     3 * time.Hour,
+		LoginSnapshotSettle:      0,
 
 		OrganizationCashInterval:      30 * time.Second,
 		OrganizationMapID:             26,

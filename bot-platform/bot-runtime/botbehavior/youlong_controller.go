@@ -1350,6 +1350,11 @@ func (controller *YoulongController) Step(context TaskStepContext) TaskStepResul
 		return youlongStep(TaskStatusFailedSafe, "youlong_controller_unavailable", "",
 			time.Time{}, "", nil)
 	}
+	if controller.phase != youlongRelease &&
+		(!controller.config.Enabled || !controller.config.HooksReady || !controller.config.Combat) {
+		return youlongStep(TaskStatusFailedSafe, "youlong_mutation_gate_closed", "",
+			time.Time{}, controller.day, nil)
+	}
 	snapshot, ok := taskServerSnapshot(context.Snapshot)
 	if !ok {
 		if context.Now.IsZero() {
@@ -1899,6 +1904,9 @@ func (controller *YoulongController) Restore(checkpoint YoulongCheckpoint,
 	controller.doneFor = checkpoint.DoneFor
 	if phase == youlongIdle {
 		return nil
+	}
+	if !controller.config.Enabled || !controller.config.HooksReady || !controller.config.Combat {
+		return fmt.Errorf("youlong active checkpoint is disabled by mutation policy")
 	}
 	if !validYoulongDayKey(checkpoint.Day) || checkpoint.DebitedFightStarts < 0 ||
 		checkpoint.DebitedFightStarts > 4 || checkpoint.ConfirmedRewards < 0 ||

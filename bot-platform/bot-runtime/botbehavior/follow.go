@@ -27,6 +27,20 @@ type ItemGranter interface {
 	MarkOffline(role string, now time.Time)
 }
 
+// MantleGranter is the semantic v3 extension. Keeping it separate preserves
+// compatibility with deployments that only expose the legacy item channel;
+// the mantle workflow then fails closed with CAPABILITY_MISSING.
+type MantleGranter interface {
+	RequestMantle(request grantqueue.MantleRequest, now time.Time) (requestID, payloadSHA256 string, err error)
+	MantleReceipt(requestID string) (grantqueue.MantleReceipt, bool, error)
+}
+
+// SessionPresenceMarker upgrades the legacy role-only heartbeat with the
+// immutable identity required by semantic server operations.
+type SessionPresenceMarker interface {
+	MarkOnlineSession(role string, roleID uint32, generation uint64, gsID int, now time.Time)
+}
+
 // followPhase là bước hiện tại của việc bám theo đội trưởng.
 type followPhase int
 

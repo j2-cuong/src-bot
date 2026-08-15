@@ -55,7 +55,7 @@ foreach ($name in @(
     'BOT_FLEET_RESTART_MAX_SECONDS', 'BOT_FLEET_RESTART_STABLE_SECONDS',
     'BOT_FLEET_RESTART_WINDOW_SECONDS', 'BOT_FLEET_RESTART_MAX_PER_WINDOW',
     'BOT_FLEET_PRESSURE_RETRY_SECONDS', 'BOT_FLEET_PRESSURE_CLEAR_SECONDS',
-    'BOT_FLEET_MEMORY_RESERVE_MB',
+    'BOT_FLEET_MEMORY_RESERVE_MB', 'BOT_FLEET_MAX_ACTIVE_BOTS',
     'BOT_FLEET_START_CPU_MAX_PERCENT', 'BOT_FLEET_PROCESS_MEMORY_WARN_MB',
     'BOT_FLEET_TOTAL_MEMORY_WARN_MB', 'BOT_GS_PRIVATE_MEMORY_START_MAX_MB',
     'BOT_FLEET_METRICS_ENABLED', 'BOT_FLEET_LOG_MAX_FILE_MB',
@@ -1504,7 +1504,12 @@ $restartMaximumPerWindow = Get-IntegerSetting -Values $environmentValues -Name '
 $pressureRetrySeconds = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_PRESSURE_RETRY_SECONDS' -DefaultValue 30 -Minimum 5 -Maximum 3600
 $pressureClearSeconds = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_PRESSURE_CLEAR_SECONDS' -DefaultValue 30 -Minimum 0 -Maximum 3600
 $memoryReserveMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_MEMORY_RESERVE_MB' -DefaultValue 2048 -Minimum 256 -Maximum 1048576
-$maxActiveBots = $MaxActiveBots
+if ($MaxActiveBots -gt 0) {
+    # Tham số dòng lệnh luôn thắng để không phá cách gọi cũ.
+    $maxActiveBots = $MaxActiveBots
+} else {
+    $maxActiveBots = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_MAX_ACTIVE_BOTS' -DefaultValue 0 -Minimum 0 -Maximum 960
+}
 $effectiveMemoryReserveMB = $memoryReserveMB
 $systemCpuCeiling = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_START_CPU_MAX_PERCENT' -DefaultValue 80 -Minimum 10 -Maximum 100
 $processMemoryWarningMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_FLEET_PROCESS_MEMORY_WARN_MB' -DefaultValue 1024 -Minimum 64 -Maximum 1048576

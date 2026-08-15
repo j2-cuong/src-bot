@@ -1,7 +1,6 @@
 package botbehavior
 
 import (
-	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -370,29 +369,24 @@ func minimumCombatProfileBlockReason(snapshot ServerSnapshot) string {
 	if character.Faction == 0 || character.Route == 0 {
 		return "faction_or_route_incomplete"
 	}
-	if !snapshot.Equipment.Meta.Known || !snapshot.Equipment.FieldsKnown {
-		return "equipment_snapshot_not_authoritative"
-	}
-	wornBySlot := make(map[uint8]EquipmentItemSnapshot, len(snapshot.Equipment.Worn))
-	for _, worn := range snapshot.Equipment.Worn {
-		if worn.Item.Room == gsitem.RoomEquip && worn.Item.HasSyncFields(gsitem.SyncEquipmentFields) {
-			wornBySlot[worn.Slot] = worn
-		}
-	}
-	missing := make([]string, 0)
-	under := make([]string, 0)
-	for _, slot := range activityCombatSlots {
-		worn, ok := wornBySlot[slot]
-		if !ok {
-			missing = append(missing, gsitem.SlotName(slot))
-			continue
-		}
-		if worn.Item.Enhance < activityMinimumEnhance {
-			under = append(under, fmt.Sprintf("%s:+%d", gsitem.SlotName(slot), worn.Item.Enhance))
-		}
+	_, missingSlots, unknownSlots, underSlots := profileSnapshotStatus(snapshot)
+	missing := make([]string, 0, len(missingSlots))
+	for _, slot := range missingSlots {
+		missing = append(missing, gsitem.SlotName(slot))
 	}
 	if len(missing) != 0 {
 		return "combat_equipment_missing:" + strings.Join(missing, ",")
+	}
+	unknown := make([]string, 0, len(unknownSlots))
+	for _, slot := range unknownSlots {
+		unknown = append(unknown, gsitem.SlotName(slot))
+	}
+	if len(unknown) != 0 {
+		return "combat_equipment_not_authoritative:" + strings.Join(unknown, ",")
+	}
+	under := make([]string, 0, len(underSlots))
+	for _, slot := range underSlots {
+		under = append(under, gsitem.SlotName(slot))
 	}
 	if len(under) != 0 {
 		return "combat_equipment_below_+8:" + strings.Join(under, ",")

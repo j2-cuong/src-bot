@@ -103,7 +103,7 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 	if reason := b.phase6SelfBuffBlockReason(context.Now); reason != "" {
 		return taskParked(reason)
 	}
-	if b.onboarder != nil && b.onboarder.Active() {
+	if b.onboarder != nil && b.onboarder.BlocksProgression() {
 		return taskParked("onboarding_active")
 	}
 	character := snapshot.Character
@@ -171,7 +171,7 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "aura_context_blocked",
 			BlockReason: reason}
 	}
-	if b.onboarder != nil && b.onboarder.Active() {
+	if b.onboarder != nil && b.onboarder.BlocksProgression() {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",
 			BlockReason: "onboarding_owns_combat_admission"}
 	}
@@ -263,7 +263,7 @@ func (b *Bot) reconcilePhase6Buff(id TaskID, context TaskContext) TaskEvaluation
 	if reason := b.phase6SelfBuffBlockReason(context.Now); reason != "" {
 		return taskParked(reason)
 	}
-	if b.onboarder != nil && b.onboarder.Active() {
+	if b.onboarder != nil && b.onboarder.BlocksProgression() {
 		return taskParked("onboarding_active")
 	}
 	kind, label := gsfightplan.BuffSelf, "self"
@@ -315,7 +315,7 @@ func (b *Bot) stepPhase6Buff(id TaskID, context TaskStepContext) TaskStepResult 
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "buff_context_blocked",
 			BlockReason: reason}
 	}
-	if b.onboarder != nil && b.onboarder.Active() {
+	if b.onboarder != nil && b.onboarder.BlocksProgression() {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",
 			BlockReason: "onboarding_owns_combat_admission"}
 	}

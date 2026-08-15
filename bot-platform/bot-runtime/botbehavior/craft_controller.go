@@ -200,6 +200,21 @@ type craftGoal struct {
 	attempts  int
 }
 
+type craftPlanFingerprint struct {
+	inventoryRevision uint64
+	resourceRevision  uint64
+	craftRevision     uint64
+	level             uint8
+	faction           uint8
+	route             uint8
+	sex               uint8
+	gatherPoint       uint32
+	makePoint         uint32
+	hasLevel          bool
+	hasGatherPoint    bool
+	hasMakePoint      bool
+}
+
 type craftWait uint8
 
 const (
@@ -336,6 +351,10 @@ type CraftController struct {
 	lastFailureKind    craftGoalKind
 	lastFailureReason  string
 	batchAttemptsLeft  int
+	noCandidateKind    craftGoalKind
+	noCandidateReason  string
+	noCandidateUntil   time.Time
+	noCandidateFence   craftPlanFingerprint
 
 	recycleIDs         []uint32
 	recycleIndex       int
@@ -359,6 +378,9 @@ func NewCraftController(log *botlog.Logger, send Sender, character *gschar.Track
 	var recipes map[uint16]CraftRecipe
 	if catalog != nil {
 		recipes = catalog.recipes
+	}
+	if stationTrigger, ok := shopTrigger.(craftStationTrigger); ok {
+		stationTrigger.SetOwner(role)
 	}
 	return &CraftController{
 		log:            log,
@@ -584,6 +606,20 @@ func (c *CraftController) BackoffUntil(now time.Time) (time.Time, bool) {
 	return next, true
 }
 
+// NoCandidateBackoff prevents an unchanged equipment plan from being queued
+// hundreds of times per minute. Any authoritative planning input clears it.
+func (c *CraftController) NoCandidateBackoff(kind craftGoalKind,
+	now time.Time) (time.Time, string, bool) {
+	if c == nil || kind == 0 || c.noCandidateKind != kind || c.noCandidateReason == "" {
+		return time.Time{}, "", false
+	}
+	if c.noCandidateFence != c.planFingerprint() || !now.Before(c.noCandidateUntil) {
+		c.clearNoCandidateBackoff()
+		return time.Time{}, "", false
+	}
+	return c.noCandidateUntil, c.noCandidateReason, true
+}
+
 func (c *CraftController) TakeFailure(kind craftGoalKind) (string, bool) {
 	if c == nil || kind == 0 || c.lastFailureKind != kind || c.lastFailureReason == "" {
 		return "", false
@@ -790,7 +826,48 @@ func (c *CraftController) Tick(now time.Time) bool {
 		c.block(now, "craft_station_unavailable")
 		return false
 	}
-	stationReady, err := c.shopTrigger.EnsureNearby(now)
+	if !c.hasSelected {
+		if !c.selectRecipe(now) {
+			return false
+		}
+	}
+	if c.goal != nil && (c.goal.kind == craftGoalEquipment || c.goal.kind == craftGoalFutureEquipment) {
+		future := c.goal.kind == craftGoalFutureEquipment
+		if c.hasPreparedEquipmentSlot(c.selected, c.character.State(), future) {
+			c.event("CRAFT_PLAN_INVALIDATED", "reason", "equipment_slot_already_prepared",
+				"recipe", c.selected.ID, "goal", c.goal.kind)
+			c.hasSelected = false
+			c.selected = CraftRecipe{}
+			if !c.selectRecipe(now) {
+				return false
+			}
+		}
+	}
+	recipe := c.selected
+	action, found, err := c.nextMaterialAction(recipe)
+	if err != nil {
+		c.block(now, err.Error())
+		return true
+	}
+	shopID := craftActionShopID(action, found)
+	station, stationReady, err := c.ensureCraftStation(shopID, now)
+	if err != nil {
+		c.block(now, err.Error())
+		return false
+	}
+	if !stationReady {
+		c.stationReady = false
+		return false
+	}
+	// Inventory can change while walking. Re-plan before taking the item lease;
+	// a newly required purchase may need a different capable vendor.
+	action, found, err = c.nextMaterialAction(recipe)
+	if err != nil {
+		c.block(now, err.Error())
+		return true
+	}
+	shopID = craftActionShopID(action, found)
+	station, stationReady, err = c.ensureCraftStation(shopID, now)
 	if err != nil {
 		c.block(now, err.Error())
 		return false
@@ -801,28 +878,27 @@ func (c *CraftController) Tick(now time.Time) bool {
 	}
 	if !c.stationReady {
 		c.stationReady = true
-		c.event("CRAFT_STATION_READY", "template", materialVendorTemplateID)
+		c.event("CRAFT_STATION_READY",
+			"template", station.TemplateID,
+			"station", station.Name,
+			"npc_id", station.NPCID,
+			"map_id", station.MapID,
+			"map_index", station.MapIndex,
+			"npc_x", station.NPCPoint.X,
+			"npc_y", station.NPCPoint.Y,
+			"stand_x", station.StandPoint.X,
+			"stand_y", station.StandPoint.Y,
+			"shop", shopID)
 	}
 	if !c.acquire(now) {
 		return false
 	}
-	if !c.hasSelected {
-		if !c.selectRecipe(now) {
-			return false
-		}
-	}
-	recipe := c.selected
 	if !c.ensureRecipeReady(recipe, now) {
 		return true
 	}
 	if c.goal != nil &&
 		(c.goal.kind == craftGoalEquipment || c.goal.kind == craftGoalFutureEquipment) &&
 		!c.ensureEquipmentCraftBatch(recipe, now) {
-		return true
-	}
-	action, found, err := c.nextMaterialAction(recipe)
-	if err != nil {
-		c.block(now, err.Error())
 		return true
 	}
 	if found {
@@ -838,6 +914,26 @@ func (c *CraftController) Tick(now time.Time) bool {
 	}
 	c.executeRecipe(recipe, true, now)
 	return true
+}
+
+func (c *CraftController) ensureCraftStation(shopID int,
+	now time.Time) (craftStationSelection, bool, error) {
+	if trigger, ok := c.shopTrigger.(craftStationTrigger); ok {
+		ready, err := trigger.EnsureForAction(shopID, now)
+		return trigger.CurrentStation(), ready, err
+	}
+	ready, err := c.shopTrigger.EnsureNearby(now)
+	return craftStationSelection{
+		TemplateID: materialVendorTemplateID,
+		Name:       "legacy_material_vendor",
+	}, ready, err
+}
+
+func craftActionShopID(action craftAction, found bool) int {
+	if found && action.kind == craftActionBuy {
+		return action.shop.ShopID
+	}
+	return 0
 }
 
 func (c *CraftController) ensureRecipeReady(recipe CraftRecipe, now time.Time) bool {
@@ -917,8 +1013,8 @@ func (c *CraftController) executeRecipe(recipe CraftRecipe, final bool, now time
 		c.abort(now, "recipe_send_failed")
 		return
 	}
-	c.setWait(now, craftWaitResult, "recipe_sent")
 	c.waitRecipeID = recipe.ID
+	c.setWait(now, craftWaitResult, "recipe_sent")
 	c.waitFinal = final
 	c.waitProducts = append(c.waitProducts[:0], products...)
 	c.waitBaselines = append(c.waitBaselines[:0], baselines...)
@@ -977,10 +1073,17 @@ func (c *CraftController) selectRecipe(now time.Time) bool {
 		if c.goal.kind == craftGoalFutureEquipment {
 			reason = "no_future_equipment_recipe"
 		}
-		c.event("CRAFT_GOAL_COMPLETE", "reason", reason, "goal", c.goal.kind)
+		kind := c.goal.kind
+		c.noCandidateKind = kind
+		c.noCandidateReason = reason
+		c.noCandidateUntil = now.Add(craftRetryBackoff)
+		c.noCandidateFence = c.planFingerprint()
+		c.event("CRAFT_NO_CANDIDATE", "reason", reason, "goal", kind,
+			"retry_seconds", int(craftRetryBackoff.Seconds()))
 		c.finish()
 		return false
 	}
+	c.clearNoCandidateBackoff()
 	c.selected = selected
 	c.hasSelected = true
 	c.event("CRAFT_PLANNED", "recipe", c.selected.ID, "required_level", c.selected.RequiredLevel,
@@ -1161,7 +1264,8 @@ func (c *CraftController) hasPreparedEquipmentSlot(recipe CraftRecipe, state gsc
 		who.Level = 0
 	}
 	for _, item := range c.inventory.Snapshot() {
-		if !gsitem.IsEquipGenre(item.Template.Genre) {
+		if !gsitem.IsEquipGenre(item.Template.Genre) ||
+			!item.HasSyncFields(gsitem.SyncEquipmentFields) {
 			continue
 		}
 		itemSlot, known := gsitem.EquipSlot(item.Template.Detail)
@@ -1171,12 +1275,18 @@ func (c *CraftController) hasPreparedEquipmentSlot(recipe CraftRecipe, state gsc
 		if item.Room != gsitem.RoomEquip && !gsitem.IsBagRoom(item.Room) {
 			continue
 		}
+		if item.Room == gsitem.RoomEquip {
+			wornSlot, valid := exactWornEquipmentSlot(item)
+			if !valid || wornSlot != slot {
+				continue
+			}
+		}
 		if gsitem.IsBagRoom(item.Room) {
 			if allowed, _ := craftedEquipmentAllowed(item, c.catalog); !allowed {
 				continue
 			}
 		}
-		if !future && item.Room == gsitem.RoomEquip &&
+		if !future && item.Enhance < minimumCombatEnhanceTarget &&
 			matrixEnhanceLimit(item) < minimumCombatEnhanceTarget {
 			// Low-tier equipment can never satisfy the mandatory +8 profile. Keep
 			// the slot in the current-level craft plan until a replaceable tier exists.
@@ -2465,6 +2575,40 @@ func (c *CraftController) allowAction(now time.Time) bool {
 	}
 	c.nextActionAt = now.Add(delay)
 	return false
+}
+
+func (c *CraftController) planFingerprint() craftPlanFingerprint {
+	if c == nil {
+		return craftPlanFingerprint{}
+	}
+	fingerprint := craftPlanFingerprint{craftRevision: c.snapshotRevision}
+	if c.inventory != nil {
+		fingerprint.inventoryRevision = c.inventory.Revision()
+	}
+	if c.character != nil {
+		state := c.character.State()
+		fingerprint.resourceRevision = c.character.ResourceRevision()
+		fingerprint.level = state.Level
+		fingerprint.faction = state.Faction
+		fingerprint.route = state.Route
+		fingerprint.sex = state.Sex
+		fingerprint.gatherPoint = state.GatherPoint
+		fingerprint.makePoint = state.MakePoint
+		fingerprint.hasLevel = state.HasLevel
+		fingerprint.hasGatherPoint = state.HasGatherPoint
+		fingerprint.hasMakePoint = state.HasMakePoint
+	}
+	return fingerprint
+}
+
+func (c *CraftController) clearNoCandidateBackoff() {
+	if c == nil {
+		return
+	}
+	c.noCandidateKind = 0
+	c.noCandidateReason = ""
+	c.noCandidateUntil = time.Time{}
+	c.noCandidateFence = craftPlanFingerprint{}
 }
 
 func (c *CraftController) acquire(now time.Time) bool {

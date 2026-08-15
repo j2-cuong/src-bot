@@ -13,13 +13,18 @@ func (b *Bot) phase6ContextBlockReason(now time.Time) string {
 	if b == nil {
 		return "bot_unavailable"
 	}
+	if !b.config.CombatShadow {
+		return "combat_shadow_disabled"
+	}
 	combatOwner := false
 	if b.selfDefense != nil && b.selfDefense.OwnsScheduler(now) {
 		combatOwner = true
 	}
-	if !combatOwner && b.activityDirector != nil {
+	if !combatOwner && b.config.Phase7Enabled && b.activityDirector != nil {
 		state := b.activityDirector.Snapshot()
-		if state.HasBinding && state.Gate.OwnsActivity() &&
+		if state.HasBinding && state.Gate == gsactivity.GateEventActive &&
+			b.phase7ActivityEnabled(state.Binding.Activity) &&
+			!phase7ShadowOnlyActivity(state.Binding.Activity) &&
 			b.activityBindingReadinessAccepted(state.Binding) {
 			combatOwner = true
 		}
@@ -57,17 +62,7 @@ func (b *Bot) phase6ContextBlockReason(now time.Time) string {
 // accepted the current rally generation and its guild left the staging phase.
 // Reaching the PK map alone is not evidence that the role may fight.
 func (b *Bot) rallyCombatAdmissionOpen(now time.Time) bool {
-	if b == nil || b.world == nil {
-		return false
-	}
-	rally := ProcessRally()
-	mapID, active := rally.Active()
-	generation := rally.Generation()
-	if !active || generation == 0 || b.world.MapTemplateID() != mapID ||
-		b.rallyAcceptedGeneration != generation || b.rallySkippedGeneration == generation {
-		return false
-	}
-	if !processRallyDecisionAccepted(b.role, generation) {
+	if b == nil || !b.config.CombatShadow || !b.config.CombatCast || b.world == nil {
 		return false
 	}
 	if b.snapshots == nil {
@@ -78,8 +73,14 @@ func (b *Bot) rallyCombatAdmissionOpen(now time.Time) bool {
 	if guild == "" {
 		return false
 	}
-	phase, _ := rally.GuildPhase(guild)
-	return phase == rallyPhaseAdvancing
+	rally := ProcessRally().Snapshot(guild)
+	if !rally.Active || rally.Generation == 0 || b.world.MapTemplateID() != rally.MapID ||
+		b.rallyAcceptedGeneration != rally.Generation ||
+		b.rallySkippedGeneration == rally.Generation ||
+		!processRallyDecisionAccepted(b.role, rally.Generation) {
+		return false
+	}
+	return rally.GuildKnown && rally.GuildPhase == rallyPhaseAdvancing
 }
 
 func (b *Bot) activityBindingReadinessAccepted(binding gsactivity.RunBinding) bool {
@@ -97,7 +98,7 @@ func (b *Bot) downstreamProfileBlockReason(now time.Time) string {
 	if b == nil {
 		return "bot_unavailable"
 	}
-	if b.onboarder != nil && b.onboarder.Active() {
+	if b.onboarder != nil && b.onboarder.BlocksProgression() {
 		return "onboarding_active"
 	}
 	if b.training != nil && b.training.Enabled() {
@@ -134,7 +135,10 @@ func (b *Bot) downstreamProfileBlockReason(now time.Time) string {
 // phase6BuffSkillLevel > 0 (tức là đã cộng điểm cho kỹ năng đó).
 func (b *Bot) phase6SelfBuffBlockReason(now time.Time) string {
 	if b == nil {
-		return ""
+		return "bot_unavailable"
+	}
+	if !b.config.CombatShadow || !b.config.CombatBuff {
+		return "combat_buff_disabled"
 	}
 	if b.selfDefense != nil && b.selfDefense.OwnsScheduler(now) {
 		return ""

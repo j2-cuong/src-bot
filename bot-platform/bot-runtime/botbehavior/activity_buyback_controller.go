@@ -308,6 +308,12 @@ func (controller *ActivityBuybackController) Step(context TaskStepContext) TaskS
 	if controller == nil {
 		return activityBuybackStep(TaskStatusFailedSafe, "buyback_controller_unavailable", "", time.Time{}, "", nil)
 	}
+	if controller.phase != activityBuybackRelease &&
+		(!controller.config.DirectEnabled || !controller.config.AuthoritativeHooksReady ||
+			!controller.config.SharedPeriodLedgerReady) {
+		return activityBuybackStep(TaskStatusFailedSafe, "buyback_mutation_gate_closed", "",
+			time.Time{}, controller.period, nil)
+	}
 	switch controller.phase {
 	case activityBuybackSubmit:
 		return controller.stepSubmit(context)
@@ -597,6 +603,10 @@ func (controller *ActivityBuybackController) Restore(checkpoint ActivityBuybackC
 	controller.doneFor = checkpoint.DoneFor
 	if phase == activityBuybackIdle {
 		return nil
+	}
+	if !controller.config.DirectEnabled || !controller.config.AuthoritativeHooksReady ||
+		!controller.config.SharedPeriodLedgerReady {
+		return fmt.Errorf("activity buyback active checkpoint is disabled by mutation policy")
 	}
 	if checkpoint.Period == "" || !checkpoint.Candidate.Valid() || checkpoint.RequestID == "" ||
 		checkpoint.Candidate.RequestID != checkpoint.RequestID ||

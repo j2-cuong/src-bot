@@ -39,8 +39,10 @@ func (kind GovernorKind) String() string {
 // governorBucket là một thùng token theo nhóm hành động.
 type governorBucket struct {
 	configureMu sync.Mutex
+	enabled     bool
 	perSecond   float64
 	burst       float64
+	admit       atomic.Bool
 	interval    atomic.Int64
 	tolerance   atomic.Int64
 	next        atomic.Int64
@@ -48,46 +50,56 @@ type governorBucket struct {
 
 var processGovernorEpoch = time.Now()
 
-// Governors là bộ 4 thùng token theo nhóm hành động (spec 09 §3.4). Đây là
-// lớp hạn mức RIÊNG cho từng nhóm; lớp tổng toàn tiến trình vẫn do
-// PacketLimiter trong sender đảm nhiệm. Nil governors là vô hiệu — mọi Allow
-// trả true, giữ hành vi cũ khi chưa có số liệu đo lường.
+// Governors is the per-lane policy boundary in front of PacketLimiter. A lane
+// must be explicitly enabled with a positive rate and burst; missing or invalid
+// policy rejects admission instead of silently becoming unlimited.
 type Governors struct {
 	buckets [governorKindCount]governorBucket
 }
 
-func NewGovernors(combatPerSecond, movementPerSecond, dialogPerSecond, itemPerSecond,
-	snapshotPerSecond, burst float64) *Governors {
+func NewGovernors(config Config) *Governors {
 	governors := &Governors{}
-	governors.configure(combatPerSecond, movementPerSecond, dialogPerSecond, itemPerSecond,
-		snapshotPerSecond, burst)
+	governors.configure(config)
 	return governors
 }
 
-func (governors *Governors) configure(combatPerSecond, movementPerSecond, dialogPerSecond,
-	itemPerSecond, snapshotPerSecond, burst float64) {
+func (governors *Governors) configure(config Config) {
 	if governors == nil {
 		return
 	}
 	rates := [governorKindCount]float64{
-		combatPerSecond, movementPerSecond, dialogPerSecond, itemPerSecond, snapshotPerSecond,
+		config.CombatBudgetPerSecond,
+		config.MovementBudgetPerSecond,
+		config.DialogBudgetPerSecond,
+		config.ItemBudgetPerSecond,
+		config.SnapshotBudgetPerSecond,
 	}
-	if burst <= 0 {
-		burst = 1
+	enabled := [governorKindCount]bool{
+		config.CombatGovernorEnabled,
+		config.MovementGovernorEnabled,
+		config.DialogGovernorEnabled,
+		config.ItemGovernorEnabled,
+		config.SnapshotGovernorEnabled,
 	}
 	for index, rate := range rates {
 		bucket := &governors.buckets[index]
 		bucket.configureMu.Lock()
-		if bucket.perSecond == rate && bucket.burst == burst {
+		if bucket.enabled == enabled[index] && bucket.perSecond == rate &&
+			bucket.burst == config.GovernorBurst {
 			bucket.configureMu.Unlock()
 			continue
 		}
+		// Disable admission before replacing the live GCRA parameters. Enabling is
+		// published last so concurrent senders can only fail closed during a reload.
+		bucket.admit.Store(false)
+		bucket.enabled = enabled[index]
 		bucket.perSecond = rate
-		bucket.burst = burst
+		bucket.burst = config.GovernorBurst
 		interval := limiterInterval(rate)
 		bucket.next.Store(0)
-		bucket.tolerance.Store(limiterTolerance(interval, burst))
+		bucket.tolerance.Store(limiterTolerance(interval, config.GovernorBurst))
 		bucket.interval.Store(interval)
+		bucket.admit.Store(enabled[index] && interval > 0 && config.GovernorBurst > 0)
 		bucket.configureMu.Unlock()
 	}
 }
@@ -342,18 +354,15 @@ func (quota *AuraDamageQuota) Release(bot *Bot) {
 	quota.mu.Unlock()
 }
 
-// GetProcessGovernors returns the shared Phase 6 governor. All bots in one
-// runtime therefore consume the same combat/movement/dialog/item budgets.
-func GetProcessGovernors(combatPerSecond, movementPerSecond, dialogPerSecond,
-	itemPerSecond, snapshotPerSecond, burst float64) *Governors {
+// GetProcessGovernors returns the shared process governor. All bots in one
+// runtime therefore consume the same combat/movement/dialog/item/snapshot budgets.
+func GetProcessGovernors(config Config) *Governors {
 	processGovernorsMu.Lock()
 	defer processGovernorsMu.Unlock()
 	if processGovernors == nil {
-		processGovernors = NewGovernors(combatPerSecond, movementPerSecond, dialogPerSecond,
-			itemPerSecond, snapshotPerSecond, burst)
+		processGovernors = NewGovernors(config)
 	} else {
-		processGovernors.configure(combatPerSecond, movementPerSecond, dialogPerSecond,
-			itemPerSecond, snapshotPerSecond, burst)
+		processGovernors.configure(config)
 	}
 	return processGovernors
 }
@@ -361,12 +370,15 @@ func GetProcessGovernors(combatPerSecond, movementPerSecond, dialogPerSecond,
 // Allow kiểm tra và tiêu thụ một token của nhóm. now zero dùng time.Now().
 func (governors *Governors) Allow(kind GovernorKind, now time.Time) bool {
 	if governors == nil || kind >= governorKindCount {
-		return true
+		return false
 	}
 	bucket := &governors.buckets[kind]
+	if !bucket.admit.Load() {
+		return false
+	}
 	interval := bucket.interval.Load()
 	if interval <= 0 {
-		return true
+		return false
 	}
 	if now.IsZero() {
 		now = time.Now()

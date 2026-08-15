@@ -72,6 +72,7 @@ type Bot struct {
 	activityBuyback     *ActivityBuybackController
 	youlong             *YoulongController
 	tongKim             *TongKimController
+	mantle              *MantleController
 	contextGate         *RuntimeContextGate
 	scriptCallbacks     []scriptCallbackSubscriber
 	serverClockLocation *time.Location
@@ -260,18 +261,16 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	operations AdminOperations, limiter *OperationLimiter, craftCatalog *CraftCatalog,
 	role string, seed int64, roleCreated bool, organization OrganizationHooks) *Bot {
 
+	if limiter == nil {
+		// A missing shared limiter is a wiring error, not permission to bypass the
+		// fleet item-action policy.
+		limiter = NewOperationLimiter(false, 0, 0)
+	}
 	limiter = limiter.For(role)
 	random := rand.New(rand.NewSource(seed))
-	var governors *Governors
-	if config.GovernorBurst > 0 && (config.CombatBudgetPerSecond > 0 ||
-		config.MovementBudgetPerSecond > 0 || config.DialogBudgetPerSecond > 0 ||
-		config.ItemBudgetPerSecond > 0 || config.SnapshotBudgetPerSecond > 0) {
-		governors = GetProcessGovernors(config.CombatBudgetPerSecond, config.MovementBudgetPerSecond,
-			config.DialogBudgetPerSecond, config.ItemBudgetPerSecond, config.SnapshotBudgetPerSecond,
-			config.GovernorBurst)
-	}
+	governors := GetProcessGovernors(config)
 	governedSend := send
-	if send != nil && governors != nil {
+	if send != nil {
 		governedSend = &governedSender{inner: send, governors: governors}
 	}
 	world := gsworld.NewWorld()
@@ -337,8 +336,10 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	bot.selfDefense = newSelfDefenseController(bot)
 	bot.tongKim = NewTongKimController(bot, governedSend)
 	bot.scheduler.SetFatalHandler(bot.requestTaskFatalRecovery)
+	bot.scheduler.SetAdmissionGate(bot.profileTaskAdmission)
 	bot.addPhase6CastDriver(newRotationCastDriver(bot))
 	bot.addPhase6CastDriver(newPhase6CanaryDriver(bot, config.CombatCanaryPartyMax))
+	bot.onboarder.SetCraftCatalog(craftCatalog)
 	bot.equipper.SetCraftCatalog(craftCatalog)
 	shopTrigger := NewNPCShopTrigger(log, world, mover, config.MaterialVendorSpots)
 	bot.crafter = NewCraftController(log, governedSend, character, inventory, operations, role,
@@ -353,6 +354,8 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	}, log, governedSend, character, inventory, operations, arbiter, limiter, world, mover,
 		config.ForgeMasterSpots)
 	bot.forge.SetCraftCatalog(craftCatalog)
+	bot.mantle = NewMantleController(bot, log, governedSend, granter, inventory, arbiter, limiter,
+		world, mover, config.MoneyBankSpots, role, organization.Generation)
 	// Controllers exist even while admission flags are off so an in-flight
 	// checkpoint can still reconcile after a restart without reopening mutation.
 	bot.prestige = NewPrestigeController(PrestigeControllerConfig{
@@ -387,9 +390,44 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	// Team replies share the outbound action lane: onboarding and a committed
 	// item transaction must finish before normal PT mutations can be sent.
 	team.SetWorkflowGate(func() bool {
-		return !bot.onboarder.Active() && !bot.itemWorkflowInFlight()
+		return !bot.onboarder.BlocksProgression() && !bot.itemWorkflowInFlight()
 	})
 	return bot
+}
+
+// profileTaskAdmission keeps organization, activity, and ordinary idle work
+// behind the authoritative minimum equipment profile. The repair phase may run
+// only the bounded tasks that can fill, equip, and enhance that profile.
+func (b *Bot) profileTaskAdmission(id TaskID, group TaskGroup) (string, bool) {
+	if b == nil || b.onboarder == nil || !b.onboarder.BlocksProgression() {
+		return "", false
+	}
+	if group == TaskGroupSnapshot || id == TaskIDSelfDefense || id == TaskIDReturnHome {
+		return "", false
+	}
+	if !b.onboarder.ProfileRepairPending() {
+		if group == TaskGroupOnboarding {
+			return "", false
+		}
+		return "onboarding_progression_blocked:" + b.onboarder.Phase(), true
+	}
+	if id == TaskIDAutoEquip {
+		return "", false
+	}
+	switch id {
+	case TaskIDRepairEquipment,
+		TaskIDClaimDailyEnergy,
+		TaskIDClaimCash,
+		TaskIDClaimCraftRecipe,
+		TaskIDCraftCurrentEquipment,
+		TaskIDEquipNewEquipment,
+		TaskIDTransferEnhancement,
+		TaskIDEnhanceEquipment,
+		TaskIDConvertCrystals:
+		return "", false
+	default:
+		return "minimum_combat_profile_pending", true
+	}
 }
 
 // OrganizationHooks là các thứ phần tổ chức cần từ bên ngoài phiên.
@@ -473,6 +511,7 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 			b.loginReady = true
 			b.loginReadyAt = now
 			b.snapshotQuietAt = now
+			ProcessMantleFleet().Register(b.role, b.generation)
 			if b.organizer != nil {
 				b.organizer.MarkLoginReady(now)
 			}
@@ -680,6 +719,9 @@ func characterTaskKnowledgeAdvanced(before, after gschar.State) bool {
 }
 
 func (b *Bot) handleItemPacket(packet gsprotocol.Packet, now time.Time) bool {
+	if b.mantle != nil && b.mantle.Handle(packet, now) {
+		return true
+	}
 	if packet.Protocol != gsitem.ProtocolUIScript && b.forge != nil && b.forge.Handle(packet, now) {
 		return true
 	}
@@ -773,8 +815,10 @@ func (b *Bot) npcSnapshotConsumerActive(now time.Time) bool {
 			return true
 		}
 	}
-	if mapID, active := ProcessRally().Active(); active && b.world.MapTemplateID() == mapID &&
-		processRallyDecisionAccepted(b.role, ProcessRally().Generation()) {
+	rally := ProcessRally().Snapshot("")
+	if b.config.CombatShadow && b.config.CombatCast && rally.Active &&
+		b.world.MapTemplateID() == rally.MapID &&
+		processRallyDecisionAccepted(b.role, rally.Generation) {
 		return true
 	}
 	if b.youlong != nil && b.youlong.Active() {
@@ -1141,8 +1185,8 @@ func (b *Bot) syncPhase7DrainPolicy(state gsactivity.State) {
 		b.scheduler.SetActivityDrain(0, false)
 		return
 	}
-	onboardingActive := b.onboarder != nil && b.onboarder.Active()
-	b.scheduler.SetActivityDrain(state.BindingRevision, onboardingActive)
+	onboardingBlocked := b.onboarder != nil && b.onboarder.BlocksProgression()
+	b.scheduler.SetActivityDrain(state.BindingRevision, onboardingBlocked)
 }
 
 func phase7ShadowOnlyActivity(activity gsactivity.ActivityID) bool {
@@ -1172,7 +1216,7 @@ func (b *Bot) phase7ActivityEnabled(activity gsactivity.ActivityID) bool {
 func (b *Bot) phase7ReserveReady() bool {
 	if b == nil || b.scheduler == nil || b.itemWorkflowInFlight() ||
 		b.phase8CheckpointPendingSet || b.youlong != nil && b.youlong.Active() ||
-		b.onboarder != nil && b.onboarder.Active() ||
+		b.onboarder != nil && b.onboarder.BlocksProgression() ||
 		b.planner != nil && b.planner.Blocking() ||
 		b.team != nil && (b.team.MembershipPending() || b.team.MemberMutationPending()) {
 		return false
@@ -1207,6 +1251,10 @@ func (b *Bot) phase7ActivityReservedLocally() bool {
 
 // Tick chạy một nhịp quyết định. Gọi định kỳ từ vòng lặp đọc packet.
 func (b *Bot) Tick(now time.Time) {
+	b.requestItemStateRecovery()
+	if b.sessionRecoveryReason != "" {
+		return
+	}
 	b.observePhase6Lifecycle(now)
 	b.refreshPhase7Activity(now)
 	if b.sessionRecoveryReason != "" {
@@ -1219,7 +1267,15 @@ func (b *Bot) Tick(now time.Time) {
 	}
 	if b.role != "" && (b.lastOnlineMark.IsZero() || now.Sub(b.lastOnlineMark) >= onlineMarkInterval) {
 		if b.granter != nil {
-			b.granter.MarkOnline(b.role, now)
+			if marker, ok := b.granter.(SessionPresenceMarker); ok && b.loginReady {
+				if self, known := b.world.Self(); known && self.PlayerID != 0 {
+					marker.MarkOnlineSession(b.role, self.PlayerID, b.generation, 0, now)
+				} else {
+					b.granter.MarkOnline(b.role, now)
+				}
+			} else {
+				b.granter.MarkOnline(b.role, now)
+			}
 		}
 		if b.operations != nil {
 			b.operations.MarkOnline(b.role, now)
@@ -1241,6 +1297,9 @@ func (b *Bot) Tick(now time.Time) {
 		b.logLoginTaskSnapshot(now)
 	}
 	snapshot := b.snapshots.Capture(b, now, b.generation)
+	if b.onboarder != nil {
+		b.onboarder.ReconcileProfileSnapshot(snapshot, now, !b.itemWorkflowInFlight())
+	}
 	if b.training != nil {
 		b.training.Observe(snapshot, now)
 	}
@@ -1258,6 +1317,11 @@ func (b *Bot) Tick(now time.Time) {
 		b.youlong.ObserveAuthoritativeWorld(snapshot, b.generation, now)
 	}
 	if b.requestPhase8ReconnectIfDue(now) {
+		return
+	}
+	if b.mantle != nil && b.mantle.Tick(now) {
+		b.requestMovingSelfSnapshot(now)
+		b.syncMovementLease(now)
 		return
 	}
 	b.settlePhase6CombatAttempts(snapshot, now)
@@ -1284,13 +1348,13 @@ func (b *Bot) Tick(now time.Time) {
 	itemLaneBusy := b.itemWorkflowInFlight()
 	forgeActive := b.forge != nil && b.forge.Active()
 	castSettled := b.SkillPlannerCastSettled()
-	onboardingActive := b.onboarder != nil && b.onboarder.Active()
+	onboardingBlocked := b.onboarder != nil && b.onboarder.BlocksProgression()
 	activityOwnsRole := b.phase7ActivityOwnsRole()
 	activityReserved := b.phase7ActivityReservedLocally()
 	schedulerTransactionBusy, schedulerTransactionOwner := b.schedulerTransactionInFlight()
 	plannerTicked := false
 	if b.planner != nil && (b.planner.Blocking() ||
-		!activityOwnsRole && !activityReserved && !defensePriority && !onboardingActive && !itemLaneBusy && !forgeActive &&
+		!activityOwnsRole && !activityReserved && !defensePriority && !onboardingBlocked && !itemLaneBusy && !forgeActive &&
 			!schedulerTransactionBusy && castSettled) {
 		plannerTicked = true
 		skillBlocking = b.planner.Tick(now, b.sessionObserverGeneration())
@@ -1304,8 +1368,8 @@ func (b *Bot) Tick(now time.Time) {
 			reason = "activity_occurrence_reserved"
 		case defensePriority:
 			reason = "self_defense_active"
-		case onboardingActive:
-			reason = "onboarding_active"
+		case onboardingBlocked:
+			reason = "onboarding_progression_blocked"
 		case itemLaneBusy:
 			reason = "item_operation_in_flight"
 		case forgeActive:
@@ -1319,7 +1383,7 @@ func (b *Bot) Tick(now time.Time) {
 			"task_owner", schedulerTransactionOwner)
 	}
 	mandatoryPending := b.planner != nil && !activityOwnsRole && !activityReserved && !defensePriority &&
-		!onboardingActive && b.planner.MandatoryPending(now)
+		!onboardingBlocked && b.planner.MandatoryPending(now)
 	if skillBlocking {
 		b.mover.ResetMovement(now, "skill_alloc")
 	} else if mandatoryPending {
@@ -1327,6 +1391,7 @@ func (b *Bot) Tick(now time.Time) {
 	} else {
 		b.scheduler.RunOnePrepared(snapshot, now)
 	}
+	b.requestItemStateRecovery()
 	if b.sessionRecoveryReason != "" {
 		return
 	}
@@ -1427,6 +1492,106 @@ func (b *Bot) Tick(now time.Time) {
 			"packets_sent", packetsSent)
 		botlog.MaybeRuntimeSummary(b.log, now)
 	}
+}
+
+func (b *Bot) requestItemStateRecovery() bool {
+	if b == nil || b.sessionRecoveryReason != "" {
+		return b != nil && b.sessionRecoveryReason != ""
+	}
+	if b.onboarder != nil {
+		if detail, required := b.onboarder.RecoveryDetail(); required {
+			b.sessionRecoveryReason = "onboard_item_reconcile:" + detail.Operation + ":" + detail.Reason
+			if b.log != nil {
+				b.log.Error("BOT_SESSION_RECOVERY_REQUESTED",
+					"reason", detail.Reason,
+					"operation", detail.Operation,
+					"item_id", detail.ItemID,
+					"replaced_item_id", detail.ReplacedItemID,
+					"pick_room", detail.PickRoom,
+					"pick_x", detail.PickX,
+					"pick_y", detail.PickY,
+					"drop_room", detail.DropRoom,
+					"drop_x", detail.DropX,
+					"drop_y", detail.DropY,
+					"send_revision", detail.SendRevision,
+					"conflict_revision", detail.ConflictRevision,
+					"blocked_revision", detail.BlockedRevision,
+					"receipt_seen", detail.ReceiptSeen,
+					"receipt_success", detail.ReceiptSuccess,
+					"action", "authoritative_session_rebuild")
+			}
+			return true
+		}
+	}
+	if b.inventory != nil {
+		if detail, required := b.inventory.RecoveryDetail(); required {
+			b.sessionRecoveryReason = "inventory_reconcile:" + detail.Reason
+			if b.log != nil {
+				b.log.Error("BOT_SESSION_RECOVERY_REQUESTED",
+					"reason", "inventory_coordinate_conflict",
+					"detail", detail.Reason,
+					"incoming_item_id", detail.IncomingItemID,
+					"occupant_item_id", detail.OccupantItemID,
+					"occupant_count", detail.OccupantCount,
+					"room", detail.Room, "x", detail.X, "y", detail.Y,
+					"genre", detail.IncomingTemplate.Genre,
+					"item_detail", detail.IncomingTemplate.Detail,
+					"particular", detail.IncomingTemplate.Particular,
+					"item_level", detail.IncomingTemplate.Level,
+					"inventory_revision", detail.Revision,
+					"action", "authoritative_session_rebuild")
+			}
+			return true
+		}
+	}
+	if b.equipper != nil {
+		if detail, required := b.equipper.RecoveryDetail(); required {
+			b.sessionRecoveryReason = "equip_reconcile:" + gsitem.SlotName(detail.Slot) + ":" + detail.Reason
+			if b.log != nil {
+				b.log.Error("BOT_SESSION_RECOVERY_REQUESTED",
+					"reason", detail.Reason,
+					"operation", "equipment_switch",
+					"item_id", detail.ItemID,
+					"replaces_item_id", detail.ReplacedItemID,
+					"slot", gsitem.SlotName(detail.Slot),
+					"pick_room", detail.PickRoom,
+					"pick_x", detail.PickX,
+					"pick_y", detail.PickY,
+					"send_revision", detail.SendRevision,
+					"conflict_revision", detail.ConflictRevision,
+					"blocked_revision", detail.BlockedRevision,
+					"action", "authoritative_session_rebuild")
+			}
+			return true
+		}
+	}
+	if b.forge != nil {
+		if detail, required := b.forge.RecoveryDetail(); required {
+			b.sessionRecoveryReason = "forge_switch_reconcile:" + detail.Phase + ":" + detail.Reason
+			if b.log != nil {
+				b.log.Error("BOT_SESSION_RECOVERY_REQUESTED",
+					"reason", detail.Reason,
+					"phase", detail.Phase,
+					"slot", gsitem.SlotName(detail.Slot),
+					"old_item_id", detail.OldID,
+					"new_item_id", detail.NewID,
+					"pick_room", detail.PickRoom,
+					"pick_x", detail.PickX,
+					"pick_y", detail.PickY,
+					"send_revision", detail.SendRevision,
+					"terminal_deadline", detail.TerminalDeadline,
+					"inventory_revision", detail.InventoryRevision,
+					"result_seen", detail.ResultSeen,
+					"result_success", detail.ResultSuccess,
+					"result_reconciled", detail.ResultReconciled,
+					"terminal_seen", detail.TerminalSeen,
+					"generation", detail.Generation,
+					"action", "authoritative_session_rebuild")
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Bot) requestSessionRecovery(id TaskID, context TaskRecoveryContext) {
@@ -2221,6 +2386,10 @@ func (b *Bot) releaseNormalTeamBinding() {
 // Close tắt nhịp tim khi phiên game kết thúc, thu hẹp khoảng thời gian mà một
 // yêu cầu cũ còn có thể được GameServer chấp nhận.
 func (b *Bot) Close(now time.Time) {
+	if b.mantle != nil {
+		b.mantle.Close(now)
+	}
+	ProcessMantleFleet().Unregister(b.role, b.generation)
 	if b.chat != nil {
 		b.chat.Close(now)
 	}

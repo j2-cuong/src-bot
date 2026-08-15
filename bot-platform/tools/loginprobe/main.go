@@ -134,6 +134,13 @@ func runAccount(record accounts.Account, port int, gameVersion int32, nativePlac
 		onLoggedIn, acquireHandoff, releaseHandoff)
 }
 
+func nativePlaceForAccount(record accounts.Account, fallback uint16) uint16 {
+	if _, supported := accounts.HomeMapName(record.HomeMapID); supported {
+		return uint16(record.HomeMapID)
+	}
+	return fallback
+}
+
 func sendLicensedSecurityFrame(stream *securityStream, payload []byte, licenseCheck func() error) error {
 	if licenseCheck == nil {
 		licenseCheck = runtimeLicenseAllowed
@@ -245,7 +252,8 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 			result.Reason = "role_name_missing"
 			return
 		}
-		createRequest, err := bishop.BuildCreateRolePacket(record.RoleName, record.Gender, nativePlace)
+		roleNativePlace := nativePlaceForAccount(record, nativePlace)
+		createRequest, err := bishop.BuildCreateRolePacket(record.RoleName, record.Gender, roleNativePlace)
 		if err != nil {
 			logRoleCreateError(account, record.RoleName, "build", err)
 			result.Permanent = true
@@ -275,7 +283,8 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 			roleName = record.RoleName
 		}
 		roleCreated = true
-		fmt.Printf("ROLE_CREATE_OK account=%s role=%s gender=%s\n", account, roleName, accounts.GenderName(record.Gender))
+		fmt.Printf("ROLE_CREATE_OK account=%s role=%s gender=%s native_place=%d home_map=%q\n",
+			account, roleName, accounts.GenderName(record.Gender), roleNativePlace, record.HomeMapName)
 	} else {
 		for _, existingRole := range roles {
 			if existingRole == record.RoleName {

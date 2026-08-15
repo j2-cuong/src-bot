@@ -12,6 +12,7 @@ import (
 
 const (
 	VersionV1          = "v1"
+	VersionV2          = "v2"
 	ActionLogin        = "LOGIN" // Backward-compatible role-or-username selector.
 	ActionLoginAccount = "LOGIN_ACCOUNT"
 	ActionLoginRole    = "LOGIN_ROLE"
@@ -32,6 +33,10 @@ const (
 	// nào bị ngắt kết nối rồi nối lại.
 	ActionRallyStart = "RALLY_START"
 	ActionRallyStop  = "RALLY_STOP"
+	// ActionBuyMantle runs only against the online roster frozen by the Go
+	// runtime. The wealth ladder barrier is completed on the server before this
+	// v2 command is emitted, and RunID/LadderEpoch bind every later receipt.
+	ActionBuyMantle = "BUY_MANTLE"
 
 	// LoginBatchAll là target đặc biệt của ActionLoginBatch: gọi TOÀN BỘ tài
 	// khoản trong catalog, không giới hạn ở một mốc cố định.
@@ -40,6 +45,7 @@ const (
 	// RallyTargetHanThuy là chiến trường PK duy nhất đang hỗ trợ: Hán Thủy Cổ
 	// Độ, map 88 (setting/domainbattle/domainsetting.txt dòng DomainId 14).
 	RallyTargetHanThuy = "HANTHUY"
+	MantleTargetOnline = "ONLINE"
 
 	MaxTargetBytes = 31
 )
@@ -72,6 +78,7 @@ var (
 // account store. Target is a username, role name, or batch size depending on
 // Action.
 type Command struct {
+	Version      string
 	RequestID    string
 	Action       string
 	Target       string
@@ -79,6 +86,8 @@ type Command struct {
 	AdminRole    string
 	ServerID     int
 	IssuedAtUnix int64
+	RunID        string
+	LadderEpoch  uint64
 
 	SourceFile   string
 	SourceOffset int64
@@ -94,11 +103,18 @@ func ParseLine(line string) (Command, error) {
 	}
 
 	fields := strings.Split(line, "\t")
-	if len(fields) != 8 {
-		return Command{}, fmt.Errorf("expected 8 TSV fields, got %d", len(fields))
-	}
-	if fields[0] != VersionV1 {
-		return Command{}, fmt.Errorf("unsupported command version %q", fields[0])
+	version := fields[0]
+	switch version {
+	case VersionV1:
+		if len(fields) != 8 {
+			return Command{}, fmt.Errorf("expected 8 TSV fields for v1, got %d", len(fields))
+		}
+	case VersionV2:
+		if len(fields) != 10 {
+			return Command{}, fmt.Errorf("expected 10 TSV fields for v2, got %d", len(fields))
+		}
+	default:
+		return Command{}, fmt.Errorf("unsupported command version %q", version)
 	}
 	if err := validateRequestID(fields[1]); err != nil {
 		return Command{}, err
@@ -124,6 +140,13 @@ func ParseLine(line string) (Command, error) {
 		if err := validateTextField("target", fields[3], 1, MaxTargetBytes); err != nil {
 			return Command{}, err
 		}
+	case ActionBuyMantle:
+		if version != VersionV2 {
+			return Command{}, errors.New("BUY_MANTLE requires command schema v2")
+		}
+		if fields[3] != MantleTargetOnline {
+			return Command{}, fmt.Errorf("mantle target must be %s", MantleTargetOnline)
+		}
 	default:
 		return Command{}, fmt.Errorf("unsupported command action %q", fields[2])
 	}
@@ -143,7 +166,8 @@ func ParseLine(line string) (Command, error) {
 		return Command{}, fmt.Errorf("invalid issued-at value %q", fields[7])
 	}
 
-	return Command{
+	command := Command{
+		Version:      version,
 		RequestID:    fields[1],
 		Action:       fields[2],
 		Target:       fields[3],
@@ -151,7 +175,19 @@ func ParseLine(line string) (Command, error) {
 		AdminRole:    fields[5],
 		ServerID:     serverID,
 		IssuedAtUnix: issuedAt,
-	}, nil
+	}
+	if version == VersionV2 {
+		if err := validateRequestID(fields[8]); err != nil {
+			return Command{}, fmt.Errorf("invalid run id: %w", err)
+		}
+		ladderEpoch, parseErr := strconv.ParseUint(fields[9], 10, 64)
+		if parseErr != nil || ladderEpoch == 0 {
+			return Command{}, fmt.Errorf("invalid ladder epoch %q", fields[9])
+		}
+		command.RunID = fields[8]
+		command.LadderEpoch = ladderEpoch
+	}
+	return command, nil
 }
 
 // QueueFileServerID validates a per-GameServer queue filename and returns its ID.

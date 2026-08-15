@@ -28,6 +28,11 @@ type taskScopeLogger interface {
 
 type TaskFatalHandler func(TaskID, TaskRuntimeState)
 
+// TaskAdmissionGate closes new task work for role-wide invariants that are not
+// owned by an individual controller. In-flight operations are still drained by
+// preserveInFlightPolicyWait before the gate can park their task.
+type TaskAdmissionGate func(TaskID, TaskGroup) (reason string, blocked bool)
+
 // TaskScheduler reconciles independently registered task states and executes
 // at most one bounded step per RunOne call.
 type TaskScheduler struct {
@@ -49,6 +54,7 @@ type TaskScheduler struct {
 	drainBinding     uint64
 	drainOnboarding  bool
 	fatalHandler     TaskFatalHandler
+	admissionGate    TaskAdmissionGate
 }
 
 // Scheduler is the short public name used by runtime wiring.
@@ -77,6 +83,13 @@ func (scheduler *TaskScheduler) SetFatalHandler(handler TaskFatalHandler) {
 		return
 	}
 	scheduler.fatalHandler = handler
+}
+
+func (scheduler *TaskScheduler) SetAdmissionGate(gate TaskAdmissionGate) {
+	if scheduler == nil {
+		return
+	}
+	scheduler.admissionGate = gate
 }
 
 // SetActivityDrain captures whether onboarding was already active when one
@@ -305,10 +318,17 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 		// A new session snapshot is already the authoritative recovery boundary.
 		// Fence the old operation below instead of letting its watchdog request a
 		// redundant reconnect from the freshly established session.
-		if elapsed, expired := taskWatchdogExpired(registration.Definition, oldState, now); !generationInvalidated && expired {
+		watchdogTimeout := effectiveTaskWatchdogTimeout(registration.Definition, oldState)
+		// A completion snapshot arriving on the watchdog boundary wins one
+		// reconciliation pass; otherwise a successful operation can trigger a
+		// needless recovery before its authoritative delta is inspected.
+		snapshotAdvanced := oldState.Status == TaskStatusWaitingSnapshot && snapshot != nil &&
+			taskRecheckRevision(snapshot, registration.Definition) != oldState.SnapshotRevision
+		if elapsed, expired := taskWatchdogExpired(registration.Definition, oldState, now); !generationInvalidated &&
+			expired && !snapshotAdvanced {
 			recovery, recovered := callTaskRecover(registration.Recover, TaskRecoveryContext{
 				Now: now, State: scheduler.callbackState(oldState),
-				Timeout: registration.Definition.WatchdogTimeout,
+				Timeout: watchdogTimeout,
 			})
 			switch {
 			case recovered && recovery.Action == TaskRecoveryRetry:
@@ -318,22 +338,39 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 				state.BlockReason = "in_flight_wait_overdue"
 				state.PendingOperation = ""
 				state.Receipt = ""
+				state.OperationFence = TaskOperationFence{}
+				state.RetryFence = TaskRetryFence{}
+				state.SnapshotWakePending = false
 				state.Result = "watchdog_recovery"
 				state.NextEligibleAt = time.Time{}
 				state.RequiredLeases = registration.Definition.RequiredLeases
 			case recovered && recovery.Action == TaskRecoveryReconnect:
-				// Keep operation identity and ownership until the connection closes.
+				// Keep operation identity for diagnostics, but release scheduler leases;
+				// the fatal callback fences all new work while the session closes.
+				scheduler.releaseOwner(id)
 				state.Status = TaskStatusFailedSafe
 				state.TriggerReason = "watchdog_session_recovery"
 				state.BlockReason = recovery.Detail
 				state.Result = "session_reconnect"
+			case registration.Recover == nil:
+				// A scheduler fallback watchdog has no controller-specific retry
+				// semantics. Fence the task and rebuild the authoritative session.
+				scheduler.releaseOwner(id)
+				state.Status = TaskStatusFailedSafe
+				state.TriggerReason = "watchdog_session_recovery"
+				state.BlockReason = "missing_recovery_callback"
+				state.Result = "session_reconnect"
 			default:
-				// A failed callback must not release leases or blindly retry a mutation.
+				// A failed callback cannot safely retry a mutation. Fail the session and
+				// release exclusivity so no lease can remain orphaned.
+				scheduler.releaseOwner(id)
 				state.Status = TaskStatusFailedSafe
 				state.TriggerReason = "watchdog_recovery_panic"
 				state.BlockReason = recovery.Detail
 				state.Result = "failed_safe"
 			}
+			state.SnapshotWakePending = false
+			scheduler.syncTaskLeases(&state)
 			state.WaitingSince = time.Time{}
 			if watchdogTimedOut == nil {
 				watchdogTimedOut = make(map[TaskID]bool)
@@ -345,7 +382,7 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 					"generation", oldState.Generation,
 					"waiting_since", formatTaskTime(oldState.WaitingSince),
 					"elapsed_seconds", int(elapsed.Seconds()),
-					"timeout_seconds", int(registration.Definition.WatchdogTimeout.Seconds()),
+					"timeout_seconds", int(watchdogTimeout.Seconds()),
 					"pending_operation", oldState.PendingOperation,
 					"receipt", oldState.Receipt,
 					"result", oldState.Result,
@@ -363,6 +400,9 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 				state.ActivityBinding = ActivityBinding{}
 				state.PendingOperation = ""
 				state.Receipt = ""
+				state.OperationFence = TaskOperationFence{}
+				state.RetryFence = TaskRetryFence{}
+				state.SnapshotWakePending = false
 				state.NextEligibleAt = time.Time{}
 				state.SnapshotRevision = 0
 				state.RetryCount = 0
@@ -378,19 +418,31 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 			state.Result = "failed_safe"
 		case taskPanicFailureLatched(oldState) && oldState.Generation == state.Generation:
 			state = oldState
+		case oldState.SnapshotWakePending:
+			// A relevant revision/deadline already armed exactly one controller
+			// step. Keep it armed across policy/dependency passes until selected.
+			state = cloneTaskRuntimeState(oldState)
+			state.Status = TaskStatusReady
+			state.TriggerReason = "snapshot_wake_pending"
+			state.BlockReason = ""
+			if snapshot != nil {
+				state.SnapshotRevision = taskRecheckRevision(snapshot, registration.Definition)
+			}
 		case snapshot == nil:
-			state.Status = TaskStatusWaitingData
-			state.TriggerReason = "scheduler_policy"
-			state.BlockReason = "snapshot_unavailable"
-			state.SnapshotRevision = 0
+			if !preserveInFlightPolicyWait(oldState, &state, "snapshot_unavailable") {
+				state.Status = TaskStatusWaitingData
+				state.TriggerReason = "scheduler_policy"
+				state.BlockReason = "snapshot_unavailable"
+				state.SnapshotRevision = 0
+			}
 		case reuseCadencedTaskState(registration.Definition, state, snapshot, now):
 			// Keep the last authoritative decision until its cadence expires. A
 			// relevant snapshot revision change bypasses this cache immediately.
 		default:
 			contextState := scheduler.callbackState(state)
-			if oldState.Status == TaskStatusWaitingReceipt &&
+			if (oldState.Status == TaskStatusWaitingReceipt || oldState.Status == TaskStatusWaitingSnapshot) &&
 				oldState.PendingOperation != "" && oldState.RequiredLeases != nil {
-				// Retained leases are part of an in-flight receipt workflow. Keep
+				// Retained leases are part of an in-flight operation. Keep
 				// them visible to reconciliation without changing the definition's
 				// default lease set for a new READY run.
 				contextState.RequiredLeases = cloneLeaseKinds(oldState.RequiredLeases)
@@ -399,17 +451,19 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 				Now: now, Snapshot: snapshot, State: contextState,
 			})
 			state = applyTaskEvaluation(state, evaluation)
-			if evaluation.NextEligibleAt.IsZero() &&
-				(oldState.Status == TaskStatusCooldown || oldState.Status == TaskStatusFailedRetryable) &&
-				oldState.NextEligibleAt.After(now) {
-				state.NextEligibleAt = oldState.NextEligibleAt
+			if taskSchedulerWait(state.Status) && evaluation.RequiredLeases == nil &&
+				state.Status != oldState.Status {
+				state.RequiredLeases = []LeaseKind{}
 			}
+			currentRevision := taskRecheckRevision(snapshot, registration.Definition)
+			preserveTaskWaitUntilWake(registration.Definition, oldState, &state,
+				evaluation, currentRevision, now)
 			if state.Status == "" {
 				state.Status = TaskStatusParked
 				state.BlockReason = "reconcile_returned_empty_status"
 				state.TriggerReason = "scheduler_validation"
 			}
-			state.SnapshotRevision = taskRecheckRevision(snapshot, registration.Definition)
+			state.SnapshotRevision = currentRevision
 			applyTaskRecheckCadence(registration.Definition, &state, now)
 		}
 		scheduler.states[id] = cloneTaskRuntimeState(state)
@@ -418,10 +472,13 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 	// Finalize snapshot, event, safe-zone, and cooldown gates for every task
 	// before evaluating cross-task dependencies.
 	for index, id := range scheduler.order {
+		registration := scheduler.registrations[id]
 		oldState := oldStates[index]
 		state := cloneTaskRuntimeState(scheduler.states[id])
 		normalizeTaskOutcome(oldState, &state, now,
 			scheduler.character+":"+string(state.TaskID))
+		updateTaskRetryFence(oldState, &state, now)
+		updateTaskOperationFence(registration.Definition, oldState, &state, state.SnapshotRevision, now)
 		if state.RequiredActivityType != ActivityNone && !state.ActivityBinding.Complete() &&
 			oldState.PendingOperation == "" && oldState.Status != TaskStatusWaitingReceipt {
 			if activityState, ok := activityStateFromSnapshot(snapshot); ok && activityState.Known &&
@@ -431,15 +488,11 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 		}
 		if state.Status != TaskStatusFailedSafe && !watchdogTimedOut[id] {
 			if status, reason, blocked := scheduler.blockedBySchedulerPolicy(oldState, state, snapshot, now); blocked {
-				if status == TaskStatusWaitingReceipt && oldState.PendingOperation != "" {
-					state.PendingOperation = oldState.PendingOperation
-					state.Receipt = oldState.Receipt
-					state.RequiredLeases = cloneLeaseKinds(oldState.RequiredLeases)
-					state.NextEligibleAt = oldState.NextEligibleAt
+				if !preserveInFlightPolicyWait(oldState, &state, reason) {
+					state.Status = status
+					state.BlockReason = reason
+					state.TriggerReason = "scheduler_policy"
 				}
-				state.Status = status
-				state.BlockReason = reason
-				state.TriggerReason = "scheduler_policy"
 			}
 		}
 		scheduler.states[id] = cloneTaskRuntimeState(state)
@@ -510,7 +563,7 @@ func (scheduler *TaskScheduler) runOneReconciled(snapshot TaskSnapshotView, now 
 	candidates := scheduler.readyTasks(now)
 	for _, id := range candidates {
 		state := cloneTaskRuntimeState(scheduler.states[id])
-		if blockNewItems && state.Status == TaskStatusReady &&
+		if blockNewItems && state.Status == TaskStatusReady && !state.SnapshotWakePending &&
 			hasLeaseKind(state.RequiredLeases, LeaseItem) {
 			continue
 		}
@@ -523,6 +576,7 @@ func (scheduler *TaskScheduler) runOneReconciled(snapshot TaskSnapshotView, now 
 
 		preStepState := cloneTaskRuntimeState(state)
 		state.Status = TaskStatusRunning
+		state.SnapshotWakePending = false
 		state.TriggerReason = "selected"
 		state.BlockReason = ""
 		state.LastAttemptAt = now
@@ -546,10 +600,10 @@ func (scheduler *TaskScheduler) runOneReconciled(snapshot TaskSnapshotView, now 
 
 		oldState := cloneTaskRuntimeState(state)
 		state = applyTaskStepResult(state, result)
-		if state.Status == TaskStatusWaitingReceipt && result.RetainLeases != nil {
-			if !sameLeaseKinds(state.RequiredLeases, result.RetainLeases) {
-				state.RequiredLeases = cloneLeaseKinds(result.RetainLeases)
-			}
+		if state.Status == TaskStatusWaitingReceipt || state.Status == TaskStatusWaitingSnapshot {
+			// Retention is an explicit post-step contract. Nil and an empty slice both
+			// mean that the wait releases every lease.
+			state.RequiredLeases = cloneLeaseKinds(result.RetainLeases)
 		}
 		if state.Status == "" || state.Status == TaskStatusRunning {
 			state.Status = TaskStatusReady
@@ -560,11 +614,12 @@ func (scheduler *TaskScheduler) runOneReconciled(snapshot TaskSnapshotView, now 
 		applyTaskRecheckCadence(registration.Definition, &state, now)
 		normalizeTaskOutcome(oldState, &state, now,
 			scheduler.character+":"+string(state.TaskID))
+		updateTaskRetryFence(oldState, &state, now)
+		updateTaskOperationFence(registration.Definition, oldState, &state,
+			taskRecheckRevision(snapshot, registration.Definition), now)
 
 		retain := result.RetainLeases
-		if state.Status == TaskStatusWaitingSnapshot {
-			retain = state.RequiredLeases
-		} else if state.Status != TaskStatusWaitingReceipt {
+		if state.Status != TaskStatusWaitingReceipt && state.Status != TaskStatusWaitingSnapshot {
 			retain = nil
 		}
 		scheduler.releaseExcept(id, retain)
@@ -680,15 +735,14 @@ func (scheduler *TaskScheduler) HasPendingLease(kind LeaseKind) bool {
 	}
 	for _, id := range scheduler.order {
 		state := scheduler.states[id]
-		if state.Status != TaskStatusReady && state.Status != TaskStatusWaitingSnapshot &&
-			state.Status != TaskStatusWaitingReceipt &&
-			state.Status != TaskStatusRunning {
+		boundedSnapshotHold := state.Status == TaskStatusWaitingSnapshot &&
+			state.OperationFence.ID != ""
+		if state.Status != TaskStatusReady && state.Status != TaskStatusWaitingReceipt &&
+			state.Status != TaskStatusRunning && !boundedSnapshotHold {
 			continue
 		}
-		for _, required := range state.RequiredLeases {
-			if required == kind {
-				return true
-			}
+		if hasLeaseKind(state.RequiredLeases, kind) || hasLeaseKind(state.HeldLeases, kind) {
+			return true
 		}
 	}
 	return false
@@ -698,7 +752,11 @@ func (scheduler *TaskScheduler) finishReconcile(oldState, state TaskRuntimeState
 	if oldState.Priority != state.Priority {
 		scheduler.priorityDirty = true
 	}
-	if state.Status == TaskStatusWaitingReceipt || state.Status == TaskStatusWaitingSnapshot {
+	if state.SnapshotWakePending {
+		// Keep only the explicitly bounded leases while a one-shot snapshot wake
+		// waits behind policy, dependencies, or another lease owner.
+		scheduler.releaseExcept(state.TaskID, state.RequiredLeases)
+	} else if state.Status == TaskStatusWaitingReceipt || state.Status == TaskStatusWaitingSnapshot {
 		scheduler.releaseExcept(state.TaskID, state.RequiredLeases)
 	} else if state.PendingOperation != "" && state.TriggerReason == "scheduler_policy" &&
 		(state.Status == TaskStatusParked || state.Status == TaskStatusWaitingData) {
@@ -778,6 +836,11 @@ func (scheduler *TaskScheduler) blockedBySchedulerPolicy(oldState, state TaskRun
 	if state.Status != TaskStatusReady && state.Status != TaskStatusWaitingSnapshot &&
 		state.Status != TaskStatusWaitingReceipt {
 		return "", "", false
+	}
+	if scheduler.admissionGate != nil {
+		if reason, blocked := scheduler.admissionGate(state.TaskID, state.TaskGroup); blocked {
+			return TaskStatusParked, reason, true
+		}
 	}
 	if registration, exists := scheduler.registrations[state.TaskID]; exists &&
 		registration.Definition.ConflictsWithItemWorkflow {
@@ -936,7 +999,7 @@ func (scheduler *TaskScheduler) readyTasks(now time.Time) []TaskID {
 		for end < len(order) && scheduler.states[order[end]].Priority == priority {
 			end++
 		}
-		for _, status := range [...]TaskStatus{TaskStatusReady, TaskStatusWaitingSnapshot, TaskStatusWaitingReceipt} {
+		for _, status := range [...]TaskStatus{TaskStatusReady, TaskStatusWaitingReceipt} {
 			for _, id := range order[start:end] {
 				state := scheduler.states[id]
 				if state.Status != status ||
@@ -1098,6 +1161,9 @@ func (scheduler *TaskScheduler) cancelTask(id TaskID, now time.Time, reason stri
 	state.NextEligibleAt = time.Time{}
 	state.PendingOperation = ""
 	state.Receipt = ""
+	state.OperationFence = TaskOperationFence{}
+	state.RetryFence = TaskRetryFence{}
+	state.SnapshotWakePending = false
 	state.Result = "cancelled"
 	state.WaitingSince = time.Time{}
 	if registration, registered := scheduler.registrations[id]; registered {
@@ -1245,6 +1311,7 @@ func (scheduler *TaskScheduler) logTransition(oldState, newState TaskRuntimeStat
 		"activity_type", newState.RequiredActivityType,
 		"activity_run_id", newState.ActivityBinding.RunID,
 		"activity_epoch", newState.ActivityBinding.Epoch,
+		"activity_participation_revision", newState.ActivityBinding.ParticipationRevision,
 		"lease_owner", taskLeaseSummary(newState),
 		"period_key", newState.PeriodKey,
 		"waiting_since", formatTaskTime(newState.WaitingSince),
@@ -1451,7 +1518,8 @@ func normalizeTaskOutcome(oldState TaskRuntimeState, state *TaskRuntimeState, no
 		}
 	}
 	if state.Status == TaskStatusDoneForPeriod && oldState.Status != TaskStatusDoneForPeriod {
-		if oldState.Status == TaskStatusRunning || oldState.Status == TaskStatusWaitingReceipt {
+		if oldState.Status == TaskStatusRunning || oldState.Status == TaskStatusWaitingReceipt ||
+			oldState.Status == TaskStatusWaitingSnapshot {
 			state.LastSuccessAt = now
 		}
 		state.RetryCount = 0
@@ -1461,15 +1529,210 @@ func normalizeTaskOutcome(oldState TaskRuntimeState, state *TaskRuntimeState, no
 	}
 }
 
+func taskSchedulerWait(status TaskStatus) bool {
+	return status == TaskStatusWaitingReceipt || status == TaskStatusWaitingSnapshot
+}
+
+func preserveTaskWaitUntilWake(definition TaskDefinition, oldState TaskRuntimeState,
+	state *TaskRuntimeState, evaluation TaskEvaluation, currentRevision uint64, now time.Time) {
+
+	if state == nil || !taskSchedulerWait(oldState.Status) ||
+		oldState.Generation != state.Generation {
+		return
+	}
+	revisionWake := oldState.Status == TaskStatusWaitingSnapshot &&
+		currentRevision != oldState.SnapshotRevision
+	deadlineWake := oldState.Status == TaskStatusWaitingSnapshot &&
+		!oldState.NextEligibleAt.IsZero() && !now.Before(oldState.NextEligibleAt)
+	if revisionWake || deadlineWake {
+		switch state.Status {
+		case TaskStatusWaitingSnapshot, TaskStatusReady:
+			reason := "snapshot_revision_wake"
+			if !revisionWake {
+				reason = "snapshot_deadline_wake"
+			}
+			armTaskSnapshotWake(definition, oldState, state, evaluation, reason)
+			return
+		}
+	}
+	sameStatus := state.Status == oldState.Status
+	sameOperation := state.PendingOperation == oldState.PendingOperation ||
+		state.PendingOperation == "" && oldState.PendingOperation != ""
+	if sameStatus && sameOperation {
+		// Reconcile runs on every bot tick. It must not turn a fixed poll/deadline
+		// into a sliding deadline or silently discard the in-flight correlation.
+		if evaluation.PendingOperation == "" {
+			state.PendingOperation = oldState.PendingOperation
+		}
+		if evaluation.Receipt == "" {
+			state.Receipt = oldState.Receipt
+		}
+		if evaluation.RequiredLeases == nil {
+			state.RequiredLeases = cloneLeaseKinds(oldState.RequiredLeases)
+		}
+		if !oldState.NextEligibleAt.IsZero() {
+			state.NextEligibleAt = oldState.NextEligibleAt
+		}
+		state.OperationFence = oldState.OperationFence
+		return
+	}
+	if state.Status == TaskStatusFailedSafe || currentRevision != oldState.SnapshotRevision ||
+		oldState.Status == TaskStatusWaitingReceipt && !oldState.NextEligibleAt.IsZero() &&
+			!now.Before(oldState.NextEligibleAt) {
+		return
+	}
+
+	// No relevant authoritative revision and no deadline wake occurred. Keep the
+	// prior wait instead of allowing READY/PARKED churn to rerun the operation.
+	priority := state.Priority
+	requiredSnapshots := state.RequiredSnapshots
+	dependencies := state.Dependencies
+	*state = cloneTaskRuntimeState(oldState)
+	state.Priority = priority
+	state.RequiredSnapshots = requiredSnapshots
+	state.Dependencies = dependencies
+}
+
+func armTaskSnapshotWake(definition TaskDefinition, oldState TaskRuntimeState,
+	state *TaskRuntimeState, evaluation TaskEvaluation, reason string) {
+
+	state.Status = TaskStatusReady
+	state.TriggerReason = reason
+	state.BlockReason = ""
+	state.NextEligibleAt = time.Time{}
+	state.SnapshotWakePending = true
+	state.OperationFence = oldState.OperationFence
+	if evaluation.PendingOperation == "" {
+		state.PendingOperation = oldState.PendingOperation
+	}
+	if evaluation.Receipt == "" {
+		state.Receipt = oldState.Receipt
+	}
+	// The one-shot controller step may complete the prior operation or start its
+	// next bounded phase, so it reacquires the task's normal execution leases.
+	state.RequiredLeases = cloneLeaseKinds(definition.RequiredLeases)
+}
+
+func preserveInFlightPolicyWait(oldState TaskRuntimeState, state *TaskRuntimeState, reason string) bool {
+	if state == nil {
+		return false
+	}
+	source := oldState
+	if !taskSchedulerWait(source.Status) && taskSchedulerWait(state.Status) {
+		source = cloneTaskRuntimeState(*state)
+	}
+	if !taskSchedulerWait(source.Status) || source.Generation != state.Generation ||
+		source.OperationFence.ID == "" && source.PendingOperation == "" {
+		return false
+	}
+	state.Status = source.Status
+	state.TriggerReason = "scheduler_policy"
+	state.BlockReason = reason
+	state.NextEligibleAt = source.NextEligibleAt
+	state.PendingOperation = source.PendingOperation
+	state.Receipt = source.Receipt
+	state.OperationFence = source.OperationFence
+	state.RequiredLeases = cloneLeaseKinds(source.RequiredLeases)
+	state.Result = source.Result
+	return true
+}
+
+func updateTaskRetryFence(oldState TaskRuntimeState, state *TaskRuntimeState, now time.Time) {
+	if state == nil {
+		return
+	}
+	if oldState.Generation != 0 && state.Generation != oldState.Generation {
+		state.RetryFence = TaskRetryFence{}
+	}
+	if state.Status == TaskStatusFailedRetryable {
+		state.RetryFence = TaskRetryFence{
+			Attempt: state.RetryCount, NextEligibleAt: state.NextEligibleAt,
+			Cause: state.TriggerReason + ":" + state.BlockReason, Generation: state.Generation,
+		}
+		return
+	}
+	oldFence := oldState.RetryFence
+	if oldFence.Attempt <= 0 || oldFence.Generation != state.Generation ||
+		oldFence.NextEligibleAt.IsZero() || !now.Before(oldFence.NextEligibleAt) {
+		state.RetryFence = TaskRetryFence{}
+		return
+	}
+	switch state.Status {
+	case TaskStatusDoneForPeriod, TaskStatusNotApplicable, TaskStatusFailedSafe:
+		state.RetryFence = TaskRetryFence{}
+		return
+	}
+	state.RetryFence = oldFence
+	if state.NextEligibleAt.IsZero() || state.NextEligibleAt.Before(oldFence.NextEligibleAt) {
+		state.NextEligibleAt = oldFence.NextEligibleAt
+	}
+}
+
+func updateTaskOperationFence(definition TaskDefinition, oldState TaskRuntimeState,
+	state *TaskRuntimeState, revision uint64, now time.Time) {
+
+	if state == nil {
+		return
+	}
+	if state.SnapshotWakePending {
+		if oldState.OperationFence.ID != "" {
+			state.OperationFence = oldState.OperationFence
+		}
+		return
+	}
+	if !taskSchedulerWait(state.Status) {
+		state.OperationFence = TaskOperationFence{}
+		return
+	}
+	sameOperation := oldState.OperationFence.ID != "" &&
+		oldState.OperationFence.SessionGeneration == state.Generation &&
+		(state.PendingOperation == "" || state.PendingOperation == oldState.PendingOperation)
+	if sameOperation {
+		state.OperationFence = oldState.OperationFence
+		state.OperationFence.Kind = state.Status
+	} else {
+		fenceID := state.PendingOperation
+		if fenceID == "" {
+			fenceID = fmt.Sprintf("%s:%s:%d:%d", state.TaskID, state.Status,
+				state.Generation, now.UnixNano())
+		}
+		sentAt := now
+		if oldState.Status == TaskStatusRunning && !state.LastAttemptAt.IsZero() &&
+			!state.LastAttemptAt.After(now) {
+			// Only a wait returned directly by Step can use LastAttemptAt as the
+			// operation send time. Reconcile-created waits may follow an unrelated,
+			// much older task attempt and must start a fresh watchdog window.
+			sentAt = state.LastAttemptAt
+		}
+		state.OperationFence = TaskOperationFence{
+			ID: fenceID, Kind: state.Status, SessionGeneration: state.Generation,
+			SentAt: sentAt, SnapshotRevisionAtSend: revision,
+			ExpectedDeltaFingerprint: state.Result,
+		}
+		if timeout := effectiveTaskWatchdogTimeout(definition, *state); timeout > 0 {
+			state.OperationFence.Deadline = sentAt.Add(timeout)
+		}
+	}
+	if state.Status == TaskStatusWaitingSnapshot && state.OperationFence.ReceiptAt.IsZero() {
+		state.OperationFence.ReceiptAt = now
+		state.OperationFence.SnapshotRevisionAtReceipt = revision
+	}
+}
+
 func taskStatusMayHoldLeases(status TaskStatus) bool {
 	return status == TaskStatusRunning || status == TaskStatusWaitingReceipt ||
 		status == TaskStatusWaitingSnapshot
 }
 
 func taskWatchdogWaitActive(state TaskRuntimeState) bool {
+	if state.SnapshotWakePending {
+		return state.OperationFence.ID != "" || state.PendingOperation != "" ||
+			len(state.HeldLeases) != 0
+	}
 	switch state.Status {
-	case TaskStatusWaitingReceipt:
-		return state.PendingOperation != ""
+	case TaskStatusWaitingReceipt, TaskStatusWaitingSnapshot:
+		return state.PendingOperation != "" || state.OperationFence.ID != "" ||
+			len(state.HeldLeases) != 0
 	default:
 		return false
 	}
@@ -1488,9 +1751,8 @@ func normalizeTaskWaitInvariant(state *TaskRuntimeState) {
 			state.Result = "failed_safe"
 		}
 	case TaskStatusWaitingSnapshot:
-		state.PendingOperation = ""
-		state.HeldLeases = state.HeldLeases[:0]
-		state.ActionLease = TaskLease{}
+		// Snapshot waits preserve their operation fence. Leases are released or
+		// retained solely through TaskStepResult.RetainLeases.
 	case TaskStatusWaitingData, TaskStatusWaitingExternal:
 		state.PendingOperation = ""
 		state.RequiredLeases = []LeaseKind{}
@@ -1502,20 +1764,35 @@ func normalizeTaskWaitInvariant(state *TaskRuntimeState) {
 func taskWatchdogExpired(definition TaskDefinition, state TaskRuntimeState,
 	now time.Time) (time.Duration, bool) {
 
-	if definition.WatchdogTimeout <= 0 || state.WaitingSince.IsZero() ||
-		!taskWatchdogWaitActive(state) || now.Before(state.WaitingSince) {
+	timeout := effectiveTaskWatchdogTimeout(definition, state)
+	if timeout <= 0 || !taskWatchdogWaitActive(state) {
 		return 0, false
 	}
-	elapsed := now.Sub(state.WaitingSince)
-	return elapsed, elapsed >= definition.WatchdogTimeout
+	startedAt := state.WaitingSince
+	if startedAt.IsZero() {
+		startedAt = state.OperationFence.SentAt
+	}
+	if startedAt.IsZero() || now.Before(startedAt) {
+		return 0, false
+	}
+	elapsed := now.Sub(startedAt)
+	if !state.OperationFence.Deadline.IsZero() {
+		return elapsed, !now.Before(state.OperationFence.Deadline)
+	}
+	return elapsed, elapsed >= timeout
+}
+
+func effectiveTaskWatchdogTimeout(definition TaskDefinition, _ TaskRuntimeState) time.Duration {
+	return definition.WatchdogTimeout
 }
 
 func updateTaskWaitingSince(oldState TaskRuntimeState, state *TaskRuntimeState, now time.Time) {
 	if state == nil {
 		return
 	}
-	sameOperation := oldState.PendingOperation != "" &&
-		oldState.PendingOperation == state.PendingOperation
+	sameOperation := (oldState.OperationFence.ID != "" &&
+		oldState.OperationFence.ID == state.OperationFence.ID) ||
+		(oldState.PendingOperation != "" && oldState.PendingOperation == state.PendingOperation)
 	if !taskWatchdogWaitActive(*state) {
 		if oldState.WaitingSince.IsZero() || !sameOperation ||
 			(state.Status != TaskStatusReady && state.Status != TaskStatusRunning) {
@@ -1526,10 +1803,6 @@ func updateTaskWaitingSince(oldState TaskRuntimeState, state *TaskRuntimeState, 
 		return
 	}
 	progressed := oldState.WaitingSince.IsZero() || !sameOperation
-	if !absoluteTravelWatchdogOperation(state.PendingOperation) {
-		progressed = progressed || oldState.Receipt != state.Receipt || oldState.Result != state.Result ||
-			!sameLeaseKinds(oldState.HeldLeases, state.HeldLeases)
-	}
 	if progressed {
 		state.WaitingSince = now
 		return
@@ -1550,10 +1823,6 @@ func taskCallbackPanicFailure(state TaskRuntimeState) bool {
 	return state.Status == TaskStatusFailedSafe &&
 		(state.TriggerReason == "reconcile_panic" || state.TriggerReason == "step_panic" ||
 			state.TriggerReason == "watchdog_recovery_panic")
-}
-
-func absoluteTravelWatchdogOperation(operation string) bool {
-	return operation == "home_travel" || operation == "organization_travel"
 }
 
 func defaultTaskRetryDelay(attempt int, seed string) time.Duration {

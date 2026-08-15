@@ -19,6 +19,7 @@ type operationWaiter struct {
 type operationLimiterState struct {
 	mu sync.Mutex
 
+	enabled   bool
 	perSecond float64
 	burst     float64
 	tokens    float64
@@ -38,17 +39,15 @@ type OperationLimiter struct {
 	scope uint64
 }
 
-func NewOperationLimiter(perSecond, burst int) *OperationLimiter {
-	if perSecond < 1 {
-		perSecond = 1
-	}
-	if burst < 1 {
-		burst = 1
-	}
+// NewOperationLimiter keeps the configured gate distinct from its budget.
+// Disabled or invalid policy remains a real limiter that rejects every request.
+func NewOperationLimiter(enabled bool, perSecond, burst int) *OperationLimiter {
+	valid := enabled && perSecond > 0 && burst > 0
 	return &OperationLimiter{state: &operationLimiterState{
+		enabled:   valid,
 		perSecond: float64(perSecond),
 		burst:     float64(burst),
-		tokens:    float64(burst),
+		tokens:    float64(max(burst, 0)),
 		waiters:   make(map[uint64]*operationWaiter),
 	}}
 }
@@ -79,6 +78,9 @@ func (limiter *OperationLimiter) Allow(now time.Time) bool {
 
 	state.mu.Lock()
 	defer state.mu.Unlock()
+	if !state.enabled {
+		return false
+	}
 	state.refill(now)
 	state.cleanupStale(now)
 
