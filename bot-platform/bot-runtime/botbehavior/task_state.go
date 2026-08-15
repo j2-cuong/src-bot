@@ -524,7 +524,8 @@ var CurrentTaskDefinitions = []TaskDefinition{
 		[]SnapshotKind{SnapshotCharacter, SnapshotInventory, SnapshotEquipment}, nil, TeamPurposeNone,
 		true, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, "Equip onboarding equipment"),
 	currentTask(TaskIDEnsureMounted, TaskGroupOnboarding, TaskPriorityEnsureMounted,
-		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotWorld}, []TaskID{TaskIDOnboardHorse},
+		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotInventory, SnapshotWorld},
+		[]TaskID{TaskIDOnboardHorse},
 		TeamPurposeNone, false, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Ensure mounted state"),
 
 	currentTask(TaskIDRallyBattlefield, TaskGroupNormal, TaskPriorityRallyBattlefield,

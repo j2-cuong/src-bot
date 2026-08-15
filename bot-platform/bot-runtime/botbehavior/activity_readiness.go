@@ -417,7 +417,7 @@ func mandatorySkillProfileBlockReason(snapshot ServerSnapshot, bot *Bot) string 
 	if bot == nil || bot.planner == nil {
 		return "skill_planner_unavailable"
 	}
-	if !bot.config.CombatAllocate {
+	if !bot.config.ProgressionAllocateEnabled {
 		return "mandatory_skill_policy_disabled"
 	}
 	if bot.planner.Blocking() {

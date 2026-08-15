@@ -151,3 +151,22 @@ func (b *Bot) phase6SelfBuffBlockReason(now time.Time) string {
 	}
 	return ""
 }
+
+func (b *Bot) progressionAuraBlockReason(now time.Time) string {
+	if b == nil {
+		return "bot_unavailable"
+	}
+	if !b.config.ProgressionAuraEnabled {
+		return "progression_aura_disabled"
+	}
+	if b.selfDefense != nil && b.selfDefense.OwnsScheduler(now) {
+		return "self_defense_active"
+	}
+	if b.contextGate != nil {
+		state := b.contextGate.State()
+		if state.Held() {
+			return "runtime_context_owned_by:" + string(state.Owner)
+		}
+	}
+	return ""
+}

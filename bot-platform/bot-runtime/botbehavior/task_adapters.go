@@ -371,8 +371,16 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if held, reason := b.mover.DismountHeld(); held {
 			return taskNotApplicable("dismount_held:" + reason)
 		}
-		if !snapshotHasHorse(snapshot) {
-			return taskNotApplicable("no_horse_equipped")
+		horse := snapshotHorseAvailability(snapshot, craftCatalogFor(b))
+		switch horse.state {
+		case horseAvailabilityUnknown:
+			return taskWaitingData("horse_snapshot_unknown:" + horse.reason)
+		case horseAvailabilityBagCandidate:
+			return taskParked("horse_equip_recovery_pending")
+		case horseAvailabilityReins:
+			return taskParked("horse_reins_recovery_pending")
+		case horseAvailabilityNone:
+			return taskNotApplicable("no_eligible_horse")
 		}
 		if !snapshot.Character.MountedKnown {
 			if b.mover.MountSnapshotSettled(context.Now) {
@@ -485,6 +493,9 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.forge == nil {
 			return taskParked("forge_controller_unavailable")
 		}
+		if evaluation, waiting := reconcileForgeStationWait(context); waiting {
+			return evaluation
+		}
 		if reason, parked := b.forge.Blocked(); parked && b.forge.isTransferActive() {
 			if !context.Now.Before(b.forge.blockedUntil) {
 				return taskReady("enhancement_transfer_reconcile_due")
@@ -521,6 +532,9 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.forge == nil {
 			return taskParked("forge_controller_unavailable")
 		}
+		if evaluation, waiting := reconcileForgeStationWait(context); waiting {
+			return evaluation
+		}
 		if retryAt := b.forge.enhancementWorkflowRetryAt(); !retryAt.IsZero() && context.Now.Before(retryAt) {
 			return TaskEvaluation{Status: TaskStatusCooldown,
 				TriggerReason: "enhancement_workflow_backoff", BlockReason: "next_eligible_at",
@@ -550,6 +564,9 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 	case TaskIDConvertCrystals:
 		if b.forge == nil {
 			return taskParked("forge_controller_unavailable")
+		}
+		if evaluation, waiting := reconcileForgeStationWait(context); waiting {
+			return evaluation
 		}
 		if retryAt := b.forge.enhancementWorkflowRetryAt(); !retryAt.IsZero() && context.Now.Before(retryAt) {
 			return TaskEvaluation{Status: TaskStatusCooldown,
@@ -2096,7 +2113,13 @@ func (b *Bot) ensureForgeStation(now time.Time) (TaskStepResult, bool) {
 	if ready {
 		return TaskStepResult{}, false
 	}
-	return b.movementStepResult("forge_station", now), true
+	reason := "forge_station_pending"
+	if b.mover.Busy() {
+		reason = "forge_station_movement_pending"
+	}
+	return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: reason,
+		BlockReason: "station_resolution_pending", NextEligibleAt: now.Add(taskPollInterval),
+		PendingOperation: "forge_station", RetainLeases: []LeaseKind{LeaseMovement, LeaseItem}}, true
 }
 
 func (b *Bot) craftControllerLeases() []LeaseKind {
@@ -2434,15 +2457,6 @@ func (c *ForgeController) isExchangeActive() bool {
 	return c != nil && (c.pendingExchange != nil || c.exchangeFlight != nil)
 }
 
-func snapshotHasHorse(snapshot ServerSnapshot) bool {
-	for _, worn := range snapshot.Equipment.Worn {
-		if worn.Slot == gsitem.SlotHorse {
-			return true
-		}
-	}
-	return false
-}
-
 func snapshotNeedsEnhancementTransfer(snapshot ServerSnapshot) bool {
 	for _, upgrade := range snapshot.Equipment.Upgrades {
 		if upgrade.TransferRequired && upgrade.TransferAvailable {
@@ -2598,13 +2612,38 @@ func taskWaitingSnapshot(reason string, now time.Time) TaskEvaluation {
 }
 
 func taskMovementPolling(context TaskContext, reason string) TaskEvaluation {
+	return taskMovementPollingWithLeases(context, reason, []LeaseKind{LeaseMovement})
+}
+
+func taskMovementPollingWithLeases(context TaskContext, reason string, leases []LeaseKind) TaskEvaluation {
 	operation := context.State.PendingOperation
 	if operation == "" {
 		operation = reason
 	}
 	return TaskEvaluation{Status: TaskStatusWaitingReceipt, TriggerReason: reason,
 		BlockReason: "movement_in_progress", NextEligibleAt: context.Now.Add(taskPollInterval),
-		PendingOperation: operation, RequiredLeases: []LeaseKind{LeaseMovement}}
+		PendingOperation: operation, RequiredLeases: cloneLeaseKinds(leases)}
+}
+
+func reconcileForgeStationWait(context TaskContext) (TaskEvaluation, bool) {
+	if context.State.PendingOperation == "forge_station" {
+		next := context.State.NextEligibleAt
+		if next.IsZero() {
+			next = context.Now.Add(taskPollInterval)
+		}
+		return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+			TriggerReason: "forge_station_pending", BlockReason: "movement_in_progress",
+			NextEligibleAt: next, PendingOperation: "forge_station",
+			RequiredLeases: []LeaseKind{LeaseMovement, LeaseItem}}, true
+	}
+	if context.State.Status == TaskStatusCooldown &&
+		context.State.TriggerReason == "forge_station_step_complete" &&
+		context.State.NextEligibleAt.After(context.Now) {
+		return TaskEvaluation{Status: TaskStatusCooldown,
+			TriggerReason: "forge_station_step_complete", BlockReason: "next_eligible_at",
+			NextEligibleAt: context.State.NextEligibleAt}, true
+	}
+	return TaskEvaluation{}, false
 }
 
 func taskWaitingReceipt(context TaskContext, operation string) TaskEvaluation {

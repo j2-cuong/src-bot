@@ -383,10 +383,23 @@ type Onboarder struct {
 	// ngựa tăng lên là dấu hiệu duy nhất chắc chắn rằng đổi đã xong.
 	horsesBefore int
 
+	// Horse recovery is keyed by the exact bag item and inventory revision. A
+	// rejected unchanged candidate is retried with bounded backoff instead of
+	// reopening the onboarding equip state on every scheduler tick.
+	horseRecoveryItemID           uint32
+	horseRecoveryRevision         uint64
+	horseRecoveryFailures         int
+	horseRecoveryRetryAt          time.Time
+	horseRecoveryBlocked          bool
+	horseReinsRecoveryItemID      uint32
+	horseReinsRecoveryRevision    uint64
+	lastInventorySnapshotRevision uint64
+
 	recoveryRequired bool
 	recoveryDetail   OnboardRecoveryDetail
 
 	profileUpgradeLogKey string
+	profileHorseLogKey   string
 }
 
 // maxRouteTries là số lần tối đa gửi lệnh chốt hệ phái.
@@ -394,8 +407,9 @@ type Onboarder struct {
 // Server báo kết quả bằng s2c_playerfactiondata ngay trong cùng lượt xử lý; gói
 // đó không tới nghĩa là lệnh đã trượt, gửi thêm chỉ đốt điểm kỹ năng vô ích.
 const (
-	maxRouteTries           = 1
-	routeSkillRequiredLevel = 10
+	maxRouteTries            = 1
+	maxHorseRecoveryFailures = 3
+	routeSkillRequiredLevel  = 10
 )
 
 // NewOnboarder tạo bộ khởi tạo nhân vật.
@@ -1121,36 +1135,141 @@ func (o *Onboarder) bagHorseCount() int {
 	return total
 }
 
-func (o *Onboarder) bestHorseAlreadyAvailable() bool {
-	who := characterFor(o.character.State())
+type horseAvailability uint8
+
+const (
+	horseAvailabilityUnknown horseAvailability = iota
+	horseAvailabilityNone
+	horseAvailabilityEquipped
+	horseAvailabilityBagCandidate
+	horseAvailabilityReins
+)
+
+type horseAvailabilityProof struct {
+	state  horseAvailability
+	item   gsitem.Item
+	reason string
+}
+
+func wornHorseAvailability(items []gsitem.Item) horseAvailabilityProof {
+	var horse gsitem.Item
+	count := 0
+	for _, item := range items {
+		templateSlot, templateKnown := gsitem.EquipSlot(item.Template.Detail)
+		if item.Room != gsitem.RoomEquip ||
+			(item.X != gsitem.SlotHorse && (!templateKnown || templateSlot != gsitem.SlotHorse)) {
+			continue
+		}
+		count++
+		slot, exact := exactWornEquipmentSlot(item)
+		if !exact || slot != gsitem.SlotHorse {
+			return horseAvailabilityProof{state: horseAvailabilityUnknown, reason: "horse_slot_sync_incomplete"}
+		}
+		horse = item
+	}
+	switch count {
+	case 0:
+		return horseAvailabilityProof{state: horseAvailabilityNone}
+	case 1:
+		return horseAvailabilityProof{state: horseAvailabilityEquipped, item: horse}
+	default:
+		return horseAvailabilityProof{state: horseAvailabilityUnknown, reason: "ambiguous_horse_slot"}
+	}
+}
+
+func bestEligibleBagHorse(items []gsitem.Item, who gsequip.Character,
+	catalog *CraftCatalog) (candidate, bool, bool) {
+
 	best := candidate{}
 	found := false
-	for _, item := range o.inventory.Snapshot() {
-		if !gsitem.IsEquipGenre(item.Template.Genre) ||
-			(item.Room != gsitem.RoomEquip && !gsitem.IsBagRoom(item.Room)) {
+	incomplete := false
+	for _, item := range items {
+		if !gsitem.IsBagRoom(item.Room) || !gsitem.IsEquipGenre(item.Template.Genre) {
 			continue
 		}
-		slot, ok := gsitem.EquipSlot(item.Template.Detail)
-		if !ok || slot != gsitem.SlotHorse {
+		slot, known := gsitem.EquipSlot(item.Template.Detail)
+		if !known || slot != gsitem.SlotHorse {
 			continue
 		}
-		entry := candidate{}
-		if gsitem.IsBagRoom(item.Room) {
-			classified, candidateSlot, _, eligible := classifyBagEquipmentCandidate(item, who, o.craftCatalog)
-			if !eligible || candidateSlot != gsitem.SlotHorse {
-				continue
+		entry, candidateSlot, reason, eligible := classifyBagEquipmentCandidate(item, who, catalog)
+		if !eligible {
+			if reason == "equipment_sync_incomplete" {
+				incomplete = true
 			}
-			entry = classified
-		} else {
-			entry = scoreCandidate(item, who)
-			if !entry.usable() {
-				continue
-			}
+			continue
+		}
+		if candidateSlot != gsitem.SlotHorse {
+			continue
 		}
 		if !found || entry.better(best) {
 			best = entry
 			found = true
 		}
+	}
+	return best, found, incomplete
+}
+
+func characterForSnapshot(snapshot CharacterSnapshot) gsequip.Character {
+	who := gsequip.Character{
+		Level: snapshot.Level, Sex: snapshot.Sex,
+		Faction: snapshot.Faction, Route: snapshot.Route,
+	}
+	if faction, ok := gsfaction.Get(snapshot.Faction); ok {
+		who.Series = faction.Series
+		if route, found := faction.Route(snapshot.Route); found {
+			who.WeaponCategory = route.WeaponCategory
+		}
+	}
+	return who
+}
+
+func snapshotHorseAvailability(snapshot ServerSnapshot, catalog *CraftCatalog) horseAvailabilityProof {
+	if !snapshot.Equipment.Meta.Known {
+		return horseAvailabilityProof{state: horseAvailabilityUnknown, reason: "equipment_snapshot_unknown"}
+	}
+	wornItems := make([]gsitem.Item, 0, len(snapshot.Equipment.Worn))
+	for _, entry := range snapshot.Equipment.Worn {
+		wornItems = append(wornItems, entry.Item)
+	}
+	worn := wornHorseAvailability(wornItems)
+	if worn.state == horseAvailabilityEquipped || worn.state == horseAvailabilityUnknown {
+		return worn
+	}
+	if !snapshot.Inventory.Meta.Known || !snapshot.Character.IdentityKnown ||
+		!snapshot.Character.LevelKnown {
+		return horseAvailabilityProof{state: horseAvailabilityUnknown, reason: "horse_inventory_snapshot_unknown"}
+	}
+	best, found, incomplete := bestEligibleBagHorse(snapshot.Inventory.HorseItems,
+		characterForSnapshot(snapshot.Character), catalog)
+	if found {
+		return horseAvailabilityProof{state: horseAvailabilityBagCandidate, item: best.item}
+	}
+	if incomplete {
+		return horseAvailabilityProof{state: horseAvailabilityUnknown, reason: "horse_candidate_sync_incomplete"}
+	}
+	if len(snapshot.Inventory.Reins) != 0 {
+		return horseAvailabilityProof{state: horseAvailabilityReins,
+			item: snapshot.Inventory.Reins[0], reason: "mystic_reins_available"}
+	}
+	return horseAvailabilityProof{state: horseAvailabilityNone, reason: "no_eligible_horse"}
+}
+
+func (o *Onboarder) bestHorseAlreadyAvailable() bool {
+	who := characterFor(o.character.State())
+	best := candidate{}
+	found := false
+	items := o.inventory.Snapshot()
+	if worn := wornHorseAvailability(items); worn.state == horseAvailabilityEquipped {
+		entry := scoreCandidate(worn.item, who)
+		if entry.usable() {
+			best = entry
+			found = true
+		}
+	}
+	if bag, available, _ := bestEligibleBagHorse(items, who, o.craftCatalog); available &&
+		(!found || bag.better(best)) {
+		best = bag
+		found = true
 	}
 	if !found || !best.known {
 		return false
@@ -1336,6 +1455,9 @@ func (o *Onboarder) tickEquip(now time.Time) {
 		if o.profileRecovery {
 			o.log.Error("ONBOARD_RECOVERY_EQUIP_SEND_FAILED",
 				"item_id", pick.ID, "slot", gsitem.SlotName(slot), "error", err.Error())
+			if slot == gsitem.SlotHorse {
+				o.recordHorseRecoveryFailure(now, pick.ID, "equip_send_failed")
+			}
 			o.equipFailed++
 			o.equipIndex++
 			o.lastAction = now
@@ -1461,6 +1583,83 @@ func (o *Onboarder) clearEquipWait() {
 	o.equipConflictLogged = false
 }
 
+func (o *Onboarder) recordHorseRecoveryFailure(now time.Time, itemID uint32, reason string) {
+	if o == nil || itemID == 0 || o.inventory == nil {
+		return
+	}
+	revision := o.lastInventorySnapshotRevision
+	if revision == 0 {
+		revision = o.inventory.Revision()
+	}
+	if o.horseRecoveryItemID != itemID || o.horseRecoveryRevision != revision {
+		o.horseRecoveryItemID = itemID
+		o.horseRecoveryRevision = revision
+		o.horseRecoveryFailures = 0
+		o.horseRecoveryBlocked = false
+	}
+	o.horseRecoveryFailures++
+	if o.horseRecoveryFailures >= maxHorseRecoveryFailures {
+		o.horseRecoveryBlocked = true
+		o.horseRecoveryRetryAt = time.Time{}
+		o.log.Error("ONBOARD_HORSE_RECOVERY_BLOCKED",
+			"item_id", itemID,
+			"inventory_revision", revision,
+			"failures", o.horseRecoveryFailures,
+			"reason", reason,
+			"action", "wait_inventory_revision_change")
+		return
+	}
+	delay := o.config.AutoEquipDelay
+	if delay <= 0 {
+		delay = time.Second
+	}
+	for attempt := 1; attempt < o.horseRecoveryFailures; attempt++ {
+		delay *= 2
+	}
+	ceiling := o.config.AutoEquipInterval
+	if ceiling <= 0 {
+		ceiling = time.Minute
+	}
+	if delay > ceiling {
+		delay = ceiling
+	}
+	o.horseRecoveryRetryAt = now.Add(delay)
+	o.log.Event("ONBOARD_HORSE_RECOVERY_DEFERRED",
+		"item_id", itemID,
+		"inventory_revision", revision,
+		"failures", o.horseRecoveryFailures,
+		"reason", reason,
+		"retry_at", o.horseRecoveryRetryAt.Format(time.RFC3339Nano))
+}
+
+func (o *Onboarder) horseRecoveryReady(itemID uint32, revision uint64,
+	now time.Time) (bool, string, time.Time) {
+
+	if o == nil || itemID == 0 || o.horseRecoveryItemID != itemID ||
+		o.horseRecoveryRevision != revision {
+		o.clearHorseRecoveryFailure()
+		return true, "", time.Time{}
+	}
+	if o.horseRecoveryBlocked {
+		return false, "horse_candidate_blocked_until_inventory_changes", time.Time{}
+	}
+	if now.Before(o.horseRecoveryRetryAt) {
+		return false, "horse_candidate_backoff", o.horseRecoveryRetryAt
+	}
+	return true, "", time.Time{}
+}
+
+func (o *Onboarder) clearHorseRecoveryFailure() {
+	if o == nil {
+		return
+	}
+	o.horseRecoveryItemID = 0
+	o.horseRecoveryRevision = 0
+	o.horseRecoveryFailures = 0
+	o.horseRecoveryRetryAt = time.Time{}
+	o.horseRecoveryBlocked = false
+}
+
 func (o *Onboarder) matchesEquipResult(result gsitem.SwitchResult) bool {
 	return result.PickRoom == o.equipWaitingRoom && result.PickX == o.equipWaitingX &&
 		result.PickY == o.equipWaitingY && result.DropRoom == gsitem.RoomEquip &&
@@ -1543,6 +1742,9 @@ func (o *Onboarder) finishEquipSwitch(now time.Time) {
 			"item_id", itemID,
 			"slot", gsitem.SlotName(slot),
 			"reason", "terminal_without_result")
+		if slot == gsitem.SlotHorse {
+			o.recordHorseRecoveryFailure(now, itemID, "terminal_without_result")
+		}
 		o.equipFailed++
 		o.clearEquipWait()
 		o.equipIndex++
@@ -1564,6 +1766,9 @@ func (o *Onboarder) finishEquipSwitch(now time.Time) {
 			"item_id", itemID,
 			"slot", gsitem.SlotName(slot),
 			"hint", "thường là thiếu cấp hoặc sai giới tính (TestInvalid)")
+		if slot == gsitem.SlotHorse {
+			o.recordHorseRecoveryFailure(now, itemID, "server_result_rejected")
+		}
 		o.clearEquipWait()
 		o.equipIndex++
 		o.lastAction = now
@@ -1584,6 +1789,18 @@ func (o *Onboarder) finishEquipSwitch(now time.Time) {
 		"replaces_item_id", dropID,
 		"confirmation", confirmation,
 		"terminal_received", true)
+	if slot == gsitem.SlotHorse {
+		o.clearHorseRecoveryFailure()
+		o.horseReinsRecoveryItemID = 0
+		o.horseReinsRecoveryRevision = 0
+		o.profileHorseLogKey = ""
+		o.log.Event("HORSE_EQUIP_CONFIRMED",
+			"item_id", itemID,
+			"slot", gsitem.SlotName(slot),
+			"inventory_revision", o.inventory.Revision(),
+			"confirmation", confirmation,
+			"terminal_received", true)
+	}
 	o.clearEquipWait()
 	o.lastAction = now
 	if o.profileRecovery {
@@ -2270,6 +2487,7 @@ func (o *Onboarder) pendingEquipment() []gsitem.Item {
 	complete := make(map[uint8]bool, len(primaryEquipmentSlots))
 	worn := make(map[uint8]candidate, len(primaryEquipmentSlots))
 	items := o.inventory.Snapshot()
+	wornHorse := wornHorseAvailability(items)
 	equipped := make(map[uint8][]gsitem.Item, len(primaryEquipmentSlots))
 	for _, item := range items {
 		if item.Room != gsitem.RoomEquip || !isPrimaryEquipmentSlot(item.X) {
@@ -2327,14 +2545,19 @@ func (o *Onboarder) pendingEquipment() []gsitem.Item {
 
 	queue := make([]gsitem.Item, 0, len(best))
 	if o.profileRecovery {
-		// Recovery exists to fill the mandatory combat set. Optional horse/mask/
-		// book work belongs to the continuous equip controller and must not delay
-		// the ten-slot profile handoff.
+		// Keep the ten mandatory combat slots first. Horse recovery is appended
+		// only when the authoritative worn slot is empty and an eligible bag horse
+		// exists; it never inherits the +8 combat requirement.
 		for _, slot := range primaryEquipmentSlots {
 			if complete[slot] {
 				continue
 			}
 			if entry, ok := best[slot]; ok {
+				queue = append(queue, entry.item)
+			}
+		}
+		if wornHorse.state == horseAvailabilityNone {
+			if entry, ok := best[gsitem.SlotHorse]; ok {
 				queue = append(queue, entry.item)
 			}
 		}
@@ -2390,7 +2613,11 @@ func (o *Onboarder) combatProfileStatus() (ready bool, missing, unknown, under [
 
 func (o *Onboarder) ReconcileProfileSnapshot(snapshot ServerSnapshot, now time.Time,
 	itemTransactionsSettled bool) {
-	if o == nil || !itemTransactionsSettled || o.recoveryRequired || o.equipWait || o.switchWait {
+	if o == nil {
+		return
+	}
+	o.lastInventorySnapshotRevision = snapshot.Inventory.Meta.Revision
+	if !itemTransactionsSettled || o.recoveryRequired || o.equipWait || o.switchWait {
 		return
 	}
 	if !snapshot.Character.LoginCompleted || !snapshot.Character.IdentityKnown ||
@@ -2457,6 +2684,108 @@ func (o *Onboarder) ReconcileProfileSnapshot(snapshot ServerSnapshot, now time.T
 		return
 	}
 	o.profileUpgradeLogKey = ""
+	horse := snapshotHorseAvailability(snapshot, o.craftCatalog)
+	switch horse.state {
+	case horseAvailabilityUnknown:
+		// An absent or partially synchronized horse slot is not proof that this
+		// character has no horse. Keep the current state until both snapshots are
+		// authoritative.
+		if o.state == onboardProfileRepairPending || o.state == onboardIdle {
+			key := fmt.Sprintf("unknown:%s:%d:%d", horse.reason,
+				snapshot.Inventory.Meta.Revision, snapshot.Equipment.Meta.Revision)
+			if key != o.profileHorseLogKey {
+				o.profileHorseLogKey = key
+				o.log.Event("ONBOARD_HORSE_RECOVERY_WAIT",
+					"reason", horse.reason,
+					"inventory_revision", snapshot.Inventory.Meta.Revision,
+					"equipment_revision", snapshot.Equipment.Meta.Revision,
+					"outbound", false)
+			}
+		}
+		return
+	case horseAvailabilityBagCandidate:
+		if o.state == onboardEquip {
+			return
+		}
+		if o.state != onboardProfileRepairPending && o.state != onboardDone && o.state != onboardIdle {
+			return
+		}
+		ready, reason, retryAt := o.horseRecoveryReady(horse.item.ID,
+			snapshot.Inventory.Meta.Revision, now)
+		if ready {
+			o.profileRecovery = true
+			o.profileHorseLogKey = ""
+			o.log.Event("ONBOARD_HORSE_RECOVERY_REOPENED",
+				"item_id", horse.item.ID,
+				"inventory_revision", snapshot.Inventory.Meta.Revision,
+				"equipment_revision", snapshot.Equipment.Meta.Revision,
+				"previous_phase", o.state.name(),
+				"outbound", false)
+			o.startEquip(now)
+			return
+		}
+		key := fmt.Sprintf("candidate:%d:%d:%s:%d", horse.item.ID,
+			snapshot.Inventory.Meta.Revision, reason, retryAt.UnixNano())
+		if key != o.profileHorseLogKey {
+			o.profileHorseLogKey = key
+			o.log.Event("ONBOARD_HORSE_RECOVERY_WAIT",
+				"item_id", horse.item.ID,
+				"inventory_revision", snapshot.Inventory.Meta.Revision,
+				"equipment_revision", snapshot.Equipment.Meta.Revision,
+				"reason", reason,
+				"retry_at", retryAt.Format(time.RFC3339Nano),
+				"outbound", false)
+		}
+		// Horse recovery is optional for the ten-slot combat profile. A rejected
+		// unchanged candidate must not trap all other progression in onboarding.
+	case horseAvailabilityReins:
+		if o.state != onboardProfileRepairPending && o.state != onboardDone && o.state != onboardIdle {
+			return
+		}
+		if o.horseReinsRecoveryItemID != horse.item.ID ||
+			o.horseReinsRecoveryRevision != snapshot.Inventory.Meta.Revision {
+			o.horseReinsRecoveryItemID = horse.item.ID
+			o.horseReinsRecoveryRevision = snapshot.Inventory.Meta.Revision
+			o.profileRecovery = true
+			o.profileHorseLogKey = ""
+			o.log.Event("ONBOARD_HORSE_REINS_RECOVERY_REOPENED",
+				"item_id", horse.item.ID,
+				"inventory_revision", snapshot.Inventory.Meta.Revision,
+				"equipment_revision", snapshot.Equipment.Meta.Revision,
+				"previous_phase", o.state.name(),
+				"outbound", false)
+			o.advance(now, onboardHorseStart)
+			return
+		}
+		key := fmt.Sprintf("reins:%d:%d", horse.item.ID, snapshot.Inventory.Meta.Revision)
+		if key != o.profileHorseLogKey {
+			o.profileHorseLogKey = key
+			o.log.Event("ONBOARD_HORSE_RECOVERY_WAIT",
+				"item_id", horse.item.ID,
+				"inventory_revision", snapshot.Inventory.Meta.Revision,
+				"equipment_revision", snapshot.Equipment.Meta.Revision,
+				"reason", "reins_recovery_already_attempted",
+				"outbound", false)
+		}
+	case horseAvailabilityNone:
+		o.clearHorseRecoveryFailure()
+		o.horseReinsRecoveryItemID = 0
+		o.horseReinsRecoveryRevision = 0
+		key := "none"
+		if key != o.profileHorseLogKey {
+			o.profileHorseLogKey = key
+			o.log.Event("NO_ELIGIBLE_HORSE",
+				"inventory_revision", snapshot.Inventory.Meta.Revision,
+				"equipment_revision", snapshot.Equipment.Meta.Revision,
+				"reason", horse.reason,
+				"outbound", false)
+		}
+	case horseAvailabilityEquipped:
+		o.clearHorseRecoveryFailure()
+		o.horseReinsRecoveryItemID = 0
+		o.horseReinsRecoveryRevision = 0
+		o.profileHorseLogKey = ""
+	}
 	if o.state != onboardProfileRepairPending && o.state != onboardIdle {
 		return
 	}

@@ -27,6 +27,8 @@ package botbehavior
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/botlog"
@@ -89,7 +91,7 @@ const (
 	// nghe thì an toàn, nhưng mỗi lần hoãn là một vòng mua/đeo/luyện mới đi qua
 	// cầu nối bot_operations — cầu nối đó chỉ nuốt được 8 lệnh mỗi 3 giây cho cả
 	// fleet, nên 300 bot cùng thử lại mỗi 2 phút là đủ chiếm trọn băng thông.
-	// Hết trần thì chốt cấp này lại; lên cấp sẽ tự mở lại.
+	// Hết trần chuyển sang long backoff nhưng không ghi nhận hoàn tất giả.
 	skillPlannerBookRetryLimit   = 5
 	skillPlannerDialogTimeout    = 15 * time.Second
 	skillPlannerGuardLogInterval = 30 * time.Second
@@ -156,6 +158,23 @@ const (
 	formationStageWaitGrant
 	formationStageEquip
 	formationStageWaitEquip
+)
+
+type bookTrainSkillBaseline struct {
+	skillID             int32
+	level               int32
+	experience          int32
+	observationRevision uint64
+}
+
+type bookTrainReceiptKind uint8
+
+const (
+	bookTrainReceiptUnknown bookTrainReceiptKind = iota
+	bookTrainReceiptComplete
+	bookTrainReceiptCharacterCap
+	bookTrainReceiptWorkLimit
+	bookTrainReceiptAlreadyApplied
 )
 
 // SkillPlanner là máy trạng thái phân bổ điểm kỹ năng của một bot.
@@ -234,23 +253,31 @@ type SkillPlanner struct {
 	// Mật tịch.
 	bookStage          skillBookStage
 	bookWanted         gsitem.Template
+	bookManual         gsfightplan.ManualRule
+	bookEquippedID     uint32
 	bookRequestID      string
 	bookDeadline       time.Time
 	bookRetries        int
 	bookTrainRequestID string
 	bookTrainBaseline  uint64
+	bookTrainItemID    uint32
+	bookTrainSkills    []bookTrainSkillBaseline
+	bookTrainReceipt   bookTrainReceiptKind
 	bookTrainRetries   int
 	bookTrainDeadline  time.Time
 	bookTrained        bool
 	bookDeferredUntil  time.Time
 
 	// Trận pháp.
-	formationStage    skillFormationStage
-	formationRequest  string
-	formationGrantAt  time.Time
-	formationDeadline time.Time
-	formationRetries  int
-	lastFormationLog  time.Time
+	formationStage         skillFormationStage
+	formationRequest       string
+	formationGrantAt       time.Time
+	formationGrantRevision uint64
+	formationDeadline      time.Time
+	formationRetries       int
+	formationRetryLevel    byte
+	formationRetryAt       time.Time
+	lastFormationLog       time.Time
 
 	// Native item switches are one transaction spanning result 126 through
 	// terminal 141. Keep both exact item identities and the original source
@@ -453,13 +480,17 @@ func (p *SkillPlanner) finishPendingEquip(now time.Time, success bool, reason st
 
 func (p *SkillPlanner) confirmPendingEquip(now time.Time) {
 	state := p.state
+	itemID := p.itemSwitchPick.ID
 	p.clearPendingEquip()
 	if state == SkillPlannerBookEnsure {
+		p.bookEquippedID = itemID
 		// Training is a separate operation. Return to the normal book tick so it
 		// can start only after terminal 141 has drained this native switch.
 		p.bookStage = bookStageNone
 		return
 	}
+	p.log.Event("SKILL_FORMATION_EQUIP_CONFIRMED", "item_id", itemID,
+		"slot", gsitem.SlotName(gsitem.SlotZhen), "outbound", false)
 	p.finishFormation(now, true, "equipped")
 }
 
@@ -572,22 +603,10 @@ func (p *SkillPlanner) tickIDLE(now time.Time) {
 			return
 		}
 	}
-	// Mật tịch / trận pháp là chức năng độc lập với phân bổ điểm: chạy cả khi
-	// CombatAllocate tắt, và bù cho lần vào game giữa cấp (bookLevel chỉ lưu
-	// trong tiến trình này). Cấp đã FAILED_SAFE thì thôi, đổi cấp sẽ thử lại.
-	if p.config.CombatBook && p.bookLevel < state.Level && state.Level >= 20 &&
-		p.bookFailedLevel != state.Level && p.bookRetryDue(state.Level, now) {
-		p.latchStandaloneIdentity(state)
-		p.enterBookEnsure(now)
-		return
-	}
-	if p.config.CombatFormation && p.formationLevel < state.Level && state.Level >= 70 &&
-		p.formationFailedLevel != state.Level {
-		p.latchStandaloneIdentity(state)
-		p.enterFormationEnsure(now)
-		return
-	}
-	if !p.config.CombatAllocate {
+	if !p.config.ProgressionAllocateEnabled {
+		if p.tickStandaloneProgression(now, state) {
+			return
+		}
 		p.guardSummary(now, "allocation_disabled")
 		return
 	}
@@ -638,12 +657,29 @@ func (p *SkillPlanner) tickIDLE(now time.Time) {
 		p.guardSummary(now, "allocation_satisfied", "route_key", plan.RouteKey,
 			"level", state.Level, "remaining_points", snapshot.RemainingPoints,
 			"plan_hash", plan.PlanHash)
+		p.tickStandaloneProgression(now, state)
 		return // bảng đã khớp — không cần làm gì
 	}
 	p.clearGuard()
 	// Queue before quiescing/resetting. While another bot owns the process-wide
 	// lane this bot keeps its old allocation and remains available to combat.
 	p.queueRun(now, "plan_mismatch", state, snapshot)
+}
+
+func (p *SkillPlanner) tickStandaloneProgression(now time.Time, state gschar.State) bool {
+	if p.config.ProgressionBookEnabled && p.bookLevel < state.Level && state.Level >= 20 &&
+		p.bookFailedLevel != state.Level && p.bookRetryDue(state.Level, now) {
+		p.latchStandaloneIdentity(state)
+		p.enterBookEnsure(now)
+		return true
+	}
+	if p.config.ProgressionFormationEnabled && p.formationLevel < state.Level && state.Level >= 70 &&
+		p.formationFailedLevel != state.Level && p.formationRetryDue(state.Level, now) {
+		p.latchStandaloneIdentity(state)
+		p.enterFormationEnsure(now)
+		return true
+	}
+	return false
 }
 
 func (p *SkillPlanner) latchStandaloneIdentity(state gschar.State) {
@@ -1246,11 +1282,13 @@ func (p *SkillPlanner) tickResume(now time.Time) {
 	p.bookGateKnown = false
 	p.formationLevel = 0
 	p.formationFailedLevel = 0
-	if p.config.CombatBook {
+	p.formationRetryLevel = 0
+	p.formationRetryAt = time.Time{}
+	if p.config.ProgressionBookEnabled {
 		p.enterBookEnsure(now)
 		return
 	}
-	if p.config.CombatFormation {
+	if p.config.ProgressionFormationEnabled {
 		p.enterFormationEnsure(now)
 		return
 	}
@@ -1267,6 +1305,7 @@ func (p *SkillPlanner) finishCycle(now time.Time) {
 	p.failureCode = ""
 	p.resetRequestID = ""
 	p.resolvedKey = ""
+	p.changeKey = ""
 	p.releaseAllocationAdmission(now)
 	p.setState(now, SkillPlannerIDLE)
 }
@@ -1287,12 +1326,22 @@ func (p *SkillPlanner) enterBookEnsure(now time.Time) {
 		return
 	}
 	p.setState(now, SkillPlannerBookEnsure)
+	manual, found := manualRuleFor(state.Faction, state.Route, tier)
+	if !found {
+		p.finishBook(now, false, "manual_rule_unavailable")
+		return
+	}
 	p.bookStage = bookStageNone
-	p.bookWanted = gsitem.Template{Genre: 1, Detail: 14,
-		Particular: uint16((int(state.Faction)-1)*2 + int(state.Route)), Level: tier}
+	p.bookManual = manual
+	p.bookWanted = gsitem.Template{Genre: manual.Genre, Detail: manual.Detail,
+		Particular: manual.Particular, Level: manual.ItemLevel}
+	p.bookEquippedID = 0
 	p.bookRetries = 0
 	p.bookTrainRequestID = ""
 	p.bookTrainBaseline = 0
+	p.bookTrainItemID = 0
+	p.bookTrainSkills = nil
+	p.bookTrainReceipt = bookTrainReceiptUnknown
 	p.bookTrainRetries = 0
 	p.bookTrainDeadline = time.Time{}
 	p.bookTrained = false
@@ -1300,6 +1349,22 @@ func (p *SkillPlanner) enterBookEnsure(now time.Time) {
 	p.clearPendingEquip()
 	p.bookDeadline = now.Add(skillPlannerBagTimeout)
 	p.acquireArbiter(now)
+}
+
+func manualRuleFor(faction, route, tier uint8) (gsfightplan.ManualRule, bool) {
+	var result gsfightplan.ManualRule
+	found := false
+	for _, rule := range gsfightplan.Canonical().Manuals {
+		if rule.FactionID != faction || rule.RouteID != route || rule.ItemLevel != tier {
+			continue
+		}
+		if found {
+			return gsfightplan.ManualRule{}, false
+		}
+		result = rule
+		found = true
+	}
+	return result, found && len(result.GrantedSkillIDs) != 0
 }
 
 // manualTierForLevel — ba mốc ReqProp1 = 5/<cấp> trong book.txt (spec 03 §5.1).
@@ -1321,7 +1386,7 @@ func (p *SkillPlanner) tickBookEnsure(now time.Time) {
 	// tính là blocked — không cướp khoá giữa chừng (spec 09 §7).
 	if !p.arbiterOwned() {
 		if !p.acquireArbiter(now) && now.After(p.bookDeadline) {
-			p.finishBook(now, false, "arbiter_busy")
+			p.finishBookDeferred(now, "arbiter_busy", skillPlannerBookRetryDelay)
 		}
 		return
 	}
@@ -1339,11 +1404,11 @@ func (p *SkillPlanner) tickBookEnsure(now time.Time) {
 			return
 		}
 		if p.bookRetries >= 2 {
-			p.finishBook(now, false, "book_purchase_exhausted")
+			p.finishBookDeferred(now, "book_purchase_exhausted", skillPlannerBookRetryDelay)
 			return
 		}
 		if p.operations == nil {
-			p.finishBook(now, false, "book_bridge_unavailable")
+			p.finishBookDeferred(now, "book_bridge_unavailable", skillPlannerBookRetryDelay)
 			return
 		}
 		if p.limiter != nil && !p.limiter.Allow(now) {
@@ -1352,7 +1417,7 @@ func (p *SkillPlanner) tickBookEnsure(now time.Time) {
 		p.bookRetries++
 		requestID, err := p.operations.RequestSkillBookPurchase(p.role, p.faction, p.route, p.level, now)
 		if err != nil {
-			p.finishBook(now, false, "book_purchase_request_error:"+err.Error())
+			p.finishBookDeferred(now, "book_purchase_request_error:"+err.Error(), skillPlannerBookRetryDelay)
 			return
 		}
 		p.bookRequestID = requestID
@@ -1364,7 +1429,7 @@ func (p *SkillPlanner) tickBookEnsure(now time.Time) {
 		status, detail, found := p.operations.OperationStatus(p.bookRequestID)
 		if !found {
 			if now.After(p.bookDeadline) {
-				p.finishBook(now, false, "book_purchase_receipt_timeout")
+				p.finishBookDeferred(now, "book_purchase_receipt_timeout", skillPlannerBookRetryDelay)
 			}
 			return
 		}
@@ -1373,7 +1438,7 @@ func (p *SkillPlanner) tickBookEnsure(now time.Time) {
 			p.bookStage = bookStageWaitBag
 			p.bookDeadline = now.Add(skillPlannerBagTimeout)
 		default:
-			p.finishBook(now, false, "book_purchase_rejected:"+detail)
+			p.finishBookDeferred(now, "book_purchase_rejected:"+detail, skillPlannerBookGateRetry)
 		}
 	case bookStageWaitBag:
 		_, _, _, hasBag := p.findItem(p.bookWanted)
@@ -1383,12 +1448,12 @@ func (p *SkillPlanner) tickBookEnsure(now time.Time) {
 			return
 		}
 		if now.After(p.bookDeadline) {
-			p.finishBook(now, false, "book_not_in_bag_timeout")
+			p.finishBookDeferred(now, "book_not_in_bag_timeout", skillPlannerBookRetryDelay)
 		}
 	case bookStageUseItem:
 		_, bag, _, hasBag := p.findItem(p.bookWanted)
 		if !hasBag {
-			p.finishBook(now, false, "book_missing_before_use")
+			p.finishBookDeferred(now, "book_missing_before_use", skillPlannerBookRetryDelay)
 			return
 		}
 		if p.limiter != nil && !p.limiter.Allow(now) {
@@ -1396,7 +1461,7 @@ func (p *SkillPlanner) tickBookEnsure(now time.Time) {
 		}
 		pick, drop, dropOccupied, revision, endpointsOK := p.inventory.EquipEndpoints(bag.ID, gsitem.SlotBook)
 		if !endpointsOK || pick.Template != p.bookWanted {
-			p.finishBook(now, false, "book_equip_endpoint_conflict")
+			p.finishBookDeferred(now, "book_equip_endpoint_conflict", skillPlannerBookRetryDelay)
 			return
 		}
 		dropID := uint32(0)
@@ -1461,7 +1526,7 @@ func (p *SkillPlanner) tickBookTrain(now time.Time) {
 		if !found {
 			if now.After(p.bookTrainDeadline) {
 				if p.bookTrainRetries >= 1 {
-					p.finishBook(now, false, "book_train_receipt_timeout")
+					p.finishBookDeferred(now, "book_train_receipt_timeout", skillPlannerBookRetryDelay)
 					return
 				}
 				p.bookTrainRetries++
@@ -1474,14 +1539,48 @@ func (p *SkillPlanner) tickBookTrain(now time.Time) {
 			p.finishBookDeferred(now, "train_rejected:"+detail, skillPlannerBookRetryDelay)
 			return
 		}
+		itemID, receipt, valid := parseBookTrainReceipt(detail)
+		if !valid || itemID != p.bookTrainItemID {
+			p.finishBookDeferred(now, "book_train_receipt_mismatch", skillPlannerBookRetryDelay)
+			return
+		}
+		if receipt == bookTrainReceiptWorkLimit {
+			p.log.Event("SKILL_BOOK_TRAIN_DEFERRED", "reason", "work_limit",
+				"request", p.bookTrainRequestID, "detail", detail, "outbound", false)
+			p.finishBookDeferred(now, "book_train_work_limit", skillPlannerBookRetryDelay)
+			return
+		}
+		p.bookTrainReceipt = receipt
+		p.log.Event("SKILL_BOOK_TRAIN_RECEIPT", "request", p.bookTrainRequestID,
+			"item_id", itemID, "detail", detail, "outbound", false)
 		p.bookStage = bookStageWaitTrainState
 		p.bookTrainDeadline = now.Add(skillPlannerItemTimeout)
 		return
 	case bookStageWaitTrainState:
+		if !p.exactBookEquipped(p.bookTrainItemID) {
+			p.finishBookDeferred(now, "book_changed_after_train", skillPlannerBookRetryDelay)
+			return
+		}
+		if p.bookTrainReceipt == bookTrainReceiptComplete {
+			p.log.Event("SKILL_BOOK_TRAIN_RESULT", "status", "complete",
+				"request", p.bookTrainRequestID, "item_id", p.bookTrainItemID, "outbound", false)
+			p.bookTrained = true
+			p.finishBook(now, true, "train_complete")
+			return
+		}
+		if p.bookTrainReceipt == bookTrainReceiptCharacterCap {
+			p.log.Event("SKILL_BOOK_TRAIN_RESULT", "status", "blocked_character_level",
+				"request", p.bookTrainRequestID, "item_id", p.bookTrainItemID,
+				"character_level", p.level, "outbound", false)
+			p.finishBook(now, true, "train_blocked_character_level")
+			return
+		}
 		snapshot := p.skills.Snapshot()
-		if snapshot.ContentRevision > p.bookTrainBaseline {
+		progressed, detail, authoritative := p.bookTrainProgress(snapshot)
+		if authoritative && progressed {
 			p.log.Event("SKILL_BOOK_TRAIN_OK", "request", p.bookTrainRequestID,
-				"content_revision", snapshot.ContentRevision, "outbound", false)
+				"item_id", p.bookTrainItemID, "granted_skill_delta", detail,
+				"observation_revision", snapshot.ObservationRevision, "outbound", false)
 			p.bookTrained = true
 			p.finishBook(now, true, "train_done")
 			return
@@ -1495,30 +1594,146 @@ func (p *SkillPlanner) tickBookTrain(now time.Time) {
 	if p.limiter != nil && !p.limiter.Allow(now) {
 		return
 	}
-	p.bookTrainBaseline = p.skills.Snapshot().ContentRevision
+	if reason := p.captureBookTrainBaseline(); reason != "" {
+		if p.bookDeferredUntil.IsZero() {
+			p.bookDeferredUntil = now.Add(skillPlannerSnapshotTimeout)
+			p.log.Event("SKILL_BOOK_TRAIN_DEFERRED", "reason", reason,
+				"retry_at", p.bookDeferredUntil.Format(time.RFC3339), "outbound", false)
+		}
+		if !now.Before(p.bookDeferredUntil) {
+			p.finishBookDeferred(now, reason, skillPlannerBookRetryDelay)
+		}
+		return
+	}
+	p.bookDeferredUntil = time.Time{}
 	requestID, err := p.operations.RequestSkillBookTrain(p.role, now)
 	if err != nil {
-		p.finishBook(now, false, "book_train_request_error:"+err.Error())
+		p.finishBookDeferred(now, "book_train_request_error:"+err.Error(), skillPlannerBookRetryDelay)
 		return
 	}
 	p.bookTrainRequestID = requestID
 	p.bookStage = bookStageWaitTrainReceipt
 	p.bookTrainDeadline = now.Add(skillPlannerBookTrainTimeout)
 	p.log.Event("SKILL_BOOK_TRAIN_REQUESTED", "request", requestID,
-		"task3028", recharge, "baseline_revision", p.bookTrainBaseline, "outbound", true)
+		"item_id", p.bookTrainItemID, "task3028", recharge,
+		"baseline_revision", p.bookTrainBaseline, "outbound", true)
 }
 
-// finishBook kết thúc trạng thái mật tịch: done (đeo đủ, luyện xong/hoãn) hay
-// blocked (mua/đeo không xong) — cả hai đều KHÔNG chặn bot chơi tiếp.
+func (p *SkillPlanner) captureBookTrainBaseline() string {
+	if p == nil || p.skills == nil || p.inventory == nil {
+		return "book_train_trackers_unavailable"
+	}
+	equipped, _, hasEquipped, _ := p.findItem(p.bookWanted)
+	if !hasEquipped || equipped.ID == 0 ||
+		p.bookEquippedID != 0 && equipped.ID != p.bookEquippedID {
+		return "exact_book_not_equipped"
+	}
+	snapshot := p.skills.Snapshot()
+	if !snapshot.Known || snapshot.Generation != p.sessionGen {
+		return "book_skill_snapshot_unknown"
+	}
+	baselines := make([]bookTrainSkillBaseline, 0, len(p.bookManual.GrantedSkillIDs))
+	for _, skillID := range p.bookManual.GrantedSkillIDs {
+		state, found := skillState(snapshot, skillID)
+		if !found || !state.HasLevel || !state.HasExperience {
+			return "book_granted_skill_snapshot_incomplete"
+		}
+		baselines = append(baselines, bookTrainSkillBaseline{skillID: skillID,
+			level: state.Level, experience: state.Experience,
+			observationRevision: state.ObservationRevision})
+	}
+	p.bookEquippedID = equipped.ID
+	p.bookTrainItemID = equipped.ID
+	p.bookTrainBaseline = snapshot.ObservationRevision
+	p.bookTrainSkills = baselines
+	p.bookTrainReceipt = bookTrainReceiptUnknown
+	return ""
+}
+
+func (p *SkillPlanner) exactBookEquipped(itemID uint32) bool {
+	equipped, _, found, _ := p.findItem(p.bookWanted)
+	return found && itemID != 0 && equipped.ID == itemID
+}
+
+func (p *SkillPlanner) bookTrainProgress(snapshot gsskill.Snapshot) (bool, string, bool) {
+	if !snapshot.Known || snapshot.Generation != p.sessionGen ||
+		snapshot.ObservationRevision <= p.bookTrainBaseline {
+		return false, "", false
+	}
+	progress := make([]string, 0, len(p.bookTrainSkills))
+	for _, baseline := range p.bookTrainSkills {
+		current, found := skillState(snapshot, baseline.skillID)
+		if !found || !current.HasLevel || !current.HasExperience {
+			return false, "", false
+		}
+		if current.Level < baseline.level ||
+			current.Level == baseline.level && current.Experience < baseline.experience {
+			return false, "granted_skill_regressed", true
+		}
+		if current.Level > baseline.level || current.Experience > baseline.experience {
+			if current.ObservationRevision <= baseline.observationRevision {
+				return false, "", false
+			}
+			progress = append(progress, fmt.Sprintf("%d:%d/%d>%d/%d", baseline.skillID,
+				baseline.level, baseline.experience, current.Level, current.Experience))
+		}
+	}
+	return len(progress) != 0, strings.Join(progress, ","), true
+}
+
+func parseBookTrainReceipt(detail string) (uint32, bookTrainReceiptKind, bool) {
+	var itemID uint64
+	kind := bookTrainReceiptUnknown
+	for _, field := range strings.Fields(detail) {
+		key, value, found := strings.Cut(field, "=")
+		if !found {
+			continue
+		}
+		switch key {
+		case "item":
+			parsed, err := strconv.ParseUint(value, 10, 32)
+			if err != nil {
+				return 0, bookTrainReceiptUnknown, false
+			}
+			itemID = parsed
+		case "complete":
+			if value == "1" {
+				kind = bookTrainReceiptComplete
+			}
+		case "blocked_level_cap":
+			if value == "1" {
+				kind = bookTrainReceiptCharacterCap
+			}
+		case "work_limit":
+			if value == "1000" || value == "1" {
+				kind = bookTrainReceiptWorkLimit
+			}
+		case "already_applied":
+			if value == "1" {
+				kind = bookTrainReceiptAlreadyApplied
+			}
+		}
+	}
+	return uint32(itemID), kind, itemID != 0
+}
+
+// finishBook kết thúc trạng thái mật tịch khi đã có terminal thật hoặc lỗi
+// không retry trong cấp hiện tại. Các nhánh hoãn dùng finishBookDeferred.
 func (p *SkillPlanner) finishBook(now time.Time, done bool, reason string) {
 	p.releaseArbiter()
+	p.bookTrainSkills = nil
+	p.bookTrainItemID = 0
+	p.bookTrainReceipt = bookTrainReceiptUnknown
 	p.log.Event("SKILL_BOOK_FINISH", "done", done, "reason", reason, "outbound", false)
 	if done {
 		p.bookLevel = p.level
+		p.bookRetryLevel = 0
+		p.bookRetryAt = time.Time{}
+		p.bookRetryCount = 0
 	} else {
 		p.bookFailedLevel = p.level
 	}
-	if p.config.CombatFormation {
+	if p.config.ProgressionFormationEnabled {
 		p.enterFormationEnsure(now)
 		return
 	}
@@ -1534,19 +1749,19 @@ func (p *SkillPlanner) finishBookDeferred(now time.Time, reason string, delay ti
 	}
 	p.bookRetryCount++
 	if p.bookRetryCount >= skillPlannerBookRetryLimit {
-		// Hết trần: chốt cấp này để thôi nạp cầu nối. bookLevel = p.level nên
-		// tickIDLE không vào lại BOOK_ENSURE cho tới khi nhân vật lên cấp.
-		p.bookRetryAt = time.Time{}
-		p.finishBook(now, true, reason+":retry_exhausted")
-		return
+		delay = skillPlannerBookGateRetry
 	}
 	p.bookRetryLevel = p.level
 	p.bookRetryAt = now.Add(delay)
 	p.bookGateValue, p.bookGateKnown = p.rechargeTaskValue()
 	p.releaseArbiter()
-	p.log.Event("SKILL_BOOK_FINISH", "done", false, "deferred", true, "reason", reason,
+	p.bookTrainSkills = nil
+	p.bookTrainItemID = 0
+	p.bookTrainReceipt = bookTrainReceiptUnknown
+	p.log.Event("SKILL_BOOK_FINISH", "done", false, "deferred", true,
+		"retry_exhausted", p.bookRetryCount >= skillPlannerBookRetryLimit, "reason", reason,
 		"retry_at", p.bookRetryAt.Format(time.RFC3339), "outbound", false)
-	if p.config.CombatFormation {
+	if p.config.ProgressionFormationEnabled {
 		p.enterFormationEnsure(now)
 		return
 	}
@@ -1564,13 +1779,14 @@ func (p *SkillPlanner) finishBookDeferred(now time.Time, reason string, delay ti
 // Càn Khôn Phù (grants.tsv → bot_item_grant.lua), không mua hộp trung gian và
 // không chạy hộp thoại NPC.
 func (p *SkillPlanner) enterFormationEnsure(now time.Time) {
-	if !p.config.CombatFormation {
+	if !p.config.ProgressionFormationEnabled {
 		p.finishCycle(now)
 		return
 	}
 	p.setState(now, SkillPlannerFormationEnsure)
 	p.formationStage = formationStageNone
 	p.formationRetries = 0
+	p.formationGrantRevision = 0
 	p.clearPendingEquip()
 	p.formationDeadline = now.Add(skillPlannerBagTimeout)
 	p.acquireArbiter(now)
@@ -1584,7 +1800,7 @@ func (p *SkillPlanner) tickFormationEnsure(now time.Time) {
 	}
 	if !p.arbiterOwned() {
 		if !p.acquireArbiter(now) && now.After(p.formationDeadline) {
-			p.finishFormation(now, false, "arbiter_busy")
+			p.finishFormationDeferred(now, "arbiter_busy")
 		}
 		return
 	}
@@ -1604,11 +1820,11 @@ func (p *SkillPlanner) tickFormationEnsure(now time.Time) {
 		}
 		if p.granter == nil {
 			p.log.Event("SKILL_FORMATION_DEFERRED", "reason", "grant_channel_unavailable", "outbound", false)
-			p.finishFormation(now, true, "formation_acquire_deferred")
+			p.finishFormationDeferred(now, "grant_channel_unavailable")
 			return
 		}
 		if p.formationRetries >= 2 {
-			p.finishFormation(now, false, "formation_grant_exhausted")
+			p.finishFormationDeferred(now, "formation_grant_exhausted")
 			return
 		}
 		// Nhịp xin phải giãn cách (server quét file theo chu kỳ, có cooldown
@@ -1619,14 +1835,16 @@ func (p *SkillPlanner) tickFormationEnsure(now time.Time) {
 		if p.limiter != nil && !p.limiter.Allow(now) {
 			return
 		}
+		baselineRevision := p.inventory.Revision()
 		requestID, err := p.granter.RequestItem(p.role, grantQueueTemplate(formationTemplate), 1, now)
 		if err != nil {
-			p.finishFormation(now, false, "formation_grant_request_error:"+err.Error())
+			p.finishFormationDeferred(now, "formation_grant_request_error:"+err.Error())
 			return
 		}
 		p.formationRetries++
 		p.formationRequest = requestID
 		p.formationGrantAt = now
+		p.formationGrantRevision = baselineRevision
 		p.formationStage = formationStageWaitGrant
 		p.formationDeadline = now.Add(75 * time.Second)
 		p.log.Event("SKILL_FORMATION_GRANT_REQUESTED", "request", requestID, "outbound", true)
@@ -1634,7 +1852,7 @@ func (p *SkillPlanner) tickFormationEnsure(now time.Time) {
 		// grantqueue dùng cooldown chung 60 giây theo nhân vật; chờ đủ một
 		// chu kỳ cooldown cộng nhịp quét server trước khi kết luận thất bại.
 		_, _, _, hasItem := p.findItem(formationTemplate)
-		if hasItem {
+		if hasItem && p.inventory.Revision() > p.formationGrantRevision {
 			p.formationStage = formationStageEquip
 			p.formationDeadline = now.Add(skillPlannerItemTimeout)
 			p.log.Event("SKILL_FORMATION_GRANTED", "request", p.formationRequest, "outbound", false)
@@ -1647,12 +1865,12 @@ func (p *SkillPlanner) tickFormationEnsure(now time.Time) {
 				p.formationStage = formationStageNone
 				return
 			}
-			p.finishFormation(now, false, "formation_grant_timeout")
+			p.finishFormationDeferred(now, "formation_grant_timeout")
 		}
 	case formationStageEquip:
 		_, item, _, hasItem := p.findItem(formationTemplate)
 		if !hasItem {
-			p.finishFormation(now, false, "formation_missing_before_equip")
+			p.finishFormationDeferred(now, "formation_missing_before_equip")
 			return
 		}
 		if p.limiter != nil && !p.limiter.Allow(now) {
@@ -1660,7 +1878,7 @@ func (p *SkillPlanner) tickFormationEnsure(now time.Time) {
 		}
 		pick, drop, dropOccupied, revision, endpointsOK := p.inventory.EquipEndpoints(item.ID, gsitem.SlotZhen)
 		if !endpointsOK || pick.Template != formationTemplate {
-			p.finishFormation(now, false, "formation_equip_endpoint_conflict")
+			p.finishFormationDeferred(now, "formation_equip_endpoint_conflict")
 			return
 		}
 		dropID := uint32(0)
@@ -1687,10 +1905,25 @@ func (p *SkillPlanner) finishFormation(now time.Time, done bool, reason string) 
 	p.log.Event("SKILL_FORMATION_FINISH", "done", done, "reason", reason, "outbound", false)
 	if done {
 		p.formationLevel = p.level
+		p.formationRetryLevel = 0
+		p.formationRetryAt = time.Time{}
 	} else {
 		p.formationFailedLevel = p.level
 	}
 	p.finishCycle(now)
+}
+
+func (p *SkillPlanner) finishFormationDeferred(now time.Time, reason string) {
+	p.releaseArbiter()
+	p.formationRetryLevel = p.level
+	p.formationRetryAt = now.Add(skillPlannerBookGateRetry)
+	p.log.Event("SKILL_FORMATION_FINISH", "done", false, "deferred", true,
+		"reason", reason, "retry_at", p.formationRetryAt.Format(time.RFC3339), "outbound", false)
+	p.finishCycle(now)
+}
+
+func (p *SkillPlanner) formationRetryDue(level byte, now time.Time) bool {
+	return p.formationRetryLevel != level || p.formationRetryAt.IsZero() || !now.Before(p.formationRetryAt)
 }
 
 // ---------------------------------------------------------------------------
@@ -1773,7 +2006,7 @@ func (p *SkillPlanner) Close(now time.Time) {
 // needs its first allocation decision. The caller uses this to keep a new item
 // workflow from winning the lane before the skill snapshot arrives.
 func (p *SkillPlanner) MandatoryPending(now time.Time) bool {
-	if p == nil || !p.config.CombatAllocate || p.character == nil || p.skills == nil {
+	if p == nil || !p.config.ProgressionAllocateEnabled || p.character == nil || p.skills == nil {
 		return false
 	}
 	if p.state == SkillPlannerWaitAdmission {
@@ -2041,6 +2274,15 @@ func skillLevel(snapshot gsskill.Snapshot, skillID int32) (int32, bool) {
 		}
 	}
 	return 0, false
+}
+
+func skillState(snapshot gsskill.Snapshot, skillID int32) (gsskill.SkillState, bool) {
+	for _, skill := range snapshot.Skills {
+		if skill.SkillID == skillID {
+			return skill, true
+		}
+	}
+	return gsskill.SkillState{}, false
 }
 
 // allRouteSkillsZero kiểm "mọi kỹ năng của nhánh đã biết đều cấp 0" — điều

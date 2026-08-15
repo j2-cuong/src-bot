@@ -82,6 +82,14 @@ type Config struct {
 	CombatBook      bool
 	CombatFormation bool
 	CombatViewEquip bool
+	// Progression capabilities are safe character-state mutations. They remain
+	// independent from combat so the state-only profile can allocate skills,
+	// maintain manuals/formations, and select non-damage auras without admitting
+	// casts, PK, activities, or combat shadow work.
+	ProgressionAllocateEnabled  bool
+	ProgressionBookEnabled      bool
+	ProgressionFormationEnabled bool
+	ProgressionAuraEnabled      bool
 	// SkillPointBudgetPerSecond là trần gói cộng điểm toàn tiến trình
 	// (spec 08 §7, mặc định 60 gói/giây). Nhỏ hơn 1 thì dùng mặc định.
 	SkillPointBudgetPerSecond int
@@ -110,17 +118,19 @@ type Config struct {
 	// Each governor lane has an explicit fail-closed switch. A disabled lane is
 	// never inferred from a numeric rate, and runtime normalization must keep its
 	// effective rate at zero.
-	CombatGovernorEnabled   bool
-	MovementGovernorEnabled bool
-	DialogGovernorEnabled   bool
-	ItemGovernorEnabled     bool
-	SnapshotGovernorEnabled bool
-	CombatBudgetPerSecond   float64
-	MovementBudgetPerSecond float64
-	DialogBudgetPerSecond   float64
-	ItemBudgetPerSecond     float64
-	SnapshotBudgetPerSecond float64
-	GovernorBurst           float64
+	CombatGovernorEnabled      bool
+	ProgressionGovernorEnabled bool
+	MovementGovernorEnabled    bool
+	DialogGovernorEnabled      bool
+	ItemGovernorEnabled        bool
+	SnapshotGovernorEnabled    bool
+	CombatBudgetPerSecond      float64
+	ProgressionBudgetPerSecond float64
+	MovementBudgetPerSecond    float64
+	DialogBudgetPerSecond      float64
+	ItemBudgetPerSecond        float64
+	SnapshotBudgetPerSecond    float64
+	GovernorBurst              float64
 	// PacketsPerSecond and PacketBurst configure the process-wide circuit
 	// breaker. Both values must be zero to disable it explicitly.
 	PacketsPerSecond int
@@ -380,7 +390,12 @@ func CharacterStateOnlyConfig() Config {
 	config.CombatBook = false
 	config.CombatFormation = false
 	config.CombatViewEquip = false
+	config.ProgressionAllocateEnabled = true
+	config.ProgressionBookEnabled = true
+	config.ProgressionFormationEnabled = true
+	config.ProgressionAuraEnabled = true
 	config.CombatGovernorEnabled = false
+	config.ProgressionGovernorEnabled = true
 	config.MovementGovernorEnabled = true
 	config.DialogGovernorEnabled = true
 	config.ItemGovernorEnabled = true
@@ -410,7 +425,10 @@ func (config Config) IsCharacterStateOnly() bool {
 		!config.Phase8YoulongHooksReady && !config.ChatEnabled &&
 		!config.CombatShadow && !config.CombatCast && !config.CombatBuff &&
 		!config.CombatAllocate && !config.CombatBook && !config.CombatFormation &&
-		!config.CombatViewEquip && !config.CombatGovernorEnabled &&
+		!config.CombatViewEquip && config.ProgressionAllocateEnabled &&
+		config.ProgressionBookEnabled && config.ProgressionFormationEnabled &&
+		config.ProgressionAuraEnabled && !config.CombatGovernorEnabled &&
+		config.ProgressionGovernorEnabled && config.ProgressionBudgetPerSecond > 0 &&
 		config.MovementGovernorEnabled && config.DialogGovernorEnabled &&
 		config.ItemGovernorEnabled && config.SnapshotGovernorEnabled &&
 		config.ItemActionLimiterEnabled &&
@@ -455,6 +473,10 @@ func baseConfig() Config {
 		CombatBook:                      true,
 		CombatFormation:                 true,
 		CombatViewEquip:                 true,
+		ProgressionAllocateEnabled:      true,
+		ProgressionBookEnabled:          true,
+		ProgressionFormationEnabled:     true,
+		ProgressionAuraEnabled:          true,
 		SkillPointBudgetPerSecond:       SkillPointBudgetPerSecondDefault,
 		SkillResetStartsPerSecond:       4,
 		SkillResetStartBurst:            2,
@@ -468,20 +490,22 @@ func baseConfig() Config {
 		AuraDamageQuota:                 60,
 		// Every bot may gather and enable PK, while only a fair rotating subset
 		// can create active combat work on the 32-bit GameServer at once.
-		MaxConcurrentEngaged:    60,
-		CombatGovernorEnabled:   true,
-		MovementGovernorEnabled: true,
-		DialogGovernorEnabled:   true,
-		ItemGovernorEnabled:     true,
-		SnapshotGovernorEnabled: true,
-		CombatBudgetPerSecond:   300,
-		MovementBudgetPerSecond: 180,
-		DialogBudgetPerSecond:   24,
-		ItemBudgetPerSecond:     40,
-		SnapshotBudgetPerSecond: 24,
-		GovernorBurst:           6,
-		PacketsPerSecond:        600,
-		PacketBurst:             48,
+		MaxConcurrentEngaged:       60,
+		CombatGovernorEnabled:      true,
+		ProgressionGovernorEnabled: true,
+		MovementGovernorEnabled:    true,
+		DialogGovernorEnabled:      true,
+		ItemGovernorEnabled:        true,
+		SnapshotGovernorEnabled:    true,
+		CombatBudgetPerSecond:      300,
+		ProgressionBudgetPerSecond: 24,
+		MovementBudgetPerSecond:    180,
+		DialogBudgetPerSecond:      24,
+		ItemBudgetPerSecond:        40,
+		SnapshotBudgetPerSecond:    24,
+		GovernorBurst:              6,
+		PacketsPerSecond:           600,
+		PacketBurst:                48,
 
 		TeamReplyDelayMin: 500 * time.Millisecond,
 		TeamReplyDelayMax: 2 * time.Second,

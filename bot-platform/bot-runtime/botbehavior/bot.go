@@ -198,6 +198,12 @@ type Bot struct {
 	phase6EngagedLogAt            time.Time
 	phase6AuraSwitchAt            time.Time
 	phase6AuraRevision            uint64
+	phase6AuraPendingSkillID      int32
+	phase6AuraPendingPeriod       string
+	phase6AuraPendingNpcID        uint32
+	phase6AuraPendingRevision     uint64
+	phase6AuraPendingSentAt       time.Time
+	phase6AuraPendingDeadline     time.Time
 	phase6ThrottleSequence        uint64
 	phase6DefenseDedupe           phase6DefenseDedupeKey
 	phase6DefenseDedupeAt         time.Time
@@ -1359,7 +1365,7 @@ func (b *Bot) Tick(now time.Time) {
 		plannerTicked = true
 		skillBlocking = b.planner.Tick(now, b.sessionObserverGeneration())
 	}
-	if b.planner != nil && b.config.CombatAllocate && !plannerTicked {
+	if b.planner != nil && b.config.ProgressionAllocateEnabled && !plannerTicked {
 		reason := "planner_gate_closed"
 		switch {
 		case activityOwnsRole:
@@ -2402,6 +2408,7 @@ func (b *Bot) Close(now time.Time) {
 	if b.planner != nil {
 		b.planner.Close(now)
 	}
+	b.clearPhase6AuraPending()
 	b.releasePhase6AuraDamage()
 	b.releasePhase6Engaged()
 	b.unregisterPhase6Party(now)

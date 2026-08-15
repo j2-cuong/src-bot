@@ -14,6 +14,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gspk"
 	"kiemthe/bot-platform/bot-runtime/gsrepair"
 	"kiemthe/bot-platform/bot-runtime/gsshop"
+	"kiemthe/bot-platform/bot-runtime/gsskill"
 	"kiemthe/bot-platform/bot-runtime/gstrade"
 )
 
@@ -56,8 +57,10 @@ func outboundGovernorKind(packet []byte) (GovernorKind, bool) {
 
 func outboundProtocolGovernorKind(protocol uint8) (GovernorKind, bool) {
 	switch protocol {
-	case gscombat.ProtocolCastC2S, gscombat.ProtocolAuraC2S, gspk.ProtocolChangeFlagC2S:
+	case gscombat.ProtocolCastC2S, gspk.ProtocolChangeFlagC2S:
 		return GovernorCombat, true
+	case gscombat.ProtocolAuraC2S, gsskill.ProtocolC2S:
+		return GovernorProgression, true
 	case gsmove.ProtocolWalk, gsmove.ProtocolRun, gsmove.ProtocolJump, gsmove.ProtocolRide:
 		return GovernorMovement, true
 	case gsdialog.ProtocolC2S, gsitem.ProtocolSelectUI:

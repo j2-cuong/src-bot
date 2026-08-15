@@ -328,6 +328,9 @@ func validateManuals(rows []ManualRule, profiles map[int32]SkillProfile, problem
 		if row.Particular != wantParticular {
 			problems.add("%s: particular %d, want %d", where, row.Particular, wantParticular)
 		}
+		if len(row.GrantedSkillIDs) != 1 {
+			problems.add("%s: got %d granted skills, want exactly 1", where, len(row.GrantedSkillIDs))
+		}
 		for _, id := range row.GrantedSkillIDs {
 			profile, ok := profiles[id]
 			if !ok {

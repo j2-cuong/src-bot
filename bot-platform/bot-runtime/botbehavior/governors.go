@@ -12,6 +12,7 @@ type GovernorKind uint8
 
 const (
 	GovernorCombat GovernorKind = iota
+	GovernorProgression
 	GovernorMovement
 	GovernorDialog
 	GovernorItem
@@ -23,6 +24,8 @@ func (kind GovernorKind) String() string {
 	switch kind {
 	case GovernorCombat:
 		return "combat"
+	case GovernorProgression:
+		return "progression"
 	case GovernorMovement:
 		return "movement"
 	case GovernorDialog:
@@ -69,6 +72,7 @@ func (governors *Governors) configure(config Config) {
 	}
 	rates := [governorKindCount]float64{
 		config.CombatBudgetPerSecond,
+		config.ProgressionBudgetPerSecond,
 		config.MovementBudgetPerSecond,
 		config.DialogBudgetPerSecond,
 		config.ItemBudgetPerSecond,
@@ -76,6 +80,7 @@ func (governors *Governors) configure(config Config) {
 	}
 	enabled := [governorKindCount]bool{
 		config.CombatGovernorEnabled,
+		config.ProgressionGovernorEnabled,
 		config.MovementGovernorEnabled,
 		config.DialogGovernorEnabled,
 		config.ItemGovernorEnabled,

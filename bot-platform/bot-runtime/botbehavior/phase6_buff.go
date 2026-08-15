@@ -20,6 +20,7 @@ const (
 	// phase6BuffHoldLogInterval giới hạn nhật ký BUFF_HELD_TEAM_INCOMPLETE
 	// xuống còn một dòng mỗi 30 giây cho mỗi bot (spec 06 §4).
 	phase6BuffHoldLogInterval = 30 * time.Second
+	phase6AuraProofTimeout    = 8 * time.Second
 )
 
 type phase6BuffStateKind uint8
@@ -68,10 +69,9 @@ func (b *Bot) registerPhase6AuraTask() error {
 	if b == nil || b.scheduler == nil {
 		return nil
 	}
-	if !b.config.CombatAllocate && (!b.config.CombatShadow || !b.config.CombatBuff) {
+	if !b.config.ProgressionAuraEnabled {
 		b.log.Event("AURA_TASK_RESULT", "status", "disabled", "reason", "config_disabled",
-			"combat_allocate", b.config.CombatAllocate, "combat_shadow", b.config.CombatShadow,
-			"combat_buff", b.config.CombatBuff, "outbound", false)
+			"progression_aura", b.config.ProgressionAuraEnabled, "outbound", false)
 		return nil
 	}
 	definition, ok := FutureTaskDefinition(TaskIDFutureAuraSelect)
@@ -90,8 +90,8 @@ func (b *Bot) registerPhase6AuraTask() error {
 		return err
 	}
 	b.log.Event("AURA_TASK_RESULT", "status", "registered",
-		"owner", TaskIDFutureAuraSelect, "combat_allocate", b.config.CombatAllocate,
-		"combat_buff", b.config.CombatBuff, "outbound", false)
+		"owner", TaskIDFutureAuraSelect, "progression_aura", b.config.ProgressionAuraEnabled,
+		"outbound", false)
 	return nil
 }
 
@@ -100,7 +100,7 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 	if !ok {
 		return taskWaitingData("server_snapshot_unavailable")
 	}
-	if reason := b.phase6SelfBuffBlockReason(context.Now); reason != "" {
+	if reason := b.progressionAuraBlockReason(context.Now); reason != "" {
 		return taskParked(reason)
 	}
 	if b.onboarder != nil && b.onboarder.BlocksProgression() {
@@ -135,6 +135,38 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 		return taskNotApplicable("aura_skill_unavailable")
 	}
 	period := phase6AuraPeriod(snapshot, rule.SkillID, b.sessionObserverGeneration(), b.phase6AuraRevision)
+	if rule.SkillID == 78 && b.config.AuraDamageQuota <= 0 {
+		b.releasePhase6AuraDamage()
+		return taskNotApplicable("aura_damage_prohibited")
+	}
+	if b.phase6AuraPendingPeriod != "" {
+		if b.phase6AuraPendingPeriod != period || b.phase6AuraPendingSkillID != rule.SkillID ||
+			b.phase6AuraPendingNpcID != character.NpcID {
+			b.clearPhase6AuraPending()
+		} else if proof, ok := phase6AuraProof(snapshot, rule, character.NpcID,
+			b.phase6AuraPendingRevision, b.phase6AuraPendingSentAt, true); ok {
+			b.log.Event("AURA_SELECT_CONFIRMED", "skill_id", rule.SkillID,
+				"proof_skill_id", proof.Key.SkillID, "state_revision", proof.ObservationRevision,
+				"period", period, "outbound", false)
+			b.clearPhase6AuraPending()
+			return taskDone(period, "aura_state_confirmed")
+		} else if !context.Now.Before(b.phase6AuraPendingDeadline) {
+			b.log.Event("AURA_SELECT_RESULT", "status", "unconfirmed", "skill_id", rule.SkillID,
+				"reason", "state_effect_timeout", "period", period, "outbound", false)
+			b.clearPhase6AuraPending()
+			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "aura_state_unconfirmed",
+				BlockReason: "state_effect_timeout", NextEligibleAt: context.Now.Add(phase6AuraSwitchInterval),
+				PeriodKey: period}
+		} else {
+			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "aura_state_pending", BlockReason: "state_effect_pending",
+				NextEligibleAt: context.Now.Add(taskPollInterval), PendingOperation: "aura_state",
+				RequiredLeases: []LeaseKind{LeaseAction}, PeriodKey: period, Result: "outbound_pending"}
+		}
+	}
+	if _, present := phase6AuraProof(snapshot, rule, character.NpcID, 0, time.Time{}, false); present {
+		return taskDone(period, "aura_state_already_present")
+	}
 	if context.State.Status == TaskStatusDoneForPeriod && context.State.PeriodKey == period {
 		return taskDone(period, "aura_selected_for_lifecycle")
 	}
@@ -167,13 +199,13 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "aura_snapshot_pending",
 			BlockReason: "server_snapshot_unavailable"}
 	}
-	if reason := b.phase6SelfBuffBlockReason(context.Now); reason != "" {
+	if reason := b.progressionAuraBlockReason(context.Now); reason != "" {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "aura_context_blocked",
 			BlockReason: reason}
 	}
 	if b.onboarder != nil && b.onboarder.BlocksProgression() {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",
-			BlockReason: "onboarding_owns_combat_admission"}
+			BlockReason: "onboarding_owns_progression"}
 	}
 	rule, exists := phase6AuraRule(snapshot.Character.Faction, snapshot.Character.Route)
 	if !exists || phase6BuffSkillLevel(snapshot, rule.SkillID) <= 0 {
@@ -184,6 +216,11 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 		b.releasePhase6AuraDamage()
 	}
 	period := phase6AuraPeriod(snapshot, rule.SkillID, b.sessionObserverGeneration(), b.phase6AuraRevision)
+	if rule.SkillID == 78 && b.config.AuraDamageQuota <= 0 {
+		b.releasePhase6AuraDamage()
+		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "aura_damage_prohibited",
+			BlockReason: "state_only_damage_aura_disabled", PeriodKey: period}
+	}
 	if !b.phase6AuraSwitchAllowed(context.Now) {
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "aura_switch_quota",
 			NextEligibleAt: b.phase6AuraSwitchAt.Add(phase6AuraSwitchInterval), PeriodKey: period}
@@ -193,8 +230,9 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 			"reason", "damage_quota_exhausted", "period", period, "outbound", false)
 		b.log.Event("AURA_SELECT_RESULT", "status", "skipped", "skill_id", rule.SkillID,
 			"reason", "damage_quota_exhausted", "period", period, "outbound", false)
-		return TaskStepResult{Status: TaskStatusDoneForPeriod, TriggerReason: "aura_damage_quota_skipped",
-			BlockReason: "aura_damage_quota_exhausted", PeriodKey: period, Result: "skipped_quota"}
+		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "aura_damage_quota_wait",
+			BlockReason:    "aura_damage_quota_exhausted",
+			NextEligibleAt: context.Now.Add(phase6AuraSwitchInterval), PeriodKey: period, Result: "not_sent_retry"}
 	}
 	if b.send == nil {
 		b.releasePhase6AuraDamage()
@@ -215,15 +253,23 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 			PeriodKey: period, Result: "not_sent_retry"}
 	}
 	b.phase6AuraSwitchCommitted(context.Now)
+	b.phase6AuraPendingSkillID = rule.SkillID
+	b.phase6AuraPendingPeriod = period
+	b.phase6AuraPendingNpcID = snapshot.Character.NpcID
+	b.phase6AuraPendingRevision = snapshot.Combat.ObservationRevision
+	b.phase6AuraPendingSentAt = context.Now
+	b.phase6AuraPendingDeadline = context.Now.Add(phase6AuraProofTimeout)
 	b.log.Event("AURA_SELECT_SENT", "skill_id", rule.SkillID, "skill_name", rule.SkillName,
 		"combat_generation", snapshot.Character.CombatGeneration,
 		"lifecycle_generation", snapshot.Character.LifecycleGeneration, "outbound", true)
-	b.log.Event("AURA_SELECT_RESULT", "status", "sent", "skill_id", rule.SkillID,
+	b.log.Event("AURA_SELECT_RESULT", "status", "pending", "skill_id", rule.SkillID,
 		"skill_name", rule.SkillName, "route", fmt.Sprintf("%d:%d",
 			snapshot.Character.Faction, snapshot.Character.Route), "level", snapshot.Character.Level,
 		"period", period, "outbound", true)
-	return TaskStepResult{Status: TaskStatusDoneForPeriod, TriggerReason: "aura_select_sent",
-		PeriodKey: period, Result: "outbound_unconfirmed"}
+	return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "aura_select_sent",
+		BlockReason: "state_effect_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
+		PendingOperation: "aura_state", RetainLeases: []LeaseKind{LeaseAction},
+		PeriodKey: period, Result: "outbound_pending"}
 }
 
 func phase6AuraRule(faction, route uint8) (gsfightplan.BuffRule, bool) {
@@ -239,6 +285,44 @@ func phase6AuraRule(faction, route uint8) (gsfightplan.BuffRule, bool) {
 func phase6AuraPeriod(snapshot ServerSnapshot, skillID int32, sessionGeneration, auraRevision uint64) string {
 	return fmt.Sprintf("aura:%d:%d:%d:%d:%d", sessionGeneration, snapshot.Character.CombatGeneration,
 		snapshot.Character.LifecycleGeneration, auraRevision, skillID)
+}
+
+func (b *Bot) clearPhase6AuraPending() {
+	b.phase6AuraPendingSkillID = 0
+	b.phase6AuraPendingPeriod = ""
+	b.phase6AuraPendingNpcID = 0
+	b.phase6AuraPendingRevision = 0
+	b.phase6AuraPendingSentAt = time.Time{}
+	b.phase6AuraPendingDeadline = time.Time{}
+}
+
+func phase6AuraProof(snapshot ServerSnapshot, rule gsfightplan.BuffRule, affectedID uint32,
+	baseline uint64, sentAt time.Time, requireFresh bool) (gscombat.TrackedState, bool) {
+
+	for _, state := range snapshot.Combat.States {
+		if snapshot.Combat.Generation == 0 || state.Generation != snapshot.Combat.Generation ||
+			state.Key.AffectedID != affectedID || state.Knowledge != gscombat.StatePresent ||
+			state.Effect.Level == 0 || !phase6AuraProofSkill(rule, state.Key.SkillID) {
+			continue
+		}
+		if requireFresh && (state.ObservationRevision <= baseline || state.ObservedAt.Before(sentAt)) {
+			continue
+		}
+		return state, true
+	}
+	return gscombat.TrackedState{}, false
+}
+
+func phase6AuraProofSkill(rule gsfightplan.BuffRule, skillID uint16) bool {
+	if rule.SkillID == int32(skillID) {
+		return true
+	}
+	for _, effectSkillID := range rule.EffectSkillIDs {
+		if effectSkillID == int32(skillID) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Bot) reconcilePhase6Buff(id TaskID, context TaskContext) TaskEvaluation {

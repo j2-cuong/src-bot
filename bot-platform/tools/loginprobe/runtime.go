@@ -196,15 +196,17 @@ func initRuntime() error {
 			"PACKET_BUDGET_WARN process=disabled gs=disabled gs_combat_cost=disabled risk=outbound_burst_unbounded")
 	}
 	runtimeFightPlan = nil
-	if runtimeBehavior.CombatShadow || runtimeBehavior.CombatCast {
+	requiresFightPlan := runtimeBehavior.CombatShadow || runtimeBehavior.CombatCast ||
+		runtimeBehavior.ProgressionAllocateEnabled || runtimeBehavior.ProgressionBookEnabled ||
+		runtimeBehavior.ProgressionFormationEnabled || runtimeBehavior.ProgressionAuraEnabled
+	if requiresFightPlan {
 		plan := gsfightplan.Canonical()
 		if err := gsfightplan.Validate(*plan); err != nil {
-			fmt.Fprintf(stderrTarget, "FIGHTPLAN_INVALID error=%q\n", clean(err))
-		} else {
-			runtimeFightPlan = plan
-			fmt.Printf("FIGHTPLAN_OK schema=%s source_sha256=%s profiles=%d catalog_rows=%d unsupported_rows=%d\n",
-				plan.SchemaVersion, plan.SourceSHA256, len(plan.Profiles), len(plan.Catalog), len(plan.UnsupportedCatalog))
+			return fmt.Errorf("fight plan invalid for enabled progression: %w", err)
 		}
+		runtimeFightPlan = plan
+		fmt.Printf("FIGHTPLAN_OK schema=%s source_sha256=%s profiles=%d catalog_rows=%d unsupported_rows=%d\n",
+			plan.SchemaVersion, plan.SourceSHA256, len(plan.Profiles), len(plan.Catalog), len(plan.UnsupportedCatalog))
 	}
 	initOrganizationDriverSpots()
 	initMaterialVendorSpots()
@@ -284,6 +286,8 @@ func enforceReleaseBehaviorSafety(config *botbehavior.Config) {
 	}
 	clampLane("CombatBudgetPerSecond", config.CombatGovernorEnabled,
 		&config.CombatBudgetPerSecond, defaults.CombatBudgetPerSecond)
+	clampLane("ProgressionBudgetPerSecond", config.ProgressionGovernorEnabled,
+		&config.ProgressionBudgetPerSecond, defaults.ProgressionBudgetPerSecond)
 	clampLane("MovementBudgetPerSecond", config.MovementGovernorEnabled,
 		&config.MovementBudgetPerSecond, defaults.MovementBudgetPerSecond)
 	clampLane("DialogBudgetPerSecond", config.DialogGovernorEnabled,
@@ -292,7 +296,7 @@ func enforceReleaseBehaviorSafety(config *botbehavior.Config) {
 		&config.ItemBudgetPerSecond, defaults.ItemBudgetPerSecond)
 	clampLane("SnapshotBudgetPerSecond", config.SnapshotGovernorEnabled,
 		&config.SnapshotBudgetPerSecond, defaults.SnapshotBudgetPerSecond)
-	if config.CombatGovernorEnabled || config.MovementGovernorEnabled ||
+	if config.CombatGovernorEnabled || config.ProgressionGovernorEnabled || config.MovementGovernorEnabled ||
 		config.DialogGovernorEnabled || config.ItemGovernorEnabled ||
 		config.SnapshotGovernorEnabled {
 		clampFloat("GovernorBurst", &config.GovernorBurst, defaults.GovernorBurst)
@@ -552,8 +556,11 @@ func logBehaviorProfile(config botbehavior.Config) error {
 		return fmt.Errorf("encode behavior profile: %w", err)
 	}
 	digest := sha256.Sum256(encoded)
-	fmt.Printf("BEHAVIOR_PROFILE_OK source=code profile=%s sha256=%x combat=false pk=false tong_kim=false activities=false chat=false\n",
-		botbehavior.BehaviorProfileCharacterStateOnly, digest)
+	fmt.Printf("BEHAVIOR_PROFILE_OK source=code profile=%s sha256=%x combat=false pk=false tong_kim=false activities=false chat=false progression_allocate=%t progression_book=%t progression_formation=%t progression_aura=%t progression_governor=%t\n",
+		botbehavior.BehaviorProfileCharacterStateOnly, digest,
+		config.ProgressionAllocateEnabled, config.ProgressionBookEnabled,
+		config.ProgressionFormationEnabled, config.ProgressionAuraEnabled,
+		config.ProgressionGovernorEnabled)
 	return nil
 }
 
@@ -572,6 +579,7 @@ func applyShardFleetBehaviorBudget(config *botbehavior.Config) {
 		config.MaxConcurrentEngaged = shardFleetInt(config.MaxConcurrentEngaged)
 	}
 	config.CombatBudgetPerSecond = shardFleetFloat(config.CombatBudgetPerSecond)
+	config.ProgressionBudgetPerSecond = shardFleetFloat(config.ProgressionBudgetPerSecond)
 	config.MovementBudgetPerSecond = shardFleetFloat(config.MovementBudgetPerSecond)
 	config.DialogBudgetPerSecond = shardFleetFloat(config.DialogBudgetPerSecond)
 	config.ItemBudgetPerSecond = shardFleetFloat(config.ItemBudgetPerSecond)
