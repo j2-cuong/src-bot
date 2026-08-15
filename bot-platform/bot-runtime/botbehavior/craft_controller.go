@@ -36,6 +36,7 @@ const (
 	craftRetryBackoff      = 30 * time.Second
 	craftRecycleMaxItems   = 256
 	craftEquipmentBatchMax = 10
+	craftBlockStrikeLimit  = 10
 )
 
 var soulStoneTemplate = gsitem.Template{Genre: 18, Detail: 1, Particular: 205, Level: 1}
@@ -342,6 +343,7 @@ type CraftController struct {
 
 	blockedReason string
 	blockedAt     time.Time
+	blockStrikes  int
 	nextActionAt  time.Time
 	actionRetry   time.Duration
 
@@ -2649,6 +2651,7 @@ func (c *CraftController) finish() {
 	c.release()
 	c.blockedReason = ""
 	c.blockedAt = time.Time{}
+	c.blockStrikes = 0
 }
 
 func (c *CraftController) abort(now time.Time, reason string) {
@@ -2676,8 +2679,14 @@ func (c *CraftController) block(now time.Time, reason string) {
 	if reason != c.blockedReason || now.Sub(c.blockedAt) >= craftRetryBackoff {
 		c.blockedReason = reason
 		c.blockedAt = now
+		c.blockStrikes++
 		c.event("CRAFT_BLOCKED", "reason", reason,
-			"retry_seconds", int(craftRetryBackoff.Seconds()))
+			"retry_seconds", int(craftRetryBackoff.Seconds()),
+			"strikes", c.blockStrikes)
+		if c.blockStrikes >= craftBlockStrikeLimit {
+			c.abort(now, "craft_goal_blocked:"+reason)
+			return
+		}
 	}
 	c.setWait(now, craftWaitBackoff, reason)
 	c.release()

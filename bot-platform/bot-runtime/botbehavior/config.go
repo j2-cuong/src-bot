@@ -522,7 +522,7 @@ func baseConfig() Config {
 		// vẫn là một cụm, không phải một đám rải khắp map.
 		SpreadSpacing:      150,
 		SpreadReadyTimeout: 20 * time.Second,
-		HangoutSpacing:     60,
+		HangoutSpacing:     120,
 
 		MountWait: time.Second,
 

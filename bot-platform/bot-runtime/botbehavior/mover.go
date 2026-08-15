@@ -433,7 +433,10 @@ func (m *Mover) hangoutTarget(mapID int32) (mapdata.Point, bool) {
 	}
 	spot := spots[m.random.Intn(len(spots))]
 	center := mapdata.Point{X: spot.X, Y: spot.Y}
-	offsetX, offsetY := hexOffset(m.config.SpreadSlot, m.config.HangoutSpacing)
+	// Never reserve the NPC center for a hangout slot; the first bot starts on
+	// the outer ring just like every other visitor.
+	sequenceSlot := m.config.SpreadSlot + 1
+	offsetX, offsetY := hexOffset(sequenceSlot, m.config.HangoutSpacing)
 	if m.config.SpreadSlot <= 0 {
 		offsetX, offsetY = randomRingOffset(m.random, m.config.HangoutSpacing)
 	}

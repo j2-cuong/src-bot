@@ -128,6 +128,7 @@ type Bot struct {
 	lastSkillUnknownLog        time.Time
 	lastScriptParseLog         time.Time
 	lastReputeParseLog         time.Time
+	lastRequestNpcFailLog      time.Time
 	lastShadowLifeState        CharacterLifeState
 	phase6DeadSince            time.Time
 	lifecycleBlocked           bool
@@ -753,10 +754,19 @@ func (b *Bot) handleNpcDiscovery(packet gsprotocol.Packet, now time.Time) {
 		return
 	case protocolNpcRequestFail:
 		id := gsprotocol.U32(packet.Payload, 1)
-		if request, pending := b.npcRequests[id]; pending {
+		request, pending := b.npcRequests[id]
+		if pending {
 			request.attempts = maxNpcRequestAttempts
 			request.requestedAt = now
 			b.npcRequests[id] = request
+		}
+		if id != 0 && (b.lastRequestNpcFailLog.IsZero() ||
+			now.Sub(b.lastRequestNpcFailLog) >= 10*time.Second) {
+			b.lastRequestNpcFailLog = now
+			b.log.Event("REQUEST_NPC_FAIL_RECEIVED",
+				"npc_id", id,
+				"map_id", b.world.MapTemplateID(),
+				"tracked", pending)
 		}
 		return
 	case gsworld.ProtocolSyncNpcMin, gsworld.ProtocolSyncNpcMin2:

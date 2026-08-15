@@ -481,6 +481,10 @@ func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time
 		clear(kin.friendDone)
 		c.log("ORG_PARTY_SELECTED", "kind", "kin", "kin", kin.spec.Name,
 			"key", kin.spec.LeaderName, "members", strings.Join(party[1:], ","), "size", len(party))
+		if len(party) == 1 {
+			c.setKinState(kin, kinTravel, now, "solo_party_ready")
+			return Plan{Hold: true, State: kin.state.String(), Reason: "solo_party_ready"}
+		}
 		c.setKinState(kin, kinBuildParty, now, "party_selected")
 		return Plan{Packets: [][]byte{gsteam.BuildCreate()}, Hold: true, State: kin.state.String(),
 			Reason: "create_ritual_team"}
@@ -600,6 +604,10 @@ func (c *Coordinator) stepKinReturn(kin *kinRuntime, leader *roleState, now time
 	}
 	switch kin.state {
 	case kinReturnBuildParty:
+		if len(kin.party) == 1 && snapshot.TeamID == 0 {
+			c.setKinState(kin, kinReturnTravel, now, "solo_transport_ready")
+			return Plan{Hold: true, State: kin.state.String(), Reason: "solo_transport_ready"}
+		}
 		if now.Sub(kin.since) > c.config.PartyAssembleTimeout {
 			present := []string{kin.spec.LeaderName}
 			for _, name := range kin.party[1:] {
@@ -805,6 +813,10 @@ func (c *Coordinator) confirmKinFromFreshRoster(kin *kinRuntime, leader *roleSta
 func (c *Coordinator) stepBuildParty(party []string, snapshot Snapshot, now, since time.Time,
 	timeout time.Duration, teardown func(string) RitualMutation, ready func(), stateName string) Plan {
 
+	if len(party) == 1 && snapshot.TeamID == 0 {
+		ready()
+		return Plan{Hold: true, State: stateName, Reason: "solo_party_ready"}
+	}
 	if now.Sub(since) > timeout {
 		return Plan{Packets: [][]byte{gsteam.BuildDismiss()},
 			RitualMutation: teardown("assemble_timeout")}
@@ -839,10 +851,10 @@ func (c *Coordinator) stepBuildParty(party []string, snapshot Snapshot, now, sin
 	return Plan{Hold: true, State: stateName, Reason: "wait_team_sync"}
 }
 
-// foundingPartyMatches requires a real server team even for a solo Kin. This
-// keeps every configured PT leader visible/usable as a captain before creation
-// and gives the server an exact founding roster instead of a special no-team path.
 func foundingPartyMatches(snapshot Snapshot, expected []string) bool {
+	if len(expected) == 1 && snapshot.TeamID == 0 {
+		return snapshot.PlayerID != 0
+	}
 	return snapshot.TeamID != 0 && snapshot.PlayerID != 0 &&
 		snapshot.TeamLeaderID == snapshot.PlayerID &&
 		teamMatches(snapshot.TeamMembers, expected)
@@ -857,10 +869,8 @@ func foundingTeamAdoptable(snapshot Snapshot, expected []string) bool {
 		!rosterHasOutsider(snapshot.TeamMembers, expected)
 }
 
-// selectKinParty freezes the leader plus every eligible online/free member of
-// the leader's configured persistent team, up to the server party cap. The
-// configured KinPartySize is only the minimum: with the default value 1 an
-// offline or manually-grouped member never blocks solo founding.
+// selectKinParty freezes exactly the configured founding size. The default
+// size is one, so unrelated online members cannot destabilize a solo ritual.
 func (c *Coordinator) selectKinParty(kin *kinRuntime, leader *roleState) ([]string, bool) {
 	if !leader.eligibleForKinCreate(c.config) {
 		return nil, false
@@ -872,8 +882,18 @@ func (c *Coordinator) selectKinParty(kin *kinRuntime, leader *roleState) ([]stri
 		candidateNames = team.spec.MemberNames
 	}
 
-	party := make([]string, 0, gsteam.MaxMember)
+	targetSize := c.config.KinPartySize
+	if targetSize < 1 {
+		targetSize = 1
+	}
+	if targetSize > gsteam.MaxMember {
+		targetSize = gsteam.MaxMember
+	}
+	party := make([]string, 0, targetSize)
 	party = append(party, kin.spec.LeaderName)
+	if len(party) == targetSize {
+		return party, true
+	}
 	for _, name := range candidateNames {
 		if strings.EqualFold(name, kin.spec.LeaderName) {
 			continue
@@ -892,11 +912,11 @@ func (c *Coordinator) selectKinParty(kin *kinRuntime, leader *roleState) ([]stri
 			continue // đang dùng PT thủ công; không cưỡng bức rời để lập tộc
 		}
 		party = append(party, state.info.RoleName)
-		if len(party) == gsteam.MaxMember {
+		if len(party) == targetSize {
 			break
 		}
 	}
-	if len(party) < c.config.KinPartySize {
+	if len(party) != targetSize {
 		return nil, false
 	}
 	return party, true

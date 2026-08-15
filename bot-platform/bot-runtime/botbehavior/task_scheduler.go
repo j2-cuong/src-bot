@@ -418,6 +418,10 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 			state.Result = "failed_safe"
 		case taskPanicFailureLatched(oldState) && oldState.Generation == state.Generation:
 			state = oldState
+		case oldState.Status == TaskStatusCooldown && oldState.Generation == state.Generation &&
+			!oldState.NextEligibleAt.IsZero() && now.Before(oldState.NextEligibleAt):
+			// A Step-owned cooldown is an intentional reconciliation cadence. Keep
+			// its fixed deadline instead of letting a READY evaluation erase it.
 		case oldState.SnapshotWakePending:
 			// A relevant revision/deadline already armed exactly one controller
 			// step. Keep it armed across policy/dependency passes until selected.

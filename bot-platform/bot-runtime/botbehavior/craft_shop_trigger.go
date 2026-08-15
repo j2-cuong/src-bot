@@ -24,6 +24,7 @@ const (
 	moneyBankTemplateID      uint16 = 3567
 
 	craftStationDiscoveryLimit = 90 * time.Second
+	craftStationTargetLimit    = 10 * time.Second
 	craftStationLeaseTTL       = 2 * time.Minute
 	craftStationMoveRetry      = 750 * time.Millisecond
 	craftStationIdentityGrace  = 3 * time.Second
@@ -225,16 +226,21 @@ type NPCShopTrigger struct {
 	nextPacket   shopTriggerPacket
 	terminalErr  error
 
-	station          craftStationSelection
-	stationRequest   int
-	reservation      craftStationCellKey
-	hasReservation   bool
-	discoveryTarget  craftStationDiscoveryTarget
-	discoverySince   time.Time
-	nextMovementAt   time.Time
-	capacityWait     bool
-	identityNextAt   time.Time
-	identityAttempts int
+	station                   craftStationSelection
+	stationRequest            int
+	stationAttempts           int
+	reservation               craftStationCellKey
+	hasReservation            bool
+	discoveryTarget           craftStationDiscoveryTarget
+	discoveryStandPoint       mapdata.Point
+	discoverySince            time.Time
+	discoveryOverallSince     time.Time
+	nextMovementAt            time.Time
+	capacityWait              bool
+	identityNextAt            time.Time
+	identityAttempts          int
+	identityExhaustedLoggedAt time.Time
+	identityMismatchLoggedAt  time.Time
 }
 
 func NewNPCShopTrigger(log *botlog.Logger, world *gsworld.World, mover *Mover,
@@ -282,19 +288,24 @@ func (t *NPCShopTrigger) EnsureForAction(shopID int, now time.Time) (bool, error
 	if t.stationRequest != shopID {
 		t.resetShop(now, "station_action_changed")
 		t.stationRequest = shopID
+		t.stationAttempts = 0
 		t.discoveryTarget = craftStationDiscoveryTarget{}
 		t.discoverySince = time.Time{}
+		t.discoveryOverallSince = time.Time{}
 		t.capacityWait = false
 		t.resetIdentityRequest()
 	}
 	if !t.keepCurrentStation(shopID, now) {
-		t.releaseStation()
+		if t.station.valid() {
+			t.releaseStation()
+		}
 		target, seek := t.selectStation(self, shopID, now)
 		if !t.station.valid() {
 			return t.seekStationSnapshot(self, shopID, target, seek, now)
 		}
 	}
 	t.discoverySince = time.Time{}
+	t.discoveryOverallSince = time.Time{}
 	t.vendorID = t.station.NPCID
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
 	if mapdata.PointToCell(from) != mapdata.PointToCell(t.station.StandPoint) {
@@ -347,7 +358,7 @@ func (t *NPCShopTrigger) NextPacket(shopID int, now time.Time) ([]byte, bool, er
 	}
 
 	vendor, found := t.world.Entity(t.station.NPCID)
-	if !found || vendor.TemplateID != t.station.TemplateID {
+	if !found || vendor.TemplateID != 0 && vendor.TemplateID != t.station.TemplateID {
 		t.releaseStation()
 		return nil, false, nil
 	}
@@ -422,8 +433,11 @@ func (t *NPCShopTrigger) Reset() {
 	t.resetShop(time.Now(), "reset")
 	t.releaseStation()
 	t.stationRequest = 0
+	t.stationAttempts = 0
 	t.discoveryTarget = craftStationDiscoveryTarget{}
+	t.discoveryStandPoint = mapdata.Point{}
 	t.discoverySince = time.Time{}
+	t.discoveryOverallSince = time.Time{}
 	t.nextMovementAt = time.Time{}
 	t.capacityWait = false
 	t.resetIdentityRequest()
@@ -444,7 +458,7 @@ func (t *NPCShopTrigger) keepCurrentStation(shopID int, now time.Time) bool {
 		return false
 	}
 	npc, found := t.world.Entity(t.station.NPCID)
-	if !found || npc.TemplateID != t.station.TemplateID ||
+	if !found || npc.TemplateID != 0 && npc.TemplateID != t.station.TemplateID ||
 		mapdata.PointToCell(mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}) !=
 			mapdata.PointToCell(t.station.NPCPoint) {
 		return false
@@ -463,27 +477,48 @@ func stationSupports(templateID uint16, shopID int) bool {
 
 func (t *NPCShopTrigger) selectStation(self gsworld.Entity, shopID int,
 	now time.Time) (craftStationDiscoveryTarget, bool) {
+	wasCapacityWait := t.capacityWait
 	t.capacityWait = false
-	targets := staticCraftDiscoveryTargets(t.world.MapTemplateID(), shopID, t.stableHash())
+	if wasCapacityWait {
+		t.stationAttempts++
+	}
+	targets := staticCraftDiscoveryTargets(t.world.MapTemplateID(), shopID, t.stationHash())
 	if len(targets) > 0 {
 		entities := t.world.Entities()
 		for _, target := range targets {
-			matches := make([]gsworld.Entity, 0, 1)
+			resolved := make([]gsworld.Entity, 0, 1)
+			unresolved := make([]gsworld.Entity, 0, 1)
 			targetCell := mapdata.PointToCell(target.point)
 			for _, entity := range entities {
-				if entity.ID == self.ID || entity.TemplateID != target.templateID {
+				if entity.ID == 0 || entity.ID == self.ID || entity.Kind == 1 || entity.PlayerID != 0 {
 					continue
 				}
 				entityPoint := mapdata.Point{X: entity.Position.X, Y: entity.Position.Y}
-				if mapdata.PointToCell(entityPoint) == targetCell {
-					matches = append(matches, entity)
+				if mapdata.PointToCell(entityPoint) != targetCell {
+					continue
 				}
+				switch entity.TemplateID {
+				case target.templateID:
+					resolved = append(resolved, entity)
+				case 0:
+					// Mini-NPC sync can expose a live entity before its full template.
+					// The authoritative catalog cell supplies the missing identity.
+					unresolved = append(unresolved, entity)
+				}
+			}
+			matches := resolved
+			if len(matches) == 0 && len(unresolved) == 1 &&
+				t.discoveryTarget.point == target.point &&
+				t.discoveryStandPoint != (mapdata.Point{}) &&
+				mapdata.PointToCell(mapdata.Point{X: self.Position.X, Y: self.Position.Y}) ==
+					mapdata.PointToCell(t.discoveryStandPoint) {
+				matches = unresolved
 			}
 			if len(matches) == 0 {
 				return target, true
 			}
 			for _, entity := range matches {
-				if t.reserveStation(entity, target.name, shopID, entities, now) {
+				if t.reserveStation(entity, target.templateID, target.name, shopID, entities, now) {
 					return craftStationDiscoveryTarget{}, false
 				}
 			}
@@ -502,7 +537,7 @@ func (t *NPCShopTrigger) selectStation(self gsworld.Entity, shopID int,
 	if len(definitions) == 0 {
 		return craftStationDiscoveryTarget{}, false
 	}
-	hash := t.stableHash()
+	hash := t.stationHash()
 	start := int(hash % uint64(len(definitions)))
 	entities := t.world.Entities()
 	selfPoint := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
@@ -528,7 +563,7 @@ func (t *NPCShopTrigger) selectStation(self gsworld.Entity, shopID int,
 			return leftPoint.Y < rightPoint.Y
 		})
 		for _, entity := range matches {
-			if t.reserveStation(entity, definition.name, shopID, entities, now) {
+			if t.reserveStation(entity, definition.templateID, definition.name, shopID, entities, now) {
 				return craftStationDiscoveryTarget{}, false
 			}
 		}
@@ -567,14 +602,18 @@ func staticCraftDiscoveryTargets(mapID int32, shopID int, hash uint64) []craftSt
 	return targets
 }
 
-func (t *NPCShopTrigger) reserveStation(entity gsworld.Entity, name string, shopID int,
+func (t *NPCShopTrigger) reserveStation(entity gsworld.Entity, templateID uint16, name string, shopID int,
 	entities []gsworld.Entity, now time.Time) bool {
-	standPoint, key, reserved := t.reserveStandPoint(entity, entities, t.stableHash(), now)
+	standPoint, key, reserved := t.reserveStandPoint(entity, templateID, entities, t.stationHash(), now)
 	if !reserved {
 		return false
 	}
+	if t.hasReservation && t.reservation != key {
+		releaseCraftStationCell(t.reservation, t.token)
+	}
+	t.stationAttempts = 0
 	t.station = craftStationSelection{
-		TemplateID: entity.TemplateID,
+		TemplateID: templateID,
 		Name:       name,
 		NPCID:      entity.ID,
 		MapID:      t.world.MapTemplateID(),
@@ -584,9 +623,12 @@ func (t *NPCShopTrigger) reserveStation(entity gsworld.Entity, name string, shop
 	}
 	t.reservation = key
 	t.hasReservation = true
+	t.discoveryStandPoint = mapdata.Point{}
+	t.discoveryOverallSince = time.Time{}
 	if t.log != nil {
 		t.log.Event("CRAFT_STATION_SELECTED",
-			"template", entity.TemplateID,
+			"template", templateID,
+			"resolved_template", entity.TemplateID,
 			"station", name,
 			"npc_id", entity.ID,
 			"shop", shopID,
@@ -601,29 +643,44 @@ func (t *NPCShopTrigger) reserveStation(entity gsworld.Entity, name string, shop
 }
 
 var craftStationOffsets = [...]mapdata.Cell{
-	{X: -1, Y: -1}, {X: 0, Y: -1}, {X: 1, Y: -1}, {X: 1, Y: 0},
-	{X: 1, Y: 1}, {X: 0, Y: 1}, {X: -1, Y: 1}, {X: -1, Y: 0},
+	{X: 0, Y: -4}, {X: 2, Y: -4}, {X: 4, Y: -4}, {X: 4, Y: -2},
+	{X: 4, Y: 0}, {X: 4, Y: 2}, {X: 4, Y: 4}, {X: 2, Y: 4},
+	{X: 0, Y: 4}, {X: -2, Y: 4}, {X: -4, Y: 4}, {X: -4, Y: 2},
+	{X: -4, Y: 0}, {X: -4, Y: -2}, {X: -4, Y: -4}, {X: -2, Y: -4},
+	{X: 0, Y: -6}, {X: 2, Y: -6}, {X: 6, Y: -2}, {X: 6, Y: 0},
+	{X: 6, Y: 2}, {X: 2, Y: 6}, {X: 0, Y: 6}, {X: -2, Y: 6},
+	{X: -6, Y: 2}, {X: -6, Y: 0}, {X: -6, Y: -2}, {X: -2, Y: -6},
 }
 
-func (t *NPCShopTrigger) reserveStandPoint(npc gsworld.Entity, entities []gsworld.Entity,
+func (t *NPCShopTrigger) reserveStandPoint(npc gsworld.Entity, templateID uint16, entities []gsworld.Entity,
 	hash uint64, now time.Time) (mapdata.Point, craftStationCellKey, bool) {
-	npcCell := mapdata.PointToCell(mapdata.Point{X: npc.Position.X, Y: npc.Position.Y})
-	start := int((hash + uint64(npc.TemplateID) + uint64(uint32(npcCell.X))*33 +
+	return reserveServiceStandPoint(t.world, t.mover, t.token,
+		mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}, templateID, entities, hash, now)
+}
+
+func reserveServiceStandPoint(world *gsworld.World, mover *Mover, token uint64,
+	npcPoint mapdata.Point, templateID uint16, entities []gsworld.Entity,
+	hash uint64, now time.Time) (mapdata.Point, craftStationCellKey, bool) {
+	if world == nil || mover == nil || token == 0 {
+		return mapdata.Point{}, craftStationCellKey{}, false
+	}
+	npcCell := mapdata.PointToCell(npcPoint)
+	start := int((hash + uint64(templateID) + uint64(uint32(npcCell.X))*33 +
 		uint64(uint32(npcCell.Y))*97) % uint64(len(craftStationOffsets)))
 	for offsetIndex := range craftStationOffsets {
 		offset := craftStationOffsets[(start+offsetIndex)%len(craftStationOffsets)]
 		cell := mapdata.Cell{X: npcCell.X + offset.X, Y: npcCell.Y + offset.Y}
 		point := mapdata.CellCenter(cell)
-		if !t.walkableStationPoint(t.world.MapTemplateID(), cell, &point) ||
-			staticCraftStationCellOccupied(t.world.MapTemplateID(), cell) ||
-			stationCellOccupied(cell, entities, t.world.SelfID()) {
+		if !walkableServiceStationPoint(mover, world.MapTemplateID(), cell, &point) ||
+			staticCraftStationCellOccupied(world.MapTemplateID(), cell) ||
+			stationCellOccupied(cell, entities, world.SelfID()) {
 			continue
 		}
 		key := craftStationCellKey{
-			mapID: t.world.MapTemplateID(), mapIndex: t.world.MapIndex(),
+			mapID: world.MapTemplateID(), mapIndex: world.MapIndex(),
 			cellX: cell.X, cellY: cell.Y,
 		}
-		if reserveCraftStationCell(key, t.token, now) {
+		if reserveCraftStationCell(key, token, now) {
 			return point, key, true
 		}
 	}
@@ -641,12 +698,12 @@ func staticCraftStationCellOccupied(mapID int32, cell mapdata.Cell) bool {
 	return false
 }
 
-func (t *NPCShopTrigger) walkableStationPoint(mapID int32, cell mapdata.Cell,
+func walkableServiceStationPoint(mover *Mover, mapID int32, cell mapdata.Cell,
 	point *mapdata.Point) bool {
-	if t.mover.router == nil || !t.mover.router.Known(mapID) {
+	if mover == nil || mover.router == nil || !mover.router.Known(mapID) {
 		return true
 	}
-	walkable, ok := t.mover.router.NearestWalkable(mapID, *point)
+	walkable, ok := mover.router.NearestWalkable(mapID, *point)
 	if !ok || mapdata.PointToCell(walkable) != cell {
 		return false
 	}
@@ -670,7 +727,13 @@ func (t *NPCShopTrigger) seekStationSnapshot(self gsworld.Entity, shopID int,
 	target craftStationDiscoveryTarget, hasTarget bool, now time.Time) (bool, error) {
 	if hasTarget && (t.discoveryTarget.templateID != target.templateID ||
 		t.discoveryTarget.point != target.point) {
+		if t.hasReservation && !t.station.valid() {
+			releaseCraftStationCell(t.reservation, t.token)
+			t.reservation = craftStationCellKey{}
+			t.hasReservation = false
+		}
 		t.discoveryTarget = target
+		t.discoveryStandPoint = mapdata.Point{}
 		t.discoverySince = now
 		t.resetIdentityRequest()
 		t.identityNextAt = now.Add(craftStationIdentityGrace +
@@ -688,8 +751,21 @@ func (t *NPCShopTrigger) seekStationSnapshot(self gsworld.Entity, shopID int,
 	} else if t.discoverySince.IsZero() {
 		t.discoverySince = now
 	}
-	if now.Sub(t.discoverySince) >= craftStationDiscoveryLimit {
-		t.discoverySince = now
+	if t.discoveryOverallSince.IsZero() {
+		t.discoveryOverallSince = now
+	}
+	if now.Sub(t.discoveryOverallSince) >= craftStationDiscoveryLimit {
+		if t.log != nil {
+			t.log.Event("CRAFT_STATION_DISCOVERY_LIMIT",
+				"template", target.templateID,
+				"station", target.name,
+				"shop", shopID,
+				"map_id", t.world.MapTemplateID(),
+				"capacity_wait", t.capacityWait,
+				"identity_attempts", t.identityAttempts,
+				"limit_seconds", int(craftStationDiscoveryLimit.Seconds()),
+				"target_seconds", int(craftStationTargetLimit.Seconds()))
+		}
 		if t.capacityWait {
 			return false, fmt.Errorf("all craft station cells for shop %d are occupied on map %d",
 				shopID, t.world.MapTemplateID())
@@ -697,8 +773,52 @@ func (t *NPCShopTrigger) seekStationSnapshot(self gsworld.Entity, shopID int,
 		return false, fmt.Errorf("live craft station for shop %d is unavailable on map %d",
 			shopID, t.world.MapTemplateID())
 	}
+	if hasTarget && now.Sub(t.discoverySince) >= craftStationTargetLimit {
+		if t.log != nil {
+			t.log.Event("CRAFT_STATION_TARGET_ROTATE",
+				"template", target.templateID, "station", target.name,
+				"shop", shopID, "map_id", t.world.MapTemplateID(),
+				"elapsed_seconds", int(now.Sub(t.discoverySince).Seconds()))
+		}
+		if t.hasReservation && !t.station.valid() {
+			releaseCraftStationCell(t.reservation, t.token)
+			t.reservation = craftStationCellKey{}
+			t.hasReservation = false
+		}
+		t.stationAttempts++
+		t.discoveryTarget = craftStationDiscoveryTarget{}
+		t.discoveryStandPoint = mapdata.Point{}
+		t.discoverySince = time.Time{}
+		t.resetIdentityRequest()
+		return false, nil
+	}
 	spot := target.point
 	found := hasTarget
+	if hasTarget {
+		if t.discoveryStandPoint == (mapdata.Point{}) {
+			pseudoNPC := gsworld.Entity{Position: gsworld.Position{X: target.point.X, Y: target.point.Y}}
+			standPoint, key, reserved := t.reserveStandPoint(
+				pseudoNPC, target.templateID, t.world.Entities(), t.stationHash(), now)
+			if !reserved {
+				t.capacityWait = true
+				return false, nil
+			}
+			t.discoveryStandPoint = standPoint
+			t.reservation = key
+			t.hasReservation = true
+			if t.log != nil {
+				t.log.Event("CRAFT_STATION_DISCOVERY_SLOT",
+					"template", target.templateID,
+					"station", target.name,
+					"shop", shopID,
+					"npc_x", target.point.X,
+					"npc_y", target.point.Y,
+					"stand_x", standPoint.X,
+					"stand_y", standPoint.Y)
+			}
+		}
+		spot = t.discoveryStandPoint
+	}
 	if !found {
 		spot, found = nearestShopSpot(t.spots[t.world.MapTemplateID()], self.Position)
 	}
@@ -706,7 +826,14 @@ func (t *NPCShopTrigger) seekStationSnapshot(self gsworld.Entity, shopID int,
 		return false, nil
 	}
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if mapdata.Distance(from, spot) > gsdialog.InteractRadius {
+	if hasTarget && mapdata.PointToCell(from) != mapdata.PointToCell(spot) {
+		if t.mover.Busy() {
+			t.mover.Tick(now)
+		} else if !now.Before(t.nextMovementAt) {
+			t.mover.GoToExactCell(now, spot, true)
+			t.nextMovementAt = now.Add(craftStationMoveRetry)
+		}
+	} else if !hasTarget && mapdata.Distance(from, spot) > gsdialog.InteractRadius {
 		if t.mover.Busy() {
 			t.mover.Tick(now)
 		} else if !now.Before(t.nextMovementAt) {
@@ -716,25 +843,63 @@ func (t *NPCShopTrigger) seekStationSnapshot(self gsworld.Entity, shopID int,
 	} else if t.mover.Busy() {
 		t.mover.Stop(now, "craft_station_discovery_range")
 	}
-	if hasTarget && mapdata.Distance(from, spot) <= gsdialog.InteractRadius {
+	if hasTarget && mapdata.PointToCell(from) == mapdata.PointToCell(spot) {
 		t.requestStationIdentity(target, now)
 	}
 	return false, nil
 }
 
 func (t *NPCShopTrigger) requestStationIdentity(target craftStationDiscoveryTarget, now time.Time) {
-	if t == nil || t.mover == nil || t.mover.send == nil ||
-		t.identityAttempts >= craftStationIdentityMax ||
-		now.Before(t.identityNextAt) {
+	if t == nil || t.mover == nil || t.mover.send == nil {
+		return
+	}
+	if t.identityAttempts >= craftStationIdentityMax {
+		if t.identityExhaustedLoggedAt.IsZero() ||
+			now.Sub(t.identityExhaustedLoggedAt) >= craftStationIdentityRetry {
+			t.identityExhaustedLoggedAt = now
+			if t.log != nil {
+				t.log.Event("CRAFT_STATION_IDENTITY_EXHAUSTED",
+					"template", target.templateID,
+					"station", target.name,
+					"attempts", t.identityAttempts,
+					"max_attempts", craftStationIdentityMax,
+					"hint", "npc_identity_unresolved_server_side")
+			}
+		}
+		return
+	}
+	if now.Before(t.identityNextAt) {
 		return
 	}
 	targetCell := mapdata.PointToCell(target.point)
 	for _, entity := range t.world.Entities() {
-		if entity.ID == 0 || entity.ID == t.world.SelfID() || entity.TemplateID != 0 || entity.Kind == 1 {
+		if entity.ID == 0 || entity.ID == t.world.SelfID() || entity.Kind == 1 || entity.PlayerID != 0 {
 			continue
 		}
 		point := mapdata.Point{X: entity.Position.X, Y: entity.Position.Y}
 		if mapdata.PointToCell(point) != targetCell {
+			continue
+		}
+		if entity.TemplateID != 0 && entity.TemplateID != target.templateID {
+			if t.identityMismatchLoggedAt.IsZero() ||
+				now.Sub(t.identityMismatchLoggedAt) >= craftStationIdentityRetry {
+				t.identityMismatchLoggedAt = now
+				if t.log != nil {
+					t.log.Event("CRAFT_STATION_NPC_TEMPLATE_MISMATCH",
+						"npc_id", entity.ID,
+						"resolved_template", entity.TemplateID,
+						"expected_template", target.templateID,
+						"station", target.name,
+						"shop", t.shopID,
+						"map_id", t.world.MapTemplateID(),
+						"cell_x", targetCell.X,
+						"cell_y", targetCell.Y,
+						"hint", "npc_resolved_but_does_not_match_catalog")
+				}
+			}
+			continue
+		}
+		if entity.TemplateID != 0 {
 			continue
 		}
 		if !allowCraftStationIdentityPacket(now) {
@@ -791,6 +956,20 @@ func (t *NPCShopTrigger) stableHash() uint64 {
 	return hash
 }
 
+// stationHash làm rung điểm khởi đầu của vòng quay lựa chọn trạm theo mỗi lần
+// thử lại. Cùng một bot luôn chọn cùng một thứ tự khi trạm còn trống, nhưng
+// khi toàn bộ trạm đều đầy (capacity wait) thì mỗi lần thử lại lại bắt đầu từ
+// một vị trí khác — tránh cả đàn bot 300 con dồn vào cùng một dãy thứ tự cố
+// định như phase 4 (station_goal_collisions tới 7-8 bot/trạm, CRAFT_BLOCKED
+// shop 16 = 428 lần).
+func (t *NPCShopTrigger) stationHash() uint64 {
+	hash := t.stableHash()
+	if t.stationAttempts <= 0 {
+		return hash
+	}
+	return hash ^ uint64(t.stationAttempts)*1099511628211
+}
+
 func (t *NPCShopTrigger) releaseStation() {
 	if t == nil {
 		return
@@ -801,6 +980,7 @@ func (t *NPCShopTrigger) releaseStation() {
 	t.station = craftStationSelection{}
 	t.reservation = craftStationCellKey{}
 	t.hasReservation = false
+	t.discoveryStandPoint = mapdata.Point{}
 	t.vendorID = 0
 }
 

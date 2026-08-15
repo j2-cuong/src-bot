@@ -267,6 +267,8 @@ type SkillPlanner struct {
 	bookTrainDeadline  time.Time
 	bookTrained        bool
 	bookDeferredUntil  time.Time
+	bookUseResultSeen  bool
+	bookUseAccepted    bool
 
 	// Trận pháp.
 	formationStage         skillFormationStage
@@ -388,10 +390,9 @@ func (p *SkillPlanner) Tick(now time.Time, sessionGeneration uint64) bool {
 // FAILED_SAFE TRƯỚC tẩy tủy không giữ bot (an toàn để chơi tiếp, thử lại sau
 // backoff); FAILED_SAFE SAU tẩy tủy thì giữ đứng yên — thà đứng yên còn hơn
 // đánh với bảng kỹ năng nửa chừng.
-// Handle consumes the complete native switch transaction for manual/formation
-// equipment. Result 126 is authoritative for the swap, but operation ownership
-// is retained until terminal 141 so a late end marker cannot terminate a newer
-// request.
+// Handle consumes book AutoEquip receipts and native formation switches. Book
+// use terminates on protocol 140 plus inventory state; formation retains the
+// native 126/141 transaction fence.
 func (p *SkillPlanner) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	if p == nil || p.inventory == nil {
 		return false
@@ -399,6 +400,9 @@ func (p *SkillPlanner) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	slot, waiting := p.pendingEquip()
 	if !waiting || p.itemSwitchPick.ID == 0 || p.itemSwitchSlot != slot {
 		return false
+	}
+	if p.state == SkillPlannerBookEnsure && p.bookStage == bookStageWaitEquip {
+		return p.handleBookUseResult(packet, now)
 	}
 	switch packet.Protocol {
 	case gsitem.ProtocolSwitchResult:
@@ -458,6 +462,56 @@ func (p *SkillPlanner) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	}
 }
 
+func (p *SkillPlanner) handleBookUseResult(packet gsprotocol.Packet, now time.Time) bool {
+	if packet.Protocol != gsitem.ProtocolUseResult {
+		return false
+	}
+	if len(packet.Payload) != 6 || packet.Payload[0] != gsitem.ProtocolUseResult {
+		p.requestPendingEquipRecovery(now, "book_use_malformed_result")
+		return true
+	}
+	itemID := gsprotocol.U32(packet.Payload, 1)
+	if itemID != p.itemSwitchPick.ID {
+		return false
+	}
+	accepted := packet.Payload[5] != 0
+	if p.bookUseResultSeen && p.bookUseAccepted != accepted {
+		p.requestPendingEquipRecovery(now, "book_use_contradictory_result")
+		return true
+	}
+	p.bookUseResultSeen = true
+	p.bookUseAccepted = accepted
+	p.log.Event("SKILL_BOOK_USE_RESULT", "item_id", itemID, "accepted", accepted,
+		"inventory_revision", p.inventory.Revision(), "outbound", false)
+	if p.confirmBookUsePostcondition(now) {
+		return true
+	}
+	if p.itemSwitchRecovery != "" {
+		return true
+	}
+	if !accepted {
+		p.finishBookDeferred(now, "book_equip_rejected", skillPlannerBookRetryDelay)
+	}
+	return true
+}
+
+func (p *SkillPlanner) confirmBookUsePostcondition(now time.Time) bool {
+	if p == nil || p.inventory == nil || p.itemSwitchPick.ID == 0 ||
+		p.inventory.Revision() <= p.itemSwitchRevision ||
+		!p.exactBookEquipped(p.itemSwitchPick.ID) {
+		return false
+	}
+	if p.bookUseResultSeen && !p.bookUseAccepted {
+		p.requestPendingEquipRecovery(now, "book_use_result_postcondition_conflict")
+		return false
+	}
+	p.log.Event("SKILL_BOOK_EQUIP_CONFIRMED", "item_id", p.itemSwitchPick.ID,
+		"receipt_seen", p.bookUseResultSeen, "inventory_revision", p.inventory.Revision(),
+		"outbound", false)
+	p.confirmPendingEquip(now)
+	return true
+}
+
 func (p *SkillPlanner) pendingEquip() (uint8, bool) {
 	switch {
 	case p.state == SkillPlannerBookEnsure && p.bookStage == bookStageWaitEquip:
@@ -484,8 +538,8 @@ func (p *SkillPlanner) confirmPendingEquip(now time.Time) {
 	p.clearPendingEquip()
 	if state == SkillPlannerBookEnsure {
 		p.bookEquippedID = itemID
-		// Training is a separate operation. Return to the normal book tick so it
-		// can start only after terminal 141 has drained this native switch.
+		// AutoEquip completes through use-result plus the inventory postcondition.
+		// Training is a separate server-owned operation.
 		p.bookStage = bookStageNone
 		return
 	}
@@ -502,6 +556,8 @@ func (p *SkillPlanner) beginPendingEquip(pick gsitem.Item, dropID uint32, slot u
 	p.itemSwitchSeen = false
 	p.itemSwitchResult = gsitem.SwitchResult{}
 	p.itemSwitchRecovery = ""
+	p.bookUseResultSeen = false
+	p.bookUseAccepted = false
 }
 
 func (p *SkillPlanner) armPendingEquipTerminalDeadline(now time.Time) {
@@ -521,6 +577,8 @@ func (p *SkillPlanner) clearPendingEquip() {
 	p.itemSwitchSeen = false
 	p.itemSwitchResult = gsitem.SwitchResult{}
 	p.itemSwitchRecovery = ""
+	p.bookUseResultSeen = false
+	p.bookUseAccepted = false
 }
 
 func (p *SkillPlanner) matchesPendingEquipResult(result gsitem.SwitchResult) bool {
@@ -1478,35 +1536,25 @@ func (p *SkillPlanner) tickBookEnsure(now time.Time) {
 			"replaces_item_id", dropID, "room", pick.Room, "x", pick.X, "y", pick.Y,
 			"inventory_revision", revision, "outbound", true)
 	case bookStageWaitEquip:
+		if p.confirmBookUsePostcondition(now) {
+			return
+		}
 		if now.After(p.bookDeadline) {
 			p.requestPendingEquipRecovery(now, "book_equip_terminal_timeout")
 		}
 	}
 }
 
-// tickBookTrain — "Tu Luyện Nhanh Mật Tịch" (spec 03 §5.3, §5.6): kỹ năng mật
-// tịch chỉ lên bằng kinh nghiệm, không nhận điểm kỹ năng. Hàng rào: mốc nạp
-// thẻ (3028, 1) ≥ 5000. Nhánh task chưa đủ → ghi BOOK_TRAIN_BLOCKED và giữ
-// kỹ năng ở cấp 1, bot vẫn đánh bình thường.
+// tickBookTrain mirrors the live fast-training path. Task 3028 is not part of
+// the client snapshot, so an unknown value is delegated to the GameServer.
 func (p *SkillPlanner) tickBookTrain(now time.Time) {
 	if p.bookTrained {
 		p.finishBook(now, true, "done")
 		return
 	}
 	recharge, known := p.rechargeTaskValue()
-	if !known {
-		if p.bookDeferredUntil.IsZero() {
-			p.bookDeferredUntil = now.Add(skillPlannerSnapshotTimeout)
-			p.log.Event("SKILL_BOOK_TRAIN_DEFERRED", "reason", "recharge_task_unknown",
-				"retry_at", p.bookDeferredUntil.Format(time.RFC3339), "outbound", false)
-		}
-		if !now.Before(p.bookDeferredUntil) {
-			p.finishBookDeferred(now, "recharge_task_unknown", skillPlannerBookRetryDelay)
-		}
-		return
-	}
 	p.bookDeferredUntil = time.Time{}
-	if recharge < 5000 {
+	if known && recharge < 0 {
 		p.log.Event("SKILL_BOOK_TRAIN_BLOCKED", "task3028", recharge, "outbound", false)
 		p.finishBookDeferred(now, "train_gate_blocked", skillPlannerBookGateRetry)
 		return
@@ -1615,7 +1663,7 @@ func (p *SkillPlanner) tickBookTrain(now time.Time) {
 	p.bookStage = bookStageWaitTrainReceipt
 	p.bookTrainDeadline = now.Add(skillPlannerBookTrainTimeout)
 	p.log.Event("SKILL_BOOK_TRAIN_REQUESTED", "request", requestID,
-		"item_id", p.bookTrainItemID, "task3028", recharge,
+		"item_id", p.bookTrainItemID, "task3028", recharge, "task3028_known", known,
 		"baseline_revision", p.bookTrainBaseline, "outbound", true)
 }
 

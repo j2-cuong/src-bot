@@ -23,6 +23,12 @@ const (
 	maxTransferEnhance               = 16
 	forgeCheckpointVersion           = 1
 	forgeStationProofTTL             = 5 * time.Second
+	forgeStationResolveTimeout       = 90 * time.Second
+	forgeStationBackoffBase          = 1 * time.Second
+	forgeStationBackoffCap           = 30 * time.Second
+	forgeStationBackoffStrikes       = 5
+	forgeExchangeSettleDelay         = 5 * time.Second
+	forgeExchangePollInterval        = 2 * time.Second
 )
 
 // ForgeControllerConfig contains the independent replacement and crystal
@@ -58,6 +64,7 @@ type crystalExchangeFlight struct {
 	outputBefore int
 	receiptOK    bool
 	deadline     time.Time
+	nextPollAt   time.Time
 }
 
 // ForgeCheckpoint preserves only replacement work. Enhancement and crystal
@@ -164,8 +171,17 @@ type ForgeController struct {
 	world                     *gsworld.World
 	mover                     *Mover
 	stationSpots              map[int32][]mapdata.Point
+	stationToken              uint64
+	stationMapID              int32
+	stationMapIndex           int32
+	stationNPCPoint           mapdata.Point
+	stationStandPoint         mapdata.Point
+	stationReservation        craftStationCellKey
+	stationHasReservation     bool
 	stationReady              bool
 	stationErrorAt            time.Time
+	stationWaitStartedAt      time.Time
+	stationWaitBackoffIndex   int
 	stationProofAt            time.Time
 	stationProofMapGeneration uint64
 	stationProofMapTemplateID int32
@@ -248,6 +264,7 @@ func NewForgeController(config ForgeControllerConfig, log *botlog.Logger, send S
 		world:            world,
 		mover:            mover,
 		stationSpots:     stationSpots,
+		stationToken:     nextCraftStationOwner(),
 		skippedUntil:     make(map[uint32]time.Time),
 		qualityRejected:  make(map[uint32]struct{}),
 		transferRejected: make(map[uint32]uint8),
@@ -337,8 +354,7 @@ func (c *ForgeController) EnsureStation(now time.Time) (bool, error) {
 	if c == nil {
 		return false, errors.New("forge controller is nil")
 	}
-	ready, err := ensureNearNPCStation(c.world, c.mover, c.stationSpots,
-		forgeMasterTemplateID, now, "at_forge_master")
+	ready, err := c.ensureReservedStation(now)
 	if err != nil {
 		c.invalidateStationProof()
 		if c.stationErrorAt.IsZero() || now.Sub(c.stationErrorAt) >= 30*time.Second {
@@ -349,20 +365,153 @@ func (c *ForgeController) EnsureStation(now time.Time) (bool, error) {
 	}
 	if !ready {
 		c.invalidateStationProof()
+		if c.stationWaitStartedAt.IsZero() {
+			c.stationWaitStartedAt = now
+			c.stationWaitBackoffIndex = 0
+		}
+		if now.Sub(c.stationWaitStartedAt) >= forgeStationResolveTimeout {
+			c.stationWaitStartedAt = time.Time{}
+			c.stationWaitBackoffIndex = 0
+			c.releaseStationReservation()
+			return false, fmt.Errorf("forge master station unresolvable for %s on map %d",
+				forgeStationResolveTimeout, c.world.MapTemplateID())
+		}
 		return false, nil
 	}
 	self, known := c.world.Self()
 	if !known || !c.nearForgeStation(self) {
 		c.invalidateStationProof()
+		if c.stationWaitStartedAt.IsZero() {
+			c.stationWaitStartedAt = now
+			c.stationWaitBackoffIndex = 0
+		}
 		return false, nil
 	}
 	if !c.stationReady {
 		c.stationReady = true
 		c.stationErrorAt = time.Time{}
-		c.logEvent("FORGE_STATION_READY", "template", forgeMasterTemplateID)
+		c.stationWaitStartedAt = time.Time{}
+		c.stationWaitBackoffIndex = 0
+		c.logEvent("FORGE_STATION_READY", "template", forgeMasterTemplateID,
+			"npc_x", c.stationNPCPoint.X, "npc_y", c.stationNPCPoint.Y,
+			"stand_x", c.stationStandPoint.X, "stand_y", c.stationStandPoint.Y)
 	}
 	c.recordStationProof(now)
 	return true, nil
+}
+
+func (c *ForgeController) ensureReservedStation(now time.Time) (bool, error) {
+	if c == nil || c.world == nil || c.mover == nil {
+		return false, errors.New("forge station is unavailable")
+	}
+	self, known := c.world.Self()
+	if !known {
+		return false, nil
+	}
+	target, found := c.forgeStationTarget(self)
+	if !found {
+		c.releaseStationReservation()
+		return false, fmt.Errorf("forge master is unavailable on map %d", c.world.MapTemplateID())
+	}
+	targetCell := mapdata.PointToCell(target)
+	selectionMatches := c.stationHasReservation &&
+		c.stationMapID == c.world.MapTemplateID() && c.stationMapIndex == c.world.MapIndex() &&
+		mapdata.PointToCell(c.stationNPCPoint) == targetCell
+	if selectionMatches && !reserveCraftStationCell(c.stationReservation, c.stationToken, now) {
+		selectionMatches = false
+	}
+	if !selectionMatches {
+		c.releaseStationReservation()
+		standPoint, key, reserved := reserveServiceStandPoint(c.world, c.mover, c.stationToken,
+			target, forgeMasterTemplateID, c.world.Entities(), c.stationHash(), now)
+		if !reserved {
+			return false, nil
+		}
+		c.stationMapID = c.world.MapTemplateID()
+		c.stationMapIndex = c.world.MapIndex()
+		c.stationNPCPoint = target
+		c.stationStandPoint = standPoint
+		c.stationReservation = key
+		c.stationHasReservation = true
+		c.logEvent("FORGE_STATION_RESERVED",
+			"template", forgeMasterTemplateID,
+			"npc_x", target.X, "npc_y", target.Y,
+			"stand_x", standPoint.X, "stand_y", standPoint.Y)
+	} else {
+		c.stationNPCPoint = target
+	}
+
+	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+	if mapdata.PointToCell(from) != mapdata.PointToCell(c.stationStandPoint) {
+		if c.mover.Busy() {
+			c.mover.Tick(now)
+		} else {
+			c.mover.GoToExactCell(now, c.stationStandPoint, true)
+		}
+		return false, nil
+	}
+	if c.mover.Busy() {
+		c.mover.Stop(now, "at_forge_master")
+	}
+	return mapdata.Distance(from, c.stationNPCPoint) <= gsdialog.InteractRadius, nil
+}
+
+func (c *ForgeController) forgeStationTarget(self gsworld.Entity) (mapdata.Point, bool) {
+	if c == nil || c.world == nil {
+		return mapdata.Point{}, false
+	}
+	if npc, found := c.world.NearestByTemplate(forgeMasterTemplateID, self.Position); found {
+		return mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}, true
+	}
+	return nearestShopSpot(c.stationSpots[c.world.MapTemplateID()], self.Position)
+}
+
+func (c *ForgeController) stationHash() uint64 {
+	hash := uint64(1469598103934665603)
+	identity := c.config.Role
+	if identity == "" {
+		identity = fmt.Sprintf("forge:%d", c.stationToken)
+	}
+	for index := range identity {
+		hash ^= uint64(identity[index])
+		hash *= 1099511628211
+	}
+	return hash
+}
+
+func (c *ForgeController) releaseStationReservation() {
+	if c == nil {
+		return
+	}
+	if c.stationHasReservation {
+		releaseCraftStationCell(c.stationReservation, c.stationToken)
+	}
+	c.stationMapID = 0
+	c.stationMapIndex = 0
+	c.stationNPCPoint = mapdata.Point{}
+	c.stationStandPoint = mapdata.Point{}
+	c.stationReservation = craftStationCellKey{}
+	c.stationHasReservation = false
+}
+
+// StationWaitEligibleAt trả về thời điểm được thử lại tiếp theo theo bậc thang
+// backoff 1s/2s/4s/8s/16s/30s. Giới hạn cap để việc chờ di chuyển tới trạm
+// không còn quét lại mỗi 500ms — nguồn gốc churn 466-478 transition/s ở phase 4.
+func (c *ForgeController) StationWaitEligibleAt(now time.Time) time.Time {
+	if c == nil {
+		return now.Add(forgeStationBackoffBase)
+	}
+	if c.stationWaitBackoffIndex < 1 {
+		c.stationWaitBackoffIndex = 1
+	}
+	delay := time.Duration(1<<(c.stationWaitBackoffIndex-1)) * forgeStationBackoffBase
+	if delay > forgeStationBackoffCap {
+		delay = forgeStationBackoffCap
+	}
+	if c.stationWaitBackoffIndex < forgeStationBackoffStrikes {
+		c.stationWaitBackoffIndex++
+	}
+	return now.Add(delay)
 }
 
 func (c *ForgeController) recordStationProof(now time.Time) {
@@ -412,6 +561,10 @@ func (c *ForgeController) validStationProof(now time.Time) bool {
 		c.invalidateStationProof()
 		return false
 	}
+	if c.stationHasReservation && !reserveCraftStationCell(c.stationReservation, c.stationToken, now) {
+		c.invalidateStationProof()
+		return false
+	}
 	if now.Sub(c.stationProofAt) > forgeStationProofTTL {
 		c.recordStationProof(now)
 	}
@@ -419,12 +572,16 @@ func (c *ForgeController) validStationProof(now time.Time) bool {
 }
 
 func (c *ForgeController) nearForgeStation(self gsworld.Entity) bool {
-	npc, found := c.world.NearestByTemplate(forgeMasterTemplateID, self.Position)
+	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+	if c.stationHasReservation && c.stationMapID == c.world.MapTemplateID() &&
+		c.stationMapIndex == c.world.MapIndex() {
+		return mapdata.PointToCell(from) == mapdata.PointToCell(c.stationStandPoint) &&
+			mapdata.Distance(from, c.stationNPCPoint) <= gsdialog.InteractRadius
+	}
+	target, found := c.forgeStationTarget(self)
 	if !found {
 		return false
 	}
-	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	target := mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}
 	return mapdata.Distance(from, target) <= gsdialog.InteractRadius
 }
 
@@ -762,7 +919,7 @@ func (c *ForgeController) submitExchange(request CrystalExchangeRequest, origin 
 	c.exchangeFlight = &crystalExchangeFlight{
 		request: request, requestID: requestID, origin: origin,
 		inputBefore: inputBefore, outputBefore: outputBefore,
-		deadline: now.Add(c.config.ActionTimeout),
+		deadline: now.Add(c.config.ActionTimeout), nextPollAt: now,
 	}
 	c.pendingExchange = nil
 	c.pendingOrigin = ""
@@ -773,6 +930,10 @@ func (c *ForgeController) waitExchange(now time.Time) {
 	if flight == nil {
 		return
 	}
+	if !flight.nextPollAt.IsZero() && now.Before(flight.nextPollAt) {
+		return
+	}
+	flight.nextPollAt = now.Add(forgeExchangePollInterval)
 	status, detail, receiptFound := c.operations.OperationStatus(flight.requestID)
 	if !flight.receiptOK {
 		if !receiptFound {
@@ -802,7 +963,7 @@ func (c *ForgeController) waitExchange(now time.Time) {
 			"origin", flight.origin, "receipt_found", flight.receiptOK)
 		origin := flight.origin
 		c.exchangeFlight = nil
-		c.exchangeRetryAt = now
+		c.exchangeRetryAt = now.Add(forgeExchangeSettleDelay)
 		if origin == "enhance_matrix" {
 			c.recordEnhancementMutation(now, "crystal_exchange")
 		}

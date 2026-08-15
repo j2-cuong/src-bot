@@ -70,6 +70,7 @@ type Organizer struct {
 	membershipRetryAt   time.Time
 	membershipRequestID uint32
 	teamBindingToken    TeamBindingToken
+	lastPushedTeamKnown bool
 
 	// Keep organization packets in the session as well as the shared
 	// coordinator. snapshot() is rebuilt every Tick, so omitting these fields
@@ -364,6 +365,7 @@ func (o *Organizer) TaskPending(now time.Time) (bool, string) {
 	if len(o.pendingFriends) != 0 {
 		return o.cacheTaskPending(now, true, "friend_reply")
 	}
+	o.pushSnapshotToCoordinator(now)
 	pending, reason := o.coordinator.RoleTaskPending(o.role, now)
 	if pending && o.RitualActive() {
 		o.syncRitualTeamPurpose()
@@ -1092,6 +1094,34 @@ func (o *Organizer) OnMapChanged(now time.Time) {
 		return
 	}
 	o.traveler.OnMapChanged(now)
+}
+
+// pushSnapshotToCoordinator keeps the coordinator's cached snapshot aligned
+// with this session even when no organization task is READY to drive Plan()
+// through TickForTask.
+//
+// Without this, TeamKnown (solo assumption) and position/membership state
+// stay stale in the coordinator cache, and RoleTaskPending freezes on
+// team_snapshot_pending: the phase-4 deadlock that kept 265/300 bots at
+// CLAN_*/GUILD_* NOT_APPLICABLE for the whole run while REFRESH_TEAM_SNAPSHOT
+// already knew the team. Plan() only updates the cache and advances FSMs; the
+// work it returns is executed later via TickForTask when a task goes READY, so
+// dropping the returned plan here is safe — every FSM regenerates its packets
+// on the next call and lastCreate/InviteInterval bookkeeping only commits in
+// ConfirmPlanSent after a real socket send.
+func (o *Organizer) pushSnapshotToCoordinator(now time.Time) {
+	if o == nil || o.coordinator == nil || !o.registered {
+		return
+	}
+	o.coordinator.Plan(o.role, o.snapshot(), now)
+	known := o.team != nil && o.team.SnapshotKnown()
+	if known != o.lastPushedTeamKnown {
+		o.lastPushedTeamKnown = known
+		if o.log != nil && known {
+			o.log.Event("ORG_SNAPSHOT_PUSHED", "team_known", "true",
+				"team_id", o.team.TeamID(), "revision", o.team.Revision())
+		}
+	}
 }
 
 // snapshot gom trạng thái hiện tại của phiên để gửi cho coordinator.

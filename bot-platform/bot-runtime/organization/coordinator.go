@@ -1328,7 +1328,7 @@ func (c *Coordinator) KinSummaries() []KinSummary {
 			FriendDone:      friendDone,
 			FriendTotal:     len(kin.party),
 			InviteStatus:    inviteStatus,
-			LeaderOnline:    leader != nil,
+			LeaderOnline:    leader != nil && leader.online,
 			BlockReason:     firstNonEmpty(kin.blockedReason, kin.lastReason),
 		})
 	}

@@ -1203,7 +1203,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		if needsStation {
 			if result, waiting := b.ensureForgeStation(context.Now); waiting {
 				if result.Status == TaskStatusWaitingReceipt {
-					result.RetainLeases = []LeaseKind{LeaseMovement, LeaseItem}
+					result.RetainLeases = []LeaseKind{LeaseMovement}
 				}
 				return result
 			}
@@ -1226,7 +1226,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		if !b.forge.Active() {
 			if result, waiting := b.ensureForgeStation(context.Now); waiting {
 				if result.Status == TaskStatusWaitingReceipt {
-					result.RetainLeases = []LeaseKind{LeaseMovement, LeaseItem}
+					result.RetainLeases = []LeaseKind{LeaseMovement}
 				}
 				return result
 			}
@@ -1261,7 +1261,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		if !b.forge.Active() && b.forge.taskOwner() == "" {
 			if result, waiting := b.ensureForgeStation(context.Now); waiting {
 				if result.Status == TaskStatusWaitingReceipt {
-					result.RetainLeases = []LeaseKind{LeaseMovement, LeaseItem}
+					result.RetainLeases = []LeaseKind{LeaseMovement}
 				}
 				return result
 			}
@@ -1613,9 +1613,9 @@ func organizationTaskForReason(reason string, snapshot ServerSnapshot) TaskID {
 		return TaskIDClanJoinCreateTeam
 	case reason == "pending_reply" || reason == "founding_ritual":
 		if snapshot.Organization.Kin.HasKin {
-			return TaskIDGuildCreate
+			return TaskIDGuildJoinCreateTeam
 		}
-		return TaskIDClanCreate
+		return TaskIDClanJoinCreateTeam
 	default:
 		return TaskIDClanCreate
 	}
@@ -2107,8 +2107,9 @@ func (b *Bot) tickCraftController(now time.Time) error {
 func (b *Bot) ensureForgeStation(now time.Time) (TaskStepResult, bool) {
 	ready, err := b.forge.EnsureStation(now)
 	if err != nil {
-		return TaskStepResult{Status: TaskStatusParked,
-			TriggerReason: "forge_station_unavailable", BlockReason: err.Error()}, true
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "forge_station_unavailable", BlockReason: err.Error(),
+			NextEligibleAt: now.Add(forgeStationBackoffCap)}, true
 	}
 	if ready {
 		return TaskStepResult{}, false
@@ -2117,9 +2118,13 @@ func (b *Bot) ensureForgeStation(now time.Time) (TaskStepResult, bool) {
 	if b.mover.Busy() {
 		reason = "forge_station_movement_pending"
 	}
+	next := b.forge.StationWaitEligibleAt(now)
+	if b.mover.Busy() {
+		next = now.Add(taskPollInterval)
+	}
 	return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: reason,
-		BlockReason: "station_resolution_pending", NextEligibleAt: now.Add(taskPollInterval),
-		PendingOperation: "forge_station", RetainLeases: []LeaseKind{LeaseMovement, LeaseItem}}, true
+		BlockReason: "station_resolution_pending", NextEligibleAt: next,
+		PendingOperation: "forge_station", RetainLeases: []LeaseKind{LeaseMovement}}, true
 }
 
 func (b *Bot) craftControllerLeases() []LeaseKind {
@@ -2634,7 +2639,7 @@ func reconcileForgeStationWait(context TaskContext) (TaskEvaluation, bool) {
 		return TaskEvaluation{Status: TaskStatusWaitingReceipt,
 			TriggerReason: "forge_station_pending", BlockReason: "movement_in_progress",
 			NextEligibleAt: next, PendingOperation: "forge_station",
-			RequiredLeases: []LeaseKind{LeaseMovement, LeaseItem}}, true
+			RequiredLeases: []LeaseKind{LeaseMovement}}, true
 	}
 	if context.State.Status == TaskStatusCooldown &&
 		context.State.TriggerReason == "forge_station_step_complete" &&
