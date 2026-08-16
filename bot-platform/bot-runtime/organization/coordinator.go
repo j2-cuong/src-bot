@@ -1100,13 +1100,14 @@ type TeamSummary struct {
 	OnlineCount  int
 }
 
-// Describe trả về một dòng tóm tắt cho admin đọc, ví dụ:
-// "Bang ThiênMinh - Tộc ThiênKiếm - Team QuáchTĩnh (4 người, travel)".
+// Describe trả về một dòng tóm tắt cho admin đọc. Với PT server (Kind=team)
+// chỉ giữ hai thông tin Thẻ Admin cần: Tên Đội trưởng và số người đang trong
+// team — mọi thông tin khác (trạng thái FSM, số bot online...) đã loại bỏ.
 func (summary TeamSummary) Describe() string {
 	switch summary.Kind {
 	case "team":
-		return fmt.Sprintf("PT server %d - Trưởng %s - %d người - %d bot online - %s",
-			summary.TeamID, summary.Leader, len(summary.Members), summary.OnlineCount, summary.State)
+		return fmt.Sprintf("Trưởng %s - %d người",
+			summary.Leader, len(summary.Members))
 	case "tong":
 		return fmt.Sprintf("Bang %s - Team %s (%d tộc trưởng, %s)",
 			summary.Name, summary.Leader, len(summary.Members), summary.State)

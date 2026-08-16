@@ -84,23 +84,39 @@ func writeTeamStatus(queueDirectory string) {
 }
 
 // writeKinStatus ghi trạng thái TỔNG QUÁT của mọi tộc (kể cả đã lập xong từ
-// lâu), gồm tiến độ hảo hữu — mục "Danh sách Tộc/Bang" trong Thẻ Admin đọc file
-// này. Chỉ một cột Description vì đây là danh sách XEM, không có thao tác nào
-// đi kèm (khác org_teams.tsv, có cột Target để gọi giải tán).
+// lâu), gồm tiến độ hảo hữu — mục "Danh sách Bang - Tộc" trong Thẻ Admin đọc
+// file này. Dạng bảng có đủ cột để Lua dựng menu phân cấp Bang -> Tộc ->
+// chi tiết: bang nào, tộc nào trong bang, tộc đã lập chưa, thành viên thực tế
+// trên server bao nhiêu, theo data cấu hình bao nhiêu.
 func writeKinStatus(queueDirectory string) {
 	summaries := runtimeCoordinator.KinSummaries()
 	var builder strings.Builder
-	builder.WriteString("Description\n")
+	builder.WriteString("Tong\tKin\tLeader\tCreated\tRoster\tConfigured\n")
 	for _, summary := range summaries {
-		description := summary.Describe()
-		if strings.ContainsAny(description, "\t\r\n") {
+		fields := []string{summary.TongName, summary.Name, summary.Leader}
+		invalid := false
+		for _, field := range fields {
+			if strings.ContainsAny(field, "\t\r\n") {
+				invalid = true
+				break
+			}
+		}
+		if invalid {
+			// Tên bang/tộc trong catalog đã được kiểm ở BuildCatalog, không bao
+			// giờ tới đây; chặn lại để không ghi một dòng TSV vỡ nếu có gì lạ.
 			continue
 		}
-		fmt.Fprintf(&builder, "%s\n", description)
+		created := 0
+		if summary.Created {
+			created = 1
+		}
+		fmt.Fprintf(&builder, "%s\t%s\t%s\t%d\t%d\t%d\n",
+			fields[0], fields[1], fields[2], created,
+			summary.RosterCount, summary.ConfiguredCount)
 	}
 
 	path := filepath.Join(queueDirectory, kinStatusFileName)
-	if err := publishShardStatus(path, "Description\n", builder.String()); err != nil {
+	if err := publishShardStatus(path, "Tong\tKin\tLeader\tCreated\tRoster\tConfigured\n", builder.String()); err != nil {
 		fmt.Fprintf(stderrTarget, "TEAM_STATUS_WRITE_ERROR path=%q error=%q\n", path, clean(err))
 	}
 }

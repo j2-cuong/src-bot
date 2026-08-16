@@ -23,6 +23,11 @@ const (
 	// còn dở bốn người, và bốn người lẻ đó không bao giờ ghép đủ đội để lập
 	// tộc hay đi đánh nhau. Gọi theo PT thì mọi bot online đều thuộc PT đủ sáu.
 	ActionLoginTeams = "LOGIN_TEAMS"
+	// ActionLoginLeaderTeams gọi trọn vẹn PT của mọi Tộc trưởng và Bang chủ
+	// trong catalog, dùng để test tính năng bang hội/gia tộc. Target cố định
+	// là "ALL": đội nào có ít nhất một thành viên là tộc trưởng hoặc bang chủ
+	// thì cả sáu người của PT đó được gọi lên.
+	ActionLoginLeaderTeams = "LOGIN_LEADER_TEAMS"
 	// ActionTeamDismiss giải tán một PT nghi thức lập tộc/bang đang hoạt động.
 	// Target có dạng "KIN:<tên tộc>" hoặc "TONG:<tên bang>".
 	ActionTeamDismiss = "TEAM_DISMISS"
@@ -52,7 +57,8 @@ const (
 
 // loginTeamCounts là các mốc số PT được phép, ngoài LoginBatchAll.
 var loginTeamCounts = map[string]struct{}{
-	"10": {}, "20": {}, "30": {}, "50": {}, "70": {},
+	"10": {}, "20": {}, "30": {}, "50": {}, "60": {}, "70": {}, "80": {},
+	"90": {}, "100": {}, "110": {}, "120": {}, "130": {}, "140": {}, "150": {}, "160": {},
 }
 
 // rallyTargets là các chiến trường PK hợp lệ.
@@ -130,7 +136,11 @@ func ParseLine(line string) (Command, error) {
 		}
 	case ActionLoginTeams:
 		if _, ok := loginTeamCounts[fields[3]]; !ok && fields[3] != LoginBatchAll {
-			return Command{}, fmt.Errorf("team target must be 10, 20, 30, 50, 70, or %s", LoginBatchAll)
+			return Command{}, fmt.Errorf("team target must be 10, 20, 30, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, or %s", LoginBatchAll)
+		}
+	case ActionLoginLeaderTeams:
+		if fields[3] != LoginBatchAll {
+			return Command{}, fmt.Errorf("leader-team target must be %s", LoginBatchAll)
 		}
 	case ActionRallyStart, ActionRallyStop:
 		if _, ok := rallyTargets[fields[3]]; !ok {

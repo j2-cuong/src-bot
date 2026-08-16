@@ -453,7 +453,8 @@ func (controller *botController) StartBatch(ctx context.Context, count int) (bat
 
 // teamCounts là các mốc số PT được phép, khớp danh sách trắng của Thẻ Admin.
 var teamCounts = map[int]struct{}{
-	10: {}, 20: {}, 30: {}, 50: {}, 70: {},
+	10: {}, 20: {}, 30: {}, 50: {}, 60: {}, 70: {}, 80: {},
+	90: {}, 100: {}, 110: {}, 120: {}, 130: {}, 140: {}, 150: {}, 160: {},
 }
 
 // StartTeams gọi lên trọn vẹn N PT đầu tiên theo số PT.
@@ -517,6 +518,81 @@ func (controller *botController) StartTeams(ctx context.Context, teams int) (bat
 
 	return controller.startSelection(ctx, len(selected),
 		fmt.Sprintf("teams_%d", teams), true, false, selected...)
+}
+
+// isBotKinOrTongLeader cho biết một tài khoản có phải Tộc trưởng (hoặc Bang
+// chủ — bang chủ trong data luôn đồng thời là tộc trưởng của tộc mình) không.
+//
+// Không dùng KinLeaderOffice để nhận diện: cột "Tộc trưởng" trong data ghi
+// "Tên (chức vụ)" — tên là tộc trưởng của TỘC đó, chức vụ là chức vụ của
+// TÊN đó. Mọi thành viên cùng tộc đều thấy cột y hệt, nên chỉ tài khoản nào
+// có RoleName khớp chính xác cái tên trong cột mới là tộc trưởng thật.
+func isBotKinOrTongLeader(account accountvault.Account) bool {
+	leaderName := strings.TrimSpace(account.KinLeaderName)
+	return leaderName != "" &&
+		strings.EqualFold(strings.TrimSpace(account.RoleName), leaderName)
+}
+
+// StartLeaderTeams gọi lên trọn vẹn PT của mọi Tộc trưởng và Bang chủ trong
+// catalog — mục "Gọi PT Tộc trưởng / Bang chủ" của Thẻ Admin, để test tính
+// năng bang hội/gia tộc. Đội nào có ít nhất một thành viên là tộc trưởng hoặc
+// bang chủ thì cả sáu người của PT đó được chọn (vì lập tộc/bang cần cả PT).
+func (controller *botController) StartLeaderTeams(ctx context.Context) (batchStartResult, error) {
+	if err := ctx.Err(); err != nil {
+		return batchStartResult{}, err
+	}
+
+	metadata := controller.vault.List()
+	byTeam := make(map[uint16][]accountvault.Account, len(metadata))
+	leaderTeams := make(map[uint16]struct{})
+	for _, account := range metadata {
+		if account.TeamNumber == 0 {
+			continue
+		}
+		byTeam[account.TeamNumber] = append(byTeam[account.TeamNumber], account)
+		if isBotKinOrTongLeader(account) {
+			leaderTeams[account.TeamNumber] = struct{}{}
+		}
+	}
+	if len(leaderTeams) == 0 {
+		return batchStartResult{}, fmt.Errorf("%w: catalog không có tộc trưởng hoặc bang chủ nào",
+			adminapi.ErrConflict)
+	}
+
+	numbers := make([]uint16, 0, len(leaderTeams))
+	for number := range leaderTeams {
+		numbers = append(numbers, number)
+	}
+	sort.Slice(numbers, func(left, right int) bool { return numbers[left] < numbers[right] })
+
+	selected := make([]accountvault.Account, 0, len(leaderTeams)*configuredTeamSize)
+	skippedPartial := 0
+	for _, number := range numbers {
+		members := byTeam[number]
+		if len(members) != configuredTeamSize {
+			// PT thiếu người trong catalog là lỗi cấu hình, không chặn cả lệnh
+			// — báo qua log để sửa data.
+			skippedPartial++
+			continue
+		}
+		sort.Slice(members, func(left, right int) bool {
+			return members[left].TeamPosition < members[right].TeamPosition
+		})
+		selected = append(selected, members...)
+	}
+	if len(selected) == 0 {
+		return batchStartResult{}, fmt.Errorf("%w: không có PT nào của tộc trưởng/bang chủ đủ %d người",
+			adminapi.ErrConflict, configuredTeamSize)
+	}
+	if skippedPartial > 0 {
+		fmt.Fprintf(stderrTarget, "BOT_LEADER_TEAM_SELECT_WARN skipped_partial_teams=%d selected_teams=%d\n",
+			skippedPartial, len(selected)/configuredTeamSize)
+	}
+	fmt.Printf("BOT_LEADER_TEAM_SELECT_OK teams=%d bots=%d first_team=%d last_team=%d\n",
+		len(selected)/configuredTeamSize, len(selected), selected[0].TeamNumber, selected[len(selected)-1].TeamNumber)
+
+	return controller.startSelection(ctx, len(selected),
+		fmt.Sprintf("leader_teams_%d", len(selected)), true, false, selected...)
 }
 
 // SetRally bật/tắt chế độ tập kết PK cho toàn tiến trình.
@@ -1560,6 +1636,8 @@ func (processor luaCommandProcessor) Process(ctx context.Context, command contro
 			break
 		}
 		_, err = processor.controller.StartTeams(ctx, teams)
+	case controlqueue.ActionLoginLeaderTeams:
+		_, err = processor.controller.StartLeaderTeams(ctx)
 	case controlqueue.ActionRallyStart:
 		err = processor.controller.SetRally(ctx, command.Target, true)
 	case controlqueue.ActionRallyStop:
