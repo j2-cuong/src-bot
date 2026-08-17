@@ -406,6 +406,10 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 // behind the authoritative minimum equipment profile. The repair phase may run
 // only the bounded tasks that can fill, equip, and enhance that profile.
 func (b *Bot) profileTaskAdmission(id TaskID, group TaskGroup) (string, bool) {
+	if b != nil && b.organizer != nil && b.organizer.RitualActive() &&
+		group != TaskGroupSnapshot && group != TaskGroupClan && group != TaskGroupGuild {
+		return "organization_ritual_active", true
+	}
 	if b == nil || b.onboarder == nil || !b.onboarder.BlocksProgression() {
 		return "", false
 	}
@@ -424,7 +428,7 @@ func (b *Bot) profileTaskAdmission(id TaskID, group TaskGroup) (string, bool) {
 	switch id {
 	case TaskIDRepairEquipment,
 		TaskIDClaimDailyEnergy,
-		TaskIDClaimCash,
+		TaskIDClaimCraftMaterials,
 		TaskIDClaimCraftRecipe,
 		TaskIDCraftCurrentEquipment,
 		TaskIDEquipNewEquipment,

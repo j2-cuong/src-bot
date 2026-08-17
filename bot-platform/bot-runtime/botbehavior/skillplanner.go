@@ -390,9 +390,9 @@ func (p *SkillPlanner) Tick(now time.Time, sessionGeneration uint64) bool {
 // FAILED_SAFE TRƯỚC tẩy tủy không giữ bot (an toàn để chơi tiếp, thử lại sau
 // backoff); FAILED_SAFE SAU tẩy tủy thì giữ đứng yên — thà đứng yên còn hơn
 // đánh với bảng kỹ năng nửa chừng.
-// Handle consumes book AutoEquip receipts and native formation switches. Book
-// use terminates on protocol 140 plus inventory state; formation retains the
-// native 126/141 transaction fence.
+// Handle consumes both layers emitted by book AutoEquip: the outer use result
+// (140) and the native switch transaction (126/141). Formation uses the same
+// switch transaction fence without an outer use result.
 func (p *SkillPlanner) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	if p == nil || p.inventory == nil {
 		return false
@@ -401,7 +401,8 @@ func (p *SkillPlanner) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	if !waiting || p.itemSwitchPick.ID == 0 || p.itemSwitchSlot != slot {
 		return false
 	}
-	if p.state == SkillPlannerBookEnsure && p.bookStage == bookStageWaitEquip {
+	if p.state == SkillPlannerBookEnsure && p.bookStage == bookStageWaitEquip &&
+		packet.Protocol == gsitem.ProtocolUseResult {
 		return p.handleBookUseResult(packet, now)
 	}
 	switch packet.Protocol {
@@ -1540,7 +1541,15 @@ func (p *SkillPlanner) tickBookEnsure(now time.Time) {
 			return
 		}
 		if now.After(p.bookDeadline) {
-			p.requestPendingEquipRecovery(now, "book_equip_terminal_timeout")
+			p.log.Event("SKILL_BOOK_EQUIP_RECONCILE_DEFERRED",
+				"item_id", p.itemSwitchPick.ID,
+				"receipt_seen", p.bookUseResultSeen,
+				"accepted", p.bookUseAccepted,
+				"send_revision", p.itemSwitchRevision,
+				"inventory_revision", p.inventory.Revision(),
+				"outbound", false)
+			p.clearPendingEquip()
+			p.finishBookDeferred(now, "book_equip_inventory_timeout", skillPlannerBookRetryDelay)
 		}
 	}
 }
@@ -1769,6 +1778,7 @@ func parseBookTrainReceipt(detail string) (uint32, bookTrainReceiptKind, bool) {
 // không retry trong cấp hiện tại. Các nhánh hoãn dùng finishBookDeferred.
 func (p *SkillPlanner) finishBook(now time.Time, done bool, reason string) {
 	p.releaseArbiter()
+	p.clearPendingEquip()
 	p.bookTrainSkills = nil
 	p.bookTrainItemID = 0
 	p.bookTrainReceipt = bookTrainReceiptUnknown
@@ -1803,6 +1813,7 @@ func (p *SkillPlanner) finishBookDeferred(now time.Time, reason string, delay ti
 	p.bookRetryAt = now.Add(delay)
 	p.bookGateValue, p.bookGateKnown = p.rechargeTaskValue()
 	p.releaseArbiter()
+	p.clearPendingEquip()
 	p.bookTrainSkills = nil
 	p.bookTrainItemID = 0
 	p.bookTrainReceipt = bookTrainReceiptUnknown

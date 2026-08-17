@@ -3,8 +3,8 @@ package botbehavior
 import "kiemthe/bot-platform/bot-runtime/mapdata"
 
 // Coordinates are authoritative service NPC spawns from
-// Gameserver/setting/map/map_info/*/info.txt. They are discovery targets only;
-// a live NPC entity is still required before a station becomes ready.
+// Gameserver/setting/map/map_info/*/info.txt. Craft uses them as visual-only
+// station anchors, so unresolved mini-NPC identity never blocks the workflow.
 var staticCraftStationSpots = map[int32]map[uint16][]mapdata.Point{
 	1: {
 		2599: {{X: 43840, Y: 98976}, {X: 44928, Y: 96608}, {X: 49824, Y: 103808}},

@@ -1096,24 +1096,13 @@ func (o *Organizer) OnMapChanged(now time.Time) {
 	o.traveler.OnMapChanged(now)
 }
 
-// pushSnapshotToCoordinator keeps the coordinator's cached snapshot aligned
-// with this session even when no organization task is READY to drive Plan()
-// through TickForTask.
-//
-// Without this, TeamKnown (solo assumption) and position/membership state
-// stay stale in the coordinator cache, and RoleTaskPending freezes on
-// team_snapshot_pending: the phase-4 deadlock that kept 265/300 bots at
-// CLAN_*/GUILD_* NOT_APPLICABLE for the whole run while REFRESH_TEAM_SNAPSHOT
-// already knew the team. Plan() only updates the cache and advances FSMs; the
-// work it returns is executed later via TickForTask when a task goes READY, so
-// dropping the returned plan here is safe — every FSM regenerates its packets
-// on the next call and lastCreate/InviteInterval bookkeeping only commits in
-// ConfirmPlanSent after a real socket send.
+// pushSnapshotToCoordinator keeps membership/team state current without
+// constructing a packet plan that this read-only path cannot send.
 func (o *Organizer) pushSnapshotToCoordinator(now time.Time) {
 	if o == nil || o.coordinator == nil || !o.registered {
 		return
 	}
-	o.coordinator.Plan(o.role, o.snapshot(), now)
+	o.coordinator.Observe(o.role, o.snapshot(), now)
 	known := o.team != nil && o.team.SnapshotKnown()
 	if known != o.lastPushedTeamKnown {
 		o.lastPushedTeamKnown = known

@@ -1062,7 +1062,7 @@ func chatTaskActivity(owner TaskID) string {
 	case TaskIDGuildCreateTeam, TaskIDGuildJoinCreateTeam, TaskIDGuildCreate,
 		TaskIDGuildReleaseCreateTeam, TaskIDGuildAppointOfficers:
 		return "lo việc bang hội"
-	case TaskIDRepairEquipment, TaskIDClaimDailyEnergy, TaskIDClaimCash, TaskIDClaimCraftRecipe,
+	case TaskIDRepairEquipment, TaskIDClaimDailyEnergy, TaskIDClaimCraftMaterials, TaskIDClaimCraftRecipe,
 		TaskIDCraftCurrentEquipment, TaskIDCraftFutureEquipment, TaskIDEquipNewEquipment,
 		TaskIDTransferEnhancement, TaskIDEnhanceEquipment, TaskIDConvertCrystals, TaskIDCraftShell:
 		return "xử lý trang bị và vật phẩm"

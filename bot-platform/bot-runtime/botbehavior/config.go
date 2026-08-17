@@ -93,7 +93,7 @@ type Config struct {
 	// SkillPointBudgetPerSecond là trần gói cộng điểm toàn tiến trình
 	// (spec 08 §7, mặc định 60 gói/giây). Nhỏ hơn 1 thì dùng mặc định.
 	SkillPointBudgetPerSecond int
-	// Reset starts are staggered independently from the 20 active allocation
+	// Reset starts are staggered independently from the bounded active allocation
 	// leases so mass login cannot mutate many skill tables in one frame.
 	SkillResetStartsPerSecond float64
 	SkillResetStartBurst      int

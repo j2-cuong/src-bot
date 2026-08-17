@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -32,9 +33,13 @@ const (
 	DailyResourceAmount = 22500
 	// One batch performs four item mutations (3->1 or 1->3). Eight batches
 	// stay within the GameServer's 32-work budget for a single poll.
-	MaxExchangeBatches = 8
-	MaxEnhanceCrystals = 16
-	MaxRecycleItems    = 256
+	MaxExchangeBatches       = 8
+	MaxEnhanceCrystals       = 16
+	MaxRecycleItems          = 256
+	MaxCraftGoodsKinds       = 16
+	MaxCraftGoodsTarget      = 30
+	MaxCraftGoodsTargetTotal = MaxCraftGoodsKinds * MaxCraftGoodsTarget
+	MaxCraftGoodsPayloadSize = 8192
 	// KLib.LoadTabFile requires every request row to have one fixed width.
 	requestArgumentColumns = 5
 	requestColumnCount     = 6 + requestArgumentColumns
@@ -61,6 +66,7 @@ const (
 	OpLifeSkillLevel         Operation = "LIFESKILL_LEVEL"
 	OpPartyDailyResource     Operation = "PARTY_DAILY_RESOURCE"
 	OpCraftGoodsCash         Operation = "CRAFT_GOODS_CASH"
+	OpCraftGoodsTargetBatch  Operation = "CRAFT_GOODS_TARGET_BATCH"
 	OpRecycleCraftItems      Operation = "RECYCLE_CRAFT_ITEMS"
 	OpRepairKimTe            Operation = "REPAIR_KIMTE"
 	OpCrystalExchange        Operation = "CRYSTAL_EXCHANGE"
@@ -79,6 +85,13 @@ const (
 	// Không ngắt kết nối: nhân vật giữ nguyên phiên, chỉ đổi vị trí.
 	OpRallyTeleport Operation = "RALLY_TELEPORT"
 )
+
+// CraftGoodsTarget is an inventory postcondition, not an additive grant.
+// Retrying the same semantic request therefore cannot over-grant materials.
+type CraftGoodsTarget struct {
+	GoodsID     uint32
+	TargetCount uint32
+}
 
 // DefenseIncident is the bounded fleet-wide response to one verified hostile
 // player cast. Coordinates and map IDs are map-template/MPS values.
@@ -438,6 +451,49 @@ func (q *Queue) requestCraftGoodsCash(requestID, role string, shopID, goodsID, c
 		return "", fmt.Errorf("goods count must be in 1..65535")
 	}
 	return q.requestWithID(requestID, role, OpCraftGoodsCash, now, shopID, goodsID, count)
+}
+
+func (q *Queue) RequestCraftGoodsTargetBatch(role string, goods []CraftGoodsTarget,
+	now time.Time) (string, error) {
+	return q.requestCraftGoodsTargetBatch("", role, goods, now)
+}
+
+func (q *Queue) RequestCraftGoodsTargetBatchWithID(requestID, role string,
+	goods []CraftGoodsTarget, now time.Time) (string, error) {
+	return q.requestCraftGoodsTargetBatch(requestID, role, goods, now)
+}
+
+func (q *Queue) requestCraftGoodsTargetBatch(requestID, role string,
+	goods []CraftGoodsTarget, now time.Time) (string, error) {
+	if len(goods) < 1 || len(goods) > MaxCraftGoodsKinds {
+		return "", fmt.Errorf("craft goods target kinds must be in 1..%d", MaxCraftGoodsKinds)
+	}
+	canonical := append([]CraftGoodsTarget(nil), goods...)
+	sort.Slice(canonical, func(i, j int) bool { return canonical[i].GoodsID < canonical[j].GoodsID })
+	parts := make([]string, len(canonical))
+	total := uint64(0)
+	for index, target := range canonical {
+		if target.GoodsID == 0 || target.GoodsID > math.MaxInt32 {
+			return "", fmt.Errorf("craft goods id must be in 1..%d", math.MaxInt32)
+		}
+		if target.TargetCount == 0 || target.TargetCount > MaxCraftGoodsTarget {
+			return "", fmt.Errorf("craft goods target must be in 1..%d", MaxCraftGoodsTarget)
+		}
+		if index > 0 && target.GoodsID == canonical[index-1].GoodsID {
+			return "", fmt.Errorf("craft goods ids must be distinct")
+		}
+		total += uint64(target.TargetCount)
+		if total > MaxCraftGoodsTargetTotal {
+			return "", fmt.Errorf("craft goods target total exceeds %d", MaxCraftGoodsTargetTotal)
+		}
+		parts[index] = strconv.FormatUint(uint64(target.GoodsID), 10) + ":" +
+			strconv.FormatUint(uint64(target.TargetCount), 10)
+	}
+	payload := strings.Join(parts, ",")
+	if len(payload) > MaxCraftGoodsPayloadSize {
+		return "", fmt.Errorf("craft goods payload exceeds %d bytes", MaxCraftGoodsPayloadSize)
+	}
+	return q.requestWithID(requestID, role, OpCraftGoodsTargetBatch, now, payload)
 }
 
 // RequestRecycleCraftItems asks the GameServer to validate exact bot-crafted
@@ -863,8 +919,9 @@ func (q *Queue) requestWithID(requestID, role string, operation Operation, now t
 }
 
 var allowedOperations = map[Operation]struct{}{
-	OpLifeSkillLevel: {}, OpPartyDailyResource: {}, OpCraftGoodsCash: {}, OpRecycleCraftItems: {},
-	OpRepairKimTe: {}, OpCrystalExchange: {}, OpEnhanceEquipmentDirect: {},
+	OpLifeSkillLevel: {}, OpPartyDailyResource: {}, OpCraftGoodsCash: {}, OpCraftGoodsTargetBatch: {},
+	OpRecycleCraftItems: {},
+	OpRepairKimTe:       {}, OpCrystalExchange: {}, OpEnhanceEquipmentDirect: {},
 	OpEnhanceTransferDirect: {}, OpResetSkillPoint: {}, OpSkillBookPurchase: {},
 	OpSkillBookTrain: {}, OpResetPKValue: {}, OpDuLongReputeConvert: {},
 	OpRallyTeleport: {},

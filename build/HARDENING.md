@@ -91,6 +91,12 @@ with the oldest entries pruned first. Pruning is allowed only inside the exact,
 fully resolved archive root and must never target the live output, staging
 directory, previous output, or workspace root.
 
+Normal builds archive only private runtime state and a locally customized ENV.
+Logs, captures, and soak-run output are discarded with the replaced package so
+the build directory does not duplicate hundreds of megabytes on every build.
+Set `BOT_PACKAGE_ARCHIVE_DIAGNOSTICS=1` only when a specific investigation needs
+those diagnostic directories preserved in the bounded runtime archive.
+
 ## Release evidence and signing
 
 Every staged package contains `release-manifest.json` before atomic publication.

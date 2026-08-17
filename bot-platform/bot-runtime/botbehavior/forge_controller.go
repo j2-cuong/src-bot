@@ -854,6 +854,9 @@ func (c *ForgeController) tickExchange(now time.Time) {
 	if c.pendingExchange == nil {
 		return
 	}
+	if !c.exchangeRetryAt.IsZero() && now.Before(c.exchangeRetryAt) {
+		return
+	}
 	if !c.validStationProof(now) {
 		return
 	}
@@ -943,6 +946,10 @@ func (c *ForgeController) waitExchange(now time.Time) {
 			return
 		}
 		if status != "OK" {
+			if strings.Contains(strings.ToLower(detail), "forge_master_not_nearby") {
+				c.retryExchangeAtStation(now, detail)
+				return
+			}
 			c.failExchange(now, "crystal_exchange_rejected: "+detail)
 			return
 		}
@@ -973,6 +980,31 @@ func (c *ForgeController) waitExchange(now time.Time) {
 	if !flight.deadline.IsZero() && !now.Before(flight.deadline) {
 		c.failExchange(now, "crystal_exchange_inventory_timeout")
 	}
+}
+
+func (c *ForgeController) retryExchangeAtStation(now time.Time, detail string) {
+	flight := c.exchangeFlight
+	if flight == nil {
+		return
+	}
+	c.logEvent("FORGE_EXCHANGE_REPOSITION",
+		"request_id", flight.requestID,
+		"from", flight.request.FromLevel,
+		"to", flight.request.ToLevel,
+		"batches", flight.request.Batches,
+		"origin", flight.origin,
+		"detail", detail)
+	request := flight.request
+	origin := flight.origin
+	c.exchangeFlight = nil
+	c.pendingExchange = &request
+	c.pendingOrigin = origin
+	c.exchangeRetryAt = now.Add(forgeExchangeSettleDelay)
+	c.invalidateStationProof()
+	c.releaseStationReservation()
+	c.stationWaitStartedAt = now
+	c.stationWaitBackoffIndex = 0
+	c.arbiter.Release(forgeOwner)
 }
 
 func (c *ForgeController) failExchange(now time.Time, reason string) {

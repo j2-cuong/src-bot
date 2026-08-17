@@ -507,7 +507,9 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 	for index, id := range scheduler.order {
 		oldState := oldStates[index]
 		state := cloneTaskRuntimeState(scheduler.states[id])
-		if state.Status == TaskStatusReady {
+		// A snapshot wake drains an operation that already owns its transactional
+		// leases; dependencies only gate the start of a new operation.
+		if state.Status == TaskStatusReady && !state.SnapshotWakePending {
 			if reason, blocked := scheduler.blockedByDependencies(state); blocked {
 				state.Status = TaskStatusParked
 				state.BlockReason = reason

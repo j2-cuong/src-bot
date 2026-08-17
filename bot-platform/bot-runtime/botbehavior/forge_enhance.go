@@ -13,18 +13,11 @@ const (
 	minimumEnhanceFailureBackoff = 5 * time.Minute
 	forgeEnhancementSliceLimit   = 3
 	forgeEnhancementSliceYield   = 15 * time.Second
+	normalEquipmentEnhanceTarget = 12
 )
 
-// enhanceBands là các MỐC ĐỒNG ĐỀU của cả bộ đồ. Kế hoạch cường hoá chỉ được
-// nâng một món vượt qua mốc hiện tại SAU KHI mọi món khác đã tới mốc đó.
-//
-// Vì sao cần mốc thay vì cứ đập một món tới kịch: đập lần lượt từng món cho
-// tới khi hết đá thì kết quả là một bộ đồ lệch — vũ khí +13, dây chuyền +11,
-// giáp +0. Bộ lệch vừa không cộng bonus theo bộ, vừa phí đá vào những cấp
-// đắt nhất của một món trong khi các món khác còn ở cấp rẻ.
-//
-// Trong cùng một mốc, món có cấp cường hoá thấp nhất luôn đi trước. Chỉ khi
-// bằng cấp mới dùng thứ tự vũ khí → trang sức → phòng cụ.
+// enhanceBands is retained for the mandatory +8 rescue profile. After that
+// gate, normal progression completes one priority item at a time to +12.
 var enhanceBands = [...]uint8{3, 5, 8, 12, 14, 16}
 
 const minimumCombatEnhanceTarget uint8 = 8
@@ -117,8 +110,7 @@ func (c *ForgeController) recordEnhancementMutation(now time.Time, operation str
 }
 
 // planNextEnhancementAction keeps crystal conversion and direct enhancement on
-// the same item. Replanning after every successful step walks the set up one
-// band at a time, always repairing the lowest enhancement level first.
+// the same item until that priority item reaches its target.
 func planNextEnhancementAction(items []gsitem.Item) (enhancementAction, bool) {
 	// The minimum combat profile is not allowed to compete with horses, masks,
 	// books, or other optional equipment. Raise the exact ten combat slots to
@@ -136,17 +128,10 @@ func planNextEnhancementAction(items []gsitem.Item) (enhancementAction, bool) {
 		return enhancementAction{}, false
 	}
 
-	ordered := orderedEnhanceEquipment(items, false)
-	// Duyệt từng mốc từ thấp lên cao. Nếu ở mốc này không món nào còn việc làm
-	// được thì đi tiếp mốc sau, KHÔNG dừng hẳn: một món hỏng bảng cường hoá
-	// (PlanDetail lỗi) hoặc thiếu đúng loại đá sẽ ghim mốc ở mức thấp mãi và
-	// khoá luôn cả bộ nếu chỉ xét đúng một mốc.
-	for _, band := range enhanceBands {
-		if action, ok := planEnhancementWithinBand(items, ordered, band); ok {
-			return action, true
-		}
-	}
-	return enhancementAction{}, false
+	// Sau profile cứu hộ +8, dồn tài nguyên hoàn thành từng món tới +12 theo
+	// thứ tự cứng. Không chuyển sang món rẻ hơn khi món ưu tiên đang thiếu đá.
+	ordered := orderedEnhanceEquipmentByPriority(items)
+	return planPrioritizedEnhancement(items, ordered, normalEquipmentEnhanceTarget)
 }
 
 func minimumCombatEquipmentEnhanceReady(items []gsitem.Item) bool {
@@ -213,6 +198,64 @@ func planEnhancementWithinBand(items, ordered []gsitem.Item, band uint8) (enhanc
 		}
 	}
 	return enhancementAction{}, false
+}
+
+func planPrioritizedEnhancement(items, ordered []gsitem.Item, targetEnhance uint8) (enhancementAction, bool) {
+	counts := countExchangeCrystals(items)
+	totals := totalExchangeCrystals(counts)
+	for _, equipment := range ordered {
+		if equipment.Enhance >= targetEnhance {
+			continue
+		}
+		target := equipment.Enhance + 1
+		row, err := gsenhance.PlanDetail(equipment.Template.Detail, target)
+		if err != nil {
+			return enhancementAction{}, false
+		}
+		if err := gsenhance.ValidateDetailServerConstraints(equipment.Template.Detail, target, row); err != nil {
+			return enhancementAction{}, false
+		}
+		if ids, levels, ready := selectCrystalRow(items, row); ready {
+			crystalAfter, targetsReady := crystalConsumptionTargets(items, ids)
+			if !targetsReady {
+				return enhancementAction{}, false
+			}
+			return enhancementAction{
+				kind: enhancementActionApply,
+				enhance: equipmentEnhancePlan{
+					equipmentID: equipment.ID, fromEnhance: equipment.Enhance,
+					targetEnhance: target, crystalIDs: ids, crystalLevels: levels,
+					crystalAfter: crystalAfter,
+				},
+			}, true
+		}
+
+		needed := crystalRowCounts(row)
+		if !crystalRowReady(totals, needed) &&
+			crystalExchangeValue(totals) >= crystalExchangeValue(needed) {
+			if request, ready := exchangeTowardMissingCrystal(counts, totals, needed); ready {
+				return enhancementAction{kind: enhancementActionExchange, exchange: request}, true
+			}
+		}
+		return enhancementAction{}, false
+	}
+	return enhancementAction{}, false
+}
+
+func orderedEnhanceEquipmentByPriority(items []gsitem.Item) []gsitem.Item {
+	result := orderedEnhanceEquipment(items, true)
+	sort.Slice(result, func(i, j int) bool {
+		leftClass, leftSlot := enhancementPriority(result[i])
+		rightClass, rightSlot := enhancementPriority(result[j])
+		if leftClass != rightClass {
+			return leftClass < rightClass
+		}
+		if leftSlot != rightSlot {
+			return leftSlot < rightSlot
+		}
+		return result[i].ID < result[j].ID
+	})
+	return result
 }
 
 func orderedEnhanceEquipment(items []gsitem.Item, combatOnly bool) []gsitem.Item {

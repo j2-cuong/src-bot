@@ -165,7 +165,7 @@ type ResourcesSnapshot struct {
 
 	CanRequestCash             bool
 	CanRequestOrganizationCash bool
-	CanRequestCraftCash        bool
+	CanRequestCraftMaterials   bool
 
 	PeriodKey            string
 	DailyGrantAmount     uint32
@@ -1166,9 +1166,9 @@ func buildResourcesSnapshot(bot *Bot, now time.Time, loginReady bool) ResourcesS
 		snapshot.SaveMoney = state.SaveMoney
 		snapshot.CashKnown = state.HasCash
 	}
-	snapshot.CanRequestCraftCash = bot.operations != nil
+	snapshot.CanRequestCraftMaterials = bot.operations != nil
 	snapshot.CanRequestOrganizationCash = bot.organizer != nil && bot.organizer.cash != nil
-	snapshot.CanRequestCash = snapshot.CanRequestCraftCash || snapshot.CanRequestOrganizationCash
+	snapshot.CanRequestCash = snapshot.CanRequestOrganizationCash
 	if bot.daily != nil {
 		if bot.daily.day != "" {
 			snapshot.PeriodKey = bot.daily.day

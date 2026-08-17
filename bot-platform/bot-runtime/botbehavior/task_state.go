@@ -131,7 +131,7 @@ const (
 
 	TaskIDRepairEquipment       TaskID = "REPAIR_EQUIPMENT"
 	TaskIDClaimDailyEnergy      TaskID = "CLAIM_DAILY_ENERGY"
-	TaskIDClaimCash             TaskID = "CLAIM_CASH"
+	TaskIDClaimCraftMaterials   TaskID = "CLAIM_CRAFT_MATERIALS"
 	TaskIDClaimCraftRecipe      TaskID = "CLAIM_CRAFT_RECIPE"
 	TaskIDCraftCurrentEquipment TaskID = "CRAFT_CURRENT_LEVEL_EQUIPMENT"
 	TaskIDCraftFutureEquipment  TaskID = "CRAFT_FUTURE_LEVEL_EQUIPMENT"
@@ -195,7 +195,7 @@ const (
 
 	TaskPriorityRepairEquipment       = 1000
 	TaskPriorityClaimDailyEnergy      = 990
-	TaskPriorityClaimCash             = 980
+	TaskPriorityClaimCraftMaterials   = 980
 	TaskPriorityClaimCraftRecipe      = 970
 	TaskPriorityCraftCurrentEquipment = 960
 	TaskPriorityCraftFutureEquipment  = 950
@@ -581,21 +581,21 @@ var CurrentTaskDefinitions = []TaskDefinition{
 	maintenanceTask(TaskIDClaimDailyEnergy, TaskPriorityClaimDailyEnergy,
 		[]SnapshotKind{SnapshotResources, SnapshotTeam}, nil,
 		[]LeaseKind{LeaseAction}, "Claim daily gather and make points"),
-	maintenanceTask(TaskIDClaimCash, TaskPriorityClaimCash,
-		[]SnapshotKind{SnapshotCharacter, SnapshotResources}, nil,
-		[]LeaseKind{LeaseAction}, "Claim cash required by a valid downstream plan"),
+	maintenanceTask(TaskIDClaimCraftMaterials, TaskPriorityClaimCraftMaterials,
+		[]SnapshotKind{SnapshotInventory, SnapshotCrafting}, nil,
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, "Claim server-verified craft material targets"),
 	maintenanceTask(TaskIDClaimCraftRecipe, TaskPriorityClaimCraftRecipe,
 		[]SnapshotKind{SnapshotCrafting, SnapshotResources}, nil,
 		[]LeaseKind{LeaseAction}, "Claim a missing required recipe"),
 	maintenanceTask(TaskIDCraftCurrentEquipment, TaskPriorityCraftCurrentEquipment,
 		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotInventory, SnapshotResources, SnapshotCrafting},
-		[]TaskID{TaskIDClaimCash, TaskIDClaimCraftRecipe}, []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog},
+		[]TaskID{TaskIDClaimCraftMaterials, TaskIDClaimCraftRecipe}, []LeaseKind{LeaseAction, LeaseMovement, LeaseItem},
 		"Craft current-level equipment"),
 	periodicMaintenanceTask(TaskIDCraftFutureEquipment, TaskPriorityCraftFutureEquipment,
 		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotInventory, SnapshotResources, SnapshotCrafting},
-		[]TaskID{TaskIDClaimCash, TaskIDClaimCraftRecipe, TaskIDCraftCurrentEquipment},
+		[]TaskID{TaskIDClaimCraftMaterials, TaskIDClaimCraftRecipe, TaskIDCraftCurrentEquipment},
 		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotInventory, SnapshotResources, SnapshotCrafting},
-		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog},
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem},
 		"Craft equipment for a future level"),
 	periodicMaintenanceTask(TaskIDEquipNewEquipment, TaskPriorityEquipNewEquipment,
 		[]SnapshotKind{SnapshotCharacter, SnapshotEquipment, SnapshotInventory}, nil,
@@ -624,9 +624,9 @@ var CurrentTaskDefinitions = []TaskDefinition{
 		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, "Convert crystals required by another valid plan"),
 	periodicMaintenanceTask(TaskIDCraftShell, TaskPriorityCraftShell,
 		[]SnapshotKind{SnapshotCharacter, SnapshotInventory, SnapshotResources, SnapshotCrafting},
-		[]TaskID{TaskIDClaimCash, TaskIDClaimCraftRecipe, TaskIDCraftCurrentEquipment},
+		[]TaskID{TaskIDClaimCraftMaterials, TaskIDClaimCraftRecipe, TaskIDCraftCurrentEquipment},
 		[]SnapshotKind{SnapshotCharacter, SnapshotInventory, SnapshotResources, SnapshotCrafting},
-		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog},
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem},
 		"Craft shells from surplus resources"),
 
 	currentTask(TaskIDAutoAcceptNormalTeam, TaskGroupNormal, TaskPriorityAutoAcceptNormalTeam,
@@ -697,7 +697,7 @@ func taskWatchdogTimeout(id TaskID, group TaskGroup) time.Duration {
 	switch id {
 	case TaskIDAutoAcceptNormalTeam, TaskIDReturnHome:
 		return organizationTaskWatchdogTimeout
-	case TaskIDClaimCash, TaskIDClaimCraftRecipe, TaskIDClaimDailyEnergy,
+	case TaskIDClaimCraftMaterials, TaskIDClaimCraftRecipe, TaskIDClaimDailyEnergy,
 		TaskIDRepairEquipment, TaskIDEquipNewEquipment, TaskIDTradeShell:
 		return defaultTaskWatchdogTimeout
 	case TaskIDCraftCurrentEquipment, TaskIDCraftFutureEquipment, TaskIDCraftShell,

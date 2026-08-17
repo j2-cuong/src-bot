@@ -36,7 +36,9 @@ type skillAllocationRequest struct {
 const (
 	skillAllocationAdmissionCollectWindow = 150 * time.Millisecond
 	skillAllocationAdmissionLeaseTTL      = 45 * time.Second
-	skillAllocationAdmissionMaxConcurrent = 20
+	// Keep most bots available for organization/crafting while a small wave
+	// performs the expensive reset plus dozens of point mutations on each GS.
+	skillAllocationAdmissionMaxConcurrent = 4
 	skillAllocationAdmissionMaxWait       = 30 * time.Second
 )
 
@@ -65,7 +67,7 @@ var processSkillAllocationAdmissions = struct {
 
 // GetProcessSkillAllocationAdmission returns the process-wide reset/allocate
 // lane. A small bounded set of concurrent leases fills the process-wide point
-// budget without letting hundreds of bots reset at once.
+// budget without letting every bot connected to one GameServer reset at once.
 func GetProcessSkillAllocationAdmission(scopes ...string) *SkillAllocationAdmission {
 	scope := "process"
 	if len(scopes) != 0 && strings.TrimSpace(scopes[0]) != "" {
@@ -84,7 +86,7 @@ func GetProcessSkillAllocationAdmission(scopes ...string) *SkillAllocationAdmiss
 }
 
 // ConfigureProcessSkillAllocationAdmission changes only the rate at which new
-// reset cycles begin. The existing cap of 20 active planners is unchanged.
+// reset cycles begin. The bounded active-planner cap is unchanged.
 func ConfigureProcessSkillAllocationAdmission(startsPerSecond float64, burst int) {
 	processSkillAllocationAdmissions.Lock()
 	defer processSkillAllocationAdmissions.Unlock()

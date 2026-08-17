@@ -267,19 +267,20 @@ func (c *Coordinator) Unregister(role string, generation uint64) {
 	c.finalizeReleasedRitualParties(time.Now())
 }
 
-// Plan cập nhật trạng thái của một nhân vật rồi trả về việc phải làm.
-func (c *Coordinator) Plan(role string, snapshot Snapshot, now time.Time) Plan {
+// Observe cập nhật snapshot đồng bộ nhưng không dựng hoặc làm rơi một plan.
+func (c *Coordinator) Observe(role string, snapshot Snapshot, now time.Time) bool {
+	if c == nil {
+		return false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.observeLocked(role, snapshot, now) != nil
+}
 
-	key := strings.ToLower(role)
-	state := c.roles[key]
-	if state == nil {
-		return Plan{}
-	}
-	if snapshot.Generation != state.snapshot.Generation {
-		// Ảnh chụp của một phiên đã chết. Bỏ qua thay vì ghi đè lên phiên mới.
-		return Plan{}
+func (c *Coordinator) observeLocked(role string, snapshot Snapshot, now time.Time) *roleState {
+	state := c.roles[strings.ToLower(strings.TrimSpace(role))]
+	if state == nil || snapshot.Generation != state.snapshot.Generation {
+		return nil
 	}
 	wasFriendReady := state.snapshot.PlayerID != 0
 	state.snapshot = snapshot
@@ -295,6 +296,19 @@ func (c *Coordinator) Plan(role string, snapshot Snapshot, now time.Time) Plan {
 	}
 	c.finishTeamDismissals(now)
 	c.finalizeReleasedRitualParties(now)
+	return state
+}
+
+// Plan cập nhật trạng thái của một nhân vật rồi trả về việc phải làm.
+func (c *Coordinator) Plan(role string, snapshot Snapshot, now time.Time) Plan {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	state := c.observeLocked(role, snapshot, now)
+	if state == nil {
+		// Snapshot của phiên cũ không được ghi đè lên phiên mới.
+		return Plan{}
+	}
 
 	// Trả lời lời mời luôn đi trước mọi việc khác: lời mời tộc hết hạn sau 5
 	// phút và lời mời PT còn ngắn hơn.
@@ -625,17 +639,18 @@ func (c *Coordinator) planForRole(state *roleState, now time.Time) Plan {
 		}
 		return Plan{State: "team_cooldown", Reason: reason}
 	}
-	// Bang chủ chạy FSM bang TRƯỚC FSM tộc: bang chủ luôn đồng thời là một tộc
-	// trưởng, và bang chỉ lập được sau khi tộc đã xong, nên đặt bang trước không
-	// làm chậm tộc mà lại giúp bang không bị FSM tộc chiếm mất lượt khi tộc đã
-	// ở trạng thái chỉ còn chờ.
-	if tong := c.tongForKey(role); tong != nil {
-		if plan := c.stepTong(tong, state, now); !plan.Empty() {
-			return c.appendFriendship(plan, state, now)
-		}
-	}
 	if kin := c.kinForLeader(role); kin != nil {
 		if plan := c.stepKin(kin, state, now); !plan.Empty() {
+			return c.appendFriendship(plan, state, now)
+		}
+		// Bang chủ cũng là tộc trưởng. Không cho FSM bang chiếm lượt trong
+		// khoảng kin post-create đang chờ mời thành viên hoặc bổ nhiệm.
+		if kin.state != kinDone {
+			return c.appendFriendship(Plan{State: kin.state.String(), Reason: "wait_master_kin_done"}, state, now)
+		}
+	}
+	if tong := c.tongForKey(role); tong != nil {
+		if plan := c.stepTong(tong, state, now); !plan.Empty() {
 			return c.appendFriendship(plan, state, now)
 		}
 	}
@@ -1222,9 +1237,8 @@ type KinSummary struct {
 	// được BASEINFO (ví dụ tộc trưởng đang offline).
 	RosterCount     int
 	ConfiguredCount int
-	// FriendDone counts configured roles that exhausted the bounded retry
-	// schedule for every peer. There is no relation-result callback, so this is
-	// delivery progress rather than confirmed friend pairs.
+	// FriendDone counts configured roles whose leader/member friendship edges
+	// were confirmed by the relation-result callback.
 	FriendDone  int
 	FriendTotal int
 	// InviteStatus exposes the deduplicated reason an online configured member
@@ -1296,7 +1310,7 @@ func (c *Coordinator) KinSummaries() []KinSummary {
 			roster = len(leader.snapshot.KinRoster.Members)
 		}
 		friendDone := 0
-		for _, name := range kin.party {
+		for _, name := range kin.spec.MemberNames {
 			if kin.friendDone[strings.ToLower(name)] {
 				friendDone++
 			}
@@ -1327,7 +1341,7 @@ func (c *Coordinator) KinSummaries() []KinSummary {
 			RosterCount:     roster,
 			ConfiguredCount: len(kin.spec.MemberNames),
 			FriendDone:      friendDone,
-			FriendTotal:     len(kin.party),
+			FriendTotal:     len(kin.spec.MemberNames),
 			InviteStatus:    inviteStatus,
 			LeaderOnline:    leader != nil && leader.online,
 			BlockReason:     firstNonEmpty(kin.blockedReason, kin.lastReason),

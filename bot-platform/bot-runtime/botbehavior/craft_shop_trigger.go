@@ -79,6 +79,7 @@ type craftStationSelection struct {
 	TemplateID uint16
 	Name       string
 	NPCID      uint32
+	VisualOnly bool
 	MapID      int32
 	MapIndex   int32
 	NPCPoint   mapdata.Point
@@ -92,7 +93,7 @@ type craftStationDiscoveryTarget struct {
 }
 
 func (station craftStationSelection) valid() bool {
-	return station.TemplateID != 0 && station.NPCID != 0
+	return station.TemplateID != 0 && (station.VisualOnly || station.NPCID != 0)
 }
 
 type craftStationCellKey struct {
@@ -154,14 +155,11 @@ func allowCraftStationIdentityPacket(now time.Time) bool {
 	return true
 }
 
-// CraftShopTrigger opens and confirms a material shop without bypassing the
-// NPC dialog. The controller remains responsible for pacing returned packets.
+// CraftShopTrigger only establishes visual presence at the material vendor.
+// Material mutations go through the server-validated admin bridge.
 type CraftShopTrigger interface {
 	EnsureNearby(now time.Time) (ready bool, err error)
-	NextPacket(shopID int, now time.Time) (packet []byte, ready bool, err error)
-	MarkPacketSent(now time.Time)
-	HandleDialog(script gsitem.UIScript, now time.Time) bool
-	HandleSaleBox(sale gsshop.SaleBox, now time.Time) bool
+	EnsureMaterialNearby(now time.Time) (ready bool, err error)
 	Reset()
 }
 
@@ -169,7 +167,6 @@ type CraftShopTrigger interface {
 // capability-aware station selection and placement telemetry.
 type craftStationTrigger interface {
 	CraftShopTrigger
-	EnsureForAction(shopID int, now time.Time) (ready bool, err error)
 	CurrentStation() craftStationSelection
 	SetOwner(role string)
 }
@@ -252,7 +249,93 @@ func NewNPCShopTrigger(log *botlog.Logger, world *gsworld.World, mover *Mover,
 }
 
 func (t *NPCShopTrigger) EnsureNearby(now time.Time) (bool, error) {
-	return t.EnsureForAction(0, now)
+	return t.EnsureMaterialNearby(now)
+}
+
+func (t *NPCShopTrigger) EnsureMaterialNearby(now time.Time) (bool, error) {
+	if t == nil || t.world == nil || t.mover == nil {
+		return false, fmt.Errorf("craft station is unavailable")
+	}
+	self, known := t.world.Self()
+	if !known {
+		return false, nil
+	}
+	mapID, mapIndex := t.world.MapTemplateID(), t.world.MapIndex()
+	if !t.station.valid() || !t.station.VisualOnly ||
+		t.station.TemplateID != materialVendorTemplateID ||
+		t.station.MapID != mapID || t.station.MapIndex != mapIndex {
+		t.releaseStation()
+		spots := staticCraftStationSpots[mapID][materialVendorTemplateID]
+		var npcPoint mapdata.Point
+		var npcID uint32
+		if npc, found := t.world.NearestByTemplate(materialVendorTemplateID, self.Position); found {
+			npcID = npc.ID
+			npcPoint = mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}
+		} else if len(spots) > 0 {
+			npcPoint = spots[int(t.stableHash()%uint64(len(spots)))]
+		} else {
+			return false, fmt.Errorf("material vendor %d is unavailable on map %d",
+				materialVendorTemplateID, mapID)
+		}
+		standPoint, found := visualCraftStandPoint(t.mover, mapID, npcPoint,
+			materialVendorTemplateID, t.stableHash())
+		if !found {
+			return false, fmt.Errorf("material vendor stand point is unavailable on map %d", mapID)
+		}
+		t.station = craftStationSelection{
+			TemplateID: materialVendorTemplateID,
+			Name:       "grocery",
+			NPCID:      npcID,
+			VisualOnly: true,
+			MapID:      mapID,
+			MapIndex:   mapIndex,
+			NPCPoint:   npcPoint,
+			StandPoint: standPoint,
+		}
+		if t.log != nil {
+			t.log.Event("CRAFT_STATION_SELECTED",
+				"template", materialVendorTemplateID,
+				"station", "grocery",
+				"npc_id", npcID,
+				"visual_only", true,
+				"source", "static_or_live_spawn",
+				"map_id", mapID,
+				"map_index", mapIndex,
+				"npc_x", npcPoint.X,
+				"npc_y", npcPoint.Y,
+				"stand_x", standPoint.X,
+				"stand_y", standPoint.Y)
+		}
+	}
+	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+	if mapdata.PointToCell(from) != mapdata.PointToCell(t.station.StandPoint) {
+		if t.mover.Busy() {
+			t.mover.Tick(now)
+		} else if !now.Before(t.nextMovementAt) {
+			t.mover.GoToExactCell(now, t.station.StandPoint, true)
+			t.nextMovementAt = now.Add(craftStationMoveRetry)
+		}
+		return false, nil
+	}
+	if t.mover.Busy() {
+		t.mover.Stop(now, "at_visual_craft_station")
+	}
+	return true, nil
+}
+
+func visualCraftStandPoint(mover *Mover, mapID int32, npcPoint mapdata.Point,
+	templateID uint16, hash uint64) (mapdata.Point, bool) {
+	npcCell := mapdata.PointToCell(npcPoint)
+	start := int((hash + uint64(templateID)) % uint64(len(craftStationOffsets)))
+	for offsetIndex := range craftStationOffsets {
+		offset := craftStationOffsets[(start+offsetIndex)%len(craftStationOffsets)]
+		cell := mapdata.Cell{X: npcCell.X + offset.X, Y: npcCell.Y + offset.Y}
+		point := mapdata.CellCenter(cell)
+		if walkableServiceStationPoint(mover, mapID, cell, &point) {
+			return point, true
+		}
+	}
+	return mapdata.Point{}, false
 }
 
 func (t *NPCShopTrigger) SetOwner(role string) {
@@ -324,106 +407,18 @@ func (t *NPCShopTrigger) EnsureForAction(shopID int, now time.Time) (bool, error
 }
 
 func (t *NPCShopTrigger) NextPacket(shopID int, now time.Time) ([]byte, bool, error) {
-	if t == nil || t.world == nil || t.mover == nil {
-		return nil, false, fmt.Errorf("material shop trigger is unavailable")
-	}
-	if _, ok := materialShopOptions[shopID]; !ok {
-		return nil, false, fmt.Errorf("unsupported material shop %d", shopID)
-	}
-	nearby, err := t.EnsureForAction(shopID, now)
-	if err != nil || !nearby {
-		return nil, false, err
-	}
-	if t.shopID != shopID {
-		t.resetShop(now, "shop_changed")
-		t.shopID = shopID
-	}
-	if t.terminalErr != nil {
-		return nil, false, t.terminalErr
-	}
-	if t.state == shopTriggerReady {
-		return nil, true, nil
-	}
-	if t.state == shopTriggerAnswerReady {
-		t.nextPacket = shopPacketAnswer
-		return append([]byte(nil), t.answerPacket...), false, nil
-	}
-	if t.state == shopTriggerWaitDialog || t.state == shopTriggerWaitSale {
-		if now.Sub(t.stateSince) < 10*time.Second {
-			return nil, false, nil
-		}
-		t.setState(now, shopTriggerIdle, "receipt_timeout")
-		t.vendorID = 0
-		t.answerPacket = nil
-	}
-
-	vendor, found := t.world.Entity(t.station.NPCID)
-	if !found || vendor.TemplateID != 0 && vendor.TemplateID != t.station.TemplateID {
-		t.releaseStation()
-		return nil, false, nil
-	}
-	self, known := t.world.Self()
-	if !known || mapdata.Distance(
-		mapdata.Point{X: self.Position.X, Y: self.Position.Y},
-		mapdata.Point{X: vendor.Position.X, Y: vendor.Position.Y},
-	) > gsdialog.InteractRadius {
-		return nil, false, nil
-	}
-	t.vendorID = vendor.ID
-	t.nextPacket = shopPacketOpen
-	return gsdialog.BuildOpen(t.vendorID), false, nil
+	return nil, false, fmt.Errorf("material NPC shop packets are disabled")
 }
 
 func (t *NPCShopTrigger) MarkPacketSent(now time.Time) {
-	if t == nil {
-		return
-	}
-	switch t.nextPacket {
-	case shopPacketOpen:
-		t.setState(now, shopTriggerWaitDialog, "open_sent")
-	case shopPacketAnswer:
-		t.setState(now, shopTriggerWaitSale, "answer_sent")
-		t.answerPacket = nil
-	}
-	t.nextPacket = shopPacketNone
 }
 
 func (t *NPCShopTrigger) HandleDialog(script gsitem.UIScript, now time.Time) bool {
-	if t == nil || t.state != shopTriggerWaitDialog || script.UIID != gsitem.UISelectDialog {
-		return false
-	}
-	option := materialShopOptions[t.shopID]
-	index, ok := matchDialogOption(script.Options, option)
-	if !ok {
-		return false
-	}
-	t.answerPacket = gsitem.BuildSelectUI(int32(index), 0, 0, 0)
-	t.setState(now, shopTriggerAnswerReady, "dialog_matched")
-	return true
+	return false
 }
 
 func (t *NPCShopTrigger) HandleSaleBox(sale gsshop.SaleBox, now time.Time) bool {
-	if t == nil || t.state != shopTriggerWaitSale || int(sale.ShopID) != t.shopID {
-		return false
-	}
-	if sale.Scale != 100 || sale.CurrencyType != 1 {
-		t.terminalErr = fmt.Errorf("material shop %d has scale=%d currency=%d, want 100/1",
-			t.shopID, sale.Scale, sale.CurrencyType)
-		if t.log != nil {
-			t.log.Error("CRAFT_SHOP_RECEIPT_REJECTED",
-				"shop", t.shopID,
-				"vendor_id", t.vendorID,
-				"scale", sale.Scale,
-				"currency", sale.CurrencyType,
-				"error", t.terminalErr)
-		}
-		return true
-	}
-	t.setState(now, shopTriggerReady, "sale_box_confirmed")
-	if t.log != nil {
-		t.log.Event("CRAFT_SHOP_READY", "shop", t.shopID, "vendor_id", t.vendorID)
-	}
-	return true
+	return false
 }
 
 func (t *NPCShopTrigger) Reset() {
@@ -843,96 +838,10 @@ func (t *NPCShopTrigger) seekStationSnapshot(self gsworld.Entity, shopID int,
 	} else if t.mover.Busy() {
 		t.mover.Stop(now, "craft_station_discovery_range")
 	}
-	if hasTarget && mapdata.PointToCell(from) == mapdata.PointToCell(spot) {
-		t.requestStationIdentity(target, now)
-	}
 	return false, nil
 }
 
 func (t *NPCShopTrigger) requestStationIdentity(target craftStationDiscoveryTarget, now time.Time) {
-	if t == nil || t.mover == nil || t.mover.send == nil {
-		return
-	}
-	if t.identityAttempts >= craftStationIdentityMax {
-		if t.identityExhaustedLoggedAt.IsZero() ||
-			now.Sub(t.identityExhaustedLoggedAt) >= craftStationIdentityRetry {
-			t.identityExhaustedLoggedAt = now
-			if t.log != nil {
-				t.log.Event("CRAFT_STATION_IDENTITY_EXHAUSTED",
-					"template", target.templateID,
-					"station", target.name,
-					"attempts", t.identityAttempts,
-					"max_attempts", craftStationIdentityMax,
-					"hint", "npc_identity_unresolved_server_side")
-			}
-		}
-		return
-	}
-	if now.Before(t.identityNextAt) {
-		return
-	}
-	targetCell := mapdata.PointToCell(target.point)
-	for _, entity := range t.world.Entities() {
-		if entity.ID == 0 || entity.ID == t.world.SelfID() || entity.Kind == 1 || entity.PlayerID != 0 {
-			continue
-		}
-		point := mapdata.Point{X: entity.Position.X, Y: entity.Position.Y}
-		if mapdata.PointToCell(point) != targetCell {
-			continue
-		}
-		if entity.TemplateID != 0 && entity.TemplateID != target.templateID {
-			if t.identityMismatchLoggedAt.IsZero() ||
-				now.Sub(t.identityMismatchLoggedAt) >= craftStationIdentityRetry {
-				t.identityMismatchLoggedAt = now
-				if t.log != nil {
-					t.log.Event("CRAFT_STATION_NPC_TEMPLATE_MISMATCH",
-						"npc_id", entity.ID,
-						"resolved_template", entity.TemplateID,
-						"expected_template", target.templateID,
-						"station", target.name,
-						"shop", t.shopID,
-						"map_id", t.world.MapTemplateID(),
-						"cell_x", targetCell.X,
-						"cell_y", targetCell.Y,
-						"hint", "npc_resolved_but_does_not_match_catalog")
-				}
-			}
-			continue
-		}
-		if entity.TemplateID != 0 {
-			continue
-		}
-		if !allowCraftStationIdentityPacket(now) {
-			t.identityNextAt = now.Add(craftStationMoveRetry +
-				time.Duration(t.stableHash()%500)*time.Millisecond)
-			return
-		}
-		if err := t.mover.send.Send(buildRequestNpc(entity.ID)); err != nil {
-			if SendThrottled(err) {
-				t.identityNextAt = now.Add(craftStationMoveRetry)
-				return
-			}
-			t.identityAttempts++
-			t.identityNextAt = now.Add(craftStationIdentityRetry)
-			if t.log != nil {
-				t.log.Error("CRAFT_STATION_SYNC_REQUEST_FAIL",
-					"npc_id", entity.ID,
-					"template", target.templateID,
-					"attempt", t.identityAttempts,
-					"error", err)
-			}
-			return
-		}
-		t.identityAttempts++
-		t.identityNextAt = now.Add(craftStationIdentityRetry)
-		if t.log != nil {
-			t.log.Debug("CRAFT_STATION_SYNC_REQUESTED",
-				"npc_id", entity.ID,
-				"template", target.templateID,
-				"attempt", t.identityAttempts)
-		}
-		return
-	}
 }
 
 func (t *NPCShopTrigger) resetIdentityRequest() {

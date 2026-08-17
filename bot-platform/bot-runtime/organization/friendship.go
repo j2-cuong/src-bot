@@ -157,7 +157,7 @@ func (c *Coordinator) ForgetFriendship(role string, generation uint64, friend st
 		}
 	}
 	for _, kin := range c.kins {
-		if friendshipStarPair(kin.spec.LeaderName, kin.party, roleKey, friendKey) {
+		if friendshipStarPair(kin.spec.LeaderName, kin.spec.MemberNames, roleKey, friendKey) {
 			delete(kin.friendDone, roleKey)
 			delete(kin.friendDone, friendKey)
 		}
@@ -211,12 +211,16 @@ func (c *Coordinator) friendshipScopes(state *roleState) []friendshipScope {
 			done:    team.friendDone,
 		})
 	}
-	if kin := c.activeKinIntentFor(role); kin != nil && len(kin.party) != 0 {
-		scopes = append(scopes, friendshipScope{
-			kind: "kin_ritual", name: kin.spec.Name,
-			targets: friendshipStarTargets(kin.party[0], kin.party, role),
-			done:    kin.friendDone,
-		})
+	if kin := c.kins[strings.ToLower(strings.TrimSpace(state.info.KinName))]; kin != nil {
+		leader := c.roleSnapshot(kin.spec.LeaderName)
+		kinID := state.snapshot.Kin.KinID
+		if leader != nil && leader.snapshot.Kin.KinID != 0 && kinID == leader.snapshot.Kin.KinID {
+			scopes = append(scopes, friendshipScope{
+				kind: "kin", name: kin.spec.Name,
+				targets: friendshipStarTargets(kin.spec.LeaderName, kin.spec.MemberNames, role),
+				done:    kin.friendDone,
+			})
+		}
 	}
 	if tong := c.activeTongIntentFor(role); tong != nil && len(tong.party) != 0 {
 		scopes = append(scopes, friendshipScope{
@@ -398,42 +402,32 @@ func (c *Coordinator) friendshipRetryDelay(attempt int) time.Duration {
 	return base * time.Duration(1<<(attempt-1))
 }
 
-// resetFriendshipGeneration makes both directions retry after either endpoint
-// reconnects. Relation data is loaded per session, so an exhausted budget from
-// the previous generation is not evidence for the new one.
+// resetFriendshipGeneration drops only flights owned by the disconnected
+// endpoint. A confirmed server relation survives session generations; an
+// authoritative friend snapshot calls ForgetFriendship if it was removed.
 func (c *Coordinator) resetFriendshipGeneration(roleKey string) {
 	roleKey = friendshipKey(roleKey)
-	delete(c.friendRetries, roleKey)
 	delete(c.lastFriendAction, roleKey)
+	if retries := c.friendRetries[roleKey]; retries != nil {
+		for target, retry := range retries {
+			if !retry.confirmed {
+				delete(retries, target)
+			}
+		}
+		if len(retries) == 0 {
+			delete(c.friendRetries, roleKey)
+		}
+	}
 	// Sequence counters deliberately survive reconnects. Generation is also
 	// folded into the request id, while the monotonic sequence keeps old
 	// callbacks from matching later flights after retries resume.
 	for sender, retries := range c.friendRetries {
-		delete(retries, roleKey)
+		if retry, exists := retries[roleKey]; exists && !retry.confirmed {
+			delete(retries, roleKey)
+		}
 		if len(retries) == 0 {
 			delete(c.friendRetries, sender)
 		}
-	}
-	for _, team := range c.teams {
-		if containsFold(team.spec.MemberNames, roleKey) {
-			clearFriendshipDone(team.friendDone, team.spec.MemberNames)
-		}
-	}
-	for _, kin := range c.kins {
-		if containsFold(kin.party, roleKey) {
-			clearFriendshipDone(kin.friendDone, kin.party)
-		}
-	}
-	for _, tong := range c.tongs {
-		if containsFold(tong.party, roleKey) {
-			clearFriendshipDone(tong.friendDone, tong.party)
-		}
-	}
-}
-
-func clearFriendshipDone(done map[string]bool, members []string) {
-	for _, name := range members {
-		delete(done, friendshipKey(name))
 	}
 }
 

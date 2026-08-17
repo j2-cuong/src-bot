@@ -2436,11 +2436,6 @@ func (o *Onboarder) sendAddSkillPoint(now time.Time, points int32, source string
 			firstDeferred := o.routeRetryAt.IsZero()
 			retryDelay := o.config.OnboardRetryDelay
 			o.routeRetryAt = now.Add(retryDelay)
-			// Do not consume the one-shot route deadline while the shared
-			// packet governor is deliberately deferring the first request.
-			if retryDelay > 0 && !o.stateDeadline.IsZero() {
-				o.stateDeadline = o.stateDeadline.Add(retryDelay)
-			}
 			if firstDeferred {
 				o.log.Debug("ONBOARD_ROUTE_SEND_DEFERRED",
 					"state", o.state.name(),
@@ -2452,11 +2447,12 @@ func (o *Onboarder) sendAddSkillPoint(now time.Time, points int32, source string
 		o.fail(now, "skill_point_send_failed", "error", err.Error())
 		return
 	}
-	if o.routeTries == 0 {
+	firstSend := o.routeTries == 0
+	o.routeTries++
+	if firstSend {
 		// Confirmation timeout starts only after the first packet was actually sent.
 		o.resetStateClock(now)
 	}
-	o.routeTries++
 	o.routeRetryAt = now.Add(o.config.OnboardRetryDelay)
 	o.log.Event("ONBOARD_ROUTE_REQUESTED",
 		"state", o.state.name(), "action", "add_skill_point",
@@ -2954,6 +2950,13 @@ func (o *Onboarder) resumeThrottleClock(now time.Time) {
 
 func (o *Onboarder) resetStateClock(now time.Time) {
 	o.stateSince = now
+	// route_verify may spend an arbitrary amount of time queued behind the
+	// process-wide packet governor. It owns no confirmation timeout until the
+	// first skill-point request has actually left the client.
+	if o.state == onboardRouteVerify && o.routeTries == 0 {
+		o.stateDeadline = time.Time{}
+		return
+	}
 	limit := o.stateTimeout(o.state)
 	if limit <= 0 {
 		o.stateDeadline = time.Time{}

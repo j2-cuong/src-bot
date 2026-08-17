@@ -48,6 +48,7 @@ type shardBridgeRequest struct {
 	TeamNumber      uint16                              `json:"team_number,omitempty"`
 	ShopID          int                                 `json:"shop_id,omitempty"`
 	GoodsID         int                                 `json:"goods_id,omitempty"`
+	GoodsTargets    []adminqueue.CraftGoodsTarget       `json:"goods_targets,omitempty"`
 	ItemIDs         []uint32                            `json:"item_ids,omitempty"`
 	EquipmentID     uint32                              `json:"equipment_id,omitempty"`
 	OldID           uint32                              `json:"old_id,omitempty"`
@@ -225,6 +226,9 @@ func (broker *shardBridgeBroker) process(input shardBridgeRequest) (response sha
 		requestID, err = broker.admin.RequestPartyDailyResourceWithID(input.IdempotencyKey, input.Role, input.TeamNumber, now)
 	case "admin_craft_cash":
 		requestID, err = broker.admin.RequestCraftGoodsCashWithID(input.IdempotencyKey, input.Role, input.ShopID, input.GoodsID, input.Count, now)
+	case "admin_craft_targets":
+		requestID, err = broker.admin.RequestCraftGoodsTargetBatchWithID(
+			input.IdempotencyKey, input.Role, input.GoodsTargets, now)
 	case "admin_recycle":
 		requestID, err = broker.admin.RequestRecycleCraftItemsWithID(input.IdempotencyKey, input.Role, input.ItemIDs, now)
 	case "admin_kimte":
@@ -317,6 +321,7 @@ func (broker *shardBridgeBroker) finishMutation(requestID string, done chan stru
 func shardBridgeMutation(action string) bool {
 	switch action {
 	case "grant_item", "grant_mantle", "grant_cash", "admin_lifeskill", "admin_daily", "admin_craft_cash",
+		"admin_craft_targets",
 		"admin_recycle", "admin_kimte", "admin_exchange", "admin_exchange_from", "admin_enhance",
 		"admin_transfer", "admin_reset_skill", "admin_book_purchase", "admin_book_train",
 		"admin_reset_pk", "activity_buyback_request", "defense_publish",
@@ -978,6 +983,14 @@ func (client *shardBridgeClient) RequestPartyDailyResource(role string, team uin
 }
 func (client *shardBridgeClient) RequestCraftGoodsCash(role string, shopID, goodsID, count int, now time.Time) (string, error) {
 	return client.request(shardBridgeRequest{Action: "admin_craft_cash", Role: role, ShopID: shopID, GoodsID: goodsID, Count: count}, now)
+}
+
+func (client *shardBridgeClient) RequestCraftGoodsTargetBatch(role string,
+	goods []adminqueue.CraftGoodsTarget, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{
+		Action: "admin_craft_targets", Role: role,
+		GoodsTargets: append([]adminqueue.CraftGoodsTarget(nil), goods...),
+	}, now)
 }
 func (client *shardBridgeClient) RequestRecycleCraftItems(role string, itemIDs []uint32, now time.Time) (string, error) {
 	return client.request(shardBridgeRequest{Action: "admin_recycle", Role: role, ItemIDs: itemIDs}, now)

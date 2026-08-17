@@ -279,13 +279,13 @@ func parseCraftProduct(cells []string, header map[string]int, index int) (CraftP
 }
 
 func loadCraftShopItems(gameServerDir string) (map[gsitem.Template]CraftShopItem, error) {
-	prices, err := loadCraftItemPrices(craftSettingPath(gameServerDir,
+	settings, err := loadCraftItemSettings(craftSettingPath(gameServerDir,
 		craftStuffRelativePath, craftStuffPackagePath))
 	if err != nil {
 		return nil, err
 	}
 	goods, err := loadCraftGoods(craftSettingPath(gameServerDir,
-		craftGoodsRelativePath, craftGoodsPackagePath), prices)
+		craftGoodsRelativePath, craftGoodsPackagePath), settings)
 	if err != nil {
 		return nil, err
 	}
@@ -347,7 +347,12 @@ func loadCraftShopItems(gameServerDir string) (map[gsitem.Template]CraftShopItem
 	return items, nil
 }
 
-func loadCraftGoods(path string, prices map[gsitem.Template]uint64) (map[int]CraftShopItem, error) {
+type craftItemSetting struct {
+	Price uint64
+	Bound bool
+}
+
+func loadCraftGoods(path string, settings map[gsitem.Template]craftItemSetting) (map[int]CraftShopItem, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open goods table: %w", err)
@@ -376,8 +381,8 @@ func loadCraftGoods(path string, prices map[gsitem.Template]uint64) (map[int]Cra
 		if err != nil {
 			return nil, recipeCellError(path, lineNumber, err)
 		}
-		price, priced := prices[template]
-		if !priced || price == 0 {
+		setting, priced := settings[template]
+		if !priced || setting.Price == 0 {
 			continue
 		}
 		series, err := tabUintOptional(cells, header, "Series", 8)
@@ -394,9 +399,9 @@ func loadCraftGoods(path string, prices map[gsitem.Template]uint64) (map[int]Cra
 		goods[int(id)] = CraftShopItem{
 			Template: template,
 			GoodsID:  int(id),
-			Price:    price,
+			Price:    setting.Price,
 			Series:   uint8(series),
-			Bound:    bind == 1,
+			Bound:    bind == 1 || setting.Bound,
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -405,7 +410,7 @@ func loadCraftGoods(path string, prices map[gsitem.Template]uint64) (map[int]Cra
 	return goods, nil
 }
 
-func loadCraftItemPrices(path string) (map[gsitem.Template]uint64, error) {
+func loadCraftItemSettings(path string) (map[gsitem.Template]craftItemSetting, error) {
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open material item table: %w", err)
@@ -417,12 +422,12 @@ func loadCraftItemPrices(path string) (map[gsitem.Template]uint64, error) {
 		return nil, fmt.Errorf("read material item header: %w", scanner.Err())
 	}
 	header := tabHeader(scanner.Text())
-	for _, name := range []string{"Genre", "DetailType", "ParticularType", "Level", "Price"} {
+	for _, name := range []string{"Genre", "DetailType", "ParticularType", "Level", "Price", "BindType"} {
 		if _, ok := header[name]; !ok {
 			return nil, fmt.Errorf("material item table is missing column %q", name)
 		}
 	}
-	prices := make(map[gsitem.Template]uint64, 220)
+	settings := make(map[gsitem.Template]craftItemSetting, 220)
 	lineNumber := 1
 	for scanner.Scan() {
 		lineNumber++
@@ -435,12 +440,19 @@ func loadCraftItemPrices(path string) (map[gsitem.Template]uint64, error) {
 		if err != nil {
 			return nil, recipeCellError(path, lineNumber, err)
 		}
-		prices[template] = price
+		bind, err := tabUintOptional(cells, header, "BindType", 8)
+		if err != nil || bind > 1 {
+			if err == nil {
+				err = fmt.Errorf("BindType must be 0 or 1")
+			}
+			return nil, recipeCellError(path, lineNumber, err)
+		}
+		settings[template] = craftItemSetting{Price: price, Bound: bind == 1}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("read material item table: %w", err)
 	}
-	return prices, nil
+	return settings, nil
 }
 
 func tabShopTemplate(cells []string, header map[string]int) (gsitem.Template, error) {

@@ -128,8 +128,8 @@ type kinRuntime struct {
 	inviteWaitGeneration uint64
 	inviteSkipReasons    map[string]kinInviteSkip
 
-	// friendDone[role] is true after the bounded leader/member star is exhausted
-	// for the currently frozen founding party. It is not server success.
+	// friendDone[role] is true after the server confirmed every configured
+	// leader/member friendship edge owned by that role.
 	friendDone map[string]bool
 }
 
