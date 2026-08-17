@@ -76,6 +76,9 @@ type Traveler struct {
 	// Missing driver syncs used to produce one line per behavior tick. Keep the
 	// diagnostic useful without flooding the console while the bot walks there.
 	lastDriverMissingLog time.Time
+	// lastEnvoyUnreachableLog giãn cách log khi cả ô riêng lẫn tâm điểm hẹn đều
+	// không có đường đi.
+	lastEnvoyUnreachableLog time.Time
 	// slot quyết định chỗ đứng riêng quanh NPC để nhiều bot không chồng hình.
 	slot int
 }
@@ -364,6 +367,13 @@ func (t *Traveler) logDriverMissing(now time.Time, mapID int32, target mapdata.P
 		"reason", "no_static_spawn")
 }
 
+// envoyGatherRadius là bán kính coi như "đã tập kết ở chỗ Đặc sứ" khi không định
+// tuyến được tới đúng ô riêng của mình.
+//
+// Phải nhỏ hơn organization.Config.EnvoyRadius (600 MPS) — đó mới là điều kiện
+// THẬT mà FSM tộc/bang dùng để chốt partyAtEnvoy. Giữ 480 để còn dư biên an toàn.
+const envoyGatherRadius = 480.0
+
 // tickAtDestination xử lý phần sau khi đã ở Dương Châu.
 func (t *Traveler) tickAtDestination(now time.Time, selfPoint mapdata.Point) bool {
 	target := t.envoySlot()
@@ -382,10 +392,71 @@ func (t *Traveler) tickAtDestination(now time.Time, selfPoint mapdata.Point) boo
 	if t.phase != travelToEnvoy {
 		t.setPhase(now, travelToEnvoy, "walk_to_envoy")
 	}
-	if !t.mover.Busy() {
-		t.mover.GoTo(now, target, true)
+	if t.mover.Busy() {
+		return true
 	}
+	if t.mover.GoTo(now, target, true) {
+		return true
+	}
+	// GoTo vừa từ chối và KHÔNG có gì đang chạy. Mover trả false im lặng khi ô
+	// đích sau khi nắn về ô đi được lại chính là ô bot đang đứng (mover.go: "Đích
+	// rơi đúng ô bot đang đứng"), trong khi hàm này đo khoảng cách tới điểm CHƯA
+	// nắn. Hai bên không bao giờ đồng ý, và vòng lặp cũ bỏ qua giá trị trả về nên
+	// cứ thử lại tới khi TravelTimeout (180s) xé đội rồi lập lại từ đầu.
+	//
+	// Đo 17/08/2026: char_id=4e5d3e672759 (tộc trưởng ThiếtKỵ) lặp đúng chu kỳ 3
+	// phút travel_timeout_teardown -> solo_party_ready 11 lần trong 32 phút, phát
+	// 2.659 lần "organization_travel_pending/movement_in_progress" mà KHÔNG có
+	// một sự kiện MOVE nào. Tộc ThiếtKỵ vì vậy không bao giờ được lập.
+	//
+	// Đứng rải là để bot không chồng hình, không phải điều kiện nghiệp vụ. Đã ở
+	// trong bán kính tập kết thì coi như tới nơi thay vì kẹt vĩnh viễn.
+	center := mapdata.Point{X: t.config.OrganizationEnvoyX, Y: t.config.OrganizationEnvoyY}
+	if mapdata.Distance(selfPoint, center) <= envoyGatherRadius {
+		t.setPhase(now, travelArrived, "envoy_slot_unroutable")
+		t.log.Event("ORG_TRAVEL_ARRIVED",
+			"map_id", t.world.MapTemplateID(), "x", selfPoint.X, "y", selfPoint.Y,
+			"reason", "envoy_slot_unroutable",
+			"slot_x", target.X, "slot_y", target.Y,
+			"center_distance", int(mapdata.Distance(selfPoint, center)))
+		return true
+	}
+	// Còn ở xa thật: nhắm vào tâm điểm hẹn để ít nhất vào được trong bán kính tập
+	// kết, rồi vòng sau mới nắn về ô riêng.
+	if t.mover.GoTo(now, center, true) {
+		return true
+	}
+	t.logEnvoyUnreachable(now, selfPoint, target, center)
 	return true
+}
+
+// logEnvoyUnreachable báo đúng một lần mỗi 30 giây khi cả ô riêng lẫn tâm điểm
+// hẹn đều không định tuyến được, để lỗi này không còn im lặng như trước.
+//
+// Có ghi kèm mốc throttle của Mover. Bản trước không ghi, và đó là lý do 37 dòng
+// ORG_TRAVEL_ENVOY_UNREACHABLE của log phase9 bị đọc sai thành "địa hình không có
+// đường": thủ phạm thật là giờ nghỉ đi lang thang 45-180 giây, vì rest() hẹn giờ
+// bằng chính nextAction mà goTo lại lấy nextAction làm van chặn. Có hai con số này
+// trong log thì lần sau phân biệt được ngay hai nguyên nhân.
+func (t *Traveler) logEnvoyUnreachable(now time.Time, selfPoint, slot, center mapdata.Point) {
+	const interval = 30 * time.Second
+	if !t.lastEnvoyUnreachableLog.IsZero() && now.Sub(t.lastEnvoyUnreachableLog) < interval {
+		return
+	}
+	t.lastEnvoyUnreachableLog = now
+	throttleFor := 0
+	if rest := t.mover.WanderRestUntil(); rest.After(now) {
+		throttleFor = int(rest.Sub(now).Seconds())
+	}
+	t.log.Error("ORG_TRAVEL_ENVOY_UNREACHABLE",
+		"map_id", t.world.MapTemplateID(),
+		"x", selfPoint.X, "y", selfPoint.Y,
+		"slot_x", slot.X, "slot_y", slot.Y,
+		"center_x", center.X, "center_y", center.Y,
+		"slot_index", t.slot,
+		"center_distance", int(mapdata.Distance(selfPoint, center)),
+		"mover_state", t.mover.StateName(),
+		"mover_throttled_seconds", throttleFor)
 }
 
 // envoySlot chia cho mỗi bot một chỗ đứng riêng trên vòng tròn quanh NPC.

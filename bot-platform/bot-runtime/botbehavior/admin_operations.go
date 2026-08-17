@@ -38,6 +38,15 @@ type AdminOperations interface {
 	// Toạ độ là MPS thế giới; đổi bản đồ chỉ server làm được nên phải đi qua
 	// cầu này thay vì gửi gói di chuyển.
 	RequestRallyTeleport(role string, mapID, x, y int32, now time.Time) (string, error)
+	// RequestRallyRevive nhờ GameServer hồi sinh nhân vật TẠI CHỖ trên chiến
+	// trường, không dời vị trí. Chết thì hồi sinh rồi chạy bộ ra đánh tiếp, giống
+	// cơ chế Tống Kim; chỉ hoạt động săn boss mới được dùng Càn Khôn Phù.
+	RequestRallyRevive(role string, mapID int32, now time.Time) (string, error)
+	// RequestMantleLadderRefresh nhờ GameServer mở một lượt phi phong cho cả hạm
+	// đội. Xem adminqueue.OpMantleLadderRefresh: cấp bậc phi phong lấy từ Xếp
+	// Hạng tài phú, mà xếp hạng là dữ liệu toàn cụm nên chỉ Gamecenter làm mới
+	// được.
+	RequestMantleLadderRefresh(role, runID string, epoch uint64, now time.Time) (string, error)
 	RequestDuLongReputeConvert(role, periodKey string, tokenLevel, camp, class uint8,
 		generation uint64, now time.Time) (string, error)
 	NextActivityBuyback(role string, now time.Time) (adminqueue.ActivityBuybackCandidate, bool, string)

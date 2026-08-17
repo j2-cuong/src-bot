@@ -10,7 +10,6 @@ import (
 
 	"kiemthe/bot-platform/bot-runtime/botlog"
 	"kiemthe/bot-platform/bot-runtime/grantqueue"
-	"kiemthe/bot-platform/bot-runtime/gsdialog"
 	"kiemthe/bot-platform/bot-runtime/gsfaction"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -27,9 +26,19 @@ const (
 	mantleEquipWait           = 20 * time.Second
 	mantleEgressDeadline      = 2 * time.Minute
 	mantleEgressMaximumRadius = 24
+	// Chỗ đứng và chốt vị trí của phi phong dùng CHUNG vành dịch vụ với Dã Luyện
+	// Đại Sư và các quầy nguyên liệu — xem serviceStandMinimumRadiusCells trong
+	// craft_shop_trigger.go. Bot không đối thoại với Tạ Hiền; nó gọi thẳng lên
+	// server, nên chốt chỉ cần chứng minh "đang đứng quanh Tiền Trang".
+	//
+	// Chốt cũ ở đây là max(dx, dy) == 1, tức đúng 8 ô kề NPC, trong khi vành đứng
+	// mà bộ điều khiển này chọn cách NPC ít nhất 4 ô: điều kiện KHÔNG BAO GIỜ
+	// đúng, nên bot đi tới Tiền Trang rồi đứng im cho tới khi hết hạn 60 phút của
+	// lượt chạy mà không gửi nổi một yêu cầu nào.
+
 	// One GameServer currently commits at most one grant receipt every three
-	// seconds. Sixty minutes keeps a 960-bot fleet bounded while allowing the
-	// occupied eight-cell station queue to drain on a single GS.
+	// seconds. Sixty minutes keeps a 960-bot fleet bounded while the station
+	// queue drains on a single GS.
 	mantleRunMaximumAge = 60 * time.Minute
 )
 
@@ -818,6 +827,10 @@ func (controller *MantleController) beginEgress(now time.Time, reason string) bo
 	}
 	npcCell := mapdata.PointToCell(npcPoint)
 	selfCell := mapdata.PointToCell(mapdata.Point{X: self.Position.X, Y: self.Position.Y})
+	// Chỉ phải dọn chỗ khi nhân vật đang đứng sát mặt NPC. Chỗ đứng do
+	// mantleStation.reserve cấp luôn cách NPC ít nhất serviceStandMinimumRadiusCells ô,
+	// nên nhánh này không còn chạy trong luồng thường — giữ lại làm đường phục hồi
+	// cho phiên khôi phục từ checkpoint với vị trí cũ.
 	if max(abs32(selfCell.X-npcCell.X), abs32(selfCell.Y-npcCell.Y)) > 1 {
 		station.release()
 		return false
@@ -977,7 +990,7 @@ func (controller *MantleController) selectEgressPoint(self gsworld.Entity, now t
 		ringCount := radius * 8
 		start := int((hash + uint64(radius)*131) % uint64(ringCount))
 		for index := 0; index < ringCount; index++ {
-			offset := mantleRingOffset(radius, (start+index)%ringCount)
+			offset := serviceRingOffset(radius, (start+index)%ringCount)
 			cell := mapdata.Cell{X: npcCell.X + offset.X, Y: npcCell.Y + offset.Y}
 			point := mapdata.CellCenter(cell)
 			if station.mover.router != nil && station.mover.router.Known(mapID) {
@@ -1004,20 +1017,6 @@ func (controller *MantleController) selectEgressPoint(self gsworld.Entity, now t
 		}
 	}
 	return false
-}
-
-func mantleRingOffset(radius, index int) mapdata.Cell {
-	side := radius * 2
-	switch {
-	case index < side:
-		return mapdata.Cell{X: int32(-radius + index), Y: int32(-radius)}
-	case index < side*2:
-		return mapdata.Cell{X: int32(radius), Y: int32(-radius + index - side)}
-	case index < side*3:
-		return mapdata.Cell{X: int32(radius - index + side*2), Y: int32(radius)}
-	default:
-		return mapdata.Cell{X: int32(-radius), Y: int32(radius - index + side*3)}
-	}
 }
 
 func (controller *MantleController) releaseEgressReservation() {
@@ -1121,10 +1120,11 @@ func (station *mantleStation) ensure(now time.Time) (bool, error) {
 	if station.mover.Busy() {
 		station.mover.Stop(now, "at_money_bank")
 	}
-	npcCell := mapdata.PointToCell(station.npcPoint)
-	selfCell := mapdata.PointToCell(from)
-	dx, dy := abs32(selfCell.X-npcCell.X), abs32(selfCell.Y-npcCell.Y)
-	return max(dx, dy) == 1, nil
+	// Phản chiếu đúng chốt của server trong
+	// bot_item_grant.lua:ValidateMoneyBankProximity. Hai bên phải dùng chung một
+	// ngưỡng, nếu không thì bot hoặc tự chặn mình, hoặc gửi một yêu cầu chắc chắn
+	// bị từ chối.
+	return withinServiceStationBand(from, station.npcPoint), nil
 }
 
 func (station *mantleStation) keep(now time.Time) bool {
@@ -1167,28 +1167,36 @@ func (station *mantleStation) selectLive(self gsworld.Entity, now time.Time) (bo
 	return false, true
 }
 
+// reserve nhận MỘT ô đứng riêng cho nhân vật này trong đĩa quanh Tạ Hiền.
+//
+// Quét cả đĩa từ mantleStandMinimumRadius tới mantleServiceCellRadius chứ không
+// dùng vành craftStationOffsets 28 ô như trước. Lý do: một GS có hơn 140 bot,
+// mà 28 chỗ thì 112 con còn lại không có ô nào để nhận — chúng dồn về đúng điểm
+// tìm kiếm cấu hình và đứng chồng lên nhau. Đĩa bán kính 16 cho 8 × (2+3+…+16) =
+// 1.080 ô ứng viên, thừa cho cả hạm đội.
+//
+// Điểm bắt đầu lấy theo băm của tên vai và toạ độ NPC, nên hai bot khác nhau bắt
+// đầu ở hai chỗ khác nhau và bám ổn định vào ô của mình giữa các lần chạy.
 func (station *mantleStation) reserve(npc gsworld.Entity, entities []gsworld.Entity, hash uint64, now time.Time) bool {
 	npcPoint := mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}
 	npcCell := mapdata.PointToCell(npcPoint)
-	start := int((hash + uint64(uint32(npcCell.X))*33 + uint64(uint32(npcCell.Y))*97) %
-		uint64(len(craftStationOffsets)))
-	for offsetIndex := range craftStationOffsets {
-		offset := craftStationOffsets[(start+offsetIndex)%len(craftStationOffsets)]
-		cell := mapdata.Cell{X: npcCell.X + offset.X, Y: npcCell.Y + offset.Y}
+	mapID := station.world.MapTemplateID()
+	mapIndex := station.world.MapIndex()
+	seed := hash + uint64(uint32(npcCell.X))*33 + uint64(uint32(npcCell.Y))*97
+	return forEachServiceStandCell(npcCell, seed, func(cell mapdata.Cell) bool {
 		point := mapdata.CellCenter(cell)
-		if station.mover.router != nil && station.mover.router.Known(station.world.MapTemplateID()) {
-			walkable, ok := station.mover.router.NearestWalkable(station.world.MapTemplateID(), point)
-			if !ok || mapdata.PointToCell(walkable) != cell {
-				continue
-			}
-			point = walkable
+		if !walkableServiceStationPoint(station.mover, mapID, cell, &point) {
+			return false
 		}
-		if stationCellOccupied(cell, entities, station.world.SelfID()) {
-			continue
+		// Ô sinh của một NPC dịch vụ khác cũng phải chừa ra, nếu không bot đứng
+		// đè lên chính con NPC đó.
+		if staticCraftStationCellOccupied(mapID, cell) ||
+			stationCellOccupied(cell, entities, station.world.SelfID()) {
+			return false
 		}
-		key := craftStationCellKey{mapID: station.world.MapTemplateID(), mapIndex: station.world.MapIndex(), cellX: cell.X, cellY: cell.Y}
+		key := craftStationCellKey{mapID: mapID, mapIndex: mapIndex, cellX: cell.X, cellY: cell.Y}
 		if !reserveCraftStationCell(key, station.token, now) {
-			continue
+			return false
 		}
 		station.npcID = npc.ID
 		station.npcPoint = npcPoint
@@ -1196,8 +1204,7 @@ func (station *mantleStation) reserve(npc gsworld.Entity, entities []gsworld.Ent
 		station.reservation = key
 		station.reserved = true
 		return true
-	}
-	return false
+	})
 }
 
 func (station *mantleStation) seekConfigured(self gsworld.Entity, now time.Time) (bool, error) {
@@ -1211,9 +1218,30 @@ func (station *mantleStation) seekConfigured(self gsworld.Entity, now time.Time)
 	if len(spots) == 0 {
 		return false, errors.New("money bank map occurrence is unknown")
 	}
-	target := spots[int(mantleStableHash(station.role)%uint64(len(spots)))]
+	hash := mantleStableHash(station.role)
+	spot := spots[int(hash%uint64(len(spots)))]
+	// Đi tới một ô LỆCH quanh điểm cấu hình, không đi tới đúng điểm đó.
+	//
+	// Trong lúc dò tìm, thực thể NPC chưa nằm trong ảnh chụp thế giới nên chưa đặt
+	// được ô đứng thật. Nếu mọi bot cùng nhắm đúng một toạ độ thì cả đám dồn về
+	// một chỗ — đúng hiện tượng "tất cả bot lẫn NPC cùng một vị trí, đè lên nhau".
+	// Lệch theo băm tên vai thì mỗi con có một đích riêng ngay từ bước dò.
+	spotCell := mapdata.PointToCell(spot)
+	radius := serviceStandMinimumRadiusCells +
+		int(hash%uint64(serviceStandMaximumRadiusCells-serviceStandMinimumRadiusCells+1))
+	ringCount := radius * 8
+	offset := serviceRingOffset(radius, int((hash/7)%uint64(ringCount)))
+	target := mapdata.CellCenter(mapdata.Cell{X: spotCell.X + offset.X, Y: spotCell.Y + offset.Y})
+	if station.mover.router != nil && station.mover.router.Known(station.world.MapTemplateID()) {
+		if walkable, ok := station.mover.router.NearestWalkable(
+			station.world.MapTemplateID(), target); ok {
+			target = walkable
+		} else {
+			target = spot
+		}
+	}
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if mapdata.Distance(from, target) > gsdialog.InteractRadius {
+	if !withinServiceStationBand(from, target) {
 		if station.mover.Busy() {
 			station.mover.Tick(now)
 		} else if !now.Before(station.nextMove) {

@@ -42,6 +42,8 @@ type shardBridgeRequest struct {
 	Offline         []shardBridgeOnline                 `json:"offline,omitempty"`
 	Template        grantqueue.Template                 `json:"template,omitempty"`
 	Mantle          grantqueue.MantleRequest            `json:"mantle,omitempty"`
+	MantleRunID     string                              `json:"mantle_run_id,omitempty"`
+	MantleEpoch     uint64                              `json:"mantle_epoch,omitempty"`
 	Count           int                                 `json:"count,omitempty"`
 	Target          uint64                              `json:"target,omitempty"`
 	RecipeID        uint16                              `json:"recipe_id,omitempty"`
@@ -261,6 +263,11 @@ func (broker *shardBridgeBroker) process(input shardBridgeRequest) (response sha
 	case "admin_rally_teleport":
 		requestID, err = broker.admin.RequestRallyTeleportWithID(input.IdempotencyKey,
 			input.Role, input.RallyMapID, input.RallyX, input.RallyY, now)
+	case "admin_rally_revive":
+		requestID, err = broker.admin.RequestRallyRevive(input.Role, input.RallyMapID, now)
+	case "admin_mantle_ladder":
+		requestID, err = broker.admin.RequestMantleLadderRefresh(input.Role,
+			input.MantleRunID, input.MantleEpoch, now)
 	case "activity_buyback_next":
 		response.Buyback, response.Found, response.Reason =
 			broker.admin.NextActivityBuyback(input.Role, now)
@@ -325,7 +332,7 @@ func shardBridgeMutation(action string) bool {
 		"admin_recycle", "admin_kimte", "admin_exchange", "admin_exchange_from", "admin_enhance",
 		"admin_transfer", "admin_reset_skill", "admin_book_purchase", "admin_book_train",
 		"admin_reset_pk", "activity_buyback_request", "defense_publish",
-		"admin_rally_teleport":
+		"admin_rally_teleport", "admin_rally_revive":
 		return true
 	default:
 		return false
@@ -1027,6 +1034,19 @@ func (client *shardBridgeClient) RequestRallyTeleport(role string, mapID, x, y i
 		Action: "admin_rally_teleport", Role: role,
 		RallyMapID: mapID, RallyX: x, RallyY: y,
 	}, now)
+}
+func (client *shardBridgeClient) RequestRallyRevive(role string, mapID int32, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{
+		Action: "admin_rally_revive", Role: role, RallyMapID: mapID,
+	}, now)
+}
+func (client *shardBridgeClient) RequestMantleLadderRefresh(role, runID string,
+	epoch uint64, now time.Time) (string, error) {
+	// runID cũng là khoá idempotency: chỉ một lượt được mở dù nhiều shard cùng xin.
+	return client.requestWithID(shardBridgeRequest{
+		Action: "admin_mantle_ladder", Role: role,
+		MantleRunID: runID, MantleEpoch: epoch,
+	}, now, runID)
 }
 func (client *shardBridgeClient) RequestDuLongReputeConvert(role, periodKey string,
 	tokenLevel, camp, class uint8, generation uint64, now time.Time) (string, error) {

@@ -732,6 +732,48 @@ func (scheduler *TaskScheduler) Leases() SchedulerState {
 	return scheduler.leases
 }
 
+// RearmTask xoá hạn chờ ĐANG TỒN của một tác vụ đang nghỉ, để nhịp Reconcile kế
+// tiếp đánh giá lại nó từ ảnh chụp có thẩm quyền.
+//
+// Đây KHÔNG phải "bắt chạy". Quyền quyết định vẫn thuộc hàm reconcile của tác vụ
+// và ảnh chụp của server; hàm này chỉ bỏ cái đồng hồ lùi mà một phiên trước để
+// lại. Dùng cho bước soát trạng thái lúc đăng nhập: sau khi chạy lại
+// loginprobe.exe, một nhân vật còn dở việc phải được xét lại ngay chứ không phải
+// chờ hết bậc thang lùi của phiên cũ.
+//
+// Các trạng thái cố ý KHÔNG chạm tới:
+//   - WAITING_RECEIPT/RUNNING/WAITING_SNAPSHOT: có thao tác đang bay, xoá hàng rào
+//     ở đây là mở đường cho một lệnh gửi hai lần.
+//   - DONE_FOR_PERIOD: đó là "đã làm xong trong kỳ này". Rearm nó là làm lại một
+//     lượt nhận thưởng/nhận tài nguyên đã nhận.
+func (scheduler *TaskScheduler) RearmTask(id TaskID, reason string) bool {
+	if scheduler == nil {
+		return false
+	}
+	state, exists := scheduler.states[id]
+	if !exists {
+		return false
+	}
+	switch state.Status {
+	case TaskStatusCooldown, TaskStatusNotApplicable, TaskStatusParked,
+		TaskStatusWaitingExternal, TaskStatusFailedRetryable:
+	default:
+		return false
+	}
+	if state.OperationFence.ID != "" || state.PendingOperation != "" || state.Receipt != "" {
+		return false
+	}
+	if state.NextEligibleAt.IsZero() && state.RetryFence.Attempt == 0 {
+		return false
+	}
+	state.NextEligibleAt = time.Time{}
+	state.RetryFence = TaskRetryFence{}
+	state.SnapshotWakePending = false
+	state.BlockReason = reason
+	scheduler.states[id] = state
+	return true
+}
+
 // HasPendingLease reports whether the last reconciliation found a task that
 // needs a lease and can become active. It lets the standalone SkillPlanner
 // yield before the scheduler starts a newly eligible item workflow.

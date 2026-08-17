@@ -931,6 +931,33 @@ func (c *Coordinator) inLeadersCurrentTeam(leader, member *roleState) bool {
 	return containsFold(leader.snapshot.TeamMembers, member.info.RoleName)
 }
 
+// kinFoundationReady cho biết TỘC đã đủ tư cách làm nền cho việc lập BANG chưa.
+//
+// Đây KHÔNG phải kinDone. Hai câu hỏi khác nhau:
+//
+//   - kinDone = "tộc đã tuyển xong mọi thành viên cấu hình". Theo đúng chủ ý của
+//     stepKinPostCreate, trạng thái này MỞ VÔ HẠN khi còn người chưa vào tộc, để
+//     người đăng nhập muộn vẫn được mời. Với lô 144/960 tài khoản của đợt soak
+//     17/08/2026 thì mỗi tộc chỉ có 5-6/36-42 thành viên, nên kinDone không bao
+//     giờ tới.
+//   - kinFoundationReady = "server sẽ chấp nhận nhân vật này gọi CreateTong".
+//     Server chỉ đòi người gọi là TỘC TRƯỞNG của một tộc ĐANG TỒN TẠI. Phần còn
+//     lại ở đây là điều kiện của riêng bot: nghi thức lập tộc phải xong hẳn để
+//     hai nghi thức không giành cùng một chỗ trong PT.
+//
+// Dùng kinDone làm cổng cho FSM bang là nguồn của một livelock trọn vẹn: đo
+// 17/08/2026, 78/81 tộc trưởng lập được tộc nhưng 0/90 bang được lập, và tác vụ
+// GUILD_* không bao giờ rời hàng chờ.
+func (c *Coordinator) kinFoundationReady(kin *kinRuntime, role string) bool {
+	if kin == nil {
+		// Nhân vật không sở hữu tộc nào thì không có gì phải chờ.
+		return true
+	}
+	return kin.relocationDone && len(kin.party) == 0 &&
+		kin.state >= kinInviteMembers && kin.state != kinBlocked &&
+		c.activeKinIntentFor(role) == nil
+}
+
 // partyAtEnvoy cho biết cả đội hình đã tập kết quanh NPC Đặc sứ chưa.
 func (c *Coordinator) partyAtEnvoy(party []string) bool {
 	if !c.config.RequireYangzhou {

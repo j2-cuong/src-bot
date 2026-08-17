@@ -129,17 +129,17 @@ func organizationConfigFromCode() organization.Config {
 // database packaged beside the executable.
 func initRuntime() error {
 	runtimeBehavior = behaviorConfigFromCode()
-	if !runtimeBehavior.IsCharacterStateOnly() {
+	if !runtimeBehavior.IsYoulongRollout() {
 		return fmt.Errorf("behavior profile %q violated its fail-closed feature set",
-			botbehavior.BehaviorProfileCharacterStateOnly)
+			botbehavior.BehaviorProfileYoulongRollout)
 	}
 	fmt.Printf("ROLE_NAME_POLICY_OK windows_code_page=65001 max_display_width=%d char_show_width=2 width_rule=codepoint_lte_255_one\n",
 		rolename.MaxServerDisplayWidth)
 	enforceReleaseBehaviorSafety(&runtimeBehavior)
 	applyShardFleetBehaviorBudget(&runtimeBehavior)
-	if !runtimeBehavior.IsCharacterStateOnly() {
+	if !runtimeBehavior.IsYoulongRollout() {
 		return fmt.Errorf("behavior profile %q was widened during runtime normalization",
-			botbehavior.BehaviorProfileCharacterStateOnly)
+			botbehavior.BehaviorProfileYoulongRollout)
 	}
 	if runtimeBehavior.CombatCast {
 		if err := verifyCombatCostSources(); err != nil {
@@ -546,8 +546,12 @@ func closeRuntime() {
 
 // behaviorConfigFromCode is the single ordered source of character behavior.
 // Machine-local env files remain limited to deployment and diagnostics.
+//
+// Hồ sơ phải khớp với bộ kiểm fail-closed mà initRuntime dùng
+// (IsYoulongRollout). Trả về CharacterStateOnlyConfig ở đây là worker chết ngay
+// lúc khởi động với STARTUP_ERROR, không phiên bot nào được tạo.
 func behaviorConfigFromCode() botbehavior.Config {
-	return botbehavior.CharacterStateOnlyConfig()
+	return botbehavior.YoulongRolloutConfig()
 }
 
 func logBehaviorProfile(config botbehavior.Config) error {
@@ -556,8 +560,13 @@ func logBehaviorProfile(config botbehavior.Config) error {
 		return fmt.Errorf("encode behavior profile: %w", err)
 	}
 	digest := sha256.Sum256(encoded)
-	fmt.Printf("BEHAVIOR_PROFILE_OK source=code profile=%s sha256=%x combat=false pk=false tong_kim=false activities=false chat=false progression_allocate=%t progression_book=%t progression_formation=%t progression_aura=%t progression_governor=%t\n",
-		botbehavior.BehaviorProfileCharacterStateOnly, digest,
+	// Banner phải nói ĐÚNG cái đang bật. Bản cũ in cứng combat=false
+	// activities=false, nên sau khi mở Mật Thất Du Long thì dòng này thành sai
+	// sự thật — mà đây chính là dòng dùng để đối chiếu hồ sơ lúc soak.
+	fmt.Printf("BEHAVIOR_PROFILE_OK source=code profile=%s sha256=%x combat_cast=%t pk=false tong_kim=%t youlong=%t chat=%t progression_allocate=%t progression_book=%t progression_formation=%t progression_aura=%t progression_governor=%t\n",
+		botbehavior.BehaviorProfileYoulongRollout, digest,
+		config.CombatCast, config.Phase7TongKimEnabled,
+		config.Phase8YoulongDirectEnabled, config.ChatEnabled,
 		config.ProgressionAllocateEnabled, config.ProgressionBookEnabled,
 		config.ProgressionFormationEnabled, config.ProgressionAuraEnabled,
 		config.ProgressionGovernorEnabled)

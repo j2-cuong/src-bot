@@ -211,13 +211,12 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 	if snapshot.Kin.Figure != 1 {
 		return Plan{State: tong.state.String(), Reason: "master_not_kin_captain"}
 	}
-	if ownKin := c.kinForLeader(master.info.RoleName); ownKin != nil {
-		if ownKin.state != kinDone {
-			return Plan{State: tong.state.String(), Reason: "wait_master_kin_done"}
-		}
-		if !ownKin.relocationDone || len(ownKin.party) != 0 || c.activeKinIntentFor(master.info.RoleName) != nil {
-			return Plan{State: tong.state.String(), Reason: "wait_master_kin_relocation"}
-		}
+	// Chờ nghi thức lập tộc xong, KHÔNG chờ tộc tuyển đủ người. Xem
+	// kinFoundationReady: kinDone là trạng thái quan sát mở vô hạn, dùng nó làm
+	// cổng ở đây thì bang không bao giờ được lập.
+	if ownKin := c.kinForLeader(master.info.RoleName); ownKin != nil &&
+		!c.kinFoundationReady(ownKin, master.info.RoleName) {
+		return Plan{State: tong.state.String(), Reason: "wait_master_kin_relocation"}
 	}
 
 	if snapshot.Kin.TongID != 0 {

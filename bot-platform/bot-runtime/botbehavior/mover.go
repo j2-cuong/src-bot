@@ -96,9 +96,26 @@ type Mover struct {
 	router Router
 	random *rand.Rand
 
-	state            moveState
-	stateSince       time.Time
-	nextAction       time.Time
+	state      moveState
+	stateSince time.Time
+	nextAction time.Time
+	// idleUntil là NHỊP ĐI LANG THANG, không phải van chặn di chuyển.
+	//
+	// Vì sao phải là một trường riêng: rest() trước đây hẹn giờ nghỉ bằng chính
+	// nextAction, mà goTo() lại trả về false lặng lẽ khi now.Before(nextAction).
+	// Hệ quả là MỌI chuyến đi có mục đích sau một lần tới nơi đều bị chặn tới
+	// IdleMax. Sau khi Phase 8 nới IdleMin/IdleMax lên 45/180 giây để giảm gói
+	// đồng bộ vị trí, cái van đó thành 3 phút đứng im.
+	//
+	// Đo trên log 17/08/2026 (phase9): sau MOVE_ARRIVED + "MOVE_REST reason=arrived
+	// seconds=159", tộc trưởng EzioAuditore mất đúng 160 giây mới lập được đường
+	// tới Đặc sứ, trong khi hạn TravelTimeout của nghi thức lập tộc chỉ 180 giây —
+	// nên FSM tộc bị xé (travel_timeout_teardown) rồi lập lại từ đầu. Cùng cơ chế
+	// đó làm khoảng cách giữa hai lần cường hoá của cùng một nhân vật có trung vị
+	// 176,7 giây và 71% lần cường hoá bị nối tiếp bằng một chuyến đi lang thang.
+	//
+	// Giờ nghỉ chỉ còn dùng cho Wander. Việc có mục đích đi ngay.
+	idleUntil        time.Time
 	path             []mapdata.Point
 	legIndex         int
 	legSentAt        time.Time
@@ -383,7 +400,7 @@ func (m *Mover) Wander(now time.Time) {
 	if m.expireDismountDeadline(now) || m.expireMountDeadline(now) {
 		return
 	}
-	if m.state != stateIdle || now.Before(m.nextAction) {
+	if m.state != stateIdle || now.Before(m.nextAction) || now.Before(m.idleUntil) {
 		return
 	}
 	self, ok := m.world.Self()
@@ -1007,9 +1024,12 @@ func (m *Mover) rest(now time.Time, reason string) {
 	m.mountDeadline = time.Time{}
 	m.selfMissingSince = time.Time{}
 	delay := randomDuration(m.random, m.config.IdleMin, m.config.IdleMax)
-	m.nextAction = now.Add(delay)
-	if !m.dismountDeadline.IsZero() && m.dismountDeadline.Before(m.nextAction) {
-		m.nextAction = m.dismountDeadline
+	// Giờ nghỉ đi lang thang. KHÔNG chạm nextAction: nextAction là van gửi gói và
+	// van chờ ACK ngựa, còn đây chỉ là nhịp thẩm mỹ. Xem chú thích ở idleUntil.
+	m.idleUntil = now.Add(delay)
+	m.nextAction = now
+	if !m.dismountDeadline.IsZero() && m.dismountDeadline.Before(m.idleUntil) {
+		m.idleUntil = m.dismountDeadline
 	}
 	m.log.Debug("MOVE_REST", "reason", reason, "seconds", int(delay.Seconds()))
 }
@@ -1039,6 +1059,7 @@ func (m *Mover) Stop(now time.Time, reason string) {
 	m.mountDeadline = time.Time{}
 	m.selfMissingSince = time.Time{}
 	m.nextAction = now
+	m.idleUntil = time.Time{}
 	m.log.Debug("MOVE_STOP", "reason", reason)
 }
 
@@ -1073,6 +1094,29 @@ func (m *Mover) ResetMovement(now time.Time, reason string) {
 	m.deferredLegSince = time.Time{}
 	m.selfMissingSince = time.Time{}
 	m.nextAction = now
+	m.idleUntil = time.Time{}
+}
+
+// StateName là tên trạng thái FSM hiện tại của Mover, dùng cho log chẩn đoán.
+func (m *Mover) StateName() string {
+	if m == nil {
+		return ""
+	}
+	return m.state.name()
+}
+
+// WanderRestUntil là thời điểm chuyến đi lang thang KẾ TIẾP được phép xuất phát.
+//
+// Chỉ dùng để báo cooldown cho task MOVE. Không phải điều kiện của di chuyển có
+// mục đích: goTo() cố ý bỏ qua nó, xem chú thích ở trường idleUntil.
+func (m *Mover) WanderRestUntil() time.Time {
+	if m == nil {
+		return time.Time{}
+	}
+	if m.nextAction.After(m.idleUntil) {
+		return m.nextAction
+	}
+	return m.idleUntil
 }
 
 func (m *Mover) setState(now time.Time, state moveState, reason string) {

@@ -249,6 +249,32 @@ func (c *Coordinator) roleForGenerationLocked(role string, generation uint64) *r
 	return state
 }
 
+// roleForServerEventLocked giống roleForGenerationLocked nhưng KHÔNG im lặng khi
+// bỏ một sự kiện do server phát.
+//
+// Vì sao cần: mọi callback tộc/bang/hảo hữu đều đi qua hàng rào generation, và
+// khi hàng rào chặn thì trước đây không có một dòng log nào. Đo 17/08/2026: 127
+// callback Kin:InviteAdd_C2 tới bot nhưng chỉ 1 lần dựng được gói chấp nhận, mà
+// ORG_INVITE_REJECTED = 0, ORG_INVITE_EXPIRED = 0, ORG_CALLBACK_ARGS_BAD = 0 —
+// tức là ≥125 lời mời chết ở đây, không cách nào biết vì sao. Sự kiện của server
+// bị bỏ là dữ kiện, phải ghi lại.
+func (c *Coordinator) roleForServerEventLocked(role string, generation uint64, event string) *roleState {
+	key := strings.ToLower(strings.TrimSpace(role))
+	state := c.roles[key]
+	if state == nil {
+		c.log("ORG_SERVER_EVENT_DROPPED", "event", event, "role", role,
+			"generation", generation, "reason", "role_not_registered")
+		return nil
+	}
+	if state.snapshot.Generation != generation {
+		c.log("ORG_SERVER_EVENT_DROPPED", "event", event, "role", role,
+			"generation", generation, "known_generation", state.snapshot.Generation,
+			"reason", "generation_mismatch")
+		return nil
+	}
+	return state
+}
+
 // Unregister báo phiên đã kết thúc.
 func (c *Coordinator) Unregister(role string, generation uint64) {
 	c.mu.Lock()
@@ -639,14 +665,53 @@ func (c *Coordinator) planForRole(state *roleState, now time.Time) Plan {
 		}
 		return Plan{State: "team_cooldown", Reason: reason}
 	}
-	if kin := c.kinForLeader(role); kin != nil {
+	// Bang được xét TRƯỚC tộc khi tộc đã đủ tư cách làm nền và bang vẫn còn việc
+	// lập.
+	//
+	// Vì sao phải đảo thứ tự: tuyển thành viên tộc là việc MỞ VÔ HẠN — mỗi nhịp
+	// đều có thể có một lời mời để gửi hoặc một lần làm mới roster, nên stepKin
+	// gần như luôn trả về kế hoạch khác rỗng và FSM bang không bao giờ tới lượt.
+	// Đo 17/08/2026: 78/81 tộc trưởng lập được tộc, nhưng 0/90 bang được lập; tác
+	// vụ GUILD_* nằm mãi sau vòng tuyển tộc.
+	//
+	// Đảo thứ tự không làm tộc bị đói: lập bang là việc HỮU HẠN (dựng PT ba tộc
+	// trưởng, đi Dương Châu, gọi CreateTong, giải tán PT), xong là tong.state về
+	// tongInviteKins/tongDone và stepTong trả về rỗng, tộc lại chạy như cũ. Và
+	// RoleTaskPending vốn đã xét tongTaskPending trước kinTaskPending, nên đây
+	// chính là việc làm cho bên sinh kế hoạch khớp với bên chọn tác vụ — trước đây
+	// hai bên lệch nhau và sinh 908 lần ORG_PLAN_INVALIDATED.
+	ownKin := c.kinForLeader(role)
+	if tong := c.tongForKey(role); tong != nil && state.snapshot.Kin.TongID == 0 &&
+		tong.state != tongDone && tong.state != tongBlocked &&
+		c.kinFoundationReady(ownKin, role) {
+		if plan := c.stepTong(tong, state, now); !plan.Empty() {
+			return c.appendFriendship(plan, state, now)
+		}
+	}
+	if kin := ownKin; kin != nil {
 		if plan := c.stepKin(kin, state, now); !plan.Empty() {
 			return c.appendFriendship(plan, state, now)
 		}
-		// Bang chủ cũng là tộc trưởng. Không cho FSM bang chiếm lượt trong
-		// khoảng kin post-create đang chờ mời thành viên hoặc bổ nhiệm.
-		if kin.state != kinDone {
-			return c.appendFriendship(Plan{State: kin.state.String(), Reason: "wait_master_kin_done"}, state, now)
+		// Bang chủ cũng là tộc trưởng. Giữ FSM bang lại trong lúc tộc CHƯA tồn
+		// tại — lập bang cần tộc đã có thật.
+		//
+		// Trước đây điều kiện là `kin.state != kinDone`, và đó là nguồn của một
+		// livelock: kin không bao giờ tới kinDone khi còn thành viên cấu hình chưa
+		// vào tộc (stepKinPostCreate CỐ Ý giữ trạng thái quan sát để người đăng
+		// nhập muộn vẫn được mời). Trong khi đó RoleTaskPending lại xét
+		// tongTaskPending TRƯỚC kinTaskPending, nên bộ điều phối chọn task
+		// GUILD_JOIN_CREATE_TEAM còn Plan() ở đây trả về kế hoạch của TỘC
+		// (State="assistant", Reason="wait_master_kin_done") — hai bên không khớp.
+		//
+		// Đo 17/08/2026: 13.435 lần lý do tong_wait_kins, 908 ORG_PLAN_INVALIDATED
+		// với plan_task_id=GUILD_JOIN_CREATE_TEAM state=assistant, và KHÔNG một
+		// bang nào được lập (gamecenter: 23 Kin:CreateKin_GC, 0 sự kiện Tong:).
+		//
+		// tongTaskPending đã tự có hàng rào riêng (đòi tộc trưởng là bang chủ, tộc
+		// đã xong di dời, không còn PT nghi thức), nên không cần chặn thêm ở đây.
+		// stepKin trả về rỗng nghĩa là tộc không có việc gì trong nhịp này.
+		if kin.state != kinDone && state.snapshot.Kin.KinID == 0 {
+			return c.appendFriendship(Plan{State: kin.state.String(), Reason: "wait_master_kin_created"}, state, now)
 		}
 	}
 	if tong := c.tongForKey(role); tong != nil {
@@ -724,7 +789,7 @@ func (c *Coordinator) OnKinInvite(role string, generation uint64, kinID gsscript
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	state := c.roleForGenerationLocked(role, generation)
+	state := c.roleForServerEventLocked(role, generation, "kin_invite")
 	if state == nil {
 		return
 	}
@@ -773,7 +838,7 @@ func (c *Coordinator) OnTongInvite(role string, generation uint64, inviterPlayer
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	state := c.roleForGenerationLocked(role, generation)
+	state := c.roleForServerEventLocked(role, generation, "tong_invite")
 	if state == nil {
 		return
 	}
@@ -825,7 +890,7 @@ func (c *Coordinator) OnKinCreateResult(role string, generation uint64, kinName 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	state := c.roleForGenerationLocked(role, generation)
+	state := c.roleForServerEventLocked(role, generation, "kin_create_result")
 	if state == nil || result >= 1 {
 		return
 	}

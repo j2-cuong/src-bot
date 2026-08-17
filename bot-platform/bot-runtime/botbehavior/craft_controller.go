@@ -27,14 +27,17 @@ var (
 )
 
 const (
-	craftAdminPollInterval     = 2 * time.Second
-	craftAdminSyncTimeout      = 15 * time.Second
-	craftResultTimeout         = 20 * time.Second
-	craftInventoryTimeout      = 15 * time.Second
-	craftPurchaseTimeout       = 45 * time.Second
-	craftShopTimeout           = 45 * time.Second
-	craftOperationTimeout      = 60 * time.Second
-	craftRetryBackoff          = 30 * time.Second
+	craftAdminPollInterval = 2 * time.Second
+	craftAdminSyncTimeout  = 15 * time.Second
+	craftResultTimeout     = 20 * time.Second
+	craftInventoryTimeout  = 15 * time.Second
+	craftPurchaseTimeout   = 45 * time.Second
+	craftShopTimeout       = 45 * time.Second
+	craftOperationTimeout  = 60 * time.Second
+	// Hạ 30 -> 10 giây. Đo trên log phase9: CRAFT_RESULT_OK/CRAFT_SENT = 99,9% ở cả
+	// hai phiên, tức lỗi chế đồ là ngoại lệ chứ không phải luật; giữ 30 giây chỉ làm
+	// một lần trượt lẻ tốn thêm 20 giây đứng im.
+	craftRetryBackoff          = 10 * time.Second
 	craftRecycleMaxItems       = 256
 	craftEquipmentBatchMax     = 10
 	craftMaterialReserveTarget = adminqueue.MaxCraftGoodsTarget

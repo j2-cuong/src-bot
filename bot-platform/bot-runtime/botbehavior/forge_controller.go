@@ -8,7 +8,6 @@ import (
 
 	"kiemthe/bot-platform/bot-runtime/botlog"
 	"kiemthe/bot-platform/bot-runtime/gschar"
-	"kiemthe/bot-platform/bot-runtime/gsdialog"
 	"kiemthe/bot-platform/bot-runtime/gsenhance"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -25,10 +24,15 @@ const (
 	forgeStationProofTTL             = 5 * time.Second
 	forgeStationResolveTimeout       = 90 * time.Second
 	forgeStationBackoffBase          = 1 * time.Second
-	forgeStationBackoffCap           = 30 * time.Second
-	forgeStationBackoffStrikes       = 5
-	forgeExchangeSettleDelay         = 5 * time.Second
-	forgeExchangePollInterval        = 2 * time.Second
+	// Trần bậc thang chờ chỗ đứng ở quầy. Hạ 30 -> 8 giây: đĩa dịch vụ giờ có 832
+	// ô nên "hết chỗ" gần như không còn xảy ra, và một lần trượt không đáng để bot
+	// nằm chờ nửa phút. Ngân sách khung hình cho phép — xem forgeEnhancementSliceYield.
+	forgeStationBackoffCap     = 8 * time.Second
+	forgeStationBackoffStrikes = 5
+	// Quãng lắng sau một lượt đổi ngũ hành hồn thạch. Hạ 5 -> 2 giây: đây chỉ là
+	// chờ ảnh chụp túi đồ về, và biên nhận đã có hàng rào riêng.
+	forgeExchangeSettleDelay  = 2 * time.Second
+	forgeExchangePollInterval = 2 * time.Second
 )
 
 // ForgeControllerConfig contains the independent replacement and crystal
@@ -213,14 +217,17 @@ type ForgeController struct {
 	rollbackReason         string
 	intentGeneration       uint64
 
-	pendingExchange  *CrystalExchangeRequest
-	pendingOrigin    string
-	exchangeFlight   *crystalExchangeFlight
-	exchangeRetryAt  time.Time
-	skippedUntil     map[uint32]time.Time
-	qualityRejected  map[uint32]struct{}
-	transferRejected map[uint32]uint8
-	blockedUntil     time.Time
+	pendingExchange *CrystalExchangeRequest
+	pendingOrigin   string
+	exchangeFlight  *crystalExchangeFlight
+	exchangeRetryAt time.Time
+	// exchangeRepositions đếm số lần server trả forge_master_not_nearby cho MỘT
+	// lượt đổi. Xem retryExchangeAtStation.
+	exchangeRepositions int
+	skippedUntil        map[uint32]time.Time
+	qualityRejected     map[uint32]struct{}
+	transferRejected    map[uint32]uint8
+	blockedUntil        time.Time
 
 	enhancePlan             equipmentEnhancePlan
 	enhanceRequest          string
@@ -232,7 +239,10 @@ type ForgeController struct {
 	enhanceSuppressed       []equipmentEnhanceInventoryKey
 	enhanceSuppressedUntil  time.Time
 	enhanceSliceMutations   int
-	enhanceYieldUntil       time.Time
+	// enhanceSliceItemID là trang bị mà lượt cường hoá đang làm. Dùng để cắt lượt
+	// đúng ở ranh giới giữa hai món; xem recordEnhancementMutation.
+	enhanceSliceItemID uint32
+	enhanceYieldUntil  time.Time
 }
 
 func (c *ForgeController) SetCraftCatalog(catalog *CraftCatalog) {
@@ -453,7 +463,7 @@ func (c *ForgeController) ensureReservedStation(now time.Time) (bool, error) {
 	if c.mover.Busy() {
 		c.mover.Stop(now, "at_forge_master")
 	}
-	return mapdata.Distance(from, c.stationNPCPoint) <= gsdialog.InteractRadius, nil
+	return withinServiceStationBand(from, c.stationNPCPoint), nil
 }
 
 func (c *ForgeController) forgeStationTarget(self gsworld.Entity) (mapdata.Point, bool) {
@@ -576,13 +586,13 @@ func (c *ForgeController) nearForgeStation(self gsworld.Entity) bool {
 	if c.stationHasReservation && c.stationMapID == c.world.MapTemplateID() &&
 		c.stationMapIndex == c.world.MapIndex() {
 		return mapdata.PointToCell(from) == mapdata.PointToCell(c.stationStandPoint) &&
-			mapdata.Distance(from, c.stationNPCPoint) <= gsdialog.InteractRadius
+			withinServiceStationBand(from, c.stationNPCPoint)
 	}
 	target, found := c.forgeStationTarget(self)
 	if !found {
 		return false
 	}
-	return mapdata.Distance(from, target) <= gsdialog.InteractRadius
+	return withinServiceStationBand(from, target)
 }
 
 // QueueCrystalExchange schedules one adjacent-level exchange.
@@ -970,6 +980,7 @@ func (c *ForgeController) waitExchange(now time.Time) {
 			"origin", flight.origin, "receipt_found", flight.receiptOK)
 		origin := flight.origin
 		c.exchangeFlight = nil
+		c.exchangeRepositions = 0
 		c.exchangeRetryAt = now.Add(forgeExchangeSettleDelay)
 		if origin == "enhance_matrix" {
 			c.recordEnhancementMutation(now, "crystal_exchange")
@@ -982,26 +993,47 @@ func (c *ForgeController) waitExchange(now time.Time) {
 	}
 }
 
+// forgeExchangeRepositionLimit chặn vòng "đổi ô rồi gửi lại" vô hạn.
+//
+// Trước đây mỗi lần server trả forge_master_not_nearby thì hàm dưới nhả luôn ô
+// đã đặt, nên lượt sau reserveServiceStandPoint chọn một ô KHÁC trên vành quanh
+// NPC, bot đi sang đó, gửi lại, lại bị từ chối. Đo 17/08/2026: 1.375
+// FORGE_EXCHANGE_REPOSITION, và UyểnThanh lập 130 lần đường đi tới đúng một
+// điểm ở Vĩnh Lạc Trấn — chính là hiện tượng "chạy đi chạy lại cùng 1 vị trí".
+const forgeExchangeRepositionLimit = 3
+
 func (c *ForgeController) retryExchangeAtStation(now time.Time, detail string) {
 	flight := c.exchangeFlight
 	if flight == nil {
 		return
 	}
+	c.exchangeRepositions++
 	c.logEvent("FORGE_EXCHANGE_REPOSITION",
 		"request_id", flight.requestID,
 		"from", flight.request.FromLevel,
 		"to", flight.request.ToLevel,
 		"batches", flight.request.Batches,
 		"origin", flight.origin,
+		"attempt", c.exchangeRepositions,
+		"limit", forgeExchangeRepositionLimit,
 		"detail", detail)
+	if c.exchangeRepositions >= forgeExchangeRepositionLimit {
+		// Dời chỗ thêm cũng không cứu được: lỗi nằm ở chốt phía server chứ không
+		// ở chỗ đứng. Bỏ lượt này để workflow lùi có bậc, thay vì quay vòng.
+		c.exchangeRepositions = 0
+		c.failExchange(now, "crystal_exchange_station_rejected: "+detail)
+		return
+	}
 	request := flight.request
 	origin := flight.origin
 	c.exchangeFlight = nil
 	c.pendingExchange = &request
 	c.pendingOrigin = origin
 	c.exchangeRetryAt = now.Add(forgeExchangeSettleDelay)
+	// GIỮ chỗ đã đặt. Mỗi bot có một ô riêng quanh NPC để không con nào chồng lên
+	// con nào ở Tiền Trang / Dã Luyện Đại Sư; nhả ra rồi đặt lại chỉ làm bot đi
+	// lòng vòng và có thể tranh ô với bot khác. Đứng lại đúng chỗ cũ và thử lại.
 	c.invalidateStationProof()
-	c.releaseStationReservation()
 	c.stationWaitStartedAt = now
 	c.stationWaitBackoffIndex = 0
 	c.arbiter.Release(forgeOwner)
@@ -1018,6 +1050,7 @@ func (c *ForgeController) failExchange(now time.Time, reason string) {
 	c.exchangeFlight = nil
 	c.pendingExchange = nil
 	c.pendingOrigin = ""
+	c.exchangeRepositions = 0
 	c.exchangeRetryAt = now.Add(c.config.RetryDelay)
 	c.arbiter.Release(forgeOwner)
 }
@@ -1381,7 +1414,16 @@ func (c *ForgeController) reconcileRestoredReplacement(now time.Time, freshGener
 			c.setState(forgeWaitTransferReceipt, now)
 			return
 		}
-		if c.state >= forgeSubmitTransfer && c.state <= forgeWaitTransferSync {
+		// forgeSubmitTransfer + transferRequest rỗng KHÔNG phải "không rõ kết quả":
+		// submitTransfer chỉ gán transferRequest sau khi cầu nối nhận lệnh, còn
+		// adminqueue.admitLocked từ chối TRƯỚC khi ghi tệp. Vậy ca này là "chắc
+		// chắn chưa gửi gì", gửi lại không thể áp dụng hai lần.
+		//
+		// Gộp nó vào nhánh park là nguồn của 3.862 lần FORGE_REPLACEMENT_PARKED
+		// reason=transfer_outcome_unknown phase=submit_transfer (đo 17/08/2026):
+		// park -> reconcile -> park, không bao giờ thoát, nên nhân vật đã chế và
+		// mặc được đồ mới vẫn không chuyển nổi cường hoá.
+		if c.state > forgeSubmitTransfer && c.state <= forgeWaitTransferSync {
 			c.parkReplacementConflict(now, "transfer_outcome_unknown")
 			return
 		}

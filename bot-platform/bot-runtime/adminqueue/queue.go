@@ -84,6 +84,28 @@ const (
 	// bot tới đúng toạ độ tập kết của bang mà không phải chạy bộ xuyên map.
 	// Không ngắt kết nối: nhân vật giữ nguyên phiên, chỉ đổi vị trí.
 	OpRallyTeleport Operation = "RALLY_TELEPORT"
+	// OpRallyRevive hồi sinh TẠI CHỖ trên bản đồ chiến trường, không dời vị trí.
+	//
+	// Vì sao tách khỏi OpRallyTeleport: cơ chế hoạt động phải giống Tống Kim —
+	// chết thì hồi sinh rồi CHẠY BỘ ra đánh tiếp, không dùng Càn Khôn Phù và không
+	// dịch chuyển. Chỉ hoạt động săn boss mới được phù. RALLY_TELEPORT luôn gọi
+	// NewWorld, nên dùng nó cho mỗi lần chết là dồn một chùm NewWorld vào đúng lúc
+	// mật độ giao tranh cao nhất — và theo dữ liệu vận hành thì chùm đổi bản đồ
+	// mới là thứ làm GameServer sập.
+	OpRallyRevive Operation = "RALLY_REVIVE"
+	// OpMantleLadderRefresh xin GameServer mở một lượt làm mới Xếp Hạng tài phú —
+	// đúng việc mà nút "Bot mua phi phong" trong thẻ Admin đang làm.
+	//
+	// Vì sao phải đi vòng qua GameServer: cấp phi phong bị chặn bởi
+	// ValidateMantleEpoch, và epoch chỉ hợp lệ sau khi Gamecenter chạy xong hàng
+	// rào PlayerHonor:BeginBotMantleRefresh trên MỌI GameServer đang có người.
+	// Tiến trình bot không nói chuyện được với Gamecenter, nên nó nhờ GS đang giữ
+	// phiên của mình phát lệnh đó.
+	//
+	// Một lượt là của CẢ HẠM ĐỘI, không phải của một nhân vật: hàng rào tự chặn
+	// lượt thứ hai khi còn lượt đang chạy, và phía Go còn chặn thêm ở
+	// MantleAutoTrigger để không rải chín yêu cầu giống nhau.
+	OpMantleLadderRefresh Operation = "MANTLE_LADDER_REFRESH"
 )
 
 // CraftGoodsTarget is an inventory postcondition, not an additive grant.
@@ -181,9 +203,12 @@ type Queue struct {
 	compactPending bool
 	// pending là số dòng yêu cầu chưa có biên nhận trong RequestFileName, đếm
 	// tăng dần từ lần compact gần nhất. Xem MaxPendingRequests.
-	pending        int
-	pendingKnown   bool
-	lastRecountAt  time.Time
+	pending       int
+	pendingKnown  bool
+	lastRecountAt time.Time
+	// lastCompactAt là lần viết lại RequestFileName gần nhất. Dùng để dọn theo
+	// THỜI GIAN chứ không chỉ theo số lần nạp — xem appendLocked.
+	lastCompactAt  time.Time
 	dailyGranted   map[string]struct{}
 	dailyDay       string
 	dailyFiles     map[string]dailyFileState
@@ -924,7 +949,26 @@ var allowedOperations = map[Operation]struct{}{
 	OpRepairKimTe:       {}, OpCrystalExchange: {}, OpEnhanceEquipmentDirect: {},
 	OpEnhanceTransferDirect: {}, OpResetSkillPoint: {}, OpSkillBookPurchase: {},
 	OpSkillBookTrain: {}, OpResetPKValue: {}, OpDuLongReputeConvert: {},
-	OpRallyTeleport: {},
+	OpRallyTeleport: {}, OpRallyRevive: {}, OpMantleLadderRefresh: {},
+}
+
+// RequestMantleLadderRefresh nhờ GameServer mở một lượt phi phong cho cả hạm đội.
+//
+// runID và epoch do phía Go quyết định để biên nhận đối chiếu được, y như đường
+// admin: admincard.lua dựng "mantle-run-<time>-<gs>-<role>-<seq>" rồi truyền
+// thẳng cho PlayerHonor:BeginBotMantleRefresh.
+func (q *Queue) RequestMantleLadderRefresh(role, runID string, epoch uint64,
+	now time.Time) (string, error) {
+	runID = strings.TrimSpace(runID)
+	if runID == "" || !validRequestID(runID) {
+		return "", fmt.Errorf("mantle run id is invalid")
+	}
+	if epoch == 0 {
+		return "", fmt.Errorf("mantle ladder epoch must be positive")
+	}
+	// runID làm luôn request id: hai shard cùng xin một lượt thì ghi ra CÙNG một
+	// dòng thay vì hai, và biên nhận đối chiếu được với lượt tương ứng.
+	return q.requestWithID(runID, role, OpMantleLadderRefresh, now, runID, epoch)
 }
 
 // RequestRallyTeleport xin GameServer dời nhân vật sang (mapID, x, y).
@@ -945,6 +989,18 @@ func (q *Queue) RequestRallyTeleportWithID(requestID, role string,
 		return "", fmt.Errorf("rally coordinates must be positive")
 	}
 	return q.requestWithID(requestID, role, OpRallyTeleport, now, mapID, x, y)
+}
+
+// RequestRallyRevive xin GameServer hồi sinh nhân vật TẠI CHỖ trên chiến trường.
+//
+// Không có toạ độ: điểm hồi sinh chính là nơi nhân vật ngã xuống, và phần chạy
+// bộ ra lại vòng giao tranh do Mover lo. mapID chỉ để phía Lua từ chối yêu cầu
+// nếu nhân vật đã rời chiến trường trong lúc gói còn nằm trong hàng đợi.
+func (q *Queue) RequestRallyRevive(role string, mapID int32, now time.Time) (string, error) {
+	if mapID <= 0 {
+		return "", fmt.Errorf("rally map id must be positive")
+	}
+	return q.requestWithID("", role, OpRallyRevive, now, mapID)
 }
 
 func (q *Queue) Receipt(requestID string) (Receipt, bool) {
@@ -1061,6 +1117,18 @@ func (q *Queue) refreshReceiptSourceLocked(source receiptSource) error {
 	}
 	if source.info.Size() == state.offset && source.info.ModTime().Equal(state.mod) {
 		return nil
+	}
+	// Tệp NHỎ đi nghĩa là GS vừa dọn bớt shard của chính nó. Bộ đọc này là
+	// tail-follow: cứ giữ offset cũ thì lần seek sau vượt quá EOF, ReadAll trả về
+	// rỗng, và Go NGỪNG THẤY biên nhận mới của shard đó vĩnh viễn — bot sẽ chờ
+	// receipt cho tới hết hạn rồi gửi lại, đúng vòng tự khuếch đại cần tránh.
+	//
+	// Đọc lại từ đầu. state.sequences giữ nguyên: cổng sequence của bản ghi v2
+	// chặn việc xử lý lại dòng cũ, còn storeReceiptLocked vốn đã idempotent.
+	if source.info.Size() < state.offset {
+		state.offset = 0
+		state.tail = ""
+		state.discardUntilBreak = false
 	}
 	file, err := os.Open(source.path)
 	if err != nil {
@@ -1389,7 +1457,18 @@ func (q *Queue) flushHeartbeatLocked(now time.Time) error {
 }
 
 func (q *Queue) appendLocked(line string) error {
-	if q.compactPending || q.sequence%128 == 0 {
+	// Dọn theo THỜI GIAN, không chỉ theo số lần nạp.
+	//
+	// Vì sao: chi phí mỗi nhịp poll của bot_operations.lua bị chi phối bởi
+	// KLib.LoadTabFile đọc LẠI CẢ TỆP, nhân với 9 tiến trình GS, ngay trong ngân
+	// sách 55,6 ms của một frame. Tệp càng to thì GS càng chậm. Mốc cũ
+	// `sequence%128` nghĩa là một fleet nạp chậm có thể để hàng trăm dòng đã xong
+	// nằm lại trong tệp hàng phút — 9 GS phải phân tích lại đúng những dòng đó
+	// mỗi 3 giây mà không thu được gì.
+	now := time.Now()
+	dueByTime := q.pending > 0 && !q.lastCompactAt.IsZero() &&
+		now.Sub(q.lastCompactAt) >= compactInterval
+	if q.compactPending || q.sequence%128 == 0 || dueByTime {
 		if err := q.compactLocked(); err != nil {
 			q.compactPending = true
 			return fmt.Errorf("compact request queue: %w", err)
@@ -1467,6 +1546,18 @@ func (q *Queue) admitLocked(now time.Time) error {
 	return fmt.Errorf("%w: %d pending (cap %d)", ErrQueueSaturated, q.pending, MaxPendingRequests)
 }
 
+// compactInterval giãn cách hai lần viết lại tệp yêu cầu. Đủ ngắn để tệp không
+// phình giữa hai chu kỳ poll 3 giây của GS, đủ dài để không ghi đĩa liên tục.
+const compactInterval = 2 * time.Second
+
+// offlineRequestGrace là thời gian chờ trước khi bỏ dòng của một vai không còn
+// online.
+//
+// Phải dài hơn một nhịp đánh dấu online: một yêu cầu vừa nạp cho nhân vật vừa
+// vào game có thể chưa kịp xuất hiện trong q.online. Bỏ sớm thì lệnh hợp lệ bị
+// xoá và bot chờ receipt tới hết hạn.
+const offlineRequestGrace = 90 * time.Second
+
 func (q *Queue) compactLocked() error {
 	if err := q.refreshReceiptsLockedForce(true); err != nil {
 		return err
@@ -1476,12 +1567,15 @@ func (q *Queue) compactLocked() error {
 		if os.IsNotExist(err) {
 			q.pending = 0
 			q.pendingKnown = true
+			q.lastCompactAt = time.Now()
 			return nil
 		}
 		return err
 	}
+	now := time.Now()
 	var builder strings.Builder
 	pending := 0
+	dropped := 0
 	for _, line := range strings.Split(string(requestRaw), "\n") {
 		if line == "" {
 			continue
@@ -1494,6 +1588,10 @@ func (q *Queue) compactLocked() error {
 		if _, completed := q.receipts[fields[1]]; completed {
 			continue
 		}
+		if q.abandonedRequestLocked(fields, now) {
+			dropped++
+			continue
+		}
 		builder.WriteString(line)
 		builder.WriteByte('\n')
 		pending++
@@ -1503,7 +1601,36 @@ func (q *Queue) compactLocked() error {
 	}
 	q.pending = pending
 	q.pendingKnown = true
+	q.lastCompactAt = now
 	return nil
+}
+
+// abandonedRequestLocked cho biết một dòng yêu cầu đã mất chủ.
+//
+// Phiên đã kết thúc thì lệnh của nó vô nghĩa: nhân vật không còn trong game nên
+// bot_operations.lua sẽ bỏ qua dòng đó ở mọi lần poll (nó tra tbLocalPlayers),
+// nhưng KLib.LoadTabFile vẫn phải phân tích lại dòng đó mỗi 3 giây trên cả 9 GS
+// cho tới khi hết hạn nMaxAgeSeconds = 300. Bỏ sớm ngay khi phiên đóng giữ tệp ở
+// mức chỉ còn việc đang chạy.
+//
+// Chỉ bỏ khi CẢ HAI đúng: vai không còn online, và dòng đã cũ hơn
+// offlineRequestGrace. Lệnh của phiên đang chạy và lệnh vừa nạp đều được giữ.
+func (q *Queue) abandonedRequestLocked(fields []string, now time.Time) bool {
+	if len(fields) < 3 {
+		return false
+	}
+	role := strings.TrimSpace(fields[2])
+	if role == "" {
+		return false
+	}
+	if _, online := q.online[role]; online {
+		return false
+	}
+	issuedAt, err := strconv.ParseInt(strings.TrimSpace(fields[len(fields)-1]), 10, 64)
+	if err != nil || issuedAt <= 0 {
+		return false
+	}
+	return now.Sub(time.Unix(issuedAt, 0)) > offlineRequestGrace
 }
 
 func validateRole(role string) error {

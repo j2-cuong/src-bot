@@ -16,6 +16,7 @@ const (
 	itemWorkflowShellTrade
 	itemWorkflowDailyResource
 	itemWorkflowRepair
+	itemWorkflowMantle
 	itemWorkflowKindCount
 )
 
@@ -37,6 +38,8 @@ func (kind itemWorkflowKind) String() string {
 		return "daily_resource"
 	case itemWorkflowRepair:
 		return "repair"
+	case itemWorkflowMantle:
+		return "mantle"
 	default:
 		return ""
 	}

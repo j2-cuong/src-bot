@@ -17,6 +17,11 @@ const (
 	// rallyReviveSettle là thời gian chờ sau khi thấy đã hồi sinh, trước khi
 	// xin dịch chuyển lại. Server còn gửi nốt vài gói đồng bộ sau hồi sinh.
 	rallyReviveSettle = 2 * time.Second
+	// rallyReviveRetry là khoảng chờ tối thiểu giữa hai lần xin hồi sinh TẠI CHỖ
+	// cho cùng một nhân vật. Ngắn hơn rallyTeleportCooldown vì hồi sinh không đổi
+	// bản đồ: server chỉ đặt lại HP và cờ sống, gói đồng bộ về trong một, hai
+	// nhịp. Đủ dài để một cái chết không sinh ra hai lệnh trên cầu ops.
+	rallyReviveRetry = 4 * time.Second
 	// rallyArriveRadius là bán kính coi như đã đứng đúng chỗ tập kết. Rộng hơn
 	// vòng rải của PT để bot không xin dịch chuyển lại chỉ vì lệch vài bước.
 	rallyArriveRadius = 600.0
@@ -97,6 +102,7 @@ func (b *Bot) rallyEvaluate(snapshot ServerSnapshot, context TaskContext) TaskEv
 		b.rallyArrivedAt = time.Time{}
 		b.rallyOrgWaitSince = time.Time{}
 		b.rallyOrgTimedOut = false
+		b.rallyReviveSentAt = time.Time{}
 		b.log.Event("RALLY_ENGAGED", "map_id", mapID, "generation", generation, "outbound", false)
 	}
 	if decision, found := rally.Decision(b.role, generation); found {
@@ -227,15 +233,23 @@ func (b *Bot) rallyStep(snapshot ServerSnapshot, context TaskContext) TaskStepRe
 	dead := snapshot.Character.LifeStateKnown && snapshot.Character.LifeState == CharacterLifeDead
 	staging := RallyStagingSpot(guild, b.config.TeamPosition)
 
-	// Chết thì PHẢI phù lại về ĐIỂM TẬP KẾT, không phải về giữa trận.
+	// Chết TRÊN chiến trường: hồi sinh TẠI CHỖ rồi CHẠY BỘ ra đánh tiếp. Không
+	// dịch chuyển, không Càn Khôn Phù.
 	//
-	// Hai lý do. Một: không kiểm chết trước thì cái xác nằm đúng chỗ vẫn bị coi
-	// là "đã tới nơi" và bot nằm chết tại đó vĩnh viễn. Hai: đưa xác hồi sinh
-	// thẳng vào giữa đám đông là dồn thêm NewWorld vào đúng ô đang nóng nhất —
-	// quay về điểm tập kết rồi chạy vào lại vừa giống người thật, vừa giữ chùm
-	// dịch chuyển ở xa chỗ giao tranh.
+	// Đây là cơ chế của Tống Kim, và nó là cơ chế đúng cho mọi hoạt động PK — chỉ
+	// hoạt động săn boss mới được phù. Bản trước phù cái xác về điểm tập kết mỗi
+	// lần chết, tức mỗi cái chết là một cú NewWorld; với hàng trăm bot đang giao
+	// tranh thì đó chính là chùm đổi bản đồ mà cả thiết kế này đang tránh.
+	//
+	// Vẫn phải kiểm chết TRƯỚC khi so vị trí: không kiểm thì cái xác nằm đúng chỗ
+	// tập kết vẫn bị coi là "đã tới nơi" và bot nằm chết tại đó vĩnh viễn.
 	if dead {
 		rally.DropStaged(guild, b.role)
+		if b.rallyOnBattlefield() {
+			return b.rallyReviveInPlace(mapID, context.Now)
+		}
+		// Chết ở nơi khác, tức chưa vào được trận: đường vào map vẫn cần một cú
+		// dịch chuyển, vì đổi bản đồ chỉ server làm được.
 		return b.rallyRequestTeleport(mapID, staging, guild, true, context.Now)
 	}
 
@@ -250,8 +264,10 @@ func (b *Bot) rallyStep(snapshot ServerSnapshot, context TaskContext) TaskStepRe
 	if b.world.MapTemplateID() != mapID {
 		return b.rallyRequestTeleport(mapID, staging, guild, false, context.Now)
 	}
-	// Đã đứng trên chiến trường: cú dịch chuyển đã có tác dụng, xoá bộ đếm.
+	// Đã đứng trên chiến trường và đang sống: cú dịch chuyển / lần hồi sinh đã có
+	// tác dụng, xoá bộ đếm.
 	b.rallyTeleportAttempts = 0
+	b.rallyReviveSentAt = time.Time{}
 
 	// Đặt chế độ PK cho đúng bản đồ TRƯỚC khi tiến vào giữa.
 	//
@@ -330,6 +346,40 @@ func (b *Bot) rallyAdvance(guild string, now time.Time) TaskStepResult {
 	}
 	return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "rally_advancing",
 		NextEligibleAt: now.Add(rallyRecheckInterval), Result: "advancing"}
+}
+
+// rallyReviveInPlace xin GameServer hồi sinh nhân vật đúng nơi nó ngã xuống.
+//
+// Sau khi hồi sinh, nhịp kế tiếp của rallyStep tự thấy nhân vật đang sống, ở sai
+// chỗ, và cho nó CHẠY BỘ về điểm tập kết hoặc vào vòng giao tranh theo pha của
+// bang. Không có bước dịch chuyển nào trong đường này.
+//
+// Vẫn đi qua van rải nhịp toàn fleet: hồi sinh là một lệnh trên cầu ops, và cầu
+// đó có trần 8 lệnh mỗi 3 giây trên mỗi GameServer.
+func (b *Bot) rallyReviveInPlace(mapID int32, now time.Time) TaskStepResult {
+	if !b.rallyReviveSentAt.IsZero() && now.Sub(b.rallyReviveSentAt) < rallyReviveRetry {
+		return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "rally_revive_pending",
+			BlockReason:    "waiting_authoritative_revive",
+			NextEligibleAt: b.rallyReviveSentAt.Add(rallyReviveRetry),
+			Result:         "revive_in_place"}
+	}
+	rally := ProcessRally()
+	if !rally.MarkRequested(b.role, now, rallyReviveRetry) {
+		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "rally_revive_queued",
+			BlockReason: "rally_admission", NextEligibleAt: now.Add(rallyAdmissionRetry)}
+	}
+	requestID, err := b.operations.RequestRallyRevive(b.role, mapID, now)
+	if err != nil {
+		rally.ClearRequest(b.role)
+		b.log.Error("RALLY_REVIVE_FAILED", "map_id", mapID, "error", err.Error())
+		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "rally_revive_failed",
+			BlockReason: err.Error(), NextEligibleAt: now.Add(rallyReviveRetry)}
+	}
+	b.rallyReviveSentAt = now
+	b.rallyArrivedAt = time.Time{}
+	b.log.Event("RALLY_REVIVE_REQUESTED", "request", requestID, "map_id", mapID, "outbound", true)
+	return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "rally_revive_requested",
+		NextEligibleAt: now.Add(rallyReviveRetry), PendingOperation: requestID, Receipt: requestID}
 }
 
 // rallyRequestTeleport xin một cú dịch chuyển, qua van rải nhịp toàn fleet.
@@ -499,6 +549,27 @@ func rallyPKModeFor(mapID int32) (uint8, bool) {
 // kể cả khi chế độ tập kết đã tắt.
 func (b *Bot) rallyOnBattlefield() bool {
 	return b.world != nil && b.world.MapTemplateID() == RallyMapHanThuy
+}
+
+// rallyOwnsMovement đúng khi việc tập kết PK đang quyết định chỗ đứng của nhân
+// vật, nên các nguồn di chuyển khác (bám đội trưởng, dàn trận) phải im lặng.
+//
+// Không đọc lease: giữa hai nhịp của RALLY_BATTLEFIELD (pha "rally_engaged" nghỉ
+// 5 giây) không có lease nào được giữ, và đúng khoảng đó là lúc FOLLOW_LEADER
+// thắng lượt rồi kéo thành viên ra khỏi vòng giao tranh.
+func (b *Bot) rallyOwnsMovement() bool {
+	if b == nil {
+		return false
+	}
+	if b.rallyOnBattlefield() {
+		return true
+	}
+	rally := ProcessRally()
+	if rally == nil || !rally.Enabled() {
+		return false
+	}
+	generation := rally.Generation()
+	return generation != 0 && b.rallyAcceptedGeneration == generation
 }
 
 // rallyReturnHome đưa bot rời chiến trường sau khi admin bấm dừng.

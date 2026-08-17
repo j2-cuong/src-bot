@@ -158,6 +158,15 @@ type Bot struct {
 	rallyTeleportAttempts int
 	// rallyPKModeSentAt giãn nhịp gửi lệnh đổi chế độ PK trên chiến trường.
 	rallyPKModeSentAt time.Time
+	// rallyReviveSentAt giãn nhịp xin hồi sinh TẠI CHỖ sau khi chết trên chiến
+	// trường. Chết thì hồi sinh rồi chạy bộ ra, không dịch chuyển — xem
+	// adminqueue.OpRallyRevive.
+	rallyReviveSentAt time.Time
+
+	// loginStateAudited/loginStateAuditDueAt bao bước soát trạng thái một lần mỗi
+	// lần đăng nhập. Xem login_state_audit.go.
+	loginStateAudited    bool
+	loginStateAuditDueAt time.Time
 
 	phase6PartyMember             gscombat.PartyMemberRef
 	phase6PartyTeamNumber         uint16
@@ -1096,8 +1105,34 @@ const (
 	phase7WindowCacheTTL     = 30 * time.Minute
 )
 
+// phase7ScheduleConfigured cho biết hồ sơ CÓ khai báo lịch hoạt động hay không.
+//
+// "Không khai báo" khác hẳn "khai báo sai". Hồ sơ youlong-rollout cố ý xoá sạch
+// Phase7Schedule (characterStateOnly), nên ScheduleConfig.Validate() trả về lỗi
+// "schedule revision must be non-zero" — và admissionGap của Du Long đọc lỗi đó
+// thành event_schedule_invalid rồi fail-closed vĩnh viễn.
+//
+// Đo trên log phase9: phiên A có 34/35 nhịp YOULONG_INSTANCE_SESSION dừng ở
+// block_reason=event_schedule_invalid; phiên B quay đúng một vòng kín 143 lần
+// PARKED → READY (youlong_outside_inspect_ready) → WAITING_RECEIPT
+// (youlong_inspect_sent) → WAITING_DATA (event_schedule_invalid) → PARKED, trên
+// cả 144 nhân vật, và không một nhân vật nào vào được Mật Thất.
+//
+// Không có lịch nghĩa là không có hoạt động nào phải nhường đường, tức KHÔNG có
+// cửa sổ nào — chứ không phải "chưa biết".
+func (b *Bot) phase7ScheduleConfigured() bool {
+	if b == nil {
+		return false
+	}
+	schedule := b.config.Phase7Schedule
+	return schedule.Revision != 0 || len(schedule.Activities) != 0
+}
+
 func (b *Bot) phase7ScheduleWindows(serverTime time.Time) ([]gsactivity.Window, error) {
 	if b == nil || serverTime.IsZero() {
+		return nil, nil
+	}
+	if !b.phase7ScheduleConfigured() {
 		return nil, nil
 	}
 	if !b.phase7WindowsFrom.IsZero() && !serverTime.Before(b.phase7WindowsFrom) &&
@@ -1317,6 +1352,7 @@ func (b *Bot) Tick(now time.Time) {
 		b.logLoginTaskSnapshot(now)
 	}
 	snapshot := b.snapshots.Capture(b, now, b.generation)
+	b.auditLoginTaskState(snapshot, now)
 	if b.onboarder != nil {
 		b.onboarder.ReconcileProfileSnapshot(snapshot, now, !b.itemWorkflowInFlight())
 	}
@@ -1950,6 +1986,9 @@ var periodicTaskPriority = []taskDefinition{
 	{itemWorkflowShellTrade, []taskCapability{taskCapabilityShellTrade}, (*Bot).tryStartShellTrade},
 	{itemWorkflowDailyResource, []taskCapability{taskCapabilityDailyResource}, (*Bot).tryStartDailyResource},
 	{itemWorkflowRepair, []taskCapability{taskCapabilityRepair}, (*Bot).tryStartRepair},
+	// Phi phong nằm CUỐI: chỉ khi chế đồ, cường hoá, mặc đồ và sửa đồ của vòng
+	// này đã xử lý xong thì mới xin mở lượt mua phi phong. Xem mantle_auto.go.
+	{itemWorkflowMantle, []taskCapability{taskCapabilityMantle}, (*Bot).tryStartMantle},
 }
 
 func (b *Bot) tickItemWorkflowCycle(snapshot botTaskSnapshot, now time.Time) bool {

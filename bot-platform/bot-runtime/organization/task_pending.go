@@ -30,8 +30,63 @@ func (c *Coordinator) RoleTaskPending(role string, now time.Time) (bool, string)
 		state.pendingLeaveTeam || state.pendingTeamDismissID != 0 {
 		return true, "pending_reply"
 	}
+	// Hảo hữu KHÔNG được xét trước tộc/bang. Đợt trước đã thử và nó tạo ra hai lỗi
+	// nặng hơn hẳn thứ nó định sửa; giữ lại ghi chép để không ai nâng lại lần nữa.
+	//
+	// Lỗi thứ nhất — quay vòng 2 Hz. friendshipTaskPending chỉ hỏi "còn ai chưa
+	// xác nhận", trong khi stepFriendship còn tôn trọng FriendshipInterval,
+	// retry.nextAt và retry.awaitingReply. Hai bên lệch nhau nên bộ điều phối
+	// chọn task FRIENDSHIP, bước chạy không gửi được gì, trả về
+	// organization_step_complete với cooldown 0,5 giây, rồi lặp lại mãi. Đo trên
+	// log 18/08/2026 (phiên login lại): 151.044 lần READY→COOLDOWN
+	// trigger_reason=organization_step_complete, tức 319.161/453.806 = 70% TOÀN BỘ
+	// dòng log của phiên chỉ là task này quay vòng, ~4.700 lần mỗi nhân vật trong
+	// 14 phút.
+	//
+	// Lỗi thứ hai — sai làn. organizationTaskForReason ánh xạ "*_friendship" sang
+	// TaskIDFriendship, mà task đó chỉ giữ LeaseAction. Nghi thức lập tộc lại cần
+	// LeaseMovement để đi Dương Châu. Log cho thấy đúng hậu quả đó:
+	// "ORG_STATE_CHANGE task_id=FRIENDSHIP scope=kin kin=LinhSơn to=travel" rồi
+	// ORG_PLAN_INVALIDATED plan_task_id=FRIENDSHIP mỗi 2 giây.
+	//
+	// Hảo hữu vốn KHÔNG cần lượt riêng: appendFriendship gắn thêm đúng một gói
+	// quan hệ vào kế hoạch tổ chức của nhịp này khi kế hoạch đó không có gói nào.
+	// Đó mới là đường đúng, và nó chạy được cả trong lúc tộc đang tuyển người.
 	if pending, reason := c.tongTaskPending(state, now); pending {
 		return true, reason
+	}
+	// Nghi thức mà nhân vật này ĐÃ BỊ ĐÓNG BĂNG VÀO được xét TRƯỚC hàng chờ tộc
+	// của chính nó.
+	//
+	// Vì sao: một nghi thức đã đóng băng là cam kết HỮU HẠN, có hạn chờ riêng
+	// (PartyAssembleTimeout, TravelTimeout). Còn kinTaskPending trả về pending
+	// chừng nào tộc còn thành viên cấu hình chưa vào — trạng thái quan sát MỞ VÔ
+	// HẠN theo đúng chủ ý của stepKinPostCreate. Xếp nghi thức sau nó thì một tộc
+	// trưởng được bang chủ mời vào PT lập bang KHÔNG BAO GIỜ tới lượt bấm chấp
+	// nhận, vì tộc của chính nó luôn còn người phải mời.
+	//
+	// Đo trên log phase9: PT lập bang hết hạn tập kết rồi dựng lại đúng chu kỳ —
+	// TrườngVân 12 lần, VânMộng 10 lần, ThiênMinh 9 lần chỉ trong 26 phút, tất cả
+	// đều là "assemble_timeout_teardown", và 0 bang được lập. Đây là bản sao của
+	// đúng cái livelock mà Phase 8 đã sửa cho bên bang chủ, nhưng ở phía KHÁCH
+	// được mời.
+	//
+	// Không lo tộc bị đói: selectTongParty đã loại mọi tộc trưởng đang có nghi
+	// thức riêng, nên chỉ tộc trưởng RẢNH mới bị đóng băng vào PT lập bang, và PT
+	// đó tan trong vòng vài phút.
+	if tong := c.activeTongIntentFor(role); tong != nil && len(tong.party) != 0 &&
+		!strings.EqualFold(role, tong.party[0]) {
+		if tong.state == tongTravel {
+			return true, "tong_travel"
+		}
+		leader := c.roleSnapshot(tong.party[0])
+		if tong.state == tongBlocked || leader != nil && leader.snapshot.Kin.TongID != 0 {
+			if state.snapshot.TeamID != 0 {
+				return true, "tong_release"
+			}
+		} else {
+			return true, "tong_founding_ritual"
+		}
 	}
 	if pending, reason := c.kinTaskPending(state, now); pending {
 		return true, reason
@@ -308,8 +363,11 @@ func (c *Coordinator) tongTaskPending(state *roleState, now time.Time) (bool, st
 	if state.snapshot.Kin.KinID == 0 || state.snapshot.Kin.Figure != gskin.FigureCaptain {
 		return false, ""
 	}
+	// Cùng một cổng với stepTong. Hai chỗ lệch nhau thì bộ điều phối chọn một
+	// task GUILD_* trong khi Plan() trả về kế hoạch của TỘC, và task bị huỷ hiệu
+	// lực mỗi nhịp (ORG_PLAN_INVALIDATED).
 	if ownKin := c.kinForLeader(state.info.RoleName); ownKin != nil &&
-		(!ownKin.relocationDone || len(ownKin.party) != 0 || c.activeKinIntentFor(state.info.RoleName) != nil) {
+		!c.kinFoundationReady(ownKin, state.info.RoleName) {
 		return false, ""
 	}
 	if state.snapshot.Kin.TongID != 0 {
@@ -421,9 +479,20 @@ func allConfiguredKinsJoined(tong *tongRuntime, kins *gstong.AllKinInfo) bool {
 	return true
 }
 
+// friendshipTaskPending phải soi ĐÚNG những chốt mà stepFriendship soi.
+//
+// Nếu hàm này rộng hơn stepFriendship thì task được chọn nhưng bước chạy không
+// gửi được gì, và vì bước chạy vẫn báo "hoàn tất" với cooldown 0,5 giây, task
+// quay vòng ở 2 Hz cho tới hết phiên. Đó chính là 151.044 dòng
+// organization_step_complete đo được trên log 18/08/2026.
 func (c *Coordinator) friendshipTaskPending(targets []string, done map[string]bool, roleKey string,
 	state *roleState, now time.Time) bool {
 	if done[roleKey] || !c.friendshipReady(state, now) {
+		return false
+	}
+	// Cùng một van giãn cách mà stepFriendship dùng ở đầu hàm.
+	if last, sent := c.lastFriendAction[roleKey]; sent &&
+		now.Sub(last) < c.config.FriendshipInterval {
 		return false
 	}
 	for _, name := range targets {
@@ -432,9 +501,17 @@ func (c *Coordinator) friendshipTaskPending(targets []string, done map[string]bo
 			continue
 		}
 		retry := c.friendRetries[roleKey][friendshipKey(name)]
-		if !retry.confirmed {
-			return true
+		if retry.confirmed {
+			continue
 		}
+		// Đang chờ trả lời, hoặc đang trong bậc thang thử lại: chưa có gì để gửi.
+		if retry.awaitingReply && now.Before(retry.ackDeadline) {
+			continue
+		}
+		if !retry.nextAt.IsZero() && now.Before(retry.nextAt) {
+			continue
+		}
+		return true
 	}
 	return false
 }

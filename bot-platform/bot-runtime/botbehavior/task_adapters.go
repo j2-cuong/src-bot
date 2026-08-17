@@ -612,6 +612,8 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		return taskNotApplicable("no_crystal_conversion")
 	case TaskIDCraftShell:
 		return b.reconcileShellCraft(snapshot, context)
+	case TaskIDBuyMantle:
+		return b.reconcileBuyMantle(snapshot, context)
 	case TaskIDAutoAcceptNormalTeam:
 		if b.team != nil && b.team.MemberMutationPending() {
 			return b.teamMemberMutationWaitEvaluation(context.Now)
@@ -644,7 +646,12 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 				return taskNotApplicable("home_return_has_priority")
 			}
 		}
-		if b.team != nil && b.team.InTeam() || b.spreader != nil && b.spreader.armed {
+		// Trong PT thì đội hình/bám đội trưởng lo việc di chuyển — TRỪ đội trưởng đã
+		// xong việc cá nhân: nó không bám ai cả, nên nếu MOVE cũng nhường thì cả đội
+		// đứng ở bất cứ nơi nào đội trưởng vô tình dừng lại. Nó phải tự đi tới chỗ đỗ
+		// một lần rồi cả đội theo sau.
+		inTeam := b.team != nil && b.team.InTeam()
+		if inTeam && !b.teamMovementLeader() || b.spreader != nil && b.spreader.armed {
 			return taskNotApplicable("specialized_movement_has_priority")
 		}
 		leases := b.scheduler.Leases()
@@ -680,12 +687,32 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 			}
 			return taskMovementPolling(context, "movement_in_progress")
 		}
-		if b.mover != nil && !b.mover.nextAction.IsZero() && context.Now.Before(b.mover.nextAction) {
+		// Đã xong chuỗi việc cá nhân: đi tới chỗ đỗ một lần rồi đứng đó, không đi
+		// lang thang nữa. Xem settle_park.go.
+		if evaluation, decided := b.settledParkEvaluation(snapshot, context); decided {
+			return evaluation
+		}
+		// Còn việc ở quầy Dã Luyện / quầy chế thì KHÔNG đi lang thang.
+		//
+		// Đây là chốt trả lời đúng yêu cầu "đã cường hoá là phải làm cho xong".
+		// Bộ điều khiển rèn nhả làn vật phẩm sau MỖI món (reset + arbiter.Release),
+		// nên giữa hai món không có lease nào được giữ và MOVE thắng lượt. Đo trên
+		// log 17/08/2026: 475 lần cường hoá thành công trên 127 nhân vật, và sự kiện
+		// NGAY SAU đó là MOVE_ARRIVED 252 lần + WANDER_HANGOUT 87 lần — tức 71% lần
+		// cường hoá bị nối tiếp bằng một chuyến đi lang thang, đúng hiện tượng "được
+		// một món lại đi rồi quay lại".
+		if b.forge != nil && b.forge.WorkPending(context.Now) {
+			return taskNotApplicable("forge_workflow_pending")
+		}
+		if rest := b.mover.WanderRestUntil(); !rest.IsZero() && context.Now.Before(rest) {
 			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "wander_rest",
-				BlockReason: "next_eligible_at", NextEligibleAt: b.mover.nextAction}
+				BlockReason: "next_eligible_at", NextEligibleAt: rest}
 		}
 		return taskReady("idle_wander_due")
 	case TaskIDFormation:
+		if b.rallyOwnsMovement() {
+			return taskNotApplicable("rally_owns_movement")
+		}
 		if b.team != nil && b.team.InTeam() {
 			return taskNotApplicable("team_follow_owns_formation")
 		}
@@ -705,6 +732,16 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		return taskReady("formation_step_due")
 	case TaskIDFollowLeader:
+		// Trên chiến trường KHÔNG bám đội trưởng.
+		//
+		// Yêu cầu vận hành: "đội trưởng chết thì thành viên đứng im tại đó và pk
+		// tiếp, đội trưởng tự chạy ra điểm tập hợp". Bám theo là đi ngược lại — đội
+		// trưởng chết rồi hồi sinh ở chỗ khác sẽ kéo cả đội rời khỏi vòng giao
+		// tranh. Toạ độ tập kết đã chia theo BANG và theo TeamPosition, nên mỗi con
+		// tự biết chỗ của mình mà không cần nhìn đội trưởng.
+		if b.rallyOwnsMovement() {
+			return taskNotApplicable("rally_owns_movement")
+		}
 		if b.training != nil && b.training.RouteOwnsMovement() {
 			return taskNotApplicable("training_route_owns_movement")
 		}
@@ -1225,6 +1262,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		result := b.craftControllerStepResult(id, "craft_shell", context.Now)
 		result.PeriodKey = period
 		return result
+	case TaskIDBuyMantle:
+		return b.stepBuyMantle(context)
 	case TaskIDTransferEnhancement:
 		if b.forge.ParkedReplacement() {
 			// Parked reconciliation is inventory-only. Let it settle the old request
@@ -1384,6 +1423,9 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 	case TaskIDReturnHome:
 		return b.stepHomeReturn(context)
 	case TaskIDMove:
+		if result, decided := b.settledParkStep(context); decided {
+			return result
+		}
 		if b.mover.Busy() {
 			b.mover.Tick(context.Now)
 		} else {

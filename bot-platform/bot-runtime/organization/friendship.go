@@ -61,7 +61,7 @@ func (c *Coordinator) ConfirmFriendship(role string, generation uint64, friend s
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.roleForGenerationLocked(role, generation) == nil {
+	if c.roleForServerEventLocked(role, generation, "friend_confirm") == nil {
 		return
 	}
 	roleKey, friendKey := friendshipKey(role), friendshipKey(friend)
@@ -88,7 +88,7 @@ func (c *Coordinator) OnFriendshipResult(role string, generation uint64, friend 
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.roleForGenerationLocked(role, generation) == nil {
+	if c.roleForServerEventLocked(role, generation, "friend_result") == nil {
 		return
 	}
 	roleKey, friendKey := friendshipKey(role), friendshipKey(friend)
@@ -134,7 +134,7 @@ func (c *Coordinator) ForgetFriendship(role string, generation uint64, friend st
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.roleForGenerationLocked(role, generation) == nil {
+	if c.roleForServerEventLocked(role, generation, "friend_forget") == nil {
 		return
 	}
 	roleKey, friendKey := friendshipKey(role), friendshipKey(friend)

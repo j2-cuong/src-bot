@@ -11,8 +11,25 @@ import (
 
 const (
 	minimumEnhanceFailureBackoff = 5 * time.Minute
-	forgeEnhancementSliceLimit   = 3
-	forgeEnhancementSliceYield   = 15 * time.Second
+	// forgeEnhancementSliceYield là quãng nghỉ SAU KHI một món đã lên tới mốc của
+	// lượt này, không phải sau mỗi N lần cường hoá.
+	//
+	// Chốt cũ là "cứ 3 lần thay đổi thì nghỉ 15 giây", và nó cắt ngang giữa món:
+	// mỗi lần nghỉ, làn vật phẩm được nhả, task ENHANCE_EQUIPMENT về COOLDOWN, MOVE
+	// thắng lượt và bot đi lang thang rồi mới quay lại. Đo trên log 17/08/2026:
+	// trung vị giữa hai lần cường hoá của cùng nhân vật là 176,7 giây (p90 375 s),
+	// mỗi nhân vật chỉ nhích được 3,7 mức trong 26 phút.
+	//
+	// 2 giây là đủ cho ảnh chụp túi đồ lắng xuống; ngân sách khung hình cho phép:
+	// sau khi vá D1 của Phase 8, cả phiên 38 phút chỉ mất 1.161 khung trên 9
+	// GameServer, và 6 gai lớn nhất đều thuộc lúc GS khởi động, không phải lúc bot
+	// làm việc.
+	forgeEnhancementSliceYield = 2 * time.Second
+	// forgeEnhancementSliceLimit là chốt an toàn cho MỘT món: nếu một món cần quá
+	// nhiều bước liên tiếp (đổi đá + cường hoá xen kẽ) thì vẫn phải nhường lượt để
+	// cầu ops không bị một nhân vật chiếm. 24 bước phủ trọn đường +0 → +12 kể cả
+	// khi mỗi mức tốn một lần đổi ngũ hành hồn thạch.
+	forgeEnhancementSliceLimit   = 24
 	normalEquipmentEnhanceTarget = 12
 )
 
@@ -95,18 +112,98 @@ func (c *ForgeController) enhancementWorkflowRetryAt() time.Time {
 	return retryAt
 }
 
+// recordEnhancementMutation đếm các bước của LƯỢT ĐANG LÀM và chỉ nhường lượt ở
+// ranh giới giữa hai món.
+//
+// "Ranh giới giữa hai món" = kế hoạch kế tiếp nhắm vào một trang bị khác, hoặc
+// không còn kế hoạch nào. Cắt ở đó thì một món đã bắt đầu chắc chắn được làm cho
+// xong tới mốc của lượt, đúng yêu cầu "đã cường hoá là phải làm cho xong".
 func (c *ForgeController) recordEnhancementMutation(now time.Time, operation string) {
 	if c == nil {
 		return
 	}
 	c.enhanceSliceMutations++
-	if c.enhanceSliceMutations < forgeEnhancementSliceLimit {
+	c.enhanceSliceItemID = c.enhancePlan.equipmentID
+	overBudget := c.enhanceSliceMutations >= forgeEnhancementSliceLimit
+	if !overBudget && c.enhancementItemUnfinished() {
+		// Vẫn cùng một món và còn bước tiếp: không nghỉ, không nhả nhịp.
 		return
 	}
+	mutations := c.enhanceSliceMutations
 	c.enhanceSliceMutations = 0
+	c.enhanceSliceItemID = 0
 	c.enhanceYieldUntil = now.Add(forgeEnhancementSliceYield)
 	c.logEvent("FORGE_ENHANCEMENT_SLICE_YIELD", "operation", operation,
+		"mutations", mutations, "over_budget", overBudget,
 		"yield_seconds", int(forgeEnhancementSliceYield.Seconds()))
+}
+
+// enhancementItemUnfinished cho biết bước kế tiếp có còn nhắm vào ĐÚNG món vừa
+// thao tác hay không.
+//
+// Cố ý đọc lại kế hoạch từ ảnh chụp túi đồ thay vì nhớ mốc mục tiêu: nguồn sự
+// thật duy nhất về "món này còn thiếu mấy mức" là planNextEnhancementAction, và
+// nó cũng là bên quyết định thứ tự ưu tiên.
+func (c *ForgeController) enhancementItemUnfinished() bool {
+	if c == nil || c.inventory == nil || c.enhanceSliceItemID == 0 {
+		return false
+	}
+	action, ok := planNextEnhancementAction(c.inventory.Snapshot())
+	if !ok {
+		return false
+	}
+	switch action.kind {
+	case enhancementActionApply:
+		return action.enhance.equipmentID == c.enhanceSliceItemID
+	case enhancementActionExchange:
+		// Đổi ngũ hành hồn thạch là bước phụ thuộc của chính món đang làm: bảng
+		// nguyên liệu thiếu đá cấp nào thì nó đổi cấp đó. Coi là cùng một món.
+		return true
+	default:
+		return false
+	}
+}
+
+// WorkPending cho biết bộ điều khiển rèn còn việc ở quầy Dã Luyện hay không, KỂ
+// CẢ khi đang trong quãng nghỉ giữa hai bước.
+//
+// Task MOVE dùng hàm này để không giành lượt đi lang thang trong lúc còn dở
+// việc. Quãng nghỉ là để cầu ops thở, không phải để bot bỏ quầy mà đi.
+func (c *ForgeController) WorkPending(now time.Time) bool {
+	if c == nil {
+		return false
+	}
+	if c.Active() || c.InFlight() || c.AwaitingSnapshot() {
+		return true
+	}
+	if c.inventory == nil {
+		return false
+	}
+	// Bậc thang lùi THẬT (enhanceRetryAt/exchangeRetryAt sau một lần server từ
+	// chối, tối thiểu 5 phút) KHÔNG được giữ bot đứng im: đó là lúc quầy không
+	// dùng được, không phải lúc còn dở việc. Chỉ quãng nghỉ giữa hai bước của
+	// chính lượt này mới tính.
+	//
+	// Không có chốt này thì một lần suppressEnhance làm bot đóng băng 5 phút ở
+	// quầy — đổi một lỗi ("làm một món rồi đi") thành một lỗi khác ("đứng chết").
+	if c.workflowBackoffBeyondSlice(now) {
+		return false
+	}
+	if c.enhanceSliceItemID != 0 && c.enhancementItemUnfinished() {
+		return true
+	}
+	if !c.enhanceYieldUntil.IsZero() && now.Before(c.enhanceYieldUntil) {
+		_, ok := planNextEnhancementAction(c.inventory.Snapshot())
+		return ok
+	}
+	return false
+}
+
+// workflowBackoffBeyondSlice đúng khi hạn chờ đang hiệu lực dài hơn quãng nghỉ
+// giữa hai bước, tức nó đến từ một lần thất bại chứ không từ nhịp cắt lượt.
+func (c *ForgeController) workflowBackoffBeyondSlice(now time.Time) bool {
+	limit := now.Add(forgeEnhancementSliceYield)
+	return c.enhanceRetryAt.After(limit) || c.exchangeRetryAt.After(limit)
 }
 
 // planNextEnhancementAction keeps crystal conversion and direct enhancement on
@@ -602,6 +699,10 @@ func (c *ForgeController) failEnhance(now time.Time, reason string) {
 	c.logError("FORGE_ENHANCE_ABORT", "reason", reason,
 		"equipment_id", c.enhancePlan.equipmentID, "target", c.enhancePlan.targetEnhance)
 	c.enhanceRetryAt = now.Add(c.config.RetryDelay)
+	// Lượt cắt theo món kết thúc ở đây: món đang làm đã bỏ. Không xoá thì
+	// WorkPending còn báo "đang dở việc" và task MOVE bị chặn suốt bậc thang lùi.
+	c.enhanceSliceMutations = 0
+	c.enhanceSliceItemID = 0
 	c.reset()
 	c.arbiter.Release(forgeOwner)
 }

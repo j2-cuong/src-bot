@@ -2,7 +2,16 @@ package botbehavior
 
 import "time"
 
-const maintenanceTaskRecheckInterval = 3 * time.Hour
+// maintenanceTaskRecheckInterval là nhịp xét lại một tác vụ bảo dưỡng đang ở
+// NOT_APPLICABLE/DONE_FOR_PERIOD khi ảnh chụp KHÔNG đổi.
+//
+// Hạ 3 giờ -> 15 phút. Chốt này chỉ chạm tới trường hợp "không có gì thay đổi":
+// reuseCadencedTaskState còn đòi số hiệu bản ảnh chụp y nguyên, nên mọi thay đổi
+// thật (túi đồ, trang bị, tài nguyên) vẫn kích hoạt đánh giá lại NGAY. 3 giờ là
+// quá dài cho một nhân vật đang lên đồ: một tác vụ bị đánh NOT_APPLICABLE đúng
+// lúc ảnh chụp chưa về sẽ ngủ hết ba tiếng — đúng thứ đã thấy ở phiên login lại,
+// nơi 116/144 nhân vật (80,6%) không đưa nổi ENHANCE hay CRAFT về READY.
+const maintenanceTaskRecheckInterval = 15 * time.Minute
 
 // TaskID is a stable scheduler identity. It must not encode transient progress.
 type TaskID string
@@ -141,6 +150,17 @@ const (
 	TaskIDConvertCrystals       TaskID = "CONVERT_CRYSTALS"
 	TaskIDCraftShell            TaskID = "CRAFT_SHELL"
 
+	// TaskIDBuyMantle là bước phi phong, mục CUỐI của chuỗi vật phẩm định kỳ.
+	//
+	// Vì sao phải là một task thật: Phase 8 nối phi phong vào
+	// periodicTaskPriority/tickItemWorkflowCycle, nhưng KHÔNG có ai gọi
+	// tickItemWorkflowCycle — cả bảng đó là mã chết, mọi công việc vật phẩm thực
+	// tế đều do bộ lập lịch này lo. Đo trên log phase9: 0 dòng
+	// ITEM_WORKFLOW_CYCLE_STARTED, 0 dòng BOT_MANTLE_AUTO_REQUESTED, và "mantle"
+	// chỉ xuất hiện trong task_capabilities của LOGIN_TASK_SNAPSHOT — tức năng lực
+	// đã bật nhưng không có đường nào gọi tới nó.
+	TaskIDBuyMantle TaskID = "BUY_MANTLE"
+
 	TaskIDAutoAcceptNormalTeam TaskID = "AUTO_ACCEPT_NORMAL_TEAM"
 	TaskIDMove                 TaskID = "MOVE"
 	TaskIDFormation            TaskID = "FORMATION"
@@ -204,6 +224,12 @@ const (
 	TaskPriorityEnhanceEquipment      = 920
 	TaskPriorityConvertCrystals       = 910
 	TaskPriorityCraftShell            = 900
+	// Phi phong đứng DƯỚI mọi việc vật phẩm khác: chỉ khi chế đồ, cường hoá, mặc
+	// đồ và sửa đồ của vòng này không còn gì làm thì nó mới tới lượt. Thứ tự bằng
+	// priority chứ KHÔNG bằng Dependencies — phụ thuộc cứng chỉ mở khi task kia về
+	// DONE_FOR_PERIOD/NOT_APPLICABLE, mà CRAFT_CURRENT_LEVEL_EQUIPMENT đậu vô hạn
+	// ở daily_resource_dependency nên buộc phụ thuộc vào nó là tự khoá chết.
+	TaskPriorityBuyMantle = 890
 
 	TaskPriorityAutoAcceptNormalTeam = 500
 	TaskPriorityReturnHome           = 495
@@ -628,6 +654,14 @@ var CurrentTaskDefinitions = []TaskDefinition{
 		[]SnapshotKind{SnapshotCharacter, SnapshotInventory, SnapshotResources, SnapshotCrafting},
 		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem},
 		"Craft shells from surplus resources"),
+	// Phi phong KHÔNG giữ làn vật phẩm: bước này chỉ xin Gamecenter mở một lượt
+	// cho cả hạm đội rồi trả lượt ngay, còn việc đi Tiền Trang và mặc đồ do
+	// MantleController lo — và bộ điều khiển đó bị safeToAdopt() từ chối khi làn
+	// vật phẩm còn bận. Vì thế danh sách lease để rỗng.
+	periodicMaintenanceTask(TaskIDBuyMantle, TaskPriorityBuyMantle,
+		[]SnapshotKind{SnapshotCharacter, SnapshotInventory, SnapshotEquipment}, nil,
+		[]SnapshotKind{SnapshotCharacter, SnapshotInventory, SnapshotEquipment},
+		nil, "Open a fleet mantle run once the item cycle is idle"),
 
 	currentTask(TaskIDAutoAcceptNormalTeam, TaskGroupNormal, TaskPriorityAutoAcceptNormalTeam,
 		[]SnapshotKind{SnapshotTeam, SnapshotInventory}, nil, TeamPurposeNormalGroup, false, EventConflictAllow,

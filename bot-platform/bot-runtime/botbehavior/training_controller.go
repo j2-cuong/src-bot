@@ -760,9 +760,9 @@ func (c *TrainingController) reconcileRepeat(context TaskContext) TaskEvaluation
 		}
 		return taskParked("training_movement_owned_by_other_task")
 	}
-	if !c.bot.mover.nextAction.IsZero() && context.Now.Before(c.bot.mover.nextAction) {
+	if rest := c.bot.mover.WanderRestUntil(); !rest.IsZero() && context.Now.Before(rest) {
 		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "training_wander_rest",
-			BlockReason: "next_eligible_at", NextEligibleAt: c.bot.mover.nextAction}
+			BlockReason: "next_eligible_at", NextEligibleAt: rest}
 	}
 	return taskReadyWithLeases("training_repeat_route_due", []LeaseKind{LeaseMovement})
 }

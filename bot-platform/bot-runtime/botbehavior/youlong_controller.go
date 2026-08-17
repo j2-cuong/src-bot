@@ -643,7 +643,7 @@ func (controller *YoulongController) reconcileIdle(snapshot ServerSnapshot, now 
 		return youlongEvaluation(TaskStatusParked, "youlong_profile_incomplete", reason,
 			now.Add(taskPollInterval), day, nil)
 	}
-	if reason := requiredSocialProfileBlockReason(snapshot, controller.bot); reason != "" {
+	if reason := youlongSocialProfileBlockReason(snapshot, controller.bot); reason != "" {
 		if activityReadinessDataPending(reason) {
 			return youlongEvaluation(TaskStatusWaitingData, "youlong_social_snapshot_unknown",
 				reason, time.Time{}, day, nil)
@@ -651,9 +651,17 @@ func (controller *YoulongController) reconcileIdle(snapshot ServerSnapshot, now 
 		return youlongEvaluation(TaskStatusParked, "youlong_social_profile_incomplete", reason,
 			now.Add(taskPollInterval), day, nil)
 	}
-	if pending, detail := controller.bot.organizer.TaskPending(now); pending {
+	// Nhường cho tổ chức chỉ khi nhân vật đang NẰM TRONG một nghi thức đã đóng
+	// băng (dựng PT lập tộc/lập bang). Nghi thức có hạn chờ riêng nên chỗ này có
+	// đáy.
+	//
+	// Trước đây điều kiện là organizer.TaskPending(), mà cái đó còn trả về "đang
+	// có việc" khi tộc mới chỉ đang TUYỂN người — một trạng thái quan sát mở vô
+	// hạn theo đúng chủ ý của stepKinPostCreate. Kết quả là Du Long đỗ vĩnh viễn.
+	// Mời người vào tộc chỉ là một gói mỗi nhịp, không cần độc quyền hành động.
+	if controller.bot.organizer != nil && controller.bot.organizer.RitualActive() {
 		return youlongEvaluation(TaskStatusParked, "youlong_social_profile_pending",
-			detail, now.Add(taskPollInterval), day, nil)
+			"organization_ritual_active", now.Add(taskPollInterval), day, nil)
 	}
 	if settled, taskID := requiredCharacterProfileWorkSettled(controller.bot); !settled {
 		return youlongEvaluation(TaskStatusParked, "youlong_profile_task_pending",
@@ -684,6 +692,33 @@ func (controller *YoulongController) reconcileIdle(snapshot ServerSnapshot, now 
 	controller.setPhase(youlongAdmissionInspectSend, "daily_ledger_inspect_due")
 	return youlongEvaluation(TaskStatusReady, "youlong_outside_inspect_ready", "",
 		time.Time{}, controller.day, []LeaseKind{LeaseAction})
+}
+
+// youlongSocialProfileBlockReason là cổng xã hội RIÊNG của Mật Thất Du Long.
+//
+// Khác với requiredSocialProfileBlockReason (dùng cho Tống Kim, công thành và
+// training): nó KHÔNG đòi nhân vật đã có tộc và đã có bang.
+//
+// Vì sao: chốt vào cửa của server cho Mật Thất Du Long không hề nhắc tới tộc hay
+// bang — bot_youlong.lua không có một tham chiếu Kin/Tong nào. Đòi thêm là điều
+// kiện bot tự đặt ra, và nó dây chuyền cả đường ống lập bang vào một hoạt động
+// không liên quan. Đo 17/08/2026: 118/144 nhân vật đỗ vĩnh viễn, phần lớn mang
+// lý do training_tong_membership_incomplete, trong khi 0/90 bang được lập —
+// nghĩa là điều kiện đó không bao giờ có thể thoả.
+//
+// Vẫn giữ hai cổng DỮ LIỆU: chưa biết tư cách thành viên thì chưa quyết định
+// được, và đó là "chờ dữ liệu" chứ không phải "không đủ điều kiện".
+func youlongSocialProfileBlockReason(snapshot ServerSnapshot, bot *Bot) string {
+	if bot == nil || bot.organizer == nil {
+		return "organization_controller_unavailable"
+	}
+	if !bot.organizer.Active() {
+		return "organization_profile_unregistered"
+	}
+	if !snapshot.Organization.Kin.Meta.Known || !snapshot.Organization.Tong.Meta.Known {
+		return "organization_membership_not_authoritative"
+	}
+	return ""
 }
 
 func (controller *YoulongController) reconcileAdmissionInspect(snapshot ServerSnapshot,

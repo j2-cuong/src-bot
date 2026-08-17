@@ -20,6 +20,10 @@ import (
 
 const BehaviorProfileCharacterStateOnly = "character-state-only"
 
+// BehaviorProfileYoulongRollout là hồ sơ đang chạy: character-state-only cộng
+// ĐÚNG hoạt động Mật Thất Du Long. Xem YoulongRolloutConfig.
+const BehaviorProfileYoulongRollout = "youlong-rollout"
+
 // Config gom mọi tham số điều chỉnh hành vi. Tất cả đều sửa được ở một chỗ,
 // không rải hằng số trong thân hàm, để siết tải về gần 0 mà không phải sửa code.
 type Config struct {
@@ -352,7 +356,106 @@ type Config struct {
 // combat rollout must use a separately named constructor instead of silently
 // widening this safe default.
 func DefaultConfig() Config {
-	return CharacterStateOnlyConfig()
+	return YoulongRolloutConfig()
+}
+
+// YoulongRolloutConfig mở ĐÚNG một hoạt động trên nền hồ sơ an toàn: Mật Thất
+// Du Long.
+//
+// Vì sao là hàm riêng chứ không nới CharacterStateOnlyConfig: hồ sơ kia là mốc
+// an toàn có bộ kiểm fail-closed riêng và còn dùng để quay về khi cần. Nới nó
+// thì mất luôn cái mốc.
+//
+// Ba cờ, không phải một. YoulongController đòi Enabled VÀ HooksReady VÀ Combat
+// (youlong_controller.go:607-615, 1354, 1908); Combat lấy từ CombatCast, mà
+// casting còn phải qua governor nên CombatBudgetPerSecond, AuraDamageQuota và
+// MaxConcurrentEngaged đều phải khác 0 — lấy đúng giá trị của baseConfig thay vì
+// tự nghĩ số mới.
+//
+// Sự kiện theo lịch (Tống Kim, Công Thành, Lãnh Thổ, World Boss, Qin, BHD) vẫn
+// TẮT. Yêu cầu là "lúc không có sự kiện thì ít nhất phải đi được Mật Thất Du
+// Long", nên chỉ mở đúng phần đó.
+//
+// Cấu hình này nằm TRONG binary. Tệp env chỉ là cấu hình vận hành (log, DB, quy
+// mô fleet) và không được phép đổi hành vi nhân vật — xem ghi chú ở
+// organizationConfigFromCode trong tools/loginprobe/runtime.go.
+func YoulongRolloutConfig() Config {
+	config := CharacterStateOnlyConfig()
+	reference := baseConfig()
+	config.Phase8YoulongDirectEnabled = true
+	config.Phase8YoulongHooksReady = true
+	// Đồng hồ GS là ĐIỀU KIỆN CỨNG của Mật Thất Du Long, không phải tuỳ chọn.
+	//
+	// YoulongController.reconcileIdle gọi serverDay(), mà serverDay() đọc
+	// bot.serverClock; bot.serverClock chỉ được dựng khi
+	// Config.AuthoritativeClockEnabled() đúng (bot.go:328). Hồ sơ trước đây bật Du
+	// Long nhưng vẫn để ServerClockEnabled = false theo nền character-state-only,
+	// nên serverDay() luôn trả về "không biết" và mọi lượt Du Long dừng vĩnh viễn
+	// ở WAITING_DATA/youlong_server_day_unknown.
+	//
+	// Đo trên log 17/08/2026: 10 nhân vật vào được nhánh Du Long, cả 10 kẹt đúng
+	// tại youlong_server_day_unknown, 0 lượt hoàn thành.
+	//
+	// Đồng hồ là bộ thu THỤ ĐỘNG, không phải một hoạt động: nó chỉ hỏi giờ GS theo
+	// nhịp ServerClockRefreshInterval, dùng chung một chủ sở hữu cho cả tiến trình
+	// (phase7ClockHub), nên không mở thêm hành vi nhân vật nào.
+	config.ServerClockEnabled = true
+	config.ServerClockTimezone = reference.ServerClockTimezone
+	config.ServerClockRefreshInterval = reference.ServerClockRefreshInterval
+	config.ServerClockStaleAfter = reference.ServerClockStaleAfter
+	config.ServerClockDiscontinuityLimit = reference.ServerClockDiscontinuityLimit
+	// CombatShadow phải bật cùng CombatCast: enforceReleaseBehaviorSafety kẹp
+	// ngân sách làn combat về 0 khi thiếu một trong hai.
+	config.CombatShadow = true
+	config.CombatCast = true
+	config.CombatGovernorEnabled = true
+	config.CombatBudgetPerSecond = reference.CombatBudgetPerSecond
+	config.AuraDamageQuota = reference.AuraDamageQuota
+	config.MaxConcurrentEngaged = reference.MaxConcurrentEngaged
+	return config
+}
+
+// IsYoulongRollout kiểm bộ tính năng fail-closed của hồ sơ youlong-rollout
+// trước khi tạo phiên bot nào.
+//
+// Giữ nguyên tinh thần của IsCharacterStateOnly: liệt kê tường minh cái gì được
+// mở, phần còn lại phải đóng. Một cờ hoạt động khác lọt vào là từ chối khởi động.
+func (config Config) IsYoulongRollout() bool {
+	if config.Phase7Enabled || config.Phase7ClockEnabled ||
+		config.Phase7WorldBossEnabled || config.Phase7TongKimEnabled ||
+		config.Phase7QinEnabled || config.Phase7BHDEnabled ||
+		config.Phase7TerritoryEnabled || config.Phase7SiegeEnabled ||
+		config.Phase7AcceptUnscheduledEvidence ||
+		config.Phase7ScheduleFile != "" || config.Phase7ScheduleRevision != "" ||
+		config.Phase7Schedule.Revision != 0 || config.Phase7Schedule.Timezone != "" ||
+		len(config.Phase7Schedule.Activities) != 0 ||
+		config.Phase8ClockEnabled ||
+		config.Phase8ShadowEnabled ||
+		config.Phase8PrestigeDirectEnabled || config.Phase8PrestigeLedgerReady ||
+		config.Phase8BuybackDirectEnabled || config.Phase8BuybackHooksReady ||
+		config.Phase8BuybackLedgerReady || config.ChatEnabled {
+		return false
+	}
+	if !config.Phase8YoulongDirectEnabled || !config.Phase8YoulongHooksReady ||
+		!config.CombatShadow || !config.CombatCast || !config.CombatGovernorEnabled ||
+		config.CombatBudgetPerSecond <= 0 || config.AuraDamageQuota <= 0 ||
+		config.MaxConcurrentEngaged <= 0 {
+		return false
+	}
+	// Đồng hồ GS phải BẬT, không phải phải tắt: xem ghi chú trong
+	// YoulongRolloutConfig. Thiếu nó thì Du Long kẹt ở
+	// youlong_server_day_unknown, tức hồ sơ tự nhận là sẵn sàng trong khi hoạt
+	// động duy nhất nó mở không thể chạy.
+	if !config.AuthoritativeClockEnabled() || config.ServerClockTimezone == "" ||
+		config.ServerClockRefreshInterval <= 0 || config.ServerClockStaleAfter <= 0 {
+		return false
+	}
+	return config.ProgressionAllocateEnabled && config.ProgressionBookEnabled &&
+		config.ProgressionFormationEnabled && config.ProgressionAuraEnabled &&
+		config.ProgressionGovernorEnabled && config.ProgressionBudgetPerSecond > 0 &&
+		config.MovementGovernorEnabled && config.DialogGovernorEnabled &&
+		config.ItemGovernorEnabled && config.SnapshotGovernorEnabled &&
+		config.ItemActionLimiterEnabled
 }
 
 // CharacterStateOnlyConfig keeps the current soak focused on authoritative
@@ -510,11 +613,30 @@ func baseConfig() Config {
 		TeamReplyDelayMin: 500 * time.Millisecond,
 		TeamReplyDelayMax: 2 * time.Second,
 
-		IdleMin:                15 * time.Second,
-		IdleMax:                60 * time.Second,
+		// Nhịp và tầm đi lang thang là NGÂN SÁCH KHUNG HÌNH của GameServer, không
+		// chỉ là tham số thẩm mỹ.
+		//
+		// Mỗi bước của một nhân vật làm KRegion::BroadCast duyệt TOÀN BỘ danh sách
+		// người chơi trong region và gửi s2c_syncnpcmin cho từng người
+		// (old_src kregion.cpp:1030). Chi phí vì thế là O(bước) × O(người cùng
+		// region) — hai bot đứng chung region thì mỗi bước của con này là một gói
+		// cho con kia.
+		//
+		// Đo 17/08/2026 (ptcstat.txt): s2c_syncnpcmin chiếm 866.790 gói, tức 56,8%
+		// TOÀN BỘ gói server phát ra, và 57,5% tổng byte. Trong 37 giây của bots.log
+		// có 7.759 dòng pending_operation=wander trên 144 nhân vật — đi lang thang
+		// là nguồn di chuyển áp đảo, và phần lớn hạm đội lúc đó đang đỗ chờ nên
+		// những bước ấy không đổi lấy tiến triển nào.
+		//
+		// Đi lang thang là hành vi LẤP CHỖ TRỐNG: nó chỉ cần làm nhân vật trông
+		// sống. Thưa hơn ba lần và ngắn hơn hai lần rưỡi vẫn giữ nguyên tác dụng đó
+		// mà bỏ đi phần lớn lưu lượng. Đây cũng chính là ba con số cần nới lại nếu
+		// muốn bot trông linh hoạt hơn.
+		IdleMin:                45 * time.Second,
+		IdleMax:                180 * time.Second,
 		LegTimeout:             25 * time.Second,
 		StuckSamples:           4,
-		WanderRadius:           3000,
+		WanderRadius:           1200,
 		MaxNewRegionsPerMinute: 2,
 		ArriveRadius:           96,
 

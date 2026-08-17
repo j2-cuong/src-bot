@@ -18,6 +18,8 @@ const (
 	taskCapabilityCrystalExchange
 	taskCapabilityEnhanceTransfer
 	taskCapabilityRepair
+	// taskCapabilityMantle là bước phi phong ở cuối chu kỳ vật phẩm định kỳ.
+	taskCapabilityMantle
 )
 
 func (capability taskCapability) String() string {
@@ -44,6 +46,8 @@ func (capability taskCapability) String() string {
 		return "enhance_transfer"
 	case taskCapabilityRepair:
 		return "repair"
+	case taskCapabilityMantle:
+		return "mantle"
 	default:
 		return ""
 	}
@@ -61,7 +65,8 @@ func (config Config) allowsTask(capability taskCapability) bool {
 		taskCapabilityForge,
 		taskCapabilityCrystalExchange,
 		taskCapabilityEnhanceTransfer,
-		taskCapabilityRepair:
+		taskCapabilityRepair,
+		taskCapabilityMantle:
 		return true
 	default:
 		return false
@@ -81,6 +86,7 @@ func (config Config) taskCapabilityNames() string {
 		taskCapabilityCrystalExchange,
 		taskCapabilityEnhanceTransfer,
 		taskCapabilityRepair,
+		taskCapabilityMantle,
 	}
 	names := make([]string, 0, len(capabilities))
 	for _, capability := range capabilities {

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/botlog"
-	"kiemthe/bot-platform/bot-runtime/gsdialog"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gsshop"
 	"kiemthe/bot-platform/bot-runtime/gsworld"
@@ -326,16 +325,16 @@ func (t *NPCShopTrigger) EnsureMaterialNearby(now time.Time) (bool, error) {
 func visualCraftStandPoint(mover *Mover, mapID int32, npcPoint mapdata.Point,
 	templateID uint16, hash uint64) (mapdata.Point, bool) {
 	npcCell := mapdata.PointToCell(npcPoint)
-	start := int((hash + uint64(templateID)) % uint64(len(craftStationOffsets)))
-	for offsetIndex := range craftStationOffsets {
-		offset := craftStationOffsets[(start+offsetIndex)%len(craftStationOffsets)]
-		cell := mapdata.Cell{X: npcCell.X + offset.X, Y: npcCell.Y + offset.Y}
+	var standPoint mapdata.Point
+	found := forEachServiceStandCell(npcCell, hash+uint64(templateID), func(cell mapdata.Cell) bool {
 		point := mapdata.CellCenter(cell)
-		if walkableServiceStationPoint(mover, mapID, cell, &point) {
-			return point, true
+		if !walkableServiceStationPoint(mover, mapID, cell, &point) {
+			return false
 		}
-	}
-	return mapdata.Point{}, false
+		standPoint = point
+		return true
+	})
+	return standPoint, found
 }
 
 func (t *NPCShopTrigger) SetOwner(role string) {
@@ -637,14 +636,69 @@ func (t *NPCShopTrigger) reserveStation(entity gsworld.Entity, templateID uint16
 	return true
 }
 
-var craftStationOffsets = [...]mapdata.Cell{
-	{X: 0, Y: -4}, {X: 2, Y: -4}, {X: 4, Y: -4}, {X: 4, Y: -2},
-	{X: 4, Y: 0}, {X: 4, Y: 2}, {X: 4, Y: 4}, {X: 2, Y: 4},
-	{X: 0, Y: 4}, {X: -2, Y: 4}, {X: -4, Y: 4}, {X: -4, Y: 2},
-	{X: -4, Y: 0}, {X: -4, Y: -2}, {X: -4, Y: -4}, {X: -2, Y: -4},
-	{X: 0, Y: -6}, {X: 2, Y: -6}, {X: 6, Y: -2}, {X: 6, Y: 0},
-	{X: 6, Y: 2}, {X: 2, Y: 6}, {X: 0, Y: 6}, {X: -2, Y: 6},
-	{X: -6, Y: 2}, {X: -6, Y: 0}, {X: -6, Y: -2}, {X: -2, Y: -6},
+// Vành đứng quanh một NPC dịch vụ.
+//
+// Bot KHÔNG đối thoại với NPC nào cả. Cường hoá, chuyển cường hoá, đổi ngũ hành
+// hồn thạch, mua nguyên liệu chế, nhận phi phong — tất cả đều đi qua cầu nối
+// bot_ops / bot_item_grant: bot gọi thẳng lên server, server tự thao tác túi đồ.
+// NPC chỉ là chốt VỊ TRÍ để cảnh trong game hợp lý (đứng ở Dã Luyện Đại Sư thì
+// mới được chuyển cường hoá, đứng ở Tiền Trang thì mới được nhận phi phong).
+//
+// Vì thế bán kính lấy theo đúng hợp đồng của server, không lấy theo bán kính đối
+// thoại. Ba chốt phía Lua đều là 16 ô: bot_operations.lua nForgeMasterRange,
+// nCraftMaterialVendorRange và bot_item_grant.lua nMoneyBankRange. Phía Go dùng
+// 14 để chừa hai ô biên an toàn.
+//
+// Vành cũ chỉ có 28 ô cố định ở bán kính 4 và 6. Một GS có hơn 140 bot, nên 112
+// con không nhận được ô nào: chúng dồn về đúng điểm cấu hình rồi đứng chồng lên
+// nhau, hoặc quay vòng "đổi ô — gửi lại — bị từ chối" (đo 17/08/2026: 1.375 lần
+// FORGE_EXCHANGE_REPOSITION). Đĩa 2..14 cho 8 × (2+3+…+14) = 832 ô ứng viên.
+const (
+	serviceStandMinimumRadiusCells = 2
+	serviceStandMaximumRadiusCells = 14
+	// serviceStationBandMPS là cùng một ngưỡng, tính bằng MPS, dùng cho các phép
+	// so khoảng cách không quy về ô.
+	serviceStationBandMPS = float64(serviceStandMaximumRadiusCells * mapdata.CellSize)
+)
+
+// withinServiceStationBand cho biết nhân vật có đang đứng trong khu vực của NPC
+// dịch vụ hay không. Đây là bản sao phía Go của chốt khoảng cách trong Lua.
+func withinServiceStationBand(from, npcPoint mapdata.Point) bool {
+	return mapdata.Distance(from, npcPoint) <= serviceStationBandMPS
+}
+
+// serviceRingOffset trả về ô thứ index trên vành vuông bán kính radius quanh gốc,
+// đi theo chiều kim đồng hồ. Dùng chung cho mọi quầy dịch vụ.
+func serviceRingOffset(radius, index int) mapdata.Cell {
+	side := radius * 2
+	switch {
+	case index < side:
+		return mapdata.Cell{X: int32(-radius + index), Y: int32(-radius)}
+	case index < side*2:
+		return mapdata.Cell{X: int32(radius), Y: int32(-radius + index - side)}
+	case index < side*3:
+		return mapdata.Cell{X: int32(radius - index + side*2), Y: int32(radius)}
+	default:
+		return mapdata.Cell{X: int32(-radius), Y: int32(radius - index + side*3)}
+	}
+}
+
+// forEachServiceStandCell duyệt đĩa đứng quanh npcCell theo thứ tự tất định phụ
+// thuộc seed, từ vành trong ra vành ngoài. Trả về true ngay khi visit nhận một ô.
+func forEachServiceStandCell(npcCell mapdata.Cell, seed uint64,
+	visit func(cell mapdata.Cell) bool) bool {
+
+	for radius := serviceStandMinimumRadiusCells; radius <= serviceStandMaximumRadiusCells; radius++ {
+		ringCount := radius * 8
+		start := int((seed + uint64(radius)*131) % uint64(ringCount))
+		for index := 0; index < ringCount; index++ {
+			offset := serviceRingOffset(radius, (start+index)%ringCount)
+			if visit(mapdata.Cell{X: npcCell.X + offset.X, Y: npcCell.Y + offset.Y}) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (t *NPCShopTrigger) reserveStandPoint(npc gsworld.Entity, templateID uint16, entities []gsworld.Entity,
@@ -660,26 +714,31 @@ func reserveServiceStandPoint(world *gsworld.World, mover *Mover, token uint64,
 		return mapdata.Point{}, craftStationCellKey{}, false
 	}
 	npcCell := mapdata.PointToCell(npcPoint)
-	start := int((hash + uint64(templateID) + uint64(uint32(npcCell.X))*33 +
-		uint64(uint32(npcCell.Y))*97) % uint64(len(craftStationOffsets)))
-	for offsetIndex := range craftStationOffsets {
-		offset := craftStationOffsets[(start+offsetIndex)%len(craftStationOffsets)]
-		cell := mapdata.Cell{X: npcCell.X + offset.X, Y: npcCell.Y + offset.Y}
+	seed := hash + uint64(templateID) + uint64(uint32(npcCell.X))*33 +
+		uint64(uint32(npcCell.Y))*97
+	var standPoint mapdata.Point
+	var standKey craftStationCellKey
+	reserved := forEachServiceStandCell(npcCell, seed, func(cell mapdata.Cell) bool {
 		point := mapdata.CellCenter(cell)
 		if !walkableServiceStationPoint(mover, world.MapTemplateID(), cell, &point) ||
 			staticCraftStationCellOccupied(world.MapTemplateID(), cell) ||
 			stationCellOccupied(cell, entities, world.SelfID()) {
-			continue
+			return false
 		}
 		key := craftStationCellKey{
 			mapID: world.MapTemplateID(), mapIndex: world.MapIndex(),
 			cellX: cell.X, cellY: cell.Y,
 		}
-		if reserveCraftStationCell(key, token, now) {
-			return point, key, true
+		if !reserveCraftStationCell(key, token, now) {
+			return false
 		}
+		standPoint, standKey = point, key
+		return true
+	})
+	if !reserved {
+		return mapdata.Point{}, craftStationCellKey{}, false
 	}
-	return mapdata.Point{}, craftStationCellKey{}, false
+	return standPoint, standKey, true
 }
 
 func staticCraftStationCellOccupied(mapID int32, cell mapdata.Cell) bool {
@@ -828,7 +887,7 @@ func (t *NPCShopTrigger) seekStationSnapshot(self gsworld.Entity, shopID int,
 			t.mover.GoToExactCell(now, spot, true)
 			t.nextMovementAt = now.Add(craftStationMoveRetry)
 		}
-	} else if !hasTarget && mapdata.Distance(from, spot) > gsdialog.InteractRadius {
+	} else if !hasTarget && !withinServiceStationBand(from, spot) {
 		if t.mover.Busy() {
 			t.mover.Tick(now)
 		} else if !now.Before(t.nextMovementAt) {
@@ -945,7 +1004,7 @@ func ensureNearNPCStation(world *gsworld.World, mover *Mover, spots map[int32][]
 		}
 	}
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if mapdata.Distance(from, target) > gsdialog.InteractRadius {
+	if !withinServiceStationBand(from, target) {
 		if mover.Busy() {
 			mover.Tick(now)
 		} else {
