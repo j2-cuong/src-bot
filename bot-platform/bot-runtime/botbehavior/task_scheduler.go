@@ -55,6 +55,11 @@ type TaskScheduler struct {
 	drainOnboarding  bool
 	fatalHandler     TaskFatalHandler
 	admissionGate    TaskAdmissionGate
+
+	// stalls / stallSessionSince là bộ đếm của chốt chống treo. Xem
+	// task_stall_watchdog.go.
+	stalls            map[TaskID]*taskStallState
+	stallSessionSince time.Time
 }
 
 // Scheduler is the short public name used by runtime wiring.
@@ -522,6 +527,9 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 		oldStates[index] = TaskRuntimeState{}
 	}
 	scheduler.oldStateScratch = oldStates[:0]
+	// Chốt chống treo chạy SAU khi mọi trạng thái của nhịp này đã chốt, để nó
+	// đọc đúng thứ bộ lập lịch vừa quyết định chứ không phải trạng thái nửa vời.
+	scheduler.SweepStalledTasks(now)
 }
 
 // RunOne reconciles the latest snapshot, selects the highest-priority READY

@@ -29,6 +29,20 @@ var activityCombatSlots = [...]uint8{
 	gsitem.SlotPendant,
 }
 
+// isActivityCombatSlot cho biết một ô trang bị có thuộc mười ô chiến đấu không.
+//
+// Mười ô này là thước đo DUY NHẤT của tiến độ cường hoá trong mọi cổng hoạt
+// động. Ngựa, mặt nạ, sách, trấn, Ngũ Hành Ấn, phi phong và ấn ký nằm ngoài vì
+// server không cho cường hoá chúng.
+func isActivityCombatSlot(slot uint8) bool {
+	for _, candidate := range activityCombatSlots {
+		if candidate == slot {
+			return true
+		}
+	}
+	return false
+}
+
 type activityReadinessDecision string
 
 const (

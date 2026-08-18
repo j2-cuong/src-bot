@@ -60,25 +60,41 @@ func runTeamStatusWriter(ctx context.Context, queueDirectory string) {
 	}
 }
 
+// teamStatusHeader noi them hai cot o CUOI, khong doi hai cot cu.
+//
+// Thu tu cot la hop dong voi The Admin: menu cu doc cot 1 (Target) va cot 2
+// (Description). Them cot moi vao cuoi thi ban Lua cu van chay y nguyen, con ban
+// moi doc them duoc PlayerID cua doi truong - thu ma GM.tbGMRole:SendMeThere doi
+// hoi va khong suy ra duoc tu ten.
+const teamStatusHeader = "Target\tDescription\tLeaderPlayerId\tLeader\n"
+
 // writeTeamStatus ghi một lần. Lỗi không làm chết tiến trình: đây chỉ là
 // thông tin hiển thị cho admin, không phải một kênh điều khiển bot.
 func writeTeamStatus(queueDirectory string) {
 	summaries := runtimeCoordinator.TeamSummaries()
 	var builder strings.Builder
-	builder.WriteString("Target\tDescription\n")
+	builder.WriteString(teamStatusHeader)
 	for _, summary := range summaries {
 		target := fmt.Sprintf("TEAM:%d", summary.TeamID)
 		description := summary.Describe()
+		leader := summary.Leader
+		if leader == "" {
+			leader = "-"
+		}
+		if strings.ContainsAny(leader, "\t\r\n") {
+			continue
+		}
 		if strings.ContainsAny(target, "\t\r\n") || strings.ContainsAny(description, "\t\r\n") {
 			// Tên tộc/bang trong catalog đã được kiểm ở BuildCatalog, không bao
 			// giờ tới đây; chặn lại để không ghi một dòng TSV vỡ nếu có gì lạ.
 			continue
 		}
-		fmt.Fprintf(&builder, "%s\t%s\n", target, description)
+		fmt.Fprintf(&builder, "%s\t%s\t%d\t%s\n",
+			target, description, summary.LeaderPlayerID, leader)
 	}
 
 	path := filepath.Join(queueDirectory, teamStatusFileName)
-	if err := publishShardStatus(path, "Target\tDescription\n", builder.String()); err != nil {
+	if err := publishShardStatus(path, teamStatusHeader, builder.String()); err != nil {
 		fmt.Fprintf(stderrTarget, "TEAM_STATUS_WRITE_ERROR path=%q error=%q\n", path, clean(err))
 	}
 }
@@ -88,12 +104,18 @@ func writeTeamStatus(queueDirectory string) {
 // file này. Dạng bảng có đủ cột để Lua dựng menu phân cấp Bang -> Tộc ->
 // chi tiết: bang nào, tộc nào trong bang, tộc đã lập chưa, thành viên thực tế
 // trên server bao nhiêu, theo data cấu hình bao nhiêu.
+//
+// kinStatusHeader giu nguyen 6 cot cu roi noi them o CUOI - cung ly do voi
+// teamStatusHeader.
+const kinStatusHeader = "Tong\tKin\tLeader\tCreated\tRoster\tConfigured\t" +
+	"LeaderPlayerId\tInTong\tMaster\tMasterPlayerId\tOnlineIn\tOnlineMissing\n"
+
 func writeKinStatus(queueDirectory string) {
 	summaries := runtimeCoordinator.KinSummaries()
 	var builder strings.Builder
-	builder.WriteString("Tong\tKin\tLeader\tCreated\tRoster\tConfigured\n")
+	builder.WriteString(kinStatusHeader)
 	for _, summary := range summaries {
-		fields := []string{summary.TongName, summary.Name, summary.Leader}
+		fields := []string{summary.TongName, summary.Name, summary.Leader, summary.MasterName}
 		invalid := false
 		for _, field := range fields {
 			if strings.ContainsAny(field, "\t\r\n") {
@@ -110,13 +132,23 @@ func writeKinStatus(queueDirectory string) {
 		if summary.Created {
 			created = 1
 		}
-		fmt.Fprintf(&builder, "%s\t%s\t%s\t%d\t%d\t%d\n",
+		inTong := 0
+		if summary.InTong {
+			inTong = 1
+		}
+		master := summary.MasterName
+		if master == "" {
+			master = "-"
+		}
+		fmt.Fprintf(&builder, "%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%s\t%d\t%d\t%d\n",
 			fields[0], fields[1], fields[2], created,
-			summary.RosterCount, summary.ConfiguredCount)
+			summary.RosterCount, summary.ConfiguredCount,
+			summary.LeaderPlayerID, inTong, master, summary.MasterPlayerID,
+			len(summary.OnlineMembers), len(summary.MissingMembers))
 	}
 
 	path := filepath.Join(queueDirectory, kinStatusFileName)
-	if err := publishShardStatus(path, "Tong\tKin\tLeader\tCreated\tRoster\tConfigured\n", builder.String()); err != nil {
+	if err := publishShardStatus(path, kinStatusHeader, builder.String()); err != nil {
 		fmt.Fprintf(stderrTarget, "TEAM_STATUS_WRITE_ERROR path=%q error=%q\n", path, clean(err))
 	}
 }
@@ -176,7 +208,13 @@ func markStaleStatusRows(body string, shardIndex int, age time.Duration) string 
 		if strings.TrimSpace(line) == "" {
 			continue
 		}
-		lines[i] = fmt.Sprintf("%s (shard %d, dữ liệu cũ %ds)", line, shardIndex, int(age.Seconds()))
+		// Dấu cũ phải là một CỘT RIÊNG, không nối vào cột cuối.
+		//
+		// Trước đây cột cuối của cả hai tệp đều là chuỗi mô tả nên nối thẳng vào
+		// là vô hại. Từ khi org_kins.tsv có cột cuối là một con số (OnlineMissing)
+		// thì nối vào biến nó thành "3 (shard 0, dữ liệu cũ 40s)" và tonumber phía
+		// Lua trả nil — một dòng cũ sẽ hiện thành 0 người thay vì hiện đúng số cũ.
+		lines[i] = fmt.Sprintf("%s\t(shard %d, dữ liệu cũ %ds)", line, shardIndex, int(age.Seconds()))
 	}
 	return strings.Join(lines, "\n")
 }

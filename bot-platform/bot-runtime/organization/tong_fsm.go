@@ -74,6 +74,10 @@ type tongRuntime struct {
 
 	lastRefresh            time.Time
 	lastAppoint            time.Time
+	// kinsWaitSince / kinsStallLogged mở đường mời tộc khi ALL_KIN_INFO chưa về.
+	// Xem stepTongPostCreate và kinRuntime.rosterWaitSince.
+	kinsWaitSince   time.Time
+	kinsStallLogged bool
 	lastCreate             time.Time
 	createGeneration       uint64
 	createBaselineRevision uint64
@@ -108,6 +112,8 @@ func (c *Coordinator) resetCompletedTongForRole(role, reason string) {
 	clear(tong.invited)
 	tong.lastRefresh = time.Time{}
 	tong.lastAppoint = time.Time{}
+	tong.kinsWaitSince = time.Time{}
+	tong.kinsStallLogged = false
 	tong.lastCreate = time.Time{}
 	tong.createGeneration = 0
 	tong.createBaselineRevision = 0
@@ -313,7 +319,8 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 		if plan := c.resetTongPartyGeneration(tong, now); !plan.Empty() {
 			return plan
 		}
-		if c.config.RequireYangzhou && !c.partyAtEnvoy(tong.party) {
+		if drifted, near := c.partyNearEnvoy(tong.party); !near {
+			c.logEnvoyDrift("tong", tong.spec.Name, drifted)
 			c.setTongState(tong, tongTravel, now, "party_left_envoy")
 			return Plan{}
 		}
@@ -428,8 +435,32 @@ func (c *Coordinator) stepTongPostCreate(tong *tongRuntime, master *roleState, n
 	kins := snapshot.TongKins
 
 	if kins == nil {
-		return c.refreshTong(tong, now, "wait_all_kins")
+		// Cùng lý do với bên tộc: ALL_KIN_INFO chưa về KHÔNG được biến thành
+		// "bang ngừng mời tộc vĩnh viễn". Mời một tộc chỉ cần PlayerID của tộc
+		// trưởng đó, và "tộc ấy đã vào bang chưa" thì KINSTATE của chính tộc
+		// trưởng (Kin.TongID) trả lời. Bổ nhiệm chức vụ vẫn phải chờ ALL_KIN_INFO
+		// vì nó cần KinID và MemberID thật.
+		if tong.kinsWaitSince.IsZero() {
+			tong.kinsWaitSince = now
+		}
+		if now.Sub(tong.kinsWaitSince) < c.config.RosterStallTimeout {
+			return c.refreshTong(tong, now, "wait_all_kins")
+		}
+		if !tong.kinsStallLogged {
+			tong.kinsStallLogged = true
+			c.log("ORG_TONG_KINS_STALLED", "tong", tong.spec.Name,
+				"master", master.info.RoleName,
+				"tong_id", uint32(snapshot.Kin.TongID),
+				"waited_seconds", int(now.Sub(tong.kinsWaitSince).Seconds()),
+				"action", "invite_without_all_kin_info")
+		}
+		if plan, done := c.stepTongInviteWithoutKins(tong, master, now); !done {
+			return plan
+		}
+		return c.refreshTong(tong, now, "wait_all_kins_after_invite")
 	}
+	tong.kinsWaitSince = time.Time{}
+	tong.kinsStallLogged = false
 	if snapshot.TongBase != nil && !strings.EqualFold(snapshot.TongBase.Name, tong.spec.Name) {
 		return c.blockTong(tong, now, "tong_name_drift:"+snapshot.TongBase.Name)
 	}
@@ -510,6 +541,73 @@ func (c *Coordinator) stepTongInvite(tong *tongRuntime, kins *gstong.AllKinInfo,
 		c.log("ORG_INVITE_SENT", "type", "tong", "tong", tong.spec.Name,
 			"target_kin", kinName, "target", kinSpec.LeaderName,
 			"target_player_id", uint32(state.snapshot.PlayerID))
+		return Plan{
+			Packets: [][]byte{packet},
+			State:   tongInviteKins.String(),
+			TongMutation: TongMutation{Kind: TongMutationInvite,
+				TongName: tong.spec.Name, TargetKin: kinName},
+		}, false
+	}
+	return Plan{}, true
+}
+
+// stepTongInviteWithoutKins mời tộc khi ALL_KIN_INFO chưa về.
+//
+// Cùng khuôn với stepKinInviteWithoutRoster: mọi van tiết chế giữ nguyên, chỉ
+// đổi NGUỒN SỰ THẬT của "tộc này đã vào bang chưa" từ danh sách tộc của bang
+// sang KINSTATE của chính tộc trưởng đó.
+func (c *Coordinator) stepTongInviteWithoutKins(tong *tongRuntime, master *roleState,
+	now time.Time) (Plan, bool) {
+
+	tongID := master.snapshot.Kin.TongID
+	if tongID == 0 {
+		return Plan{}, true
+	}
+	joined := 0
+	for _, kinName := range tong.spec.KinNames {
+		kinSpec, ok := c.catalog.Kin(kinName)
+		if !ok {
+			continue
+		}
+		if state := c.roleSnapshot(kinSpec.LeaderName); state != nil &&
+			state.snapshot.Kin.TongID == tongID {
+			joined++
+		}
+	}
+	if joined >= c.config.TongKinCap {
+		if !tong.tongFull {
+			tong.tongFull = true
+			c.log("ORG_TONG_FULL", "tong", tong.spec.Name, "kins", joined, "source", "no_all_kin_info")
+		}
+		return Plan{}, true
+	}
+
+	for _, kinName := range tong.spec.KinNames {
+		kinSpec, ok := c.catalog.Kin(kinName)
+		if !ok {
+			continue
+		}
+		state := c.roleSnapshot(kinSpec.LeaderName)
+		if state == nil || !state.online || state.snapshot.PlayerID == 0 ||
+			state.snapshot.Kin.KinID == 0 || state.snapshot.Kin.Figure != 1 ||
+			state.snapshot.Kin.TongID != 0 {
+			continue
+		}
+		if last, invited := tong.invited[strings.ToLower(kinName)]; invited &&
+			now.Sub(last) < c.config.InviteTTL {
+			continue
+		}
+		packet, err := gsscript.BuildTongInvite(state.snapshot.PlayerID)
+		if err != nil {
+			c.log("ORG_INVITE_BUILD_FAIL", "type", "tong", "tong", tong.spec.Name,
+				"target_kin", kinName, "error", err.Error(), "source", "no_all_kin_info")
+			continue
+		}
+		c.setTongState(tong, tongInviteKins, now, "invite_kin")
+		c.log("ORG_INVITE_SENT", "type", "tong", "tong", tong.spec.Name,
+			"target_kin", kinName, "target", kinSpec.LeaderName,
+			"target_player_id", uint32(state.snapshot.PlayerID),
+			"joined", joined, "source", "no_all_kin_info")
 		return Plan{
 			Packets: [][]byte{packet},
 			State:   tongInviteKins.String(),

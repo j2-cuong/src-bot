@@ -113,11 +113,31 @@ type EquipmentUpgradeSnapshot struct {
 type EquipmentSnapshot struct {
 	Meta SnapshotMeta
 
-	Worn               []EquipmentItemSnapshot
-	FieldsKnown        bool
-	DamagedCount       int
-	MinEnhance         uint8
-	MaxEnhance         uint8
+	Worn        []EquipmentItemSnapshot
+	FieldsKnown bool
+
+	DamagedCount int
+	// MinEnhance / MaxEnhance quét MỌI món đang mặc, kể cả những ô KHÔNG BAO GIỜ
+	// cường hoá được: ngựa, mặt nạ, sách, trấn, Ngũ Hành Ấn, phi phong, ấn ký.
+	// Giữ nguyên ý nghĩa đó vì các nơi khác đang dùng để báo cáo.
+	MinEnhance uint8
+	MaxEnhance uint8
+	// CombatMinEnhance chỉ quét MƯỜI Ô CHIẾN ĐẤU (activityCombatSlots) — đúng
+	// tập ô mà mọi cổng hoạt động dùng để đo tiến độ cường hoá.
+	//
+	// Vì sao phải tách khỏi MinEnhance: một nhân vật đã đập đủ 10 ô lên +12 vẫn
+	// có MinEnhance = 0, vì con ngựa và Ngũ Hành Ấn đang đeo luôn ở +0. Cổng
+	// tiến độ cá nhân của Du Long so MinEnhance với mốc +12, nên nó KHÔNG BAO GIỜ
+	// thoả và nhân vật hoàn thiện nhất lại là nhân vật đứng im lâu nhất.
+	//
+	// Đo trên log phase12: AdaWong (p24544-s000135) đỗ YOULONG_INSTANCE_SESSION
+	// với block_reason="ENHANCE_EQUIPMENT:min_enhance=0" trong khi không có ô
+	// chiến đấu nào dưới +8 (underSlots rỗng — hai điều kiện đó mâu thuẫn nhau
+	// nếu cùng đo trên một tập ô). Toàn hạm đội có 105 lần
+	// YOULONG_PROGRESSION_GRACE_EXPIRED, tức 105 lần phải chờ hết 45 phút ân hạn
+	// rồi mới đi Du Long được.
+	CombatMinEnhance   uint8
+	CombatEnhanceKnown bool
 	RequiredLevel      uint8
 	Upgrades           []EquipmentUpgradeSnapshot
 	CanReplace         bool
@@ -677,6 +697,8 @@ func equipmentSnapshotEqual(left, right EquipmentSnapshot) bool {
 	return left.FieldsKnown == right.FieldsKnown &&
 		left.DamagedCount == right.DamagedCount &&
 		left.MinEnhance == right.MinEnhance &&
+		left.CombatMinEnhance == right.CombatMinEnhance &&
+		left.CombatEnhanceKnown == right.CombatEnhanceKnown &&
 		left.MaxEnhance == right.MaxEnhance &&
 		left.RequiredLevel == right.RequiredLevel &&
 		left.CanReplace == right.CanReplace &&
@@ -989,6 +1011,7 @@ func buildInventorySnapshot(items []gsitem.Item, loginReady bool) InventorySnaps
 func buildEquipmentSnapshot(bot *Bot, items []gsitem.Item, loginReady bool) EquipmentSnapshot {
 	snapshot := EquipmentSnapshot{Meta: SnapshotMeta{Known: loginReady}, FieldsKnown: loginReady}
 	hasEnhance := false
+	combatSeen := 0
 	for _, item := range items {
 		if item.Room != gsitem.RoomEquip || !gsitem.IsEquipGenre(item.Template.Genre) {
 			continue
@@ -1023,9 +1046,19 @@ func buildEquipmentSnapshot(bot *Bot, items []gsitem.Item, loginReady bool) Equi
 		if item.Enhance > snapshot.MaxEnhance {
 			snapshot.MaxEnhance = item.Enhance
 		}
+		if isActivityCombatSlot(item.X) {
+			if combatSeen == 0 || item.Enhance < snapshot.CombatMinEnhance {
+				snapshot.CombatMinEnhance = item.Enhance
+			}
+			combatSeen++
+		}
 		hasEnhance = true
 		snapshot.Worn = append(snapshot.Worn, entry)
 	}
+	// Chỉ coi là BIẾT khi đủ cả mười ô: thiếu một ô thì "món thấp nhất" đo được
+	// không phải món thấp nhất thật, và một con số sai ở đây mở cổng cho một
+	// nhân vật chưa đủ đồ đi đánh.
+	snapshot.CombatEnhanceKnown = snapshot.FieldsKnown && combatSeen == len(activityCombatSlots)
 	snapshot.Upgrades = equipmentUpgradeSnapshots(bot, items)
 	for _, upgrade := range snapshot.Upgrades {
 		snapshot.CanReplace = true

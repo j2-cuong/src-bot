@@ -124,9 +124,20 @@ func (b *Bot) loginStateGaps(snapshot ServerSnapshot) []loginStateGap {
 		gaps = append(gaps, loginStateGap{TaskIDConvertCrystals, detail})
 	}
 	// Trên mốc +8 mà món thấp nhất chưa tới đích +12 thì vẫn còn việc cường hoá.
-	if snapshot.Equipment.FieldsKnown && len(missingSlots) == 0 && len(underSlots) == 0 &&
-		snapshot.Equipment.MinEnhance < normalEquipmentEnhanceTarget {
-		detail := "min_enhance=" + itoa(int(snapshot.Equipment.MinEnhance))
+	//
+	// Đo trên CombatMinEnhance chứ không MinEnhance. MinEnhance quét cả những ô
+	// không cường hoá được (ngựa, Ngũ Hành Ấn, phi phong...) nên nó đứng ở 0 vĩnh
+	// viễn, và điều kiện này khi đó mâu thuẫn với chính dòng ngay trên: underSlots
+	// rỗng nghĩa là cả mười ô chiến đấu đều ≥ +8, không thể có món nào ở +0.
+	//
+	// Hậu quả của việc đo sai thước: nhân vật hoàn thiện nhất lại là nhân vật
+	// đứng im lâu nhất. Log phase12 cho AdaWong đỗ Du Long với
+	// block_reason="ENHANCE_EQUIPMENT:min_enhance=0", và cả hạm đội có 105 lần
+	// YOULONG_PROGRESSION_GRACE_EXPIRED — tức 105 lần phải chờ đủ 45 phút ân hạn
+	// rồi cổng mới mở.
+	if snapshot.Equipment.CombatEnhanceKnown && len(missingSlots) == 0 && len(underSlots) == 0 &&
+		snapshot.Equipment.CombatMinEnhance < normalEquipmentEnhanceTarget {
+		detail := "min_enhance=" + itoa(int(snapshot.Equipment.CombatMinEnhance))
 		gaps = append(gaps, loginStateGap{TaskIDEnhanceEquipment, detail})
 		gaps = append(gaps, loginStateGap{TaskIDConvertCrystals, detail})
 	}

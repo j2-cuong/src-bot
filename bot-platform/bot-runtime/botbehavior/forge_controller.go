@@ -1484,6 +1484,32 @@ func (c *ForgeController) reconcileRestoredReplacement(now time.Time, freshGener
 		}
 		c.parkReplacementConflict(now, "switch_outcome_unknown")
 	default:
+		// Một món đã BIẾN MẤT khỏi túi thì không có nhịp chờ nào mang nó về.
+		//
+		// parkReplacementConflict là "chờ rồi thử lại", đúng cho một ảnh chụp túi
+		// tới muộn. Nhưng khi món cũ không còn tồn tại — bị thợ rèn nuốt, bị vòng
+		// tái chế đồ chế xoá, hay bị đổi id sau một lần switch nửa vời — thì mọi
+		// nhịp sau đều rơi lại đúng nhánh này. Nó ăn trọn 12 lần park (~8 phút)
+		// rồi mới thoát bằng finishRollback, và suốt 8 phút đó nhân vật đứng im
+		// tại quầy vì làn vật phẩm vẫn thuộc ý định này.
+		//
+		// Đo trên log phase12: 44 dòng reason=replacement_inventory_conflict
+		// phase=wait_switch trên 10 nhân vật, strike chạy đủ 1..11, chỉ 4 lần tới
+		// được FORGE_REPLACEMENT_ROLLBACK_TERMINAL. Khớp với mô tả của
+		// VươngNgữYên: đã chuyển được cường hoá của nón, còn vũ khí thì không, và
+		// đứng chết ở tạp hoá.
+		//
+		// Không mất mát gì khi thoát sớm: finishRollback giữ nguyên món mới trong
+		// skippedUntil nên vòng sau vẫn thử lại được, chỉ khác là nhân vật rảnh
+		// tay làm việc khác ngay thay vì sau tám phút.
+		if c.inventory == nil {
+			c.parkReplacementConflict(now, "replacement_inventory_unavailable")
+			return
+		}
+		if _, oldOK := c.inventory.FindID(c.oldID); !oldOK {
+			c.finishRollback(now, "replacement_source_item_gone")
+			return
+		}
 		c.parkReplacementConflict(now, "replacement_inventory_conflict")
 	}
 }

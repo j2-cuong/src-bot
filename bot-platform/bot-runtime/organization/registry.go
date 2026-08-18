@@ -127,6 +127,23 @@ func (state *roleState) eligibleForKinInvite(config Config) bool {
 
 // atEnvoy cho biết nhân vật đã đứng đúng chỗ tập kết chưa.
 func (state *roleState) atEnvoy(config Config) bool {
+	return state.withinEnvoy(config, config.EnvoyRadius)
+}
+
+// nearEnvoy là chốt GIỮ: đã tới nơi rồi thì chỉ cần còn quanh đó.
+//
+// Tách khỏi atEnvoy vì hai câu hỏi khác nhau — "đi tới chưa" phải chặt để đội
+// hình thật sự tụ lại, còn "còn ở đó không" mà cũng chặt như vậy thì một bước
+// đi lang thang cũng đủ xé cả nghi thức. Xem Config.EnvoyHoldRadius.
+func (state *roleState) nearEnvoy(config Config) bool {
+	radius := config.EnvoyHoldRadius
+	if radius < config.EnvoyRadius {
+		radius = config.EnvoyRadius
+	}
+	return state.withinEnvoy(config, radius)
+}
+
+func (state *roleState) withinEnvoy(config Config, radius float64) bool {
 	if !state.online || !state.snapshot.HasPosition {
 		return false
 	}
@@ -135,7 +152,7 @@ func (state *roleState) atEnvoy(config Config) bool {
 	}
 	deltaX := float64(state.snapshot.X - config.EnvoyX)
 	deltaY := float64(state.snapshot.Y - config.EnvoyY)
-	return math.Hypot(deltaX, deltaY) <= config.EnvoyRadius
+	return math.Hypot(deltaX, deltaY) <= radius
 }
 
 // teamMatches kiểm tra danh sách đội KHỚP CHÍNH XÁC tập tên mong muốn.

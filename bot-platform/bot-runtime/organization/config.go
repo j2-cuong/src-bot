@@ -67,6 +67,24 @@ type Config struct {
 	EnvoyY          int32
 	// EnvoyRadius là bán kính MPS coi như đã tập kết xong.
 	EnvoyRadius float64
+	// EnvoyHoldRadius là bán kính GIỮ, rộng hơn EnvoyRadius, dùng cho các bước
+	// SAU khi đội hình đã được xác nhận tới nơi (ensure_cash, create).
+	//
+	// Vì sao phải có hai bán kính: dùng chung một mốc 600 MPS cho cả "đã tới
+	// chưa" lẫn "còn ở đó không" tạo ra một vòng lặp trễ. Xin cấp bạc là một
+	// vòng qua cầu ops mất vài giây; chỉ cần nhân vật nhích ra ngoài vành 600
+	// trong lúc đó là bước create huỷ và ném cả nghi thức về travel, rồi lại
+	// tới, lại xin bạc, lại huỷ.
+	//
+	// Đo trên log phase12 (15:55-16:44): 72 lần party_at_envoy và 72 lần
+	// cash_ready nhưng chỉ 24 lần create_sent, còn 48 lần party_left_envoy —
+	// đúng 3 lần tiếp cận cho mỗi tộc lập được, khớp với mô tả "chạy tới NPC rồi
+	// quay đầu bỏ chạy, vòng đi vòng lại".
+	//
+	// Vành giữ KHÔNG nới điều kiện nghiệp vụ: server không kiểm bản đồ lẫn
+	// khoảng cách khi lập tộc/bang (RequireYangzhou là chính sách của bot), nên
+	// đứng cách Đặc sứ 1.500 MPS vẫn lập được y như đứng cách 600.
+	EnvoyHoldRadius float64
 	// DriverTemplateID là NPC Xa Phu.
 	DriverTemplateID uint16
 	// RequireYangzhou bắt buộc đứng ở Dương Châu trước khi lập tộc/bang. Server
@@ -104,7 +122,10 @@ type Config struct {
 	// không thể lập được — đây là lệch cấu hình, không phải lỗi FSM, và nó phải
 	// kêu thành tiếng thay vì im lặng.
 	LeaderAbsentTimeout time.Duration
-	SyncTimeout         time.Duration
+	// RosterStallTimeout là hạn chờ BASEINFO của tộc trước khi chuyển sang mời
+	// người mà không cần roster. Xem stepKinPostCreate.
+	RosterStallTimeout time.Duration
+	SyncTimeout        time.Duration
 	InviteInterval      time.Duration
 	InviteTTL           time.Duration
 	PromoteInterval     time.Duration
@@ -141,6 +162,7 @@ func DefaultConfig() Config {
 		EnvoyX:                  50368,
 		EnvoyY:                  107968,
 		EnvoyRadius:             600,
+		EnvoyHoldRadius:         1800,
 		DriverTemplateID:        2597,
 		RequireYangzhou:         true,
 		DispersalMapIDs:         []int32{1, 2, 3, 4, 5, 6, 7, 8, 23, 24, 25, 27, 28, 29},
@@ -153,6 +175,7 @@ func DefaultConfig() Config {
 		PartyTeardownTimeout:       150 * time.Second,
 		TeardownRequeueInterval:    30 * time.Second,
 		LeaderAbsentTimeout:        10 * time.Minute,
+		RosterStallTimeout:         45 * time.Second,
 		SyncTimeout:                30 * time.Second,
 		InviteInterval:             3 * time.Second,
 		InviteTTL:                  5 * time.Minute,

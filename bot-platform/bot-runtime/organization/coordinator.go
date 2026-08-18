@@ -699,11 +699,30 @@ func (c *Coordinator) planForRole(state *roleState, now time.Time) Plan {
 		}
 	}
 	ownKin := c.kinForLeader(role)
-	if tong := c.tongForKey(role); tong != nil && state.snapshot.Kin.TongID == 0 &&
-		tong.state != tongDone && tong.state != tongBlocked &&
-		c.kinFoundationReady(ownKin, role) {
-		if plan := c.stepTong(tong, state, now); !plan.Empty() {
-			return c.appendFriendship(plan, state, now)
+	// Cổng của FSM bang phải là CHÍNH cái cổng mà tongTaskPending dùng, không
+	// phải "bang chưa tồn tại".
+	//
+	// Cổng cũ là `state.snapshot.Kin.TongID == 0`, tức chỉ chạy trước khi bang
+	// được lập. Sau khi CreateTong thành công, TongID khác 0 và nhánh này bị bỏ
+	// qua hoàn toàn; stepTong chỉ còn cơ hội ở CUỐI hàm, sau stepKin. Nhưng tộc
+	// của chính bang chủ là việc MỞ VÔ HẠN (mời người, làm mới roster mỗi 10
+	// giây), nên stepKin thường xuyên trả về kế hoạch khác rỗng và cướp lượt.
+	// Hệ quả: setTongState(tongInviteKins, "tong_already_exists") không bao giờ
+	// chạy, bang nằm mãi ở wait_sync và KHÔNG một lời mời tộc nào được gửi.
+	//
+	// Đo trên log phase12 (15:55-16:44): 5 ORG_TONG_CREATE_SENT, 0
+	// ORG_INVITE_SENT, 0 ORG_STATE_CHANGE nào tới invite_kins/create_reconcile,
+	// và 589 ORG_PLAN_INVALIDATED — đúng dấu hiệu hai bên lệch nhau: bộ điều
+	// phối chọn task GUILD_* (vì RoleTaskPending xét tongTaskPending TRƯỚC
+	// kinTaskPending) còn Plan() trả về kế hoạch của TỘC.
+	//
+	// Dùng thẳng tongTaskPending làm cổng thì hai bên không thể lệch nữa: hễ bộ
+	// điều phối coi là còn việc bang thì chỗ sinh kế hoạch cũng chạy FSM bang.
+	if tong := c.tongForKey(role); tong != nil {
+		if pending, _ := c.tongTaskPending(state, now); pending {
+			if plan := c.stepTong(tong, state, now); !plan.Empty() {
+				return c.appendFriendship(plan, state, now)
+			}
 		}
 	}
 	if kin := ownKin; kin != nil {
@@ -1196,6 +1215,9 @@ type TeamSummary struct {
 	TeamID       uint32
 	LeaderOnline bool
 	OnlineCount  int
+	// LeaderPlayerID là nPlayerId của đội trưởng trên server. Thẻ Admin cần nó
+	// để gọi GM.tbGMRole:SendMeThere — hàm đó nhận PlayerID, không nhận tên.
+	LeaderPlayerID uint32
 }
 
 // Describe trả về một dòng tóm tắt cho admin đọc. Với PT server (Kind=team)
@@ -1255,6 +1277,7 @@ func (c *Coordinator) teamSummariesLocked(now time.Time) []TeamSummary {
 		if state.snapshot.PlayerID != 0 && state.snapshot.PlayerID == state.snapshot.TeamLeaderID {
 			builder.summary.Leader = state.info.RoleName
 			builder.summary.LeaderOnline = true
+			builder.summary.LeaderPlayerID = uint32(state.snapshot.PlayerID)
 		}
 		if state.seenAt.After(builder.rosterSeenAt) ||
 			(state.seenAt.Equal(builder.rosterSeenAt) &&
@@ -1283,6 +1306,7 @@ func (c *Coordinator) teamSummariesLocked(now time.Time) []TeamSummary {
 					state.snapshot.PlayerID == builder.leaderID {
 					builder.summary.Leader = state.info.RoleName
 					builder.summary.LeaderOnline = true
+					builder.summary.LeaderPlayerID = uint32(state.snapshot.PlayerID)
 					break
 				}
 			}
@@ -1334,6 +1358,20 @@ type KinSummary struct {
 	LeaderOnline bool
 	// BlockReason là lý do của nhịp FSM gần nhất.
 	BlockReason string
+	// LeaderPlayerID là nPlayerId của tộc trưởng, 0 khi tộc trưởng offline.
+	// Thẻ Admin cần nó cho GM.tbGMRole:SendMeThere.
+	LeaderPlayerID uint32
+	// InTong cho biết tộc đã thực sự thuộc bang trên server chưa (đọc TongID
+	// của chính tộc trưởng), khác hẳn TongName vốn chỉ là cấu hình.
+	InTong bool
+	// MasterName / MasterPlayerID là bang chủ của bang mà tộc này thuộc về.
+	MasterName     string
+	MasterPlayerID uint32
+	// OnlineMembers / MissingMembers chỉ tính nhân vật cấu hình ĐANG ONLINE:
+	// người đã vào tộc và người chưa. Đây là số liệu mà mục Kiểm tra của Thẻ
+	// Admin cần, và cũng là thứ ghi ra statusKinServer.txt.
+	OnlineMembers  []string
+	MissingMembers []string
 }
 
 // Describe trả về một dòng tóm tắt, ví dụ:
@@ -1415,6 +1453,43 @@ func (c *Coordinator) KinSummaries() []KinSummary {
 				inviteStatus += fmt.Sprintf(",+%d", len(keys)-statusLimit)
 			}
 		}
+		leaderPlayerID := uint32(0)
+		kinID := gsscript.KinID(0)
+		inTong := false
+		if leader != nil {
+			leaderPlayerID = uint32(leader.snapshot.PlayerID)
+			kinID = leader.snapshot.Kin.KinID
+			inTong = leader.snapshot.Kin.TongID != 0
+		}
+		// Ai đã vào tộc / chưa vào, CHỈ tính người đang online.
+		//
+		// Nguồn sự thật là KINSTATE của chính từng người chứ không phải roster của
+		// tộc trưởng: roster có thể chưa về (xem stepKinPostCreate), còn KINSTATE
+		// thì mỗi phiên tự mang theo. Tộc chưa lập (kinID = 0) thì mọi người online
+		// đều nằm ở cột "chưa vào" — đúng nghĩa, không phải thiếu dữ liệu.
+		var onlineMembers, missingMembers []string
+		for _, name := range kin.spec.MemberNames {
+			member := c.roleSnapshot(name)
+			if member == nil || !member.online {
+				continue
+			}
+			if kinID != 0 && member.snapshot.Kin.KinID == kinID {
+				onlineMembers = append(onlineMembers, name)
+				continue
+			}
+			missingMembers = append(missingMembers, name)
+		}
+		masterName, masterPlayerID := "", uint32(0)
+		if kin.spec.TongName != "" {
+			if tong, ok := c.catalog.Tong(kin.spec.TongName); ok {
+				if masterKin, ok := c.catalog.Kin(tong.MasterKin); ok {
+					masterName = masterKin.LeaderName
+					if master := c.roleSnapshot(masterName); master != nil {
+						masterPlayerID = uint32(master.snapshot.PlayerID)
+					}
+				}
+			}
+		}
 		summaries = append(summaries, KinSummary{
 			Name:            kin.spec.Name,
 			TongName:        kin.spec.TongName,
@@ -1428,6 +1503,12 @@ func (c *Coordinator) KinSummaries() []KinSummary {
 			InviteStatus:    inviteStatus,
 			LeaderOnline:    leader != nil && leader.online,
 			BlockReason:     firstNonEmpty(kin.blockedReason, kin.lastReason),
+			LeaderPlayerID:  leaderPlayerID,
+			InTong:          inTong,
+			MasterName:      masterName,
+			MasterPlayerID:  masterPlayerID,
+			OnlineMembers:   onlineMembers,
+			MissingMembers:  missingMembers,
 		})
 	}
 	sort.Slice(summaries, func(a, b int) bool { return summaries[a].Name < summaries[b].Name })
@@ -1539,4 +1620,113 @@ func (c *Coordinator) RequestTeamDismiss(kind, name string) (TeamSummary, error)
 	default:
 		return TeamSummary{}, fmt.Errorf("organization: loại %q không hợp lệ, phải là team, kin hoặc tong", kind)
 	}
+}
+
+// OnlineRoleCount đếm số nhân vật cấu hình mà coordinator đang thấy phiên sống.
+//
+// Chỉ đếm vai có trong catalog tổ chức, nên nó KHÔNG phải tổng số bot online của
+// tiến trình — Thẻ Admin lấy con số tổng từ bot_online.tsv. Ở đây là mẫu số đúng
+// cho mọi tỉ lệ tộc/bang bên dưới.
+func (c *Coordinator) OnlineRoleCount() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	count := 0
+	for _, state := range c.roles {
+		if state.online {
+			count++
+		}
+	}
+	return count
+}
+
+// KinStatusReport dựng nội dung tệp statusKinServer.txt.
+//
+// Ba câu hỏi của mục Kiểm tra, trả lời bằng trạng thái CỦA SERVER chứ không phải
+// trạng thái FSM: tộc nào chưa lập, ai đang online mà chưa vào tộc, và tộc nào
+// chưa vào bang. Mọi phép đếm chỉ tính nhân vật ĐANG ONLINE — người offline
+// không phải một sự cố, và trộn họ vào làm con số mất nghĩa.
+func (c *Coordinator) KinStatusReport(now time.Time) string {
+	if c == nil {
+		return ""
+	}
+	summaries := c.KinSummaries()
+	onlineRoles := c.OnlineRoleCount()
+
+	var builder strings.Builder
+	fmt.Fprintf(&builder, "===== KIEM TRA TOC/BANG =====\n")
+	fmt.Fprintf(&builder, "Thoi diem: %s\n", now.Format("2006-01-02 15:04:05 -07:00"))
+	fmt.Fprintf(&builder, "Nhan vat cau hinh dang online: %d\n", onlineRoles)
+
+	kinsNotCreated := 0
+	kinsNotInTong := 0
+	membersJoined := 0
+	membersMissing := 0
+	for _, summary := range summaries {
+		if !summary.Created {
+			kinsNotCreated++
+		}
+		if summary.TongName != "" && !summary.InTong {
+			kinsNotInTong++
+		}
+		membersJoined += len(summary.OnlineMembers)
+		membersMissing += len(summary.MissingMembers)
+	}
+	fmt.Fprintf(&builder, "Tong so toc cau hinh: %d\n", len(summaries))
+	fmt.Fprintf(&builder, "Toc CHUA LAP: %d\n", kinsNotCreated)
+	fmt.Fprintf(&builder, "Toc CHUA VAO BANG: %d\n", kinsNotInTong)
+	fmt.Fprintf(&builder, "Nhan vat online DA vao toc: %d\n", membersJoined)
+	fmt.Fprintf(&builder, "Nhan vat online CHUA vao toc: %d\n", membersMissing)
+	builder.WriteString("\n")
+
+	for _, summary := range summaries {
+		created := "DA LAP"
+		if !summary.Created {
+			created = "CHUA LAP"
+		}
+		tong := summary.TongName
+		if tong == "" {
+			tong = "(khong co bang)"
+		}
+		inTong := "CHUA VAO BANG"
+		if summary.InTong {
+			inTong = "DA VAO BANG"
+		}
+		master := summary.MasterName
+		if master == "" {
+			master = "(khong ro)"
+		}
+		leaderPresence := "offline"
+		if summary.LeaderOnline {
+			leaderPresence = "online"
+		}
+		fmt.Fprintf(&builder, "--- Toc %s ---\n", summary.Name)
+		fmt.Fprintf(&builder, "  Bang            : %s (%s)\n", tong, inTong)
+		fmt.Fprintf(&builder, "  Bang chu        : %s\n", master)
+		fmt.Fprintf(&builder, "  Toc truong      : %s (%s)\n", summary.Leader, leaderPresence)
+		fmt.Fprintf(&builder, "  Trang thai      : %s / FSM %s\n", created, summary.State)
+		if summary.BlockReason != "" {
+			fmt.Fprintf(&builder, "  Ly do nhip cuoi : %s\n", summary.BlockReason)
+		}
+		if summary.InviteStatus != "" {
+			fmt.Fprintf(&builder, "  Vuong o moi     : %s\n", summary.InviteStatus)
+		}
+		fmt.Fprintf(&builder, "  Roster server   : %d nguoi (cau hinh %d)\n",
+			summary.RosterCount, summary.ConfiguredCount)
+		fmt.Fprintf(&builder, "  DA vao toc (%d) : %s\n",
+			len(summary.OnlineMembers), joinOrDash(summary.OnlineMembers))
+		fmt.Fprintf(&builder, "  CHUA vao toc(%d): %s\n",
+			len(summary.MissingMembers), joinOrDash(summary.MissingMembers))
+		builder.WriteString("\n")
+	}
+	return builder.String()
+}
+
+func joinOrDash(values []string) string {
+	if len(values) == 0 {
+		return "-"
+	}
+	return strings.Join(values, ", ")
 }

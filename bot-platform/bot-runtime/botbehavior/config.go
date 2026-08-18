@@ -606,7 +606,8 @@ func baseConfig() Config {
 		DialogBudgetPerSecond:      24,
 		// Làn gói vật phẩm phải rộng ra cùng tỉ lệ với ItemActionsPerSecond, nếu
 		// không thì thao tác được cấp phép rồi lại nằm chờ ở governor.
-		ItemBudgetPerSecond:        60,
+		// 18/08/2026 (đợt 3): 60 -> 90, giữ đúng tỉ lệ với 150 -> 225.
+		ItemBudgetPerSecond:        90,
 		SnapshotBudgetPerSecond:    24,
 		GovernorBurst:              6,
 		PacketsPerSecond:           600,
@@ -691,12 +692,25 @@ func baseConfig() Config {
 		// đoán mò thành "mất biên nhận" rồi ép reconnect.
 		AdminRequestWait:         120 * time.Second,
 		ItemActionLimiterEnabled: true,
-		// 18/08/2026: nâng 100 -> 150 (gấp 1,5 lần) cùng đợt với
+		// 18/08/2026 (đợt 2): nâng 100 -> 150 (gấp 1,5 lần) cùng đợt với
 		// forgeEnhancementSliceLimit 36 -> 54 và bot_operations.lua nMaxPerPoll
 		// 48 -> 72. Đây là thùng token DÙNG CHUNG cho cả tiến trình, nên nó là cái
 		// trần thật sự của "bao nhiêu nhân vật đang thao tác túi đồ cùng lúc".
-		ItemActionsPerSecond:     150,
-		ItemActionBurst:          150,
+		//
+		// 18/08/2026 (đợt 3): nâng tiếp 150 -> 225, lại gấp 1,5 lần, cùng đợt với
+		// forgeEnhancementSliceLimit 54 -> 81, ItemBudgetPerSecond 60 -> 90 và
+		// bot_operations.lua nMaxPerPoll 72 -> 108.
+		//
+		// Căn cứ để tin là còn dư chỗ: trên log phase12 (15:45-16:04, một
+		// GameServer) chỉ có 350 mẫu LostFps, trong đó 161 mẫu bằng 0 và toàn bộ
+		// phần đuôi nặng nằm gọn trong 25 giây đầu lúc khởi động (147, 138, 105,
+		// 101, 99...). Từ 15:45:30 trở đi giá trị cao nhất là 8. Không có dòng
+		// "admin bridge saturated", và ptcstat.txt không có dấu tràn nào.
+		//
+		// Đây là mốc để ĐO GIỚI HẠN. Nếu LostFps ở mức nền vượt quá 8-10 một cách
+		// đều đặn (không phải cụm khởi động) thì hạ đúng bốn con số này về đợt 2.
+		ItemActionsPerSecond:     225,
+		ItemActionBurst:          225,
 		CraftCount:               1,
 		ShellCraftCount:          1,
 		ItemWorkflowInterval:     3 * time.Hour,

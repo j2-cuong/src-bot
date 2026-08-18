@@ -40,7 +40,12 @@ const (
 	// GameServer cộng lại chỉ mất 200–320 khung hình trong 33 phút và phần lớn
 	// là cụm lúc khởi động; không có một dòng "admin bridge saturated" nào. Tức
 	// là trần cũ không phải trần của máy, nó là trần ta tự đặt.
-	forgeEnhancementSliceLimit = 54
+	//
+	// 18/08/2026 (đợt 3): nâng tiếp 54 → 81, lại gấp 1,5 lần, đi cùng
+	// ItemActionsPerSecond 150 → 225 và nMaxPerPoll 72 → 108. Log phase12
+	// (15:45–16:04) cho 350 mẫu LostFps với 161 mẫu bằng 0 và toàn bộ phần đuôi
+	// nặng nằm trong 25 giây đầu; từ 15:45:30 trở đi cao nhất là 8.
+	forgeEnhancementSliceLimit = 81
 	// forgeEnhancementStationHold là đáy thời gian cho việc GIỮ quầy Dã Luyện khi
 	// vẫn còn kế hoạch cường hoá. Mốc được làm mới sau mỗi bước thành công, nên
 	// một nhân vật còn huyền tinh và còn món để đập sẽ ở lại quầy làm cho xong.

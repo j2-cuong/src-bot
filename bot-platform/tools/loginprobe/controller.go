@@ -9,6 +9,7 @@ import (
 	"hash/fnv"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"sort"
 	"strconv"
@@ -593,6 +594,220 @@ func (controller *botController) StartLeaderTeams(ctx context.Context) (batchSta
 
 	return controller.startSelection(ctx, len(selected),
 		fmt.Sprintf("leader_teams_%d", len(selected)), true, false, selected...)
+}
+
+// StartLeaderTeam gọi lên trọn vẹn MỘT PT theo tên đội trưởng admin điền.
+//
+// "Đội trưởng" ở đây là NGƯỜI ĐỨNG ĐẦU PT TRONG DATA (TeamPosition = 1), không
+// phải đội trưởng của một PT server đang tồn tại: mục này để GỌI người lên, mà
+// người chưa online thì chưa có PT server nào để tra. Nếu admin gõ tên một
+// thành viên bất kỳ của PT thì vẫn nhận ra được — tra theo TeamNumber của người
+// đó — nhưng tên phải khớp chính xác một vai trong data.
+func (controller *botController) StartLeaderTeam(ctx context.Context, role string) (batchStartResult, error) {
+	if err := ctx.Err(); err != nil {
+		return batchStartResult{}, err
+	}
+	role = strings.TrimSpace(role)
+	if role == "" {
+		return batchStartResult{}, adminapi.ErrConflict
+	}
+
+	metadata := controller.vault.List()
+	teamNumber := uint16(0)
+	for _, account := range metadata {
+		if strings.EqualFold(strings.TrimSpace(account.RoleName), role) {
+			teamNumber = account.TeamNumber
+			break
+		}
+	}
+	if teamNumber == 0 {
+		fmt.Fprintf(stderrTarget, "BOT_LEADER_TEAM_NOT_FOUND role=%q\n", role)
+		return batchStartResult{}, adminapi.ErrNotFound
+	}
+
+	members := make([]accountvault.Account, 0, configuredTeamSize)
+	for _, account := range metadata {
+		if account.TeamNumber == teamNumber {
+			members = append(members, account)
+		}
+	}
+	if len(members) == 0 {
+		return batchStartResult{}, adminapi.ErrNotFound
+	}
+	sort.Slice(members, func(left, right int) bool {
+		return members[left].TeamPosition < members[right].TeamPosition
+	})
+	fmt.Printf("BOT_LEADER_TEAM_SELECT_OK role=%s team=%d bots=%d\n",
+		role, teamNumber, len(members))
+	return controller.startSelection(ctx, len(members),
+		fmt.Sprintf("leader_team_%d", teamNumber), true, false, members...)
+}
+
+// StartMore gọi THÊM count bot, chỉ chọn trong số đang OFFLINE.
+//
+// Khác StartBatch ở đúng một điểm quan trọng: StartBatch luôn lấy count phần tử
+// ĐẦU của catalog, nên gọi "thêm 50" khi đã có 200 con online chỉ trả về 50 con
+// đã online sẵn và không thêm được ai. Ở đây loại trước những vai đang có phiên
+// sống rồi mới cắt, nên count là số bot THẬT SỰ được gọi thêm.
+//
+// Chọn theo ĐƠN VỊ PT chứ không cắt lẻ, cùng lý do với StartTeams: một PT thiếu
+// người thì hỏng cả phần lập tộc lẫn phần đánh theo đội. Số bot thực tế vì thế
+// được làm tròn LÊN tới bội của sáu gần nhất.
+func (controller *botController) StartMore(ctx context.Context, count int) (batchStartResult, error) {
+	if err := ctx.Err(); err != nil {
+		return batchStartResult{}, err
+	}
+	if count < 1 || count > controlqueue.MaxLoginMore {
+		return batchStartResult{}, adminapi.ErrConflict
+	}
+
+	metadata := controller.vault.List()
+	byTeam := make(map[uint16][]accountvault.Account, len(metadata))
+	for _, account := range metadata {
+		if account.TeamNumber == 0 {
+			continue
+		}
+		byTeam[account.TeamNumber] = append(byTeam[account.TeamNumber], account)
+	}
+	numbers := make([]uint16, 0, len(byTeam))
+	for number := range byTeam {
+		numbers = append(numbers, number)
+	}
+	sort.Slice(numbers, func(left, right int) bool { return numbers[left] < numbers[right] })
+
+	selected := make([]accountvault.Account, 0, count+configuredTeamSize)
+	skippedOnline := 0
+	skippedPartial := 0
+	for _, number := range numbers {
+		if len(selected) >= count {
+			break
+		}
+		members := byTeam[number]
+		if len(members) != configuredTeamSize {
+			skippedPartial++
+			continue
+		}
+		// Cả PT đã online thì bỏ qua: gọi lại không thêm được ai.
+		online := 0
+		for _, member := range members {
+			if controller.roleActive(member) {
+				online++
+			}
+		}
+		if online == len(members) {
+			skippedOnline++
+			continue
+		}
+		sort.Slice(members, func(left, right int) bool {
+			return members[left].TeamPosition < members[right].TeamPosition
+		})
+		selected = append(selected, members...)
+	}
+	if len(selected) == 0 {
+		return batchStartResult{}, fmt.Errorf("%w: khong con PT nao dang offline de goi them",
+			adminapi.ErrConflict)
+	}
+	fmt.Printf("BOT_LOGIN_MORE_SELECT_OK requested=%d selected=%d teams=%d skipped_online_teams=%d skipped_partial_teams=%d\n",
+		count, len(selected), len(selected)/configuredTeamSize, skippedOnline, skippedPartial)
+	return controller.startSelection(ctx, len(selected),
+		fmt.Sprintf("login_more_%d", count), false, false, selected...)
+}
+
+// roleActive cho biết một vai đang có phiên sống trong tiến trình này.
+func (controller *botController) roleActive(account accountvault.Account) bool {
+	if controller == nil {
+		return false
+	}
+	if !controller.partition.ownsUsername(account.Username) {
+		// Không thuộc shard này thì không biết chắc; coi như đang chạy để lần gọi
+		// thêm không giẫm lên phần việc của shard khác.
+		return true
+	}
+	credential, found := controller.vault.FindUsername(account.Username)
+	if !found {
+		return false
+	}
+	controller.mu.RLock()
+	_, active := controller.active[strings.ToLower(credential.Username)]
+	controller.mu.RUnlock()
+	return active
+}
+
+// kinStatusReportFileName la ten tep bao cao cua muc Kiem tra.
+const kinStatusReportFileName = "statusKinServer.txt"
+
+// runtimeKinStatusDirectory tra ve dung thu muc log ma botlog dang ghi vao, de
+// bao cao nam canh bots.log thay vi canh file .exe.
+//
+// Lap lai dung quy tac cua botlog.configFromEnvironment: BOT_LOG_DIR neu co,
+// khong thi <thu muc exe>/logs. Khong goi thang vao botlog vi quy tac do la chi
+// tiet noi bo cua goi ghi log, khong phai API.
+func runtimeKinStatusDirectory() string {
+	if directory := strings.TrimSpace(os.Getenv("BOT_LOG_DIR")); directory != "" {
+		return directory
+	}
+	if executable, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(executable), "logs")
+	}
+	return "logs"
+}
+
+// InviteRoleToKin bảo tộc trưởng của một tộc mời MỘT nhân vật cụ thể.
+//
+// Tên nhân vật được mời lấy từ cột AdminRole của dòng lệnh, tức chính tên nhân
+// vật đang cầm Thẻ Admin. Đó là cách duy nhất an toàn: Lua đã ký tên đó vào
+// dòng lệnh, còn Go thì không có bảng tra PlayerID -> tên cho nhân vật ngoài
+// catalog bot, và đoán bừa một cái tên sẽ bị Kin:InviteAdd_GS1 từ chối im lặng.
+func (controller *botController) InviteRoleToKin(ctx context.Context, target, roleName string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if runtimeCoordinator == nil {
+		return adminapi.ErrConflict
+	}
+	playerID, kinName, err := controlqueue.ParseKinInviteTarget(target)
+	if err != nil {
+		return fmt.Errorf("%w: %v", adminapi.ErrConflict, err)
+	}
+	if err := runtimeCoordinator.RequestManualKinInvite(kinName, playerID, roleName, roleName); err != nil {
+		fmt.Fprintf(stderrTarget, "KIN_MANUAL_INVITE_REJECT kin=%q player_id=%d role=%q error=%q\n",
+			kinName, playerID, roleName, clean(err))
+		return adminapi.ErrNotFound
+	}
+	fmt.Printf("KIN_MANUAL_INVITE_QUEUED kin=%q player_id=%d role=%q\n", kinName, playerID, roleName)
+	return nil
+}
+
+// WriteKinStatus ghi tệp kiểm tra tộc/bang statusKinServer.txt.
+//
+// Đặt cạnh log của tiến trình bot chứ không cạnh bot-control: đây là BÁO CÁO để
+// người đọc, không phải một kênh trao đổi Go<->Lua, và trộn nó vào thư mục hàng
+// đợi sẽ làm mấy vòng quét tệp ở đó phải bỏ qua thêm một tên nữa.
+func (controller *botController) WriteKinStatus(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if runtimeCoordinator == nil {
+		return adminapi.ErrConflict
+	}
+	report := runtimeCoordinator.KinStatusReport(time.Now())
+	// Nhiều shard thì mỗi shard ghi tệp riêng.
+	//
+	// Coordinator chỉ biết những vai mà CHÍNH tiến trình này đang giữ, nên ghi
+	// chung một tên là shard sau xoá mất báo cáo của shard trước và admin đọc
+	// được đúng một phần dữ liệu mà không có gì báo là đang thiếu.
+	name := kinStatusReportFileName
+	if controller.partition.config.Count > 1 {
+		name = fmt.Sprintf("statusKinServer.shard-%02d-of-%02d.txt",
+			controller.partition.config.Index, controller.partition.config.Count)
+	}
+	path := filepath.Join(runtimeKinStatusDirectory(), name)
+	if err := os.WriteFile(path, []byte(report), 0o600); err != nil {
+		fmt.Fprintf(stderrTarget, "KIN_STATUS_WRITE_ERROR path=%q error=%q\n", path, clean(err))
+		return err
+	}
+	fmt.Printf("KIN_STATUS_WRITE_OK path=%q bytes=%d\n", path, len(report))
+	return nil
 }
 
 // SetRally bật/tắt chế độ tập kết PK cho toàn tiến trình.
@@ -1646,6 +1861,19 @@ func (processor luaCommandProcessor) Process(ctx context.Context, command contro
 		_, err = processor.controller.StartTeams(ctx, teams)
 	case controlqueue.ActionLoginLeaderTeams:
 		_, err = processor.controller.StartLeaderTeams(ctx)
+	case controlqueue.ActionLoginLeaderTeam:
+		_, err = processor.controller.StartLeaderTeam(ctx, command.Target)
+	case controlqueue.ActionLoginMore:
+		count, parseErr := strconv.Atoi(command.Target)
+		if parseErr != nil {
+			err = adminapi.ErrConflict
+			break
+		}
+		_, err = processor.controller.StartMore(ctx, count)
+	case controlqueue.ActionKinStatus:
+		err = processor.controller.WriteKinStatus(ctx)
+	case controlqueue.ActionKinInviteRole:
+		err = processor.controller.InviteRoleToKin(ctx, command.Target, command.AdminRole)
 	case controlqueue.ActionRallyStart:
 		err = processor.controller.SetRally(ctx, command.Target, true)
 	case controlqueue.ActionRallyStop:

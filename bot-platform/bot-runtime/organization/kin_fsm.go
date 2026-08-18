@@ -1,6 +1,7 @@
 package organization
 
 import (
+	"fmt"
 	"strings"
 	"time"
 
@@ -127,10 +128,28 @@ type kinRuntime struct {
 	inviteWaitReason     string
 	inviteWaitGeneration uint64
 	inviteSkipReasons    map[string]kinInviteSkip
+	// rosterWaitSince là lúc tộc bắt đầu chờ BASEINFO mà chưa có. Dùng để mở
+	// đường mời KHÔNG CẦN roster sau một hạn chờ — xem stepKinPostCreate.
+	rosterWaitSince   time.Time
+	rosterStallLogged bool
+	// manualInvites là hàng đợi lời mời THỦ CÔNG do admin đặt (Thẻ Admin).
+	// Chúng đi trước vòng mời tự động và không đụng tới bộ nhớ invited/asked.
+	manualInvites []manualKinInvite
 
 	// friendDone[role] is true after the server confirmed every configured
 	// leader/member friendship edge owned by that role.
 	friendDone map[string]bool
+}
+
+// manualKinInvite là một lời mời do admin đặt tay cho một nhân vật BẤT KỲ,
+// kể cả nhân vật không có trong catalog bot.
+type manualKinInvite struct {
+	PlayerID  gsscript.PlayerID
+	Name      string
+	QueuedAt  time.Time
+	Attempts  int
+	LastSent  time.Time
+	RequestBy string
 }
 
 type kinInviteSkip struct {
@@ -184,6 +203,8 @@ func (c *Coordinator) resetCompletedKinForRole(role, reason string) {
 	kin.blockedReason = ""
 	kin.inviteWaitReason = ""
 	kin.inviteWaitGeneration = 0
+	kin.rosterWaitSince = time.Time{}
+	kin.rosterStallLogged = false
 	clear(kin.inviteSkipReasons)
 	c.setKinState(kin, kinWaitSelf, time.Time{}, reason)
 }
@@ -543,7 +564,8 @@ func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time
 		if plan := c.resetKinPartyGeneration(kin, now); !plan.Empty() {
 			return plan
 		}
-		if c.config.RequireYangzhou && !c.partyAtEnvoy(kin.party) {
+		if drifted, near := c.partyNearEnvoy(kin.party); !near {
+			c.logEnvoyDrift("kin", kin.spec.Name, drifted)
 			c.setKinState(kin, kinTravel, now, "party_left_envoy")
 			return Plan{}
 		}
@@ -980,28 +1002,100 @@ func (c *Coordinator) partyAtEnvoy(party []string) bool {
 	return true
 }
 
+// partyNearEnvoy là chốt GIỮ dùng cho bước gửi lệnh lập tộc/bang. Xem
+// roleState.nearEnvoy và Config.EnvoyHoldRadius.
+//
+// drifted trả về tên người đầu tiên đã rời hẳn khu vực, để log nói được nguyên
+// nhân thay vì chỉ "party_left_envoy".
+func (c *Coordinator) partyNearEnvoy(party []string) (drifted string, ok bool) {
+	if !c.config.RequireYangzhou {
+		return "", true
+	}
+	for _, name := range party {
+		state := c.roleSnapshot(name)
+		if state == nil || !state.nearEnvoy(c.config) {
+			return name, false
+		}
+	}
+	return "", true
+}
+
+// logEnvoyDrift ghi lại đúng vị trí của người đã trôi ra ngoài vành giữ.
+func (c *Coordinator) logEnvoyDrift(kind, name, member string) {
+	state := c.roleSnapshot(member)
+	if state == nil {
+		c.log("ORG_ENVOY_DRIFT", "kind", kind, "name", name,
+			"member", member, "reason", "no_snapshot")
+		return
+	}
+	c.log("ORG_ENVOY_DRIFT", "kind", kind, "name", name, "member", member,
+		"online", state.online, "has_position", state.snapshot.HasPosition,
+		"map_template_id", state.snapshot.MapTemplateID,
+		"x", state.snapshot.X, "y", state.snapshot.Y,
+		"envoy_x", c.config.EnvoyX, "envoy_y", c.config.EnvoyY,
+		"hold_radius", int(c.config.EnvoyHoldRadius))
+}
+
 // stepKinPostCreate chạy phần sau khi tộc đã tồn tại: mời, chuyển chính thức,
 // bổ nhiệm tộc phó.
 func (c *Coordinator) stepKinPostCreate(kin *kinRuntime, leader *roleState, now time.Time) Plan {
 	snapshot := leader.snapshot
 	roster := snapshot.KinRoster
 
-	// Không có roster thì không làm gì cả: mọi quyết định ở đây đều cần memberID
-	// thật, và memberID đoán ra là memberID sai.
-	if roster == nil {
-		c.noteKinInviteWait(kin, leader, "roster_missing")
-		return c.refreshKin(kin, now, "wait_roster")
-	}
-	if roster.KinID != snapshot.Kin.KinID {
-		c.noteKinInviteWait(kin, leader, "roster_kin_mismatch")
-		return c.refreshKin(kin, now, "wait_roster")
+	// Không có roster thì KHÔNG làm được phần cần memberID (chuyển chính thức,
+	// bổ nhiệm tộc phó): memberID đoán ra là memberID sai.
+	//
+	// Nhưng MỜI NGƯỜI thì không cần roster. Lời mời chỉ cần PlayerID và tên của
+	// người được mời, cả hai đều nằm trong ảnh chụp của CHÍNH người đó mà
+	// coordinator đang giữ; còn "đã ở trong tộc chưa" thì KINSTATE của họ trả
+	// lời chính xác hơn roster (kinInviteSkipReason đã chốt already_in_kin).
+	// Server cũng tự kiểm lại lần nữa trong Kin:InviteAdd_GS2.
+	//
+	// Vì sao phải mở đường này: chặn TOÀN BỘ bước hậu kỳ sau một gói BASEINFO
+	// chưa về biến một sự cố đồng bộ thành "tộc ngừng tuyển người vĩnh viễn".
+	// Đo trên org_kins.tsv của phase12: 5/6 bang chủ có Roster=0, tức KinRoster
+	// nil, và đúng 5 tộc đó không mời được ai — trong khi 19 tộc còn lại đều đủ
+	// 6/6 người đang online. Toàn hạm đội: 153/200 bot vào được tộc, 47 con còn
+	// lại gần như toàn bộ thuộc 5 tộc này.
+	if roster == nil || roster.KinID != snapshot.Kin.KinID {
+		reason := "roster_missing"
+		if roster != nil {
+			reason = "roster_kin_mismatch"
+		}
+		c.noteKinInviteWait(kin, leader, reason)
+		if kin.rosterWaitSince.IsZero() {
+			kin.rosterWaitSince = now
+		}
+		if now.Sub(kin.rosterWaitSince) < c.config.RosterStallTimeout {
+			return c.refreshKin(kin, now, "wait_roster")
+		}
+		if !kin.rosterStallLogged {
+			kin.rosterStallLogged = true
+			c.log("ORG_KIN_ROSTER_STALLED", "kin", kin.spec.Name,
+				"leader", leader.info.RoleName, "reason", reason,
+				"kin_id", uint32(snapshot.Kin.KinID),
+				"waited_seconds", int(now.Sub(kin.rosterWaitSince).Seconds()),
+				"action", "invite_without_roster")
+		}
+		if plan, done := c.stepKinManualInvite(kin, leader, now); !done {
+			return plan
+		}
+		if plan, done := c.stepKinInviteWithoutRoster(kin, leader, now); !done {
+			return plan
+		}
+		return c.refreshKin(kin, now, "wait_roster_after_invite")
 	}
 	kin.inviteWaitReason = ""
 	kin.inviteWaitGeneration = 0
+	kin.rosterWaitSince = time.Time{}
+	kin.rosterStallLogged = false
 	if !strings.EqualFold(roster.Name, kin.spec.Name) {
 		return c.blockKin(kin, now, "kin_name_drift:"+roster.Name)
 	}
 
+	if plan, done := c.stepKinManualInvite(kin, leader, now); !done {
+		return plan
+	}
 	if plan, done := c.stepKinInvite(kin, leader, roster, now); !done {
 		return plan
 	}
@@ -1118,6 +1212,182 @@ func (c *Coordinator) stepKinInvite(kin *kinRuntime, leader *roleState,
 
 	// Mời hết lượt: nếu vẫn còn người cấu hình chưa vào tộc thì chỉ là họ chưa
 	// online. Không coi đó là lỗi, cũng không chặn các bước sau.
+	return Plan{}, true
+}
+
+// manualKinInviteAttempts là số lần gửi lại một lời mời thủ công.
+//
+// Lời mời hết hạn sau 5 phút ở phía server (Kin:InviteCancel_GS), và người được
+// mời có thể đang bận hộp thoại khác lúc gói tới. Ba lần là đủ để vượt qua một
+// lần lỡ mà không biến thành spam.
+const manualKinInviteAttempts = 3
+
+// manualKinInviteInterval là giãn cách giữa hai lần gửi lại.
+const manualKinInviteInterval = 20 * time.Second
+
+// manualKinInviteTTL là hạn sống của một lời mời thủ công trong hàng đợi.
+const manualKinInviteTTL = 10 * time.Minute
+
+// RequestManualKinInvite xếp một lời mời thủ công cho tộc đã chỉ định.
+//
+// Đây là đường DUY NHẤT để một nhân vật ngoài catalog nhận được lời mời vào tộc
+// của bot. Vòng mời tự động cố ý chỉ nhắm vào kin.spec.MemberNames — mời người
+// lạ một cách tự động là hành vi không ai yêu cầu — nên thao tác này phải do
+// admin bấm tay từng lần.
+func (c *Coordinator) RequestManualKinInvite(kinName string, playerID uint32,
+	roleName, requestedBy string) error {
+
+	if c == nil {
+		return fmt.Errorf("organization: coordinator chưa khởi tạo")
+	}
+	roleName = strings.TrimSpace(roleName)
+	if playerID == 0 || roleName == "" {
+		return fmt.Errorf("organization: PlayerID hoặc tên nhân vật đích rỗng")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	kin := c.kins[strings.ToLower(strings.TrimSpace(kinName))]
+	if kin == nil {
+		return fmt.Errorf("organization: không có tộc %q trong catalog", kinName)
+	}
+	leader := c.roleSnapshot(kin.spec.LeaderName)
+	if leader == nil || !leader.online {
+		return fmt.Errorf("organization: tộc trưởng %s của tộc %s đang offline",
+			kin.spec.LeaderName, kin.spec.Name)
+	}
+	if leader.snapshot.Kin.KinID == 0 {
+		return fmt.Errorf("organization: tộc %s chưa được lập", kin.spec.Name)
+	}
+	now := time.Now()
+	for index, pending := range kin.manualInvites {
+		if pending.PlayerID == gsscript.PlayerID(playerID) {
+			// Đặt lại đồng hồ thay vì xếp thêm một bản sao: admin bấm hai lần là
+			// "thử lại", không phải "mời hai lần".
+			kin.manualInvites[index].QueuedAt = now
+			kin.manualInvites[index].Attempts = 0
+			kin.manualInvites[index].LastSent = time.Time{}
+			return nil
+		}
+	}
+	kin.manualInvites = append(kin.manualInvites, manualKinInvite{
+		PlayerID: gsscript.PlayerID(playerID), Name: roleName,
+		QueuedAt: now, RequestBy: requestedBy,
+	})
+	c.log("ORG_KIN_MANUAL_INVITE_QUEUED", "kin", kin.spec.Name,
+		"leader", kin.spec.LeaderName, "target", roleName,
+		"target_player_id", playerID, "requested_by", requestedBy)
+	return nil
+}
+
+// stepKinManualInvite phát lời mời thủ công đang chờ, mỗi nhịp một gói.
+func (c *Coordinator) stepKinManualInvite(kin *kinRuntime, leader *roleState,
+	now time.Time) (Plan, bool) {
+
+	for len(kin.manualInvites) > 0 {
+		pending := &kin.manualInvites[0]
+		expired := now.Sub(pending.QueuedAt) > manualKinInviteTTL
+		if expired || pending.Attempts >= manualKinInviteAttempts {
+			reason := "attempts_exhausted"
+			if expired {
+				reason = "ttl_expired"
+			}
+			c.log("ORG_KIN_MANUAL_INVITE_DROPPED", "kin", kin.spec.Name,
+				"target", pending.Name, "target_player_id", uint32(pending.PlayerID),
+				"attempts", pending.Attempts, "reason", reason)
+			kin.manualInvites = kin.manualInvites[1:]
+			continue
+		}
+		if !pending.LastSent.IsZero() && now.Sub(pending.LastSent) < manualKinInviteInterval {
+			return Plan{}, true
+		}
+		packet, err := gsscript.BuildKinInvite(pending.PlayerID, pending.Name)
+		if err != nil {
+			c.log("ORG_INVITE_BUILD_FAIL", "type", "kin_manual", "kin", kin.spec.Name,
+				"target", pending.Name, "error", err.Error())
+			kin.manualInvites = kin.manualInvites[1:]
+			continue
+		}
+		pending.Attempts++
+		pending.LastSent = now
+		c.log("ORG_INVITE_SENT", "type", "kin_manual", "kin", kin.spec.Name,
+			"leader", leader.info.RoleName, "target", pending.Name,
+			"target_player_id", uint32(pending.PlayerID),
+			"attempt", pending.Attempts, "requested_by", pending.RequestBy)
+		return Plan{Packets: [][]byte{packet}, State: kinInviteMembers.String(),
+			Reason: "manual_invite"}, false
+	}
+	return Plan{}, true
+}
+
+// stepKinInviteWithoutRoster mời người khi BASEINFO chưa về.
+//
+// Khác stepKinInvite đúng MỘT điểm: không tra roster để biết ai đã ở trong tộc,
+// mà đọc KINSTATE của chính người được mời. Mọi van tiết chế khác giữ nguyên —
+// một gói mỗi nhịp, nhớ lần mời gần nhất theo generation, và tôn trọng
+// SyncTimeout — nên đường này không thể phát nhanh hơn đường thường.
+//
+// Trần số người thì dùng số ĐẾM ĐƯỢC: bao nhiêu nhân vật cấu hình đang online mà
+// KINSTATE nói đã thuộc đúng tộc này. Đó là cận dưới của sức chứa thật, nên
+// không bao giờ vượt cap của server; phần dôi ra server tự từ chối.
+func (c *Coordinator) stepKinInviteWithoutRoster(kin *kinRuntime, leader *roleState,
+	now time.Time) (Plan, bool) {
+
+	kinID := leader.snapshot.Kin.KinID
+	if kinID == 0 {
+		return Plan{}, true
+	}
+	occupancy := 0
+	for _, name := range kin.spec.MemberNames {
+		if state := c.roleSnapshot(name); state != nil && state.snapshot.Kin.KinID == kinID {
+			occupancy++
+		}
+	}
+	if occupancy >= c.config.ServerKinCap {
+		if !kin.kinFullLogged {
+			kin.kinFullLogged = true
+			c.log("ORG_KIN_FULL", "kin", kin.spec.Name, "occupancy", occupancy,
+				"server_cap", c.config.ServerKinCap, "source", "no_roster")
+		}
+		return Plan{}, true
+	}
+
+	for _, name := range kin.spec.MemberNames {
+		if strings.EqualFold(name, kin.spec.LeaderName) {
+			continue
+		}
+		key := strings.ToLower(name)
+		state := c.roleSnapshot(name)
+		if state == nil || !state.online {
+			continue
+		}
+		if state.snapshot.Kin.KinID == kinID {
+			delete(kin.invited, key)
+			kin.clearInviteSkip(name)
+			continue
+		}
+		if reason := kinInviteSkipReason(state, c.config); reason != "" {
+			c.noteKinInviteSkip(kin, leader, state, reason)
+			continue
+		}
+		kin.clearInviteSkip(name)
+		if attempt, invited := kin.invited[key]; invited &&
+			attempt.generation == state.snapshot.Generation &&
+			now.Sub(attempt.sentAt) < c.config.SyncTimeout {
+			continue
+		}
+		packet, err := gsscript.BuildKinInvite(state.snapshot.PlayerID, name)
+		if err != nil {
+			c.log("ORG_INVITE_BUILD_FAIL", "type", "kin", "kin", kin.spec.Name,
+				"target", name, "error", err.Error(), "source", "no_roster")
+			continue
+		}
+		c.log("ORG_INVITE_SENT", "type", "kin", "kin", kin.spec.Name,
+			"target", name, "target_player_id", uint32(state.snapshot.PlayerID),
+			"occupancy", occupancy, "source", "no_roster")
+		return Plan{Packets: [][]byte{packet}, State: kinInviteMembers.String(),
+			KinMutation: KinMutation{Kind: KinMutationInvite, Target: name,
+				Generation: state.snapshot.Generation}}, false
+	}
 	return Plan{}, true
 }
 

@@ -39,6 +39,40 @@ const (
 	mantleReceiptRefreshInterval = 250 * time.Millisecond
 	mantleReceiptTailProbeBytes  = int64(4096)
 
+	// requestColumnCount là SỐ CỘT CỐ ĐỊNH của mọi dòng trong grants.tsv.
+	//
+	// Đây không phải chuyện thẩm mỹ, nó là điều kiện để phía Lua ĐỌC ĐƯỢC dòng.
+	// KLib.LoadTabFile dựng bảng theo mô hình "hàng 1 là hàng nhãn cột":
+	// LuaLoadTabFile lấy nWidth = tabFile.GetWidth() MỘT LẦN rồi đẩy đúng nWidth
+	// ô cho MỌI hàng (old_src/gameworld/jxex_lib/klibscript.cpp:480), còn
+	// KTabFile::FindColumn tra nhãn trong hàng 1 (base/include/engine/ktabfile.h).
+	// Hàng nào dài hơn bề rộng đó thì phần đuôi bị cắt.
+	//
+	// Hậu quả đã đo trên log phase13 (18/08/2026, 20:15–20:30): dòng ĐẦU TIÊN của
+	// grants.tsv là một dòng v2 ITEM 10 cột, nên bề rộng chốt ở 10 và MỌI dòng v3
+	// MANTLE (11 cột) mất cột băm. ParseRowMeta của bot_item_grant.lua đòi
+	// #tbRow == 11 nên nó trả nil, và dòng đó thành vô hình: không được cấp, cũng
+	// không có biên nhận nào — kể cả STALE_EPOCH. Đếm được 510 dòng MANTLE nằm
+	// lại trong grants.tsv và 0 biên nhận v3 trong grants_done.tsv, đi cùng 427
+	// lần BOT_MANTLE_TERMINAL status=GRANT_RECEIPT_TIMEOUT. Mỗi lần là trung bình
+	// 129 giây nhân vật đứng chết ở Tiền Trang mà vẫn GIỮ làn vật phẩm
+	// (MantleController gọi arbiter.Acquire suốt lượt), tức không cường hoá,
+	// không chế đồ, không mặc đồ: 55.302 giây-nhân-vật trên tổng khoảng 138.600.
+	//
+	// Vì lỗi phụ thuộc dòng NÀO tình cờ được ghi trước, nó biểu hiện khác nhau
+	// giữa các phiên. Cách chữa dứt điểm là làm bề rộng KHÔNG phụ thuộc thứ tự:
+	// một hàng nhãn cố định ở đầu file và mọi dòng đệm đủ số cột.
+	requestColumnCount = 11
+	// requestHeaderLine là hàng nhãn — đúng requestColumnCount cột. Phía Lua bỏ
+	// qua nó vì cột đầu không phải "v1"/"v2"/"v3".
+	requestHeaderLine = "Version\tRequestId\tRoleId\tRoleName\tGeneration\t" +
+		"ExpectedGs\tKind\tRunId\tEpoch\tIssuedAt\tPayloadSha256"
+	// requestLedgerMaxAge là tuổi mà một dòng yêu cầu chắc chắn đã chết ở CẢ HAI
+	// phía: Lua bỏ qua từ nMaxAgeSeconds = 300 giây, còn phía Go hết hạn chờ biên
+	// nhận ở AdminRequestWait = 120 giây. Dọn ở mốc gấp đôi để không bao giờ cắt
+	// mất một dòng còn có thể được phục vụ.
+	requestLedgerMaxAge = 10 * time.Minute
+
 	// MaxCountPerRequest chặn số lượng mỗi lần xin. Phía Lua chặn lần nữa;
 	// đây chỉ là lớp đầu tiên.
 	MaxCountPerRequest = 5
@@ -176,13 +210,131 @@ func Open(directory string) (*Queue, error) {
 	if _, err := rand.Read(boot[:]); err != nil {
 		return nil, fmt.Errorf("sinh boot id: %w", err)
 	}
-	return &Queue{
+	queue := &Queue{
 		directory:           directory,
 		bootID:              hex.EncodeToString(boot[:]),
 		online:              make(map[string]sessionPresence),
 		mantleReceipts:      make(map[string]MantleReceipt),
 		mantleReceiptErrors: make(map[string]error),
-	}, nil
+	}
+	if err := queue.normalizeRequestLedger(time.Now()); err != nil {
+		return nil, fmt.Errorf("chuẩn hoá %s: %w", requestFileName, err)
+	}
+	return queue, nil
+}
+
+// normalizeRequestLedger viết lại grants.tsv thành ĐÚNG MỘT bề rộng.
+//
+// Chạy một lần lúc mở kênh, tức trước khi phiên này ghi bất kỳ yêu cầu nào. An
+// toàn vì tiến trình Go là NGƯỜI GHI DUY NHẤT của file (xem chú thích đầu gói):
+// không có ai append song song trong lúc đổi tên.
+//
+// Ba việc trong một lượt, cùng một lý do — làm hàng 1 luôn là hàng nhãn 11 cột
+// và giữ sổ ngắn:
+//
+//  1. Chèn hàng nhãn nếu file cũ chưa có. Không có nó thì bề rộng do dòng dữ
+//     liệu đầu tiên tình cờ được ghi quyết định — đúng lỗi đã đo được.
+//  2. Đệm mọi dòng cũ cho đủ requestColumnCount cột.
+//  3. Bỏ dòng đã chết hẳn: quá requestLedgerMaxAge, hoặc đã có biên nhận trong
+//     grants_done.tsv. Không dọn thì sổ chỉ dài thêm, mà mỗi lần
+//     KLib.LoadTabFile là một lần đọc lại TOÀN BỘ tệp trên MỖI GameServer, ba
+//     giây một lần.
+func (q *Queue) normalizeRequestLedger(now time.Time) error {
+	path := filepath.Join(q.directory, requestFileName)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return writeFileAtomic(path, requestHeaderLine+"\n")
+		}
+		return err
+	}
+	terminal := q.terminalRequestIDs()
+	var builder strings.Builder
+	builder.WriteString(requestHeaderLine)
+	builder.WriteByte('\n')
+	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		version := strings.TrimSpace(fields[0])
+		if version != "v1" && version != "v2" && version != "v3" {
+			// Hàng nhãn cũ hoặc dòng rác: bỏ, hàng nhãn mới đã ghi ở trên.
+			continue
+		}
+		if len(fields) < 2 {
+			continue
+		}
+		requestID := strings.TrimSpace(fields[1])
+		if requestID == "" || terminal[requestID] {
+			continue
+		}
+		if issued, ok := requestIssuedAt(version, fields); ok &&
+			now.Sub(issued) > requestLedgerMaxAge {
+			continue
+		}
+		builder.WriteString(padRequestLine(line))
+		builder.WriteByte('\n')
+	}
+	return writeFileAtomic(path, builder.String())
+}
+
+// terminalRequestIDs đọc grants_done.tsv thành tập id đã có biên nhận. Lỗi đọc
+// trả về tập rỗng: giữ lại một dòng thừa an toàn hơn bỏ mất một dòng còn sống.
+func (q *Queue) terminalRequestIDs() map[string]bool {
+	terminal := make(map[string]bool)
+	raw, err := os.ReadFile(filepath.Join(q.directory, doneFileName))
+	if err != nil {
+		return terminal
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		fields := strings.Split(line, "\t")
+		// v2 đặt id ở cột 1, v3 đặt ở cột 2 — xem AppendDone / AppendMantleDone.
+		id := strings.TrimSpace(fields[0])
+		if id == "v3" && len(fields) > 1 {
+			id = strings.TrimSpace(fields[1])
+		}
+		if id != "" {
+			terminal[id] = true
+		}
+	}
+	return terminal
+}
+
+// requestIssuedAt lấy mốc phát hành của một dòng yêu cầu, theo đúng vị trí cột
+// mà mỗi phiên bản dùng (giống ParseRowMeta bên bot_item_grant.lua).
+func requestIssuedAt(version string, fields []string) (time.Time, bool) {
+	column := 0
+	switch {
+	case version == "v1" && len(fields) >= 9:
+		column = 9
+	case version == "v2" && len(fields) >= 10 && strings.TrimSpace(fields[3]) == "ITEM":
+		column = 10
+	case version == "v2" && len(fields) >= 6 && strings.TrimSpace(fields[3]) == "CASH":
+		column = 6
+	case version == "v3" && len(fields) >= 10:
+		column = 10
+	}
+	if column == 0 {
+		return time.Time{}, false
+	}
+	seconds, err := strconv.ParseInt(strings.TrimSpace(fields[column-1]), 10, 64)
+	if err != nil || seconds <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(seconds, 0), true
+}
+
+// padRequestLine đệm một dòng cho đủ requestColumnCount cột. Chỉ THÊM ô rỗng ở
+// đuôi, không bao giờ đụng vào ô đã có: chữ ký SHA-256 của yêu cầu phi phong
+// tính trên phần thân, nên phần thân phải nguyên vẹn từng byte.
+func padRequestLine(line string) string {
+	line = strings.TrimRight(line, "\r\n")
+	missing := requestColumnCount - strings.Count(line, "\t") - 1
+	if missing <= 0 {
+		return line
+	}
+	return line + strings.Repeat("\t", missing)
 }
 
 // PublishRoster ghi danh bạ nhân vật bot ra đĩa.
@@ -385,10 +537,19 @@ func (q *Queue) nextRequestIDLocked(role string, now time.Time) string {
 }
 
 // appendLocked ghi thêm một dòng vào file yêu cầu. Người gọi phải giữ khoá.
+//
+// Mọi dòng đi qua đây đều được đệm về requestColumnCount cột và file luôn mở đầu
+// bằng hàng nhãn. Xem chú thích của requestColumnCount: bề rộng lệch nhau làm
+// phía Lua MẤT HẲN dòng, không phải chỉ đọc thiếu một ô.
 func (q *Queue) appendLocked(line string) error {
+	line = padRequestLine(line) + "\n"
 	file, err := os.OpenFile(filepath.Join(q.directory, requestFileName),
 		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
+		return err
+	}
+	if err := ensureRequestHeader(file); err != nil {
+		file.Close()
 		return err
 	}
 	if _, err := file.WriteString(line); err != nil {
@@ -741,12 +902,31 @@ func parseUint32FieldAllowZero(name, value string) (uint32, error) {
 	return uint32(parsed), nil
 }
 
+// ensureRequestHeader ghi hàng nhãn khi file còn rỗng. Phải nằm trong cùng lần
+// mở file với lần append, nếu không hai lượt ghi sát nhau có thể cùng thấy file
+// rỗng rồi cùng ghi hàng nhãn.
+func ensureRequestHeader(file *os.File) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() > 0 {
+		return nil
+	}
+	_, err = file.WriteString(requestHeaderLine + "\n")
+	return err
+}
+
 // Cleanup xoá sạch file yêu cầu. Chỉ gọi khi không còn yêu cầu nào đang chờ,
 // vì Go là người ghi duy nhất nên việc dọn cũng là của Go.
+//
+// Giữ lại hàng nhãn: một file rỗng hoàn toàn sẽ để dòng dữ liệu đầu tiên quyết
+// định bề rộng bảng một lần nữa.
 func (q *Queue) Cleanup() error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return writeFileAtomic(filepath.Join(q.directory, requestFileName), "")
+	return writeFileAtomic(filepath.Join(q.directory, requestFileName),
+		requestHeaderLine+"\n")
 }
 
 // Directory trả về thư mục kênh đang dùng, phục vụ ghi log.

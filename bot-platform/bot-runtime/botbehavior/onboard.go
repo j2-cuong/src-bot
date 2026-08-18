@@ -77,6 +77,7 @@ const (
 	onboardGearFaction                              // chờ menu chọn phái của bộ đồ
 	onboardGearRoute                                // chờ menu chọn hệ phái của bộ đồ
 	onboardGearWait                                 // chờ trang bị vào túi
+	onboardSignet                                   // xin Ngũ Hành Ấn rồi chờ nó vào túi
 	onboardHorseStart                               // chờ task ngựa bắt đầu đổi dây cương
 	onboardHorsePick                                // đã dùng dây cương, chờ menu 4 con ngựa
 	onboardHorseConfirm                             // chờ hộp thoại xác nhận đổi ngựa
@@ -120,6 +121,8 @@ func (s onboardState) name() string {
 		return "gear_route"
 	case onboardGearWait:
 		return "gear_wait"
+	case onboardSignet:
+		return "signet"
 	case onboardHorseStart:
 		return "horse_start"
 	case onboardHorsePick:
@@ -289,6 +292,13 @@ type Onboarder struct {
 	inventory    *gsitem.Inventory
 	team         *TeamState
 	craftCatalog *CraftCatalog
+	// granter / role là kênh xin đồ dùng cho Ngũ Hành Ấn. Xem tickSignet.
+	granter ItemGranter
+	role    string
+	// signetRequested / signetRequestedAt nhớ một lần xin duy nhất cho mỗi phiên.
+	signetRequested   bool
+	signetRequestedAt time.Time
+	signetRequestID   string
 
 	faction gsfaction.Faction
 	route   gsfaction.Route
@@ -424,6 +434,16 @@ const (
 func NewOnboarder(config Config, log *botlog.Logger, send Sender, character *gschar.Tracker,
 	skills *gsskill.Tracker, inventory *gsitem.Inventory, team *TeamState, roleCreated bool) *Onboarder {
 
+	return NewOnboarderWithGranter(config, log, send, character, skills, inventory, team,
+		roleCreated, nil, "")
+}
+
+// NewOnboarderWithGranter thêm kênh xin đồ để bước Ngũ Hành Ấn chạy được.
+// Không có granter thì bước đó tự bỏ qua, phần còn lại không đổi.
+func NewOnboarderWithGranter(config Config, log *botlog.Logger, send Sender, character *gschar.Tracker,
+	skills *gsskill.Tracker, inventory *gsitem.Inventory, team *TeamState, roleCreated bool,
+	granter ItemGranter, role string) *Onboarder {
+
 	onboarder := &Onboarder{
 		config:      config,
 		log:         log,
@@ -432,6 +452,8 @@ func NewOnboarder(config Config, log *botlog.Logger, send Sender, character *gsc
 		skills:      skills,
 		inventory:   inventory,
 		team:        team,
+		granter:     granter,
+		role:        role,
 		roleCreated: roleCreated,
 		state:       onboardIdle,
 		extBagFails: make(map[uint32]bool),
@@ -609,6 +631,8 @@ func (o *Onboarder) Tick(now time.Time) bool {
 		o.openBag(now, onboardGearRoot)
 	case onboardGearWait:
 		o.tickGearWait(now)
+	case onboardSignet:
+		o.tickSignet(now)
 	case onboardHorseStart:
 		o.startHorse(now)
 	case onboardHorseWait:
@@ -963,6 +987,88 @@ func (o *Onboarder) tickGearWait(now time.Time) {
 		return
 	}
 	o.log.Event("ONBOARD_GEAR_RECEIVED", "items", len(queue))
+	o.advance(now, onboardSignet)
+}
+
+// signetTemplate là Ngũ Hành Ấn của đúng môn phái nhân vật đang theo.
+//
+// {Genre 1, Detail 16, Particular = nFaction, Level 1}, doc tu bang vat pham
+// signet.txt cua server (setting/item/001/equip/general/signet.txt): moi phai
+// mot dong, cot particular chay 1..12 theo dung thu tu nFaction. Day cung chinh
+// la mon ma Npc.tbMenPaiNpc:OnAskSignet cap bang me.AddItem(1, 16, nFaction, 1, 0)
+// khi nhan vat dat cap 60 (script/npc/faction/menpainpc.lua:270).
+func (o *Onboarder) signetTemplate() (gsitem.Template, bool) {
+	if o == nil || o.faction.ID == 0 {
+		return gsitem.Template{}, false
+	}
+	return gsitem.Template{Genre: 1, Detail: 16, Particular: uint16(o.faction.ID), Level: 1}, true
+}
+
+// hasSignet cho biết Ngũ Hành Ấn đã có sẵn — trong túi hoặc đang đeo.
+//
+// Chỉ soi theo Genre/Detail chứ không theo Particular: một cái ấn của phái khác
+// vẫn chiếm ô trang bị signet, nên xin thêm cái nữa cũng không mặc được.
+func (o *Onboarder) hasSignet() bool {
+	if o == nil || o.inventory == nil {
+		return false
+	}
+	for _, item := range o.inventory.Snapshot() {
+		if item.Template.Genre == 1 && item.Template.Detail == 16 {
+			return true
+		}
+	}
+	return false
+}
+
+// tickSignet xin Ngũ Hành Ấn rồi chờ nó vào túi, ngay trước bước mặc đồ.
+//
+// Đặt ở đây chứ không thành một tác vụ riêng là có chủ ý: yêu cầu là "cùng
+// luồng với mặc đồ lúc ban đầu", và hàng đợi mặc đồ được dựng MỘT LẦN ở
+// startEquip. Ấn phải nằm trong túi trước lúc đó thì slotOrder (đã có
+// gsitem.SlotSignet) mới đeo nó cùng lượt với cả bộ, không cần thêm vòng nào.
+//
+// Không có ấn KHÔNG phải lỗi: kênh cấp đồ có thể đang bận, hoặc nhân vật chưa
+// đủ điều kiện. Hết hạn chờ thì đi tiếp — bước mặc đồ định kỳ (AUTO_EQUIP /
+// EQUIP_NEW_EQUIPMENT) vẫn đeo được khi ấn tới muộn.
+func (o *Onboarder) tickSignet(now time.Time) {
+	if o.hasSignet() {
+		if o.signetRequested {
+			o.log.Event("ONBOARD_SIGNET_RECEIVED",
+				"faction_id", o.faction.ID, "request_id", o.signetRequestID)
+		}
+		o.advance(now, onboardHorseStart)
+		return
+	}
+	template, ok := o.signetTemplate()
+	if !ok || o.granter == nil || strings.TrimSpace(o.role) == "" {
+		o.log.Event("ONBOARD_SIGNET_SKIP", "reason", "granter_or_faction_unavailable")
+		o.advance(now, onboardHorseStart)
+		return
+	}
+	if !o.signetRequested {
+		requestID, err := o.granter.RequestItem(o.role,
+			grantQueueTemplate(template), 1, now)
+		if err != nil {
+			o.log.Error("ONBOARD_SIGNET_REQUEST_FAILED",
+				"faction_id", o.faction.ID, "error", err.Error())
+			o.advance(now, onboardHorseStart)
+			return
+		}
+		o.signetRequested = true
+		o.signetRequestedAt = now
+		o.signetRequestID = requestID
+		o.log.Event("ONBOARD_SIGNET_REQUESTED",
+			"faction_id", o.faction.ID, "faction", o.faction.Name,
+			"genre", template.Genre, "detail", template.Detail,
+			"particular", template.Particular, "request_id", requestID)
+		return
+	}
+	if now.Sub(o.signetRequestedAt) < o.config.GrantWait {
+		return
+	}
+	o.log.Event("ONBOARD_SIGNET_SKIP", "reason", "grant_timeout",
+		"request_id", o.signetRequestID,
+		"waited_seconds", int(now.Sub(o.signetRequestedAt).Seconds()))
 	o.advance(now, onboardHorseStart)
 }
 
@@ -2973,6 +3079,11 @@ func (o *Onboarder) stateTimeout(state onboardState) time.Duration {
 		return o.config.OnboardReadyTimeout
 	case onboardExtBags:
 		return o.config.OnboardStepTimeout * time.Duration(gsitem.ExtBagBarSlots+1)
+	case onboardSignet:
+		// Bước này chờ một biên nhận của kênh cấp đồ, không chờ hộp thoại. Hạn
+		// phải bao trọn GrantWait, nếu không stateDeadline hết trước khi tickSignet
+		// kịp kết luận và bước bị coi là quá hạn dù đang chờ đúng.
+		return o.config.GrantWait + o.config.OnboardStepTimeout
 	case onboardEquip:
 		steps := len(o.equipQueue) + 1
 		if steps < 2 {

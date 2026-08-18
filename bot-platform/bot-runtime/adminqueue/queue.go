@@ -1523,7 +1523,7 @@ var ErrQueueSaturated = errors.New("admin bridge saturated; request not enqueued
 // đổi "hàng đợi dài" thành "bot bị từ chối", còn nâng trần mà không rút nhanh
 // hơn thì đúng là cái vòng phản hồi dương ở trên. Ở 72 lệnh/3 giây, 600 dòng là
 // khoảng 25 giây tồn đọng — vẫn nằm gọn trong hạn 300 giây của nMaxAgeSeconds.
-const MaxPendingRequests = 600
+const MaxPendingRequests = 900
 
 // saturatedRecountInterval giãn cách hai lần đếm lại khi hàng đợi đã đầy.
 //

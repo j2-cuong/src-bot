@@ -28,6 +28,31 @@ const (
 	// là "ALL": đội nào có ít nhất một thành viên là tộc trưởng hoặc bang chủ
 	// thì cả sáu người của PT đó được gọi lên.
 	ActionLoginLeaderTeams = "LOGIN_LEADER_TEAMS"
+	// ActionLoginLeaderTeam gọi trọn vẹn MỘT PT theo tên ĐỘI TRƯỞNG mà admin
+	// điền. Target là tên nhân vật đội trưởng; phía xử lý tự tra data lấy số
+	// PT rồi gọi tất cả thành viên của PT đó (bot đang online sẽ bị bỏ qua).
+	ActionLoginLeaderTeam = "LOGIN_LEADER_TEAM"
+	// ActionLoginMore gọi THÊM bot: target là số lượng cần gọi thêm, và chỉ
+	// những nhân vật ĐANG OFFLINE trong data mới được chọn — thành viên đang
+	// online không bị đếm vào lần gọi này.
+	ActionLoginMore = "LOGIN_MORE"
+	// ActionKinInviteRole bảo tộc trưởng của một tộc mời MỘT nhân vật cụ thể vào
+	// tộc, kể cả nhân vật KHÔNG nằm trong catalog bot.
+	//
+	// Vì sao cần một lệnh riêng: vòng mời tự động chỉ duyệt kin.spec.MemberNames,
+	// tức đúng những vai có trong data bot. Một nhân vật do người thật tạo qua
+	// client không nằm trong danh sách đó nên KHÔNG BAO GIỜ có lời mời nào được
+	// dựng cho nó — không phải lỗi cơ chế mời, mà là nó chưa từng được nhắm tới.
+	// Lệnh này là đường để kiểm chứng chính cơ chế đó bằng một nhân vật thật.
+	//
+	// Target có dạng "<nPlayerId>:<tên tộc>". PlayerID là bắt buộc vì
+	// Kin:InviteAdd_GS1 đối chiếu KGCPlayer.GetPlayerName(nPlayerId) với tên
+	// người được mời rồi mới định tuyến qua GlobalExcute.
+	ActionKinInviteRole = "KIN_INVITE_ROLE"
+	// ActionKinStatus kiểm tra trạng thái tộc/bang và ghi log
+	// statusKinServer.txt: tộc chưa lập, bot chưa vào tộc, tộc chưa vào bang —
+	// chỉ tính với các nhân vật đang online. Target cố định là "ALL".
+	ActionKinStatus = "KIN_STATUS"
 	// ActionTeamDismiss giải tán một PT nghi thức lập tộc/bang đang hoạt động.
 	// Target có dạng "KIN:<tên tộc>" hoặc "TONG:<tên bang>".
 	ActionTeamDismiss = "TEAM_DISMISS"
@@ -53,6 +78,14 @@ const (
 	MantleTargetOnline = "ONLINE"
 
 	MaxTargetBytes = 31
+
+	// MaxLoginMore là trần của một lần "gọi thêm bot". Bằng đúng số vai lớn nhất
+	// mà data đang có, nên nó không cắt một yêu cầu hợp lệ, chỉ chặn số rác.
+	MaxLoginMore = 960
+
+	// MaxInviteTargetBytes là trần riêng của KIN_INVITE_ROLE, nơi target gói cả
+	// PlayerID lẫn tên tộc.
+	MaxInviteTargetBytes = 96
 )
 
 // loginTeamCounts là các mốc số PT được phép, ngoài LoginBatchAll.
@@ -142,6 +175,34 @@ func ParseLine(line string) (Command, error) {
 		if fields[3] != LoginBatchAll {
 			return Command{}, fmt.Errorf("leader-team target must be %s", LoginBatchAll)
 		}
+	case ActionLoginLeaderTeam:
+		if err := validateTextField("target", fields[3], 1, MaxTargetBytes); err != nil {
+			return Command{}, err
+		}
+	case ActionLoginMore:
+		// Số lượng do admin gõ tay, nên đây là chỗ DUY NHẤT kiểm nó.
+		//
+		// Không dùng danh sách trắng như LOGIN_BATCH: yêu cầu là "cho phép điền số
+		// lượng", và một khoảng đóng 1..MaxLoginMore an toàn ngang danh sách trắng
+		// vì trần bot của giấy phép vẫn chặn lần nữa ở phía dưới. Chặn ở đây là để
+		// một dòng TSV hỏng không biến thành một lần gọi vài nghìn phiên.
+		count, err := strconv.Atoi(fields[3])
+		if err != nil || count < 1 || count > MaxLoginMore {
+			return Command{}, fmt.Errorf("login-more target must be 1..%d", MaxLoginMore)
+		}
+	case ActionKinInviteRole:
+		// Trần rộng hơn MaxTargetBytes vì target ở đây gói HAI giá trị, và tên tộc
+		// tiếng Việt tốn 2-3 byte mỗi ký tự có dấu.
+		if err := validateTextField("target", fields[3], 3, MaxInviteTargetBytes); err != nil {
+			return Command{}, err
+		}
+		if _, _, err := ParseKinInviteTarget(fields[3]); err != nil {
+			return Command{}, err
+		}
+	case ActionKinStatus:
+		if fields[3] != LoginBatchAll {
+			return Command{}, fmt.Errorf("kin-status target must be %s", LoginBatchAll)
+		}
 	case ActionRallyStart, ActionRallyStop:
 		if _, ok := rallyTargets[fields[3]]; !ok {
 			return Command{}, fmt.Errorf("rally target must be %s", RallyTargetHanThuy)
@@ -230,4 +291,24 @@ func validateTextField(name, value string, minimum, maximum int) error {
 		}
 	}
 	return nil
+}
+
+// ParseKinInviteTarget tách target "<nPlayerId>:<tên tộc>" của ActionKinInviteRole.
+//
+// Cắt ở dấu hai chấm ĐẦU TIÊN: tên tộc có thể chứa dấu hai chấm, PlayerID thì
+// không bao giờ.
+func ParseKinInviteTarget(target string) (uint32, string, error) {
+	head, kinName, found := strings.Cut(strings.TrimSpace(target), ":")
+	if !found {
+		return 0, "", fmt.Errorf("kin-invite target must be \"<playerId>:<kinName>\"")
+	}
+	playerID, err := strconv.ParseUint(strings.TrimSpace(head), 10, 32)
+	if err != nil || playerID == 0 {
+		return 0, "", fmt.Errorf("invalid kin-invite player id %q", head)
+	}
+	kinName = strings.TrimSpace(kinName)
+	if kinName == "" || len(kinName) > 64 {
+		return 0, "", fmt.Errorf("invalid kin-invite kin name %q", kinName)
+	}
+	return uint32(playerID), kinName, nil
 }
