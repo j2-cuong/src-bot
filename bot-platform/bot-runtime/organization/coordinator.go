@@ -680,6 +680,24 @@ func (c *Coordinator) planForRole(state *roleState, now time.Time) Plan {
 	// RoleTaskPending vốn đã xét tongTaskPending trước kinTaskPending, nên đây
 	// chính là việc làm cho bên sinh kế hoạch khớp với bên chọn tác vụ — trước đây
 	// hai bên lệch nhau và sinh 908 lần ORG_PLAN_INVALIDATED.
+	// Một tộc trưởng ĐÃ BỊ ĐÓNG BĂNG vào PT lập bang đi theo nhịp của BANG, kể cả
+	// khi tộc của chính nó còn việc.
+	//
+	// RoleTaskPending đã xếp tongTaskPending/activeTongIntentFor TRƯỚC
+	// kinTaskPending đúng như vậy (xem chú thích dài ở đó). Chỗ sinh kế hoạch thì
+	// chưa: stepKin của một tộc trưởng đang tuyển người trả về gói làm mới roster
+	// mỗi RefreshInterval = 10 giây, và gói đó THẮNG kế hoạch đi Dương Châu mà
+	// holdingPlan cấp cho thành viên PT ở cuối hàm. Hai bên lệch nhau đúng kiểu
+	// đã sinh 908 lần ORG_PLAN_INVALIDATED lần trước, chỉ khác là lần này rơi vào
+	// phía KHÁCH được mời chứ không phải bang chủ.
+	//
+	// Bang chủ không đi qua nhánh này (isTongKey loại ra): stepTong bên dưới mới
+	// là chỗ phát gói thật của bang.
+	if tong := c.activeTongIntentFor(role); tong != nil && !c.isTongKey(tong, role) {
+		if plan := c.holdingPlan(state); !plan.Empty() {
+			return c.appendFriendship(plan, state, now)
+		}
+	}
 	ownKin := c.kinForLeader(role)
 	if tong := c.tongForKey(role); tong != nil && state.snapshot.Kin.TongID == 0 &&
 		tong.state != tongDone && tong.state != tongBlocked &&

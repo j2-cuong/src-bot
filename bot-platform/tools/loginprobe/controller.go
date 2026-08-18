@@ -644,19 +644,27 @@ type organizationSeedSelection struct {
 	partialTeamNumber uint16
 }
 
+// seed20FullKinTeams là số TỘC ĐẦY ĐỦ mà lô gieo 20 tài khoản dựng cho một bang.
+//
+// Cố ý KHÔNG dùng organization.Config.TongPartySize: hai con số đó chỉ tình cờ
+// bằng nhau. TongPartySize là "cần bao nhiêu tộc trưởng trong PT lúc gọi
+// CreateTong" (server chỉ đòi 1); còn con số này là hình dạng của lô gieo —
+// 3 tộc × 6 người + 1 cặp tộc trưởng = 20 tài khoản.
+const seed20FullKinTeams = 3
+
 func selectOrganizationSeed20(metadata []accountvault.Account) (organizationSeedSelection, error) {
 	config := organizationConfigFromCode()
 	if config.KinPartySize < 1 || config.KinPartySize > 2 {
 		return organizationSeedSelection{}, fmt.Errorf("%w: batch 20 requires KinPartySize in 1..2",
 			adminapi.ErrConflict)
 	}
-	if config.TongPartySize < 1 || config.TongKinCap != config.TongPartySize+1 {
-		return organizationSeedSelection{}, fmt.Errorf("%w: batch 20 requires TongPartySize+1 == TongKinCap",
-			adminapi.ErrConflict)
+	if config.TongKinCap != seed20FullKinTeams+1 {
+		return organizationSeedSelection{}, fmt.Errorf("%w: batch 20 requires TongKinCap == %d",
+			adminapi.ErrConflict, seed20FullKinTeams+1)
 	}
-	if remaining := 20 - config.TongPartySize*configuredTeamSize; remaining != 2 {
+	if remaining := 20 - seed20FullKinTeams*configuredTeamSize; remaining != 2 {
 		return organizationSeedSelection{}, fmt.Errorf("%w: batch 20 cannot seed %d full Tong teams",
-			adminapi.ErrConflict, config.TongPartySize)
+			adminapi.ErrConflict, seed20FullKinTeams)
 	}
 
 	ordered := append([]accountvault.Account(nil), metadata...)
@@ -691,7 +699,7 @@ func selectOrganizationSeed20(metadata []accountvault.Account) (organizationSeed
 		fullTeams := [][]accountvault.Account{masterTeam}
 		usedKins := map[string]struct{}{strings.ToLower(master.KinName): {}}
 		for _, leader := range leaders {
-			if len(selection.fullTeamNumbers) >= config.TongPartySize {
+			if len(selection.fullTeamNumbers) >= seed20FullKinTeams {
 				break
 			}
 			kinKey := strings.ToLower(leader.KinName)
@@ -710,7 +718,7 @@ func selectOrganizationSeed20(metadata []accountvault.Account) (organizationSeed
 			selection.fullTeamNumbers = append(selection.fullTeamNumbers, leader.TeamNumber)
 			usedKins[kinKey] = struct{}{}
 		}
-		if len(selection.fullTeamNumbers) != config.TongPartySize {
+		if len(selection.fullTeamNumbers) != seed20FullKinTeams {
 			continue
 		}
 

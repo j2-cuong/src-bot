@@ -317,7 +317,11 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 			c.setTongState(tong, tongTravel, now, "party_left_envoy")
 			return Plan{}
 		}
-		if !teamMatches(snapshot.TeamMembers, tong.party) {
+		// Dùng foundingPartyMatches chứ không teamMatches: với TongPartySize = 1
+		// thì đội hình hợp lệ là "không ở trong PT nào", mà teamMatches so độ dài
+		// danh sách nên luôn trả false và bang bị xé đội hình ngay trước khi gửi.
+		// kinCreate đã dùng đúng hàm này từ đầu.
+		if !foundingPartyMatches(snapshot, tong.party) {
 			c.queueRitualTeamTeardown(tong.party, "tong", tong.spec.Name)
 			c.setTongState(tong, tongWaitKins, now, "party_drifted_teardown")
 			return Plan{Hold: true, State: tong.state.String(), Reason: "wait_party_teardown"}

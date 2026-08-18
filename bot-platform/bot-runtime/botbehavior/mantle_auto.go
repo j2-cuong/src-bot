@@ -1,9 +1,7 @@
 package botbehavior
 
 import (
-	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/grantqueue"
@@ -32,69 +30,23 @@ const (
 	// khi lượt trước không dựng được. Đủ dài để không rải yêu cầu vào bot_ops.tsv,
 	// vì mỗi dòng còn nằm lại đó đều là chi phí phân tích cho cả 9 GameServer.
 	mantleAutoRetryInterval = 15 * time.Minute
-	// mantleAutoSuccessInterval là khoảng cách sau một lượt đã dựng được. Dài hơn
-	// một chu kỳ vật phẩm để hai chu kỳ liên tiếp không cùng xin mở lượt.
-	mantleAutoSuccessInterval = 3 * time.Hour
+	// mantleAutoSuccessInterval là khoảng cách sau một lượt đã dựng được cho một
+	// nhân vật CHƯA có phi phong.
+	//
+	// Hạ 3 giờ -> 20 phút. Ba giờ là khoảng cách của chu kỳ vật phẩm, đúng khi
+	// lượt trước đã thành công; nhưng lượt trước có thể kết thúc bằng
+	// NOT_AT_MONEY_BANK hay BAG_FULL, và khi đó ba giờ là ba giờ chết. Hai mươi
+	// phút chặn trên số chuyến đi Tiền Trang mà vẫn cho nhân vật thử lại trong
+	// cùng một phiên soak.
+	mantleAutoSuccessInterval = 20 * time.Minute
+	// mantleUpgradeInterval là khoảng cách tối thiểu giữa hai lượt ĐỔI phi phong
+	// lên cấp cao hơn. Chỉ áp dụng khi nhân vật ĐANG mặc phi phong và dấu vân
+	// tay tài phú đã đổi — xem mantleWealthFingerprint.
+	mantleUpgradeInterval = 15 * time.Minute
 	// mantleAutoTaskPoll là nhịp task BUY_MANTLE nhìn lại khi lượt đang chạy do
 	// MantleController giữ, hoặc khi cầu ops vừa từ chối.
 	mantleAutoTaskPoll = 30 * time.Second
 )
-
-// MantleAutoTrigger gom yêu cầu mở lượt của cả tiến trình về MỘT.
-//
-// Không có nó thì 144 nhân vật kết thúc chu kỳ vật phẩm gần như cùng lúc sẽ ghi
-// 144 dòng MANTLE_LADDER_REFRESH; hàng rào phía Gamecenter tuy vẫn chỉ mở một
-// lượt, nhưng 143 dòng thừa phải nằm trong bot_ops.tsv cho tới khi hết hạn và bị
-// mọi GameServer phân tích lại mỗi 3 giây.
-type MantleAutoTrigger struct {
-	mu        sync.Mutex
-	nextAt    time.Time
-	sequence  uint64
-	lastRunID string
-}
-
-var processMantleAutoTrigger = &MantleAutoTrigger{}
-
-func ProcessMantleAutoTrigger() *MantleAutoTrigger { return processMantleAutoTrigger }
-
-// claim trả về (runID, epoch, true) cho đúng một người gọi trong mỗi cửa sổ.
-func (trigger *MantleAutoTrigger) claim(now time.Time) (string, uint64, bool) {
-	trigger.mu.Lock()
-	defer trigger.mu.Unlock()
-	if !trigger.nextAt.IsZero() && now.Before(trigger.nextAt) {
-		return "", 0, false
-	}
-	// Giữ chỗ ngay bằng nhịp thử lại. Người gọi báo lại kết quả qua settle().
-	trigger.nextAt = now.Add(mantleAutoRetryInterval)
-	trigger.sequence++
-	epoch := uint64(now.Unix())
-	runID := fmt.Sprintf("mantle-auto-%d-%d", epoch, trigger.sequence)
-	trigger.lastRunID = runID
-	return runID, epoch, true
-}
-
-// waitUntil trả về (thời điểm được xin lại, true) khi cửa sổ chưa mở. Dùng cho
-// bước đánh giá của task để báo đúng cooldown thay vì bắn lại mỗi nhịp.
-func (trigger *MantleAutoTrigger) waitUntil(now time.Time) (time.Time, bool) {
-	trigger.mu.Lock()
-	defer trigger.mu.Unlock()
-	if trigger.nextAt.IsZero() || !now.Before(trigger.nextAt) {
-		return time.Time{}, false
-	}
-	return trigger.nextAt, true
-}
-
-// settle ghi nhận lượt đã dựng được, để cửa sổ kế tiếp giãn ra theo chu kỳ dài.
-func (trigger *MantleAutoTrigger) settle(runID string, now time.Time, accepted bool) {
-	trigger.mu.Lock()
-	defer trigger.mu.Unlock()
-	if trigger.lastRunID != runID {
-		return
-	}
-	if accepted {
-		trigger.nextAt = now.Add(mantleAutoSuccessInterval)
-	}
-}
 
 // mantleEquipped cho biết nhân vật đã mặc phi phong đúng ngũ hành/giới tính chưa.
 //
@@ -120,6 +72,74 @@ func (b *Bot) mantleWorn() (bool, bool) {
 	}
 	return int(item.Template.Genre) == grantqueue.MantleGenre &&
 		int(item.Template.Detail) == grantqueue.MantleDetail, true
+}
+
+// mantleWealthFingerprint tóm tắt PHẦN TÀI PHÚ MÀ BOT TỰ THAY ĐỔI ĐƯỢC: từng ô
+// trang bị đang mặc, kèm số lần cường hoá và cờ cải trang của nó.
+//
+// Vì sao cần: cấp phi phong được suy ra từ tài phú (bot_item_grant.lua:
+// MantleLevelForWealth), mà tài phú của bot chỉ nhích khi nó chế được món tốt
+// hơn hoặc đập thêm một mức cường hoá. Phía Go không đọc được con số tài phú
+// của server, nhưng nó THẤY chính hai thứ sinh ra con số đó. Dấu vân tay đổi là
+// điều kiện đủ để đi hỏi lại "có đổi được phi phong cấp cao hơn không".
+//
+// Ô phi phong ĐƯỢC tính vào dấu vân tay, có chủ ý. Yêu cầu là "mặc xong phi
+// phong thì kiểm lại tài phú, mua được cấp cao hơn thì đổi luôn": chính chiếc
+// phi phong vừa mặc cũng cộng vào tài phú, nên nó phải làm dấu vân tay đổi để
+// sinh ra ĐÚNG MỘT lượt kiểm lại nữa. Lượt đó ghim lại dấu vân tay sau khi mặc,
+// nên chuỗi tự dừng chứ không quay vòng.
+func (b *Bot) mantleWealthFingerprint() (uint64, bool) {
+	if b == nil || b.inventory == nil {
+		return 0, false
+	}
+	var fingerprint uint64
+	seen := false
+	for _, item := range b.inventory.Snapshot() {
+		if item.Room != gsitem.RoomEquip || item.Y != 0 {
+			continue
+		}
+		seen = true
+		// Trộn theo ô để hai món hoán vị nhau không cho cùng một dấu.
+		fingerprint = fingerprint*1000003 +
+			uint64(item.X)<<40 ^ uint64(item.Template.Genre)<<32 ^
+			uint64(item.Template.Detail)<<24 ^ uint64(item.Template.Particular)<<12 ^
+			uint64(item.Template.Level)<<6 ^ uint64(item.Enhance)<<1 ^ uint64(item.Strengthen)
+	}
+	if !seen {
+		return 0, false
+	}
+	return fingerprint, true
+}
+
+// mantleUpgradeDue cho biết có đáng đi Tiền Trang hỏi lại phi phong hay không
+// khi nhân vật ĐANG mặc một chiếc.
+func (b *Bot) mantleUpgradeDue(now time.Time) bool {
+	if b == nil {
+		return false
+	}
+	fingerprint, known := b.mantleWealthFingerprint()
+	if !known || fingerprint == b.mantleWealthSeen {
+		return false
+	}
+	if b.mantleWealthSeen == 0 {
+		// Lần đầu biết dấu vân tay trong phiên này: ghi lại làm mốc, đừng biến
+		// mỗi lần đăng nhập thành một chuyến đi Tiền Trang.
+		b.mantleWealthSeen = fingerprint
+		b.mantleLastRunAt = now
+		return false
+	}
+	return b.mantleLastRunAt.IsZero() || now.Sub(b.mantleLastRunAt) >= mantleUpgradeInterval
+}
+
+// noteMantleRunArmed ghim dấu vân tay tài phú tại thời điểm mở lượt.
+func (b *Bot) noteMantleRunArmed(now time.Time) {
+	if b == nil {
+		return
+	}
+	if fingerprint, known := b.mantleWealthFingerprint(); known {
+		b.mantleWealthSeen = fingerprint
+	}
+	b.mantleLastRunAt = now
 }
 
 // reconcileBuyMantle quyết định task BUY_MANTLE có việc gì trong nhịp này.
@@ -156,12 +176,13 @@ func (b *Bot) reconcileBuyMantle(snapshot ServerSnapshot, context TaskContext) T
 		return taskWaitingData("inventory_snapshot_unknown")
 	}
 	if equipped {
-		return taskNotApplicable("mantle_already_equipped")
-	}
-	if nextAt, waiting := ProcessMantleAutoTrigger().waitUntil(context.Now); waiting {
-		return TaskEvaluation{Status: TaskStatusCooldown,
-			TriggerReason: "mantle_ladder_recently_requested", BlockReason: "next_eligible_at",
-			NextEligibleAt: nextAt}
+		// Đã mặc KHÔNG có nghĩa là xong. Yêu cầu: đập cường hoá / chế đồ xong thì
+		// kiểm lại tài phú, mua được cấp cao hơn thì đổi luôn — không để tài phú
+		// mức Hỗn Thiên mà vẫn đeo phi phong Ngự Không.
+		if !b.mantleUpgradeDue(context.Now) {
+			return taskNotApplicable("mantle_already_equipped")
+		}
+		return taskReady("mantle_wealth_changed")
 	}
 	return taskReady("mantle_ladder_request_due")
 }
@@ -182,16 +203,16 @@ func (b *Bot) stepBuyMantle(context TaskStepContext) TaskStepResult {
 	case reason == "mantle_already_equipped":
 		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: reason}
 	case reason == "mantle_ladder_requested":
+		next := mantleAutoSuccessInterval
+		if worn, known := b.mantleWorn(); known && worn {
+			next = mantleUpgradeInterval
+		}
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: reason,
-			NextEligibleAt: context.Now.Add(mantleAutoSuccessInterval), Result: "run_requested"}
+			NextEligibleAt: context.Now.Add(next), Result: "run_requested"}
 	case reason == "mantle_run_already_assigned":
 		return TaskStepResult{Status: TaskStatusWaitingExternal, TriggerReason: reason,
 			BlockReason:    "mantle_controller_owns_run",
 			NextEligibleAt: context.Now.Add(mantleAutoTaskPoll)}
-	case reason == "mantle_ladder_recently_requested":
-		nextAt, _ := ProcessMantleAutoTrigger().waitUntil(context.Now)
-		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: reason,
-			BlockReason: "next_eligible_at", NextEligibleAt: nextAt}
 	case reason == "mantle_ladder_request_failed":
 		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: reason,
 			BlockReason:    "admin_bridge_rejected",
@@ -233,25 +254,31 @@ func (b *Bot) startMantleRun(inventoryKnown, characterReady bool,
 	if !known {
 		return taskDefer, "inventory_snapshot_unknown"
 	}
-	if equipped {
+	if equipped && !b.mantleUpgradeDue(now) {
 		return taskSkip, "mantle_already_equipped"
 	}
 	// Đã có lượt đang chạy thì không xin thêm; MantleController sẽ tự nhận việc.
 	if _, _, assigned := ProcessMantleFleet().assignment(b.role, b.generation); assigned {
 		return taskSkip, "mantle_run_already_assigned"
 	}
-	runID, epoch, claimed := ProcessMantleAutoTrigger().claim(now)
-	if !claimed {
-		return taskSkip, "mantle_ladder_recently_requested"
+	// Tự phục vụ: mở lượt cho ĐÚNG nhân vật này rồi để MantleController đưa nó
+	// tới Tiền Trang và xin phi phong.
+	//
+	// Cố ý KHÔNG gọi RequestMantleLadderRefresh nữa. Lệnh đó chạy lại hàng rào
+	// PlayerHonor:BeginBotMantleRefresh — tức làm mới Xếp Hạng tài phú trên MỌI
+	// GameServer — chỉ để lấy một epoch hợp lệ. Bảng xếp hạng là việc của người
+	// vận hành; nhân vật tự bắn lệnh đó là tác dụng phụ ngoài ý muốn, và đó chính
+	// là hành vi quan sát được ở phase10.
+	command, started := b.mantle.ArmSelfServe(now)
+	if !started {
+		return taskSkip, "mantle_run_already_assigned"
 	}
-	requestID, err := b.operations.RequestMantleLadderRefresh(b.role, runID, epoch, now)
-	if err != nil {
-		ProcessMantleAutoTrigger().settle(runID, now, false)
-		b.log.Error("BOT_MANTLE_AUTO_REQUEST_FAILED", "run", runID, "epoch", epoch, "error", err)
-		return taskSkip, "mantle_ladder_request_failed"
+	b.noteMantleRunArmed(now)
+	reason := "self_serve_money_bank"
+	if equipped {
+		reason = "self_serve_wealth_upgrade"
 	}
-	ProcessMantleAutoTrigger().settle(runID, now, true)
-	b.log.Event("BOT_MANTLE_AUTO_REQUESTED", "request", requestID, "run", runID,
-		"epoch", epoch, "reason", "item_workflow_cycle_tail")
+	b.log.Event("BOT_MANTLE_AUTO_REQUESTED", "request", command.RequestID, "run", command.RunID,
+		"epoch", command.LadderEpoch, "reason", reason)
 	return taskSkip, "mantle_ladder_requested"
 }

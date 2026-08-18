@@ -604,7 +604,9 @@ func baseConfig() Config {
 		ProgressionBudgetPerSecond: 24,
 		MovementBudgetPerSecond:    180,
 		DialogBudgetPerSecond:      24,
-		ItemBudgetPerSecond:        40,
+		// Làn gói vật phẩm phải rộng ra cùng tỉ lệ với ItemActionsPerSecond, nếu
+		// không thì thao tác được cấp phép rồi lại nằm chờ ở governor.
+		ItemBudgetPerSecond:        60,
 		SnapshotBudgetPerSecond:    24,
 		GovernorBurst:              6,
 		PacketsPerSecond:           600,
@@ -689,8 +691,12 @@ func baseConfig() Config {
 		// đoán mò thành "mất biên nhận" rồi ép reconnect.
 		AdminRequestWait:         120 * time.Second,
 		ItemActionLimiterEnabled: true,
-		ItemActionsPerSecond:     100,
-		ItemActionBurst:          100,
+		// 18/08/2026: nâng 100 -> 150 (gấp 1,5 lần) cùng đợt với
+		// forgeEnhancementSliceLimit 36 -> 54 và bot_operations.lua nMaxPerPoll
+		// 48 -> 72. Đây là thùng token DÙNG CHUNG cho cả tiến trình, nên nó là cái
+		// trần thật sự của "bao nhiêu nhân vật đang thao tác túi đồ cùng lúc".
+		ItemActionsPerSecond:     150,
+		ItemActionBurst:          150,
 		CraftCount:               1,
 		ShellCraftCount:          1,
 		ItemWorkflowInterval:     3 * time.Hour,

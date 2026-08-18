@@ -34,6 +34,18 @@ type Config struct {
 	// hình của tộc trưởng, tối đa 6; mặc định 1 nên không chờ người offline.
 	KinPartySize int
 	// TongPartySize là số tộc trưởng trong PT nghi thức lập bang, gồm cả bang chủ.
+	//
+	// Mặc định 1. Server CHỈ đòi một tộc: Tong:CanCreateTong nhận danh sách tộc
+	// có #anKinId >= 1, và Tong:CreateTong lấy anKinId[1] làm tộc của bang chủ
+	// (Gameserver\script\tong\tonglogic.lua). Các tộc còn lại vào bang sau bằng
+	// stepTongPostCreate, đúng đường mà tongInviteKins đã dựng sẵn.
+	//
+	// Vì sao hạ 3 -> 1: đo trên log 18/08/2026, PT lập bang chọn đủ 3 tộc trưởng
+	// 19 lần và chết vì assemble_timeout_teardown 16 lần — KHÔNG một bang nào
+	// được lập. Bang chủ gửi lời mời vào PT mỗi 2 giây suốt 2 phút mà tộc trưởng
+	// được mời không bao giờ trả lời, vì chính lúc đó nó đang đổi GameServer để
+	// đi lập tộc của mình (SOAK_SESSION_END reason=gs_exchange, 29 lần). Ba phiên
+	// độc lập phải cùng rảnh trong 120 giây là điều kiện gần như không xảy ra.
 	TongPartySize int
 	// KinCreateMinLevel là cấp tối thiểu để lập tộc ($GS kinnpc.lua).
 	KinCreateMinLevel byte
@@ -115,7 +127,7 @@ func DefaultConfig() Config {
 		ReplaceOffice: false,
 
 		KinPartySize:      1,
-		TongPartySize:     3,
+		TongPartySize:     1,
 		KinCreateMinLevel: 50,
 		KinInviteMinLevel: 10,
 		ServerKinCap:      42,
@@ -164,8 +176,8 @@ func (config Config) Validate() error {
 	if config.KinPartySize < 1 || config.KinPartySize > 6 {
 		return configError("KinPartySize phải trong khoảng 1..6")
 	}
-	if config.TongPartySize < 3 || config.TongPartySize > 6 {
-		return configError("TongPartySize phải trong khoảng 3..6")
+	if config.TongPartySize < 1 || config.TongPartySize > 6 {
+		return configError("TongPartySize phải trong khoảng 1..6")
 	}
 	if config.ServerKinCap < 1 {
 		return configError("ServerKinCap phải >= 1")

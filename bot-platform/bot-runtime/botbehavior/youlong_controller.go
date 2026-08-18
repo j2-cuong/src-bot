@@ -18,6 +18,11 @@ import (
 const (
 	TaskIDYoulongInstance TaskID = "YOULONG_INSTANCE_SESSION"
 
+	// youlongTaskPriority cố ý đứng cao, chỉ dưới tự vệ. Không phải để tranh lượt
+	// với chuỗi vật phẩm — cổng personalProgressionSettled đã chặn việc đó từ pha
+	// IDLE — mà để khi nhân vật ĐÃ ở trong phòng thì không task nào cướp được lượt
+	// làm nó kẹt lại bên trong. Hạ số này xuống là đổi một lỗi sai thứ tự lấy một
+	// lỗi kẹt phòng, tệ hơn nhiều.
 	youlongTaskPriority            = 2250
 	youlongCheckpointVersion uint8 = 1
 	youlongArbiterOwner            = "youlong-instance"
@@ -34,6 +39,10 @@ const (
 	youlongReconnectAfter          = 90 * time.Second
 	youlongWatchdogTimeout         = 8 * time.Minute
 	youlongFreshRoundBudget        = 7 * time.Minute
+	// youlongProgressionGrace là hạn chờ chuỗi việc cá nhân trước khi mở cổng
+	// bằng mọi giá. Dài hơn một vòng chế đồ + cường hoá đầy đủ, ngắn hơn một
+	// phiên soak, nên thứ tự vẫn đúng trong phiên chạy bình thường.
+	youlongProgressionGrace = 45 * time.Minute
 
 	youlongMapPositionHash  = "cd227979c3e5de8394faceba24bf9c6d78e92b76a746521953a314f5b9394fe5"
 	youlongRewardSourceHash = "6df941d5c008d6d7816af47f53684f954fd98aa825c3362f5d7d6f73402e4ff5"
@@ -262,6 +271,11 @@ type YoulongController struct {
 	lastMapID         int32
 	lastMapGeneration uint64
 	lastBlockedKey    string
+
+	// progressionWaitSince là mốc lần ĐẦU chuỗi việc cá nhân chặn hoạt động này.
+	// Nó cấp đáy thời gian cho cổng chờ: chặn sai thứ tự thì chỉ chậm một nhịp,
+	// còn chặn vĩnh viễn thì mất luôn hoạt động.
+	progressionWaitSince time.Time
 }
 
 func NewYoulongController(config YoulongControllerConfig, log *botlog.Logger, bot *Bot,
@@ -628,6 +642,22 @@ func (controller *YoulongController) reconcileIdle(snapshot ServerSnapshot, now 
 		return youlongEvaluation(TaskStatusReady, "youlong_recovery_required", "", time.Time{}, "",
 			[]LeaseKind{LeaseAction})
 	}
+	// Giờ sự kiện thì KHÔNG mở lượt du long mới.
+	//
+	// Chốt đặt ở pha IDLE chứ không đặt bằng EventConflictPolicy trên
+	// TaskDefinition, và đó là chủ ý: ParkWhenActive sẽ park cả nhân vật ĐANG ở
+	// trong phòng — lúc đó nó giữ LeaseAction chứ không giữ LeaseItem/LeaseDialog
+	// nên không lọt vào diện drainingTransaction — và nhân vật kẹt lại trong
+	// phòng với RuntimeContextGate không bao giờ nhả. Chặn ở cửa vào thì con nào
+	// đã vào vẫn đánh nốt rồi đi ra bình thường.
+	if activity := snapshot.ActivityState(); !activity.Normal() {
+		reason := string(activity.Gate)
+		if !activity.Known {
+			reason = "unknown"
+		}
+		return youlongEvaluation(TaskStatusParked, "youlong_event_window_active",
+			"activity_gate:"+reason, now.Add(taskPollInterval), "", nil)
+	}
 	day, known := controller.serverDay(now)
 	if !known {
 		return youlongEvaluation(TaskStatusWaitingData, "youlong_server_day_unknown", "", time.Time{}, "", nil)
@@ -667,6 +697,26 @@ func (controller *YoulongController) reconcileIdle(snapshot ServerSnapshot, now 
 		return youlongEvaluation(TaskStatusParked, "youlong_profile_task_pending",
 			string(taskID), now.Add(taskPollInterval), day, nil)
 	}
+	// Du Long là mục CUỐI của một ngày làm việc cá nhân: chế đồ, mặc đồ, cường
+	// hoá, rồi phi phong. Vào sớm hơn thứ tự thì nhân vật mang đồ trắng đi đánh
+	// NPC 3689 và kẹt trong phòng — log phase10 đếm được 118 lượt vào SOLO_COMBAT
+	// và 0 lượt ra.
+	//
+	// Cổng có đáy: quá youlongProgressionGrace thì mở, vì chuỗi vật phẩm có thể
+	// đậu vì lý do ngoài tầm với (thiếu nguyên liệu, cầu ops nghẽn) và mất hẳn
+	// hoạt động thì tệ hơn là chạy sai thứ tự.
+	if taskID, detail, pending := personalItemWorkGap(controller.bot, snapshot); pending {
+		if controller.progressionWaitSince.IsZero() {
+			controller.progressionWaitSince = now
+		}
+		if now.Before(controller.progressionWaitSince.Add(youlongProgressionGrace)) {
+			return youlongEvaluation(TaskStatusParked, "youlong_personal_progression_pending",
+				string(taskID)+":"+detail, now.Add(taskPollInterval), day, nil)
+		}
+		controller.event("YOULONG_PROGRESSION_GRACE_EXPIRED", "blocking_task", string(taskID),
+			"detail", detail, "waited", now.Sub(controller.progressionWaitSince).String())
+	}
+	controller.progressionWaitSince = time.Time{}
 	if !snapshot.Inventory.Meta.Known || !snapshot.Character.IdentityKnown ||
 		!snapshot.Character.LevelKnown || !snapshot.Character.SafeZoneKnown {
 		return youlongEvaluation(TaskStatusWaitingData, "youlong_admission_snapshot_unknown", "",
@@ -2194,7 +2244,7 @@ func (controller *YoulongController) combatPlan(snapshot ServerSnapshot, target 
 		packet := gscombat.BuildCast(gscombat.CastRequest{
 			AntiBotKey: 0, MpsY: int32(target.ID), SkillID: int32(rule.SkillID), MpsX: -1,
 		})
-		b.phase6RotationLastCastLevel[rule.SkillID] = skillLevel
+		b.phase6RotationRecordCastLevel(int32(rule.SkillID), skillLevel)
 		return Phase6CastPlan{Driver: "youlong", SkillID: uint32(rule.SkillID),
 			SkillLevel: skillLevel, RangeMPS: rangeMPS, Target: target, Packet: packet,
 		}, TaskStatusReady, ""

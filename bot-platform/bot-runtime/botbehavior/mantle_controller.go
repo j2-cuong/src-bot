@@ -21,7 +21,6 @@ const (
 	mantleControllerOwner     = "buy_mantle"
 	mantleStationTemplateID   = uint16(3567)
 	mantleMoveRetry           = 750 * time.Millisecond
-	mantleStationSeekDeadline = 90 * time.Second
 	mantleInventoryWait       = 45 * time.Second
 	mantleEquipWait           = 20 * time.Second
 	mantleEgressDeadline      = 2 * time.Minute
@@ -150,6 +149,85 @@ func (fleet *MantleFleet) Start(command MantleFleetCommand, now time.Time) (Mant
 			command.RequestID, command.RunID, command.LadderEpoch)
 	}
 	return MantleFleetStart{Started: true, Online: len(targets)}, nil
+}
+
+// MantleSelfServeRunPrefix đánh dấu một lượt phi phong do CHÍNH nhân vật tự xin,
+// không phải lượt hạm đội do GM bấm nút Admin. bot_item_grant.lua nhận diện tiền
+// tố này để bỏ qua đối chiếu epoch Xếp Hạng tài phú.
+//
+// Vì sao phải tách: đường hạm đội bắt buộc có LadderEpoch hợp lệ, mà epoch chỉ
+// sinh ra sau PlayerHonor:BeginBotMantleRefresh — tức là chạy lại hàng rào bảng
+// xếp hạng trên MỌI GameServer. Bot tự bắn lệnh đó là sai: bảng xếp hạng là việc
+// của người vận hành, không phải việc của nhân vật. Nhân vật chỉ cần đứng trong
+// vành đối thoại của Tiền Trang rồi xin, đúng như ProcessMantle đã làm sẵn.
+const MantleSelfServeRunPrefix = "mantle-self-"
+
+// ArmSelfServe nạp một lượt tự phục vụ cho chính nhân vật này. Trả về false khi
+// controller đang bận một lượt khác.
+func (controller *MantleController) ArmSelfServe(now time.Time) (MantleFleetCommand, bool) {
+	if controller == nil || controller.phase != mantleIdle || controller.selfServeArmed {
+		return MantleFleetCommand{}, false
+	}
+	command, ok := ProcessMantleFleet().StartSelfServe(controller.role, controller.generation, now)
+	if !ok {
+		return MantleFleetCommand{}, false
+	}
+	controller.selfServe = command
+	controller.selfServeArmed = true
+	return command, true
+}
+
+// StartSelfServe mở một lượt phi phong CHỈ cho một phiên nhân vật.
+//
+// Khác Start ở ba điểm, và cả ba đều có chủ ý: không cần RequestID từ cầu ops,
+// không cần SourceGS, và danh sách mục tiêu chỉ có đúng một người thay vì đóng
+// băng cả roster. Nhờ vậy phi phong trở thành một bước trong chuỗi vật phẩm cá
+// nhân, chạy được mà không cần ai bấm nút.
+func (fleet *MantleFleet) StartSelfServe(role string, generation uint64,
+	now time.Time) (MantleFleetCommand, bool) {
+
+	key, ok := mantleKey(role, generation)
+	if !ok {
+		return MantleFleetCommand{}, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	fleet.mu.Lock()
+	defer fleet.mu.Unlock()
+	if active := fleet.active; active != nil && !active.terminal {
+		// Lượt hạm đội đang chạy thì nhường; nhân vật sẽ được phục vụ trong lượt đó.
+		return MantleFleetCommand{}, false
+	}
+	_ = key
+	// Epoch phải BIỂU DIỄN ĐƯỢC CHÍNH XÁC bằng số thực đôi của Lua.
+	//
+	// UnixNano ≈ 1,787e18 > 2^53, nên tonumber() bên bot_item_grant.lua làm tròn
+	// nó rồi in lại bằng "%.0f" vào biên nhận. Go so sánh receipt.LadderEpoch ==
+	// command.LadderEpoch nên biên nhận bị coi là giả mạo.
+	//
+	// Đo trên log 18/08/2026, grants_done.tsv: yêu cầu ...624500 quay về thành
+	// ...624400, ...382700 thành ...382600 — mọi biên nhận đều lệch trừ vài cái
+	// tình cờ tròn đúng. Đó là 4 dòng GRANT_RECEIPT_INVALID và là lý do chỉ 2
+	// nhân vật mặc được phi phong trong khi hơn một trăm yêu cầu đã được cấp.
+	//
+	// Mili-giây ≈ 1,787e12, dư sức nằm trong 2^53 và vẫn đủ mịn: một lượt tự
+	// phục vụ là duy nhất theo (role, generation).
+	epoch := uint64(now.UnixMilli())
+	// Tên nhân vật KHÔNG được ghép thẳng vào token — xem grantqueue.TokenizeRole.
+	token := grantqueue.TokenizeRole(role)
+	command := MantleFleetCommand{
+		RequestID:   fmt.Sprintf("%s%s-%d", MantleSelfServeRunPrefix, token, generation),
+		RunID:       fmt.Sprintf("%s%s-%d-%d", MantleSelfServeRunPrefix, token, generation, now.Unix()),
+		LadderEpoch: epoch,
+		SourceGS:    0,
+		IssuedAt:    now,
+	}
+	// Cố ý KHÔNG ghi vào fleet.active. Ô đó là lượt hạm đội dùng chung cho cả
+	// tiến trình; mượn nó cho việc tự phục vụ sẽ xếp 144 nhân vật thành một hàng
+	// dọc, mỗi lần chỉ một con đi Tiền Trang. Lượt tự phục vụ là chuyện riêng của
+	// từng MantleController nên nó tự giữ lệnh của mình.
+	return command, true
 }
 
 func (fleet *MantleFleet) assignment(role string, generation uint64) (MantleFleetCommand, time.Time, bool) {
@@ -292,7 +370,9 @@ type mantleStation struct {
 	standPoint    mapdata.Point
 	reservation   craftStationCellKey
 	reserved      bool
-	seekSince     time.Time
+	// npcConfigured đánh dấu mỏ neo lấy từ toạ độ sinh trong setting thay vì từ
+	// một thực thể sống trong ảnh chụp. Xem selectStation.
+	npcConfigured bool
 	capacitySince time.Time
 	nextMove      time.Time
 }
@@ -309,10 +389,14 @@ type MantleController struct {
 	generation uint64
 	role       string
 
-	phase               mantlePhase
-	phaseSince          time.Time
-	runStarted          time.Time
-	command             MantleFleetCommand
+	phase      mantlePhase
+	phaseSince time.Time
+	runStarted time.Time
+	command    MantleFleetCommand
+	// selfServe giữ lệnh tự phục vụ của RIÊNG nhân vật này, tách khỏi ô lượt hạm
+	// đội dùng chung. selfServeArmed phân biệt "chưa có lệnh" với "lệnh rỗng".
+	selfServe           MantleFleetCommand
+	selfServeArmed      bool
 	series              byte
 	sex                 byte
 	particular          int
@@ -359,6 +443,11 @@ func (controller *MantleController) Tick(now time.Time) bool {
 	}
 	if controller.phase == mantleIdle {
 		command, started, assigned := ProcessMantleFleet().assignment(controller.role, controller.generation)
+		if !assigned && controller.selfServeArmed {
+			// Lượt tự phục vụ: nhân vật tự đi Tiền Trang xin phi phong, không chờ
+			// ai bấm nút Admin và không làm mới bảng xếp hạng.
+			command, started, assigned = controller.selfServe, controller.selfServe.IssuedAt, true
+		}
 		if !assigned {
 			return false
 		}
@@ -369,7 +458,9 @@ func (controller *MantleController) Tick(now time.Time) bool {
 		if !controller.safeToAdopt() {
 			return false
 		}
-		if !ProcessMantleFleet().markRunning(controller.role, controller.generation, command) {
+		// Lượt tự phục vụ không nằm trong sổ hạm đội nên không có gì để đánh dấu.
+		if !controller.selfServeArmed &&
+			!ProcessMantleFleet().markRunning(controller.role, controller.generation, command) {
 			return false
 		}
 		controller.resetRun(command, started)
@@ -412,7 +503,6 @@ func (controller *MantleController) Tick(now time.Time) bool {
 func (controller *MantleController) resetRun(command MantleFleetCommand, started time.Time) {
 	controller.station.release()
 	controller.releaseEgressReservation()
-	controller.station.seekSince = time.Time{}
 	controller.station.capacitySince = time.Time{}
 	controller.station.nextMove = time.Time{}
 	controller.releaseItemLease()
@@ -1042,7 +1132,13 @@ func (controller *MantleController) completeTerminal(now time.Time, reason strin
 	controller.event("BOT_MANTLE_TERMINAL", "request", controller.requestID,
 		"run", controller.command.RunID, "epoch", controller.command.LadderEpoch,
 		"status", reason, "item_id", controller.receipt.ItemDWID, "actual_gs", controller.receipt.GSID)
-	ProcessMantleFleet().complete(controller.role, controller.generation, controller.command, reason)
+	if controller.selfServeArmed {
+		// Lượt tự phục vụ đóng tại chỗ; sổ hạm đội không có dòng nào để chốt.
+		controller.selfServeArmed = false
+		controller.selfServe = MantleFleetCommand{}
+	} else {
+		ProcessMantleFleet().complete(controller.role, controller.generation, controller.command, reason)
+	}
 	controller.phase = mantleIdle
 	controller.pendingTerminalReason = ""
 	controller.egressRecoveryReason = ""
@@ -1089,23 +1185,19 @@ func (station *mantleStation) ensure(now time.Time) (bool, error) {
 	}
 	if !station.keep(now) {
 		station.release()
-		selected, liveFound := station.selectLive(self, now)
+		selected, err := station.selectStation(self, now)
+		if err != nil {
+			return false, err
+		}
 		if !selected {
-			if liveFound {
-				station.seekSince = time.Time{}
-				if station.capacitySince.IsZero() {
-					station.capacitySince = now
-				}
-				// A live station with all eight adjacent cells occupied is a
-				// bounded fleet queue, not an NPC-discovery failure. The controller
-				// applies the run-wide deadline so large fleets can drain in turn.
-				return false, nil
+			// Đĩa 832 ô quanh Tạ Hiền đã kín: đây là hàng đợi hạm đội có giới
+			// hạn, không phải lỗi dò tìm NPC. Hạn chung của lượt chạy sẽ xử lý.
+			if station.capacitySince.IsZero() {
+				station.capacitySince = now
 			}
-			station.capacitySince = time.Time{}
-			return station.seekConfigured(self, now)
+			return false, nil
 		}
 	}
-	station.seekSince = time.Time{}
 	station.capacitySince = time.Time{}
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
 	if mapdata.PointToCell(from) != mapdata.PointToCell(station.standPoint) {
@@ -1128,18 +1220,44 @@ func (station *mantleStation) ensure(now time.Time) (bool, error) {
 }
 
 func (station *mantleStation) keep(now time.Time) bool {
-	if !station.reserved || station.npcID == 0 {
+	if !station.reserved {
 		return false
 	}
-	npc, found := station.world.Entity(station.npcID)
-	if !found || npc.TemplateID != mantleStationTemplateID ||
-		mapdata.PointToCell(mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}) != mapdata.PointToCell(station.npcPoint) {
+	if station.reservation.mapID != station.world.MapTemplateID() ||
+		station.reservation.mapIndex != station.world.MapIndex() {
 		return false
+	}
+	// Mỏ neo lấy từ setting không có thực thể để đối chiếu; giữ chỗ đứng là đủ,
+	// vì toạ độ sinh trong info.txt chính là chỗ server đặt Tạ Hiền.
+	if !station.npcConfigured {
+		npc, found := station.world.Entity(station.npcID)
+		if !found || npc.TemplateID != mantleStationTemplateID ||
+			mapdata.PointToCell(mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}) != mapdata.PointToCell(station.npcPoint) {
+			return false
+		}
 	}
 	return reserveCraftStationCell(station.reservation, station.token, now)
 }
 
-func (station *mantleStation) selectLive(self gsworld.Entity, now time.Time) (bool, bool) {
+// selectStation chọn một Tiền Trang để đứng: ưu tiên thực thể sống trong ảnh
+// chụp, và khi chưa thấy con nào thì DÙNG LUÔN toạ độ sinh trong setting.
+//
+// Bản cũ đòi bằng được thực thể sống rồi mới cấp chỗ đứng, nên khi Tạ Hiền chưa
+// lọt vào ảnh chụp thế giới thì bot chỉ lảng vảng quanh điểm cấu hình cho tới
+// khi hết hạn dò 90 giây, rồi lượt chết với NOT_AT_MONEY_BANK. Đo trên log
+// 18/08/2026: 290/290 lượt phi phong chết đúng như vậy, và cả 290 dòng đều có
+// item_id=0 actual_gs=0 — tức là CHƯA MỘT YÊU CẦU NÀO tới được server, kể cả
+// lượt do thẻ Admin gọi tay.
+//
+// Dã Luyện Đại Sư đã làm đúng từ đầu (forge_controller.go:forgeStationTarget):
+// thấy thực thể thì dùng, không thấy thì lấy điểm trong setting rồi đi tới. Chốt
+// phía server (bot_item_grant.lua:ValidateMoneyBankProximity, nMoneyBankRange =
+// 16 ô) chỉ đo khoảng cách tới NPC, KHÔNG đòi bot phải "nhìn thấy" nó — cùng lý
+// do bot không cần đối thoại với Tạ Hiền mà gọi thẳng lên server.
+//
+// Trả về lỗi chỉ khi bản đồ này không có Tiền Trang nào cả; hết chỗ đứng thì trả
+// (false, nil) để bên gọi xếp hàng chờ.
+func (station *mantleStation) selectStation(self gsworld.Entity, now time.Time) (bool, error) {
 	entities := station.world.Entities()
 	matches := make([]gsworld.Entity, 0, 2)
 	for _, entity := range entities {
@@ -1147,24 +1265,37 @@ func (station *mantleStation) selectLive(self gsworld.Entity, now time.Time) (bo
 			matches = append(matches, entity)
 		}
 	}
-	if len(matches) == 0 {
-		return false, false
-	}
-	sort.Slice(matches, func(left, right int) bool {
-		if matches[left].Position.X != matches[right].Position.X {
-			return matches[left].Position.X < matches[right].Position.X
-		}
-		return matches[left].Position.Y < matches[right].Position.Y
-	})
 	hash := mantleStableHash(station.role)
-	start := int(hash % uint64(len(matches)))
-	for offset := range matches {
-		npc := matches[(start+offset)%len(matches)]
-		if station.reserve(npc, entities, hash, now) {
-			return true, true
+	if len(matches) != 0 {
+		sort.Slice(matches, func(left, right int) bool {
+			if matches[left].Position.X != matches[right].Position.X {
+				return matches[left].Position.X < matches[right].Position.X
+			}
+			return matches[left].Position.Y < matches[right].Position.Y
+		})
+		start := int(hash % uint64(len(matches)))
+		for offset := range matches {
+			npc := matches[(start+offset)%len(matches)]
+			npcPoint := mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}
+			if station.reserveAt(npcPoint, npc.ID, false, entities, hash, now) {
+				return true, nil
+			}
 		}
+		return false, nil
 	}
-	return false, true
+
+	spots := station.spots[station.world.MapTemplateID()]
+	if len(spots) == 0 {
+		return false, errors.New("money bank map occurrence is unknown")
+	}
+	anchor, ok := nearestShopSpot(spots, self.Position)
+	if !ok {
+		return false, errors.New("money bank map occurrence is unknown")
+	}
+	if station.reserveAt(anchor, 0, true, entities, hash, now) {
+		return true, nil
+	}
+	return false, nil
 }
 
 // reserve nhận MỘT ô đứng riêng cho nhân vật này trong đĩa quanh Tạ Hiền.
@@ -1177,8 +1308,9 @@ func (station *mantleStation) selectLive(self gsworld.Entity, now time.Time) (bo
 //
 // Điểm bắt đầu lấy theo băm của tên vai và toạ độ NPC, nên hai bot khác nhau bắt
 // đầu ở hai chỗ khác nhau và bám ổn định vào ô của mình giữa các lần chạy.
-func (station *mantleStation) reserve(npc gsworld.Entity, entities []gsworld.Entity, hash uint64, now time.Time) bool {
-	npcPoint := mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}
+func (station *mantleStation) reserveAt(npcPoint mapdata.Point, npcID uint32, configured bool,
+	entities []gsworld.Entity, hash uint64, now time.Time) bool {
+
 	npcCell := mapdata.PointToCell(npcPoint)
 	mapID := station.world.MapTemplateID()
 	mapIndex := station.world.MapIndex()
@@ -1198,61 +1330,16 @@ func (station *mantleStation) reserve(npc gsworld.Entity, entities []gsworld.Ent
 		if !reserveCraftStationCell(key, station.token, now) {
 			return false
 		}
-		station.npcID = npc.ID
+		station.npcID = npcID
 		station.npcPoint = npcPoint
 		station.standPoint = point
 		station.reservation = key
 		station.reserved = true
+		station.npcConfigured = configured
 		return true
 	})
 }
 
-func (station *mantleStation) seekConfigured(self gsworld.Entity, now time.Time) (bool, error) {
-	if station.seekSince.IsZero() {
-		station.seekSince = now
-	}
-	if now.Sub(station.seekSince) >= mantleStationSeekDeadline {
-		return false, errors.New("live money bank NPC not found")
-	}
-	spots := station.spots[station.world.MapTemplateID()]
-	if len(spots) == 0 {
-		return false, errors.New("money bank map occurrence is unknown")
-	}
-	hash := mantleStableHash(station.role)
-	spot := spots[int(hash%uint64(len(spots)))]
-	// Đi tới một ô LỆCH quanh điểm cấu hình, không đi tới đúng điểm đó.
-	//
-	// Trong lúc dò tìm, thực thể NPC chưa nằm trong ảnh chụp thế giới nên chưa đặt
-	// được ô đứng thật. Nếu mọi bot cùng nhắm đúng một toạ độ thì cả đám dồn về
-	// một chỗ — đúng hiện tượng "tất cả bot lẫn NPC cùng một vị trí, đè lên nhau".
-	// Lệch theo băm tên vai thì mỗi con có một đích riêng ngay từ bước dò.
-	spotCell := mapdata.PointToCell(spot)
-	radius := serviceStandMinimumRadiusCells +
-		int(hash%uint64(serviceStandMaximumRadiusCells-serviceStandMinimumRadiusCells+1))
-	ringCount := radius * 8
-	offset := serviceRingOffset(radius, int((hash/7)%uint64(ringCount)))
-	target := mapdata.CellCenter(mapdata.Cell{X: spotCell.X + offset.X, Y: spotCell.Y + offset.Y})
-	if station.mover.router != nil && station.mover.router.Known(station.world.MapTemplateID()) {
-		if walkable, ok := station.mover.router.NearestWalkable(
-			station.world.MapTemplateID(), target); ok {
-			target = walkable
-		} else {
-			target = spot
-		}
-	}
-	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if !withinServiceStationBand(from, target) {
-		if station.mover.Busy() {
-			station.mover.Tick(now)
-		} else if !now.Before(station.nextMove) {
-			station.mover.GoTo(now, target, true)
-			station.nextMove = now.Add(mantleMoveRetry)
-		}
-	} else if station.mover.Busy() {
-		station.mover.Stop(now, "money_bank_discovery_range")
-	}
-	return false, nil
-}
 
 func (station *mantleStation) release() {
 	if station == nil {
@@ -1266,6 +1353,7 @@ func (station *mantleStation) release() {
 	station.standPoint = mapdata.Point{}
 	station.reservation = craftStationCellKey{}
 	station.reserved = false
+	station.npcConfigured = false
 }
 
 func mantleStableHash(value string) uint64 {

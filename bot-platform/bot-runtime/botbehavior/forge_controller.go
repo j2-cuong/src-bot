@@ -29,6 +29,15 @@ const (
 	// nằm chờ nửa phút. Ngân sách khung hình cho phép — xem forgeEnhancementSliceYield.
 	forgeStationBackoffCap     = 8 * time.Second
 	forgeStationBackoffStrikes = 5
+	// forgeReplacementParkStrikes là số lần park LIÊN TIẾP của cùng một cặp
+	// (oldID, newID) trước khi bỏ hẳn món thay thế. Xem parkReplacementConflict:
+	// park chỉ có nghĩa khi ảnh chụp túi đồ còn có thể đổi, mà 12 lần × 5 giây là
+	// một phút — quá đủ để mọi biên nhận đang bay kịp về.
+	forgeReplacementParkStrikes = 12
+	// forgeReplacementParkCooldown là quãng bỏ qua món thay thế đã cạn lượt thử.
+	// Phải DÀI hơn RetryDelay (5 giây) nhiều lần, nếu không bộ lập kế hoạch chọn
+	// lại đúng món đó ngay nhịp sau và vòng lặp chỉ chậm đi chứ không mất.
+	forgeReplacementParkCooldown = 10 * time.Minute
 	// Quãng lắng sau một lượt đổi ngũ hành hồn thạch. Hạ 5 -> 2 giây: đây chỉ là
 	// chờ ảnh chụp túi đồ về, và biên nhận đã có hàng rào riêng.
 	forgeExchangeSettleDelay  = 2 * time.Second
@@ -228,6 +237,10 @@ type ForgeController struct {
 	qualityRejected     map[uint32]struct{}
 	transferRejected    map[uint32]uint8
 	blockedUntil        time.Time
+	// replacementParks đếm số lần park LIÊN TIẾP của cùng một cặp (oldID, newID).
+	// Xem parkReplacementConflict.
+	replacementParks    int
+	replacementParkPair [2]uint32
 
 	enhancePlan             equipmentEnhancePlan
 	enhanceRequest          string
@@ -243,6 +256,11 @@ type ForgeController struct {
 	// đúng ở ranh giới giữa hai món; xem recordEnhancementMutation.
 	enhanceSliceItemID uint32
 	enhanceYieldUntil  time.Time
+	// enhanceStationHoldSince là mốc bắt đầu giữ quầy Dã Luyện của lượt hiện tại,
+	// được làm mới sau MỖI lần cường hoá/đổi đá thành công. Nó là đáy chống đứng
+	// chết: còn kế hoạch thì giữ quầy, nhưng hết forgeEnhancementStationHold mà
+	// không nhích được bước nào thì nhả để bot đi làm việc khác.
+	enhanceStationHoldSince time.Time
 }
 
 func (c *ForgeController) SetCraftCatalog(catalog *CraftCatalog) {
@@ -1055,6 +1073,31 @@ func (c *ForgeController) failExchange(now time.Time, reason string) {
 	c.arbiter.Release(forgeOwner)
 }
 
+// AbandonOverdue bỏ lượt đang giữ khoá túi đồ khi nó đã quá hạn watchdog.
+//
+// Vì sao phải có: waitExchange đã có hạn riêng (ActionTimeout), nhưng hạn đó chỉ
+// được ĐỌC khi Tick còn được gọi. Đo trên log 18/08/2026: 7 nhân vật gửi
+// FORGE_EXCHANGE_REQUESTED rồi không bao giờ nhận biên nhận, và khoá túi đồ của
+// chúng tăng đơn điệu 360 → 720 → 1080 → 1440 giây tới hết log — tức Tick của
+// forge đã ngừng chạy trong khi khoá vẫn nằm nguyên.
+//
+// Khoá đó bật itemWorkflowInFlight, mà cái đó khoá tiếp cả lời mời vào PT nghi
+// thức lẫn mọi việc vật phẩm khác: 7 con bot chết hẳn suốt 24 phút.
+//
+// Việc nhả phải đi qua CHÍNH bộ điều khiển đang giữ — xem ItemOperationArbiter:
+// nhả từ bên ngoài sẽ để lại máy trạng thái vẫn tưởng mình còn giữ khoá.
+func (c *ForgeController) AbandonOverdue(now time.Time, reason string) bool {
+	if c == nil || c.arbiter == nil || !c.arbiter.OwnedBy(forgeOwner) {
+		return false
+	}
+	if c.exchangeFlight != nil {
+		c.failExchange(now, reason)
+		return true
+	}
+	c.block(now, reason)
+	return true
+}
+
 func (c *ForgeController) startReplacement(now time.Time) bool {
 	return c.startReplacementAllowed(now, nil)
 }
@@ -1750,6 +1793,35 @@ func (c *ForgeController) parkReplacementConflict(now time.Time, reason string) 
 		c.requireSwitchRecovery(now, "terminal_pending:"+reason)
 		return
 	}
+	// Park là chờ ĐỂ THỬ LẠI, nên nó phải có đáy. Ý định chuyển cường hoá vẫn
+	// sống sau khi park, nên nhịp sau reconcileRestoredReplacement lại chạy, lại
+	// rơi vào đúng nhánh cũ, lại park — không có gì trong vòng đó làm ảnh chụp
+	// túi đồ đổi khác.
+	//
+	// Đo trên log 18/08/2026: hai nhân vật quay đúng vòng này
+	// 176 và 109 lần, mỗi 5 giây, cùng một cặp (old_id, new_id) suốt tới hết log
+	// — reason=replacement_inventory_conflict phase=wait_switch. Một trong hai là
+	// ĐinhLinhLâm: chế xong vũ khí và nón, chuyển được cường hoá, rồi đứng chết
+	// tại quầy tạp hoá không làm gì thêm.
+	//
+	// finishRollback đã có sẵn đường thoát đúng (reset + skippedUntil); nhánh này
+	// thiếu nó. Sau forgeReplacementParkStrikes lần liên tiếp thì bỏ hẳn món thay
+	// thế đó và trả nhân vật về việc khác, thay vì giữ nó trong vòng lặp 5 giây.
+	if c.replacementParkPair != [2]uint32{c.oldID, c.newID} {
+		c.replacementParkPair = [2]uint32{c.oldID, c.newID}
+		c.replacementParks = 0
+	}
+	c.replacementParks++
+	if c.replacementParks >= forgeReplacementParkStrikes {
+		newID := c.newID
+		c.replacementParks = 0
+		c.replacementParkPair = [2]uint32{}
+		c.finishRollback(now, "replacement_park_exhausted:"+reason)
+		if newID != 0 {
+			c.skippedUntil[newID] = now.Add(forgeReplacementParkCooldown)
+		}
+		return
+	}
 	previous := c.state
 	enteredAt := c.stateSince
 	c.stateSince = now
@@ -1758,7 +1830,8 @@ func (c *ForgeController) parkReplacementConflict(now time.Time, reason string) 
 	c.blockedUntil = now.Add(c.config.RetryDelay)
 	c.arbiter.Release(forgeOwner)
 	c.logError("FORGE_REPLACEMENT_PARKED", "reason", reason, "old_id", c.oldID,
-		"new_id", c.newID, "phase", c.state.name(), "retry_after", c.config.RetryDelay)
+		"new_id", c.newID, "phase", c.state.name(), "retry_after", c.config.RetryDelay,
+		"strike", c.replacementParks, "strikes", forgeReplacementParkStrikes)
 	logFSMTransition(c.log, "forge", previous.name(), c.state.name(), "park_reconcile",
 		now, enteredAt, "old_item", c.oldID, "new_item", c.newID)
 }
@@ -1869,6 +1942,8 @@ func (c *ForgeController) reset() {
 	c.clearSwitchAttempt()
 	c.transferRequest = ""
 	c.rollbackReason = ""
+	c.replacementParks = 0
+	c.replacementParkPair = [2]uint32{}
 	c.intentGeneration = 0
 	c.pendingExchange = nil
 	c.pendingOrigin = ""

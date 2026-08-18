@@ -185,7 +185,7 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, allowOu
 		packet := gscombat.BuildCast(gscombat.CastRequest{
 			AntiBotKey: 0, MpsY: int32(target.ID), SkillID: int32(rule.SkillID), MpsX: -1,
 		})
-		b.phase6RotationLastCastLevel[rule.SkillID] = skillLevel
+		b.phase6RotationRecordCastLevel(int32(rule.SkillID), skillLevel)
 		return Phase6CastPlan{
 			Driver: "rotation", SkillID: uint32(rule.SkillID), SkillLevel: skillLevel,
 			RangeMPS: rangeMPS, Target: target, Packet: packet,
@@ -240,7 +240,7 @@ func (b *Bot) phase6EmeiSupportPlan(snapshot ServerSnapshot, now time.Time) (Pha
 		packet := gscombat.BuildCast(gscombat.CastRequest{
 			AntiBotKey: 0, MpsY: int32(target.entity.ID), SkillID: skillID, MpsX: -1,
 		})
-		b.phase6RotationLastCastLevel[skillID] = level
+		b.phase6RotationRecordCastLevel(skillID, level)
 		return Phase6CastPlan{
 			Driver: "rotation_support", SkillID: uint32(skillID), SkillLevel: level,
 			RangeMPS: phase6SupportRange(profile.AttackRadiusMPS), Target: target.entity, Packet: packet,
@@ -388,6 +388,26 @@ func (b *Bot) phase6RotationSkillForbidden(snapshot ServerSnapshot, skillID int3
 		return skill.Forbidden, skill.HasForbidden
 	}
 	return 0, false
+}
+
+// phase6RotationRecordCastLevel ghi cấp chiêu vừa tung, dùng lại ở
+// phase6RotationMarkCooldown để tra đường cong hồi chiêu theo cấp.
+//
+// Bắt buộc đi qua hàm này chứ không gán thẳng vào map: phase6RotationLastCastLevel
+// KHÔNG được khởi tạo ở NewBot, nên mọi phép gán trực tiếp là
+// "assignment to entry in nil map" và làm panic đúng lúc nhân vật chuẩn bị đánh.
+// Đo trên log phase10: 236 dòng TASK_STATE_CHANGE ... trigger_reason=reconcile_panic
+// block_reason="panic:assignment to entry in nil map" trên task
+// YOULONG_INSTANCE_SESSION, khiến task về FAILED_SAFE mà không nhả
+// RuntimeContextGate — 126 nhân vật chiếm ngữ cảnh, chỉ 6 nhân vật nhả ra.
+func (b *Bot) phase6RotationRecordCastLevel(skillID, level int32) {
+	if b == nil {
+		return
+	}
+	if b.phase6RotationLastCastLevel == nil {
+		b.phase6RotationLastCastLevel = make(map[int32]int32)
+	}
+	b.phase6RotationLastCastLevel[skillID] = level
 }
 
 // phase6RotationSkillCooldown kiểm tra đồng hồ hồi chiêu cục bộ. Mốc khởi

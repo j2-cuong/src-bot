@@ -29,7 +29,24 @@ const (
 	// nhiều bước liên tiếp (đổi đá + cường hoá xen kẽ) thì vẫn phải nhường lượt để
 	// cầu ops không bị một nhân vật chiếm. 24 bước phủ trọn đường +0 → +12 kể cả
 	// khi mỗi mức tốn một lần đổi ngũ hành hồn thạch.
-	forgeEnhancementSliceLimit   = 24
+	//
+	// 18/08/2026 (đợt 1): nâng 24 → 36 cùng nhịp với bot_operations.lua
+	// nMaxPerPoll 32 → 48. Hai con số phải đi cùng nhau: nới lượt của một nhân
+	// vật mà không nới sức rút của cầu ops thì chỉ dồn thêm dòng vào bot_ops.tsv
+	// rồi chạm trần, đúng cái bẫy mà chú thích trên đã mô tả.
+	//
+	// 18/08/2026 (đợt 2): nâng tiếp 36 → 54 (gấp 1,5 lần) cùng với nMaxPerPoll
+	// 48 → 72 và nMaxWorkPerPoll 144 → 216. Đo trên log phiên 14:26–15:00: cả 9
+	// GameServer cộng lại chỉ mất 200–320 khung hình trong 33 phút và phần lớn
+	// là cụm lúc khởi động; không có một dòng "admin bridge saturated" nào. Tức
+	// là trần cũ không phải trần của máy, nó là trần ta tự đặt.
+	forgeEnhancementSliceLimit = 54
+	// forgeEnhancementStationHold là đáy thời gian cho việc GIỮ quầy Dã Luyện khi
+	// vẫn còn kế hoạch cường hoá. Mốc được làm mới sau mỗi bước thành công, nên
+	// một nhân vật còn huyền tinh và còn món để đập sẽ ở lại quầy làm cho xong.
+	// Chỉ khi kẹt thật — còn kế hoạch nhưng suốt quãng này không nhích nổi một
+	// bước — thì mới nhả quầy, để "làm cho xong" không biến thành "đứng chết".
+	forgeEnhancementStationHold  = 6 * time.Minute
 	normalEquipmentEnhanceTarget = 12
 )
 
@@ -124,6 +141,8 @@ func (c *ForgeController) recordEnhancementMutation(now time.Time, operation str
 	}
 	c.enhanceSliceMutations++
 	c.enhanceSliceItemID = c.enhancePlan.equipmentID
+	// Có tiến triển: gia hạn quyền giữ quầy.
+	c.enhanceStationHoldSince = now
 	overBudget := c.enhanceSliceMutations >= forgeEnhancementSliceLimit
 	if !overBudget && c.enhancementItemUnfinished() {
 		// Vẫn cùng một món và còn bước tiếp: không nghỉ, không nhả nhịp.
@@ -192,11 +211,34 @@ func (c *ForgeController) WorkPending(now time.Time) bool {
 	if c.enhanceSliceItemID != 0 && c.enhancementItemUnfinished() {
 		return true
 	}
-	if !c.enhanceYieldUntil.IsZero() && now.Before(c.enhanceYieldUntil) {
-		_, ok := planNextEnhancementAction(c.inventory.Snapshot())
-		return ok
+	// Còn BẤT KỲ kế hoạch cường hoá nào — kể cả khi nó đã nhắm sang món khác —
+	// thì vẫn là còn việc ở quầy.
+	//
+	// Bản trước chỉ giữ chỗ trong đúng quãng nghỉ forgeEnhancementSliceYield (2
+	// giây); hết quãng đó là WorkPending trả false dù túi còn đầy huyền tinh và
+	// còn cả loạt món chưa đập. MOVE thắng lượt ngay tại ranh giới giữa hai món,
+	// nên nhân vật đập xong MỘT món là bỏ quầy đi rồi phải quay lại — đúng hiện
+	// tượng quan sát được. Yêu cầu là "đã cường hoá là phải làm cho xong", nên
+	// ranh giới đúng để nhả quầy là "hết kế hoạch", không phải "hết một món".
+	_, planned := planNextEnhancementAction(c.inventory.Snapshot())
+	if !planned {
+		// Hết việc: trả mốc về 0 để lượt sau tính lại từ đầu.
+		c.enhanceStationHoldSince = time.Time{}
+		return false
 	}
-	return false
+	// Đáy chống đứng chết: còn kế hoạch nhưng suốt forgeEnhancementStationHold
+	// không nhích được bước nào thì nhả quầy. Mốc được gia hạn ở
+	// recordEnhancementMutation sau mỗi bước thành công.
+	//
+	// Khởi tạo ngay tại đây chứ không ở startEnhance: kế hoạch có thể tồn tại
+	// trong lúc startEnhance chưa chạy được (trọng tài bận, trạm chưa xác thực),
+	// và một mốc bằng 0 sẽ làm nhánh đáy không bao giờ kích hoạt — tức giữ quầy
+	// vĩnh viễn, đúng cái lỗi mà đáy này sinh ra để chặn.
+	if c.enhanceStationHoldSince.IsZero() {
+		c.enhanceStationHoldSince = now
+		return true
+	}
+	return now.Sub(c.enhanceStationHoldSince) < forgeEnhancementStationHold
 }
 
 // workflowBackoffBeyondSlice đúng khi hạn chờ đang hiệu lực dài hơn quãng nghỉ

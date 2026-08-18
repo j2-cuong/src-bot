@@ -73,6 +73,10 @@ type Bot struct {
 	youlong             *YoulongController
 	tongKim             *TongKimController
 	mantle              *MantleController
+	// mantleWealthSeen / mantleLastRunAt là mốc quyết định "có đáng đi đổi phi
+	// phong cấp cao hơn không" — xem mantleWealthFingerprint trong mantle_auto.go.
+	mantleWealthSeen uint64
+	mantleLastRunAt  time.Time
 	contextGate         *RuntimeContextGate
 	scriptCallbacks     []scriptCallbackSubscriber
 	serverClockLocation *time.Location
@@ -406,7 +410,39 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	// Team replies share the outbound action lane: onboarding and a committed
 	// item transaction must finish before normal PT mutations can be sent.
 	team.SetWorkflowGate(func() bool {
-		return !bot.onboarder.BlocksProgression() && !bot.itemWorkflowInFlight()
+		// Đội hình nghi thức đã bị đóng băng thì xếp TRÊN làn vật phẩm.
+		//
+		// Coordinator chỉ đóng băng một vai vào PT lập tộc/lập bang khi đã chọn
+		// xong đội hình, và profileTaskAdmission đã chặn mọi việc vật phẩm MỚI
+		// trong suốt nghi thức. Thứ duy nhất còn lại là giao dịch đang bay, mà
+		// chờ nó rút cạn thì quá muộn: hạn dựng PT chỉ 120 giây.
+		//
+		// Đo trên log 18/08/2026: 179/181 lời mời vào PT nghi thức bị xếp hàng
+		// với reason=item_workflow và KHÔNG BAO GIỜ được gửi lại — chỉ 2 dòng
+		// TEAM_REPLY_SENT trên toàn bộ 383MB log. Hệ quả dây chuyền: PT lập bang
+		// luôn chọn đủ 3 tộc trưởng (13/13 lần, size=3) rồi chết vì
+		// assemble_timeout_teardown (12/13), nên KHÔNG MỘT BANG NÀO được lập;
+		// đồng thời bước promote quay busy-loop 2,6-5,5 giây (ORG_PLAN_DISCARDED
+		// 24/24 đều là GUILD_JOIN_CREATE_TEAM state=promote).
+		//
+		// Gói trả lời là một gói nhỏ trên làn hành động, còn chế đồ và cường hoá
+		// là thao tác cục bộ trên túi đồ của chính nhân vật: vào PT không đụng
+		// tới giao dịch nào đang chạy.
+		//
+		// Nhánh này còn phải đứng TRƯỚC cả Onboarder.BlocksProgression, không chỉ
+		// trước làn vật phẩm. Đo trên log 18/08/2026: tộc trưởng LiuKang đổi
+		// GameServer lúc 14:42:08 (SOAK_SESSION_END reason=gs_exchange), phiên mới
+		// bắt đầu onboarding lại từ đầu, và đúng 5 giây sau bang chủ QuáchTĩnh mời
+		// nó vào PT lập bang. BlocksProgression còn bật nên cổng đóng, và 524/539
+		// lời mời trong toàn bộ log đi thẳng vào TEAM_INVITE_QUEUED
+		// reason=item_workflow — chỉ 17 dòng TEAM_REPLY_SENT.
+		if bot.organizer != nil && bot.organizer.RitualActive() {
+			return true
+		}
+		if bot.onboarder.BlocksProgression() {
+			return false
+		}
+		return !bot.itemWorkflowInFlight()
 	})
 	return bot
 }
@@ -432,6 +468,22 @@ func (b *Bot) profileTaskAdmission(id TaskID, group TaskGroup) (string, bool) {
 		return "onboarding_progression_blocked:" + b.onboarder.Phase(), true
 	}
 	if id == TaskIDAutoEquip {
+		return "", false
+	}
+	// Lập tộc và lập bang xếp TRÊN giai đoạn sửa hồ sơ trang bị.
+	//
+	// Nhánh phía trên đã bảo đảm điều mà server thật sự đòi: nhân vật đã vào môn
+	// phái và đã mặc bộ đồ tối thiểu (BlocksProgression còn bật thì mọi thứ ngoài
+	// onboarding đều bị chặn). Giai đoạn còn lại ở đây là NÂNG CẤP đồ, và nó
+	// không có điểm dừng tự nhiên: còn công thức để chế thì ProfileRepairPending
+	// còn bật, nên CLAN_*/GUILD_* không bao giờ được nạp.
+	//
+	// Đo trên log 18/08/2026: 5 tộc trưởng — HànGiang (Gilgamesh), BắcĐẩu
+	// (Naraku), HỏaVũ, ThủyKính, VôThường — nằm ở org_state=travel
+	// travel_phase=idle steps_total=0 suốt 24 phút, task duy nhất từng chạy là
+	// REFRESH_SERVER_TIME. Năm tộc đó không bao giờ được lập, và vì bang cần ba
+	// tộc trưởng nên nó kéo theo cả sáu bang.
+	if group == TaskGroupClan || group == TaskGroupGuild {
 		return "", false
 	}
 	switch id {
@@ -1342,6 +1394,7 @@ func (b *Bot) Tick(now time.Time) {
 		watchdogThreshold = 90 * time.Second
 	}
 	b.arbiter.WarnIfOverdue(b.log, now, watchdogThreshold)
+	b.recoverOverdueItemLease(now, watchdogThreshold)
 	if b.daily != nil {
 		b.daily.Reconcile(now)
 	}
@@ -2347,6 +2400,35 @@ func (b *Bot) activateItemWorkflow(kind itemWorkflowKind, now time.Time, fields 
 func (b *Bot) skipItemWorkflow(kind itemWorkflowKind, reason string) {
 	b.items.skip(kind)
 	b.log.Event("ITEM_WORKFLOW_SKIPPED", "workflow", kind.String(), "reason", reason)
+}
+
+// recoverOverdueItemLease trả lại khoá túi đồ khi bộ điều khiển đang giữ nó đã
+// ngừng tiến triển hẳn.
+//
+// WarnIfOverdue chỉ kêu chứ không đụng vào quyền sở hữu, và đó là đúng: nhả khoá
+// từ bên ngoài sẽ để hai luồng cùng sửa túi đồ. Nhưng chỉ kêu thôi thì không đủ —
+// đo trên log 18/08/2026, bảy nhân vật kêu đủ bốn nhịp 360/720/1080/1440 giây rồi
+// vẫn nằm im tới hết phiên. Ở đây watchdog đi qua chính bộ điều khiển sở hữu để
+// nó tự dọn máy trạng thái rồi mới nhả.
+//
+// Ngưỡng lấy GẤP ĐÔI mốc cảnh báo (720 giây, tức 6 lần ActionTimeout): đủ xa để
+// không bao giờ cắt ngang một giao dịch chậm-nhưng-còn-sống, và vẫn cứu được con
+// bot trong vòng một phần tư thời gian nó từng nằm chết.
+func (b *Bot) recoverOverdueItemLease(now time.Time, threshold time.Duration) {
+	if b == nil || b.arbiter == nil || b.forge == nil || threshold <= 0 {
+		return
+	}
+	since := b.arbiter.Since()
+	if since.IsZero() || now.Sub(since) < 2*threshold {
+		return
+	}
+	if b.arbiter.Owner() != forgeOwner {
+		return
+	}
+	if b.forge.AbandonOverdue(now, "item_lease_watchdog") {
+		b.log.Event("ITEM_ARBITER_RECOVERED", "owner", forgeOwner,
+			"held_seconds", int(now.Sub(since).Seconds()))
+	}
 }
 
 func (b *Bot) itemWorkflowSafeMap() bool {

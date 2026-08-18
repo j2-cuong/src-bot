@@ -831,6 +831,14 @@ func (c *Coordinator) stepBuildParty(party []string, snapshot Snapshot, now, sin
 		return Plan{Packets: [][]byte{gsteam.BuildLeave()},
 			RitualMutation: teardown("not_team_leader")}
 	}
+	if len(party) == 1 {
+		// Đội hình một người mà vẫn còn PT thường: giải tán NGAY thay vì đứng chờ
+		// hết hạn dựng đội. Nhánh mời ở dưới không có ai để mời (party[1:] rỗng),
+		// nên chờ ở đây chỉ là 120 giây chết rồi cũng đi tới đúng lệnh giải tán
+		// này qua đường quá hạn.
+		return Plan{Packets: [][]byte{gsteam.BuildDismiss()},
+			RitualMutation: teardown("solo_party_release_team")}
+	}
 	if teamMatches(snapshot.TeamMembers, party) {
 		ready()
 		return Plan{Hold: true, State: stateName}

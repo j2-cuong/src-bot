@@ -196,6 +196,15 @@ func runApplication() error {
 		}
 		fmt.Printf("KIN_CREATOR_ROSTER_OK path=%q creators=%d source=embedded_catalog\n",
 			queueDirectory, creatorCount)
+
+		tongCreatorCount, tongCreatorErr := publishTongCreatorRoster(
+			queueDirectory, allRecords, creationEnabled)
+		if tongCreatorErr != nil {
+			_ = listener.Close()
+			return fmt.Errorf("publish Tong creator roster in %q: %w", queueDirectory, tongCreatorErr)
+		}
+		fmt.Printf("TONG_CREATOR_ROSTER_OK path=%q creators=%d source=embedded_catalog\n",
+			queueDirectory, tongCreatorCount)
 	}
 
 	checkpointPath, err := queueCheckpointPath()

@@ -477,11 +477,37 @@ func requiredCharacterProfileWorkSettled(bot *Bot) (bool, TaskID) {
 		return false, TaskIDOnboardGrantItems
 	}
 	for _, id := range requiredCharacterProfileTaskIDs {
-		if _, exists := bot.scheduler.State(id); !exists {
+		state, exists := bot.scheduler.State(id)
+		if !exists {
+			return false, id
+		}
+		// Phải soi TRẠNG THÁI chứ không chỉ sự tồn tại. Bản trước bỏ state đi và
+		// chỉ hỏi exists, nên hàm này trả về true ngay khi bộ lập lịch vừa đăng ký
+		// xong danh mục — tức vài giây sau khi vào game. Đo trên log phase10: nhân
+		// vật đầu tiên đăng nhập 11:57:45, YOULONG_PHASE_CHANGE đầu tiên 11:58:09,
+		// đúng 24 giây sau, trong khi chưa ai kịp chế đồ hay cường hoá.
+		if !taskProfileStepSettled(state.Status) {
 			return false, id
 		}
 	}
 	return true, ""
+}
+
+// taskProfileStepSettled coi một bước hồ sơ là xong khi nó không còn việc trong
+// vòng này. COOLDOWN được tính là xong: bước đã chạy và đang đợi chu kỳ sau.
+//
+// Cố ý KHÔNG dùng taskDependencySatisfied ở đây. Hàm đó chỉ nhận
+// DONE_FOR_PERIOD/NOT_APPLICABLE, mà onboarding multiplex nhiều task lên một
+// controller nên chúng nằm ở COOLDOWN khá lâu; buộc chặt hơn là tự khoá chết,
+// đúng cái bẫy đã ghi ở TaskPriorityBuyMantle.
+func taskProfileStepSettled(status TaskStatus) bool {
+	switch status {
+	case TaskStatusDoneForPeriod, TaskStatusNotApplicable, TaskStatusCooldown,
+		TaskStatusFailedSafe:
+		return true
+	default:
+		return false
+	}
 }
 
 func taskSetSettled(bot *Bot, ids []TaskID) (bool, TaskID) {
@@ -498,6 +524,34 @@ func taskSetSettled(bot *Bot, ids []TaskID) (bool, TaskID) {
 		}
 	}
 	return true, ""
+}
+
+// personalItemWorkGap trả về việc CÁ NHÂN còn dở đang chặn một hoạt động.
+//
+// Cố ý dùng lại loginStateGaps thay vì dựng danh sách task riêng. Đó là bên duy
+// nhất đọc ảnh chụp CÓ THẨM QUYỀN của server để biết còn thiếu ô trang bị nào,
+// món nào dưới +8, còn chuyển cường hoá được không, ô phi phong trống hay chưa.
+// Trạng thái task thì KHÔNG trả lời được câu đó: một task có thể đang
+// NOT_APPLICABLE chỉ vì controller đang bận việc khác, và đó chính là cái bẫy đã
+// làm cổng cũ mở ngay sau khi đăng nhập.
+//
+// Tộc và bang bị loại khỏi cổng: chúng phụ thuộc vào nhân vật KHÁC (trưởng tộc
+// phải online, phải đủ người), nên buộc hoạt động chờ chúng là tự khoá chết —
+// đúng bài học đã ghi ở TaskPriorityBuyMantle. settledParkEvaluation cũng loại
+// hai nhóm này vì cùng lý do.
+func personalItemWorkGap(b *Bot, snapshot ServerSnapshot) (TaskID, string, bool) {
+	if b == nil {
+		return TaskIDCraftCurrentEquipment, "bot_unavailable", true
+	}
+	for _, gap := range b.loginStateGaps(snapshot) {
+		switch gap.task {
+		case TaskIDClanCreate, TaskIDClanJoinCreateTeam,
+			TaskIDGuildCreate, TaskIDGuildJoinCreateTeam:
+			continue
+		}
+		return gap.task, gap.detail, true
+	}
+	return "", "", false
 }
 
 func (b *Bot) latchActivityReadiness(window gsactivity.Window, now time.Time) activityReadinessLatch {

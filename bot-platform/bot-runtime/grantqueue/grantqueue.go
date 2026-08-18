@@ -903,3 +903,17 @@ func (q *Queue) flushHeartbeatLocked(now time.Time) error {
 	}
 	return writeFileAtomic(filepath.Join(q.directory, heartbeatFileName), builder.String())
 }
+
+// TokenizeRole đổi tên nhân vật thành một token hợp lệ cho RequestId/RunId.
+//
+// Vì sao phải có: validRequestID (và IsMantleToken bên Lua) chỉ nhận
+// [A-Za-z0-9._:-]. Mọi tên nhân vật tiếng Việt đều có ký tự ngoài dải đó, nên
+// một RunId ghép thẳng tên vào sẽ bị chính hàng rào của mình từ chối.
+//
+// Đo trên log 18/08/2026: 26/32 lượt phi phong kết thúc bằng GRANT_WRITE_FAILED
+// với request rỗng, và 26 lượt đó là ĐÚNG 26 nhân vật có dấu — MộDungPhục,
+// HồngThất, TiểuNgưNhi... Bốn lượt còn lại (Mundus, LeonKennedy, ShaoKahn,
+// AlbertWesker) là những cái tên thuần ASCII duy nhất trong lô.
+func TokenizeRole(role string) string {
+	return sanitize(strings.TrimSpace(role))
+}

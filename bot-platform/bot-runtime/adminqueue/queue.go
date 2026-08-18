@@ -1506,8 +1506,9 @@ var ErrQueueSaturated = errors.New("admin bridge saturated; request not enqueued
 // MaxPendingRequests là trần số lệnh chưa có biên nhận được phép nằm trong
 // bot_ops.tsv.
 //
-// Vì sao phải có trần: script bot_operations.lua rút tối đa nMaxPerPoll=8 lệnh
-// mỗi nPollSeconds=3, nhưng MỖI lần poll nó gọi KLib.LoadTabFile đọc lại TOÀN BỘ
+// Vì sao phải có trần: script bot_operations.lua rút tối đa nMaxPerPoll lệnh
+// mỗi nPollSeconds=3 (72 lệnh / 3 giây kể từ đợt 2 ngày 18/08/2026; trước đó là
+// 48, 32, rồi 8), nhưng MỖI lần poll nó gọi KLib.LoadTabFile đọc lại TOÀN BỘ
 // tệp, và chi phí đó nhân với 9 tiến trình GameServer. Đo 13/08/2026: hàng đợi
 // phình tới 1.798 dòng / 234 KB trong khi chỉ 301 lệnh hoàn tất — mỗi GS phân
 // tích lại ~19.778 ô chuỗi Lua mỗi 3 giây, ngay bên trong ngân sách 55,6 ms của
@@ -1516,7 +1517,13 @@ var ErrQueueSaturated = errors.New("admin bridge saturated; request not enqueued
 //
 // Chặn ở đầu nạp là chỗ rẻ nhất để cắt vòng đó. Trần này giữ tệp ở mức vài chục
 // KB, tức là hàng đợi vẫn sâu hơn nhiều lần thông lượng một phút của cầu nối.
-const MaxPendingRequests = 400
+//
+// 18/08/2026: nâng 400 -> 600 CÙNG với nMaxPerPoll 48 -> 72. Trần và sức rút
+// phải đi cùng tỉ lệ: giữ 400 trong khi phía bot đặt lệnh nhanh hơn 1,5 lần chỉ
+// đổi "hàng đợi dài" thành "bot bị từ chối", còn nâng trần mà không rút nhanh
+// hơn thì đúng là cái vòng phản hồi dương ở trên. Ở 72 lệnh/3 giây, 600 dòng là
+// khoảng 25 giây tồn đọng — vẫn nằm gọn trong hạn 300 giây của nMaxAgeSeconds.
+const MaxPendingRequests = 600
 
 // saturatedRecountInterval giãn cách hai lần đếm lại khi hàng đợi đã đầy.
 //
