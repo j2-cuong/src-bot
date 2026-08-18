@@ -435,90 +435,60 @@ const (
 	credentialStartAlreadyActive
 )
 
-// batchSizes là các mốc số lượng cố định được phép cho StartBatch, khớp
-// danh sách trắng ở controlqueue.ParseLine. Danh sách trắng thay vì một
-// khoảng số: Thẻ Admin không nên gọi lên một số bot tuỳ ý ngoài dự kiến.
-var batchSizes = map[int]struct{}{
-	10: {}, 20: {}, 60: {}, 100: {}, 120: {}, 200: {}, 240: {}, 300: {}, 480: {}, 960: {},
-}
-
+// StartBatch gọi lên count bot, LÀM TRÒN LÊN tới bội của một PT.
+//
+// Số lượng do admin điền tay, không còn danh sách trắng: yêu cầu vận hành
+// 19/08/2026 là "gọi theo PT và số lượng (dạng điền số)". Khoảng đóng
+// 1..maxConfiguredBots an toàn ngang danh sách trắng cũ vì trần giấy phép vẫn
+// chặn lần nữa trong startSelection; ở đây chỉ cần chặn số rác.
+//
+// Không bao giờ cắt giữa một PT: bốn con lẻ của PT cuối không ghép thành đội
+// được, và mọi thứ đang test — lập tộc, lập bang, bám đội trưởng — đều chạy
+// theo tổ đội.
 func (controller *botController) StartBatch(ctx context.Context, count int) (batchStartResult, error) {
 	if err := ctx.Err(); err != nil {
 		return batchStartResult{}, err
 	}
-	if _, ok := batchSizes[count]; !ok {
-		return batchStartResult{}, adminapi.ErrConflict
+	teams, err := teamsForBotCount(count)
+	if err != nil {
+		return batchStartResult{}, err
 	}
-	return controller.startSelection(ctx, count, fmt.Sprintf("batch_%d", count), true, true)
+	return controller.startBalancedTeams(ctx, teams, fmt.Sprintf("batch_%d", count), count)
 }
 
-// teamCounts là các mốc số PT được phép, khớp danh sách trắng của Thẻ Admin.
-var teamCounts = map[int]struct{}{
-	10: {}, 20: {}, 30: {}, 50: {}, 60: {}, 70: {}, 80: {},
-	90: {}, 100: {}, 110: {}, 120: {}, 130: {}, 140: {}, 150: {}, 160: {},
-}
-
-// StartTeams gọi lên trọn vẹn N PT đầu tiên theo số PT.
+// StartTeams gọi lên trọn vẹn N PT, chia đều giữa các bang đối địch.
 //
-// Chọn theo TeamNumber chứ không cắt N*6 phần tử đầu của catalog: thứ tự
-// catalog do vault quyết định và không có gì bảo đảm nó gom đủ từng PT. Cắt
-// theo số lượng có thể lấy 5/6 người của một PT, và PT thiếu người thì hỏng
-// đúng những thứ đang cần test — lập tộc, bám đội trưởng, đánh nhau theo đội.
+// Chọn theo ĐƠN VỊ PT chứ không cắt N*6 phần tử đầu của catalog: thứ tự catalog
+// do vault quyết định và không có gì bảo đảm nó gom đủ từng PT. Cắt theo số
+// lượng có thể lấy 5/6 người của một PT, và PT thiếu người thì hỏng đúng những
+// thứ đang cần test — lập tộc, bám đội trưởng, đánh nhau theo đội.
+//
+// Phần chia bang và thứ tự ưu tiên tộc trưởng nằm ở selectBalancedTeams.
 func (controller *botController) StartTeams(ctx context.Context, teams int) (batchStartResult, error) {
 	if err := ctx.Err(); err != nil {
 		return batchStartResult{}, err
 	}
-	if _, ok := teamCounts[teams]; !ok {
-		return batchStartResult{}, adminapi.ErrConflict
-	}
+	return controller.startBalancedTeams(ctx, teams,
+		fmt.Sprintf("teams_%d", teams), teams*configuredTeamSize)
+}
 
-	metadata := controller.vault.List()
-	byTeam := make(map[uint16][]accountvault.Account, len(metadata))
-	for _, account := range metadata {
-		if account.TeamNumber == 0 {
-			continue
-		}
-		byTeam[account.TeamNumber] = append(byTeam[account.TeamNumber], account)
-	}
-	numbers := make([]uint16, 0, len(byTeam))
-	for number := range byTeam {
-		numbers = append(numbers, number)
-	}
-	sort.Slice(numbers, func(left, right int) bool { return numbers[left] < numbers[right] })
+// startBalancedTeams là đường chung của StartBatch và StartTeams.
+func (controller *botController) startBalancedTeams(ctx context.Context, teams int,
+	mode string, requested int) (batchStartResult, error) {
 
-	selected := make([]accountvault.Account, 0, teams*configuredTeamSize)
-	taken := 0
-	skippedPartial := 0
-	for _, number := range numbers {
-		if taken >= teams {
-			break
-		}
-		members := byTeam[number]
-		if len(members) != configuredTeamSize {
-			// PT thiếu người trong catalog là lỗi cấu hình, không phải thứ để
-			// lặng lẽ bù bằng PT khác — nhưng cũng không nên chặn cả lệnh gọi.
-			skippedPartial++
-			continue
-		}
-		sort.Slice(members, func(left, right int) bool {
-			return members[left].TeamPosition < members[right].TeamPosition
-		})
-		selected = append(selected, members...)
-		taken++
+	selection, err := selectBalancedTeams(controller.vault.List(), teams)
+	if err != nil {
+		return batchStartResult{}, err
 	}
-	if taken < teams {
-		return batchStartResult{}, fmt.Errorf("%w: catalog chỉ có %d PT đủ %d người, cần %d",
-			adminapi.ErrConflict, taken, configuredTeamSize, teams)
-	}
-	if skippedPartial > 0 {
+	if selection.skippedPartial > 0 {
 		fmt.Fprintf(stderrTarget, "BOT_TEAM_SELECT_WARN skipped_partial_teams=%d selected_teams=%d\n",
-			skippedPartial, taken)
+			selection.skippedPartial, selection.teamCount())
 	}
-	fmt.Printf("BOT_TEAM_SELECT_OK teams=%d bots=%d first_team=%d last_team=%d\n",
-		taken, len(selected), selected[0].TeamNumber, selected[len(selected)-1].TeamNumber)
+	fmt.Printf("BOT_TEAM_SELECT_OK requested=%d teams=%d bots=%d tongs=%d leader_teams=%d split=%s\n",
+		requested, selection.teamCount(), len(selection.accounts),
+		len(selection.tongOrder), selection.leaderTeams, selection.summary())
 
-	return controller.startSelection(ctx, len(selected),
-		fmt.Sprintf("teams_%d", teams), true, false, selected...)
+	return controller.startSelection(ctx, len(selection.accounts), mode, true, false, selection.accounts...)
 }
 
 // isBotKinOrTongLeader cho biết một tài khoản có phải Tộc trưởng (hoặc Bang
@@ -645,14 +615,17 @@ func (controller *botController) StartLeaderTeam(ctx context.Context, role strin
 
 // StartMore gọi THÊM count bot, chỉ chọn trong số đang OFFLINE.
 //
-// Khác StartBatch ở đúng một điểm quan trọng: StartBatch luôn lấy count phần tử
-// ĐẦU của catalog, nên gọi "thêm 50" khi đã có 200 con online chỉ trả về 50 con
-// đã online sẵn và không thêm được ai. Ở đây loại trước những vai đang có phiên
-// sống rồi mới cắt, nên count là số bot THẬT SỰ được gọi thêm.
+// Khác StartBatch ở đúng một điểm quan trọng: StartBatch chia lại từ đầu toàn
+// bộ catalog, nên gọi "thêm 50" khi đã có 200 con online chỉ trả về những con
+// đã online sẵn và không thêm được ai. Ở đây loại trước những PT đã online đủ
+// người rồi mới chia, nên count là số bot THẬT SỰ được gọi thêm.
 //
-// Chọn theo ĐƠN VỊ PT chứ không cắt lẻ, cùng lý do với StartTeams: một PT thiếu
-// người thì hỏng cả phần lập tộc lẫn phần đánh theo đội. Số bot thực tế vì thế
-// được làm tròn LÊN tới bội của sáu gần nhất.
+// Phép chia bang và thứ tự ưu tiên tộc trưởng dùng chung selectBalancedTeams,
+// nên đợt gọi thêm rơi vào đúng những bang mà đợt trước đã dựng — không sinh ra
+// một bang thứ bảy chỉ có vài PT lẻ.
+//
+// Số bot thực tế được làm tròn LÊN tới bội của sáu gần nhất: một PT thiếu người
+// thì hỏng cả phần lập tộc lẫn phần đánh theo đội.
 func (controller *botController) StartMore(ctx context.Context, count int) (batchStartResult, error) {
 	if err := ctx.Err(); err != nil {
 		return batchStartResult{}, err
@@ -660,57 +633,27 @@ func (controller *botController) StartMore(ctx context.Context, count int) (batc
 	if count < 1 || count > controlqueue.MaxLoginMore {
 		return batchStartResult{}, adminapi.ErrConflict
 	}
-
-	metadata := controller.vault.List()
-	byTeam := make(map[uint16][]accountvault.Account, len(metadata))
-	for _, account := range metadata {
-		if account.TeamNumber == 0 {
-			continue
-		}
-		byTeam[account.TeamNumber] = append(byTeam[account.TeamNumber], account)
+	teams, err := teamsForBotCount(count)
+	if err != nil {
+		return batchStartResult{}, err
 	}
-	numbers := make([]uint16, 0, len(byTeam))
-	for number := range byTeam {
-		numbers = append(numbers, number)
-	}
-	sort.Slice(numbers, func(left, right int) bool { return numbers[left] < numbers[right] })
-
-	selected := make([]accountvault.Account, 0, count+configuredTeamSize)
-	skippedOnline := 0
-	skippedPartial := 0
-	for _, number := range numbers {
-		if len(selected) >= count {
-			break
-		}
-		members := byTeam[number]
-		if len(members) != configuredTeamSize {
-			skippedPartial++
-			continue
-		}
-		// Cả PT đã online thì bỏ qua: gọi lại không thêm được ai.
-		online := 0
-		for _, member := range members {
-			if controller.roleActive(member) {
-				online++
+	offlineTeam := func(bucket teamBucket) bool {
+		for _, member := range bucket.members {
+			if !controller.roleActive(member) {
+				return true
 			}
 		}
-		if online == len(members) {
-			skippedOnline++
-			continue
-		}
-		sort.Slice(members, func(left, right int) bool {
-			return members[left].TeamPosition < members[right].TeamPosition
-		})
-		selected = append(selected, members...)
+		return false
 	}
-	if len(selected) == 0 {
-		return batchStartResult{}, fmt.Errorf("%w: khong con PT nao dang offline de goi them",
-			adminapi.ErrConflict)
+	selection, err := selectBalancedTeamsWhere(controller.vault.List(), teams, offlineTeam)
+	if err != nil {
+		return batchStartResult{}, err
 	}
-	fmt.Printf("BOT_LOGIN_MORE_SELECT_OK requested=%d selected=%d teams=%d skipped_online_teams=%d skipped_partial_teams=%d\n",
-		count, len(selected), len(selected)/configuredTeamSize, skippedOnline, skippedPartial)
-	return controller.startSelection(ctx, len(selected),
-		fmt.Sprintf("login_more_%d", count), false, false, selected...)
+	fmt.Printf("BOT_LOGIN_MORE_SELECT_OK requested=%d selected=%d teams=%d tongs=%d leader_teams=%d split=%s skipped_partial_teams=%d\n",
+		count, len(selection.accounts), selection.teamCount(), len(selection.tongOrder),
+		selection.leaderTeams, selection.summary(), selection.skippedPartial)
+	return controller.startSelection(ctx, len(selection.accounts),
+		fmt.Sprintf("login_more_%d", count), false, false, selection.accounts...)
 }
 
 // roleActive cho biết một vai đang có phiên sống trong tiến trình này.

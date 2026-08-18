@@ -126,12 +126,12 @@ type Config struct {
 	// người mà không cần roster. Xem stepKinPostCreate.
 	RosterStallTimeout time.Duration
 	SyncTimeout        time.Duration
-	InviteInterval      time.Duration
-	InviteTTL           time.Duration
-	PromoteInterval     time.Duration
-	AssistantCooldown   time.Duration
-	RefreshInterval     time.Duration
-	ActionInterval      time.Duration
+	InviteInterval     time.Duration
+	InviteTTL          time.Duration
+	PromoteInterval    time.Duration
+	AssistantCooldown  time.Duration
+	RefreshInterval    time.Duration
+	ActionInterval     time.Duration
 	// FriendshipInterval là giãn cách tối thiểu giữa hai lần MỘT nhân vật gửi
 	// AddRelation_C2S, để một tộc đông người không dồn cả loạt lệnh vào một nhịp.
 	FriendshipInterval time.Duration
@@ -157,11 +157,15 @@ func DefaultConfig() Config {
 		CashCreateKin:  500000,
 		CashCreateTong: 3000000,
 
-		YangzhouMapID:           26,
-		EnvoyTemplateID:         2606,
-		EnvoyX:                  50368,
-		EnvoyY:                  107968,
-		EnvoyRadius:             600,
+		YangzhouMapID:   26,
+		EnvoyTemplateID: 2606,
+		EnvoyX:          50368,
+		EnvoyY:          107968,
+		// 600 -> 800: vành đứng quanh NPC Đặc sứ được nới ra để tộc trưởng không
+		// chồng hình lên nhau (traveler.envoySlot rải lục giác 120 MPS, rộng nhất
+		// 480 MPS). Bán kính này chỉ là chốt "đã tập kết" của FSM; server KHÔNG
+		// kiểm khoảng cách khi lập tộc/lập bang, nên nới nó không đổi kết quả gói.
+		EnvoyRadius:             800,
 		EnvoyHoldRadius:         1800,
 		DriverTemplateID:        2597,
 		RequireYangzhou:         true,

@@ -83,28 +83,21 @@ const (
 	// mà data đang có, nên nó không cắt một yêu cầu hợp lệ, chỉ chặn số rác.
 	MaxLoginMore = 960
 
+	// MaxLoginBatch và MaxLoginTeams là trần của hai lệnh gọi theo SỐ ĐIỀN.
+	//
+	// Cùng lý do với MaxLoginMore: chốt ở đây chỉ chặn số rác, còn trần thật là
+	// giấy phép. 960 vai = 160 PT x 6 người, đúng hình dạng catalog hiện tại.
+	MaxLoginBatch = 960
+	MaxLoginTeams = 160
+
 	// MaxInviteTargetBytes là trần riêng của KIN_INVITE_ROLE, nơi target gói cả
 	// PlayerID lẫn tên tộc.
 	MaxInviteTargetBytes = 96
 )
 
-// loginTeamCounts là các mốc số PT được phép, ngoài LoginBatchAll.
-var loginTeamCounts = map[string]struct{}{
-	"10": {}, "20": {}, "30": {}, "50": {}, "60": {}, "70": {}, "80": {},
-	"90": {}, "100": {}, "110": {}, "120": {}, "130": {}, "140": {}, "150": {}, "160": {},
-}
-
 // rallyTargets là các chiến trường PK hợp lệ.
 var rallyTargets = map[string]struct{}{
 	RallyTargetHanThuy: {},
-}
-
-// loginBatchSizes là các mốc số lượng cố định được phép cho LOGIN_BATCH,
-// ngoài LoginBatchAll. Danh sách trắng thay vì một khoảng số: một giá trị tuỳ
-// ý từ Thẻ Admin không nên gọi lên một số bot bất kỳ ngoài dự kiến.
-var loginBatchSizes = map[string]struct{}{
-	"10": {}, "20": {}, "60": {}, "100": {}, "120": {}, "200": {},
-	"240": {}, "300": {}, "480": {}, "960": {},
 }
 
 var (
@@ -164,12 +157,26 @@ func ParseLine(line string) (Command, error) {
 			return Command{}, err
 		}
 	case ActionLoginBatch:
-		if _, ok := loginBatchSizes[fields[3]]; !ok && fields[3] != LoginBatchAll {
-			return Command{}, fmt.Errorf("batch target must be 10, 20, 60, 100, 120, 200, 240, 300, 480, 960, or %s", LoginBatchAll)
+		// Số lượng do admin gõ tay kể từ 19/08/2026, không còn danh sách trắng.
+		//
+		// Yêu cầu vận hành là "gọi theo PT và số lượng (dạng điền số)". Khoảng
+		// đóng 1..MaxLoginBatch an toàn ngang danh sách trắng cũ: phía Go làm
+		// tròn LÊN tới bội của sáu rồi vẫn phải qua trần bot của giấy phép, còn
+		// chốt ở đây chỉ để một dòng TSV hỏng không gọi lên vài nghìn phiên.
+		if fields[3] != LoginBatchAll {
+			count, err := strconv.Atoi(fields[3])
+			if err != nil || count < 1 || count > MaxLoginBatch {
+				return Command{}, fmt.Errorf("batch target must be 1..%d or %s",
+					MaxLoginBatch, LoginBatchAll)
+			}
 		}
 	case ActionLoginTeams:
-		if _, ok := loginTeamCounts[fields[3]]; !ok && fields[3] != LoginBatchAll {
-			return Command{}, fmt.Errorf("team target must be 10, 20, 30, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, or %s", LoginBatchAll)
+		if fields[3] != LoginBatchAll {
+			teams, err := strconv.Atoi(fields[3])
+			if err != nil || teams < 1 || teams > MaxLoginTeams {
+				return Command{}, fmt.Errorf("team target must be 1..%d or %s",
+					MaxLoginTeams, LoginBatchAll)
+			}
 		}
 	case ActionLoginLeaderTeams:
 		if fields[3] != LoginBatchAll {

@@ -101,7 +101,10 @@ func (b *Bot) personalProgressionSettled(snapshot ServerSnapshot) (bool, string)
 		!snapshot.Inventory.Meta.Known {
 		return false, "profile_snapshot_pending"
 	}
-	for _, gap := range b.loginStateGaps(snapshot) {
+	// Chỉ những khoảng cách THẬT SỰ chặn mới giữ nhân vật ở chế độ đi lang thang.
+	// Đích cường hoá +12 là mục tiêu chạy nền của ENHANCE_EQUIPMENT; nó không
+	// được quyền giữ cả hạm đội đi vòng vòng giữa các tiệm cho tới hết phiên.
+	for _, gap := range blockingLoginStateGaps(b.loginStateGaps(snapshot)) {
 		switch gap.task {
 		case TaskIDClanCreate, TaskIDClanJoinCreateTeam,
 			TaskIDGuildCreate, TaskIDGuildJoinCreateTeam:

@@ -299,6 +299,32 @@ func NewForgeController(config ForgeControllerConfig, log *botlog.Logger, send S
 	}
 }
 
+// HoldingStation cho biết nhân vật ĐANG ĐỨNG ở quầy Dã Luyện đã đặt chỗ và vẫn
+// còn việc cường hoá ở đó.
+//
+// Dùng để chặn chuỗi chế đồ kéo nhân vật đi khỏi quầy giữa chừng. Đây là van
+// MỘT CHIỀU và có đáy: nó chỉ đúng khi đã đặt được chỗ thật, còn WorkPending tự
+// hết hiệu lực theo forgeEnhancementStationHold (6 phút) nếu suốt quãng đó
+// không nhích được bước nào.
+//
+// Vì sao cần: chế đồ và cường hoá đứng ở HAI NPC khác nhau, và
+// TaskPriorityCraftCurrentEquipment (960) cao hơn TaskPriorityEnhanceEquipment
+// (920). Khi chuỗi chế đồ còn việc, nó giành lại làn vật phẩm ngay sau mỗi nhịp
+// nghỉ 2 giây của cường hoá rồi kéo nhân vật sang quầy chế đồ, và cường hoá lại
+// kéo về. Đo trên phase14: 754 lần FORGE_STATION_READY nhưng chỉ 608 lần
+// FORGE_ENHANCE_START — 0,81 món mỗi lượt tới quầy, nhiều nhân vật tới quầy 5-9
+// lần mà chỉ đập được 1-4 món. Đây đúng là hiện tượng người vận hành mô tả:
+// "cường hoá 1 món xong vẫn chạy đi chạy lại để cường hoá tiếp".
+func (c *ForgeController) HoldingStation(now time.Time) bool {
+	if c == nil || !c.stationHasReservation || !c.stationReady {
+		return false
+	}
+	if c.world == nil || c.stationMapID != c.world.MapTemplateID() {
+		return false
+	}
+	return c.WorkPending(now)
+}
+
 // Active reports whether the controller owns an item workflow.
 func (c *ForgeController) Active() bool {
 	if c == nil {

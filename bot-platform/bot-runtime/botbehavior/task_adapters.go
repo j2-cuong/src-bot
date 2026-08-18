@@ -236,6 +236,25 @@ func (b *Bot) recoverTask(id TaskID, context TaskRecoveryContext) TaskRecoveryRe
 		// a controller-local timeout. Reconnect adds load without improving their
 		// authoritative postcondition.
 		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "retry_business_workflow_locally"}
+	case TaskIDEquipNewEquipment, TaskIDTransferEnhancement, TaskIDAutoAcceptNormalTeam:
+		// Ba tác vụ này đứng im vì ĐANG CHỜ NGƯỜI KHÁC nhả làn vật phẩm hoặc chờ
+		// một lời mời PT, không phải vì phiên hỏng. Dựng lại phiên không rút ngắn
+		// được cái chờ đó, mà mỗi lần dựng lại là một lượt đăng nhập nữa đổ vào
+		// đúng cái bão đang đo được.
+		//
+		// Đo trên phase14: 100 lần BOT_SESSION_RECOVERY_TAKEN thì 78 là
+		// task_watchdog:EQUIP_NEW_EQUIPMENT, 11 là AUTO_ACCEPT_NORMAL_TEAM và 3
+		// là TRANSFER_ENHANCEMENT — 92%. Cũng trên log đó, EQUIP_NEW_EQUIPMENT
+		// nằm PARKED item_workflow_owned_by:CRAFT_CURRENT_LEVEL_EQUIPMENT 23.624
+		// lần, tức nó chờ đúng thứ nó phải chờ. Trên 282 nhân vật, số phiên là
+		// 431 — phần chênh gần như trọn vẹn do chốt này sinh ra.
+		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "retry_shared_lane_wait_locally"}
+	case TaskIDClanInviteMembers, TaskIDClanAppointOfficers, TaskIDClanFriendship,
+		TaskIDGuildAppointOfficers:
+		// Bốn tác vụ hậu kỳ tổ chức là trạng thái QUAN SÁT mở: chúng chờ đồng đội
+		// đăng nhập hoặc chờ một gói roster. Dựng lại phiên xoá luôn tiến độ nghi
+		// thức đang giữ mà không làm ai online sớm hơn một nhịp.
+		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "retry_organization_observation_locally"}
 	}
 	b.requestSessionRecovery(id, context)
 	return TaskRecoveryResult{Action: TaskRecoveryReconnect, Detail: "authoritative_session_rebuild"}
@@ -761,6 +780,20 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 	case TaskIDUseQianKunTalisman:
 		if b.follower == nil {
 			return taskParked("follower_controller_unavailable")
+		}
+		// Cổng hồ sơ phải nằm ở CẢ hai bên, không chỉ ở bước chạy.
+		//
+		// Bản trước chỉ kiểm ở stepTask: Reconcile trả READY vì
+		// shouldPrefetchTalisman đúng, rồi stepTask trả ngay NOT_APPLICABLE với
+		// profile_not_ready. Nhịp sau shouldPrefetchTalisman vẫn đúng, nên hai
+		// trạng thái đó quay vòng ở đúng tần số của bộ lập lịch.
+		//
+		// Đo trên phase14 (bots.log, một lát 57 MB): 16.012 lần
+		// NOT_APPLICABLE->READY teleport_prefetch_due và 16.282 lần
+		// READY->NOT_APPLICABLE profile_not_ready — tổng 32.898 dòng, nhiều hơn
+		// MỌI tác vụ khác cộng lại và gấp năm lần toàn bộ nhóm CLAN_*/GUILD_*.
+		if reason := requiredCombatProfileBlockReason(b, context.Now); reason != "" {
+			return taskNotApplicable("profile_not_ready:" + reason)
 		}
 		if b.training != nil && b.training.BlocksLeaderTeleport() {
 			b.follower.cancelTeleport(context.Now, "training_route_blocks_leader_teleport")
@@ -2008,6 +2041,14 @@ func (b *Bot) requiredMissingRecipe(snapshot ServerSnapshot) (uint16, bool) {
 func (b *Bot) reconcileCurrentEquipmentCraft(snapshot ServerSnapshot, context TaskContext) TaskEvaluation {
 	if b.crafter == nil {
 		return taskParked("craft_controller_unavailable")
+	}
+	// Đang đứng ở quầy Dã Luyện và còn món để đập thì KHÔNG được kéo đi chế đồ.
+	//
+	// Chỉ chặn khi chuỗi chế đồ CHƯA bắt đầu (crafter chưa Busy): một lượt chế đồ
+	// đang bay dở mà bị đỗ ở đây thì biên nhận của nó không còn ai nhận, và đó là
+	// lỗi nặng hơn hẳn thứ van này định sửa. Xem ForgeController.HoldingStation.
+	if !b.crafter.Busy() && b.forge != nil && b.forge.HoldingStation(context.Now) {
+		return taskParked("forge_station_held:enhancement_in_progress")
 	}
 	if b.crafter.Busy() {
 		owner := b.crafter.taskOwner()

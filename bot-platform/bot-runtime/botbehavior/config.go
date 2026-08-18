@@ -607,11 +607,12 @@ func baseConfig() Config {
 		// Làn gói vật phẩm phải rộng ra cùng tỉ lệ với ItemActionsPerSecond, nếu
 		// không thì thao tác được cấp phép rồi lại nằm chờ ở governor.
 		// 18/08/2026 (đợt 3): 60 -> 90, giữ đúng tỉ lệ với 150 -> 225.
-		ItemBudgetPerSecond:        90,
-		SnapshotBudgetPerSecond:    24,
-		GovernorBurst:              6,
-		PacketsPerSecond:           600,
-		PacketBurst:                48,
+		// 19/08/2026: 90 -> 60 cùng đợt hạ 1,5 lần; xem ItemActionsPerSecond.
+		ItemBudgetPerSecond:     60,
+		SnapshotBudgetPerSecond: 24,
+		GovernorBurst:           6,
+		PacketsPerSecond:        600,
+		PacketBurst:             48,
 
 		TeamReplyDelayMin: 500 * time.Millisecond,
 		TeamReplyDelayMax: 2 * time.Second,
@@ -709,12 +710,23 @@ func baseConfig() Config {
 		//
 		// Đây là mốc để ĐO GIỚI HẠN. Nếu LostFps ở mức nền vượt quá 8-10 một cách
 		// đều đặn (không phải cụm khởi động) thì hạ đúng bốn con số này về đợt 2.
-		ItemActionsPerSecond:     225,
-		ItemActionBurst:          225,
-		CraftCount:               1,
-		ShellCraftCount:          1,
-		ItemWorkflowInterval:     3 * time.Hour,
-		LoginSnapshotSettle:      0,
+		//
+		// 19/08/2026: ĐÃ HẠ về đợt 2 theo yêu cầu vận hành — "giảm luồng nhân vật
+		// cường hoá cùng lúc xuống 1,5 lần để an toàn ở mức ~300 bot". Bốn con số
+		// đi cùng nhau: ItemActionsPerSecond/Burst 225 -> 150,
+		// ItemBudgetPerSecond 90 -> 60, forgeEnhancementSliceLimit 81 -> 54 và
+		// bot_operations.lua nMaxPerPoll 108 -> 72, nMaxWorkPerPoll 324 -> 216.
+		//
+		// Số đo phase14 (282 nhân vật, 32 phút): 1.138 mẫu LostFps, mức nền 3-6,
+		// 544 mẫu bằng 0, 23 mẫu vượt 10 và ba mẫu lớn nhất (130/100/87) đều nằm
+		// trong cụm khởi động GS lúc 21:59. Ngưỡng "8-10 đều đặn" ở trên KHÔNG bị
+		// chạm; đây là biên an toàn có chủ ý, không phải bắt buộc theo số đo.
+		ItemActionsPerSecond: 150,
+		ItemActionBurst:      150,
+		CraftCount:           1,
+		ShellCraftCount:      1,
+		ItemWorkflowInterval: 3 * time.Hour,
+		LoginSnapshotSettle:  0,
 
 		OrganizationCashInterval:      30 * time.Second,
 		OrganizationMapID:             26,

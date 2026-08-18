@@ -557,7 +557,7 @@ func personalItemWorkGap(b *Bot, snapshot ServerSnapshot) (TaskID, string, bool)
 	if b == nil {
 		return TaskIDCraftCurrentEquipment, "bot_unavailable", true
 	}
-	for _, gap := range b.loginStateGaps(snapshot) {
+	for _, gap := range blockingLoginStateGaps(b.loginStateGaps(snapshot)) {
 		switch gap.task {
 		case TaskIDClanCreate, TaskIDClanJoinCreateTeam,
 			TaskIDGuildCreate, TaskIDGuildJoinCreateTeam:

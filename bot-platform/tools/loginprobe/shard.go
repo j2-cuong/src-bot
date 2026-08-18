@@ -404,7 +404,7 @@ func configureShardDiagnosticEnvironment() error {
 	}
 	limits := []diagnosticLimit{
 		{name: "BOT_LOG_MAX_FILE_MB", fallback: 64, minimum: 1, maximum: 128, logBudget: true},
-		{name: "BOT_LOG_MAX_TOTAL_MB", fallback: 1024, minimum: 1, maximum: 1024, logBudget: true},
+		{name: "BOT_LOG_MAX_TOTAL_MB", fallback: 0, minimum: 0, maximum: 1024, allowZeroOut: true, logBudget: true},
 		{name: "BOT_LOG_SAMPLE_SIZE", fallback: 2, minimum: 0, maximum: 32, allowZeroOut: true},
 		{name: "BOT_CAPTURE_SLOTS", fallback: 1, minimum: 0, maximum: 8, allowZeroOut: true},
 		{name: "BOT_CAPTURE_MAX_MB", fallback: 1, minimum: 1, maximum: 4},

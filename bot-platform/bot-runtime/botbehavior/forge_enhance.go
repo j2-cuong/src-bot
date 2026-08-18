@@ -45,7 +45,20 @@ const (
 	// ItemActionsPerSecond 150 → 225 và nMaxPerPoll 72 → 108. Log phase12
 	// (15:45–16:04) cho 350 mẫu LostFps với 161 mẫu bằng 0 và toàn bộ phần đuôi
 	// nặng nằm trong 25 giây đầu; từ 15:45:30 trở đi cao nhất là 8.
-	forgeEnhancementSliceLimit = 81
+	//
+	// 19/08/2026: HẠ 81 → 54, đúng 1,5 lần, theo yêu cầu vận hành "giảm luồng
+	// nhân vật cường hoá cùng lúc xuống 1,5 lần để an toàn ở mức ~300 bot". Đây
+	// là bước lùi trọn vẹn về đợt 2 và phải đi cùng ba con số còn lại:
+	// ItemActionsPerSecond 225 → 150, ItemBudgetPerSecond 90 → 60 và
+	// bot_operations.lua nMaxPerPoll 108 → 72 / nMaxWorkPerPoll 324 → 216. Hạ lẻ
+	// một con số chỉ dời nút thắt sang chỗ khác chứ không giảm tải.
+	//
+	// Số đo của phase14 (18/08/2026 21:58–22:30, 282 nhân vật): 1.138 mẫu
+	// LostFps, 544 mẫu bằng 0, mức nền 3–6, và chỉ 23 mẫu vượt 10 — ba mẫu lớn
+	// nhất (130, 100, 87) đều thuộc cụm khởi động GS lúc 21:59. Tức mức đợt 3
+	// CHƯA chạm ngưỡng "8–10 đều đặn" ghi ở ItemActionsPerSecond; lần hạ này là
+	// biên an toàn cho quy mô 300 bot chứ không phải bắt buộc theo số đo.
+	forgeEnhancementSliceLimit = 54
 	// forgeEnhancementStationHold là đáy thời gian cho việc GIỮ quầy Dã Luyện khi
 	// vẫn còn kế hoạch cường hoá. Mốc được làm mới sau mỗi bước thành công, nên
 	// một nhân vật còn huyền tinh và còn món để đập sẽ ở lại quầy làm cho xong.

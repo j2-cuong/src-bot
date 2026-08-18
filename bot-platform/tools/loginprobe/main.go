@@ -484,6 +484,11 @@ func runGameServerTarget(record accounts.Account, roleName string, target gameSe
 		return nil, "", false, err
 	}
 	defer gsConn.Close()
+	// Ghi socket vào sổ phiên sống để lúc tắt fleet còn rút có nhịp được. Xem
+	// session_drain.go: đóng cùng lúc vài trăm socket là một đợt gói dồn ngay
+	// trong một khung hình của GameServer.
+	releaseLiveSession := runtimeLiveSessions.add(gsConn)
+	defer releaseLiveSession()
 
 	if err := sendLicensedSecurityFrame(gsSecure, buildLogicLogin(target.GUID, gameVersion), licenseCheck); err != nil {
 		return nil, connectedHost, false, &gameServerStageError{

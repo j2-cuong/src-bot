@@ -302,7 +302,27 @@ type TongKinSnapshot struct {
 }
 
 type TongSnapshot struct {
-	Meta       SnapshotMeta
+	// Meta trả lời đúng MỘT câu: "đã biết nhân vật này thuộc bang nào chưa".
+	// Nguồn của nó là KINSTATE, gói mà server tự đẩy sau mỗi lần đổi tư cách,
+	// nên nó KHÔNG được phụ thuộc vào một gói phải tự đi xin.
+	//
+	// Vì sao đây là chốt sống còn: SnapshotOrganization.Known gộp Meta của Team,
+	// Kin và Tong, mà MỌI tác vụ CLAN_*/GUILD_* đều đòi SnapshotOrganization.
+	// Nếu Meta ở đây đòi có TONG BASEINFO thì sinh ra một vòng chờ kín — gói
+	// BASEINFO chỉ được gửi bởi stepTong, stepTong chỉ chạy khi tác vụ GUILD_*
+	// được xếp, mà tác vụ đó lại đang chờ chính Meta này.
+	//
+	// Đo trên phase14 (18/08/2026 22:11): 5 bang được lập, và đúng 5 bang chủ đó
+	// treo ở "snapshot_unknown:ORGANIZATION" tới hết phiên — 0 lời mời tộc, tộc
+	// của chính họ tuyển được 0-1 người (org_kins.tsv: Roster=0/1,
+	// OnlineMissing=23-29), và cả 5 nằm lại Dương Châu. Tộc ViêmLong là đối
+	// chứng: nó KHÔNG lập được bang nên không dính vòng chờ, và tuyển đủ 30
+	// người.
+	Meta SnapshotMeta
+	// BaseMeta là "đã có BASEINFO của bang chưa" (tên bang, tộc chủ). Chỉ những
+	// bước cần chi tiết bang mới được nhìn vào nó.
+	BaseMeta SnapshotMeta
+	// RosterMeta là "đã có danh sách tộc trong bang chưa" (ALL_KIN_INFO).
 	RosterMeta SnapshotMeta
 
 	HasTong bool
@@ -404,6 +424,7 @@ type organizationStaticCacheKey struct {
 	stateRevision     uint64
 	kinRosterRevision uint64
 	tongBaseRevision  uint64
+	tongKinsRevision  uint64
 	active            bool
 	friendsKnown      bool
 	membershipKnown   bool
@@ -558,6 +579,9 @@ func (builder *ServerSnapshotBuilder) Capture(bot *Bot, now time.Time, generatio
 	snapshot.Organization.Tong.RosterMeta = builder.observe("organization.tong.roster",
 		snapshot.Organization.Tong.RosterMeta.Known, generation,
 		withoutTongMeta(snapshot.Organization.Tong), now)
+	snapshot.Organization.Tong.BaseMeta = builder.observe("organization.tong.base",
+		snapshot.Organization.Tong.BaseMeta.Known, generation,
+		withoutTongBaseMeta(snapshot.Organization.Tong), now)
 	snapshot.Organization.Tong.Meta = builder.observe("organization.tong",
 		snapshot.Organization.Tong.Meta.Known, generation,
 		withoutTongAllMeta(snapshot.Organization.Tong), now)
@@ -1359,6 +1383,7 @@ func organizationStaticSnapshotKey(bot *Bot) organizationStaticCacheKey {
 		stateRevision:     organizer.stateRevision,
 		kinRosterRevision: organizer.kinRosterRevision,
 		tongBaseRevision:  organizer.tongBaseRevision,
+		tongKinsRevision:  organizer.tongKinsRevision,
 		active:            organizer.Active(),
 		friendsKnown:      organizer.friendsKnown,
 		membershipKnown:   membershipKnown,
@@ -1447,7 +1472,7 @@ func buildOrganizationStaticSnapshot(bot *Bot, membershipKnown bool) Organizatio
 				})
 			}
 		}
-		snapshot.Tong.Meta.Known = membershipKnown &&
+		snapshot.Tong.BaseMeta.Known = membershipKnown &&
 			(!snapshot.Tong.HasTong || organizer.tongBase != nil)
 		snapshot.Tong.RosterMeta.Known = membershipKnown &&
 			(!snapshot.Tong.HasTong || organizer.tongKins != nil)
@@ -1477,6 +1502,7 @@ func buildOrganizationStaticSnapshot(bot *Bot, membershipKnown bool) Organizatio
 		}
 	} else {
 		snapshot.Kin.RosterMeta.Known = true
+		snapshot.Tong.BaseMeta.Known = true
 		snapshot.Tong.RosterMeta.Known = true
 	}
 	if bot.organizer == nil {
@@ -1859,7 +1885,14 @@ func withoutKinAllMeta(value KinSnapshot) KinSnapshot {
 
 func withoutTongMeta(value TongSnapshot) TongSnapshot {
 	value.Meta = SnapshotMeta{}
+	value.BaseMeta = SnapshotMeta{}
 	value.RosterMeta = SnapshotMeta{}
+	return value
+}
+
+func withoutTongBaseMeta(value TongSnapshot) TongSnapshot {
+	value.Meta = SnapshotMeta{}
+	value.BaseMeta = SnapshotMeta{}
 	return value
 }
 

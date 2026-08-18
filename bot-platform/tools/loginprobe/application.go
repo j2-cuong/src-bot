@@ -272,8 +272,9 @@ func runApplication() error {
 	fmt.Printf("BOT_SHARD_OK index=%d count=%d affinity=%s domains=%d accounts=%d distribution=%s restored=%d\n",
 		partition.config.Index, partition.config.Count, partition.config.Affinity,
 		partition.domains, partition.ownedCount, partition.distribution(), restored)
-	fmt.Printf("BOT_START_MODE mode=gm_command_only catalog=%d runtime_max_bots=%d command_max_age_seconds=%d batch_options=10,20,60,100,120,200,240,300,480,960,all\n",
-		len(vault.List()), runtimeMaxBots, commandMaxAgeSeconds)
+	fmt.Printf("BOT_START_MODE mode=gm_command_only catalog=%d runtime_max_bots=%d command_max_age_seconds=%d batch_range=1..%d team_range=1..%d batch_options=all\n",
+		len(vault.List()), runtimeMaxBots, commandMaxAgeSeconds,
+		controlqueue.MaxLoginBatch, controlqueue.MaxLoginTeams)
 	fmt.Printf("ADMIN_API_OK address=http://%s auth=db_credentials\n", adminAddress)
 	fmt.Printf("BOT_COMMAND_QUEUE_OK directory=%q checkpoint=%q\n", queueDirectory, checkpointStore.Path())
 
@@ -281,8 +282,14 @@ func runApplication() error {
 	case <-ctx.Done():
 	case runErr := <-errCh:
 		stop()
+		drainLiveSessions(context.Background())
 		return runErr
 	}
+
+	// Rút phiên TRƯỚC khi đóng admin API. Đóng vài trăm socket GS cùng một lúc
+	// là một đợt gói dồn nằm gọn trong đúng một khung hình của GameServer; xem
+	// session_drain.go để biết số đo và nhịp rút.
+	drainLiveSessions(context.Background())
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

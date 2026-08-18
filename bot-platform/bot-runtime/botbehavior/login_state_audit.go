@@ -38,6 +38,33 @@ const loginStateAuditSettle = 3 * time.Second
 type loginStateGap struct {
 	task   TaskID
 	detail string
+	// aspirational đánh dấu khoảng cách CÒN VIỆC ĐỂ LÀM nhưng KHÔNG phải điều
+	// kiện để nhân vật được coi là đủ tư cách hoạt động.
+	//
+	// Chỉ có đúng một loại như vậy: mười ô chiến đấu đã đủ +8 (mốc bắt buộc) mà
+	// món thấp nhất chưa tới đích +12. Cường hoá tiếp là việc của tác vụ bảo
+	// dưỡng ENHANCE_EQUIPMENT chạy nền, không phải cửa vào Mật Thất Du Long —
+	// server chỉ đòi cấp 50 và đứng trong khu an toàn.
+	//
+	// Vì sao phải tách: trên phase14, YOULONG_INSTANCE_SESSION đỗ 1.309 lần với
+	// block_reason="ENHANCE_EQUIPMENT:min_enhance=10" — nhiều hơn mọi lý do đỗ
+	// khác cộng lại — và 0 lượt Du Long chạy trong 24 phút. Đích +12 là mục tiêu
+	// của cả ngày; buộc nó thành điều kiện vào phòng là tự khoá hoạt động duy
+	// nhất đang bật.
+	aspirational bool
+}
+
+// blockingLoginStateGaps trả về những khoảng cách THẬT SỰ chặn: bỏ phần chỉ là
+// mục tiêu. Bước soát đăng nhập vẫn đọc danh sách đầy đủ để rearm.
+func blockingLoginStateGaps(gaps []loginStateGap) []loginStateGap {
+	blocking := make([]loginStateGap, 0, len(gaps))
+	for _, gap := range gaps {
+		if gap.aspirational {
+			continue
+		}
+		blocking = append(blocking, gap)
+	}
+	return blocking
 }
 
 func (b *Bot) auditLoginTaskState(snapshot ServerSnapshot, now time.Time) {
@@ -115,13 +142,13 @@ func (b *Bot) loginStateGaps(snapshot ServerSnapshot) []loginStateGap {
 	_, missingSlots, _, underSlots := profileSnapshotStatus(snapshot)
 	if len(missingSlots) != 0 {
 		detail := "missing_slots=" + itoa(len(missingSlots))
-		gaps = append(gaps, loginStateGap{TaskIDCraftCurrentEquipment, detail})
-		gaps = append(gaps, loginStateGap{TaskIDEquipNewEquipment, detail})
+		gaps = append(gaps, loginStateGap{TaskIDCraftCurrentEquipment, detail, false})
+		gaps = append(gaps, loginStateGap{TaskIDEquipNewEquipment, detail, false})
 	}
 	if len(underSlots) != 0 {
 		detail := "below_+8_slots=" + itoa(len(underSlots))
-		gaps = append(gaps, loginStateGap{TaskIDEnhanceEquipment, detail})
-		gaps = append(gaps, loginStateGap{TaskIDConvertCrystals, detail})
+		gaps = append(gaps, loginStateGap{TaskIDEnhanceEquipment, detail, false})
+		gaps = append(gaps, loginStateGap{TaskIDConvertCrystals, detail, false})
 	}
 	// Trên mốc +8 mà món thấp nhất chưa tới đích +12 thì vẫn còn việc cường hoá.
 	//
@@ -138,21 +165,21 @@ func (b *Bot) loginStateGaps(snapshot ServerSnapshot) []loginStateGap {
 	if snapshot.Equipment.CombatEnhanceKnown && len(missingSlots) == 0 && len(underSlots) == 0 &&
 		snapshot.Equipment.CombatMinEnhance < normalEquipmentEnhanceTarget {
 		detail := "min_enhance=" + itoa(int(snapshot.Equipment.CombatMinEnhance))
-		gaps = append(gaps, loginStateGap{TaskIDEnhanceEquipment, detail})
-		gaps = append(gaps, loginStateGap{TaskIDConvertCrystals, detail})
+		gaps = append(gaps, loginStateGap{TaskIDEnhanceEquipment, detail, true})
+		gaps = append(gaps, loginStateGap{TaskIDConvertCrystals, detail, true})
 	}
 	// Chuyển cường hoá: server đã tự xác nhận là còn chuyển được.
 	if snapshot.Equipment.CanTransferEnhance || snapshotNeedsEnhancementTransfer(snapshot) {
-		gaps = append(gaps, loginStateGap{TaskIDTransferEnhancement, "can_transfer_enhance=true"})
+		gaps = append(gaps, loginStateGap{TaskIDTransferEnhancement, "can_transfer_enhance=true", false})
 	}
 	if snapshot.Equipment.DamagedCount > 0 {
 		gaps = append(gaps, loginStateGap{TaskIDRepairEquipment,
-			"damaged_worn_items=" + itoa(snapshot.Equipment.DamagedCount)})
+			"damaged_worn_items=" + itoa(snapshot.Equipment.DamagedCount), false})
 	}
 	// Phi phong: chỉ tính khi đã BIẾT ô phi phong đang trống.
 	if b.config.allowsTask(taskCapabilityMantle) {
 		if equipped, known := b.mantleWorn(); known && !equipped {
-			gaps = append(gaps, loginStateGap{TaskIDBuyMantle, "mantle_slot_empty=true"})
+			gaps = append(gaps, loginStateGap{TaskIDBuyMantle, "mantle_slot_empty=true", false})
 		}
 	}
 	// Tộc và bang: chỉ tính khi ảnh chụp tổ chức đã có thẩm quyền, nếu không thì
@@ -160,12 +187,12 @@ func (b *Bot) loginStateGaps(snapshot ServerSnapshot) []loginStateGap {
 	// 100% dòng LOGIN_TASK_SNAPSHOT ghi kin_members=0.
 	if snapshot.Organization.Meta.Known && snapshot.Organization.Kin.Meta.Known {
 		if !snapshot.Organization.Kin.HasKin {
-			gaps = append(gaps, loginStateGap{TaskIDClanJoinCreateTeam, "kin_id=0"})
-			gaps = append(gaps, loginStateGap{TaskIDClanCreate, "kin_id=0"})
+			gaps = append(gaps, loginStateGap{TaskIDClanJoinCreateTeam, "kin_id=0", false})
+			gaps = append(gaps, loginStateGap{TaskIDClanCreate, "kin_id=0", false})
 		}
 		if snapshot.Organization.Tong.Meta.Known && !snapshot.Organization.Tong.HasTong {
-			gaps = append(gaps, loginStateGap{TaskIDGuildJoinCreateTeam, "tong_id=0"})
-			gaps = append(gaps, loginStateGap{TaskIDGuildCreate, "tong_id=0"})
+			gaps = append(gaps, loginStateGap{TaskIDGuildJoinCreateTeam, "tong_id=0", false})
+			gaps = append(gaps, loginStateGap{TaskIDGuildCreate, "tong_id=0", false})
 		}
 	}
 	return gaps

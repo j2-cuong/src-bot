@@ -2,7 +2,6 @@ package botbehavior
 
 import (
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
@@ -370,9 +369,30 @@ func (t *Traveler) logDriverMissing(now time.Time, mapID int32, target mapdata.P
 // envoyGatherRadius là bán kính coi như "đã tập kết ở chỗ Đặc sứ" khi không định
 // tuyến được tới đúng ô riêng của mình.
 //
-// Phải nhỏ hơn organization.Config.EnvoyRadius (600 MPS) — đó mới là điều kiện
-// THẬT mà FSM tộc/bang dùng để chốt partyAtEnvoy. Giữ 480 để còn dư biên an toàn.
-const envoyGatherRadius = 480.0
+// Phải nhỏ hơn organization.Config.EnvoyRadius (800 MPS) — đó mới là điều kiện
+// THẬT mà FSM tộc/bang dùng để chốt partyAtEnvoy. 640 phủ trọn vành đứng rộng
+// nhất (envoySlotRingCount=4 vòng x envoySlotSpacing=120 = 480 MPS) và vẫn còn
+// dư biên an toàn.
+const envoyGatherRadius = 640.0
+
+const (
+	// envoySlotSpacing là khoảng cách MPS giữa hai chỗ đứng CẠNH NHAU quanh NPC
+	// Đặc sứ. Lấy đúng bậc của HangoutSpacing (120) vì đó là khoảng cách đã được
+	// dùng cho chỗ đỗ ở Thủ Khố và không làm nhân vật chồng hình.
+	//
+	// Bản trước rải 64 chỗ trên một vòng bán kính 96, tức 2*pi*96/64 = 9,4 MPS
+	// giữa hai chỗ — nhỏ hơn thân nhân vật cả chục lần, nên cả đám tộc trưởng
+	// đứng đè lên nhau ở Dương Châu đúng như quan sát của đợt phase14.
+	envoySlotSpacing = 120.0
+	// envoySlotCount là số chỗ đứng riêng biệt. 49 KHÔNG phải số làm tròn: STT của
+	// 24 tộc trưởng trong catalog đều đồng dư 1 theo modulo 6 (1, 7, 13, 19, 25,
+	// 31, 253, 259, ...), nên mọi modulo là bội của 6 sẽ dồn họ vào chung một chỗ.
+	// 49 là modulo nhỏ nhất từ 12 trở lên mà 24 tộc trưởng không ai trùng ai.
+	//
+	// 49 chỗ nằm gọn trong vòng lục giác thứ 4 (vòng r có 6r chỗ, tổng tới vòng 4
+	// là 60), nên bán kính lớn nhất là 4 x 120 = 480 MPS.
+	envoySlotCount = 49
+)
 
 // tickAtDestination xử lý phần sau khi đã ở Dương Châu.
 func (t *Traveler) tickAtDestination(now time.Time, selfPoint mapdata.Point) bool {
@@ -469,18 +489,23 @@ func (t *Traveler) envoySlot() mapdata.Point {
 	if t.slot <= 0 {
 		return center
 	}
-	// Keep even high sequence numbers inside the coordinator's 600-MPS envoy
-	// radius. Sixty-four angular slots per ring fit 500 bots without the old
-	// radius growing past the arrival boundary.
-	const slotsPerRing = 64
-	ring := (t.slot-1)/slotsPerRing + 1
-	index := (t.slot - 1) % slotsPerRing
-	radius := 96.0 + float64(ring-1)*40.0
-	angle := 2 * math.Pi * float64(index) / slotsPerRing
-	return mapdata.Point{
-		X: center.X + int32(radius*math.Cos(angle)),
-		Y: center.Y + int32(radius*math.Sin(angle)),
+	// Dùng chung phép rải lục giác với chỗ đỗ Thủ Khố và đội hình PT: khoảng cách
+	// giữa hai chỗ cạnh nhau bằng đúng envoySlotSpacing ở MỌI vòng, khác hẳn phép
+	// chia góc đều trên một vòng tròn cố định (chỗ càng nhiều thì càng sát nhau).
+	//
+	// Nén STT về envoySlotCount chỗ chứ không dùng thẳng STT: chỉ tộc trưởng và
+	// bang chủ mới tới đây (KinPartySize = TongPartySize = 1), nhiều nhất vài
+	// chục người cùng lúc, nên một vành rộng 4 vòng là thừa — trong khi dùng
+	// thẳng STT 960 sẽ đẩy người ở cuối bảng ra ngoài bán kính tập kết.
+	index := (t.slot-1)%envoySlotCount + 1
+	offsetX, offsetY := hexOffset(index, envoySlotSpacing)
+	target := mapdata.Point{X: center.X + int32(offsetX), Y: center.Y + int32(offsetY)}
+	if t.mover != nil && t.mover.router != nil {
+		if walkable, ok := t.mover.router.NearestWalkable(t.config.OrganizationMapID, target); ok {
+			return walkable
+		}
 	}
+	return target
 }
 
 // HandleDialog trả lời hộp thoại của Xa Phu.

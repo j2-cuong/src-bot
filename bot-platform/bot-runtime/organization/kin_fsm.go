@@ -408,17 +408,26 @@ func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time
 	if snapshot.Kin.KinID != 0 {
 		if !kin.relocationDone {
 			if len(kin.party) == 0 && kin.createGeneration == 0 {
-				if snapshot.Kin.TongID != 0 {
-					kin.relocationDone = true
-					c.setKinState(kin, kinInviteMembers, now, "preexisting_tong_member")
-					return c.stepKinPostCreate(kin, leader, now)
-				}
 				if !snapshot.HasPosition {
 					return Plan{Hold: true, State: kin.state.String(), Reason: "wait_recovery_position"}
 				}
+				// VỊ TRÍ được hỏi TRƯỚC tư cách bang, không phải sau.
+				//
+				// Bản trước chốt relocationDone ngay khi TongID khác 0. Chốt đó
+				// đúng cho đường phục hồi (đăng nhập lại và đã ở sẵn trong bang),
+				// nhưng nó cũng bắn ngay sau nghi thức LẬP BANG — mà nghi thức đó
+				// vừa kéo bang chủ tới Dương Châu xong. Kết quả: bang chủ không bao
+				// giờ được đưa về, và Dương Châu là nơi nó đứng tới hết phiên.
+				//
+				// Đo trên phase14: 23 nhân vật kết thúc phiên ở map 26 "Dương Châu
+				// Phủ", trong đó có đủ cả 5 bang chủ đã lập được bang.
 				if snapshot.MapTemplateID != c.config.YangzhouMapID {
+					reason := "preexisting_kin_outside_yangzhou"
+					if snapshot.Kin.TongID != 0 {
+						reason = "preexisting_tong_member"
+					}
 					kin.relocationDone = true
-					c.setKinState(kin, kinInviteMembers, now, "preexisting_kin_outside_yangzhou")
+					c.setKinState(kin, kinInviteMembers, now, reason)
 					return c.stepKinPostCreate(kin, leader, now)
 				}
 				c.freezeKinParty(kin, c.recoverKinTransportParty(kin, leader))

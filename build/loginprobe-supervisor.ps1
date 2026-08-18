@@ -798,6 +798,7 @@ function Write-RunManifest {
     $safeSettings = Get-SafeManifestSettings -Values $EnvironmentValues
     $settingsJson = $safeSettings | ConvertTo-Json -Depth 4 -Compress
     $metricsStreamCount = $ShardCount + 2
+    $runtimeLogsUnlimited = $RuntimeLogMaxTotalBytes -eq 0
     $aggregateLogMaxTotalBytes = ($RuntimeLogMaxTotalBytes * $ShardCount) + $SupervisorLogMaxTotalBytes + `
         ($MetricsMaxTotalBytes * $metricsStreamCount) + ($StdoutMaxTotalBytes * $ShardCount) + `
         ($StderrMaxTotalBytes * $ShardCount) + `
@@ -883,12 +884,14 @@ function Write-RunManifest {
         }
         rotation = [ordered]@{
             aggregate_log_max_total_mb = [math]::Round($aggregateLogMaxTotalBytes / 1MB, 1)
+            aggregate_excludes_unlimited_runtime_logs = $runtimeLogsUnlimited
             aggregate_content_ceiling_mb = $script:FleetAggregateLogMaxTotalMB
             diagnostic_disk_ceiling_mb = $script:FleetDiagnosticDiskCeilingMB
             filesystem_overhead_headroom_mb = $script:FleetDiagnosticHeadroomMB
             runtime_stream_count = $ShardCount
             runtime_log_max_file_mb = [math]::Round($RuntimeLogMaxFileBytes / 1MB, 1)
             runtime_log_max_total_mb = [math]::Round($RuntimeLogMaxTotalBytes / 1MB, 1)
+            runtime_log_retention = if ($runtimeLogsUnlimited) { 'unlimited' } else { 'size_capped' }
             supervisor_log_max_file_mb = [math]::Round($SupervisorLogMaxFileBytes / 1MB, 1)
             supervisor_log_max_total_mb = [math]::Round($SupervisorLogMaxTotalBytes / 1MB, 1)
             metrics_stream_count = $metricsStreamCount
@@ -1565,30 +1568,36 @@ if ($observedProcesses -notcontains 'Gameserver') {
     $observedProcesses += 'Gameserver'
 }
 $runtimeLogFleetMaxFileMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_LOG_MAX_FILE_MB' -DefaultValue 64 -Minimum 1 -Maximum 128
-$runtimeLogRequestedFleetMaxTotalMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_LOG_MAX_TOTAL_MB' -DefaultValue 1024 -Minimum 1 -Maximum 1024
-if ($runtimeLogRequestedFleetMaxTotalMB -lt (4 * $runtimeLogFleetMaxFileMB)) {
-    throw 'BOT_LOG_MAX_TOTAL_MB phải lớn hơn hoặc bằng 4 lần BOT_LOG_MAX_FILE_MB để log luôn được xoay thành nhiều file.'
-}
+$runtimeLogRequestedFleetMaxTotalMB = Get-IntegerSetting -Values $environmentValues -Name 'BOT_LOG_MAX_TOTAL_MB' -DefaultValue 0 -Minimum 0 -Maximum 1024
+$runtimeLogsUnlimited = $runtimeLogRequestedFleetMaxTotalMB -eq 0
 $nonRuntimeAggregateMaxTotalMB = $fleetLogMaxTotalMB + $metricsAggregateMaxTotalMB + `
     $stdoutAggregateMaxTotalMB + $stderrAggregateMaxTotalMB + $captureFleetMaxTotalMB
-$runtimeLogAvailableFleetMaxTotalMB = $script:FleetAggregateLogMaxTotalMB - $nonRuntimeAggregateMaxTotalMB
-$runtimeLogMinimumFleetMaxTotalMB = 4 * $ShardCount
-if ($runtimeLogAvailableFleetMaxTotalMB -lt $runtimeLogMinimumFleetMaxTotalMB) {
-    throw ('Quota supervisor/metrics/stderr/capture dùng {0}MB, không còn tối thiểu {1}MB cho {2} runtime shard trong trần tổng {3}MB.' -f $nonRuntimeAggregateMaxTotalMB, $runtimeLogMinimumFleetMaxTotalMB, $ShardCount, $script:FleetAggregateLogMaxTotalMB)
-}
-$runtimeLogFleetMaxTotalMB = [math]::Min($runtimeLogRequestedFleetMaxTotalMB, $runtimeLogAvailableFleetMaxTotalMB)
-$runtimeLogMaxTotalMB = [int][math]::Floor($runtimeLogFleetMaxTotalMB / [double]$ShardCount)
-if ($runtimeLogMaxTotalMB -lt 4) {
-    throw ('BOT_LOG_MAX_TOTAL_MB={0} không đủ chia cho {1} shard; cần ít nhất 4 MB/shard để giữ nhiều file xoay.' -f $runtimeLogFleetMaxTotalMB, $ShardCount)
-}
 $runtimeLogMaxFileMB = [math]::Max(1, [int][math]::Floor($runtimeLogFleetMaxFileMB / [double]$ShardCount))
-$runtimeLogMaxFileMB = [math]::Min($runtimeLogMaxFileMB, [int][math]::Floor($runtimeLogMaxTotalMB / 4.0))
+if ($runtimeLogsUnlimited) {
+    $runtimeLogFleetMaxTotalMB = 0
+    $runtimeLogMaxTotalMB = 0
+} else {
+    if ($runtimeLogRequestedFleetMaxTotalMB -lt (4 * $runtimeLogFleetMaxFileMB)) {
+        throw 'BOT_LOG_MAX_TOTAL_MB phải bằng 0 (không giới hạn) hoặc lớn hơn hay bằng 4 lần BOT_LOG_MAX_FILE_MB.'
+    }
+    $runtimeLogAvailableFleetMaxTotalMB = $script:FleetAggregateLogMaxTotalMB - $nonRuntimeAggregateMaxTotalMB
+    $runtimeLogMinimumFleetMaxTotalMB = 4 * $ShardCount
+    if ($runtimeLogAvailableFleetMaxTotalMB -lt $runtimeLogMinimumFleetMaxTotalMB) {
+        throw ('Quota supervisor/metrics/stderr/capture dùng {0}MB, không còn tối thiểu {1}MB cho {2} runtime shard trong trần tổng {3}MB.' -f $nonRuntimeAggregateMaxTotalMB, $runtimeLogMinimumFleetMaxTotalMB, $ShardCount, $script:FleetAggregateLogMaxTotalMB)
+    }
+    $runtimeLogFleetMaxTotalMB = [math]::Min($runtimeLogRequestedFleetMaxTotalMB, $runtimeLogAvailableFleetMaxTotalMB)
+    $runtimeLogMaxTotalMB = [int][math]::Floor($runtimeLogFleetMaxTotalMB / [double]$ShardCount)
+    if ($runtimeLogMaxTotalMB -lt 4) {
+        throw ('BOT_LOG_MAX_TOTAL_MB={0} không đủ chia cho {1} shard; cần ít nhất 4 MB/shard để giữ nhiều file xoay.' -f $runtimeLogFleetMaxTotalMB, $ShardCount)
+    }
+    $runtimeLogMaxFileMB = [math]::Min($runtimeLogMaxFileMB, [int][math]::Floor($runtimeLogMaxTotalMB / 4.0))
+}
 $effectiveEnvironment['BOT_LOG_MAX_FILE_MB'] = [string]$runtimeLogMaxFileMB
 $effectiveEnvironment['BOT_LOG_MAX_TOTAL_MB'] = [string]$runtimeLogMaxTotalMB
 $effectiveEnvironment['BOT_SUPERVISOR_LOG_BUDGET_PER_SHARD'] = 'true'
 $effectiveEnvironment['BOT_CAPTURE_MAX_MB'] = [string]$captureFleetMaxFileMB
 $effectiveEnvironment['BOT_CAPTURE_MAX_TOTAL_MB'] = [string]$captureFleetMaxTotalMB
-$runtimeLogAggregateMaxTotalMB = $runtimeLogMaxTotalMB * $ShardCount
+$runtimeLogAggregateMaxTotalMB = if ($runtimeLogsUnlimited) { 0 } else { $runtimeLogMaxTotalMB * $ShardCount }
 $aggregateLogMaxTotalMB = $runtimeLogAggregateMaxTotalMB + $nonRuntimeAggregateMaxTotalMB
 if ($aggregateLogMaxTotalMB -gt $script:FleetAggregateLogMaxTotalMB) {
     throw ('Lỗi nội bộ khi chia quota log: tổng {0}MB vượt trần {1}MB.' -f $aggregateLogMaxTotalMB, $script:FleetAggregateLogMaxTotalMB)
@@ -1639,8 +1648,12 @@ if ($soakEnabled) {
 
 Write-FleetLog -Level INFO -Message ("Cấu hình hợp lệ: shards={0}, affinity={1}, admin_ports={2}..{3}, env={4}" -f $ShardCount, $affinity, $adminBasePort, ($adminBasePort + $ShardCount - 1), $EnvironmentPath)
 Write-FleetLog -Level INFO -Message 'Ngân sách đăng nhập/packet nằm trong profile code và là trần toàn fleet; runtime chia theo shard, supervisor không chia lần hai.'
-Write-FleetLog -Level INFO -Message ("Quota log runtime: yêu_cầu={0}MB, fleet_hiệu_lực={1}MB; mỗi shard file={2}MB, total={3}MB; tổng worker tối đa={4}MB." -f $runtimeLogRequestedFleetMaxTotalMB, $runtimeLogFleetMaxTotalMB, $runtimeLogMaxFileMB, $runtimeLogMaxTotalMB, $runtimeLogAggregateMaxTotalMB)
-Write-FleetLog -Level INFO -Message ("Quota disk chẩn đoán toàn fleet: runtime={0}MB, supervisor={1}MB, metrics={2}MB/{3} luồng, stdout={4}MB, stderr={5}MB, capture={6}MB; content={7}MB/{8}MB, disk_ceiling={9}MB, overhead_headroom={10}MB." -f $runtimeLogAggregateMaxTotalMB, $fleetLogMaxTotalMB, $metricsAggregateMaxTotalMB, $metricsStreamCount, $stdoutAggregateMaxTotalMB, $stderrAggregateMaxTotalMB, $captureFleetMaxTotalMB, $aggregateLogMaxTotalMB, $script:FleetAggregateLogMaxTotalMB, $script:FleetDiagnosticDiskCeilingMB, $script:FleetDiagnosticHeadroomMB)
+if ($runtimeLogsUnlimited) {
+    Write-FleetLog -Level INFO -Message ("Lưu log runtime không giới hạn; mỗi shard xoay file ở {0}MB và không xóa archive cũ." -f $runtimeLogMaxFileMB)
+} else {
+    Write-FleetLog -Level INFO -Message ("Quota log runtime: yêu_cầu={0}MB, fleet_hiệu_lực={1}MB; mỗi shard file={2}MB, total={3}MB; tổng worker tối đa={4}MB." -f $runtimeLogRequestedFleetMaxTotalMB, $runtimeLogFleetMaxTotalMB, $runtimeLogMaxFileMB, $runtimeLogMaxTotalMB, $runtimeLogAggregateMaxTotalMB)
+}
+Write-FleetLog -Level INFO -Message ("Quota disk chẩn đoán có giới hạn: supervisor={0}MB, metrics={1}MB/{2} luồng, stdout={3}MB, stderr={4}MB, capture={5}MB; content={6}MB/{7}MB, disk_ceiling={8}MB, overhead_headroom={9}MB; runtime_log={10}." -f $fleetLogMaxTotalMB, $metricsAggregateMaxTotalMB, $metricsStreamCount, $stdoutAggregateMaxTotalMB, $stderrAggregateMaxTotalMB, $captureFleetMaxTotalMB, $aggregateLogMaxTotalMB, $script:FleetAggregateLogMaxTotalMB, $script:FleetDiagnosticDiskCeilingMB, $script:FleetDiagnosticHeadroomMB, $(if ($runtimeLogsUnlimited) { 'unlimited' } else { "$runtimeLogAggregateMaxTotalMB`MB" }))
 if ($soakEnabled) {
     Write-FleetLog -Level INFO -Message ("Soak profile hợp lệ: run_id={0}, profile={1}, expected_bots={2}, thư_mục={3}, metrics={4}s, process_quan_sát={5}." -f $runId, $soakProfile, $soakExpectedBots, $logRoot, $monitorSeconds, ($observedProcesses -join ','))
 }
@@ -1650,9 +1663,8 @@ if ($ValidateOnly) {
 }
 
 if (-not $soakEnabled) {
-    # Validation phải tuyệt đối read-only. Lượt start thường luôn tạo một bộ
-    # chẩn đoán sạch; muốn giữ lịch sử thì dùng soak run_id riêng.
-    Clear-RuntimeLogDirectory -Path $logRoot -Label 'log'
+    # Validation phải tuyệt đối read-only. Lượt start thường giữ nguyên log cũ;
+    # runtime sẽ xoay bots.log và bảo toàn mọi archive để phục vụ điều tra lỗi.
     Clear-RuntimeLogDirectory -Path $captureRoot -Label 'capture'
     [void][IO.Directory]::CreateDirectory($logRoot)
     [void][IO.Directory]::CreateDirectory($captureRoot)
@@ -1730,7 +1742,7 @@ try {
         $runReservationStream.Flush($true)
         $script:FleetLogPath = Join-Path $logRoot 'fleet-supervisor.log'
         Write-FleetLog -Level NOTICE -Message ("UAT_RUN_RESERVED run_id={0} profile={1} expected_bots={2} path={3} free_mb={4}." -f $runId, $soakProfile, $soakExpectedBots, $logRoot, [math]::Round($soakVolumeSpace.AvailableFreeBytes / 1MB, 1))
-        Write-FleetLog -Level INFO -Message ("UAT_DIAGNOSTIC_QUOTA content={0}MB/{1}MB disk_ceiling={2}MB reserve={3}MB." -f $aggregateLogMaxTotalMB, $script:FleetAggregateLogMaxTotalMB, $script:FleetDiagnosticDiskCeilingMB, $soakDiskReserveMB)
+        Write-FleetLog -Level INFO -Message ("UAT_DIAGNOSTIC_QUOTA bounded_content={0}MB/{1}MB runtime_log={2} disk_ceiling={3}MB reserve={4}MB." -f $aggregateLogMaxTotalMB, $script:FleetAggregateLogMaxTotalMB, $(if ($runtimeLogsUnlimited) { 'unlimited' } else { "$runtimeLogAggregateMaxTotalMB`MB" }), $script:FleetDiagnosticDiskCeilingMB, $soakDiskReserveMB)
         $effectiveEnvironment['BOT_SOAK_RUN_ID'] = $runId
         $effectiveEnvironment['BOT_SOAK_ENABLED'] = 'true'
         Write-RunManifest -Path $runManifestPath -RunId $runId -Profile $soakProfile -ExpectedBots $soakExpectedBots -Executable $ExecutablePath -EnvironmentFile $EnvironmentPath -EnvironmentValues $effectiveEnvironment `

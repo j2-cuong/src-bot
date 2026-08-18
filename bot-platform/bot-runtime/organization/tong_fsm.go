@@ -72,19 +72,23 @@ type tongRuntime struct {
 	teardownSince      time.Time
 	teardownRequeuedAt time.Time
 
-	lastRefresh            time.Time
-	lastAppoint            time.Time
+	lastRefresh time.Time
+	lastAppoint time.Time
 	// kinsWaitSince / kinsStallLogged mở đường mời tộc khi ALL_KIN_INFO chưa về.
 	// Xem stepTongPostCreate và kinRuntime.rosterWaitSince.
-	kinsWaitSince   time.Time
-	kinsStallLogged bool
+	kinsWaitSince          time.Time
+	kinsStallLogged        bool
 	lastCreate             time.Time
 	createGeneration       uint64
 	createBaselineRevision uint64
 	createRefreshRevision  uint64
 	createConfirmed        bool
 	tongFull               bool
-	blockedReason          string
+	// masterDispersed nhớ đã yêu cầu đưa bang chủ rời Dương Châu sau nghi thức
+	// lập bang chưa. Chỉ làm đúng một lần cho mỗi bang: nếu bắn lại mỗi nhịp thì
+	// FSM tộc sẽ bị kéo về kinReturnBuildParty ngay sau khi nó vừa xong.
+	masterDispersed bool
+	blockedReason   string
 }
 
 // tongForKey trả về bang mà nhân vật này làm bang chủ.
@@ -120,6 +124,7 @@ func (c *Coordinator) resetCompletedTongForRole(role, reason string) {
 	tong.createRefreshRevision = 0
 	tong.createConfirmed = false
 	tong.tongFull = false
+	tong.masterDispersed = false
 	tong.blockedReason = ""
 	c.setTongState(tong, tongWaitKins, time.Time{}, reason)
 }
@@ -234,6 +239,9 @@ func (c *Coordinator) stepTong(tong *tongRuntime, master *roleState, now time.Ti
 			return Plan{Hold: true, State: tong.state.String(), Reason: "release_founding_party"}
 		}
 		clearTongParty(tong)
+		if plan, dispersing := c.dispersePostTongMaster(tong, master, now); dispersing {
+			return plan
+		}
 		return c.stepTongPostCreate(tong, master, now)
 	}
 	if tong.state == tongBlocked || tong.state == tongDone {
@@ -427,6 +435,48 @@ func (c *Coordinator) selectTongParty(tong *tongRuntime, master *roleState) ([]s
 		return nil, false
 	}
 	return party, true
+}
+
+// dispersePostTongMaster đưa bang chủ rời Dương Châu sau khi bang đã lập.
+//
+// Nghi thức lập bang kéo bang chủ tới NPC Đặc sứ, nhưng phần hậu kỳ — mời tộc,
+// bổ nhiệm chức vụ — chỉ cần PlayerID và KinID, KHÔNG cần đứng ở đâu cả. Để bang
+// chủ nằm lại Dương Châu là để nó đứng ngoài thôn của mình tới hết phiên, và
+// đúng 5/5 bang chủ của phase14 đã kết thúc như vậy.
+//
+// Cách làm: mượn lại đúng bộ máy di dời của FSM TỘC (kinReturnBuildParty ->
+// kinReturnTravel -> kinReturnRelease) thay vì dựng một đường đi mới. Hạ
+// relocationDone là đủ, vì stepKin tự dựng lại PT vận chuyển và tự chọn map
+// phân tán. Trong lúc đó kinFoundationReady trả về false nên tongTaskPending
+// cũng nhường lượt — hai bên vẫn dùng chung một cổng.
+func (c *Coordinator) dispersePostTongMaster(tong *tongRuntime, master *roleState,
+	now time.Time) (Plan, bool) {
+
+	if tong == nil || master == nil || tong.masterDispersed {
+		return Plan{}, false
+	}
+	if !master.snapshot.HasPosition {
+		return Plan{}, false
+	}
+	if master.snapshot.MapTemplateID != c.config.YangzhouMapID {
+		tong.masterDispersed = true
+		return Plan{}, false
+	}
+	kin := c.kinForLeader(master.info.RoleName)
+	if kin == nil || !kin.relocationDone || len(kin.party) != 0 {
+		return Plan{}, false
+	}
+	tong.masterDispersed = true
+	kin.relocationDone = false
+	kin.relocationAttempts = 0
+	kin.relocationRetryAt = time.Time{}
+	kin.returnMapID = c.dispersalMapForRole(kin.spec.LeaderName, 0)
+	c.freezeKinParty(kin, []string{kin.spec.LeaderName})
+	c.setKinState(kin, kinReturnBuildParty, now, "tong_created_disperse_master")
+	c.log("ORG_TONG_MASTER_DISPERSE", "tong", tong.spec.Name,
+		"master", master.info.RoleName, "kin", kin.spec.Name,
+		"return_map_id", kin.returnMapID)
+	return Plan{Hold: true, State: tong.state.String(), Reason: "disperse_master_after_tong_create"}, true
 }
 
 // stepTongPostCreate mời tộc còn thiếu rồi đối chiếu chức vụ.

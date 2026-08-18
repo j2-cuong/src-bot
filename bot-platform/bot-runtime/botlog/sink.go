@@ -146,13 +146,17 @@ func configFromEnvironment() logConfig {
 			directory = "logs"
 		}
 	}
-	maxFileBytes := envMegabytes("BOT_LOG_MAX_FILE_MB", 64, 128)
-	maxTotalBytes := envMegabytes("BOT_LOG_MAX_TOTAL_MB", 1024, 1024)
+	maxFileBytes := envMegabytes("BOT_LOG_MAX_FILE_MB", 64, 1, 128)
+	// A zero total cap keeps every rotated archive. This is the default while
+	// diagnostic testing needs the complete log history.
+	maxTotalBytes := envMegabytes("BOT_LOG_MAX_TOTAL_MB", 0, 0, 1024)
 	// Keep several archives even when an operator configures a file size that
 	// is too close to the fleet cap. The supervisor partitions both values per
 	// shard before this process starts.
-	if maximumFileBytes := maxTotalBytes / 4; maxFileBytes > maximumFileBytes {
-		maxFileBytes = maximumFileBytes
+	if maxTotalBytes > 0 {
+		if maximumFileBytes := maxTotalBytes / 4; maxFileBytes > maximumFileBytes {
+			maxFileBytes = maximumFileBytes
+		}
 	}
 
 	levels := make(map[logGroup]logLevel, len(allGroups))
@@ -182,13 +186,13 @@ func defaultLogLevel(group logGroup) logLevel {
 	}
 }
 
-func envMegabytes(name string, fallback, maximum int64) int64 {
+func envMegabytes(name string, fallback, minimum, maximum int64) int64 {
 	value := strings.TrimSpace(os.Getenv(name))
 	if value == "" {
 		return fallback * 1024 * 1024
 	}
 	parsed, err := strconv.ParseInt(value, 10, 64)
-	if err != nil || parsed < 1 || parsed > maximum {
+	if err != nil || parsed < minimum || parsed > maximum {
 		return fallback * 1024 * 1024
 	}
 	return parsed * 1024 * 1024
@@ -648,6 +652,9 @@ func (sink *rotatingSink) rotateExistingLocked(now time.Time) error {
 }
 
 func (sink *rotatingSink) enforceTotalCapLocked() error {
+	if sink.maxTotalBytes <= 0 {
+		return nil
+	}
 	entries, err := os.ReadDir(sink.directory)
 	if err != nil {
 		return fmt.Errorf("scan log directory: %w", err)

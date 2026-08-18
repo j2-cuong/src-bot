@@ -48,18 +48,23 @@ type Organizer struct {
 	rallyNeedTeam   bool
 	rallyPriorityAt time.Time
 
-	lastCashRequest     time.Time
-	cashRequestID       string
-	lastState           string
-	lastStateAt         time.Time
-	pendingFriends      []pendingFriendRequest
-	friends             map[uint32]gsfriend.State
-	friendsKnown        bool
-	pendingPlan         *pendingOrganizationPlan
-	holding             bool
-	stateRevision       uint64
-	kinRosterRevision   uint64
-	tongBaseRevision    uint64
+	lastCashRequest   time.Time
+	cashRequestID     string
+	lastState         string
+	lastStateAt       time.Time
+	pendingFriends    []pendingFriendRequest
+	friends           map[uint32]gsfriend.State
+	friendsKnown      bool
+	pendingPlan       *pendingOrganizationPlan
+	holding           bool
+	stateRevision     uint64
+	kinRosterRevision uint64
+	tongBaseRevision  uint64
+	// tongKinsRevision phải tồn tại vì organizationStaticSnapshotKey dùng các
+	// revision này làm khoá cache. Thiếu nó thì ALL_KIN_INFO về xong mà ảnh chụp
+	// tổ chức vẫn giữ bản cũ: Tong.RosterMeta.Known đứng ở false và danh sách
+	// Tong.Kins không bao giờ được nạp.
+	tongKinsRevision    uint64
 	lastStepError       error
 	pendingMemoAt       time.Time
 	pendingMemoOK       bool
@@ -697,6 +702,7 @@ func (o *Organizer) handleTong(payload []byte) {
 		}
 		copied := info
 		o.tongKins = &copied
+		o.tongKinsRevision++
 		o.coordinator.ObserveTongKins(o.role, o.generation, info)
 		for _, entry := range info.Kins {
 			o.log.Debug("ORG_TONG_KIN",
@@ -1183,9 +1189,11 @@ func (o *Organizer) applyAuthoritativeMembership(state gskin.State, source strin
 		o.kinRoster = nil
 		o.tongBase = nil
 		o.tongKins = nil
+		o.tongKinsRevision++
 	} else if state.TongID == 0 {
 		o.tongBase = nil
 		o.tongKins = nil
+		o.tongKinsRevision++
 	}
 	if changed {
 		o.stateRevision++
