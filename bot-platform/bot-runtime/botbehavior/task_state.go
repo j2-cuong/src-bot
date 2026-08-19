@@ -573,14 +573,18 @@ var CurrentTaskDefinitions = []TaskDefinition{
 	currentTask(TaskIDClanReleaseCreateTeam, TaskGroupClan, TaskPriorityClanReleaseCreateTeam,
 		[]SnapshotKind{SnapshotTeam, SnapshotOrganization}, []TaskID{TaskIDClanCreate}, TeamPurposeCreateClan,
 		true, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Release the clan founding party"),
+	// Bốn tác vụ HẬU LẬP dưới đây KHÔNG đòi vùng an toàn. Xem chú thích dài ở
+	// TaskIDGuildAppointOfficers: chúng chỉ gửi lệnh script, không mở hộp thoại
+	// NPC nào, và đòi vùng an toàn tạo ra một vòng khoá chết với
+	// RETURN_TO_HOME_MAP.
 	currentTask(TaskIDClanInviteMembers, TaskGroupClan, TaskPriorityClanInviteMembers,
-		[]SnapshotKind{SnapshotOrganization}, []TaskID{TaskIDClanCreate}, TeamPurposeNone, true,
+		[]SnapshotKind{SnapshotOrganization}, []TaskID{TaskIDClanCreate}, TeamPurposeNone, false,
 		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Invite configured clan members"),
 	currentTask(TaskIDClanAppointOfficers, TaskGroupClan, TaskPriorityClanAppointOfficers,
-		[]SnapshotKind{SnapshotOrganization}, []TaskID{TaskIDClanCreate}, TeamPurposeNone, true,
+		[]SnapshotKind{SnapshotOrganization}, []TaskID{TaskIDClanCreate}, TeamPurposeNone, false,
 		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Appoint clan officers"),
 	currentTask(TaskIDClanFriendship, TaskGroupClan, TaskPriorityClanFriendship,
-		[]SnapshotKind{SnapshotOrganization, SnapshotWorld}, []TaskID{TaskIDClanCreate}, TeamPurposeNone, true,
+		[]SnapshotKind{SnapshotOrganization, SnapshotWorld}, []TaskID{TaskIDClanCreate}, TeamPurposeNone, false,
 		EventConflictAllow, []LeaseKind{LeaseAction}, "Add configured clan friends"),
 
 	currentTask(TaskIDGuildCreateTeam, TaskGroupGuild, TaskPriorityGuildCreateTeam,
@@ -596,8 +600,36 @@ var CurrentTaskDefinitions = []TaskDefinition{
 	currentTask(TaskIDGuildReleaseCreateTeam, TaskGroupGuild, TaskPriorityGuildReleaseCreateTeam,
 		[]SnapshotKind{SnapshotTeam, SnapshotOrganization}, []TaskID{TaskIDGuildCreate}, TeamPurposeCreateGuild,
 		true, EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Release the guild founding party"),
+	// KẾT NẠP TỘC VÀO BANG KHÔNG ĐÒI VÙNG AN TOÀN.
+	//
+	// Đây là một VÒNG KHOÁ CHẾT, không phải một chốt an toàn bị đặt hơi chặt.
+	// Đo trên phase17 (19/08/2026), hai bang chủ dừng hẳn ở đúng cặp trạng thái
+	// này và không bao giờ thoát ra:
+	//
+	//	HồngTuyết (bang VânMộng), 11:08:15 -> hết log lúc 11:21, ở map 104:
+	//	  GUILD_APPOINT_OFFICERS  PARKED  safe_zone_required
+	//	  RETURN_TO_HOME_MAP      PARKED  organization_task_pending:tong_invite_kins
+	//	TâyĐộc (bang HắcMinh), 11:16:30 -> hết log, ở map 101: y hệt.
+	//
+	// Đọc theo chiều nào cũng thấy vòng: kết nạp tộc đòi đứng trong vùng an
+	// toàn, mà việc DUY NHẤT đưa nhân vật về vùng an toàn — RETURN_TO_HOME_MAP —
+	// lại bị đỗ vì chính việc kết nạp tộc đang chờ. Không bên nào tự nhả.
+	//
+	// Hậu quả đo được: 11 lời mời tộc vào bang được gửi trong khoảng
+	// 11:04:34-11:07:52, rồi TUYỆT ĐỐI không thêm lời nào nữa trong 13 phút cuối,
+	// kể cả khi LinhSơn, MộngĐiệp, ThủyKính (bang VânMộng) và UMinh (bang
+	// HắcMinh) đã lập xong tộc lúc 11:10 và đủ mọi điều kiện kết nạp. Đúng 5
+	// trong 9 tộc "chưa vào bang" của phiên nằm ở hai bang này.
+	//
+	// Vì sao bỏ chốt là ĐÚNG chứ không phải nới ẩu: bước này gửi đúng một gói
+	// script — Tong:JoinReply với KinID và MemberID — và server xử lý nó trong
+	// KKin.GetKin(nKinId), dữ liệu tộc do GameCenter đồng bộ cho mọi
+	// GameServer. Không có hộp thoại NPC, không có giao dịch túi đồ, không có
+	// mốc thời gian nào để nhân vật phải đứng yên bảo toàn. Vùng an toàn sinh ra
+	// cho những bước MỞ HỘP THOẠI (lập tộc/lập bang ở NPC Đặc sứ) — và các bước
+	// đó vẫn giữ nguyên chốt.
 	currentTask(TaskIDGuildAppointOfficers, TaskGroupGuild, TaskPriorityGuildAppointOfficers,
-		[]SnapshotKind{SnapshotOrganization}, []TaskID{TaskIDGuildCreate}, TeamPurposeNone, true,
+		[]SnapshotKind{SnapshotOrganization}, []TaskID{TaskIDGuildCreate}, TeamPurposeNone, false,
 		EventConflictAllow, []LeaseKind{LeaseAction, LeaseMovement}, "Invite guild clans and appoint offices"),
 
 	periodicMaintenanceTask(TaskIDRepairEquipment, TaskPriorityRepairEquipment,

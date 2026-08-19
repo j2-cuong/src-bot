@@ -587,12 +587,41 @@ func receiveRoleSelectResult(secure *securityStream) ([]byte, error) {
 	return nil, errors.New("ROLE_SELECT_RESULT_NOT_RECEIVED")
 }
 
+// bishopLoginFailurePermanent cho biết một mã lỗi đăng nhập Bishop có phải loại
+// KHÔNG BAO GIỜ tự khỏi hay không.
+//
+// Mặc định phải là THỬ LẠI, không phải vĩnh viễn. Hai vế của phép chọn sai này
+// không đối xứng chút nào: đoán nhầm "thử lại" chỉ tốn vài lần lùi có jitter,
+// còn đoán nhầm "vĩnh viễn" là mất hẳn tài khoản đó cho tới hết phiên.
+//
+// Đo trên phase15 (19/08/2026): 64 tài khoản bị chặn vĩnh viễn với
+// reason=bishop_result_4, trong đó có 9 TỘC TRƯỞNG — TiêuPhong (bang chủ
+// TrườngVân), MãKhôngQuần (bang chủ BắcMạc), ShaoKahn, SungJinwoo, JotaroKujo,
+// DioBrando, Inuyasha, Naraku, EzioAuditore. Bot cố ý không đôn người khác lên
+// làm tộc trưởng, nên mỗi tộc trưởng chết là một tộc không bao giờ được lập.
+//
+// Mà mã 4 là gì: accountlogindef.h:35 định nghĩa E_ACCOUNT_EXIST = 0x4 — tài
+// khoản ĐANG CÒN PHIÊN. Đây là lỗi tạm thời điển hình nhất: phiên cũ chưa được
+// Bishop dọn xong thì lần nối lại ngay sau đó bị từ chối, và nó tự hết sau vài
+// giây. Xếp nó vào nhóm vĩnh viễn là tự giết tài khoản vì đúng cái lỗi mà việc
+// thử lại sinh ra để chữa.
+//
+// Danh sách vĩnh viễn dưới đây chỉ gồm những mã nói về DỮ LIỆU TÀI KHOẢN, thứ mà
+// không lần thử lại nào sửa được (accountlogindef.h):
+//
+//	0x3  E_ACCOUNT_OR_PASSWORD  sai tài khoản hoặc mật khẩu
+//	0x8  E_ACCOUNT_FREEZE       tài khoản bị đóng băng
+//	0xC  E_ACCOUNT_SMS_LOCK     tài khoản bị khoá bằng tin nhắn
+//	0xD  E_ACCOUNT_NOT_ACTIVE   tài khoản chưa kích hoạt
+//
+// Mọi mã còn lại — kể cả 0x4 trùng phiên, 0x7 sai địa chỉ/cổng, 0x10 hệ thống
+// bận — đều đi qua đường lùi mũ có jitter và trần sẵn có.
 func bishopLoginFailurePermanent(result uint32) bool {
 	switch result {
-	case 2, 5, 6, 14, 15, 20, 21:
-		return false
-	default:
+	case 0x3, 0x8, 0xC, 0xD:
 		return true
+	default:
+		return false
 	}
 }
 

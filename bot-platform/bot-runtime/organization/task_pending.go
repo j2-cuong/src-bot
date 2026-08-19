@@ -360,14 +360,20 @@ func (c *Coordinator) tongTaskPending(state *roleState, now time.Time) (bool, st
 	if masterKin == nil || !strings.EqualFold(state.info.RoleName, masterKin.spec.LeaderName) {
 		return false, ""
 	}
+	// Từ đây trở xuống, nhân vật CHẮC CHẮN là bang chủ cấu hình của bang này —
+	// nên mỗi lần trả về false đều là một bang không được lập, và phải nói rõ vì
+	// sao. Xem Coordinator.noteTongGate.
+	role := state.info.RoleName
 	if state.snapshot.Kin.KinID == 0 || state.snapshot.Kin.Figure != gskin.FigureCaptain {
+		c.noteTongGate(role, tong, state, "master_not_kin_captain", now)
 		return false, ""
 	}
 	// Cùng một cổng với stepTong. Hai chỗ lệch nhau thì bộ điều phối chọn một
 	// task GUILD_* trong khi Plan() trả về kế hoạch của TỘC, và task bị huỷ hiệu
 	// lực mỗi nhịp (ORG_PLAN_INVALIDATED).
-	if ownKin := c.kinForLeader(state.info.RoleName); ownKin != nil &&
-		!c.kinFoundationReady(ownKin, state.info.RoleName) {
+	if ownKin := c.kinForLeader(role); ownKin != nil &&
+		!c.kinFoundationReady(ownKin, role) {
+		c.noteTongGate(role, tong, state, "master_kin_foundation_not_ready", now)
 		return false, ""
 	}
 	if state.snapshot.Kin.TongID != 0 {
@@ -384,6 +390,7 @@ func (c *Coordinator) tongTaskPending(state *roleState, now time.Time) (bool, st
 		return false, ""
 	}
 	if tong.state == tongDone || tong.state == tongBlocked {
+		c.noteTongGate(role, tong, state, "tong_fsm_"+tong.state.String(), now)
 		return false, ""
 	}
 	switch tong.state {
@@ -391,6 +398,7 @@ func (c *Coordinator) tongTaskPending(state *roleState, now time.Time) (bool, st
 		if party, ok := c.selectTongParty(tong, state); ok && len(party) == c.config.TongPartySize {
 			return true, fmt.Sprintf("tong_%s", tong.state.String())
 		}
+		c.noteTongGate(role, tong, state, "tong_party_not_selectable", now)
 		return false, ""
 	case tongBuildParty, tongTravel, tongEnsureCash, tongCreate, tongWaitSync, tongCreateReconcile:
 		if len(tong.party) != 0 && !c.ritualPartyGenerationValid(tong.party, tong.partyGenerations) &&
@@ -399,6 +407,7 @@ func (c *Coordinator) tongTaskPending(state *roleState, now time.Time) (bool, st
 		}
 		return true, fmt.Sprintf("tong_%s", tong.state.String())
 	default:
+		c.noteTongGate(role, tong, state, "tong_fsm_"+tong.state.String(), now)
 		return false, ""
 	}
 }

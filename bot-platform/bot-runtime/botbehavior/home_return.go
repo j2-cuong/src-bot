@@ -79,6 +79,37 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	if b.planner != nil && (b.planner.Blocking() || b.planner.MandatoryPending(context.Now)) && !onboardingRecovery {
 		return taskParked("skill_planner_active")
 	}
+	// Tuyến luyện cấp SỞ HỮU điểm đến khi nó đang chạy. Về nhà là việc của lúc
+	// RẢNH, không phải một lệnh kéo song song.
+	//
+	// Vì sao phải chốt ở đây: cả hai bên đều dịch chuyển bằng Càn Khôn Phù qua
+	// cùng một Traveler, và cả hai đều giữ LeaseMovement. Tuyến luyện cấp nhả
+	// lease ngay khi chuyển sang phase following (nó chỉ còn bám đội trưởng),
+	// và RETURN_TO_HOME_MAP chộp đúng khoảnh khắc đó để kéo nhân vật về thôn
+	// nhà; nhịp sau tuyến luyện cấp lại kéo ra bãi luyện. Không bên nào sai
+	// theo luật riêng của mình, nhưng hợp lại là một vòng dao động vô hạn.
+	//
+	// Đo trên phase16 (19/08/2026, 02:33-02:57, 144 nhân vật): 218 lượt map 2 ->
+	// 101 và ĐÚNG 218 lượt 101 -> 2; 100/99 lượt cho cặp 6 <-> 105; 96/95 cho
+	// cặp 5 <-> 104. Chuỗi nhân quả nằm nguyên trong log:
+	// "training ... reason=travel_to_training_map target_map_id=101" -> tới nơi
+	// sau 0,2 giây -> "RETURN_TO_HOME_MAP ... talisman_sent target_map=2" ->
+	// "training ... new_state=waiting reason=scheduler_lease_owned_by_RETURN_TO_HOME_MAP".
+	//
+	// Hậu quả không chỉ là đi vòng vòng: mỗi lần đổi map sang máy chủ khác là
+	// một lần đổi GameServer, tức một phiên TCP mới. 5 tài khoản dao động qua
+	// biên máy chủ sinh 224/511 tổng số LOGIN_OK của cả phiên, và 265 lượt
+	// SOAK_SESSION_END reason=gs_exchange — đúng hiện tượng "connect và
+	// reconnect liên tục" người vận hành thấy.
+	//
+	// BlocksLeaderTeleport là ĐÚNG cái cổng đã dựng sẵn cho việc này: nó đang
+	// chặn Càn Khôn Phù gọi về đội trưởng vì cùng một lý do, và nó chỉ đúng khi
+	// admission còn hiệu lực nên có đáy — tuyến luyện cấp mất quyền tuyển là cổng
+	// tự mở. onboardingRecovery vẫn thắng: một nhân vật chưa mặc xong đồ mà kẹt ở
+	// map không an toàn thì về nhà mới là việc đúng.
+	if b.training != nil && b.training.BlocksLeaderTeleport() && !onboardingRecovery {
+		return taskParked("training_route_owns_destination")
+	}
 	if b.itemWorkflowInFlight() {
 		return taskParked("item_workflow_active")
 	}
@@ -115,14 +146,42 @@ func organizationTeamMutationPending(organizer *Organizer, now time.Time) bool {
 		strings.Contains(reason, "release")
 }
 
+// organizationOpenEndedStates là các trạng thái QUAN SÁT của FSM tộc/bang: máy
+// đứng ở đó không phải vì đang có giao dịch bay dở, mà vì nó cố ý ở lại canh
+// chừng cho tới hết phiên.
+//
+// stepKinPostCreate và stepTongPostCreate KHÔNG BAO GIỜ chốt DONE khi vẫn còn
+// nhân vật/tộc cấu hình chưa vào — đó là chủ ý, để người đăng nhập muộn vẫn
+// được mời. Hệ quả là RoleTaskPending trả về "kin_invite_members",
+// "kin_promote", "kin_assistant" hay "tong_invite_kins" gần như VĨNH VIỄN với
+// mọi tộc trưởng và bang chủ.
+//
+// Coi những trạng thái đó là "đang có mutation, cấm về nhà" biến chúng thành
+// một cái ghim: nhân vật bị bám đội trưởng kéo ra bãi luyện rồi ở lại đó tới
+// hết phiên. Đo trên phase17 (19/08/2026): RETURN_TO_HOME_MAP của HồngTuyết đỗ
+// ở organization_task_pending:tong_invite_kins từ 11:08:15 tới hết log, của
+// TâyĐộc từ 11:16:30 — và cả hai đang ở map dã ngoại (104, 101) chứ không phải
+// thôn nhà. Cộng với chốt vùng an toàn ở phía kia, hai bên khoá chết nhau.
+//
+// Chặn về nhà chỉ đúng với việc HỮU HẠN đang bay: nghi thức lập tộc/lập bang,
+// giải tán PT nghi thức, trả lời một lời mời đang chờ. Những việc đó có hạn
+// riêng và đổi map giữa chừng là hỏng thật.
+var organizationOpenEndedStates = []string{
+	"invite_members", "invite_kins", "promote", "assistant", "offices",
+	"wait_self", "wait_party", "wait_kins",
+}
+
 func organizationMutationBlocksHomeReturn(reason string) bool {
 	switch {
 	case reason == "pending_reply", reason == "friend_reply":
 		return true
 	case strings.HasPrefix(reason, "kin_"), strings.HasPrefix(reason, "tong_"):
-		return !strings.Contains(reason, "wait_self") &&
-			!strings.Contains(reason, "wait_party") &&
-			!strings.Contains(reason, "wait_kins")
+		for _, open := range organizationOpenEndedStates {
+			if strings.Contains(reason, open) {
+				return false
+			}
+		}
+		return true
 	case reason == "team_dismissing", reason == "team_orphaned_dismiss",
 		strings.HasPrefix(reason, "team_relocate"):
 		return true

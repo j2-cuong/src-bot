@@ -42,6 +42,17 @@ const (
 	skillAllocationAdmissionMaxWait       = 30 * time.Second
 )
 
+// skillAllocationWaitLimit là hạn CHỜ TỚI LƯỢT của một planner, đo từ lúc xếp
+// hàng.
+//
+// Gấp ba skillAllocationAdmissionMaxWait: qua mốc 30 giây, promoteLocked đã
+// chuyển sang chọn theo "người chờ lâu nhất" thay vì theo số điểm đã tiêu, nên
+// một hàng đợi còn hoạt động luôn giải quyết xong trong khoảng đó. Chờ quá 90
+// giây nghĩa là chỗ trong hàng đã mất chứ không phải đông người, và lúc ấy chờ
+// thêm chỉ đổi một lần cộng điểm muộn lấy cả một nhân vật chết đứng — xem
+// SkillPlanner.tickWaitAdmission.
+const skillAllocationWaitLimit = 90 * time.Second
+
 // NewSkillAllocationAdmission creates an isolated admission lane. Most bots
 // use GetProcessSkillAllocationAdmission so all sessions share one lane.
 func NewSkillAllocationAdmission() *SkillAllocationAdmission {

@@ -46,6 +46,20 @@ const (
 
 	youlongMapPositionHash  = "cd227979c3e5de8394faceba24bf9c6d78e92b76a746521953a314f5b9394fe5"
 	youlongRewardSourceHash = "6df941d5c008d6d7816af47f53684f954fd98aa825c3362f5d7d6f73402e4ff5"
+
+	// youlongCoinMultiplier phải bằng đúng Youlongmibao.COIN_MULTIPLIER bên
+	// youlongmibao_def.lua.
+	//
+	// Số này chỉ dùng để ĐOÁN TRƯỚC chênh lệch Tiền Du Long khi đổi thưởng theo
+	// chế độ 2, rồi so với chênh lệch thật trong biên nhận. Đoán sai thì biên
+	// nhận bị xếp vào "native_claim_consumed_unexpected_delta" và cả ngày Du Long
+	// của nhân vật đó bị chốt PARTIAL_FAILED — dù phần thưởng ĐÃ vào túi.
+	//
+	// Trước đây chỗ này viết cứng "* 2" trong khi đoạn nhân đôi bên GetAward đã bị
+	// comment lại từ lâu. Sổ ghi 18-19/08/2026: 341 lượt đánh, 217 lần đổi thưởng,
+	// chỉ 54 lần ghi nhận thành công — và đúng 54 lần đó đều là chế độ 1 (nhận
+	// thẳng vật phẩm). Không một lần nào chế độ 2 đi qua được.
+	youlongCoinMultiplier = int32(1)
 )
 
 var (
@@ -1343,7 +1357,7 @@ func (controller *YoulongController) reconcileClaimReceipt(snapshot ServerSnapsh
 		delta := receipt.TicketAfter - receipt.TicketBefore
 		expected := int32(1)
 		if controller.claimMode == gsscript.YoulongClaimConvert {
-			expected = controller.award.ChangeCoin * 2
+			expected = controller.award.ChangeCoin * youlongCoinMultiplier
 		}
 		nativeConsumedWithoutDelta := receipt.Detail == "native_claim_consumed_without_delta" &&
 			delta == 0 && (receipt.Status == "OK" || receipt.Status == "ALREADY_DONE" ||
@@ -1536,15 +1550,14 @@ func (controller *YoulongController) stepEntry(context TaskStepContext) TaskStep
 
 func (controller *YoulongController) stepInspect(context TaskStepContext) TaskStepResult {
 	if !youlongLeaseHeld(context, LeaseAction) {
+		block := ""
 		if controller.context.Valid() {
-			controller.markUnknown(context.Now, "inspect_scheduler_lease_missing")
-			return youlongStep(TaskStatusFailedSafe, "youlong_inspect_lease_missing",
-				"active_context_without_action_lease", time.Time{}, controller.day, nil)
+			block = "active_context_without_action_lease"
 		}
-		return youlongStep(TaskStatusFailedSafe, "youlong_inspect_lease_missing", "",
+		// Xem chú thích ở stepFinish.
+		return youlongStep(TaskStatusFailedSafe, "youlong_inspect_lease_missing", block,
 			time.Time{}, controller.day, nil)
 	}
-	controller.clearUnknown("inspect_scheduler_lease_missing")
 	packet, err := gsscript.BuildYoulongInspect(controller.day)
 	if err != nil {
 		controller.markUnknown(context.Now, "inspect_payload_invalid")
@@ -1561,11 +1574,11 @@ func (controller *YoulongController) stepInspect(context TaskStepContext) TaskSt
 
 func (controller *YoulongController) stepStart(context TaskStepContext) TaskStepResult {
 	if !youlongLeaseHeld(context, LeaseAction) || !youlongLeaseHeld(context, LeaseItem) {
-		controller.markUnknown(context.Now, "start_scheduler_lease_missing")
+		// Thiếu lease là chuyện của bộ lập lịch, không phải trạng thái không rõ.
+		// Xem chú thích ở stepFinish.
 		return youlongStep(TaskStatusFailedSafe, "youlong_start_lease_missing", "",
 			time.Time{}, controller.day, nil)
 	}
-	controller.clearUnknown("start_scheduler_lease_missing")
 	if !controller.ensureContext(context.State.Generation, context.Now, "start") {
 		controller.markUnknown(context.Now, "start_context_busy")
 		return youlongStep(TaskStatusParked, "youlong_start_context_busy", "",
@@ -1591,11 +1604,10 @@ func (controller *YoulongController) stepStart(context TaskStepContext) TaskStep
 
 func (controller *YoulongController) stepShow(context TaskStepContext) TaskStepResult {
 	if !youlongLeaseHeld(context, LeaseAction) || !youlongLeaseHeld(context, LeaseDialog) {
-		controller.markUnknown(context.Now, "show_scheduler_lease_missing")
+		// Xem chú thích ở stepFinish.
 		return youlongStep(TaskStatusFailedSafe, "youlong_show_lease_missing", "",
 			time.Time{}, controller.day, nil)
 	}
-	controller.clearUnknown("show_scheduler_lease_missing")
 	if controller.round < 1 || controller.round > 4 {
 		controller.latchExit("WAITING_DATA_OUTSIDE", "show_round_invalid")
 		return youlongStep(TaskStatusReady, "youlong_safe_exit_due", "show_round_invalid",
@@ -1620,11 +1632,10 @@ func (controller *YoulongController) stepShow(context TaskStepContext) TaskStepR
 func (controller *YoulongController) stepClaim(context TaskStepContext) TaskStepResult {
 	if !youlongLeaseHeld(context, LeaseAction) || !youlongLeaseHeld(context, LeaseItem) ||
 		!youlongLeaseHeld(context, LeaseDialog) {
-		controller.markUnknown(context.Now, "claim_scheduler_lease_missing")
+		// Xem chú thích ở stepFinish.
 		return youlongStep(TaskStatusFailedSafe, "youlong_claim_lease_missing", "",
 			time.Time{}, controller.day, nil)
 	}
-	controller.clearUnknown("claim_scheduler_lease_missing")
 	if !controller.acquireItemOwner(context.Now) {
 		controller.markUnknown(context.Now, "claim_item_owner_busy")
 		return youlongStep(TaskStatusParked, "youlong_claim_item_owner_busy", "",
@@ -1644,12 +1655,28 @@ func (controller *YoulongController) stepClaim(context TaskStepContext) TaskStep
 }
 
 func (controller *YoulongController) stepFinish(context TaskStepContext) TaskStepResult {
+	// THIẾU LEASE KHÔNG PHẢI LÀ TRẠNG THÁI KHÔNG RÕ.
+	//
+	// markUnknown là lời khai "tôi đã gửi một thứ và không biết server nhận
+	// chưa" — nó khởi động đồng hồ NeedsReconnect (youlongReconnectAfter = 90
+	// giây) và hết giờ thì phase8 DỰNG LẠI TOÀN BỘ PHIÊN. Nhưng ở đây chưa một
+	// byte nào rời máy: bộ lập lịch chỉ chưa cấp lease trong nhịp này, và nhịp
+	// sau nó cấp. Không có gì mơ hồ để đối chiếu.
+	//
+	// Đo trên phase17 (19/08/2026): 7 lần YOULONG_AUTHORITATIVE_RECONCILE_REQUIRED
+	// trên toàn hạm đội thì 6 lần mang đúng reason=finish_scheduler_lease_missing,
+	// và cả phiên chỉ có 5 lần SOAK_SESSION_END reason=bot_session_recovery —
+	// trong đó worker-stderr ghi rõ hai lần là
+	// "BOT_SESSION_RECOVERY: phase8:youlong_authoritative_reconcile". Nói cách
+	// khác, một lượt lập lịch lỡ nhịp đang trả giá bằng một lượt Bishop cộng một
+	// lượt vào GameServer.
+	//
+	// Trả về FailedSafe là đủ và đúng: bộ lập lịch tự thử lại vòng sau. Bốn chỗ
+	// còn lại (start, show, claim, inspect) bỏ markUnknown vì cùng một lý do.
 	if !youlongLeaseHeld(context, LeaseAction) || !youlongLeaseHeld(context, LeaseDialog) {
-		controller.markUnknown(context.Now, "finish_scheduler_lease_missing")
 		return youlongStep(TaskStatusFailedSafe, "youlong_finish_lease_missing", "",
 			time.Time{}, controller.day, nil)
 	}
-	controller.clearUnknown("finish_scheduler_lease_missing")
 	controller.ensureTerminalOutcome(controller.outcomeFromLedger())
 	if controller.finishIntent == "" {
 		controller.finishIntent = controller.intent("finish", controller.round, controller.terminalOutcome)

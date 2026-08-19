@@ -468,6 +468,7 @@ func (c *Coordinator) dispersePostTongMaster(tong *tongRuntime, master *roleStat
 	}
 	tong.masterDispersed = true
 	kin.relocationDone = false
+	kin.postTongDispersal = true
 	kin.relocationAttempts = 0
 	kin.relocationRetryAt = time.Time{}
 	kin.returnMapID = c.dispersalMapForRole(kin.spec.LeaderName, 0)
@@ -493,19 +494,29 @@ func (c *Coordinator) stepTongPostCreate(tong *tongRuntime, master *roleState, n
 		if tong.kinsWaitSince.IsZero() {
 			tong.kinsWaitSince = now
 		}
-		if now.Sub(tong.kinsWaitSince) < c.config.RosterStallTimeout {
-			return c.refreshTong(tong, now, "wait_all_kins")
+		// KẾT NẠP TỘC chạy NGAY, không chờ hết RosterStallTimeout — cùng lý do và
+		// cùng khuôn với stepKinPostCreate.
+		//
+		// Hạn 45 giây cũ chỉ chạy hết khi ALL_KIN_INFO vắng mặt LIÊN TỤC suốt 45
+		// giây. Nhưng chính bang làm nó nhấp nháy: mỗi lần refreshTong xin lại và
+		// gói về thì kinsWaitSince bị xoá, rồi lần kết nạp sau lại đặt nil. Đo
+		// trên phase16: ORG_TONG_KINS_STALLED = 0 lần trên toàn bộ phiên, tức
+		// đường dự phòng này CHƯA TỪNG mở.
+		//
+		// Kết nạp vốn không cần danh sách tộc của bang: Tong:JoinReply chỉ cần
+		// KinID và MemberID của tộc trưởng đích, cả hai nằm trong KINSTATE của
+		// chính người đó. Trần MAX_KIN_NUM vẫn được đếm lại trong
+		// stepTongInviteWithoutKins theo KINSTATE, và server kiểm lần nữa.
+		if plan, done := c.stepTongInviteWithoutKins(tong, master, now); !done {
+			return plan
 		}
-		if !tong.kinsStallLogged {
+		if now.Sub(tong.kinsWaitSince) >= c.config.RosterStallTimeout && !tong.kinsStallLogged {
 			tong.kinsStallLogged = true
 			c.log("ORG_TONG_KINS_STALLED", "tong", tong.spec.Name,
 				"master", master.info.RoleName,
 				"tong_id", uint32(snapshot.Kin.TongID),
 				"waited_seconds", int(now.Sub(tong.kinsWaitSince).Seconds()),
 				"action", "invite_without_all_kin_info")
-		}
-		if plan, done := c.stepTongInviteWithoutKins(tong, master, now); !done {
-			return plan
 		}
 		return c.refreshTong(tong, now, "wait_all_kins_after_invite")
 	}
@@ -570,18 +581,14 @@ func (c *Coordinator) stepTongInvite(tong *tongRuntime, kins *gstong.AllKinInfo,
 			continue
 		}
 		state := c.roleSnapshot(kinSpec.LeaderName)
-		// Mời được thì tộc trưởng phải online (server tra bằng PlayerID), đã có
-		// tộc, đang là tộc trưởng và tộc chưa thuộc bang nào.
-		if state == nil || !state.online || state.snapshot.PlayerID == 0 ||
-			state.snapshot.Kin.KinID == 0 || state.snapshot.Kin.Figure != 1 ||
-			state.snapshot.Kin.TongID != 0 {
+		if !tongAdmitCandidate(state) {
 			continue
 		}
 		if last, invited := tong.invited[strings.ToLower(kinName)]; invited &&
 			now.Sub(last) < c.config.InviteTTL {
 			continue
 		}
-		packet, err := gsscript.BuildTongInvite(state.snapshot.PlayerID)
+		packet, err := gsscript.BuildTongAdmitKin(state.snapshot.Kin.KinID, state.snapshot.Kin.MemberID)
 		if err != nil {
 			c.log("ORG_INVITE_BUILD_FAIL", "type", "tong", "tong", tong.spec.Name,
 				"target_kin", kinName, "error", err.Error())
@@ -590,7 +597,9 @@ func (c *Coordinator) stepTongInvite(tong *tongRuntime, kins *gstong.AllKinInfo,
 		c.setTongState(tong, tongInviteKins, now, "invite_kin")
 		c.log("ORG_INVITE_SENT", "type", "tong", "tong", tong.spec.Name,
 			"target_kin", kinName, "target", kinSpec.LeaderName,
-			"target_player_id", uint32(state.snapshot.PlayerID))
+			"target_kin_id", uint32(state.snapshot.Kin.KinID),
+			"target_member_id", uint32(state.snapshot.Kin.MemberID),
+			"method", "join_reply")
 		return Plan{
 			Packets: [][]byte{packet},
 			State:   tongInviteKins.String(),
@@ -599,6 +608,22 @@ func (c *Coordinator) stepTongInvite(tong *tongRuntime, kins *gstong.AllKinInfo,
 		}, false
 	}
 	return Plan{}, true
+}
+
+// tongAdmitCandidate cho biết một tộc trưởng có thể được ĐƯA THẲNG vào bang
+// bằng Tong:JoinReply không.
+//
+// Ba điều kiện, và KHÔNG có điều kiện nào về vị trí hay máy chủ: server chỉ đọc
+// KKin.GetKin(nKinId) — dữ liệu tộc dùng chung cho mọi GameServer. Xem
+// gsscript.BuildTongAdmitKin.
+//
+// Vẫn đòi online: KinID và MemberID lấy từ KINSTATE của chính tộc trưởng đó, và
+// một ảnh chụp của phiên đã đóng có thể nói sai về TongID. Đòi online là cách
+// rẻ nhất để chắc rằng ba con số này vừa được server xác nhận.
+func tongAdmitCandidate(state *roleState) bool {
+	return state != nil && state.online &&
+		state.snapshot.Kin.KinID != 0 && state.snapshot.Kin.MemberID != 0 &&
+		state.snapshot.Kin.Figure == 1 && state.snapshot.Kin.TongID == 0
 }
 
 // stepTongInviteWithoutKins mời tộc khi ALL_KIN_INFO chưa về.
@@ -638,16 +663,14 @@ func (c *Coordinator) stepTongInviteWithoutKins(tong *tongRuntime, master *roleS
 			continue
 		}
 		state := c.roleSnapshot(kinSpec.LeaderName)
-		if state == nil || !state.online || state.snapshot.PlayerID == 0 ||
-			state.snapshot.Kin.KinID == 0 || state.snapshot.Kin.Figure != 1 ||
-			state.snapshot.Kin.TongID != 0 {
+		if !tongAdmitCandidate(state) {
 			continue
 		}
 		if last, invited := tong.invited[strings.ToLower(kinName)]; invited &&
 			now.Sub(last) < c.config.InviteTTL {
 			continue
 		}
-		packet, err := gsscript.BuildTongInvite(state.snapshot.PlayerID)
+		packet, err := gsscript.BuildTongAdmitKin(state.snapshot.Kin.KinID, state.snapshot.Kin.MemberID)
 		if err != nil {
 			c.log("ORG_INVITE_BUILD_FAIL", "type", "tong", "tong", tong.spec.Name,
 				"target_kin", kinName, "error", err.Error(), "source", "no_all_kin_info")
@@ -656,7 +679,9 @@ func (c *Coordinator) stepTongInviteWithoutKins(tong *tongRuntime, master *roleS
 		c.setTongState(tong, tongInviteKins, now, "invite_kin")
 		c.log("ORG_INVITE_SENT", "type", "tong", "tong", tong.spec.Name,
 			"target_kin", kinName, "target", kinSpec.LeaderName,
-			"target_player_id", uint32(state.snapshot.PlayerID),
+			"target_kin_id", uint32(state.snapshot.Kin.KinID),
+			"target_member_id", uint32(state.snapshot.Kin.MemberID),
+			"method", "join_reply",
 			"joined", joined, "source", "no_all_kin_info")
 		return Plan{
 			Packets: [][]byte{packet},

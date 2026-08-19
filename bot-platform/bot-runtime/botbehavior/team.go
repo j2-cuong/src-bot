@@ -119,6 +119,37 @@ const teamSendRetry = 2 * time.Second
 const teamMembershipSnapshotGrace = 30 * time.Second
 const teamMemberMutationTimeout = 5 * time.Second
 const teamReplyHistoryTTL = 30 * time.Second
+
+// teamInviteWorkflowGrace là hạn TỐI ĐA mà một lời mời vào đội chịu nhường
+// đường cho làn vật phẩm. Hết hạn thì gói trả lời đi, bất kể chế đồ/cường hoá
+// còn đang chạy.
+//
+// XẾP HÀNG PHẢI CÓ ĐÁY — và ở đây nó chưa từng có. workflowGate đóng khi
+// itemWorkflowInFlight(), mà chu kỳ chế đồ/cường hoá của một nhân vật cấp 80
+// gần như KHÔNG BAO GIỜ rỗng: riêng phase17 có 13.288 CRAFT_SENT và 12.901
+// CRAFT_RESULT_OK trong 23 phút. Nhánh cũ hẹn lại đúng teamSendRetry = 2 giây
+// mỗi lần cổng đóng, nên nó quay vòng chứ không tiến.
+//
+// Đo trên phase17 (19/08/2026): 1.050 TEAM_INVITE_ACCEPT_SCHEDULED nhưng chỉ 70
+// TEAM_REPLY_SENT — 93% lời mời KHÔNG BAO GIỜ được trả lời. Nhân vật TiểuLongNữ
+// (char_id=10c2822e32c8) nhận lời mời của tộc trưởng QuáchTĩnh liên tục từ
+// 11:06 tới hết log, mỗi lần đều là bộ ba
+// TEAM_INVITE_RECEIVED -> TEAM_INVITE_QUEUED reason=item_workflow ->
+// TEAM_INVITE_ACCEPT_SCHEDULED delay_ms=2000, và không một gói trả lời nào.
+// Phía kia, QuáchTĩnh dao động vô hạn giữa invite_members và team_invite
+// (reason=TiểuLongNữ) nên KHÔNG BAO GIỜ tới lượt gửi lời mời VÀO TỘC. Đó chính
+// là "nhân vật đứng im ở Vân Trung Trấn" và "14 thành viên chưa vào tộc".
+//
+// Hai mươi giây: dài hơn hẳn một giao dịch chế đồ hay cường hoá đơn lẻ (đo được
+// dưới 3 giây trên cùng bộ log), nên trường hợp thường vẫn nhường đúng như
+// trước; nhưng ngắn hơn nhiều so với hạn sống 180-360 giây của lời mời phía
+// server, nên gói trả lời vẫn còn hiệu lực khi nó đi.
+//
+// Gửi kèm lúc làn vật phẩm đang bận là AN TOÀN: gói trả lời chỉ là một gói nhỏ
+// trên làn hành động, còn chế đồ và cường hoá là thao tác cục bộ trên túi đồ
+// của chính nhân vật. Vào PT không đụng tới giao dịch nào đang chạy — chính lập
+// luận đã dùng cho nhánh RitualActive trong Bot.SetWorkflowGate.
+const teamInviteWorkflowGrace = 20 * time.Second
 const teamReplyPruneInterval = 30 * time.Second
 const teamPendingJoinLimit = 16
 
@@ -434,10 +465,20 @@ func (t *TeamState) onInvite(payload []byte, now time.Time) {
 		delay = teamSendRetry
 		t.log.Event("TEAM_INVITE_QUEUED", "reason", "item_workflow", "leader", invite.Name)
 	}
+	// Lời mời LẶP LẠI của CÙNG một người mời giữ nguyên mốc nhận đầu tiên.
+	//
+	// Đội trưởng gửi lại mỗi InviteInterval, và nhánh cũ đặt
+	// pendingInviteReceivedAt = now ở mỗi lần. Mốc đó vừa là gốc của hạn
+	// teamRequestTTL vừa là gốc của teamInviteWorkflowGrace, nên đẩy nó về hiện
+	// tại mỗi 2-5 giây làm cả hai hạn KHÔNG BAO GIỜ trôi hết — đúng cái làm cho
+	// 1.050 lịch hẹn chỉ sinh ra 70 gói gửi. Giữ mốc cũ thì đồng hồ mới chạy.
+	if t.pendingInvite.LeaderID != invite.LeaderID || t.pendingInviteReceivedAt.IsZero() {
+		t.pendingInviteReceivedAt = now
+	}
 	t.pendingInvite = invite
-	t.pendingInviteReceivedAt = now
 	t.pendingReplyAt = now.Add(delay)
-	t.log.Event("TEAM_INVITE_ACCEPT_SCHEDULED", "leader", invite.Name, "delay_ms", delay.Milliseconds())
+	t.log.Event("TEAM_INVITE_ACCEPT_SCHEDULED", "leader", invite.Name, "delay_ms", delay.Milliseconds(),
+		"waited_ms", elapsedSince(now, t.pendingInviteReceivedAt).Milliseconds())
 }
 
 // onJoinRequest xử lý trường hợp ngược lại: người chơi xin vào đội của bot khi
@@ -715,8 +756,15 @@ func (t *TeamState) Tick(now time.Time) bool {
 		return false
 	}
 	if t.workflowGate != nil && !t.workflowGate() {
-		t.pendingReplyAt = now.Add(teamSendRetry)
-		return false
+		waited := elapsedSince(now, t.pendingInviteReceivedAt)
+		if waited < teamInviteWorkflowGrace {
+			t.pendingReplyAt = now.Add(teamSendRetry)
+			return false
+		}
+		// Hết hạn nhường đường: đi tiếp và gửi. Xem teamInviteWorkflowGrace.
+		t.log.Event("TEAM_INVITE_WORKFLOW_OVERRIDE", "leader", invite.Name,
+			"waited_ms", waited.Milliseconds(),
+			"grace_ms", teamInviteWorkflowGrace.Milliseconds())
 	}
 	if t.inviteGate != nil && !t.inviteGate(invite.Name) {
 		t.pendingInvite = gsteam.Invite{}
@@ -735,6 +783,12 @@ func (t *TeamState) Tick(now time.Time) bool {
 		return true
 	}
 	t.repliedTo[invite.LeaderID] = now
+	// Gói đã đi thì lời mời này khép lại. Phải xoá cả pendingInviteReceivedAt:
+	// nhánh "giữ mốc cũ" trong onInvite dùng nó làm gốc đồng hồ, và một mốc còn
+	// sót từ lời mời TRƯỚC sẽ làm lời mời SAU bị teamRequestTTL loại ngay khi
+	// vừa tới.
+	t.pendingInvite = gsteam.Invite{}
+	t.pendingInviteReceivedAt = time.Time{}
 	t.expectMembershipSnapshot(now, false)
 	// Server không trả lời gì khi từ chối gói này, nên im lặng sau đây là bình
 	// thường. Chỉ SELF_INFO tới mới xác nhận là đã vào đội.

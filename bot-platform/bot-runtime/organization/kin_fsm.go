@@ -104,11 +104,20 @@ type kinRuntime struct {
 	createRefreshRevision  uint64
 	createConfirmed        bool
 	relocationDone         bool
-	returnMapID            int32
-	relocationAttempts     int
-	relocationRetryAt      time.Time
-	kinFullLogged          bool
-	blockedReason          string
+	// postTongDispersal đánh dấu chuyến ĐI VỀ sau nghi thức lập bang, để nó
+	// không ăn một suất của trần MaxConcurrentKinRituals.
+	//
+	// Trần đó là hạn ngạch VÀO nghi thức ở Dương Châu. Bang chủ đang làm nghi
+	// thức lập bang vốn không tính vào trần này (relocationDone = true,
+	// party rỗng), nên chuyến đi về của chính nó cũng không được tính — nếu
+	// không thì sáu bang chủ rời Dương Châu sẽ khoá sáu trên tám suất, đúng
+	// vào lúc 19 tộc còn lại đang xếp hàng chờ tới lượt lập tộc.
+	postTongDispersal  bool
+	returnMapID        int32
+	relocationAttempts int
+	relocationRetryAt  time.Time
+	kinFullLogged      bool
+	blockedReason      string
 	// lastReason là lý do của nhịp GẦN NHẤT, kể cả khi tộc không bị "blocked".
 	// Danh sách Tộc/Bang trong Thẻ Admin trước đây chỉ in được tên trạng thái
 	// ("wait_party, chưa lập"), không cho biết đang chờ CÁI GÌ — mà chờ người,
@@ -196,6 +205,7 @@ func (c *Coordinator) resetCompletedKinForRole(role, reason string) {
 	kin.createRefreshRevision = 0
 	kin.createConfirmed = false
 	kin.relocationDone = false
+	kin.postTongDispersal = false
 	kin.returnMapID = 0
 	kin.relocationAttempts = 0
 	kin.relocationRetryAt = time.Time{}
@@ -427,6 +437,7 @@ func (c *Coordinator) stepKinLocked(kin *kinRuntime, leader *roleState, now time
 						reason = "preexisting_tong_member"
 					}
 					kin.relocationDone = true
+					kin.postTongDispersal = false
 					c.setKinState(kin, kinInviteMembers, now, reason)
 					return c.stepKinPostCreate(kin, leader, now)
 				}
@@ -721,6 +732,7 @@ func (c *Coordinator) stepKinReturn(kin *kinRuntime, leader *roleState, now time
 		if c.ritualPartyReleased(kin.party) {
 			clearKinParty(kin)
 			kin.relocationDone = true
+			kin.postTongDispersal = false
 			c.setKinState(kin, kinInviteMembers, now, "transport_team_dismissed")
 			return c.stepKinPostCreate(kin, leader, now)
 		}
@@ -747,18 +759,47 @@ func (c *Coordinator) partyAtMap(party []string, mapID int32) bool {
 	return true
 }
 
+// kinRitualSlotAvailable cho biết còn suất làm nghi thức ở Dương Châu không.
+//
+// Trần MaxConcurrentKinRituals là hạn ngạch CHỖ ĐỨNG THẬT ở map 26, nơi mọi
+// nghi thức lập tộc đều đi tới cùng một NPC Đặc sứ. Vì thế phép đếm phải hỏi
+// "còn ai đang thật sự ở đó" chứ không hỏi "FSM nào chưa chạy xong".
+//
+// Chốt sống còn là leader.online ở NHÁNH ĐẦU. Bản trước đếm suất chỉ theo
+// kin.state, nên một tộc trưởng rớt mạng giữa nghi thức giữ suất đó VĨNH VIỄN:
+//
+//   - stepKin chỉ chạy khi chính tộc trưởng online, nên FSM đứng nguyên tại chỗ;
+//   - dropIntentsFor cố ý KHÔNG huỷ khi state >= kinCreate (gói CreateKin có thể
+//     đang bay, huỷ ở đây sẽ làm lượt sau gửi lần hai);
+//   - sweepAbsentKinLeaders chỉ quét state == kinWaitSelf, không chạm tới đây.
+//
+// Ba đường đó cộng lại thành một suất không ai trả. Tám lần như vậy là toàn hạm
+// đội ngừng lập tộc mà không một dòng log nào nói vì sao. Đo trên phase14:
+// 7/24 tộc trưởng phải kết nối lại, riêng pavirim ba lần, tất cả đều
+// reason=bot_session_recovery.
+//
+// Không cần lo tộc đang dở bị mất suất khi tộc trưởng quay lại: cổng này CHỈ
+// được hỏi ở kinWaitParty. Tộc đã qua bước đó không xin suất lần nữa.
 func (c *Coordinator) kinRitualSlotAvailable(current *kinRuntime) bool {
 	active := 0
 	for _, kin := range c.kins {
 		if kin == current {
 			continue
 		}
+		// Chuyến đi VỀ sau nghi thức lập bang không phải một suất nghi thức: nó
+		// đang rời Dương Châu chứ không xin vào. Xem kinRuntime.postTongDispersal.
+		if kin.postTongDispersal {
+			continue
+		}
+		leader := c.roleSnapshot(kin.spec.LeaderName)
+		if leader == nil || !leader.online {
+			continue
+		}
 		if kin.state >= kinBuildParty && kin.state <= kinCreateReconcile {
 			active++
 			continue
 		}
-		leader := c.roleSnapshot(kin.spec.LeaderName)
-		if len(kin.party) != 0 && !kin.relocationDone && leader != nil && leader.online &&
+		if len(kin.party) != 0 && !kin.relocationDone &&
 			leader.snapshot.MapTemplateID == c.config.YangzhouMapID {
 			active++
 		}
@@ -1075,22 +1116,39 @@ func (c *Coordinator) stepKinPostCreate(kin *kinRuntime, leader *roleState, now 
 		if kin.rosterWaitSince.IsZero() {
 			kin.rosterWaitSince = now
 		}
-		if now.Sub(kin.rosterWaitSince) < c.config.RosterStallTimeout {
-			return c.refreshKin(kin, now, "wait_roster")
+		// MỜI NGƯỜI chạy NGAY, không chờ hết RosterStallTimeout.
+		//
+		// Hạn 45 giây cũ dựa trên giả định "roster vắng mặt là sự cố hiếm, chờ một
+		// lúc rồi hẵng đi đường vòng". Giả định đó sai: chính bot làm roster rỗng.
+		// Kin:MemberAdd_C2, Kin:Member2Regular_C2 và Kin:SetAssistant_C2 đều đặt
+		// o.kinRoster = nil để buộc đọc lại. Một tộc đang tuyển người vì thế rơi
+		// vào nhịp nil → BASEINFO → nil, và mỗi lần roster hợp lệ trở lại là
+		// rosterWaitSince bị xoá — đồng hồ 45 giây không bao giờ chạy hết.
+		//
+		// Đo trên phase15: 59 lần ORG_KIN_INVITE_WAIT reason=roster_missing và
+		// ĐÚNG 0 lần ORG_KIN_ROSTER_STALLED, tức đường dự phòng chưa từng mở. Tộc
+		// HuyếtẢnh đứng ở FSM assistant với 4/42 người trong khi LýMạcSầu đứng
+		// ngay cạnh tộc trưởng mà không bao giờ được mời.
+		//
+		// Mời người vốn KHÔNG cần roster: nó chỉ cần PlayerID và tên của người
+		// được mời, cả hai nằm trong ảnh chụp của chính người đó. Mọi van tiết chế
+		// vẫn nguyên (InviteTTL 5 phút mỗi mục tiêu, đòi mục tiêu online và chưa có
+		// tộc theo KINSTATE), và server còn kiểm lại lần nữa trong Kin:InviteAdd_GS2.
+		if plan, done := c.stepKinManualInvite(kin, leader, now); !done {
+			return plan
 		}
-		if !kin.rosterStallLogged {
+		if plan, done := c.stepKinInviteWithoutRoster(kin, leader, now); !done {
+			return plan
+		}
+		// Hết người để mời thì mới quay lại xin roster. Hạn 45 giây giờ chỉ còn
+		// dùng để GHI LOG một lần, không còn chặn việc mời.
+		if now.Sub(kin.rosterWaitSince) >= c.config.RosterStallTimeout && !kin.rosterStallLogged {
 			kin.rosterStallLogged = true
 			c.log("ORG_KIN_ROSTER_STALLED", "kin", kin.spec.Name,
 				"leader", leader.info.RoleName, "reason", reason,
 				"kin_id", uint32(snapshot.Kin.KinID),
 				"waited_seconds", int(now.Sub(kin.rosterWaitSince).Seconds()),
 				"action", "invite_without_roster")
-		}
-		if plan, done := c.stepKinManualInvite(kin, leader, now); !done {
-			return plan
-		}
-		if plan, done := c.stepKinInviteWithoutRoster(kin, leader, now); !done {
-			return plan
 		}
 		return c.refreshKin(kin, now, "wait_roster_after_invite")
 	}

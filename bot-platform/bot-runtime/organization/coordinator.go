@@ -155,6 +155,15 @@ type Coordinator struct {
 	// startedAt là mốc để đo "trưởng tộc chưa bao giờ online". Xem
 	// sweepAbsentKinLeaders.
 	startedAt time.Time
+	// tongGateNotes nhớ lần gần nhất đã ghi lý do BANG CHƯA ĐƯỢC LẬP cho một bang
+	// chủ, để không in lại cùng một lý do mỗi nhịp. Xem noteTongGate.
+	tongGateNotes map[string]tongGateNote
+}
+
+// tongGateNote là lý do và mốc của lần ghi gần nhất cho một bang chủ.
+type tongGateNote struct {
+	reason string
+	at     time.Time
 }
 
 // New tạo coordinator từ cấu hình và catalog đã dựng.
@@ -172,6 +181,7 @@ func New(config Config, catalog *Catalog) *Coordinator {
 		lastFriendAction: make(map[string]time.Time),
 		friendTokens:     float64(config.FriendshipPacketBurst),
 		startedAt:        time.Now(),
+		tongGateNotes:    make(map[string]tongGateNote),
 	}
 	for _, number := range catalog.TeamNumbers() {
 		spec, _ := catalog.Team(number)
@@ -1367,6 +1377,17 @@ type KinSummary struct {
 	// MasterName / MasterPlayerID là bang chủ của bang mà tộc này thuộc về.
 	MasterName     string
 	MasterPlayerID uint32
+	// TongState là trạng thái FSM của BANG, và TongBlockReason là lý do nhịp gần
+	// nhất của nó.
+	//
+	// Thiếu hai trường này thì bảng Kiểm tra không phân biệt được hai tình huống
+	// hoàn toàn khác nhau mà cùng in ra "CHUA VAO BANG": bang đã tồn tại nhưng
+	// chưa kết nạp tộc này, và bang CHƯA HỀ ĐƯỢC LẬP. Đo trên phase17: 9 tộc
+	// "chưa vào bang" gồm 5 tộc thuộc nhóm thứ nhất (VânMộng, HắcMinh) và 4 tộc
+	// thuộc nhóm thứ hai (XíchDiễm) — hai nhóm cần hai cách sửa khác hẳn nhau,
+	// nhưng báo cáo cũ in y hệt.
+	TongState       string
+	TongBlockReason string
 	// OnlineMembers / MissingMembers chỉ tính nhân vật cấu hình ĐANG ONLINE:
 	// người đã vào tộc và người chưa. Đây là số liệu mà mục Kiểm tra của Thẻ
 	// Admin cần, và cũng là thứ ghi ra statusKinServer.txt.
@@ -1480,6 +1501,7 @@ func (c *Coordinator) KinSummaries() []KinSummary {
 			missingMembers = append(missingMembers, name)
 		}
 		masterName, masterPlayerID := "", uint32(0)
+		tongState, tongBlockReason := "", ""
 		if kin.spec.TongName != "" {
 			if tong, ok := c.catalog.Tong(kin.spec.TongName); ok {
 				if masterKin, ok := c.catalog.Kin(tong.MasterKin); ok {
@@ -1488,6 +1510,10 @@ func (c *Coordinator) KinSummaries() []KinSummary {
 						masterPlayerID = uint32(master.snapshot.PlayerID)
 					}
 				}
+			}
+			if runtime := c.tongs[strings.ToLower(kin.spec.TongName)]; runtime != nil {
+				tongState = runtime.state.String()
+				tongBlockReason = runtime.blockedReason
 			}
 		}
 		summaries = append(summaries, KinSummary{
@@ -1507,6 +1533,8 @@ func (c *Coordinator) KinSummaries() []KinSummary {
 			InTong:          inTong,
 			MasterName:      masterName,
 			MasterPlayerID:  masterPlayerID,
+			TongState:       tongState,
+			TongBlockReason: tongBlockReason,
 			OnlineMembers:   onlineMembers,
 			MissingMembers:  missingMembers,
 		})
@@ -1705,6 +1733,13 @@ func (c *Coordinator) KinStatusReport(now time.Time) string {
 		fmt.Fprintf(&builder, "--- Toc %s ---\n", summary.Name)
 		fmt.Fprintf(&builder, "  Bang            : %s (%s)\n", tong, inTong)
 		fmt.Fprintf(&builder, "  Bang chu        : %s\n", master)
+		if summary.TongState != "" {
+			line := summary.TongState
+			if summary.TongBlockReason != "" {
+				line += " (" + summary.TongBlockReason + ")"
+			}
+			fmt.Fprintf(&builder, "  FSM bang        : %s\n", line)
+		}
 		fmt.Fprintf(&builder, "  Toc truong      : %s (%s)\n", summary.Leader, leaderPresence)
 		fmt.Fprintf(&builder, "  Trang thai      : %s / FSM %s\n", created, summary.State)
 		if summary.BlockReason != "" {
@@ -1729,4 +1764,60 @@ func joinOrDash(values []string) string {
 		return "-"
 	}
 	return strings.Join(values, ", ")
+}
+
+// tongGateNoteInterval là khoảng cách tối thiểu giữa hai lần in cùng một lý do
+// "bang chưa lập được".
+const tongGateNoteInterval = 60 * time.Second
+
+// noteTongGate ghi lại ĐÚNG điều kiện đang chặn việc lập bang.
+//
+// Vì sao phải có: khi tongTaskPending trả về false, mọi tác vụ GUILD_* của bang
+// chủ chỉ hiện block_reason=organization_peer_or_snapshot_pending — một câu nói
+// "không có việc gì", giống hệt nhau cho mười nguyên nhân khác nhau. Đo trên
+// phase17 (19/08/2026): bang XíchDiễm KHÔNG XUẤT HIỆN một lần nào trong toàn bộ
+// 717MB log — không ORG_STATE_CHANGE, không ORG_INVITE_SENT — trong khi bang chủ
+// MộDungPhục online suốt 23 phút, đã lập xong tộc ViêmLong lúc 11:00:41
+// (ORG_MEMBERSHIP_AUTHORITATIVE kin_id=2574329591 member_id=1 tong_id=0
+// figure=toc_truong) và đứng yên ở thôn nhà map 4. Bốn tộc XíchDiễm vì thế nằm
+// trong nhóm "chưa vào bang" mà không một dòng log nào nói vì sao.
+//
+// Đây là chỗ DUY NHẤT biết câu trả lời, vì nó nhìn thấy cả bốn cổng cùng lúc.
+// Ghi có tiết chế: chỉ khi lý do ĐỔI, hoặc mỗi tongGateNoteInterval.
+func (c *Coordinator) noteTongGate(role string, tong *tongRuntime, state *roleState,
+	reason string, now time.Time) {
+
+	if c.tongGateNotes == nil {
+		c.tongGateNotes = make(map[string]tongGateNote)
+	}
+	key := strings.ToLower(strings.TrimSpace(role))
+	previous, seen := c.tongGateNotes[key]
+	if seen && previous.reason == reason && now.Sub(previous.at) < tongGateNoteInterval {
+		return
+	}
+	c.tongGateNotes[key] = tongGateNote{reason: reason, at: now}
+	fields := []any{"role", role, "reason", reason}
+	if tong != nil {
+		fields = append(fields, "tong", tong.spec.Name, "tong_state", tong.state.String(),
+			"master_kin", tong.spec.MasterKin, "party_size", len(tong.party),
+			"required_party", c.config.TongPartySize)
+	} else if state != nil {
+		fields = append(fields, "tong", state.info.TongName)
+	}
+	if state != nil {
+		fields = append(fields, "online", state.online,
+			"player_id", uint32(state.snapshot.PlayerID),
+			"camp", uint8(state.snapshot.Camp), "camp_valid", state.snapshot.Camp.Valid(),
+			"kin_id", uint32(state.snapshot.Kin.KinID),
+			"kin_figure", uint8(state.snapshot.Kin.Figure),
+			"tong_id", uint32(state.snapshot.Kin.TongID),
+			"generation", state.snapshot.Generation)
+	}
+	if ownKin := c.kinForLeader(role); ownKin != nil {
+		fields = append(fields, "own_kin", ownKin.spec.Name,
+			"own_kin_state", ownKin.state.String(),
+			"own_kin_relocation_done", ownKin.relocationDone,
+			"own_kin_party_size", len(ownKin.party))
+	}
+	c.log("ORG_TONG_GATE_BLOCKED", fields...)
 }

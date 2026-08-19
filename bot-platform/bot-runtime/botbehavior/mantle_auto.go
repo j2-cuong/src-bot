@@ -40,9 +40,22 @@ const (
 	// cùng một phiên soak.
 	mantleAutoSuccessInterval = 20 * time.Minute
 	// mantleUpgradeInterval là khoảng cách tối thiểu giữa hai lượt ĐỔI phi phong
-	// lên cấp cao hơn. Chỉ áp dụng khi nhân vật ĐANG mặc phi phong và dấu vân
-	// tay tài phú đã đổi — xem mantleWealthFingerprint.
-	mantleUpgradeInterval = 15 * time.Minute
+	// lên cấp cao hơn. Chỉ áp dụng khi nhân vật ĐANG mặc phi phong và ĐIỂM TÀI
+	// PHÚ đã TĂNG — xem mantleWealthScore.
+	//
+	// Hạ 15 phút -> 4 phút. Mười lăm phút được chọn khi cổng còn là "dấu vân tay
+	// đổi", mà dấu vân tay đổi theo MỌI thao tác túi đồ nên nó gần như luôn true
+	// và con số 15 phút là van tiết chế duy nhất. Cổng bây giờ là "điểm tài phú
+	// TĂNG", tức chỉ mở khi nhân vật thật sự chế được món tốt hơn hoặc đập thêm
+	// một mức cường hoá — bản thân nó đã là van, nên hạn thời gian chỉ còn cần
+	// chặn hai lượt dính nhau.
+	//
+	// Đo trên phase17 (19/08/2026): trong 23 phút chỉ có ĐÚNG MỘT lượt nâng cấp
+	// cho mỗi nhân vật, và cả hai lượt của DươngQuá (11:02:20 -> 11:21:35) lẫn
+	// HoàngDung (11:01:25 -> 11:20:41) rơi vào đúng mốc sớm nhất mà hạn 15 phút
+	// cho phép. Nói cách khác hạn này chính là thứ đang giữ nhân vật ở phi phong
+	// cấp thấp, không phải server.
+	mantleUpgradeInterval = 4 * time.Minute
 	// mantleAutoTaskPoll là nhịp task BUY_MANTLE nhìn lại khi lượt đang chạy do
 	// MantleController giữ, hoặc khi cầu ops vừa từ chối.
 	mantleAutoTaskPoll = 30 * time.Second
@@ -74,41 +87,44 @@ func (b *Bot) mantleWorn() (bool, bool) {
 		int(item.Template.Detail) == grantqueue.MantleDetail, true
 }
 
-// mantleWealthFingerprint tóm tắt PHẦN TÀI PHÚ MÀ BOT TỰ THAY ĐỔI ĐƯỢC: từng ô
-// trang bị đang mặc, kèm số lần cường hoá và cờ cải trang của nó.
+// mantleWealthScore tóm tắt PHẦN TÀI PHÚ MÀ BOT TỰ THAY ĐỔI ĐƯỢC thành một số
+// ĐƠN ĐIỆU TĂNG: mỗi ô trang bị đang mặc góp cấp món, số lần cường hoá và số
+// lần cường hoá cao cấp của nó.
 //
-// Vì sao cần: cấp phi phong được suy ra từ tài phú (bot_item_grant.lua:
-// MantleLevelForWealth), mà tài phú của bot chỉ nhích khi nó chế được món tốt
-// hơn hoặc đập thêm một mức cường hoá. Phía Go không đọc được con số tài phú
-// của server, nhưng nó THẤY chính hai thứ sinh ra con số đó. Dấu vân tay đổi là
-// điều kiện đủ để đi hỏi lại "có đổi được phi phong cấp cao hơn không".
+// Vì sao phải là ĐIỂM chứ không phải DẤU VÂN TAY: cấp phi phong được server suy
+// ra từ tài phú (bot_item_grant.lua: MantleLevelForWealth), mà tài phú chỉ NHÍCH
+// LÊN khi bot chế được món tốt hơn hoặc đập thêm một mức. Bản trước dùng một
+// hàm băm của cùng bộ dữ liệu đó, nên nó đổi cả khi tài phú GIỮ NGUYÊN hoặc
+// GIẢM — tháo một món ra rồi mặc lại, hay hoán vị hai ô, đều sinh dấu mới. Cổng
+// vì thế gần như luôn mở và thứ duy nhất còn tiết chế là hạn thời gian; đó là lý
+// do phải để hạn tới 15 phút, và cũng là lý do phi phong nâng cấp quá chậm.
 //
-// Ô phi phong ĐƯỢC tính vào dấu vân tay, có chủ ý. Yêu cầu là "mặc xong phi
-// phong thì kiểm lại tài phú, mua được cấp cao hơn thì đổi luôn": chính chiếc
-// phi phong vừa mặc cũng cộng vào tài phú, nên nó phải làm dấu vân tay đổi để
-// sinh ra ĐÚNG MỘT lượt kiểm lại nữa. Lượt đó ghim lại dấu vân tay sau khi mặc,
-// nên chuỗi tự dừng chứ không quay vòng.
-func (b *Bot) mantleWealthFingerprint() (uint64, bool) {
+// Ô phi phong ĐƯỢC tính vào điểm, có chủ ý. Yêu cầu là "mặc xong phi phong thì
+// kiểm lại tài phú, mua được cấp cao hơn thì đổi luôn": chính chiếc phi phong
+// vừa mặc cũng cộng vào tài phú, nên nó phải làm điểm tăng để sinh ra ĐÚNG MỘT
+// lượt kiểm lại nữa. Lượt đó ghim lại điểm sau khi mặc, nên chuỗi tự dừng chứ
+// không quay vòng.
+//
+// Trọng số chỉ cần đúng THỨ TỰ, không cần khớp công thức của server: nó chỉ
+// dùng để trả lời "đã khá hơn lần trước chưa".
+func (b *Bot) mantleWealthScore() (uint64, bool) {
 	if b == nil || b.inventory == nil {
 		return 0, false
 	}
-	var fingerprint uint64
+	var score uint64
 	seen := false
 	for _, item := range b.inventory.Snapshot() {
 		if item.Room != gsitem.RoomEquip || item.Y != 0 {
 			continue
 		}
 		seen = true
-		// Trộn theo ô để hai món hoán vị nhau không cho cùng một dấu.
-		fingerprint = fingerprint*1000003 +
-			uint64(item.X)<<40 ^ uint64(item.Template.Genre)<<32 ^
-			uint64(item.Template.Detail)<<24 ^ uint64(item.Template.Particular)<<12 ^
-			uint64(item.Template.Level)<<6 ^ uint64(item.Enhance)<<1 ^ uint64(item.Strengthen)
+		score += uint64(item.Template.Level)*8 +
+			uint64(item.Enhance)*4 + uint64(item.Strengthen)*2
 	}
 	if !seen {
 		return 0, false
 	}
-	return fingerprint, true
+	return score, true
 }
 
 // mantleUpgradeDue cho biết có đáng đi Tiền Trang hỏi lại phi phong hay không
@@ -117,27 +133,32 @@ func (b *Bot) mantleUpgradeDue(now time.Time) bool {
 	if b == nil {
 		return false
 	}
-	fingerprint, known := b.mantleWealthFingerprint()
-	if !known || fingerprint == b.mantleWealthSeen {
+	score, known := b.mantleWealthScore()
+	if !known {
 		return false
 	}
 	if b.mantleWealthSeen == 0 {
-		// Lần đầu biết dấu vân tay trong phiên này: ghi lại làm mốc, đừng biến
-		// mỗi lần đăng nhập thành một chuyến đi Tiền Trang.
-		b.mantleWealthSeen = fingerprint
+		// Lần đầu biết điểm trong phiên này: ghi lại làm mốc, đừng biến mỗi lần
+		// đăng nhập thành một chuyến đi Tiền Trang.
+		b.mantleWealthSeen = score
 		b.mantleLastRunAt = now
+		return false
+	}
+	// CHỈ ĐI KHI TÀI PHÚ ĐÃ KHÁ HƠN. Bằng hoặc kém thì cấp phi phong server cấp
+	// cũng không thể cao hơn, đi Tiền Trang chỉ tốn một chuyến.
+	if score <= b.mantleWealthSeen {
 		return false
 	}
 	return b.mantleLastRunAt.IsZero() || now.Sub(b.mantleLastRunAt) >= mantleUpgradeInterval
 }
 
-// noteMantleRunArmed ghim dấu vân tay tài phú tại thời điểm mở lượt.
+// noteMantleRunArmed ghim điểm tài phú tại thời điểm mở lượt.
 func (b *Bot) noteMantleRunArmed(now time.Time) {
 	if b == nil {
 		return
 	}
-	if fingerprint, known := b.mantleWealthFingerprint(); known {
-		b.mantleWealthSeen = fingerprint
+	if score, known := b.mantleWealthScore(); known {
+		b.mantleWealthSeen = score
 	}
 	b.mantleLastRunAt = now
 }

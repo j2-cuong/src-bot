@@ -185,6 +185,42 @@ func BuildTongInvite(target PlayerID) ([]byte, error) {
 	return BuildCall(Table(Str(commandTong), Str("InviteAdd"), Uint32(uint32(target))))
 }
 
+// BuildTongAdmitKin dựng {"TongCmd", "JoinReply", kinID, captainMemberID, 1} —
+// đường ĐƯA THẲNG một tộc vào bang, do chính bang chủ gửi.
+//
+// Vì sao phải có đường này thay cho cặp InviteAdd/InviteAddReply: cả hai vế của
+// lời mời đều đi qua KPlayer.GetPlayerObjById(nPlayerId), mà hàm đó CHỈ tìm
+// được người chơi đang nằm trên CÙNG MỘT GameServer. Tong:InviteAdd_GS1 trả về 0
+// trong im lặng khi không tìm thấy (tonglogic_gs.lua:528-531), nên bang chủ
+// không hề biết lời mời rơi mất.
+//
+// Đo trên phase16 (19/08/2026, 02:33-02:57): 39 lần ORG_INVITE_SENT type=tong,
+// ĐÚNG 2 lần ORG_INVITE_ACCEPTED type=tong và 0 lần ORG_INVITE_REJECTED. Không
+// có lời từ chối nào nghĩa là callback Tong:InviteAdd_C2 chưa từng tới nơi, chứ
+// không phải tới rồi bị loại. Với 8 GameServer và tộc trưởng đã phân tán về
+// thôn nhà sau nghi thức, xác suất trùng máy chủ đúng bằng 1/8 — 39 * 1/8 ~ 5,
+// khớp với 2 lần thành công quan sát được. Đây chính là hiện tượng người vận
+// hành mô tả: "không vào được bang nếu không phải trong tộc của bang chủ".
+//
+// Tong:JoinReply_GS1(nKinId, nMemberId, nAccept) thì KHÔNG cần thế. Trên nhánh
+// chấp nhận (nAccept == 1) nó chỉ đọc KKin.GetKin(nKinId) — dữ liệu tộc do
+// GameCenter đồng bộ cho mọi GameServer — rồi kiểm quyền của CHÍNH bang chủ
+// (CheckSelfRight ... POW_RECRUIT), kiểm người được nêu là tộc trưởng/tộc phó
+// (Kin:HaveFigure(nKinId, nMemberId, 2)), kiểm trần MAX_KIN_NUM, và gọi
+// GCExcute{"Tong:KinAdd_GC", nTongId, nKinId}. Biến cPlayer chỉ được dùng trong
+// nhánh TỪ CHỐI để nhắn tin, nên nó không chặn gì ở đây.
+//
+// Hệ quả: tộc trưởng đích không cần online, không cần cùng máy chủ, và không
+// cần bấm chấp nhận. Nơi gọi vẫn phải tự chứng minh tộc đó nằm trong cấu hình
+// của bang và chưa thuộc bang nào — server không kiểm hộ điều đó ở đây.
+func BuildTongAdmitKin(kin KinID, captain KinMemberID) ([]byte, error) {
+	if kin == 0 || captain == 0 {
+		return nil, fmt.Errorf("gsscript: kinID=%d captainMemberID=%d không hợp lệ", kin, captain)
+	}
+	return BuildCall(Table(Str(commandTong), Str("JoinReply"),
+		Uint32(uint32(kin)), Uint32(uint32(captain)), Int(1)))
+}
+
 // BuildTongInviteReply dựng {"TongCmd", "InviteAddReply", inviterPlayerID, 1}.
 //
 // Khác hẳn bên tộc: tham số là PLAYERID của người mời, vì server gọi

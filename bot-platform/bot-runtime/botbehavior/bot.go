@@ -34,49 +34,49 @@ import (
 // còn việc dựng gói nằm ở các package gs*. Nhờ tách như vậy, thêm hành vi mới
 // (đánh quái, nhặt đồ, làm nhiệm vụ) không phải đụng vào những phần đã chạy được.
 type Bot struct {
-	config              Config
-	log                 *botlog.Logger
-	send                Sender
-	world               *gsworld.World
-	character           *gschar.Tracker
-	combat              *gscombat.Tracker
-	skills              *gsskill.Tracker
-	tasks               *gstask.Tracker
-	repute              *gsrepute.Tracker
-	planner             *SkillPlanner
-	inventory           *gsitem.Inventory
-	team                *TeamState
-	mover               *Mover
-	follower            *Follower
-	spreader            *Spreader
-	chat                *ChatController
-	onboarder           *Onboarder
-	equipper            *Equipper
-	traveler            *Traveler
-	organizer           *Organizer
-	training            *TrainingController
-	crafter             *CraftController
-	trader              *ShellTradeController
-	daily               *DailyResourceController
-	repairer            *RepairController
-	forge               *ForgeController
-	arbiter             *ItemOperationArbiter
-	items               *itemWorkflowScheduler // Legacy planner is retained inert for compatibility helpers.
-	scheduler           *TaskScheduler
-	snapshots           *ServerSnapshotBuilder
-	serverClock         *gsclock.Clock
-	serverClockHub      *phase7ClockHub
-	activityDirector    *gsactivity.Director
-	selfDefense         *selfDefenseController
-	prestige            *PrestigeController
-	activityBuyback     *ActivityBuybackController
-	youlong             *YoulongController
-	tongKim             *TongKimController
-	mantle              *MantleController
+	config           Config
+	log              *botlog.Logger
+	send             Sender
+	world            *gsworld.World
+	character        *gschar.Tracker
+	combat           *gscombat.Tracker
+	skills           *gsskill.Tracker
+	tasks            *gstask.Tracker
+	repute           *gsrepute.Tracker
+	planner          *SkillPlanner
+	inventory        *gsitem.Inventory
+	team             *TeamState
+	mover            *Mover
+	follower         *Follower
+	spreader         *Spreader
+	chat             *ChatController
+	onboarder        *Onboarder
+	equipper         *Equipper
+	traveler         *Traveler
+	organizer        *Organizer
+	training         *TrainingController
+	crafter          *CraftController
+	trader           *ShellTradeController
+	daily            *DailyResourceController
+	repairer         *RepairController
+	forge            *ForgeController
+	arbiter          *ItemOperationArbiter
+	items            *itemWorkflowScheduler // Legacy planner is retained inert for compatibility helpers.
+	scheduler        *TaskScheduler
+	snapshots        *ServerSnapshotBuilder
+	serverClock      *gsclock.Clock
+	serverClockHub   *phase7ClockHub
+	activityDirector *gsactivity.Director
+	selfDefense      *selfDefenseController
+	prestige         *PrestigeController
+	activityBuyback  *ActivityBuybackController
+	youlong          *YoulongController
+	tongKim          *TongKimController
+	mantle           *MantleController
 	// mantleWealthSeen / mantleLastRunAt là mốc quyết định "có đáng đi đổi phi
-	// phong cấp cao hơn không" — xem mantleWealthFingerprint trong mantle_auto.go.
-	mantleWealthSeen uint64
-	mantleLastRunAt  time.Time
+	// phong cấp cao hơn không" — xem mantleWealthScore trong mantle_auto.go.
+	mantleWealthSeen    uint64
+	mantleLastRunAt     time.Time
 	contextGate         *RuntimeContextGate
 	scriptCallbacks     []scriptCallbackSubscriber
 	serverClockLocation *time.Location
@@ -101,6 +101,8 @@ type Bot struct {
 	generation                uint64
 	loginReady                bool
 	loginReadyAt              time.Time
+	loginSelfRepairs          int
+	loginSelfRepairAt         time.Time
 	snapshotQuietAt           time.Time
 	snapshotLogged            bool
 	movementLease             TaskLease
@@ -108,41 +110,44 @@ type Bot struct {
 	homeReturnSuppressedUntil time.Time
 	trainingWatchdogStrikes   int
 
-	lastStats                  time.Time
-	lastSentPackets            uint64
-	lastOnlineMark             time.Time
-	lastMapID                  int32
-	lastSubWorldID             int32
-	seenMapID                  bool
-	lastDialog                 time.Time
-	lastMoveSnapshotRequest    time.Time
-	moveSnapshotBudgetNextAt   time.Time
-	moveSnapshotBudgetBackoff  time.Duration
-	npcSnapshotBudgetNextAt    time.Time
-	npcSnapshotBudgetBackoff   time.Duration
-	npcRequests                map[uint32]npcSnapshotRequest
-	itemStationary             bool // Used only by inert compatibility helpers.
-	teamSnapshotRequestedAt    time.Time
-	teamSnapshotAttempts       int
-	teamSnapshotNextAt         time.Time
-	teamSnapshotBackoff        time.Duration
-	lastClockErrorAt           time.Time
-	lastCombatParseLog         time.Time
-	lastSkillParseLog          time.Time
-	lastSkillUnknownLog        time.Time
-	lastScriptParseLog         time.Time
-	lastReputeParseLog         time.Time
-	lastRequestNpcFailLog      time.Time
-	lastShadowLifeState        CharacterLifeState
-	phase6DeadSince            time.Time
-	lifecycleBlocked           bool
-	postRevivePending          bool
-	postReviveStableAt         time.Time
-	postReviveStableKey        phase6PostReviveStableKey
-	sessionRecoveryReason      string
-	deathShadowGeneration      uint64
-	reviveShadowGeneration     uint64
-	postReviveShadowGeneration uint64
+	lastStats                 time.Time
+	lastSentPackets           uint64
+	lastOnlineMark            time.Time
+	lastMapID                 int32
+	lastSubWorldID            int32
+	seenMapID                 bool
+	lastDialog                time.Time
+	lastMoveSnapshotRequest   time.Time
+	moveSnapshotBudgetNextAt  time.Time
+	moveSnapshotBudgetBackoff time.Duration
+	npcSnapshotBudgetNextAt   time.Time
+	npcSnapshotBudgetBackoff  time.Duration
+	npcRequests               map[uint32]npcSnapshotRequest
+	itemStationary            bool // Used only by inert compatibility helpers.
+	teamSnapshotRequestedAt   time.Time
+	teamSnapshotAttempts      int
+	// teamSnapshotForcedMuteUntil là mốc hết nghỉ sau khi ngừng ép xin ảnh chụp
+	// đội. Xem teamSnapshotForcedGiveUp.
+	teamSnapshotForcedMuteUntil time.Time
+	teamSnapshotNextAt          time.Time
+	teamSnapshotBackoff         time.Duration
+	lastClockErrorAt            time.Time
+	lastCombatParseLog          time.Time
+	lastSkillParseLog           time.Time
+	lastSkillUnknownLog         time.Time
+	lastScriptParseLog          time.Time
+	lastReputeParseLog          time.Time
+	lastRequestNpcFailLog       time.Time
+	lastShadowLifeState         CharacterLifeState
+	phase6DeadSince             time.Time
+	lifecycleBlocked            bool
+	postRevivePending           bool
+	postReviveStableAt          time.Time
+	postReviveStableKey         phase6PostReviveStableKey
+	sessionRecoveryReason       string
+	deathShadowGeneration       uint64
+	reviveShadowGeneration      uint64
+	postReviveShadowGeneration  uint64
 	// Trạng thái tập kết PK của riêng phiên này. rallyGeneration nhận ra một
 	// lượt tập kết mới (admin bấm lại), rallyArrivedAt chặn ghi log tới nơi
 	// lặp lại, rallyNudgedAt giãn nhịp báo còn thiếu PT/bang.
@@ -227,22 +232,50 @@ type Bot struct {
 }
 
 const (
-	protocolRequestNpc            uint8 = 73
-	protocolNpcRequestFail        uint8 = 138
-	protocolPlayerLoginEnd        uint8 = 165
-	npcRequestRetry                     = 5 * time.Second
-	npcSnapshotBudgetMaxBackoff         = 15 * time.Second
-	maxNpcRequestAttempts               = 2
-	maxTrackedNpcRequests               = 64
-	moveSnapshotStaleAfter              = 3 * time.Second
-	moveSnapshotRequestInterval         = 5 * time.Second
-	teamSnapshotRetry                   = 5 * time.Second
-	teamSnapshotMaxAttempts             = 3
-	teamSnapshotForcedMinBackoff        = 10 * time.Second
-	teamSnapshotForcedMaxBackoff        = 30 * time.Second
-	clockResponseTimeout                = 10 * time.Second
-	loginCriticalSnapshotDeadline       = 60 * time.Second
-	maxNpcRequestsInFlight              = 4
+	protocolRequestNpc           uint8 = 73
+	protocolNpcRequestFail       uint8 = 138
+	protocolPlayerLoginEnd       uint8 = 165
+	npcRequestRetry                    = 5 * time.Second
+	npcSnapshotBudgetMaxBackoff        = 15 * time.Second
+	maxNpcRequestAttempts              = 2
+	maxTrackedNpcRequests              = 64
+	moveSnapshotStaleAfter             = 3 * time.Second
+	moveSnapshotRequestInterval        = 5 * time.Second
+	teamSnapshotRetry                  = 5 * time.Second
+	teamSnapshotMaxAttempts            = 3
+	teamSnapshotForcedMinBackoff       = 10 * time.Second
+	teamSnapshotForcedMaxBackoff       = 30 * time.Second
+	// teamSnapshotForcedGiveUp là số lần XIN LẠI LIÊN TIẾP không nhận được gói
+	// đội nào trước khi ngừng ép, và teamSnapshotForcedCooloff là thời gian nghỉ
+	// sau đó.
+	//
+	// Vòng này trước đây KHÔNG CÓ ĐÁY và nó tự nuôi chính nó:
+	// Follower.Observe thấy đội trưởng khuất tầm nhìn (khác map) -> đặt
+	// teamRefreshRequested -> requestTeamSnapshot gửi ApplyInfo -> task
+	// REFRESH_TEAM_SNAPSHOT vào WAITING_SNAPSHOT -> server không trả lời ->
+	// watchdog bắn ở giây 30 -> FAILED_RETRYABLE -> COOLDOWN -> READY -> gửi
+	// lại. Không nhánh nào trong chuỗi đó dừng được, vì assumeNoTeamSnapshot chỉ
+	// mở khi teamID == 0 mà nhân vật thì ĐANG ở trong đội.
+	//
+	// Đo trên phase17 (19/08/2026, 23 phút): 140/215 lần TASK_WATCHDOG_TIMEOUT
+	// của toàn hạm đội là REFRESH_TEAM_SNAPSHOT — nhiều hơn mọi task khác cộng
+	// lại. Riêng char_id=d828a87e472d 15 lần, 33d227575a13 14 lần.
+	//
+	// Ngừng ép KHÔNG làm mất dữ liệu: ảnh chụp đội cũ vẫn còn và vẫn dùng được;
+	// mọi gói đội do server tự đẩy (SyncSelfInfo, SyncAddMember, SyncLeave) đều
+	// đặt lại bộ đếm ngay, nên đội thay đổi thật là hết nghỉ.
+	teamSnapshotForcedGiveUp      = 5
+	teamSnapshotForcedCooloff     = 5 * time.Minute
+	clockResponseTimeout          = 10 * time.Second
+	loginCriticalSnapshotDeadline = 60 * time.Second
+	// loginSelfRepairInterval là giãn cách giữa hai lần XIN LẠI ảnh chụp NPC của
+	// chính mình khi gói tự đồng bộ lúc đăng nhập bị mất.
+	loginSelfRepairInterval = 5 * time.Second
+	// loginSelfRepairAttempts là số lần xin lại trước khi chấp nhận dựng lại
+	// phiên. Bốn lần cách nhau 5 giây phủ 20 giây, dài hơn hẳn một vòng
+	// yêu cầu/đáp của GameServer ở tải cao nhất đo được.
+	loginSelfRepairAttempts = 4
+	maxNpcRequestsInFlight  = 4
 	// Queue heartbeats are process-wide files. Refreshing once per brain tick
 	// makes 300 sessions contend on the same mutex without improving liveness;
 	// keep a 2s cadence, well below the 10s stale-entry cutoff.
@@ -303,25 +336,25 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	traveler := NewTraveler(config, log, governedSend, world, inventory, mover, granter, role)
 	arbiter := &ItemOperationArbiter{log: log}
 	bot := &Bot{
-		config:          config,
-		log:             log,
-		send:            governedSend,
-		role:            role,
-		granter:         granter,
-		operations:      operations,
-		limiter:         limiter,
-		world:           world,
-		character:       character,
-		combat:          gscombat.NewTracker(),
-		skills:          skills,
-		tasks:           gstask.NewTracker(),
-		repute:          gsrepute.NewTracker(),
-		inventory:       inventory,
-		team:            team,
-		mover:           mover,
-		follower:        NewFollower(config, log, governedSend, world, team, inventory, mover, granter, role, random),
-		spreader:        NewSpreader(config, log, world, mover, random),
-		chat:            nil,
+		config:     config,
+		log:        log,
+		send:       governedSend,
+		role:       role,
+		granter:    granter,
+		operations: operations,
+		limiter:    limiter,
+		world:      world,
+		character:  character,
+		combat:     gscombat.NewTracker(),
+		skills:     skills,
+		tasks:      gstask.NewTracker(),
+		repute:     gsrepute.NewTracker(),
+		inventory:  inventory,
+		team:       team,
+		mover:      mover,
+		follower:   NewFollower(config, log, governedSend, world, team, inventory, mover, granter, role, random),
+		spreader:   NewSpreader(config, log, world, mover, random),
+		chat:       nil,
 		onboarder: NewOnboarderWithGranter(config, log, governedSend, character, skills,
 			inventory, team, roleCreated, granter, role),
 		equipper:        NewControlledEquipper(config, log, governedSend, character, inventory, arbiter, limiter),
@@ -1756,6 +1789,31 @@ func (b *Bot) requestCriticalSnapshotRecovery(snapshot ServerSnapshot, now time.
 	characterKnown := snapshot.Known(SnapshotCharacter)
 	worldKnown := snapshot.Known(SnapshotWorld)
 	if characterKnown && worldKnown {
+		b.loginSelfRepairs = 0
+		b.loginSelfRepairAt = time.Time{}
+		return false
+	}
+	// SỬA TẠI CHỖ trước, dựng lại phiên sau.
+	//
+	// Cả hai cờ này hỏng vì cùng MỘT nguyên nhân: World.hasSelf còn false.
+	// Character.Meta.Known đòi PositionKnown, mà PositionKnown lấy từ
+	// SnapshotHeader().SelfKnown; SnapshotWorld thì là PositionKnown &&
+	// SafeZoneKnown. Vì thế "missing=character,world" gần như luôn là MỘT lỗi,
+	// không phải hai — và nó là lỗi MẤT GÓI: s2c_synccurplayer đã tới (nên
+	// selfID khác 0) nhưng gói đồng bộ NPC của chính mình thì không.
+	//
+	// Đo trên phase16 (19/08/2026): 94/105 lần dựng lại phiên mang đúng lý do
+	// login_snapshot_timeout:character,world, và cả 94 lần đều
+	// character_known=false world_known=false — không một lần nào chỉ thiếu một
+	// vế. Cũng trên log đó, elapsed_seconds trải từ 129 tới 480 giây trong khi
+	// hạn là 60, tức phiên nằm im rất lâu trước khi ai đó nhận ra.
+	//
+	// Dựng lại phiên chữa được lỗi này, nhưng bằng cách đắt nhất có thể: một
+	// lượt Bishop cộng một lượt vào GameServer cho mỗi lần, và 94 lượt như vậy
+	// đổ vào đúng cái bão đăng nhập đang đo. Xin lại đúng một gói NPC rẻ hơn
+	// hàng trăm lần và chữa đúng chỗ hỏng. World.SelfID() vẫn trả về id kể cả
+	// khi hasSelf còn false, nên yêu cầu này luôn dựng được.
+	if b.repairMissingSelfSnapshot(now) {
 		return false
 	}
 	missing := "character"
@@ -1772,6 +1830,52 @@ func (b *Bot) requestCriticalSnapshotRecovery(snapshot ServerSnapshot, now time.
 			"generation", snapshot.Generation,
 			"character_known", characterKnown,
 			"world_known", worldKnown,
+			"self_repairs", b.loginSelfRepairs,
+			"elapsed_seconds", int(now.Sub(b.loginReadyAt).Seconds()))
+	}
+	return true
+}
+
+// repairMissingSelfSnapshot xin lại ảnh chụp NPC của chính nhân vật.
+//
+// Trả về true khi đã xin (hoặc đang trong giãn cách của một lần xin trước), tức
+// người gọi phải CHỜ thêm thay vì dựng lại phiên. Trả về false khi không còn
+// đường sửa tại chỗ: chưa biết id của chính mình (s2c_synccurplayer cũng mất,
+// lúc đó chỉ dựng lại phiên mới cứu được), hoặc đã xin đủ số lần cho phép.
+//
+// Bot.loginSelfRepairs và Bot.loginSelfRepairAt đếm số lần đã xin và mốc lần
+// gần nhất; cả hai chỉ có nghĩa ở đây.
+func (b *Bot) repairMissingSelfSnapshot(now time.Time) bool {
+	if b == nil || b.world == nil || b.send == nil {
+		return false
+	}
+	id := b.world.SelfID()
+	if id == 0 {
+		return false
+	}
+	if b.loginSelfRepairs >= loginSelfRepairAttempts {
+		return false
+	}
+	if !b.loginSelfRepairAt.IsZero() && now.Before(b.loginSelfRepairAt.Add(loginSelfRepairInterval)) {
+		return true
+	}
+	if err := b.send.Send(buildRequestNpc(id)); err != nil {
+		if SendThrottled(err) {
+			// Làn gói đầy là chuyện tạm; đừng tính vào hạn ngạch thử lại và cũng
+			// đừng leo thang lên dựng lại phiên vì nó.
+			b.loginSelfRepairAt = now
+			return true
+		}
+		if b.log != nil {
+			b.log.Error("LOGIN_SELF_SNAPSHOT_REPAIR_FAIL", "npc_id", id, "error", err)
+		}
+		return false
+	}
+	b.loginSelfRepairs++
+	b.loginSelfRepairAt = now
+	if b.log != nil {
+		b.log.Event("LOGIN_SELF_SNAPSHOT_REPAIR_SENT", "npc_id", id,
+			"attempt", b.loginSelfRepairs, "limit", loginSelfRepairAttempts,
 			"elapsed_seconds", int(now.Sub(b.loginReadyAt).Seconds()))
 	}
 	return true
@@ -1875,6 +1979,20 @@ func (b *Bot) shouldLogLoginSnapshot(now time.Time) bool {
 func (b *Bot) requestTeamSnapshot(now time.Time) (bool, error) {
 	followerForced := b != nil && b.follower != nil && b.follower.teamRefreshPending()
 	mutationForced := b != nil && b.team != nil && b.team.MemberMutationNeedsReconcile(now)
+	// Đang trong kỳ nghỉ thì bỏ luôn yêu cầu của Follower — và phải XOÁ cờ, nếu
+	// không nó còn nguyên và task vẫn được đánh thức mỗi nhịp. Hết kỳ nghỉ thì
+	// xoá cả mốc lẫn bộ đếm để lượt sau đo lại từ đầu.
+	if b != nil && !b.teamSnapshotForcedMuteUntil.IsZero() {
+		if now.Before(b.teamSnapshotForcedMuteUntil) {
+			if followerForced {
+				b.follower.clearTeamRefresh()
+				followerForced = false
+			}
+		} else {
+			b.teamSnapshotForcedMuteUntil = time.Time{}
+			b.teamSnapshotAttempts = 0
+		}
+	}
 	forced := followerForced || mutationForced
 	if b == nil || b.team == nil || b.send == nil || !b.loginReady || b.team.SnapshotKnown() && !forced {
 		return false, nil
@@ -1904,6 +2022,14 @@ func (b *Bot) requestTeamSnapshot(now time.Time) (bool, error) {
 			b.follower.clearTeamRefresh()
 		}
 		b.advanceTeamSnapshotBackoff(now)
+		if followerForced && b.teamSnapshotAttempts >= teamSnapshotForcedGiveUp &&
+			b.teamSnapshotForcedMuteUntil.IsZero() {
+			b.teamSnapshotForcedMuteUntil = now.Add(teamSnapshotForcedCooloff)
+			b.log.Event("TEAM_SNAPSHOT_FORCED_MUTED", "attempts", b.teamSnapshotAttempts,
+				"limit", teamSnapshotForcedGiveUp,
+				"cooloff_seconds", int(teamSnapshotForcedCooloff.Seconds()),
+				"in_team", b.team.InTeam())
+		}
 	}
 	b.log.Event("TEAM_SNAPSHOT_REQUESTED", "npc_id", npcID, "at", now.Unix())
 	return true, nil
@@ -1932,6 +2058,8 @@ func (b *Bot) resetTeamSnapshotBackoff() {
 	}
 	b.teamSnapshotNextAt = time.Time{}
 	b.teamSnapshotBackoff = 0
+	// Một gói đội thật vừa tới nghĩa là kênh đã thông trở lại: hết nghỉ ngay.
+	b.teamSnapshotForcedMuteUntil = time.Time{}
 }
 
 func (b *Bot) teamSnapshotSignature() uint64 {
