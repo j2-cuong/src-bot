@@ -132,7 +132,7 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 	}
 	if phase6BuffSkillLevel(snapshot, rule.SkillID) <= 0 {
 		b.releasePhase6AuraDamage()
-		return taskNotApplicable("aura_skill_unavailable")
+		return taskNotApplicable(phase6AuraUnavailableReason(rule, snapshot.Character.Level))
 	}
 	period := phase6AuraPeriod(snapshot, rule.SkillID, b.sessionObserverGeneration(), b.phase6AuraRevision)
 	if rule.SkillID == 78 && b.config.AuraDamageQuota <= 0 {
@@ -208,9 +208,14 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 			BlockReason: "onboarding_owns_progression"}
 	}
 	rule, exists := phase6AuraRule(snapshot.Character.Faction, snapshot.Character.Route)
-	if !exists || phase6BuffSkillLevel(snapshot, rule.SkillID) <= 0 {
+	if !exists {
 		b.releasePhase6AuraDamage()
-		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "aura_skill_unavailable"}
+		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "route_has_no_aura"}
+	}
+	if phase6BuffSkillLevel(snapshot, rule.SkillID) <= 0 {
+		b.releasePhase6AuraDamage()
+		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "aura_skill_unavailable",
+			BlockReason: phase6AuraUnavailableReason(rule, snapshot.Character.Level)}
 	}
 	if rule.SkillID != 78 {
 		b.releasePhase6AuraDamage()
@@ -270,6 +275,51 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 		BlockReason: "state_effect_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
 		PendingOperation: "aura_state", RetainLeases: []LeaseKind{LeaseAction},
 		PeriodKey: period, Result: "outbound_pending"}
+}
+
+// phase6AuraUnavailableReason nói RÕ vì sao nội công của nhánh chưa bật được.
+//
+// Ba câu trả lời đó khác hẳn nhau và bản trước gộp cả ba vào một chuỗi
+// "aura_skill_unavailable", nên không đọc log nào phân biệt được "chưa tới cấp"
+// với "hỏng thật". Kiểm ngày 19/08/2026 trên lô 174 nhân vật cấp 80: 105/105
+// nhân vật thuộc nhánh CÓ nội công dùng được ở cấp đó đều đã tự bật; phần còn
+// lại là ba nhóm hợp lệ dưới đây, không phải lỗi:
+//
+//   - Côn Lôn (10:1 Vô Nhân Vô Ngã, 10:2 Lôi Đình Quyết) đòi cấp 110.
+//   - Cái Bang Côn Cái (7:2 Minh Sát Thu Hào) không do điểm kỹ năng cấp mà do
+//     MẬT TỊCH "Mật tịch Côn Cái Bang (cao)", đòi cấp 100 — nên nó vắng mặt
+//     trong bảng cộng điểm là ĐÚNG, không phải thiếu dữ liệu.
+//   - Bảy nhánh (2:1, 4:2, 6:2, 7:1, 8:2, 11:2, 12:1) thật sự không có kỹ năng
+//     nào IsAura=1 trong setting/fightskill/skill.txt của server.
+//
+// Chỉ chuỗi "aura_skill_unallocated" mới là chuyện phải điều tra: kỹ năng có
+// trong bảng cộng điểm, nhân vật đã đủ cấp, mà vẫn chưa được cộng điểm nào.
+func phase6AuraUnavailableReason(rule gsfightplan.BuffRule, level uint8) string {
+	data := gsfightplan.Canonical()
+	for _, build := range data.Builds {
+		if build.RouteKey != rule.RouteKey || build.SkillID != rule.SkillID {
+			continue
+		}
+		if level < build.ReqLevel {
+			return fmt.Sprintf("aura_below_skill_level:%d:req=%d:cur=%d",
+				rule.SkillID, build.ReqLevel, level)
+		}
+		return fmt.Sprintf("aura_skill_unallocated:%d", rule.SkillID)
+	}
+	for _, manual := range data.Manuals {
+		for _, granted := range manual.GrantedSkillIDs {
+			if granted != rule.SkillID {
+				continue
+			}
+			if level < manual.PlayerLevel {
+				return fmt.Sprintf("aura_below_manual_level:%d:req=%d:cur=%d",
+					rule.SkillID, manual.PlayerLevel, level)
+			}
+			return fmt.Sprintf("aura_manual_not_owned:%d:tier=%d",
+				rule.SkillID, manual.ItemLevel)
+		}
+	}
+	return fmt.Sprintf("aura_skill_outside_build_and_manual:%d", rule.SkillID)
 }
 
 func phase6AuraRule(faction, route uint8) (gsfightplan.BuffRule, bool) {

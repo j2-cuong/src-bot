@@ -937,7 +937,7 @@ func (m *Mover) advance(now time.Time, self gsworld.Entity) {
 func (m *Mover) finishJourney(now time.Time) {
 	m.log.Event("MOVE_ARRIVED", "legs", len(m.path), "legs_total_sent", m.legsSent)
 	if !m.keepMounted {
-		m.Dismount(now, "arrived")
+		m.DismountAndHold(now, "arrived")
 	}
 	m.rest(now, "arrived")
 }
@@ -973,6 +973,28 @@ func (m *Mover) DismountHeld() (bool, string) {
 		return false, ""
 	}
 	return m.dismountHold, m.dismountHoldReason
+}
+
+// DismountAndHold xuống ngựa VÀ ghi ý định đứng dưới đất cho tới hành trình kế
+// tiếp.
+//
+// Mọi lần xuống ngựa CÓ CHỦ Ý đều phải đi qua đây: tới đích, vào tầm đánh, tới
+// điểm tập kết. Nếu chỉ gửi lệnh xuống mà không giữ ý định thì ENSURE_MOUNTED
+// nhìn thấy "có ngựa + chưa cưỡi" và lên lại ngay nhịp sau, rồi controller kia
+// lại cho xuống — đúng cảnh "đứng im lên xuống ngựa" người vận hành thấy.
+//
+// Đo trên phase18: ENSURE_MOUNTED đi qua cặp READY -> WAITING_RECEIPT 17.189
+// lần và DONE_FOR_PERIOD -> READY/horse_equipped_not_mounted 8.122 lần trong 24
+// phút cho 174 nhân vật, tức trung bình một lệnh lên ngựa mỗi 5 giây mỗi con.
+//
+// Mover.goTo tự nhả chốt khi có đích mới, và Reset nhả khi đổi map, nên chốt
+// này không thể giữ nhân vật dưới đất quá một hành trình.
+func (m *Mover) DismountAndHold(now time.Time, reason string) {
+	if m == nil {
+		return
+	}
+	m.HoldDismounted(reason)
+	m.Dismount(now, reason)
 }
 
 // Dismount gửi lệnh xuống ngựa. Có giãn cách riêng vì follower gọi hàm này ở
@@ -1073,6 +1095,8 @@ func (m *Mover) Stop(now time.Time, reason string) {
 // vừa nhận và gửi lại lệnh lên ngựa vô hạn.
 func (m *Mover) Reset(now time.Time, reason string) {
 	m.ResetMovement(now, reason)
+	// Đổi map thì mọi lý do đứng dưới đất của map cũ đều hết hiệu lực.
+	m.ReleaseDismountHold(reason)
 	m.mounted = false
 	m.mountedKnown = false
 	m.mountSnapshotUnknownSince = now

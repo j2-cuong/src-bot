@@ -272,3 +272,30 @@ func sexName(sex byte) string {
 func foldName(value string) string {
 	return strings.ToLower(strings.Join(strings.Fields(value), " "))
 }
+
+// SeriesKim là ngũ hành Kim (Thiếu Lâm, Thiên Vương). Đây là hai môn phái đỡ
+// đòn của đội hình.
+const SeriesKim byte = 1
+
+// FactionNgaMy là id của Nga My, môn phái buff/hồi máu.
+const FactionNgaMy byte = 5
+
+// SupportOnly cho biết môn phái này CHỈ được xếp vai hỗ trợ trong tổ đội, tức
+// không bao giờ được làm đội trưởng PT hay tộc trưởng.
+//
+// Yêu cầu vận hành (19/08/2026): "Nga my và hệ kim chắc chắn không làm được tộc
+// trưởng và chủ pt. nó chỉ là buff và tank hỗ trợ team thôi". Hai nhóm đó là:
+//
+//   - Nga My (id 5): buff và hồi máu cho cả đội.
+//   - Ngũ hành Kim (Series = 1): Thiếu Lâm và Thiên Vương, hai phái đỡ đòn.
+//
+// Vì sao chốt bằng hàm chứ không bằng một danh sách tên trong bảng tài khoản:
+// bảng có 960 dòng và mỗi lần sinh lại là một lần có thể xếp nhầm. Có hàm này
+// thì BuildCatalog từ chối ngay lúc khởi động, trước khi bot nào đăng nhập.
+func SupportOnly(factionID byte) bool {
+	faction, ok := Get(factionID)
+	if !ok {
+		return false
+	}
+	return faction.ID == FactionNgaMy || faction.Series == SeriesKim
+}

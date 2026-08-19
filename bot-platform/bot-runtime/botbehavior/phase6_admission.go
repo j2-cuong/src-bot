@@ -143,9 +143,12 @@ func (b *Bot) phase6SelfBuffBlockReason(now time.Time) string {
 	if b.selfDefense != nil && b.selfDefense.OwnsScheduler(now) {
 		return ""
 	}
+	// Cùng lý do với progressionAuraBlockReason: buff bản thân/lan đội là trạng
+	// thái nền, mất là phải bật lại, kể cả khi đang ở trong phòng Mật Thất.
+	// Chỉ nhường các giao dịch vật phẩm dạng hộp thoại.
 	if b.contextGate != nil {
 		state := b.contextGate.State()
-		if state.Held() {
+		if state.Held() && runtimeContextBlocksAura(state.Owner) {
 			return "runtime_context_owned_by:" + string(state.Owner)
 		}
 	}
@@ -159,14 +162,42 @@ func (b *Bot) progressionAuraBlockReason(now time.Time) string {
 	if !b.config.ProgressionAuraEnabled {
 		return "progression_aura_disabled"
 	}
-	if b.selfDefense != nil && b.selfDefense.OwnsScheduler(now) {
-		return "self_defense_active"
-	}
+	// Nội công (aura) là TRẠNG THÁI NỀN của chiến đấu, không phải một hành động
+	// tranh lượt với chiến đấu. Server xoá gói 135 mỗi lần đổi map, mỗi lần chết
+	// và mỗi lần vào phòng phụ bản, nên đúng lúc nhân vật cần nội công nhất là
+	// lúc nó vừa bị mất.
+	//
+	// Bản trước đỗ task này khi tự vệ đang giữ bộ lập lịch HOẶC khi bất kỳ
+	// RuntimeContext nào đang được giữ. Hai điều kiện đó phủ đúng hai cảnh mà
+	// người vận hành báo lỗi: "toàn bộ trạng thái aura mất hết khi ở trạng thái
+	// pk" (tự vệ) và "vào du long còn mất aura luôn" (YOULONG_INSTANCE). Đo trên
+	// phase18: 92 lượt FUTURE_AURA_SELECT bị PARK với
+	// block_reason=runtime_context_owned_by:YOULONG_INSTANCE, và không một lượt
+	// nào cast lại sau khi vào phòng.
+	//
+	// Không sợ tranh lượt: task nội công đòi LeaseAction, mà tự vệ (2300) và Mật
+	// Thất (2250) đều đứng trên nó (1630), nên bộ lập lịch vẫn cho hai bên kia
+	// đi trước. Cái nó lấy lại chỉ là những nhịp RẢNH giữa hai chiêu.
+	//
+	// Vẫn nhường các giao dịch VẬT PHẨM: rèn, danh vọng, mua lại đều là chuỗi
+	// hộp thoại có trạng thái, một gói chiêu thức chen ngang là hỏng cả giao
+	// dịch. Ba chủ sở hữu đó không liên quan gì tới chiến đấu nên nhường là đúng.
 	if b.contextGate != nil {
 		state := b.contextGate.State()
-		if state.Held() {
+		if state.Held() && runtimeContextBlocksAura(state.Owner) {
 			return "runtime_context_owned_by:" + string(state.Owner)
 		}
 	}
 	return ""
+}
+
+// runtimeContextBlocksAura chỉ đúng với các giao dịch vật phẩm dạng hộp thoại.
+// Ngữ cảnh chiến đấu (Mật Thất, sự kiện) KHÔNG chặn: xem ghi chú ở trên.
+func runtimeContextBlocksAura(owner RuntimeContextOwner) bool {
+	switch owner {
+	case ContextForge, ContextPrestige, ContextBuyback:
+		return true
+	default:
+		return false
+	}
 }

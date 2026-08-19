@@ -39,6 +39,26 @@ type Equipper struct {
 	lastLevel byte
 	started   bool
 
+	// idleRevision ghi lại ảnh túi mà vòng quét gần nhất đã soi HẾT mà không
+	// tìm được món nào mặc được. idleKnown false nghĩa là chưa quét lần nào từ
+	// khi túi đổi.
+	//
+	// Vì sao phải có: bộ điều phối task hỏi "có món tốt hơn không" bằng
+	// snapshotDirectEquipmentUpgradeSlots — thước đó đọc thẳng
+	// snapshot.Equipment.Upgrades. Vòng quét ở đây lại lọc thêm bằng
+	// classifyBagEquipmentCandidate (đúng loại vũ khí, đủ điều kiện mặc, đúng
+	// chất lượng F8 cam 4%). Hai thước lệch nhau thì task READY mỗi phút, bước
+	// chạy không làm gì, rồi COOLDOWN 60 giây — lặp vô hạn.
+	//
+	// Đo trên phase18: MộDungPhục (char_id=42a7a80c4e6a) lặp đúng cặp
+	// READY/confirmed_equipment_upgrade -> COOLDOWN/equipment_scan_cooldown mỗi
+	// 60 giây tới hết log, kéo theo ENHANCE_EQUIPMENT đỗ ở
+	// dependency_pending:EQUIP_NEW_EQUIPMENT và MOVE ở forge_workflow_pending —
+	// tức nhân vật đứng chết tại quầy tạp hoá Đạo Hương Thôn. Cả hạm đội có
+	// 4.311 dòng EQUIP_CRAFTED_SKIPPED, đúng những món mà hai thước bất đồng.
+	idleRevision uint64
+	idleKnown    bool
+
 	// waiting covers the whole transaction, from request through authoritative
 	// inventory confirmation. A successful receipt alone must not release the
 	// item lane because a resend on stale positions can swap the equipment back.
@@ -184,6 +204,7 @@ func (e *Equipper) OnInventoryChanged(now time.Time) {
 	}
 	e.inventoryDirty = true
 	e.inventoryChanged = now
+	e.clearIdleScan()
 	if e.waiting && e.waitingReceipt {
 		e.confirmWaiting(now)
 	}
@@ -452,6 +473,7 @@ func (e *Equipper) tick(now time.Time, allowedSlots map[uint8]bool, minimumEnhan
 		}
 		e.inventoryDirty = false
 		e.nextScan = time.Time{}
+		e.clearIdleScan()
 	}
 
 	state := e.character.State()
@@ -469,6 +491,7 @@ func (e *Equipper) tick(now time.Time, allowedSlots map[uint8]bool, minimumEnhan
 		clear(e.retryAt)
 		clear(e.failures)
 		e.nextScan = time.Time{}
+		e.clearIdleScan()
 	}
 	if now.Before(e.nextScan) {
 		return
@@ -610,14 +633,45 @@ func (e *Equipper) scan(now time.Time, state gschar.State, allowedSlots map[uint
 		}
 		// Ô trống thì món lạ vẫn đáng mặc: không biết yêu cầu của nó không có
 		// nghĩa là không mặc được, mà mặc hụt cũng chỉ tốn đúng một gói.
+		e.clearIdleScan()
 		e.equip(now, entry, current, occupied, target)
 		return
 	}
 	// Tick đã đặt lịch quét định kỳ trước khi vào scan. Nếu một món đang backoff
 	// ngắn hơn chu kỳ đó thì giữ đúng mốc thử lại, không bỏ quên nó thêm 60 giây.
-	if !earliestRetry.IsZero() && earliestRetry.Before(e.nextScan) {
-		e.nextScan = earliestRetry
+	if !earliestRetry.IsZero() {
+		// Còn món đang chờ hết backoff thì vòng quét này CHƯA kết luận được gì.
+		if earliestRetry.Before(e.nextScan) {
+			e.nextScan = earliestRetry
+		}
+		e.clearIdleScan()
+		return
 	}
+	// Quét hết ảnh túi này mà không có gì mặc được, và cũng không có món nào
+	// đang chờ thử lại. Ghi lại để bộ điều phối chốt NOT_APPLICABLE thay vì
+	// READY lại sau mỗi chu kỳ. Chỉ ghi cho vòng quét ĐẦY ĐỦ: hai biến thể lọc
+	// theo ô (TickCombatSlots, TickMinimumCombatProfile) không soi hết túi.
+	if allowedSlots == nil && minimumEnhanceCapacity == 0 {
+		e.idleRevision = inventoryRevision
+		e.idleKnown = true
+	}
+}
+
+func (e *Equipper) clearIdleScan() {
+	if e == nil {
+		return
+	}
+	e.idleRevision = 0
+	e.idleKnown = false
+}
+
+// IdleForCurrentInventory đúng khi vòng quét ĐẦY ĐỦ gần nhất đã soi hết đúng
+// ảnh túi hiện tại và không tìm được món nào mặc được.
+func (e *Equipper) IdleForCurrentInventory() bool {
+	if e == nil || !e.idleKnown || e.waiting || e.inventoryDirty || e.inventory == nil {
+		return false
+	}
+	return e.inventory.Revision() == e.idleRevision
 }
 
 func exactWornEquipmentSlot(item gsitem.Item) (uint8, bool) {

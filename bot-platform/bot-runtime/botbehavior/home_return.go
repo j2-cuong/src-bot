@@ -8,7 +8,58 @@ import (
 const (
 	homeReturnPollInterval    = time.Second
 	homeReturnWatchdogBackoff = 30 * time.Minute
+
+	// homeReturnMapSettle là thời gian nhân vật phải ĐỨNG YÊN trên một map mới
+	// trước khi được phép rời nó để về thôn nhà.
+	//
+	// Vì sao cần: mọi controller sở hữu điểm đến (tuyến luyện cấp, sự kiện, Mật
+	// Thất) đều mất toàn bộ ảnh chụp sau một lần đổi GameServer, nên ngay sau
+	// khi tới nơi chúng KHÔNG thể chứng minh quyền sở hữu. Không có khoảng lặng
+	// này thì RETURN_TO_HOME_MAP luôn thắng cuộc đua đó và kéo nhân vật đi ngược
+	// lại trước khi bên kia kịp lên tiếng.
+	homeReturnMapSettle = 45 * time.Second
+
+	// Trần chống dao động: quá homeReturnThrashLimit chuyến về nhà trong
+	// homeReturnThrashWindow thì tắt hẳn việc về nhà một lúc lâu.
+	//
+	// Đây là cái đáy cuối cùng, không phải bản sửa chính. Một nhân vật khoẻ mạnh
+	// về nhà một hai lần mỗi phiên; mười lần trong mười phút luôn là dao động
+	// với một controller khác, và mỗi vòng dao động qua biên GameServer là hai
+	// phiên đăng nhập mới cho cả máy chủ chịu.
+	homeReturnThrashLimit  = 4
+	homeReturnThrashWindow = 10 * time.Minute
 )
+
+// noteHomeMapArrival đếm một chuyến về nhà đã hoàn tất.
+//
+// Đếm ở chỗ ĐỔI MAP chứ không ở bước gửi phù: một chuyến bị cắt giữa chừng vì
+// đổi GameServer vẫn phải tính, và chỉ có tín hiệu đổi map là chắc chắn tới nơi.
+func (b *Bot) noteHomeMapArrival(now time.Time) {
+	if b == nil || b.config.HomeMapID <= 0 {
+		return
+	}
+	if !b.homeReturnWindowStart.IsZero() && now.Sub(b.homeReturnWindowStart) > homeReturnThrashWindow {
+		b.homeReturnWindowStart = time.Time{}
+		b.homeReturnTrips = 0
+	}
+	if b.homeReturnWindowStart.IsZero() {
+		b.homeReturnWindowStart = now
+	}
+	b.homeReturnTrips++
+	if b.homeReturnTrips < homeReturnThrashLimit {
+		return
+	}
+	b.homeReturnSuppressedUntil = now.Add(homeReturnWatchdogBackoff)
+	b.homeReturnWindowStart = time.Time{}
+	b.homeReturnTrips = 0
+	if b.log != nil {
+		b.log.Event("HOME_RETURN_THRASH_SUPPRESSED",
+			"trips", homeReturnThrashLimit,
+			"window_seconds", int(homeReturnThrashWindow.Seconds()),
+			"until", b.homeReturnSuppressedUntil.Format(time.RFC3339),
+			"outbound", false)
+	}
+}
 
 func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	if b == nil || b.config.HomeMapID <= 0 {
@@ -109,6 +160,16 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	// map không an toàn thì về nhà mới là việc đúng.
 	if b.training != nil && b.training.BlocksLeaderTeleport() && !onboardingRecovery {
 		return taskParked("training_route_owns_destination")
+	}
+	// Vừa tới map này thì chưa được đi ngay. Xem ghi chú ở homeReturnMapSettle.
+	//
+	// Không áp cho chuyến ĐANG BAY: một hành trình về nhà có thể đi qua map
+	// trung gian, và cắt nó giữa chừng thì nhân vật kẹt lại ở đó.
+	if !onboardingRecovery && !homeTransaction && !b.mapChangedAt.IsZero() &&
+		context.Now.Before(b.mapChangedAt.Add(homeReturnMapSettle)) {
+		return TaskEvaluation{Status: TaskStatusCooldown,
+			TriggerReason: "home_return_map_settle", BlockReason: "next_eligible_at",
+			NextEligibleAt: b.mapChangedAt.Add(homeReturnMapSettle)}
 	}
 	if b.itemWorkflowInFlight() {
 		return taskParked("item_workflow_active")

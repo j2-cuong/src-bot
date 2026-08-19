@@ -108,6 +108,9 @@ type Bot struct {
 	movementLease             TaskLease
 	normalTeamBinding         TeamBindingToken
 	homeReturnSuppressedUntil time.Time
+	homeReturnWindowStart     time.Time
+	homeReturnTrips           int
+	mapChangedAt              time.Time
 	trainingWatchdogStrikes   int
 
 	lastStats                 time.Time
@@ -1064,6 +1067,11 @@ func (b *Bot) onWorldSync(now time.Time) {
 	b.lastMapID = mapID
 	b.lastSubWorldID = subWorldID
 	b.seenMapID = true
+
+	b.mapChangedAt = now
+	if mapID == b.config.HomeMapID && previous != b.config.HomeMapID && previous != 0 {
+		b.noteHomeMapArrival(now)
+	}
 
 	b.log.Event("WORLD_MAP_CHANGED",
 		"from_map_id", previous,

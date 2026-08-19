@@ -28,6 +28,19 @@ const (
 	// FUTURE_AURA_SELECT + toàn bộ FUTURE_COMBAT_* bị PARK vĩnh viễn.
 	trainingMinLevel = 75
 	trainingMaxLevel = 119
+
+	// trainingProgressionGrace là hạn chờ chuỗi việc cá nhân trước khi mở cổng
+	// luyện cấp bằng mọi giá. Cùng tinh thần với youlongProgressionGrace: sai
+	// thứ tự thì chỉ chậm một nhịp, mất hẳn hoạt động thì tệ hơn.
+	trainingProgressionGrace = 20 * time.Minute
+
+	// trainingLatchGrace là hạn sống của chốt điểm đến sau lần CUỐI admission
+	// còn hợp lệ.
+	//
+	// Đây là cái đáy của chốt: nhấp nháy do ảnh chụp thì tính bằng phần giây nên
+	// chốt luôn còn hiệu lực, còn hỏng thật (rời PT, tộc tan, cấu hình đổi) thì
+	// quá mười phút chốt tự nhả và nhân vật lại về thôn được như cũ.
+	trainingLatchGrace = 10 * time.Minute
 )
 
 type trainingPhase string
@@ -89,6 +102,31 @@ type TrainingController struct {
 	ready           bool
 	rallyKey        trainingRallyState
 	followerRallied bool
+
+	// latchedTarget là bãi luyện của vai này theo CẤU HÌNH (cấp + số PT). Nó
+	// tồn tại độc lập với trainingAdmission và sống xuyên qua mọi lần đăng nhập
+	// lại, vì trainingDestinationFor là hàm thuần của hai giá trị đó.
+	//
+	// Vì sao phải có: admission còn đòi ảnh chụp tổ đội, ảnh chụp tổ chức, lease
+	// vật phẩm và bộ lập kế hoạch kỹ năng — tất cả đều nhấp nháy theo từng nhịp
+	// và đều bị xoá sạch sau một lần đổi GameServer. Mỗi lần nó rơi xuống false
+	// thì RETURN_TO_HOME_MAP thấy cửa mở và kéo nhân vật về thôn nhà; nhịp sau
+	// admission hợp lệ lại, tuyến luyện cấp kéo ngược ra bãi. Đo trên phase18
+	// (19/08/2026, 17:44-18:07, 174 nhân vật): 8.147 lượt
+	// RETURN_TO_HOME_MAP READY/idle_home_return_due xen kẽ đúng 8.146 lượt PARKED
+	// training_route_owns_destination, 2.124 lượt training waiting->traveling và
+	// 2.087 lượt traveling->disabled/session_close. Vì hai đầu dao động nằm trên
+	// hai GameServer khác nhau nên mỗi vòng là hai phiên TCP mới: 4.199
+	// SOAK_SESSION_END reason=gs_exchange và 4.376 LOGIN_OK cho 174 bot, tức
+	// 25 lần đăng nhập mỗi con trong 24 phút.
+	latchedTarget  trainingDestination
+	latchedValid   bool
+	latchedLevel   uint8
+	admissionValid time.Time
+	lastObservedAt time.Time
+
+	// progressionWaitSince là mốc lần ĐẦU chuỗi việc cá nhân chặn luyện cấp.
+	progressionWaitSince time.Time
 }
 
 func NewTrainingController(bot *Bot) *TrainingController {
@@ -117,9 +155,15 @@ func (c *TrainingController) Observe(snapshot ServerSnapshot, now time.Time) {
 		return
 	}
 
+	c.lastObservedAt = now
+	c.refreshDestinationLatch(snapshot)
+
 	admission := c.evaluateAdmission(snapshot, now)
 	previous := c.admission
 	c.admission = admission
+	if admission.valid {
+		c.admissionValid = now
+	}
 	if !admission.valid {
 		c.ready = false
 		if c.phase != trainingPhaseWaiting || c.phaseReason != admission.reason {
@@ -175,18 +219,61 @@ func (c *TrainingController) RouteOwnsMovement() bool {
 		c.phase != trainingPhaseFollowing && c.phase != trainingPhaseActive
 }
 
+// refreshDestinationLatch ghi lại bãi luyện theo cấu hình ngay khi biết cấp.
+//
+// Chốt này KHÔNG đi qua evaluateAdmission: nó chỉ cần cấp nhân vật và số PT,
+// hai thứ không đổi trong một phiên soak. Nhờ vậy nó vẫn đúng ngay sau khi đổi
+// GameServer, lúc mọi ảnh chụp khác còn rỗng.
+func (c *TrainingController) refreshDestinationLatch(snapshot ServerSnapshot) {
+	if c == nil || !c.Enabled() || !snapshot.Character.LevelKnown {
+		return
+	}
+	target, ok := trainingDestinationFor(snapshot.Character.Level, c.bot.config.TeamNumber)
+	if !ok {
+		// Cấp ra ngoài khoảng luyện thì bãi cũ hết hiệu lực thật, phải nhả chốt
+		// nếu không nhân vật sẽ không bao giờ về được thôn nhà nữa.
+		c.latchedValid = false
+		c.latchedLevel = snapshot.Character.Level
+		return
+	}
+	c.latchedTarget = target
+	c.latchedValid = true
+	c.latchedLevel = snapshot.Character.Level
+}
+
+// DestinationLatched cho biết nhân vật đang đứng ĐÚNG trên bãi luyện của nó và
+// chốt vẫn còn hạn.
+func (c *TrainingController) DestinationLatched() bool {
+	if c == nil || !c.Enabled() || !c.latchedValid || c.bot == nil || c.bot.world == nil {
+		return false
+	}
+	if c.bot.world.MapTemplateID() != c.latchedTarget.MapID {
+		return false
+	}
+	// Chưa từng có admission hợp lệ thì nhân vật không tới đây theo tuyến luyện
+	// cấp; đừng giữ nó lại.
+	if c.admissionValid.IsZero() || c.lastObservedAt.IsZero() {
+		return false
+	}
+	return c.lastObservedAt.Sub(c.admissionValid) <= trainingLatchGrace
+}
+
 // BlocksLeaderTeleport keeps QianKun recall from overriding the authoritative
 // training destination. Same-map follow remains available in Following/Active.
 func (c *TrainingController) BlocksLeaderTeleport() bool {
-	if c == nil || !c.Enabled() || !c.admission.valid {
+	if c == nil || !c.Enabled() {
 		return false
 	}
-	switch c.phase {
-	case trainingPhaseWaiting, trainingPhaseTraveling, trainingPhaseFollowing, trainingPhaseActive:
-		return true
-	default:
-		return false
+	if c.admission.valid {
+		switch c.phase {
+		case trainingPhaseWaiting, trainingPhaseTraveling, trainingPhaseFollowing, trainingPhaseActive:
+			return true
+		}
 	}
+	// Đã ĐỨNG trên bãi luyện thì không ai được kéo đi, kể cả khi admission vừa
+	// rơi xuống false. Một chuyến về thôn ở đây không sửa được gì — nó chỉ đổi
+	// GameServer, xoá sạch ảnh chụp, rồi nhịp sau lại phải đi ngược ra.
+	return c.DestinationLatched()
 }
 
 func (c *TrainingController) AdmissionBlockReason() string {
@@ -265,6 +352,10 @@ func (c *TrainingController) evaluateAdmission(snapshot ServerSnapshot, now time
 		admission.reason = reason
 		return admission
 	}
+	if reason := c.personalProgressionBlock(snapshot, now); reason != "" {
+		admission.reason = reason
+		return admission
+	}
 	if reason := c.maintenanceRetryBlock(snapshot, target); reason != "" {
 		admission.reason = reason
 		return admission
@@ -318,6 +409,38 @@ func (c *TrainingController) onboardingSettled() (bool, TaskID) {
 		return false, TaskIDOnboardGrantItems
 	}
 	return taskSetSettled(c.bot, requiredCharacterProfileTaskIDs[:])
+}
+
+// personalProgressionBlock giữ luyện cấp SAU chuỗi việc cá nhân.
+//
+// Thứ tự yêu cầu: nhập môn -> chế đồ -> mặc đồ -> cường hoá -> phi phong -> Mật
+// Thất Du Long -> mới ra bãi luyện. itemWorkflowBlock() chỉ hỏi "có giao dịch
+// vật phẩm nào ĐANG BAY không", nên nó mở ngay trong khe nghỉ giữa hai bước và
+// không hề đo tiến độ. Đó là lý do log phase18 thấy TiêuPhong ra bãi luyện lúc
+// 18:03:38 trong khi BUY_MANTLE còn PARKED và chưa có một sự kiện FORGE_ENHANCE
+// nào — đúng báo cáo "chưa hoàn thành info mà đã ra luyện công rồi".
+//
+// Có đáy: quá trainingProgressionGrace thì mở, vì chuỗi vật phẩm có thể đậu vì
+// lý do ngoài tầm với (thiếu nguyên liệu, cầu ops nghẽn).
+func (c *TrainingController) personalProgressionBlock(snapshot ServerSnapshot, now time.Time) string {
+	if c == nil || c.bot == nil {
+		return ""
+	}
+	taskID, detail, pending := personalItemWorkGap(c.bot, snapshot)
+	if !pending && c.bot.youlongSettledForDay() {
+		c.progressionWaitSince = time.Time{}
+		return ""
+	}
+	if c.progressionWaitSince.IsZero() {
+		c.progressionWaitSince = now
+	}
+	if !now.Before(c.progressionWaitSince.Add(trainingProgressionGrace)) {
+		return ""
+	}
+	if pending {
+		return "personal_progression_pending_" + string(taskID) + ":" + detail
+	}
+	return "personal_progression_pending_" + string(TaskIDYoulongInstance)
 }
 
 func (c *TrainingController) itemWorkflowBlock() string {
@@ -553,7 +676,7 @@ func (c *TrainingController) stepMoveRoute(context TaskStepContext) TaskStepResu
 			snapshot.Character.Mounted = false
 		}
 		if snapshot.Character.Mounted {
-			c.bot.mover.Dismount(context.Now, "training_rally_reached")
+			c.bot.mover.DismountAndHold(context.Now, "training_rally_reached")
 			if err := c.bot.mover.TakeSendError(); err != nil {
 				return TaskStepResult{Status: TaskStatusFailedRetryable,
 					TriggerReason: "training_dismount_failed", BlockReason: err.Error()}
@@ -703,7 +826,7 @@ func (c *TrainingController) stepClearMonsters(context TaskStepContext) TaskStep
 		if c.bot.mover.Busy() {
 			c.bot.mover.Stop(context.Now, "training_follower_rally_reached")
 		}
-		c.bot.mover.Dismount(context.Now, "training_follower_rally_reached")
+		c.bot.mover.DismountAndHold(context.Now, "training_follower_rally_reached")
 		if err := c.bot.mover.TakeSendError(); err != nil {
 			return TaskStepResult{Status: TaskStatusFailedRetryable,
 				TriggerReason: "training_dismount_failed", BlockReason: err.Error()}

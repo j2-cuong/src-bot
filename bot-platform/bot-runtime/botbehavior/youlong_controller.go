@@ -42,7 +42,13 @@ const (
 	// youlongProgressionGrace là hạn chờ chuỗi việc cá nhân trước khi mở cổng
 	// bằng mọi giá. Dài hơn một vòng chế đồ + cường hoá đầy đủ, ngắn hơn một
 	// phiên soak, nên thứ tự vẫn đúng trong phiên chạy bình thường.
-	youlongProgressionGrace = 45 * time.Minute
+	//
+	// 45 -> 20 phút cùng lúc với việc personalItemWorkGap được bổ sung thước thứ
+	// hai (trạng thái task, không chỉ ảnh chụp trang bị). Thước chặt hơn thì chạm
+	// hạn ân xá thường xuyên hơn, mà 45 phút dài hơn phần lớn phiên soak — giữ
+	// nguyên thì đổi "vào Du Long quá sớm" lấy "không bao giờ vào Du Long".
+	// Bằng đúng trainingProgressionGrace để hai cổng không lệch nhau.
+	youlongProgressionGrace = 20 * time.Minute
 
 	youlongMapPositionHash  = "cd227979c3e5de8394faceba24bf9c6d78e92b76a746521953a314f5b9394fe5"
 	youlongRewardSourceHash = "6df941d5c008d6d7816af47f53684f954fd98aa825c3362f5d7d6f73402e4ff5"
@@ -290,6 +296,15 @@ type YoulongController struct {
 	// Nó cấp đáy thời gian cho cổng chờ: chặn sai thứ tự thì chỉ chậm một nhịp,
 	// còn chặn vĩnh viễn thì mất luôn hoạt động.
 	progressionWaitSince time.Time
+
+	// departureMapID là map nhân vật đứng khi gửi ENTER. Giữ riêng vì lúc biên
+	// nhận về thì nhân vật có thể đã ở trong phòng, không còn đọc được nữa.
+	departureMapID int32
+	// relocateTarget là thành đang đi tới để thử lại Mật Thất sau khi
+	// GameServer của thành hiện tại từ chối; 0 nghĩa là không chuyển thành.
+	// relocations đếm số lần đã chuyển trong ngày. Xem youlong_relocate.go.
+	relocateTarget int32
+	relocations    uint8
 }
 
 func NewYoulongController(config YoulongControllerConfig, log *botlog.Logger, bot *Bot,
@@ -740,6 +755,12 @@ func (controller *YoulongController) reconcileIdle(snapshot ServerSnapshot, now 
 		return youlongEvaluation(TaskStatusNotApplicable, "youlong_native_entry_guard_not_met", "",
 			time.Time{}, day, nil)
 	}
+	// GameServer của map này không có phòng Du Long thì đứng đây thử bao nhiêu
+	// lần cũng chỉ nhận lại native_join_rejected. Đổi thành rồi thử lại — đúng
+	// cách chơi mà server chỉ dẫn. Xem youlong_relocate.go.
+	if evaluation, relocating := controller.reconcileRelocate(snapshot, day, now); relocating {
+		return evaluation
+	}
 	if controller.bot.mover != nil && controller.bot.mover.Busy() {
 		return youlongEvaluation(TaskStatusParked, "youlong_wait_movement_settle", "movement_in_progress",
 			now.Add(taskPollInterval), day, nil)
@@ -973,6 +994,7 @@ func (controller *YoulongController) reconcileEntry(snapshot ServerSnapshot, now
 			if controller.bot != nil && controller.bot.world != nil {
 				controller.entryMapGen = controller.bot.world.MapGeneration()
 			}
+			noteYoulongMapAdmitted(controller.departureMapID, now)
 			controller.setPhase(youlongResolveInside, "entry_map_and_room_confirmed")
 			return controller.reconcileInside(snapshot, now)
 		case "REJECTED":
@@ -981,7 +1003,20 @@ func (controller *YoulongController) reconcileEntry(snapshot ServerSnapshot, now
 				return youlongEvaluation(TaskStatusReady, "youlong_safe_exit_due", receipt.Detail,
 					time.Time{}, controller.day, nil)
 			}
-			controller.ensureTerminalOutcome(controller.outcomeFromLedger())
+			// "native_join_rejected" KHÔNG phải lỗi của ngày hôm nay: nó chỉ có
+			// nghĩa GameServer đang phục vụ map này không hề có phòng Du Long.
+			// Dọn dẹp rồi ĐỔI THÀNH, đừng chốt ngày — chính thoại của server
+			// cũng bảo "vui lòng quay thành khác và thử lại".
+			// Xem youlong_relocate.go.
+			if strings.Contains(receipt.Detail, "native_join_rejected") {
+				noteYoulongMapDenied(controller.departureMapID, now)
+				controller.event("YOULONG_ENTRY_SERVER_UNAVAILABLE",
+					"map_id", controller.departureMapID, "detail", receipt.Detail,
+					"relocations", controller.relocations)
+				controller.ensureTerminalOutcome("PARKED_RESUME")
+			} else {
+				controller.ensureTerminalOutcome(controller.outcomeFromLedger())
+			}
 			controller.setPhase(youlongFinishSend, "entry_rejected_cleanup_required")
 			return youlongEvaluation(TaskStatusReady, "youlong_finish_ready", receipt.Detail,
 				time.Time{}, controller.day, []LeaseKind{LeaseAction, LeaseDialog})
@@ -1466,6 +1501,8 @@ func (controller *YoulongController) Step(context TaskStepContext) TaskStepResul
 	}
 	controller.clearUnknown("active_step_snapshot_unavailable")
 	switch controller.phase {
+	case youlongIdle:
+		return controller.stepRelocate(context)
 	case youlongAdmissionInspectSend:
 		return controller.stepInspect(context)
 	case youlongTicketSend:
@@ -1544,6 +1581,7 @@ func (controller *YoulongController) stepEntry(context TaskStepContext) TaskStep
 		return youlongStep(TaskStatusReady, "youlong_safe_exit_due", err.Error(),
 			time.Time{}, controller.day, nil)
 	}
+	controller.departureMapID = controller.bot.world.MapTemplateID()
 	return controller.sendMutation(packet, context.Now, youlongEntryWait, youlongEntryTimeout,
 		"youlong_entry_sent", nil)
 }
@@ -1758,7 +1796,7 @@ func (controller *YoulongController) stepCombat(context TaskStepContext,
 				time.Time{}, controller.day, nil)
 		}
 		controller.clearUnknown("combat_movement_lease_missing")
-		controller.bot.mover.Dismount(context.Now, "youlong_cast_range")
+		controller.bot.mover.DismountAndHold(context.Now, "youlong_cast_range")
 		return youlongStep(TaskStatusWaitingReceipt, "youlong_dismount_pending", "",
 			context.Now.Add(taskPollInterval), controller.day, []LeaseKind{LeaseMovement})
 	}

@@ -281,7 +281,7 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 		if b.mover != nil && b.mover.MountedKnown() && b.mover.Mounted() {
 			// Dismount only after reaching cast range; doing it while approaching
 			// would make the generic mover mount again before sending its run leg.
-			b.mover.Dismount(now, "combat_cast_range")
+			b.mover.DismountAndHold(now, "combat_cast_range")
 			return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "combat_dismount_pending",
 				NextEligibleAt: now.Add(taskPollInterval), PendingOperation: "combat_dismount",
 				RetainLeases: []LeaseKind{LeaseMovement}}

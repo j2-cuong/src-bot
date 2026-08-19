@@ -510,6 +510,14 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 				[]LeaseKind{LeaseAction, LeaseItem})
 		}
 		if snapshotHasDirectEquipmentUpgrade(snapshot) || b.equipper.Queued() {
+			// Vòng quét đã soi HẾT đúng ảnh túi này và không mặc được gì thì
+			// đừng READY lại nữa. Hai bên dùng hai thước khác nhau — xem ghi chú
+			// ở Equipper.idleRevision — nên nếu cứ tin thước bên này thì task
+			// lặp READY -> COOLDOWN 60 giây vĩnh viễn, ENHANCE_EQUIPMENT đỗ ở
+			// dependency_pending và nhân vật đứng chết tại quầy tạp hoá.
+			if b.equipper.IdleForCurrentInventory() && !b.equipper.Queued() {
+				return taskNotApplicable("no_actionable_equipment_upgrade")
+			}
 			if next, waiting := b.equipper.NextEligibleAt(context.Now); waiting {
 				return TaskEvaluation{Status: TaskStatusCooldown,
 					TriggerReason: "equipment_scan_cooldown", BlockReason: "next_eligible_at",

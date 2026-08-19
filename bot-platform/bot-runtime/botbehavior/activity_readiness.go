@@ -565,6 +565,61 @@ func personalItemWorkGap(b *Bot, snapshot ServerSnapshot) (TaskID, string, bool)
 		}
 		return gap.task, gap.detail, true
 	}
+	if id, status, pending := personalItemTaskGap(b); pending {
+		return id, status, true
+	}
+	return "", "", false
+}
+
+// personalItemTaskIDs là toàn bộ chuỗi việc VẬT PHẨM cá nhân của một vòng: nhận
+// nguyên liệu, chế đồ, mặc đồ, chuyển/đập cường hoá, đổi tinh thạch, chế vỏ và
+// cuối cùng là phi phong.
+//
+// KHÔNG có CLAIM_DAILY_ENERGY / CLAIM_CRAFT_MATERIALS / CLAIM_CRAFT_RECIPE:
+// ba task đó đậu ở WAITING_EXTERNAL khi còn chờ đội trưởng hoặc chờ cầu ops,
+// tức chờ NGƯỜI KHÁC chứ không phải chờ chính mình. Nếu chúng kẹt thì
+// CRAFT_CURRENT_LEVEL_EQUIPMENT cũng không về terminal, nên chuỗi vẫn được đo
+// đúng mà không rước thêm một điều kiện ngoài tầm với vào cổng.
+var personalItemTaskIDs = [...]TaskID{
+	TaskIDRepairEquipment,
+	TaskIDCraftCurrentEquipment,
+	TaskIDCraftFutureEquipment,
+	TaskIDEquipNewEquipment,
+	TaskIDTransferEnhancement,
+	TaskIDEnhanceEquipment,
+	TaskIDConvertCrystals,
+	TaskIDCraftShell,
+	TaskIDBuyMantle,
+}
+
+// personalItemTaskGap đo chuỗi việc vật phẩm bằng TRẠNG THÁI TASK, không bằng
+// ảnh chụp trang bị.
+//
+// Vì sao cần thêm thước này bên cạnh loginStateGaps: loginStateGaps chỉ hỏi
+// "mười ô chiến đấu đã đủ và đã ≥ +8 chưa". Bộ đồ Túi Tân Thủ đã thoả điều kiện
+// đó ngay sau khi nhập môn, nên cổng mở trong khi CRAFT_*, ENHANCE_EQUIPMENT và
+// BUY_MANTLE còn nguyên trong hàng đợi. Đó đúng là cảnh người vận hành báo:
+// "bot chưa hoàn thành info sao vào du long rồi. nó chưa cường hóa, chưa chế
+// đồ, chưa đổi phi phong mà".
+//
+// Dùng taskDependencySatisfied (chỉ DONE_FOR_PERIOD / NOT_APPLICABLE) chứ
+// KHÔNG dùng taskProfileStepSettled: COOLDOWN nghĩa là "còn việc, đang đợi nhịp
+// sau", đúng thứ phải chờ. Cả hai bên gọi hàm này đều có hạn ân xá riêng nên
+// chỗ này không thể khoá chết.
+func personalItemTaskGap(b *Bot) (TaskID, string, bool) {
+	if b == nil || b.scheduler == nil {
+		return "", "", false
+	}
+	for _, id := range personalItemTaskIDs {
+		state, exists := b.scheduler.State(id)
+		if !exists {
+			continue
+		}
+		if taskDependencySatisfied(state.Status) || state.Status == TaskStatusFailedSafe {
+			continue
+		}
+		return id, "task_status=" + string(state.Status), true
+	}
 	return "", "", false
 }
 

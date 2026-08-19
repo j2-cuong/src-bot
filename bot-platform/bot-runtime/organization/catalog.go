@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"kiemthe/bot-platform/bot-runtime/accounts"
+	"kiemthe/bot-platform/bot-runtime/gsfaction"
 	"kiemthe/bot-platform/bot-runtime/gstong"
 )
 
@@ -198,6 +199,10 @@ func BuildCatalog(records []accounts.Account, config Config) (*Catalog, error) {
 		}
 	}
 
+	if err := validateLeadershipFactions(records, catalog); err != nil {
+		return nil, err
+	}
+
 	for _, tong := range catalog.tongs {
 		sort.Strings(tong.ElderKins)
 		if tong.MasterKin == "" {
@@ -218,6 +223,43 @@ func BuildCatalog(records []accounts.Account, config Config) (*Catalog, error) {
 		}
 	}
 	return catalog, nil
+}
+
+// validateLeadershipFactions từ chối bảng tài khoản xếp Nga My hoặc hệ Kim vào
+// ghế thủ lĩnh.
+//
+// Yêu cầu vận hành: Nga My là buff, hệ Kim (Thiếu Lâm, Thiên Vương) là tank —
+// cả hai chỉ hỗ trợ tổ đội, không bao giờ làm đội trưởng PT hay tộc trưởng.
+//
+// Chốt ở đây chứ không ở chỗ bổ nhiệm lúc chạy: nghi thức lập tộc bắt đầu từ
+// tộc trưởng, nên một tộc trưởng sai vai làm hỏng cả chuỗi và chỉ lộ ra sau
+// hàng chục phút soak. Bảng có 960 dòng và được sinh lại bằng script, nên chỗ
+// duy nhất bắt được lỗi trước khi bot đăng nhập là lúc dựng catalog.
+func validateLeadershipFactions(records []accounts.Account, catalog *Catalog) error {
+	factionByRole := make(map[string]byte, len(records))
+	for _, record := range records {
+		factionByRole[strings.ToLower(strings.TrimSpace(record.RoleName))] = record.Faction
+	}
+	reject := func(role, seat string) error {
+		faction, known := gsfaction.Get(factionByRole[strings.ToLower(strings.TrimSpace(role))])
+		name := "không rõ"
+		if known {
+			name = faction.Name
+		}
+		return fmt.Errorf("organization: %s %q thuộc %s — Nga My và hệ Kim chỉ được làm "+
+			"thành viên hỗ trợ, không được làm đội trưởng PT hay tộc trưởng", seat, role, name)
+	}
+	for _, spec := range catalog.teams {
+		if gsfaction.SupportOnly(factionByRole[strings.ToLower(strings.TrimSpace(spec.LeaderName))]) {
+			return reject(spec.LeaderName, fmt.Sprintf("đội trưởng PT %03d", spec.Number))
+		}
+	}
+	for _, spec := range catalog.kins {
+		if gsfaction.SupportOnly(factionByRole[strings.ToLower(strings.TrimSpace(spec.LeaderName))]) {
+			return reject(spec.LeaderName, "tộc trưởng tộc "+spec.Name)
+		}
+	}
+	return nil
 }
 
 // Kin tra một tộc theo tên.

@@ -408,6 +408,17 @@ func YoulongRolloutConfig() Config {
 	// ngân sách làn combat về 0 khi thiếu một trong hai.
 	config.CombatShadow = true
 	config.CombatCast = true
+	// CombatBuff mở hai task duy trì trạng thái dùng chung: buff bản thân và
+	// buff lan đội (registerPhase6BuffTasks trả về ngay khi cờ này tắt).
+	//
+	// Nền character-state-only tắt nó, và hồ sơ này quên bật lại — nên cả hạm
+	// đội chạy Mật Thất mà KHÔNG có một gói buff nào. Log phase18 không có lấy
+	// một sự kiện BUFF_* trong 850MB, đúng với báo cáo "toàn bộ trạng thái aura
+	// mất hết khi ở trạng thái pk, không thi triển chiêu thức".
+	//
+	// Không nới thêm gì khác: CombatAllocate/CombatBook/CombatFormation vẫn tắt
+	// vì phần tiến cấp đã do nhóm Progression* lo.
+	config.CombatBuff = true
 	config.CombatGovernorEnabled = true
 	config.CombatBudgetPerSecond = reference.CombatBudgetPerSecond
 	config.AuraDamageQuota = reference.AuraDamageQuota
