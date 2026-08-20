@@ -783,6 +783,18 @@ func (controller *botController) SetRally(ctx context.Context, target string, en
 	return nil
 }
 
+func (controller *botController) StartWorldBossTest(ctx context.Context, target string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if target != controlqueue.WorldBossTestTruongThienDuc {
+		return adminapi.ErrConflict
+	}
+	botbehavior.StartWorldBossTestTruongThienDuc()
+	fmt.Printf("BOT_WORLD_BOSS_TEST_START target=%s map_id=114 x=1896 y=3392 combat=false\n", target)
+	return nil
+}
+
 // StartAll gọi TOÀN BỘ tài khoản trong catalog lên, không giới hạn ở một mốc
 // cố định như StartBatch.
 func (controller *botController) StartAll(ctx context.Context) (batchStartResult, error) {
@@ -1821,6 +1833,8 @@ func (processor luaCommandProcessor) Process(ctx context.Context, command contro
 		err = processor.controller.SetRally(ctx, command.Target, true)
 	case controlqueue.ActionRallyStop:
 		err = processor.controller.SetRally(ctx, command.Target, false)
+	case controlqueue.ActionWorldBossTest:
+		err = processor.controller.StartWorldBossTest(ctx, command.Target)
 	case controlqueue.ActionTeamDismiss:
 		err = processor.controller.DismissTeam(ctx, command.Target)
 		if errors.Is(err, adminapi.ErrNotFound) && processor.controller.partition.config.Count > 1 {

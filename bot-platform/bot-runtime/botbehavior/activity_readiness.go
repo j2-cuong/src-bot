@@ -565,9 +565,12 @@ func personalItemWorkGap(b *Bot, snapshot ServerSnapshot) (TaskID, string, bool)
 		}
 		return gap.task, gap.detail, true
 	}
-	if id, status, pending := personalItemTaskGap(b); pending {
-		return id, status, true
-	}
+	// Scheduler states are transient and survive controller ownership changes,
+	// reconnects and future-equipment crafting. They cannot be an admission
+	// authority: Phase 2 recorded tens of thousands of READY/WAITING_RECEIPT
+	// states blocking characters whose authoritative equipment profile was
+	// already complete. loginStateGaps above remains the server-backed gate for
+	// missing gear, enhancement, transfer and mantle work.
 	return "", "", false
 }
 

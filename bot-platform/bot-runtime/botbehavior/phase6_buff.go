@@ -825,6 +825,12 @@ func phase6BuffSkillLevel(snapshot ServerSnapshot, skillID int32) int32 {
 // phase6BuffCooldown đọc hồi chiêu của skill từ đường cong sinh từ setting
 // server (đơn vị giây, gsfightplan.Curve).
 func (b *Bot) phase6BuffCooldown(skillID int32, level int32) time.Duration {
+	// Thanh Phong Phu's generated cooldown is empty, but its authoritative
+	// qingfengfu state lasts at least 180 seconds. Keep a local floor so a
+	// delayed/missing S2C135 state cannot make the bot recast it continuously.
+	if skillID == 177 {
+		return 180 * time.Second
+	}
 	data := gsfightplan.Canonical()
 	curve, ok := data.Curve(skillID)
 	if !ok || len(curve.Cooldown) == 0 {

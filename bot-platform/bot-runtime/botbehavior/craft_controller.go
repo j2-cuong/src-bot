@@ -1963,6 +1963,10 @@ func (c *CraftController) completeRecipe(product CraftProduct, inferred bool, no
 		"genre", product.Template.Genre, "detail", product.Template.Detail,
 		"particular", product.Template.Particular, "level", product.Template.Level,
 		"inventory_inferred", inferred)
+	// A dependency craft is a completed atomic item operation. Release the
+	// arbiter between dependency steps so organization/event work cannot be
+	// starved if the next planner tick is delayed or no longer owns the task.
+	c.release()
 }
 
 func (c *CraftController) setWait(now time.Time, wait craftWait, reason string) {

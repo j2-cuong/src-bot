@@ -1,5 +1,5 @@
 {
-  "revision": 2,
+  "revision": 5,
   "timezone": "Asia/Bangkok",
   "activities": [
     {
@@ -17,7 +17,7 @@
       "enabled": false,
       "priority": 100,
       "occurrences": [
-        {"id": "thursday-20", "days": ["THU"], "start": "20:00", "drain_lead": "20m", "reserve_lead": "15m", "duration": "2h"}
+        {"id": "thursday-20", "days": ["THU"], "start": "20:00", "drain_lead": "20m", "reserve_lead": "15m", "duration": "50m"}
       ]
     },
     {
@@ -25,15 +25,17 @@
       "enabled": false,
       "priority": 95,
       "occurrences": [
-        {"id": "weekend-20", "days": ["SAT", "SUN"], "start": "20:00", "drain_lead": "20m", "reserve_lead": "15m", "duration": "2h"}
+        {"id": "weekend-20", "days": ["SAT", "SUN"], "start": "20:00", "drain_lead": "10m", "reserve_lead": "10m", "duration": "50m"}
       ]
     },
     {
       "activity": "WORLD_BOSS",
-      "enabled": false,
+      "enabled": true,
       "priority": 70,
       "occurrences": [
-        {"id": "night", "days": ["DAILY"], "start": "22:30", "drain_lead": "8m", "reserve_lead": "5m", "duration": "25m"}
+        {"id": "morning-0535", "days": ["DAILY"], "start": "05:35", "drain_lead": "10m", "reserve_lead": "5m", "duration": "25m"},
+        {"id": "evening-1935", "days": ["DAILY"], "start": "19:35", "drain_lead": "10m", "reserve_lead": "5m", "duration": "25m"},
+        {"id": "night-2235", "days": ["DAILY"], "start": "22:35", "drain_lead": "10m", "reserve_lead": "5m", "duration": "25m"}
       ]
     },
     {
@@ -46,10 +48,10 @@
     },
     {
       "activity": "BHD",
-      "enabled": false,
+      "enabled": true,
       "priority": 100,
       "occurrences": [
-        {"id": "evening", "days": ["DAILY"], "start": "21:30", "drain_lead": "12m", "reserve_lead": "10m", "duration": "1h"}
+        {"id": "evening", "days": ["DAILY"], "start": "22:00", "drain_lead": "10m", "reserve_lead": "5m", "duration": "1h"}
       ]
     }
   ]

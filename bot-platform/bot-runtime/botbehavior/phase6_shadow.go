@@ -72,7 +72,10 @@ func (b *Bot) registerPhase6ShadowTasks() error {
 			definition.RequiredSnapshots = []SnapshotKind{SnapshotCharacter, SnapshotWorld, SnapshotSkills}
 		case TaskIDFutureCombatTargetSelect:
 			definition.RequiredSnapshots = []SnapshotKind{SnapshotCharacter, SnapshotWorld, SnapshotTeam}
-			definition.Priority = 2250
+			// Selection only publishes a read-only proposal. Keep it below the
+			// action-owning Du Long/cast tasks so it cannot starve an admitted
+			// activity while still running before ordinary movement work.
+			definition.Priority = 2220
 		}
 		taskID := id
 		var recover TaskRecoverFunc

@@ -45,6 +45,10 @@ func BuildTongKimLeave(occurrence string, scheduleRevision uint64, camp uint8) (
 	return buildTongKimCommand("LEAVE", occurrence, scheduleRevision, camp)
 }
 
+func BuildTongKimReward(occurrence string, scheduleRevision uint64, camp uint8) ([]byte, error) {
+	return buildTongKimCommand("REWARD", occurrence, scheduleRevision, camp)
+}
+
 func buildTongKimCommand(action, occurrence string, scheduleRevision uint64, camp uint8) ([]byte, error) {
 	if !validTongKimAction(action) || !validTongKimKey(occurrence) {
 		return nil, fmt.Errorf("gsscript: invalid Tong Kim command identity")
@@ -167,7 +171,7 @@ func tongKimUint64(args []Value, index int, allowZero bool) (uint64, bool) {
 
 func validTongKimAction(value string) bool {
 	switch value {
-	case "QUERY", "REGISTER", "INSPECT", "LEAVE":
+	case "QUERY", "REGISTER", "INSPECT", "REWARD", "LEAVE":
 		return true
 	default:
 		return false
@@ -177,7 +181,8 @@ func validTongKimAction(value string) bool {
 func validTongKimStatus(value string) bool {
 	switch value {
 	case "OK", "NOT_READY", "WINDOW_CLOSED", "CAMP_MISMATCH", "BUSY",
-		"MOVED", "JOINED", "ALREADY_JOINED", "LEFT", "ALREADY_LEFT", "REJECTED":
+		"MOVED", "JOINED", "ALREADY_JOINED", "REWARDED", "NO_REWARD",
+		"REWARD_BLOCKED", "LEFT", "ALREADY_LEFT", "REJECTED":
 		return true
 	default:
 		return false

@@ -88,6 +88,22 @@ func (b *Bot) registerTaskAdapters() {
 			b.log.Error("TASK_REGISTER_FAIL", "task_group", TaskGroupFutureTongKim, "error", err)
 		}
 	}
+	if b.baiHuTang != nil {
+		if err := b.baiHuTang.register(); err != nil {
+			if registrationErr == nil {
+				registrationErr = err
+			}
+			b.log.Error("TASK_REGISTER_FAIL", "task_group", TaskGroupFutureBachHoDuong, "error", err)
+		}
+	}
+	if b.worldBoss != nil {
+		if err := b.worldBoss.register(); err != nil {
+			if registrationErr == nil {
+				registrationErr = err
+			}
+			b.log.Error("TASK_REGISTER_FAIL", "task_group", TaskGroupFutureBoss, "error", err)
+		}
+	}
 	if err := b.registerPhase8TaskAdapters(); err != nil {
 		if registrationErr == nil {
 			registrationErr = err

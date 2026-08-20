@@ -161,6 +161,9 @@ func (b *Bot) rallyCombatAdmissionOpen(now time.Time) bool {
 	if !rally.GuildKnown || rally.GuildPhase != rallyPhaseAdvancing {
 		return false
 	}
+	if b.rallyRegrouped && !b.rallyRecovering {
+		return true
+	}
 	return b.rallyNear(RallyEngageSpot(guild, b.config.TeamPosition))
 }
 

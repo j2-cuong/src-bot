@@ -24,6 +24,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsteam"
 	"kiemthe/bot-platform/bot-runtime/gstong"
 	"kiemthe/bot-platform/bot-runtime/gsworld"
+	"kiemthe/bot-platform/bot-runtime/mapdata"
 	"kiemthe/bot-platform/bot-runtime/organization"
 )
 
@@ -72,6 +73,8 @@ type Bot struct {
 	activityBuyback  *ActivityBuybackController
 	youlong          *YoulongController
 	tongKim          *TongKimController
+	baiHuTang        *BaiHuTangController
+	worldBoss        *WorldBossController
 	mantle           *MantleController
 	// mantleWealthSeen / mantleLastRunAt là mốc quyết định "có đáng đi đổi phi
 	// phong cấp cao hơn không" — xem mantleWealthScore trong mantle_auto.go.
@@ -174,6 +177,10 @@ type Bot struct {
 	// trường. Chết thì hồi sinh rồi chạy bộ ra, không dịch chuyển — xem
 	// adminqueue.OpRallyRevive.
 	rallyReviveSentAt time.Time
+	rallyRecovering   bool
+	rallyRegrouped    bool
+	rallyRecoverySpot mapdata.Point
+	rallyRecoverySet  bool
 
 	// loginStateAudited/loginStateAuditDueAt bao bước soát trạng thái một lần mỗi
 	// lần đăng nhập. Xem login_state_audit.go.
@@ -392,6 +399,8 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	}
 	bot.selfDefense = newSelfDefenseController(bot)
 	bot.tongKim = NewTongKimController(bot, governedSend)
+	bot.baiHuTang = NewBaiHuTangController(bot, governedSend)
+	bot.worldBoss = NewWorldBossController(bot)
 	bot.scheduler.SetFatalHandler(bot.requestTaskFatalRecovery)
 	bot.scheduler.SetAdmissionGate(bot.profileTaskAdmission)
 	bot.addPhase6CastDriver(newRotationCastDriver(bot))
@@ -437,6 +446,7 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	bot.addScriptCallbackSubscriber(bot.organizer)
 	bot.addScriptCallbackSubscriber(bot.youlong)
 	bot.addScriptCallbackSubscriber(bot.tongKim)
+	bot.addScriptCallbackSubscriber(bot.baiHuTang)
 	bot.registerTaskAdapters()
 	// SkillPlanner dựng sau cùng: nó cần Bot làm nguồn "đã yên cast chưa"
 	// (SkillCombatQuiesce) và arbiter để giữ khoá túi đồ khi chạy mật tịch /
@@ -488,6 +498,13 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 // behind the authoritative minimum equipment profile. The repair phase may run
 // only the bounded tasks that can fill, equip, and enhance that profile.
 func (b *Bot) profileTaskAdmission(id TaskID, group TaskGroup) (string, bool) {
+	// Admin world-boss smoke test is a movement-only diagnostic. It must be able
+	// to move even a role whose combat profile is still incomplete.
+	if group == TaskGroupFutureBoss {
+		if _, active := worldBossTestSpawn(); active {
+			return "", false
+		}
+	}
 	if b != nil && b.organizer != nil && b.organizer.RitualActive() &&
 		group != TaskGroupSnapshot && group != TaskGroupClan && group != TaskGroupGuild {
 		return "organization_ritual_active", true
@@ -579,6 +596,12 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 				"raw_year", raw.YearSince1900, "raw_month", raw.MonthZeroBased)
 		}
 		return
+	}
+	if packet.Protocol == gsprotocol.S2CChat {
+		message, parseErr := gschat.Parse(packet)
+		if parseErr == nil && b.worldBoss != nil {
+			b.worldBoss.HandleChat(message, now)
+		}
 	}
 	if packet.Protocol == gsprotocol.S2CChat && b.chat != nil {
 		// Most chat intents only need the stable role name. Self-state replies
@@ -1447,6 +1470,13 @@ func (b *Bot) Tick(now time.Time) {
 		b.logLoginTaskSnapshot(now)
 	}
 	snapshot := b.snapshots.Capture(b, now, b.generation)
+	if b.items != nil {
+		if activity := snapshot.ActivityState(); activity.Known && !activity.Normal() {
+			b.items.pause(now)
+		} else if activity.Known {
+			b.items.resume(now)
+		}
+	}
 	b.auditLoginTaskState(snapshot, now)
 	if b.onboarder != nil {
 		b.onboarder.ReconcileProfileSnapshot(snapshot, now, !b.itemWorkflowInFlight())

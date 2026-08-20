@@ -61,8 +61,9 @@ const (
 	// Đây KHÔNG phải lệnh đăng nhập: nó chỉ tác động lên các phiên ĐANG SỐNG,
 	// dịch chuyển nhân vật sang bản đồ chiến trường như một cú phù. Không phiên
 	// nào bị ngắt kết nối rồi nối lại.
-	ActionRallyStart = "RALLY_START"
-	ActionRallyStop  = "RALLY_STOP"
+	ActionRallyStart    = "RALLY_START"
+	ActionRallyStop     = "RALLY_STOP"
+	ActionWorldBossTest = "WORLD_BOSS_TEST"
 	// ActionBuyMantle runs only against the online roster frozen by the Go
 	// runtime. The wealth ladder barrier is completed on the server before this
 	// v2 command is emitted, and RunID/LadderEpoch bind every later receipt.
@@ -74,8 +75,9 @@ const (
 
 	// RallyTargetHanThuy là chiến trường PK duy nhất đang hỗ trợ: Hán Thủy Cổ
 	// Độ, map 88 (setting/domainbattle/domainsetting.txt dòng DomainId 14).
-	RallyTargetHanThuy = "HANTHUY"
-	MantleTargetOnline = "ONLINE"
+	RallyTargetHanThuy          = "HANTHUY"
+	WorldBossTestTruongThienDuc = "TRUONG_THIEN_DUC"
+	MantleTargetOnline          = "ONLINE"
 
 	MaxTargetBytes = 31
 
@@ -213,6 +215,10 @@ func ParseLine(line string) (Command, error) {
 	case ActionRallyStart, ActionRallyStop:
 		if _, ok := rallyTargets[fields[3]]; !ok {
 			return Command{}, fmt.Errorf("rally target must be %s", RallyTargetHanThuy)
+		}
+	case ActionWorldBossTest:
+		if fields[3] != WorldBossTestTruongThienDuc {
+			return Command{}, fmt.Errorf("world-boss test target must be %s", WorldBossTestTruongThienDuc)
 		}
 	case ActionTeamDismiss:
 		if err := validateTextField("target", fields[3], 1, MaxTargetBytes); err != nil {

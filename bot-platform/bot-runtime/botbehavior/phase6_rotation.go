@@ -10,10 +10,10 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsworld"
 )
 
-// Nga My and Duong Mon Tu Tien can use their combat skills while mounted.
+// Nga My, Thieu Lam Dao and Duong Mon Tu Tien can use their combat skills while mounted.
 // Every other build keeps the conservative dismount-before-cast policy.
 func phase6CanFightMounted(faction, route uint8) bool {
-	return faction == 5 || faction == 3 && route == 2
+	return faction == 5 || faction == 1 && route == 1 || faction == 3 && route == 2
 }
 
 const (

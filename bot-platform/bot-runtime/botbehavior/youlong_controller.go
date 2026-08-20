@@ -576,7 +576,9 @@ func (controller *YoulongController) Reconcile(context TaskContext) TaskEvaluati
 			controller.setPhase(youlongRelease, "authoritative_outside_observed")
 			return youlongEvaluation(TaskStatusReady, "youlong_release_due", "", time.Time{}, controller.day, nil)
 		}
-		controller.ensureTerminalOutcome("WAITING_DATA_OUTSIDE")
+		// The native room may expel a role between rounds. This is resumable while
+		// the authoritative quota still has rounds, not a terminal day outcome.
+		controller.ensureTerminalOutcome(controller.outcomeFromLedger())
 		controller.setPhase(youlongFinishSend, "outside_cleanup_receipt_required")
 		controller.resumeWrite = true
 	}
@@ -744,15 +746,11 @@ func (controller *YoulongController) reconcileIdle(snapshot ServerSnapshot, now 
 	// đậu vì lý do ngoài tầm với (thiếu nguyên liệu, cầu ops nghẽn) và mất hẳn
 	// hoạt động thì tệ hơn là chạy sai thứ tự.
 	if taskID, detail, pending := personalItemWorkGap(controller.bot, snapshot); pending {
-		if controller.progressionWaitSince.IsZero() {
-			controller.progressionWaitSince = now
-		}
-		if now.Before(controller.progressionWaitSince.Add(youlongProgressionGrace)) {
-			return youlongEvaluation(TaskStatusParked, "youlong_personal_progression_pending",
-				string(taskID)+":"+detail, now.Add(taskPollInterval), day, nil)
-		}
-		controller.event("YOULONG_PROGRESSION_GRACE_EXPIRED", "blocking_task", string(taskID),
-			"detail", detail, "waited", now.Sub(controller.progressionWaitSince).String())
+		// Du Long must never bypass unfinished character work. The old grace
+		// timeout admitted partially equipped roles and also stole scheduler time
+		// from clan/guild rituals.
+		return youlongEvaluation(TaskStatusParked, "youlong_personal_progression_pending",
+			string(taskID)+":"+detail, now.Add(taskPollInterval), day, nil)
 	}
 	controller.progressionWaitSince = time.Time{}
 	if !snapshot.Inventory.Meta.Known || !snapshot.Character.IdentityKnown ||
@@ -1148,11 +1146,8 @@ func (controller *YoulongController) reconcileInside(snapshot ServerSnapshot, no
 			return youlongEvaluation(TaskStatusReady, "youlong_finish_ready", "",
 				time.Time{}, controller.day, []LeaseKind{LeaseAction, LeaseDialog})
 		}
-		if controller.shouldDrain(now, maximumRounds-controller.debits) {
-			controller.latchExit("PARKED_RESUME", "event_drain_before_next_round")
-			return youlongEvaluation(TaskStatusReady, "youlong_safe_exit_due", "event_drain",
-				time.Time{}, controller.day, nil)
-		}
+		// Once admitted, Du Long is atomic: finish every server-authorized ticket
+		// before leaving. Event-gap admission is checked only before entry.
 		if !snapshot.Inventory.CapacityKnown {
 			controller.markUnknown(now, "bag_capacity_unknown_inside")
 			return youlongEvaluation(TaskStatusWaitingData, "youlong_bag_capacity_unknown_inside", "",
@@ -1252,7 +1247,7 @@ func (controller *YoulongController) reconcileFightNPC(snapshot ServerSnapshot, 
 			time.Time{}, controller.day, nil)
 	}
 	return youlongEvaluation(TaskStatusWaitingReceipt, "youlong_fight_npc_pending", "",
-		controller.actionDeadline, controller.day, nil)
+		now.Add(50*time.Millisecond), controller.day, nil)
 }
 
 func (controller *YoulongController) reconcileCombat(snapshot ServerSnapshot, now time.Time) TaskEvaluation {
@@ -1347,14 +1342,14 @@ func (controller *YoulongController) reconcileAward(snapshot ServerSnapshot, now
 		receipt := controller.takeReceipt()
 		controller.applyLedger(receipt)
 		if receipt.Status != "OK" && receipt.Status != "ALREADY_DONE" {
-			if controller.revealAttempts < 2 {
-				controller.prepareShow()
-				return youlongEvaluation(TaskStatusReady, "youlong_award_reveal_retry", receipt.Detail,
-					time.Time{}, controller.day, []LeaseKind{LeaseAction, LeaseDialog})
-			}
-			controller.latchExit("PARTIAL_FAILED", "award_reveal_rejected")
-			return youlongEvaluation(TaskStatusReady, "youlong_safe_exit_due", receipt.Detail,
-				time.Time{}, controller.day, nil)
+			// The native board can lag the kill callback. A rejected SHOW is not
+			// evidence that the paid round is lost, so keep reconciling in-room
+			// instead of converting one transient mismatch into a daily finish.
+			controller.event("YOULONG_AWARD_REVEAL_RECONCILE", "round", controller.round,
+				"detail", receipt.Detail, "attempt", controller.revealAttempts)
+			controller.prepareShow()
+			return youlongEvaluation(TaskStatusCooldown, "youlong_award_reveal_retry", receipt.Detail,
+				now.Add(taskPollInterval), controller.day, []LeaseKind{LeaseAction, LeaseDialog})
 		}
 		if receipt.Round != controller.round || receipt.Detail != "board_times_1" {
 			controller.latchExit("WAITING_DATA_OUTSIDE", "reward_board_generation_invalid")
@@ -1400,14 +1395,11 @@ func (controller *YoulongController) reconcileAward(snapshot ServerSnapshot, now
 			controller.actionDeadline, controller.day, []LeaseKind{LeaseDialog})
 	}
 	if !controller.actionDeadline.IsZero() && !now.Before(controller.actionDeadline) {
-		if controller.revealAttempts < 2 {
-			controller.prepareShow()
-			return youlongEvaluation(TaskStatusReady, "youlong_award_reveal_retry", "",
-				time.Time{}, controller.day, []LeaseKind{LeaseAction, LeaseDialog})
-		}
-		controller.latchExit("PARTIAL_FAILED", "award_callback_timeout")
-		return youlongEvaluation(TaskStatusReady, "youlong_safe_exit_due", "award_timeout",
-			time.Time{}, controller.day, nil)
+		controller.event("YOULONG_AWARD_CALLBACK_RECONCILE", "round", controller.round,
+			"attempt", controller.revealAttempts)
+		controller.prepareShow()
+		return youlongEvaluation(TaskStatusCooldown, "youlong_award_reveal_retry", "award_timeout",
+			now.Add(taskPollInterval), controller.day, []LeaseKind{LeaseAction, LeaseDialog})
 	}
 	return youlongEvaluation(TaskStatusWaitingReceipt, "youlong_award_board_pending", "",
 		controller.actionDeadline, controller.day, nil)
@@ -1674,7 +1666,7 @@ func (controller *YoulongController) stepShow(context TaskStepContext) TaskStepR
 		return youlongStep(TaskStatusFailedSafe, "youlong_show_lease_missing", "",
 			time.Time{}, controller.day, nil)
 	}
-	if controller.round < 1 || controller.round > 4 {
+	if controller.round < 1 || controller.round > controller.maximumRounds() {
 		controller.latchExit("WAITING_DATA_OUTSIDE", "show_round_invalid")
 		return youlongStep(TaskStatusReady, "youlong_safe_exit_due", "show_round_invalid",
 			time.Time{}, controller.day, nil)
@@ -1997,7 +1989,7 @@ func (controller *YoulongController) stepRelease(snapshot ServerSnapshot, now ti
 	controller.releaseItemOwner()
 	period := controller.day
 	outcome := controller.terminalOutcome
-	if outcome == "DONE_DAY" || outcome == "PARTIAL_FAILED" || outcome == "WAITING_DATA_OUTSIDE" {
+	if outcome == "DONE_DAY" {
 		controller.doneFor = period
 	}
 	controller.event("YOULONG_SESSION_TERMINAL", "day", period, "outcome", outcome,
@@ -2482,17 +2474,16 @@ func (controller *YoulongController) commitReward(now time.Time) {
 	controller.targetWorldRev = 0
 	if controller.rewards >= controller.maximumRounds() {
 		controller.ensureTerminalOutcome("DONE_DAY")
-		controller.setPhase(youlongFinishSend, "fourth_reward_committed")
-		return
-	}
-	if controller.shouldDrain(now, controller.maximumRounds()-controller.debits) {
-		controller.latchExit("PARKED_RESUME", "event_drain_after_reward")
+		controller.setPhase(youlongFinishSend, "all_server_authorized_rewards_committed")
 		return
 	}
 	controller.setPhase(youlongResolveInside, "reward_committed")
 }
 
 func (controller *YoulongController) latchExit(outcome, reason string) {
+	if outcome == "WAITING_DATA_OUTSIDE" {
+		outcome = "PARKED_RESUME"
+	}
 	controller.ensureTerminalOutcome(outcome)
 	controller.releaseItemOwner()
 	controller.setPhase(youlongSafeExit, reason)
@@ -2513,7 +2504,7 @@ func (controller *YoulongController) ensureTerminalOutcome(outcome string) {
 	case "DONE_DAY", "PARTIAL_FAILED", "PARKED_RESUME", "PARKED_BAG", "WAITING_DATA_OUTSIDE":
 		controller.terminalOutcome = outcome
 	default:
-		controller.terminalOutcome = "WAITING_DATA_OUTSIDE"
+		controller.terminalOutcome = "PARKED_RESUME"
 	}
 }
 
@@ -2745,7 +2736,7 @@ func youlongTerminalOutcomeFromDetail(detail string) (string, bool) {
 	}
 	outcome := strings.TrimPrefix(detail, prefix)
 	switch outcome {
-	case "DONE_DAY", "PARTIAL_FAILED", "WAITING_DATA_OUTSIDE":
+	case "DONE_DAY", "PARTIAL_FAILED", "PARKED_RESUME":
 		return outcome, true
 	default:
 		return "", false
@@ -2754,7 +2745,7 @@ func youlongTerminalOutcomeFromDetail(detail string) (string, bool) {
 
 func youlongTerminalOutcomeValid(outcome string) bool {
 	switch outcome {
-	case "DONE_DAY", "PARTIAL_FAILED", "PARKED_RESUME", "PARKED_BAG", "WAITING_DATA_OUTSIDE":
+	case "DONE_DAY", "PARTIAL_FAILED", "PARKED_RESUME", "PARKED_BAG":
 		return true
 	default:
 		return false

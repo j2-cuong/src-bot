@@ -297,7 +297,14 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 		return taskParked("tong_kim_combat_not_active")
 	case TaskIDFutureTKReward:
 		if controller.callback.Phase == "CLOSING" {
-			return controller.readyAction(window, "tong_kim_leave_required", "LEAVE")
+			if controller.callback.Status == "REWARD_BLOCKED" &&
+				!controller.retryAt.IsZero() && context.Now.Before(controller.retryAt) {
+				return TaskEvaluation{Status: TaskStatusWaitingExternal,
+					TriggerReason:  "tong_kim_reward_inventory_blocked",
+					BlockReason:    controller.callback.Reason,
+					NextEligibleAt: controller.retryAt, PeriodKey: window.OccurrenceID}
+			}
+			return controller.readyAction(window, "tong_kim_reward_required", "REWARD")
 		}
 		if controller.callback.Phase == "RELEASED" {
 			return taskDone(window.OccurrenceID, "tong_kim_released")
@@ -325,11 +332,14 @@ func (controller *TongKimController) step(id TaskID, context TaskStepContext) Ta
 			TriggerReason: "tong_kim_occurrence_inactive"}
 	}
 	action := context.State.Result
-	forcedAction := action == "INSPECT" || action == "LEAVE"
+	forcedAction := action == "INSPECT" || action == "REWARD" || action == "LEAVE"
 	var packet []byte
 	var err error
 	if forcedAction {
-		if action == "LEAVE" {
+		if action == "REWARD" {
+			packet, err = gsscript.BuildTongKimReward(window.OccurrenceID,
+				window.ScheduleRevision, controller.bot.config.TongKimCamp)
+		} else if action == "LEAVE" {
 			packet, err = gsscript.BuildTongKimLeave(window.OccurrenceID,
 				window.ScheduleRevision, controller.bot.config.TongKimCamp)
 		} else {
@@ -466,6 +476,8 @@ func (controller *TongKimController) applyRetryPolicy(callback gsscript.TongKimC
 			}
 		}
 		controller.retryAt = now.Add(delay)
+	case "REWARD_BLOCKED":
+		controller.retryAt = now.Add(2 * time.Minute)
 	default:
 		controller.retryAt = time.Time{}
 		controller.retries = 0

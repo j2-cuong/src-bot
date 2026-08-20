@@ -522,19 +522,10 @@ func (b *Bot) preparePhase6CastCadence(generation uint64, now time.Time) {
 		return
 	}
 	b.phase6CastGeneration = generation
-	period := b.castFloorDuration()
-	if period <= 0 {
-		return
-	}
-	hash := uint32(2166136261)
-	for index := 0; index < len(b.role); index++ {
-		hash ^= uint32(b.role[index])
-		hash *= 16777619
-	}
-	next := now.Add(time.Duration(uint64(hash) % uint64(period)))
-	if b.phase6CastNextAt.Before(next) {
-		b.phase6CastNextAt = next
-	}
+	// A new combat generation means a new target/PK encounter. The first cast
+	// must be eligible immediately; the global floor is applied only after an
+	// actual cast, not as startup jitter before the bot has attacked once.
+	b.phase6CastNextAt = now
 }
 
 // phase6ThrottleRetryAt spreads rejected combat sends deterministically per

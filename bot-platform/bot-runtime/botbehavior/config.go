@@ -554,10 +554,10 @@ func baseConfig() Config {
 	return Config{
 		Phase7Enabled:                   true,
 		Phase7ClockEnabled:              true,
-		Phase7WorldBossEnabled:          false,
+		Phase7WorldBossEnabled:          true,
 		Phase7TongKimEnabled:            true,
 		Phase7QinEnabled:                false,
-		Phase7BHDEnabled:                false,
+		Phase7BHDEnabled:                true,
 		Phase7TerritoryEnabled:          false,
 		Phase7SiegeEnabled:              false,
 		Phase7AcceptUnscheduledEvidence: false,

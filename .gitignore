@@ -8,6 +8,7 @@ generated/
 docs/
 report/
 old_src/
+auto-example/
 bot-platform/tools/loginprobe/loginprobe.credentials
 build/bot-platform/loginprobe.credentials
 build/bot-platform/loginprobe.queue-state.bin

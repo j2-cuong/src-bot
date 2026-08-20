@@ -1457,11 +1457,11 @@ func (c *ForgeController) reconcileRestoredReplacement(now time.Time, freshGener
 	if c == nil || !c.isTransferActive() {
 		return
 	}
-	if (c.state == forgeWaitSwitch || c.state == forgeWaitRollback) &&
-		!freshGeneration && !c.switchEndSeen {
-		c.requireSwitchRecovery(now, "same_session_switch_terminal_unknown")
-		return
-	}
+	// Inventory is the authoritative postcondition. A missing native terminal
+	// alone must not force a reconnect: the switch packet can already have
+	// equipped the replacement, which is exactly when enhancement transfer must
+	// continue. The position switch below resolves pre/post/transferred states;
+	// only an actual inventory conflict remains fail-closed.
 	switch c.replacementPosition() {
 	case replacementTransferred:
 		c.logEvent("FORGE_TRANSFER_RECONCILED", "request_id", c.transferRequest,
@@ -1505,7 +1505,8 @@ func (c *ForgeController) reconcileRestoredReplacement(now time.Time, freshGener
 			c.finishRollback(now, "replacement_reconciled_pre_switch")
 			return
 		}
-		if c.state == forgeSwitchNew || freshGeneration && c.transferRequest == "" {
+		if c.state == forgeSwitchNew || c.state == forgeWaitSwitch ||
+			freshGeneration && c.transferRequest == "" {
 			c.transferRequest = ""
 			c.setState(forgeSwitchNew, now)
 			return

@@ -55,12 +55,30 @@ type itemWorkflowScheduler struct {
 	snapshotLogged  bool
 	cycle           bool
 	nextCycle       time.Time
+	pausedAt        time.Time
 	active          itemWorkflowKind
 	activeSince     time.Time
 	resourceTarget  itemWorkflowKind
 	deferred        itemWorkflowKind
 	deferredReason  string
 	attempted       [itemWorkflowKindCount]bool
+}
+
+func (scheduler *itemWorkflowScheduler) pause(now time.Time) {
+	if scheduler == nil || !scheduler.pausedAt.IsZero() {
+		return
+	}
+	scheduler.pausedAt = now
+}
+
+func (scheduler *itemWorkflowScheduler) resume(now time.Time) {
+	if scheduler == nil || scheduler.pausedAt.IsZero() {
+		return
+	}
+	if !scheduler.nextCycle.IsZero() && now.After(scheduler.pausedAt) {
+		scheduler.nextCycle = scheduler.nextCycle.Add(now.Sub(scheduler.pausedAt))
+	}
+	scheduler.pausedAt = time.Time{}
 }
 
 func newItemWorkflowScheduler(interval time.Duration, settleDelays ...time.Duration) *itemWorkflowScheduler {

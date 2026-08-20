@@ -100,6 +100,10 @@ func (b *Bot) rallyEvaluate(snapshot ServerSnapshot, context TaskContext) TaskEv
 		b.rallyAcceptedGeneration = 0
 		b.rallySkippedGeneration = 0
 		b.rallyArrivedAt = time.Time{}
+		b.rallyRecovering = false
+		b.rallyRegrouped = false
+		b.rallyRecoverySpot = mapdata.Point{}
+		b.rallyRecoverySet = false
 		b.rallyOrgWaitSince = time.Time{}
 		b.rallyOrgTimedOut = false
 		b.rallyReviveSentAt = time.Time{}
@@ -244,6 +248,8 @@ func (b *Bot) rallyStep(snapshot ServerSnapshot, context TaskContext) TaskStepRe
 	// Vẫn phải kiểm chết TRƯỚC khi so vị trí: không kiểm thì cái xác nằm đúng chỗ
 	// tập kết vẫn bị coi là "đã tới nơi" và bot nằm chết tại đó vĩnh viễn.
 	if dead {
+		b.rallyRecovering = true
+		b.rallyRegrouped = false
 		rally.DropStaged(guild, b.role)
 		if b.rallyOnBattlefield() {
 			return b.rallyReviveInPlace(mapID, context.Now)
@@ -277,6 +283,28 @@ func (b *Bot) rallyStep(snapshot ServerSnapshot, context TaskContext) TaskStepRe
 	// đánh được ai. Bot phải tự đặt.
 	if result, pending := b.rallyEnsurePKMode(context.Now); pending {
 		return result
+	}
+	if b.rallyRecovering {
+		if target, ok := b.rallyLivingTeamAnchor(); ok {
+			b.rallyRecoverySpot = target
+			b.rallyRecoverySet = true
+		}
+		if b.rallyRecoverySet {
+			target := b.rallyRecoverySpot
+			if b.rallyNear(target) {
+				b.rallyRecovering = false
+				b.rallyRegrouped = true
+				b.rallyRecoverySpot = mapdata.Point{}
+				b.rallyRecoverySet = false
+				b.log.Event("RALLY_COMBAT_REGROUPED", "x", target.X, "y", target.Y, "outbound", false)
+			} else {
+				if b.mover != nil && !b.mover.Busy() {
+					b.mover.GoTo(context.Now, target, true)
+				}
+				return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "rally_combat_regrouping",
+					NextEligibleAt: context.Now.Add(rallyRecheckInterval), Result: "moving_to_living_teammate"}
+			}
+		}
 	}
 	// Đã đúng map nhưng chưa thấy vị trí bản thân: chờ, đừng vội kết luận là
 	// đứng sai chỗ rồi đi bộ hay phù lại.
@@ -316,6 +344,36 @@ func (b *Bot) rallyStep(snapshot ServerSnapshot, context TaskContext) TaskStepRe
 	return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "rally_walk_to_staging",
 		NextEligibleAt: context.Now.Add(rallyRecheckInterval),
 		Result:         "assembled=" + itoa(assembled)}
+}
+
+// rallyLivingTeamAnchor selects the leader while alive; if the leader is dead
+// it falls through to the first visible living member. Thus survivors never
+// run back to a corpse, while a revived leader returns to its surviving team.
+func (b *Bot) rallyLivingTeamAnchor() (mapdata.Point, bool) {
+	if b == nil || b.team == nil || b.world == nil {
+		return mapdata.Point{}, false
+	}
+	ids := make([]uint32, 0, len(b.team.Members())+1)
+	if leaderID := b.team.LeaderID(); leaderID != 0 {
+		ids = append(ids, leaderID)
+	}
+	for _, member := range b.team.Members() {
+		if member.PlayerID != 0 && member.PlayerID != b.team.LeaderID() {
+			ids = append(ids, member.PlayerID)
+		}
+	}
+	self, _ := b.world.Self()
+	for _, playerID := range ids {
+		if playerID == self.PlayerID {
+			continue
+		}
+		entity, visible := b.world.EntityByPlayerID(playerID)
+		if visible && entity.ID != 0 && !entity.Dead && !entity.Reviving &&
+			(!entity.HasVitals || entity.CurrentLife > 0) {
+			return mapdata.Point{X: entity.Position.X, Y: entity.Position.Y}, true
+		}
+	}
+	return mapdata.Point{}, false
 }
 
 // rallyAdvance cho bot đi bộ vào vòng giao tranh giữa bản đồ.

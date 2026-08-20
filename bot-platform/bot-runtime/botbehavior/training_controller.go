@@ -169,6 +169,8 @@ type TrainingController struct {
 
 	// progressionWaitSince là mốc lần ĐẦU chuỗi việc cá nhân chặn luyện cấp.
 	progressionWaitSince time.Time
+	// Event time does not consume the personal-progression grace window.
+	progressionPausedAt time.Time
 }
 
 func NewTrainingController(bot *Bot) *TrainingController {
@@ -371,9 +373,11 @@ func (c *TrainingController) evaluateAdmission(snapshot ServerSnapshot, now time
 		admission.reason = "activity_snapshot_unknown"
 		return admission
 	} else if !activity.Normal() {
+		c.pauseProgressionClock(now)
 		admission.reason = "activity_gate_" + string(activity.Gate)
 		return admission
 	}
+	c.resumeProgressionClock(now)
 	if reason := minimumCombatProfileBlockReason(snapshot); reason != "" {
 		admission.reason = reason
 		return admission
@@ -483,6 +487,23 @@ func (c *TrainingController) personalProgressionBlock(snapshot ServerSnapshot, n
 		return "personal_progression_pending_" + string(taskID) + ":" + detail
 	}
 	return "personal_progression_pending_" + string(TaskIDYoulongInstance)
+}
+
+func (c *TrainingController) pauseProgressionClock(now time.Time) {
+	if c == nil || !c.progressionPausedAt.IsZero() {
+		return
+	}
+	c.progressionPausedAt = now
+}
+
+func (c *TrainingController) resumeProgressionClock(now time.Time) {
+	if c == nil || c.progressionPausedAt.IsZero() {
+		return
+	}
+	if !c.progressionWaitSince.IsZero() && now.After(c.progressionPausedAt) {
+		c.progressionWaitSince = c.progressionWaitSince.Add(now.Sub(c.progressionPausedAt))
+	}
+	c.progressionPausedAt = time.Time{}
 }
 
 func (c *TrainingController) itemWorkflowBlock() string {
