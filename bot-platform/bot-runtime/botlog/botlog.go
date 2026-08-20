@@ -454,8 +454,21 @@ func filterTaskTransition(mode taskTransitionMode, keyValues []any) (bool, []any
 	oldStatus := strings.ToUpper(logValue(keyValues, "old_status"))
 	newStatus := strings.ToUpper(logValue(keyValues, "new_status"))
 	if mode == taskTransitionsAudit {
-		// The logger-level semantic tracker already rejects controller heartbeats.
+		// Audit mode must retain arbitration and lease-owner changes even while
+		// the semantic receipt identity is unchanged.
 		return true, keyValues
+	}
+	// Scheduler arbitration can alternate only block_reason/lease_owner while a
+	// receipt is still the same immutable operation. With a full fleet that
+	// produced tens of thousands of duplicate lines per minute and measurable
+	// disk/CPU pressure. Keep entry/exit and real receipt identity changes; the
+	// periodic progress summary still reports a long unchanged wait.
+	if oldStatus == newStatus &&
+		(newStatus == "WAITING_RECEIPT" || newStatus == "WAITING_SNAPSHOT") &&
+		logValue(keyValues, "pending_operation") == logValue(keyValues, "old_pending_operation") &&
+		logValue(keyValues, "receipt") == logValue(keyValues, "old_receipt") &&
+		logValue(keyValues, "result") == logValue(keyValues, "old_result") {
+		return false, nil
 	}
 	// Minimal mode reports lifecycle edges, not controller poll heartbeats.
 	// WAITING_RECEIPT -> WAITING_RECEIPT was the main craft log amplifier:

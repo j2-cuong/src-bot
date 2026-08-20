@@ -1000,7 +1000,9 @@ func (c *ForgeController) waitExchange(now time.Time) {
 			return
 		}
 		if status != "OK" {
-			if strings.Contains(strings.ToLower(detail), "forge_master_not_nearby") {
+			detailLower := strings.ToLower(detail)
+			if strings.Contains(detailLower, "forge_master_not_nearby") ||
+				strings.Contains(detailLower, "forge_master_absent") {
 				c.retryExchangeAtStation(now, detail)
 				return
 			}

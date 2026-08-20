@@ -933,7 +933,10 @@ func (c *Coordinator) stepBuildParty(party []string, snapshot Snapshot, now, sin
 
 func foundingPartyMatches(snapshot Snapshot, expected []string) bool {
 	if len(expected) == 1 && snapshot.TeamID == 0 {
-		return snapshot.PlayerID != 0
+		// Solo Kin/Tong creation does not address another player. PlayerID can be
+		// temporarily zero after a GameServer handoff while Camp/Kin state and the
+		// no-party postcondition are already authoritative.
+		return true
 	}
 	return snapshot.TeamID != 0 && snapshot.PlayerID != 0 &&
 		snapshot.TeamLeaderID == snapshot.PlayerID &&

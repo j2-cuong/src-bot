@@ -399,11 +399,19 @@ func (c *Coordinator) confirmTongFromFreshBase(tong *tongRuntime, master *roleSt
 }
 
 func (c *Coordinator) selectTongParty(tong *tongRuntime, master *roleState) ([]string, bool) {
-	if master.snapshot.PlayerID == 0 || !master.snapshot.Camp.Valid() {
+	if !master.snapshot.Camp.Valid() {
 		return nil, false
 	}
 	party := []string{master.info.RoleName}
 	need := c.config.TongPartySize - 1
+	// A one-person founding ritual never addresses another player, so it does
+	// not need PlayerID. That field is briefly zero after a GameServer exchange
+	// even while KinID/Figure/Camp remain authoritative; requiring it here kept
+	// the whole guild in wait_kins forever. Multi-person rituals still need the
+	// master's PlayerID for native team assembly.
+	if need > 0 && master.snapshot.PlayerID == 0 {
+		return nil, false
+	}
 
 	for _, kinName := range tong.spec.KinNames {
 		if len(party) > need {

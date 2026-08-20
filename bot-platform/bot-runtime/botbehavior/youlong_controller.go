@@ -27,7 +27,7 @@ const (
 	youlongCheckpointVersion uint8 = 1
 	youlongArbiterOwner            = "youlong-instance"
 	youlongFightNPC                = uint16(3689)
-	youlongMaximumRounds           = int32(4)
+	youlongMaximumRounds           = int32(1000000) // protocol safety bound; server receipt owns the quota
 	youlongMaximumEntries          = int32(64)
 	youlongRoomGuardRadius         = uint32(768)
 	youlongSpawnTimeout            = 15 * time.Second
@@ -198,6 +198,8 @@ type YoulongCheckpoint struct {
 
 	DebitedFightStarts int32
 	ConfirmedRewards   int32
+	TargetRounds       int32
+	TargetRoundsKnown  bool
 	Round              int32
 	EntryOrdinal       uint64
 	EntryMapGeneration uint64
@@ -248,6 +250,8 @@ type YoulongController struct {
 
 	debits       int32
 	rewards      int32
+	targetRounds int32
+	targetKnown  bool
 	round        int32
 	entryOrdinal uint64
 	entryMapGen  uint64
@@ -535,6 +539,11 @@ func (controller *YoulongController) Reconcile(context TaskContext) TaskEvaluati
 	controller.clearUnknown("active_snapshot_unavailable")
 	inside := snapshot.Character.Meta.Known && youlongMap(snapshot.Character.MapID)
 	outside := snapshot.Character.Meta.Known && !inside
+	if youlongPhaseNeedsArbiter(controller.phase) && controller.arbiter != nil &&
+		controller.arbiter.Busy() && !controller.arbiter.OwnedBy(youlongArbiterOwner) {
+		return youlongEvaluation(TaskStatusParked, "youlong_item_arbiter_busy", controller.arbiter.Owner(),
+			context.Now.Add(taskPollInterval), controller.day, nil)
+	}
 
 	if controller.phase == youlongIdle {
 		return controller.reconcileIdle(snapshot, context.Now)
@@ -772,6 +781,8 @@ func (controller *YoulongController) reconcileIdle(snapshot ServerSnapshot, now 
 	controller.day = day
 	controller.debits = 0
 	controller.rewards = 0
+	controller.targetRounds = 0
+	controller.targetKnown = false
 	controller.round = 0
 	controller.entryOrdinal = 0
 	controller.setPhase(youlongAdmissionInspectSend, "daily_ledger_inspect_due")
@@ -856,7 +867,8 @@ func (controller *YoulongController) reconcileAdmission(snapshot ServerSnapshot,
 		return youlongEvaluation(TaskStatusFailedSafe, "youlong_entry_ordinal_invalid", "",
 			time.Time{}, period, nil)
 	}
-	if controller.debits < 0 || controller.debits > youlongMaximumRounds ||
+	maximumRounds := controller.maximumRounds()
+	if controller.debits < 0 || controller.debits > maximumRounds ||
 		controller.rewards < 0 || controller.rewards > controller.debits {
 		period := controller.day
 		controller.blockDay(period, "ledger_range_invalid")
@@ -871,16 +883,16 @@ func (controller *YoulongController) reconcileAdmission(snapshot ServerSnapshot,
 		return youlongEvaluation(TaskStatusDoneForPeriod, "youlong_day_partial_failed",
 			"unresolved_prior_round", time.Time{}, period, nil)
 	}
-	if controller.debits == youlongMaximumRounds {
+	if controller.debits == maximumRounds {
 		controller.doneFor = controller.day
 		reason := "youlong_day_complete"
-		if controller.rewards != youlongMaximumRounds {
+		if controller.rewards != maximumRounds {
 			reason = "youlong_day_partial_failed"
 		}
 		controller.resetActive(false)
 		return youlongEvaluation(TaskStatusDoneForPeriod, reason, "", time.Time{}, controller.doneFor, nil)
 	}
-	remaining := youlongMaximumRounds - controller.debits
+	remaining := maximumRounds - controller.debits
 	allowed, known, next, reason := controller.admissionGap(now, remaining)
 	if !known {
 		return youlongEvaluation(TaskStatusWaitingData, "youlong_event_schedule_unknown", reason,
@@ -894,7 +906,7 @@ func (controller *YoulongController) reconcileAdmission(snapshot ServerSnapshot,
 		return youlongEvaluation(TaskStatusWaitingData, "youlong_bag_capacity_unknown", "",
 			time.Time{}, controller.day, nil)
 	}
-	if snapshot.Inventory.EmptySlots < int(remaining) {
+	if snapshot.Inventory.EmptySlots < 1 {
 		return youlongEvaluation(TaskStatusParked, "youlong_bag_guard", "free_cells_below_remaining_starts",
 			now.Add(taskPollInterval), controller.day, nil)
 	}
@@ -920,7 +932,7 @@ func (controller *YoulongController) reconcileTicketReceipt(snapshot ServerSnaps
 		receipt := controller.receipt
 		controller.applyLedger(receipt)
 		if receipt.Status == "OK" || receipt.Status == "ALREADY_DONE" {
-			remaining := youlongMaximumRounds - controller.debits
+			remaining := controller.maximumRounds() - controller.debits
 			if receipt.EntryCount != int32(controller.entryOrdinal-1) {
 				controller.markUnknown(now, "ticket_entry_ledger_changed")
 				return youlongEvaluation(TaskStatusWaitingReceipt, "youlong_entry_ledger_changed",
@@ -1117,8 +1129,9 @@ func (controller *YoulongController) reconcileInside(snapshot ServerSnapshot, no
 		return youlongEvaluation(TaskStatusReady, "youlong_safe_exit_due", "room_anchor_invalid",
 			time.Time{}, controller.day, nil)
 	}
-	if controller.debits < controller.rewards || controller.debits > youlongMaximumRounds ||
-		controller.rewards > youlongMaximumRounds {
+	maximumRounds := controller.maximumRounds()
+	if controller.debits < controller.rewards || controller.debits > maximumRounds ||
+		controller.rewards > maximumRounds {
 		controller.latchExit("WAITING_DATA_OUTSIDE", "ledger_counter_invalid")
 		return youlongEvaluation(TaskStatusReady, "youlong_safe_exit_due", "ledger_counter_invalid",
 			time.Time{}, controller.day, nil)
@@ -1129,13 +1142,13 @@ func (controller *YoulongController) reconcileInside(snapshot ServerSnapshot, no
 			time.Time{}, controller.day, []LeaseKind{LeaseAction, LeaseDialog})
 	}
 	if controller.debits == controller.rewards {
-		if controller.debits >= youlongMaximumRounds {
+		if controller.debits >= maximumRounds {
 			controller.ensureTerminalOutcome("DONE_DAY")
-			controller.setPhase(youlongFinishSend, "four_rewards_confirmed")
+			controller.setPhase(youlongFinishSend, "daily_rewards_confirmed")
 			return youlongEvaluation(TaskStatusReady, "youlong_finish_ready", "",
 				time.Time{}, controller.day, []LeaseKind{LeaseAction, LeaseDialog})
 		}
-		if controller.shouldDrain(now, youlongMaximumRounds-controller.debits) {
+		if controller.shouldDrain(now, maximumRounds-controller.debits) {
 			controller.latchExit("PARKED_RESUME", "event_drain_before_next_round")
 			return youlongEvaluation(TaskStatusReady, "youlong_safe_exit_due", "event_drain",
 				time.Time{}, controller.day, nil)
@@ -1146,8 +1159,7 @@ func (controller *YoulongController) reconcileInside(snapshot ServerSnapshot, no
 				controller.reconnectDeadline(), controller.day, nil)
 		}
 		controller.clearUnknown("bag_capacity_unknown_inside")
-		remaining := youlongMaximumRounds - controller.debits
-		if snapshot.Inventory.EmptySlots < int(remaining) {
+		if snapshot.Inventory.EmptySlots < 1 {
 			controller.latchExit("PARKED_BAG", "bag_guard_before_start")
 			return youlongEvaluation(TaskStatusReady, "youlong_safe_exit_due", "bag_guard",
 				time.Time{}, controller.day, nil)
@@ -1287,9 +1299,25 @@ func (controller *YoulongController) reconcileCombat(snapshot ServerSnapshot, no
 		return youlongEvaluation(TaskStatusReady, "youlong_combat_approach_ready", "",
 			time.Time{}, controller.day, []LeaseKind{LeaseMovement})
 	}
-	if snapshot.Character.MountedKnown && snapshot.Character.Mounted {
+	if snapshot.Character.MountedKnown && snapshot.Character.Mounted &&
+		!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route) {
 		return youlongEvaluation(TaskStatusReady, "youlong_combat_dismount_ready", "",
 			time.Time{}, controller.day, []LeaseKind{LeaseMovement})
+	}
+	// A terminal left by the ordinary combat task must not block the instance.
+	// Du Long owns combat now; consume the already-finished receipt before asking
+	// whether a new cast can start.
+	if controller.bot.phase6CastFSM != nil {
+		if attempt, pending := controller.bot.phase6CastFSM.Pending(); pending &&
+			attempt.Signature.Generation != snapshot.Character.CombatGeneration {
+			controller.bot.phase6CastFSM.Abort(now, "youlong_generation_preempt")
+		}
+	}
+	if controller.bot.phase6CastFSM != nil && controller.bot.phase6CastFSM.TerminalPending() {
+		if terminal, ok := controller.bot.phase6CastFSM.TakeTerminal(); ok {
+			controller.event("YOULONG_STALE_COMBAT_RECEIPT_CLEARED", "kind", string(terminal.Kind),
+				"reason", terminal.Reason, "attempt_id", terminal.Attempt.ID)
+		}
 	}
 	if !controller.bot.SkillPlannerCastSettled() {
 		return youlongEvaluation(TaskStatusWaitingReceipt, "youlong_combat_receipt_pending", "",
@@ -1784,7 +1812,8 @@ func (controller *YoulongController) stepCombat(context TaskStepContext,
 		return youlongStep(TaskStatusWaitingReceipt, "youlong_approach_pending", "",
 			context.Now.Add(taskPollInterval), controller.day, []LeaseKind{LeaseMovement})
 	}
-	if snapshot.Character.MountedKnown && snapshot.Character.Mounted {
+	if snapshot.Character.MountedKnown && snapshot.Character.Mounted &&
+		!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route) {
 		if controller.bot.mover == nil {
 			controller.latchExit("PARTIAL_FAILED", "combat_mover_unavailable")
 			return youlongStep(TaskStatusReady, "youlong_safe_exit_due", "mover_unavailable",
@@ -2003,7 +2032,9 @@ func (controller *YoulongController) Checkpoint() YoulongCheckpoint {
 		Version: youlongCheckpointVersion, Role: controller.config.Role,
 		Phase: controller.phase.String(), Day: controller.day, DoneFor: controller.doneFor,
 		DebitedFightStarts: controller.debits, ConfirmedRewards: controller.rewards,
-		Round: controller.round, EntryOrdinal: controller.entryOrdinal,
+		TargetRounds:      controller.targetRounds,
+		TargetRoundsKnown: controller.targetKnown,
+		Round:             controller.round, EntryOrdinal: controller.entryOrdinal,
 		EntryMapGeneration: controller.entryMapGen, Anchor: controller.anchor,
 		TicketIntent: controller.ticketIntent, EntryIntent: controller.entryIntent,
 		StartIntent: controller.startIntent, ShowIntent: controller.showIntent,
@@ -2087,6 +2118,8 @@ func (controller *YoulongController) Restore(checkpoint YoulongCheckpoint,
 	controller.day = checkpoint.Day
 	controller.debits = checkpoint.DebitedFightStarts
 	controller.rewards = checkpoint.ConfirmedRewards
+	controller.targetRounds = checkpoint.TargetRounds
+	controller.targetKnown = checkpoint.TargetRoundsKnown
 	controller.round = checkpoint.Round
 	controller.entryOrdinal = checkpoint.EntryOrdinal
 	controller.entryMapGen = checkpoint.EntryMapGeneration
@@ -2447,12 +2480,12 @@ func (controller *YoulongController) commitReward(now time.Time) {
 	controller.unknownSince = time.Time{}
 	controller.targetNpcID = 0
 	controller.targetWorldRev = 0
-	if controller.rewards >= youlongMaximumRounds {
+	if controller.rewards >= controller.maximumRounds() {
 		controller.ensureTerminalOutcome("DONE_DAY")
 		controller.setPhase(youlongFinishSend, "fourth_reward_committed")
 		return
 	}
-	if controller.shouldDrain(now, youlongMaximumRounds-controller.debits) {
+	if controller.shouldDrain(now, controller.maximumRounds()-controller.debits) {
 		controller.latchExit("PARKED_RESUME", "event_drain_after_reward")
 		return
 	}
@@ -2485,7 +2518,7 @@ func (controller *YoulongController) ensureTerminalOutcome(outcome string) {
 }
 
 func (controller *YoulongController) outcomeFromLedger() string {
-	if controller.debits == 4 && controller.rewards == 4 {
+	if controller.debits == controller.maximumRounds() && controller.rewards == controller.maximumRounds() {
 		return "DONE_DAY"
 	}
 	if controller.debits > controller.rewards {
@@ -2500,12 +2533,23 @@ func (controller *YoulongController) canReleaseOutside() bool {
 }
 
 func (controller *YoulongController) applyLedger(receipt gsscript.YoulongReceipt) {
-	if receipt.DebitedFightStarts >= 0 && receipt.DebitedFightStarts <= 4 {
+	if receipt.TargetRounds >= receipt.DebitedFightStarts && receipt.TargetRounds <= youlongMaximumRounds {
+		controller.targetRounds = receipt.TargetRounds
+		controller.targetKnown = true
+	}
+	if receipt.DebitedFightStarts >= 0 && receipt.DebitedFightStarts <= controller.maximumRounds() {
 		controller.debits = receipt.DebitedFightStarts
 	}
 	if receipt.ConfirmedRewards >= 0 && receipt.ConfirmedRewards <= controller.debits {
 		controller.rewards = receipt.ConfirmedRewards
 	}
+}
+
+func (controller *YoulongController) maximumRounds() int32 {
+	if controller != nil && controller.targetKnown && controller.targetRounds >= 0 && controller.targetRounds <= youlongMaximumRounds {
+		return controller.targetRounds
+	}
+	return youlongMaximumRounds
 }
 
 func (controller *YoulongController) takeReceipt() gsscript.YoulongReceipt {

@@ -1228,6 +1228,7 @@ type TeamSummary struct {
 	// LeaderPlayerID là nPlayerId của đội trưởng trên server. Thẻ Admin cần nó
 	// để gọi GM.tbGMRole:SendMeThere — hàm đó nhận PlayerID, không nhận tên.
 	LeaderPlayerID uint32
+	LeaderMapID    int32
 }
 
 // Describe trả về một dòng tóm tắt cho admin đọc. Với PT server (Kind=team)
@@ -1288,6 +1289,7 @@ func (c *Coordinator) teamSummariesLocked(now time.Time) []TeamSummary {
 			builder.summary.Leader = state.info.RoleName
 			builder.summary.LeaderOnline = true
 			builder.summary.LeaderPlayerID = uint32(state.snapshot.PlayerID)
+			builder.summary.LeaderMapID = state.snapshot.MapTemplateID
 		}
 		if state.seenAt.After(builder.rosterSeenAt) ||
 			(state.seenAt.Equal(builder.rosterSeenAt) &&
@@ -1317,6 +1319,7 @@ func (c *Coordinator) teamSummariesLocked(now time.Time) []TeamSummary {
 					builder.summary.Leader = state.info.RoleName
 					builder.summary.LeaderOnline = true
 					builder.summary.LeaderPlayerID = uint32(state.snapshot.PlayerID)
+					builder.summary.LeaderMapID = state.snapshot.MapTemplateID
 					break
 				}
 			}

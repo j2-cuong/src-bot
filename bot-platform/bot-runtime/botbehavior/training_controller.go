@@ -68,6 +68,48 @@ var level75TrainingDestinations = [...]trainingDestination{
 	{MapID: 106, Anchor: mapdata.Point{X: 61344, Y: 105824}},
 }
 
+var level85TrainingDestinations = [...]trainingDestination{
+	{MapID: 107, Anchor: mapdata.Point{X: 63584, Y: 109280}},
+	{MapID: 108, Anchor: mapdata.Point{X: 53440, Y: 102848}},
+	{MapID: 109, Anchor: mapdata.Point{X: 61728, Y: 113440}},
+	{MapID: 110, Anchor: mapdata.Point{X: 44224, Y: 104928}},
+	{MapID: 111, Anchor: mapdata.Point{X: 62592, Y: 113568}},
+	{MapID: 112, Anchor: mapdata.Point{X: 61216, Y: 113184}},
+	{MapID: 113, Anchor: mapdata.Point{X: 60576, Y: 108256}},
+}
+
+var level95TrainingDestinations = [...]trainingDestination{
+	{MapID: 114, Anchor: mapdata.Point{X: 61568, Y: 121856}},
+	{MapID: 115, Anchor: mapdata.Point{X: 57248, Y: 102752}},
+	{MapID: 116, Anchor: mapdata.Point{X: 60448, Y: 122272}},
+	{MapID: 117, Anchor: mapdata.Point{X: 56704, Y: 107456}},
+	{MapID: 118, Anchor: mapdata.Point{X: 51424, Y: 125120}},
+	{MapID: 119, Anchor: mapdata.Point{X: 49504, Y: 119136}},
+	{MapID: 120, Anchor: mapdata.Point{X: 57088, Y: 106432}},
+	{MapID: 121, Anchor: mapdata.Point{X: 57600, Y: 107168}},
+}
+
+var level105TrainingDestinations = [...]trainingDestination{
+	{MapID: 122, Anchor: mapdata.Point{X: 57504, Y: 120224}},
+	{MapID: 123, Anchor: mapdata.Point{X: 60864, Y: 125120}},
+	{MapID: 125, Anchor: mapdata.Point{X: 56000, Y: 123360}},
+	{MapID: 126, Anchor: mapdata.Point{X: 48736, Y: 114944}},
+	{MapID: 127, Anchor: mapdata.Point{X: 51360, Y: 103264}},
+	{MapID: 128, Anchor: mapdata.Point{X: 61920, Y: 108992}},
+	{MapID: 129, Anchor: mapdata.Point{X: 60704, Y: 114752}},
+}
+
+var level115TrainingDestinations = [...]trainingDestination{
+	{MapID: 130, Anchor: mapdata.Point{X: 56928, Y: 118912}},
+	{MapID: 131, Anchor: mapdata.Point{X: 62016, Y: 115872}},
+	{MapID: 132, Anchor: mapdata.Point{X: 63136, Y: 120448}},
+	{MapID: 133, Anchor: mapdata.Point{X: 50240, Y: 105472}},
+	{MapID: 134, Anchor: mapdata.Point{X: 56864, Y: 102208}},
+	{MapID: 135, Anchor: mapdata.Point{X: 51296, Y: 117984}},
+	{MapID: 136, Anchor: mapdata.Point{X: 50816, Y: 101408}},
+	{MapID: 137, Anchor: mapdata.Point{X: 59136, Y: 104352}},
+}
+
 type trainingAdmission struct {
 	valid      bool
 	target     trainingDestination
@@ -564,8 +606,21 @@ func trainingDestinationFor(level uint8, teamNumber uint16) (trainingDestination
 	if level < trainingMinLevel || level > trainingMaxLevel || teamNumber == 0 {
 		return trainingDestination{}, false
 	}
-	index := int(teamNumber-1) % len(level75TrainingDestinations)
-	return level75TrainingDestinations[index], true
+	var destinations []trainingDestination
+	switch {
+	case level < 80:
+		destinations = level75TrainingDestinations[:]
+	case level < 90:
+		destinations = level85TrainingDestinations[:]
+	case level < 100:
+		destinations = level95TrainingDestinations[:]
+	case level < 110:
+		destinations = level105TrainingDestinations[:]
+	default:
+		destinations = level115TrainingDestinations[:]
+	}
+	index := int(teamNumber-1) % len(destinations)
+	return destinations[index], true
 }
 
 func (c *TrainingController) reconcileMoveRoute(context TaskContext) TaskEvaluation {

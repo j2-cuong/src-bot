@@ -10,6 +10,7 @@ const (
 	botYoulongCommand = "BotYoulongCmd"
 	maxYoulongKeyLen  = 160
 	maxYoulongEntries = 64
+	maxYoulongRounds  = int32(1000000)
 )
 
 type YoulongClaimMode int32
@@ -53,14 +54,14 @@ func BuildYoulongEnter(day, intent string, entryOrdinal uint32) ([]byte, error) 
 }
 
 func BuildYoulongStartFight(day, intent string, round int32) ([]byte, error) {
-	if !validYoulongDay(day) || !validYoulongKey(intent) || round < 1 || round > 4 {
+	if !validYoulongDay(day) || !validYoulongKey(intent) || round < 1 || round > maxYoulongRounds {
 		return nil, fmt.Errorf("gsscript: invalid Youlong fight start")
 	}
 	return BuildCall(Table(Str(botYoulongCommand), Str("START"), Str(day), Str(intent), Int(round)))
 }
 
 func BuildYoulongShowAward(day, intent string, round int32) ([]byte, error) {
-	if !validYoulongDay(day) || !validYoulongKey(intent) || round < 1 || round > 4 {
+	if !validYoulongDay(day) || !validYoulongKey(intent) || round < 1 || round > maxYoulongRounds {
 		return nil, fmt.Errorf("gsscript: invalid Youlong award reveal")
 	}
 	return BuildCall(Table(Str(botYoulongCommand), Str("SHOW"), Str(day), Str(intent), Int(round)))
@@ -68,7 +69,7 @@ func BuildYoulongShowAward(day, intent string, round int32) ([]byte, error) {
 
 func BuildYoulongClaim(day, intent string, round int32, mode YoulongClaimMode,
 	reward YoulongItemIdentity, changeCoin int32) ([]byte, error) {
-	if !validYoulongDay(day) || !validYoulongKey(intent) || round < 1 || round > 4 ||
+	if !validYoulongDay(day) || !validYoulongKey(intent) || round < 1 || round > maxYoulongRounds ||
 		!mode.Valid() || !reward.Valid() || changeCoin <= 0 {
 		return nil, fmt.Errorf("gsscript: invalid Youlong reward claim")
 	}
@@ -124,6 +125,7 @@ type YoulongReceipt struct {
 	ConfirmedRewards   int32
 	Detail             string
 	EntryCount         int32
+	TargetRounds       int32
 }
 
 type YoulongCallback struct {
@@ -183,7 +185,7 @@ func parseYoulongAward(value Value) (YoulongAward, error) {
 }
 
 func parseYoulongReceipt(args []Value) (YoulongReceipt, error) {
-	if len(args) != 17 {
+	if len(args) != 18 {
 		return YoulongReceipt{}, fmt.Errorf("gsscript: Youlong receipt has %d fields", len(args))
 	}
 	var receipt YoulongReceipt
@@ -208,7 +210,7 @@ func parseYoulongReceipt(args []Value) (YoulongReceipt, error) {
 		{4, &receipt.Round}, {5, &receipt.MapID}, {6, &receipt.RoomID},
 		{7, &receipt.AnchorX}, {8, &receipt.AnchorY}, {11, &receipt.TicketBefore},
 		{12, &receipt.TicketAfter}, {13, &receipt.DebitedFightStarts},
-		{14, &receipt.ConfirmedRewards},
+		{14, &receipt.ConfirmedRewards}, {17, &receipt.TargetRounds},
 	}
 	for _, target := range integerTargets {
 		if *target.value, ok = callbackInt(args, target.index); !ok {
@@ -226,9 +228,10 @@ func parseYoulongReceipt(args []Value) (YoulongReceipt, error) {
 	}
 	if receipt.EntryCount, ok = callbackInt(args, 16); !ok ||
 		receipt.EntryCount < 0 || receipt.EntryCount > maxYoulongEntries ||
-		receipt.Round < 0 || receipt.Round > 4 ||
-		receipt.DebitedFightStarts < 0 || receipt.DebitedFightStarts > 4 ||
-		receipt.ConfirmedRewards < 0 || receipt.ConfirmedRewards > 4 ||
+		receipt.Round < 0 || receipt.Round > maxYoulongRounds ||
+		receipt.DebitedFightStarts < 0 || receipt.DebitedFightStarts > maxYoulongRounds ||
+		receipt.ConfirmedRewards < 0 || receipt.ConfirmedRewards > maxYoulongRounds ||
+		receipt.TargetRounds < receipt.DebitedFightStarts || receipt.TargetRounds > maxYoulongRounds ||
 		receipt.TicketBefore < 0 || receipt.TicketAfter < 0 {
 		return YoulongReceipt{}, fmt.Errorf("gsscript: Youlong receipt range check failed")
 	}

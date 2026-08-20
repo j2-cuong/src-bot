@@ -81,7 +81,7 @@ func (b *Bot) registerPhase6AuraTask() error {
 	definition.Dependencies = nil
 	definition.RequiredSnapshots = []SnapshotKind{SnapshotCharacter, SnapshotSkills}
 	definition.RequiredLeases = []LeaseKind{LeaseAction}
-	definition.ConflictsWithItemWorkflow = false
+	definition.ConflictsWithItemWorkflow = true
 	if err := b.scheduler.Register(TaskRegistration{
 		Definition: definition,
 		Reconcile:  b.reconcilePhase6Aura,
@@ -332,9 +332,11 @@ func phase6AuraRule(faction, route uint8) (gsfightplan.BuffRule, bool) {
 	return gsfightplan.BuffRule{}, false
 }
 
-func phase6AuraPeriod(snapshot ServerSnapshot, skillID int32, sessionGeneration, auraRevision uint64) string {
-	return fmt.Sprintf("aura:%d:%d:%d:%d:%d", sessionGeneration, snapshot.Character.CombatGeneration,
-		snapshot.Character.LifecycleGeneration, auraRevision, skillID)
+func phase6AuraPeriod(_ ServerSnapshot, skillID int32, sessionGeneration, auraRevision uint64) string {
+	// Aura is a persistent selected skill for the whole online session. Map,
+	// combat and lifecycle generations do not clear it; only a new session,
+	// another selected aura, or verified skill allocation starts a new period.
+	return fmt.Sprintf("aura:%d:%d:%d", sessionGeneration, auraRevision, skillID)
 }
 
 func (b *Bot) clearPhase6AuraPending() {

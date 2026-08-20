@@ -72,6 +72,7 @@ func (b *Bot) registerPhase6ShadowTasks() error {
 			definition.RequiredSnapshots = []SnapshotKind{SnapshotCharacter, SnapshotWorld, SnapshotSkills}
 		case TaskIDFutureCombatTargetSelect:
 			definition.RequiredSnapshots = []SnapshotKind{SnapshotCharacter, SnapshotWorld, SnapshotTeam}
+			definition.Priority = 2250
 		}
 		taskID := id
 		var recover TaskRecoverFunc
@@ -110,9 +111,9 @@ func (b *Bot) reconcilePhase6LifecycleShadow(id TaskID, context TaskContext) Tas
 	period := fmt.Sprintf("life:%d", generation)
 	switch id {
 	case TaskIDFutureCombatTargetSelect:
-		if reason := b.phase6ContextBlockReason(context.Now); reason != "" {
-			return taskParked(reason)
-		}
+		// Target selection is read-only and must stay live during travel,
+		// progression and PK contexts so a newly visible opponent can wake cast
+		// and approach tasks in the same scheduler cycle.
 		return b.reconcilePhase6TargetShadow(context, snapshot)
 	case TaskIDFutureDeathDetect:
 		if !snapshot.Character.LifeStateKnown {

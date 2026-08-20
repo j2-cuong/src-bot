@@ -1372,8 +1372,11 @@ func (scheduler *TaskScheduler) logTransition(oldState, newState TaskRuntimeStat
 		"period_key", newState.PeriodKey,
 		"waiting_since", formatTaskTime(newState.WaitingSince),
 		"next_eligible_at", formatTaskTime(newState.NextEligibleAt),
+		"old_pending_operation", oldState.PendingOperation,
 		"pending_operation", newState.PendingOperation,
+		"old_receipt", oldState.Receipt,
 		"receipt", newState.Receipt,
+		"old_result", oldState.Result,
 		"result", newState.Result)
 	if oldState.PendingOperation != newState.PendingOperation {
 		action := "started"

@@ -66,7 +66,7 @@ func runTeamStatusWriter(ctx context.Context, queueDirectory string) {
 // (Description). Them cot moi vao cuoi thi ban Lua cu van chay y nguyen, con ban
 // moi doc them duoc PlayerID cua doi truong - thu ma GM.tbGMRole:SendMeThere doi
 // hoi va khong suy ra duoc tu ten.
-const teamStatusHeader = "Target\tDescription\tLeaderPlayerId\tLeader\n"
+const teamStatusHeader = "Target\tDescription\tLeaderPlayerId\tLeader\tLeaderMapId\n"
 
 // writeTeamStatus ghi một lần. Lỗi không làm chết tiến trình: đây chỉ là
 // thông tin hiển thị cho admin, không phải một kênh điều khiển bot.
@@ -89,8 +89,8 @@ func writeTeamStatus(queueDirectory string) {
 			// giờ tới đây; chặn lại để không ghi một dòng TSV vỡ nếu có gì lạ.
 			continue
 		}
-		fmt.Fprintf(&builder, "%s\t%s\t%d\t%s\n",
-			target, description, summary.LeaderPlayerID, leader)
+		fmt.Fprintf(&builder, "%s\t%s\t%d\t%s\t%d\n",
+			target, description, summary.LeaderPlayerID, leader, summary.LeaderMapID)
 	}
 
 	path := filepath.Join(queueDirectory, teamStatusFileName)

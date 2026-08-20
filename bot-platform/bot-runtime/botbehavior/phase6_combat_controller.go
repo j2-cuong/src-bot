@@ -175,11 +175,12 @@ func (b *Bot) registerPhase6CombatApproachTask() error {
 		return errPhase6CombatDefinitionMissing
 	}
 	definition.Dependencies = []TaskID{}
+	definition.Priority = 2230
 	definition.RequiredSnapshots = []SnapshotKind{
 		SnapshotCharacter, SnapshotWorld, SnapshotSkills, SnapshotEquipment, SnapshotTeam,
 	}
 	definition.RequiredLeases = []LeaseKind{LeaseMovement}
-	definition.ConflictsWithItemWorkflow = true
+	definition.ConflictsWithItemWorkflow = false
 	return b.scheduler.Register(TaskRegistration{
 		Definition: definition,
 		Reconcile:  b.reconcilePhase6CombatApproach,
@@ -193,11 +194,13 @@ func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation 
 		return taskWaitingData("server_snapshot_unavailable")
 	}
 	if context.State.PendingOperation == "" {
-		if reason := b.phase6ContextBlockReason(context.Now); reason != "" {
+		if reason := b.phase6ContextBlockReason(snapshot, context.Now); reason != "" {
 			return taskParked(reason)
 		}
 	}
-	if b.onboarder != nil && b.onboarder.BlocksProgression() && context.State.Status != TaskStatusWaitingReceipt {
+	if b.onboarder != nil && b.onboarder.BlocksProgression() &&
+		!b.phase6PriorityCombatOwner(context.Now) && !b.phase6ImmediateCombatTarget(snapshot, context.Now) &&
+		context.State.Status != TaskStatusWaitingReceipt {
 		return taskParked("onboarding_active")
 	}
 	state, reason := b.phase6CombatControllerState(snapshot, context.Now)
@@ -215,7 +218,8 @@ func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation 
 	target := plan.Target
 	distance := phase6DistanceSquared(snapshot.Character.Position, target.Position)
 	if distance <= phase6DistanceSquaredLimit(plan.RangeMPS) {
-		if snapshot.Character.MountedKnown && snapshot.Character.Mounted {
+		if snapshot.Character.MountedKnown && snapshot.Character.Mounted &&
+			!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route) {
 			return taskReadyWithLeases("combat_dismount_due", []LeaseKind{LeaseMovement})
 		}
 		// Đã trong tầm — cast task lo phần thi triển, controller đứng yên.
@@ -257,12 +261,14 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 	}
 	now := context.Now
 	if context.State.PendingOperation == "" {
-		if reason := b.phase6ContextBlockReason(context.Now); reason != "" {
+		if reason := b.phase6ContextBlockReason(snapshot, context.Now); reason != "" {
 			return TaskStepResult{Status: TaskStatusParked,
 				TriggerReason: "combat_approach_context_blocked", BlockReason: reason}
 		}
 	}
-	if b.onboarder != nil && b.onboarder.BlocksProgression() && context.State.PendingOperation == "" {
+	if b.onboarder != nil && b.onboarder.BlocksProgression() &&
+		!b.phase6PriorityCombatOwner(context.Now) && !b.phase6ImmediateCombatTarget(snapshot, context.Now) &&
+		context.State.PendingOperation == "" {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",
 			BlockReason: "onboarding_owns_combat_admission"}
 	}
@@ -278,7 +284,8 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 	}
 	distance := phase6DistanceSquared(snapshot.Character.Position, plan.Target.Position)
 	if distance <= phase6DistanceSquaredLimit(plan.RangeMPS) {
-		if b.mover != nil && b.mover.MountedKnown() && b.mover.Mounted() {
+		if b.mover != nil && b.mover.MountedKnown() && b.mover.Mounted() &&
+			!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route) {
 			// Dismount only after reaching cast range; doing it while approaching
 			// would make the generic mover mount again before sending its run leg.
 			b.mover.DismountAndHold(now, "combat_cast_range")

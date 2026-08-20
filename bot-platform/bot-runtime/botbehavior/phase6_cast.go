@@ -57,11 +57,14 @@ func (b *Bot) registerPhase6CastTask() error {
 		return fmt.Errorf("phase6 cast definition missing")
 	}
 	definition.Dependencies = []TaskID{}
+	definition.Priority = 2240
 	definition.RequiredSnapshots = []SnapshotKind{
 		SnapshotCharacter, SnapshotWorld, SnapshotSkills, SnapshotEquipment, SnapshotTeam,
 	}
 	definition.RequiredLeases = []LeaseKind{LeaseAction}
-	definition.ConflictsWithItemWorkflow = true
+	// Combat may use action gaps while an item workflow waits for its receipt;
+	// scheduler leases still prevent overlap with an actual item mutation.
+	definition.ConflictsWithItemWorkflow = false
 	return b.scheduler.Register(TaskRegistration{
 		Definition: definition,
 		Reconcile:  b.reconcilePhase6Cast,
@@ -85,10 +88,11 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 			PeriodKey:        phase6CastPeriod(attempt.Signature), Result: "outbound_pending",
 		}
 	}
-	if reason := b.phase6ContextBlockReason(context.Now); reason != "" {
+	if reason := b.phase6ContextBlockReason(snapshot, context.Now); reason != "" {
 		return taskParked(reason)
 	}
-	if b.onboarder != nil && b.onboarder.BlocksProgression() {
+	if b.onboarder != nil && b.onboarder.BlocksProgression() &&
+		!b.phase6PriorityCombatOwner(context.Now) && !b.phase6ImmediateCombatTarget(snapshot, context.Now) {
 		return taskParked("onboarding_active")
 	}
 	b.preparePhase6CastCadence(snapshot.Character.CombatGeneration, context.Now)
@@ -136,11 +140,12 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	if terminal, exists := b.phase6CastFSM.TakeTerminal(); exists {
 		return b.finishPhase6CastTerminal(context.Now, terminal)
 	}
-	if reason := b.phase6ContextBlockReason(context.Now); reason != "" {
+	if reason := b.phase6ContextBlockReason(snapshot, context.Now); reason != "" {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "combat_context_blocked",
 			BlockReason: reason}
 	}
-	if b.onboarder != nil && b.onboarder.BlocksProgression() {
+	if b.onboarder != nil && b.onboarder.BlocksProgression() &&
+		!b.phase6PriorityCombatOwner(context.Now) && !b.phase6ImmediateCombatTarget(snapshot, context.Now) {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",
 			BlockReason: "onboarding_owns_combat_admission"}
 	}

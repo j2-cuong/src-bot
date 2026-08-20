@@ -9,28 +9,20 @@ import (
 // phase6ContextBlockReason closes the gap between the generic task adapters
 // and the independently registered Phase 6 controllers. Lifecycle reducers
 // remain live, but no fresh combat mutation may overlap a business context.
-func (b *Bot) phase6ContextBlockReason(now time.Time) string {
+func (b *Bot) phase6ContextBlockReason(snapshot ServerSnapshot, now time.Time) string {
 	if b == nil {
 		return "bot_unavailable"
 	}
 	if !b.config.CombatShadow {
 		return "combat_shadow_disabled"
 	}
-	combatOwner := false
-	if b.selfDefense != nil && b.selfDefense.OwnsScheduler(now) {
-		combatOwner = true
-	}
-	if !combatOwner && b.config.Phase7Enabled && b.activityDirector != nil {
-		state := b.activityDirector.Snapshot()
-		if state.HasBinding && state.Gate == gsactivity.GateEventActive &&
-			b.phase7ActivityEnabled(state.Binding.Activity) &&
-			!phase7ShadowOnlyActivity(state.Binding.Activity) &&
-			b.activityBindingReadinessAccepted(state.Binding) {
-			combatOwner = true
-		}
-	}
-	if !combatOwner && b.rallyCombatAdmissionOpen(now) {
-		combatOwner = true
+	combatOwner := b.phase6PriorityCombatOwner(now)
+	// A visible target may preempt progression only for solo combat, or after
+	// the team's gather/rally gate has opened. Team PK must never pull members
+	// out of formation merely because an enemy entered view.
+	combatOwner = combatOwner || b.phase6ImmediateCombatTarget(snapshot, now)
+	if reason := b.phase6CombatGatherBlockReason(snapshot, now); reason != "" {
+		return reason
 	}
 	if !combatOwner {
 		if reason := b.downstreamProfileBlockReason(now); reason != "" {
@@ -39,7 +31,7 @@ func (b *Bot) phase6ContextBlockReason(now time.Time) string {
 	}
 	if b.contextGate != nil {
 		state := b.contextGate.State()
-		if state.Held() {
+		if state.Held() && !(combatOwner && state.Owner == ContextEvent) {
 			return "runtime_context_owned_by:" + string(state.Owner)
 		}
 	}
@@ -56,6 +48,92 @@ func (b *Bot) phase6ContextBlockReason(now time.Time) string {
 		return "training_combat_not_admitted"
 	}
 	return ""
+}
+
+func (b *Bot) phase6ImmediateCombatTarget(snapshot ServerSnapshot, now time.Time) bool {
+	if b == nil {
+		return false
+	}
+	if snapshot.Organization.Team.InTeam && !b.phase6TeamGathered(snapshot) {
+		return false
+	}
+	_, status, _ := b.phase6CombatMovementPlan(snapshot, now)
+	return status == TaskStatusReady
+}
+
+// phase6CombatGatherBlockReason is the hard formation gate for team PK. Solo
+// PK remains immediate; a team first follows its leader and reaches its rally
+// point, while members may keep fighting in place when the leader is dead.
+func (b *Bot) phase6CombatGatherBlockReason(snapshot ServerSnapshot, now time.Time) string {
+	if b == nil {
+		return "bot_unavailable"
+	}
+	if b.rallyOwnsMovement() && !b.rallyCombatAdmissionOpen(now) {
+		return "rally_gathering"
+	}
+	if b.training != nil && b.training.Enabled() && !b.training.CombatReady() {
+		return "training_gathering"
+	}
+	if !snapshot.Organization.Team.InTeam {
+		return ""
+	}
+	if b.rallyCombatAdmissionOpen(now) {
+		return ""
+	}
+	if !b.phase6TeamGathered(snapshot) {
+		return "team_gathering"
+	}
+	return ""
+}
+
+func (b *Bot) phase6TeamGathered(snapshot ServerSnapshot) bool {
+	if b == nil || !snapshot.Organization.Team.InTeam || b.world == nil {
+		return false
+	}
+	self, known := b.world.Self()
+	if !known {
+		return false
+	}
+	// A dead leader does not stop the surviving members from defending their
+	// current position. Once revived, the leader must regroup before attacking.
+	team := snapshot.Organization.Team
+	leader, leaderKnown := b.world.EntityByPlayerID(team.LeaderID)
+	if leaderKnown && leader.Dead && self.PlayerID != team.LeaderID {
+		return true
+	}
+	const gatherRadius = int64(260)
+	for _, member := range team.Members {
+		if !member.Online || !member.PositionKnown || (member.MapID != 0 && int32(member.MapID) != snapshot.Character.MapID) {
+			continue
+		}
+		dx := int64(member.Position.X) - int64(self.Position.X)
+		dy := int64(member.Position.Y) - int64(self.Position.Y)
+		if dx*dx+dy*dy > gatherRadius*gatherRadius {
+			return false
+		}
+	}
+	return true
+}
+
+// phase6PriorityCombatOwner marks PK modes whose visible target must preempt
+// progression, training and movement work immediately.
+func (b *Bot) phase6PriorityCombatOwner(now time.Time) bool {
+	if b == nil {
+		return false
+	}
+	if b.selfDefense != nil && b.selfDefense.OwnsScheduler(now) {
+		return true
+	}
+	if b.config.Phase7Enabled && b.activityDirector != nil {
+		state := b.activityDirector.Snapshot()
+		if state.HasBinding && state.Gate == gsactivity.GateEventActive &&
+			b.phase7ActivityEnabled(state.Binding.Activity) &&
+			!phase7ShadowOnlyActivity(state.Binding.Activity) &&
+			b.activityBindingReadinessAccepted(state.Binding) {
+			return true
+		}
+	}
+	return b.rallyCombatAdmissionOpen(now)
 }
 
 // rallyCombatAdmissionOpen admits generic Phase 6 combat only after this role
@@ -80,7 +158,10 @@ func (b *Bot) rallyCombatAdmissionOpen(now time.Time) bool {
 		!processRallyDecisionAccepted(b.role, rally.Generation) {
 		return false
 	}
-	return rally.GuildKnown && rally.GuildPhase == rallyPhaseAdvancing
+	if !rally.GuildKnown || rally.GuildPhase != rallyPhaseAdvancing {
+		return false
+	}
+	return b.rallyNear(RallyEngageSpot(guild, b.config.TeamPosition))
 }
 
 func (b *Bot) activityBindingReadinessAccepted(binding gsactivity.RunBinding) bool {
@@ -148,52 +229,39 @@ func (b *Bot) phase6SelfBuffBlockReason(now time.Time) string {
 	// Chỉ nhường các giao dịch vật phẩm dạng hộp thoại.
 	if b.contextGate != nil {
 		state := b.contextGate.State()
-		if state.Held() && runtimeContextBlocksAura(state.Owner) {
+		if state.Held() && runtimeContextBlocksSelfBuff(state.Owner) {
 			return "runtime_context_owned_by:" + string(state.Owner)
 		}
 	}
 	return ""
 }
 
-func (b *Bot) progressionAuraBlockReason(now time.Time) string {
+func (b *Bot) progressionAuraBlockReason(_ time.Time) string {
 	if b == nil {
 		return "bot_unavailable"
 	}
 	if !b.config.ProgressionAuraEnabled {
 		return "progression_aura_disabled"
 	}
-	// Nội công (aura) là TRẠNG THÁI NỀN của chiến đấu, không phải một hành động
-	// tranh lượt với chiến đấu. Server xoá gói 135 mỗi lần đổi map, mỗi lần chết
-	// và mỗi lần vào phòng phụ bản, nên đúng lúc nhân vật cần nội công nhất là
-	// lúc nó vừa bị mất.
+	// Aura đã chọn là trạng thái nền xuyên suốt phiên online; đổi map, chết/hồi
+	// sinh hay vào phụ bản không làm phát sinh một lần chọn mới.
 	//
-	// Bản trước đỗ task này khi tự vệ đang giữ bộ lập lịch HOẶC khi bất kỳ
-	// RuntimeContext nào đang được giữ. Hai điều kiện đó phủ đúng hai cảnh mà
-	// người vận hành báo lỗi: "toàn bộ trạng thái aura mất hết khi ở trạng thái
-	// pk" (tự vệ) và "vào du long còn mất aura luôn" (YOULONG_INSTANCE). Đo trên
-	// phase18: 92 lượt FUTURE_AURA_SELECT bị PARK với
-	// block_reason=runtime_context_owned_by:YOULONG_INSTANCE, và không một lượt
-	// nào cast lại sau khi vào phòng.
-	//
-	// Không sợ tranh lượt: task nội công đòi LeaseAction, mà tự vệ (2300) và Mật
-	// Thất (2250) đều đứng trên nó (1630), nên bộ lập lịch vẫn cho hai bên kia
-	// đi trước. Cái nó lấy lại chỉ là những nhịp RẢNH giữa hai chiêu.
-	//
-	// Vẫn nhường các giao dịch VẬT PHẨM: rèn, danh vọng, mua lại đều là chuỗi
-	// hộp thoại có trạng thái, một gói chiêu thức chen ngang là hỏng cả giao
-	// dịch. Ba chủ sở hữu đó không liên quan gì tới chiến đấu nên nhường là đúng.
+	// Chỉ thao tác CHỌN/ĐỔI aura mới cần gửi packet. Nó không phụ thuộc activity,
+	// onboarding, training hay vị trí, nhưng phải nhường chuỗi hộp thoại vật phẩm:
+	// workflow có thể nhả LeaseAction khi chờ receipt trong khi vẫn giữ Item/Dialog,
+	// nên chỉ LeaseAction không đủ bảo vệ tính nguyên tử của giao dịch.
 	if b.contextGate != nil {
 		state := b.contextGate.State()
-		if state.Held() && runtimeContextBlocksAura(state.Owner) {
+		if state.Held() && runtimeContextBlocksSelfBuff(state.Owner) {
 			return "runtime_context_owned_by:" + string(state.Owner)
 		}
 	}
 	return ""
 }
 
-// runtimeContextBlocksAura chỉ đúng với các giao dịch vật phẩm dạng hộp thoại.
-// Ngữ cảnh chiến đấu (Mật Thất, sự kiện) KHÔNG chặn: xem ghi chú ở trên.
-func runtimeContextBlocksAura(owner RuntimeContextOwner) bool {
+// runtimeContextBlocksSelfBuff keeps ordinary self/team buffs out of item
+// dialogs. Aura selection uses the same narrow gate; combat contexts do not.
+func runtimeContextBlocksSelfBuff(owner RuntimeContextOwner) bool {
 	switch owner {
 	case ContextForge, ContextPrestige, ContextBuyback:
 		return true
