@@ -1,6 +1,14 @@
 package botbehavior
 
 import (
+	"encoding/csv"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,7 +39,180 @@ type worldBossSpawn struct {
 
 type worldBossNotice struct {
 	Name, MapName string
+	Element       string
+	Occurrence    string
+	Status        string
+	Level         uint8
+	TemplateID    uint16
+	MapID         int32
+	X, Y          int32
 	ObservedAt    time.Time
+}
+
+const (
+	worldBossLedgerFile   = "world-boss.tsv"
+	worldBossScheduleFile = "world-boss-schedule.json"
+	worldBossAnnounced    = "ANNOUNCED"
+	worldBossDiscovered   = "DISCOVERED"
+	worldBossDefeated     = "DEFEATED"
+)
+
+type worldBossTimeConfig struct {
+	Level    uint8    `json:"level"`
+	Times    []string `json:"times"`
+	Duration string   `json:"duration"`
+}
+
+type worldBossScheduleConfig struct {
+	Timezone string                `json:"timezone"`
+	Bosses   []worldBossTimeConfig `json:"bosses"`
+}
+
+var processWorldBossSchedule = struct {
+	sync.Once
+	config   worldBossScheduleConfig
+	location *time.Location
+}{}
+
+var processWorldBossLedger = struct {
+	sync.Mutex
+	written map[string]struct{}
+}{written: make(map[string]struct{})}
+
+func worldBossLedgerPath() string {
+	if executable, err := os.Executable(); err == nil {
+		return filepath.Join(filepath.Dir(executable), worldBossLedgerFile)
+	}
+	return worldBossLedgerFile
+}
+
+func loadWorldBossSchedule() (worldBossScheduleConfig, *time.Location) {
+	processWorldBossSchedule.Do(func() {
+		location := time.Local
+		if executable, err := os.Executable(); err == nil {
+			path := filepath.Join(filepath.Dir(executable), worldBossScheduleFile)
+			if data, readErr := os.ReadFile(path); readErr == nil && json.Unmarshal(data, &processWorldBossSchedule.config) == nil {
+				if loaded, loadErr := time.LoadLocation(processWorldBossSchedule.config.Timezone); loadErr == nil {
+					location = loaded
+				}
+			}
+		}
+		processWorldBossSchedule.location = location
+	})
+	return processWorldBossSchedule.config, processWorldBossSchedule.location
+}
+
+func worldBossOccurrence(now time.Time, level uint8) (string, bool) {
+	config, location := loadWorldBossSchedule()
+	if now.IsZero() || location == nil {
+		return "", false
+	}
+	local := now.In(location)
+	for _, boss := range config.Bosses {
+		if boss.Level != level {
+			continue
+		}
+		duration, err := time.ParseDuration(boss.Duration)
+		if err != nil || duration <= 0 {
+			continue
+		}
+		for _, clock := range boss.Times {
+			start, err := time.ParseInLocation("2006-01-02 15:04", local.Format("2006-01-02")+" "+clock, location)
+			if err == nil && !local.Before(start) && local.Before(start.Add(duration)) {
+				return start.Format("2006-01-02-15:04") + "-L" + strconv.Itoa(int(level)), true
+			}
+		}
+	}
+	return "", false
+}
+
+func writeWorldBossLedger(notice worldBossNotice) {
+	if notice.ObservedAt.IsZero() || notice.Occurrence == "" || notice.Status == "" ||
+		notice.Level == 0 || notice.TemplateID == 0 || notice.MapID == 0 ||
+		notice.Status != "ANNOUNCED" && (notice.X == 0 || notice.Y == 0) {
+		return
+	}
+	day := notice.ObservedAt.Format("2006-01-02")
+	key := strings.Join([]string{notice.Occurrence, notice.Status, strconv.Itoa(int(notice.Level)),
+		normalizeWorldBossText(notice.Name), strconv.Itoa(int(notice.MapID)),
+		strconv.FormatInt(int64(notice.X), 10), strconv.FormatInt(int64(notice.Y), 10)}, "|")
+	processWorldBossLedger.Lock()
+	defer processWorldBossLedger.Unlock()
+	if _, exists := processWorldBossLedger.written[key]; exists {
+		return
+	}
+	f, err := os.OpenFile(worldBossLedgerPath(), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	w := csv.NewWriter(f)
+	w.Comma = '\t'
+	_ = w.Write([]string{day, notice.Occurrence, notice.Status, notice.ObservedAt.Format(time.RFC3339),
+		strconv.Itoa(int(notice.Level)), notice.Element, notice.Name,
+		strconv.Itoa(int(notice.TemplateID)), notice.MapName,
+		strconv.FormatInt(int64(notice.MapID), 10), strconv.FormatInt(int64(notice.X), 10),
+		strconv.FormatInt(int64(notice.Y), 10)})
+	w.Flush()
+	if w.Error() == nil {
+		processWorldBossLedger.written[key] = struct{}{}
+	}
+}
+
+func readWorldBossLedger(now time.Time, occurrence, name, mapName string, level uint8) (worldBossNotice, bool) {
+	f, err := os.Open(worldBossLedgerPath())
+	if err != nil {
+		return worldBossNotice{}, false
+	}
+	defer f.Close()
+	r := csv.NewReader(f)
+	r.Comma = '\t'
+	r.FieldsPerRecord = -1
+	var latest worldBossNotice
+	for {
+		row, err := r.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil || len(row) != 12 || row[0] != now.Format("2006-01-02") || row[1] != occurrence {
+			continue
+		}
+		at, e1 := time.Parse(time.RFC3339, row[3])
+		storedLevel, e2 := strconv.ParseUint(row[4], 10, 8)
+		templateID, e3 := strconv.ParseUint(row[7], 10, 16)
+		mapID, e4 := strconv.ParseInt(row[9], 10, 32)
+		x, e5 := strconv.ParseInt(row[10], 10, 32)
+		y, e6 := strconv.ParseInt(row[11], 10, 32)
+		if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil ||
+			uint8(storedLevel) != level || normalizeWorldBossText(row[6]) != normalizeWorldBossText(name) ||
+			mapName != "" && normalizeWorldBossText(row[8]) != normalizeWorldBossText(mapName) {
+			continue
+		}
+		if latest.ObservedAt.IsZero() || at.After(latest.ObservedAt) {
+			latest = worldBossNotice{Name: row[6], MapName: row[8], Element: row[5],
+				Occurrence: row[1], Status: row[2],
+				Level: uint8(storedLevel), TemplateID: uint16(templateID), MapID: int32(mapID),
+				X: int32(x), Y: int32(y), ObservedAt: at}
+		}
+	}
+	return latest, !latest.ObservedAt.IsZero() && latest.Status == worldBossDiscovered
+}
+
+func worldBossElement(name string) string {
+	switch normalizeWorldBossText(name) {
+	case normalizeWorldBossText("NHU TIỂU THÚY"), normalizeWorldBossText("THẦN THƯƠNG PHƯƠNG VÃN"), normalizeWorldBossText("THÁC BẠC SƠN UYÊN"):
+		return "KIM"
+	case normalizeWorldBossText("TRƯƠNG THIỆN ĐỨC"), normalizeWorldBossText("TRIỆU ỨNG TIÊN"), normalizeWorldBossText("VÂN TUYẾT SƠN"):
+		return "MỘC"
+	case normalizeWorldBossText("GIẢ DẬT SƠN"), normalizeWorldBossText("HƯƠNG NGỌC TIÊN"), normalizeWorldBossText("DƯƠNG LIỄU"):
+		return "THỦY"
+	case normalizeWorldBossText("Ô SƠN THÀNH"), normalizeWorldBossText("MAN TĂNG BẤT GIỚI HÒA THƯỢNG"), normalizeWorldBossText("VẠN LÃO ĐIÊN"):
+		return "HỎA"
+	case normalizeWorldBossText("TRẦN VÔ MỆNH"), normalizeWorldBossText("NAM QUÁCH NHO"), normalizeWorldBossText("CAO SĨ HIỀN"), normalizeWorldBossText("HINH BỘ ĐẦU"):
+		return "THỔ"
+	default:
+		return ""
+	}
 }
 
 var processWorldBossNotices = struct {
@@ -41,25 +222,33 @@ var processWorldBossNotices = struct {
 
 var processWorldBossTest = struct {
 	sync.RWMutex
-	active bool
-	spawn  worldBossSpawn
+	active     bool
+	spawn      worldBossSpawn
+	generation uint64
+	startedAt  time.Time
 }{}
 
 func StartWorldBossTestTruongThienDuc() {
 	for _, spawn := range worldBossCatalog {
 		if spawn.Name == "TRƯƠNG THIỆN ĐỨC" && spawn.MapID == 114 {
 			processWorldBossTest.Lock()
+			processWorldBossTest.generation++
 			processWorldBossTest.active, processWorldBossTest.spawn = true, spawn
+			processWorldBossTest.startedAt = time.Now()
 			processWorldBossTest.Unlock()
 			return
 		}
 	}
 }
 
-func worldBossTestSpawn() (worldBossSpawn, bool) {
-	processWorldBossTest.RLock()
-	defer processWorldBossTest.RUnlock()
-	return processWorldBossTest.spawn, processWorldBossTest.active
+func worldBossTestSpawn(now time.Time) (worldBossSpawn, uint64, bool) {
+	processWorldBossTest.Lock()
+	defer processWorldBossTest.Unlock()
+	if processWorldBossTest.active && !processWorldBossTest.startedAt.IsZero() &&
+		now.Sub(processWorldBossTest.startedAt) >= 15*time.Minute {
+		processWorldBossTest.active = false
+	}
+	return processWorldBossTest.spawn, processWorldBossTest.generation, processWorldBossTest.active
 }
 
 type WorldBossController struct {
@@ -72,6 +261,7 @@ type WorldBossController struct {
 	observedAt time.Time
 	foundNpcID uint32
 	travelling bool
+	testDone   uint64
 }
 
 func NewWorldBossController(bot *Bot) *WorldBossController { return &WorldBossController{bot: bot} }
@@ -114,7 +304,19 @@ func worldBossAnnouncement(message gschat.Message, now time.Time) (worldBossNoti
 				break
 			}
 		}
-		return worldBossNotice{Name: spawn.Name, MapName: mapName, ObservedAt: now}, true
+		for _, candidate := range worldBossCatalog {
+			if candidate.Name == spawn.Name && candidate.MapName == mapName {
+				occurrence, _ := worldBossOccurrence(now, candidate.Level)
+				return worldBossNotice{Name: spawn.Name, MapName: mapName,
+					Element: worldBossElement(spawn.Name), Occurrence: occurrence,
+					Level: candidate.Level, TemplateID: candidate.TemplateID,
+					MapID: candidate.MapID, ObservedAt: now}, true
+			}
+		}
+		occurrence, _ := worldBossOccurrence(now, spawn.Level)
+		return worldBossNotice{Name: spawn.Name, MapName: mapName,
+			Element: worldBossElement(spawn.Name), Occurrence: occurrence,
+			Level: spawn.Level, TemplateID: spawn.TemplateID, ObservedAt: now}, true
 	}
 	return worldBossNotice{}, false
 }
@@ -149,6 +351,8 @@ func (c *WorldBossController) HandleChat(packetMessage gschat.Message, now time.
 		return false
 	}
 	observeProcessWorldBossNotice(notice)
+	notice.Status = worldBossAnnounced
+	writeWorldBossLedger(notice)
 	if c != nil && c.bot != nil && c.bot.log != nil {
 		c.bot.log.Event("WORLD_BOSS_ANNOUNCED", "boss", notice.Name, "map", notice.MapName, "outbound", false)
 	}
@@ -179,7 +383,7 @@ func (c *WorldBossController) register() error {
 }
 
 func (c *WorldBossController) selectNotice(now time.Time, level uint8) bool {
-	if spawn, active := worldBossTestSpawn(); active {
+	if spawn, generation, active := worldBossTestSpawn(now); active && generation != c.testDone {
 		c.candidates, c.candidate, c.probe, c.foundNpcID = []worldBossSpawn{spawn}, 0, 0, 0
 		c.spawn, c.observedAt = spawn, now
 		return true
@@ -197,13 +401,30 @@ func (c *WorldBossController) selectNotice(now time.Time, level uint8) bool {
 		}
 		var candidates []worldBossSpawn
 		for _, spawn := range worldBossCatalog {
-			if spawn.Name == notice.Name && spawn.Level <= level &&
+			if spawn.Name == notice.Name &&
 				(notice.MapName == "" || spawn.MapName == notice.MapName) {
 				candidates = append(candidates, spawn)
 			}
 		}
-		if len(candidates) != 0 && c.assigned(candidates[0]) && notice.ObservedAt.After(selected.ObservedAt) {
-			selected, selectedCandidates = notice, candidates
+		if len(candidates) != 0 && c.assigned(candidates[0]) {
+			if notice.ObservedAt.After(selected.ObservedAt) {
+				selected = notice
+			}
+			selectedCandidates = append(selectedCandidates, candidates...)
+		}
+	}
+	sort.SliceStable(selectedCandidates, func(i, j int) bool {
+		if selectedCandidates[i].Level != selectedCandidates[j].Level {
+			return selectedCandidates[i].Level < selectedCandidates[j].Level
+		}
+		return selectedCandidates[i].Name < selectedCandidates[j].Name
+	})
+	if selected.Name != "" && selected.MapName != "" && selected.Occurrence != "" {
+		if shared, ok := readWorldBossLedger(now, selected.Occurrence, selected.Name, selected.MapName, selected.Level); ok {
+			selected = shared
+			exact := worldBossSpawn{Name: shared.Name, Level: shared.Level, TemplateID: shared.TemplateID,
+				MapID: shared.MapID, MapName: shared.MapName, X: shared.X, Y: shared.Y}
+			selectedCandidates = append([]worldBossSpawn{exact}, selectedCandidates...)
 		}
 	}
 	if selected.ObservedAt.IsZero() {
@@ -248,29 +469,49 @@ func (c *WorldBossController) reconcile(id TaskID, ctx TaskContext) TaskEvaluati
 	if !ok {
 		return taskWaitingData("server_snapshot_unavailable")
 	}
-	if !c.selectNotice(ctx.Now, snapshot.Character.Level) {
-		return taskNotApplicable("world_boss_notice_or_assignment_missing")
+	if reason := minimumCombatProfileBlockReason(snapshot); reason != "" {
+		return taskParked("world_boss_profile_incomplete:" + reason)
+	}
+	_, testGeneration, adminTest := worldBossTestSpawn(ctx.Now)
+	adminTest = adminTest && testGeneration != c.testDone
+	activity := snapshot.ActivityState()
+	worldBossWindow := snapshot.Event.ActivityType == ActivityWorldBoss &&
+		activity.Known && !activity.Normal()
+	if !adminTest && !worldBossWindow {
+		return taskNotApplicable("world_boss_window_inactive")
 	}
 	switch id {
 	case TaskIDFutureBossCreateTeam:
-		if _, test := worldBossTestSpawn(); test {
+		// Team formation starts at the calendar drain/reserve gate. It must not
+		// wait for the spawn announcement, which only arrives when combat opens.
+		if adminTest {
 			return taskDone("admin-test", "world_boss_test_no_team_required")
 		}
 		if snapshot.Organization.Team.InTeam {
-			return taskDone(c.observedAt.Format(time.RFC3339), "world_boss_team_ready")
+			period := snapshot.Event.Window.ID
+			if period == "" {
+				period = snapshot.Event.PeriodKey + ":world-boss"
+			}
+			return taskDone(period, "world_boss_team_ready")
 		}
 		return taskReadyWithLeases("world_boss_team_pending", []LeaseKind{LeaseAction})
 	case TaskIDFutureBossGather:
-		if _, test := worldBossTestSpawn(); test {
+		if adminTest {
 			return taskReadyWithLeases("world_boss_test_move_due", []LeaseKind{LeaseMovement})
+		}
+		if !c.selectNotice(ctx.Now, snapshot.Character.Level) {
+			return taskParked("world_boss_spawn_announcement_pending")
 		}
 		if entity, visible := c.visibleBoss(); visible && c.teamGathered(snapshot, entity) {
 			return taskDone(c.observedAt.Format(time.RFC3339), "world_boss_gathered")
 		}
 		return taskReadyWithLeases("world_boss_gather_due", []LeaseKind{LeaseMovement})
 	case TaskIDFutureBossFight:
-		if _, test := worldBossTestSpawn(); test {
+		if adminTest {
 			return taskNotApplicable("world_boss_test_combat_disabled")
+		}
+		if !c.selectNotice(ctx.Now, snapshot.Character.Level) {
+			return taskParked("world_boss_spawn_announcement_pending")
 		}
 		if !c.bossVisible() {
 			return taskParked("world_boss_not_visible")
@@ -295,7 +536,7 @@ func (c *WorldBossController) step(id TaskID, ctx TaskStepContext) TaskStepResul
 	if id != TaskIDFutureBossGather {
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "world_boss_phase6_combat", NextEligibleAt: ctx.Now.Add(worldBossPoll)}
 	}
-	if _, test := worldBossTestSpawn(); test {
+	if _, generation, test := worldBossTestSpawn(ctx.Now); test && generation != c.testDone {
 		if c.bot.world.MapTemplateID() != c.spawn.MapID {
 			c.bot.traveler.TickTo(ctx.Now, c.spawn.MapID)
 			return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "world_boss_test_travel", NextEligibleAt: ctx.Now.Add(worldBossPoll), PendingOperation: "world_boss_test_travel", RetainLeases: []LeaseKind{LeaseMovement}}
@@ -305,9 +546,10 @@ func (c *WorldBossController) step(id TaskID, ctx TaskStepContext) TaskStepResul
 			if c.bot.mover != nil && c.bot.mover.Busy() {
 				c.bot.mover.Stop(ctx.Now, "world_boss_test_parked")
 			}
-			return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "world_boss_test_parked",
-				NextEligibleAt: ctx.Now.Add(5 * time.Second), PendingOperation: "world_boss_test_hold",
-				RetainLeases: []LeaseKind{LeaseMovement}}
+			c.testDone = generation
+			c.bot.traveler.Reset(ctx.Now, "world_boss_test_complete")
+			return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "world_boss_test_parked",
+				Result: "admin_test_complete"}
 		}
 		return c.moveTo(ctx.Now, mapdata.Point{X: c.spawn.X, Y: c.spawn.Y}, "world_boss_test_move")
 	}
@@ -320,8 +562,26 @@ func (c *WorldBossController) step(id TaskID, ctx TaskStepContext) TaskStepResul
 		c.bot.traveler.Reset(ctx.Now, "world_boss_map_reached")
 		c.travelling = false
 	}
+	if entity, found := c.visibleBossState(); found && entity.Dead {
+		occurrence, _ := worldBossOccurrence(ctx.Now, c.spawn.Level)
+		writeWorldBossLedger(worldBossNotice{Name: c.spawn.Name, MapName: c.spawn.MapName,
+			Element: worldBossElement(c.spawn.Name), Occurrence: occurrence, Status: worldBossDefeated,
+			Level: c.spawn.Level, TemplateID: c.spawn.TemplateID, MapID: c.spawn.MapID,
+			X: entity.Position.X, Y: entity.Position.Y, ObservedAt: ctx.Now})
+		processWorldBossNotices.Lock()
+		delete(processWorldBossNotices.items, normalizeWorldBossText(c.spawn.Name))
+		processWorldBossNotices.Unlock()
+		c.observedAt = time.Time{}
+		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "world_boss_defeated"}
+	}
 	if entity, found := c.visibleBoss(); found {
 		c.foundNpcID = entity.ID
+		occurrence, _ := worldBossOccurrence(ctx.Now, c.spawn.Level)
+		writeWorldBossLedger(worldBossNotice{Name: c.spawn.Name, MapName: c.spawn.MapName,
+			Element: worldBossElement(c.spawn.Name), Occurrence: occurrence, Status: worldBossDiscovered,
+			Level: c.spawn.Level, TemplateID: c.spawn.TemplateID, MapID: c.spawn.MapID,
+			X: entity.Position.X, Y: entity.Position.Y, ObservedAt: ctx.Now})
+		c.spawn.X, c.spawn.Y = entity.Position.X, entity.Position.Y
 		// Feed the authoritative boss identity into the existing Phase 6 target
 		// lock so nearby trash mobs cannot steal the first cast after gathering.
 		c.bot.phase6RotationHoldNpcID = entity.ID
@@ -355,6 +615,11 @@ func (c *WorldBossController) probePoint() mapdata.Point {
 }
 
 func (c *WorldBossController) visibleBoss() (gsworld.Entity, bool) {
+	entity, found := c.visibleBossState()
+	return entity, found && !entity.Dead
+}
+
+func (c *WorldBossController) visibleBossState() (gsworld.Entity, bool) {
 	if c == nil || c.bot == nil || c.bot.world == nil || c.bot.world.MapTemplateID() != c.spawn.MapID {
 		return gsworld.Entity{}, false
 	}
@@ -363,7 +628,7 @@ func (c *WorldBossController) visibleBoss() (gsworld.Entity, bool) {
 		return gsworld.Entity{}, false
 	}
 	for _, entity := range c.bot.world.NearbyEntities(gsworld.NearbyEntityQuery{Anchor: self.Position, Radius: worldBossScanRadius, Limit: gsworld.MaximumNearbyEntityLimit, RequireFullSync: true}) {
-		if entity.TemplateID == c.spawn.TemplateID && !entity.Dead {
+		if entity.TemplateID == c.spawn.TemplateID {
 			return entity, true
 		}
 	}
