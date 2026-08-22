@@ -1,7 +1,6 @@
 package botbehavior
 
 import (
-	"math"
 	"math/rand"
 	"strings"
 	"time"
@@ -95,6 +94,13 @@ type Follower struct {
 	// lateral là độ lệch ngang riêng của bot này khi đứng sau đội trưởng. Không
 	// có nó thì cả đội xếp chồng lên một điểm.
 	lateral float64
+	// Keep the last leader heading in-process. This preserves the useful part
+	// of Auto Tanker without its client timer and team-chat transport.
+	formationLeaderID    uint32
+	formationHeadingX    float64
+	formationHeadingY    float64
+	formationHeadingSet  bool
+	mountedCombatAllowed bool
 	// leaderNear tạo hysteresis cho việc lên/xuống ngựa: sau khi đã tới gần, đội
 	// trưởng phải ra khỏi một vòng rộng hơn mới khiến bot lên ngựa đuổi tiếp.
 	leaderNear bool
@@ -172,13 +178,11 @@ func NewFollower(config Config, log *botlog.Logger, send Sender, world *gsworld.
 // Không có cột "Nhóm" trong bảng tài khoản thì lùi về ngẫu nhiên — vẫn hơn là
 // mọi con cùng lệch 0.
 func formationLateral(config Config, random *rand.Rand) float64 {
-	const teamSize = 6
-	if config.TeamPosition < 1 || config.TeamPosition > teamSize {
+	if config.TeamPosition < 1 || config.TeamPosition > formationTeamSize {
 		return (random.Float64()*2 - 1) * config.FollowSpacing
 	}
 	// Vị trí 1..6 trải đều lên đoạn [-FollowSpacing, +FollowSpacing].
-	ratio := float64(config.TeamPosition-1)/float64(teamSize-1)*2 - 1
-	return ratio * config.FollowSpacing
+	return formationLateralForSlot(config.TeamPosition, config.FollowSpacing)
 }
 
 // phase6FollowerCombatActive báo cho Follower biết đội đang giao tranh: đội
@@ -212,6 +216,10 @@ func (f *Follower) Observe(now time.Time, combatActive bool, combatRadius uint32
 	// the Follow task is not selected by the scheduler.
 	if f.team != nil && f.world != nil && f.team.InTeam() && f.team.LeaderID() != 0 {
 		if leader, visible := f.world.EntityByPlayerID(f.team.LeaderID()); visible {
+			if leader.Moving() {
+				f.observeFormationHeading(f.team.LeaderID(),
+					float64(leader.DeltaX), float64(leader.DeltaY))
+			}
 			f.lastLeaderPos = mapdata.Point{X: leader.Position.X, Y: leader.Position.Y}
 			f.hasLeaderPos = true
 			f.lastLeaderSeen = now
@@ -234,6 +242,15 @@ func (f *Follower) Observe(now time.Time, combatActive bool, combatRadius uint32
 	}
 }
 
+// SetMountedCombatAllowed is updated from the authoritative character route.
+// It is deliberately enabled only for an active PK occurrence; ordinary
+// travel still dismounts near the anchor as before.
+func (f *Follower) SetMountedCombatAllowed(allowed bool) {
+	if f != nil {
+		f.mountedCombatAllowed = allowed
+	}
+}
+
 // Tick chạy một nhịp quyết định của việc bám theo đội trưởng.
 //
 // Trả về true khi Follower đang nắm quyền điều khiển di chuyển, để nơi gọi
@@ -250,6 +267,7 @@ func (f *Follower) clearLeaderNear(reason string) {
 
 func (f *Follower) Tick(now time.Time) bool {
 	if !f.team.InTeam() {
+		f.resetFormationHeading()
 		f.clearLeaderNear("left_team")
 		if f.phase != phaseIdle {
 			f.setPhase(now, phaseIdle, "left_team")
@@ -403,25 +421,20 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 	}
 
 	gap := mapdata.Distance(selfPoint, leaderPoint)
-	// The formation target includes both the rear distance and this member's
-	// lateral offset. Comparing only against FollowDistance makes members with
-	// a non-zero lateral offset permanently "too far" even after arrival, so
-	// each recheck chooses another point on the ring around a stationary leader.
-	formationRadius := math.Hypot(f.config.FollowDistance, f.lateral)
-	// ArriveRadius vừa là sai số vị trí thực tế, vừa tạo một vành đủ rộng để đội
-	// trưởng nhích vài bước không làm bot lên/xuống ngựa liên tục. Khi đã vào vùng
-	// gần, phải ra xa thêm một ArriveRadius nữa mới bắt đầu đuổi lại.
-	nearSlack := max(24.0, f.config.ArriveRadius)
-	nearRadius := formationRadius + nearSlack
-	resumeRadius := nearRadius + nearSlack
-	if f.combatActive && f.combatRadius > uint32(nearRadius) {
-		// Đội đang chiến đấu: dừng ở rìa vòng chiến (tầm đánh an toàn) thay vì
-		// chạy sát vào đội trưởng. Vòng bám nới ra nhưng vẫn giữ hysteresis để
-		// không lên xuống ngựa liên tục khi đội trưởng nhích trong trận.
-		nearRadius = float64(f.combatRadius)
-		resumeRadius = nearRadius + nearSlack
+	formationDistance := f.config.FollowDistance
+	if f.combatActive && f.combatRadius > uint32(formationDistance) {
+		formationDistance = float64(f.combatRadius)
 	}
-	inNearRange := gap <= nearRadius || (f.leaderNear && gap <= resumeRadius)
+	target := f.formationPointAtDistance(selfPoint, leaderPoint, leaderDelta,
+		mapdata.Point{}, leaderMoving, formationDistance, 0)
+	slotGap := mapdata.Distance(selfPoint, target)
+	// ArriveRadius vừa là sai số vị trí thực tế, vừa tạo một vành đủ rộng để đội
+	// trưởng nhích vài bước không làm bot lên/xuống ngựa liên tục. Khoảng cách
+	// phải đo tới SLOT đã phân công, không đo tới đội trưởng; nếu không tanker có
+	// thể dừng ngay phía sau chỉ vì đã lọt vào bán kính chung.
+	nearSlack := max(16.0, min(f.config.ArriveRadius, float64(mapdata.CellSize)))
+	resumeRadius := nearSlack * 2
+	inNearRange := slotGap <= nearSlack || (f.leaderNear && slotGap <= resumeRadius)
 	if inNearRange {
 		f.leaderNear = true
 		if f.mover.Busy() {
@@ -434,12 +447,17 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 		// ENSURE_MOUNTED thấy "chưa cưỡi + có ngựa" là lên lại ngay, rồi nhịp
 		// follower sau lại cho xuống. Đó chính là cảnh bot đứng một chỗ trước
 		// NPC tạp hoá mà lên xuống ngựa liên tục.
-		f.mover.HoldDismounted("leader_near")
-		f.mover.Dismount(now, "leader_near")
+		if !f.mountedCombatAllowed || !f.combatActive {
+			f.mover.HoldDismounted("leader_near")
+			f.mover.Dismount(now, "leader_near")
+		} else {
+			f.mover.ReleaseDismountHold("mounted_pk_formation")
+		}
 		f.log.Debug("FOLLOW_IN_RANGE",
 			"leader", leaderName,
 			"gap", int(gap),
-			"near_radius", int(nearRadius),
+			"slot_gap", int(slotGap),
+			"near_radius", int(nearSlack),
 			"resume_radius", int(resumeRadius))
 		return
 	}
@@ -447,7 +465,6 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 	// hiệu lực ngay tại đây — không đợi tới lúc goTo chạy, vì chặng mới có thể
 	// bị hoãn vì lease hoặc trần packet.
 	f.clearLeaderNear("leader_far")
-	target := f.formationPoint(selfPoint, leaderPoint, leaderDelta, leaderMoving)
 	if goal, hasGoal := f.mover.Goal(); f.mover.Busy() && hasGoal {
 		// Ngưỡng tính lại đường nới rộng theo khoảng cách còn lại. Ở xa 4000 MPS
 		// thì đội trưởng nhích 300 MPS chẳng đổi được hướng đi, tính lại chỉ tốn
@@ -483,21 +500,57 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 // Cộng thêm độ lệch ngang riêng của từng bot: cả đội nhắm đúng một điểm thì
 // server phải xử lý một đống nhân vật chồng nhau, mà nhìn cũng lộ ngay.
 func (f *Follower) formationPoint(self, leader, delta mapdata.Point, moving bool) mapdata.Point {
-	dirX, dirY := float64(self.X-leader.X), float64(self.Y-leader.Y)
-	if moving && (delta.X != 0 || delta.Y != 0) {
-		dirX, dirY = -float64(delta.X), -float64(delta.Y)
-	}
-	length := math.Hypot(dirX, dirY)
-	if length < 1 {
-		dirX, dirY, length = 1, 0, 1
-	}
-	dirX, dirY = dirX/length, dirY/length
+	return f.formationPointAtDistance(self, leader, delta, mapdata.Point{}, moving,
+		f.config.FollowDistance, 0)
+}
 
-	target := mapdata.Point{
-		X: leader.X + int32(dirX*f.config.FollowDistance-dirY*f.lateral),
-		Y: leader.Y + int32(dirY*f.config.FollowDistance+dirX*f.lateral),
+// formationPointAtDistance is the Go equivalent of the useful Auto Tanker
+// primitive: retain a stable heading and project a deterministic member offset
+// from the captain. intent is an optional event objective vector (boss/gate),
+// used while the captain is standing still.
+func (f *Follower) formationPointAtDistance(self, leader, delta, intent mapdata.Point,
+	moving bool, distance float64, faction uint8) mapdata.Point {
+
+	leaderID := f.team.LeaderID()
+	if moving && (delta.X != 0 || delta.Y != 0) {
+		f.observeFormationHeading(leaderID, float64(delta.X), float64(delta.Y))
+	} else if intent.X != 0 || intent.Y != 0 {
+		f.observeFormationHeading(leaderID, float64(intent.X), float64(intent.Y))
 	}
-	return target
+	if !f.formationHeadingSet {
+		f.observeFormationHeading(leaderID,
+			float64(leader.X-self.X), float64(leader.Y-self.Y))
+	}
+	if faction == 0 {
+		faction = f.config.OnboardFaction
+		if current, known := f.world.Self(); known && current.HasFactionID && current.FactionID != 0 {
+			faction = current.FactionID
+		}
+	}
+	return partyFormationPointWithLateral(leader, f.formationHeadingX, f.formationHeadingY,
+		distance, f.lateral, faction == formationTankerFaction)
+}
+
+func (f *Follower) observeFormationHeading(leaderID uint32, x, y float64) {
+	if f == nil || leaderID == 0 || (x == 0 && y == 0) {
+		return
+	}
+	if leaderID != f.formationLeaderID {
+		f.resetFormationHeading()
+		f.formationLeaderID = leaderID
+	}
+	f.formationHeadingX, f.formationHeadingY = normalizedFormationHeading(x, y)
+	f.formationHeadingSet = true
+}
+
+func (f *Follower) resetFormationHeading() {
+	if f == nil {
+		return
+	}
+	f.formationLeaderID = 0
+	f.formationHeadingX = 0
+	f.formationHeadingY = 0
+	f.formationHeadingSet = false
 }
 
 // advanceTeleport chạy phần giữa chừng của một cú dịch chuyển đang dở.
@@ -761,6 +814,7 @@ func (f *Follower) OnMapChanged(now time.Time) {
 	}
 	f.setPhase(now, phaseIdle, "map_changed")
 	f.hasLeaderPos = false
+	f.resetFormationHeading()
 	f.clearLeaderNear("map_changed")
 	f.blindSince = time.Time{}
 	f.lastCheck = time.Time{}
@@ -911,6 +965,9 @@ func (f *Follower) cancelTeleport(now time.Time, reason string) bool {
 		f.clearTeleportDialogSelect()
 	}
 	f.dialogLeader = ""
+	// A one-way grant may still arrive later, but it is no longer an in-flight
+	// QianKun operation and must not keep the scheduler waiting during PK.
+	f.grantRequestID = ""
 	return pending
 }
 

@@ -182,6 +182,12 @@ type Bot struct {
 	rallyRecoverySpot mapdata.Point
 	rallyRecoverySet  bool
 
+	// pkRegroupPending is latched when a role dies/revives during a PK
+	// occurrence. It is cleared only after the authoritative leader/team anchor
+	// is reached; a transient map or NPC snapshot gap must not drop the request.
+	pkRegroupPending bool
+	phase6Survival   phase6SurvivalRuntime
+
 	// loginStateAudited/loginStateAuditDueAt bao bước soát trạng thái một lần mỗi
 	// lần đăng nhập. Xem login_state_audit.go.
 	loginStateAudited    bool
@@ -323,6 +329,10 @@ func NewWithOperations(config Config, log *botlog.Logger, send Sender, router Ro
 func newBot(config Config, log *botlog.Logger, send Sender, router Router, granter ItemGranter,
 	operations AdminOperations, limiter *OperationLimiter, craftCatalog *CraftCatalog,
 	role string, seed int64, roleCreated bool, organization OrganizationHooks) *Bot {
+	// Aura is a mandatory post-allocation invariant, not a rollout capability.
+	// Keep the legacy config field enabled for diagnostics and old profiles, but
+	// never let a stale/partial profile unregister permanent aura maintenance.
+	config.ProgressionAuraEnabled = true
 
 	if limiter == nil {
 		// A missing shared limiter is a wiring error, not permission to bypass the
@@ -447,6 +457,7 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	bot.addScriptCallbackSubscriber(bot.youlong)
 	bot.addScriptCallbackSubscriber(bot.tongKim)
 	bot.addScriptCallbackSubscriber(bot.baiHuTang)
+	bot.addScriptCallbackSubscriber(bot.worldBoss)
 	bot.registerTaskAdapters()
 	// SkillPlanner dựng sau cùng: nó cần Bot làm nguồn "đã yên cast chưa"
 	// (SkillCombatQuiesce) và arbiter để giữ khoá túi đồ khi chạy mật tịch /
@@ -498,10 +509,15 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 // behind the authoritative minimum equipment profile. The repair phase may run
 // only the bounded tasks that can fill, equip, and enhance that profile.
 func (b *Bot) profileTaskAdmission(id TaskID, group TaskGroup) (string, bool) {
+	// Aura is a permanent post-allocation state. Once the skill exists, profile
+	// repair and onboarding status must not stop it from being restored.
+	if id == TaskIDFutureAuraSelect {
+		return "", false
+	}
 	// Admin world-boss smoke test is a movement-only diagnostic. It must be able
 	// to move even a role whose combat profile is still incomplete.
 	if group == TaskGroupFutureBoss {
-		if _, active := worldBossTestSpawn(); active {
+		if _, _, active := worldBossTestSpawn(time.Now()); active {
 			return "", false
 		}
 	}
@@ -663,6 +679,9 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 
 	worldHandled := b.world.ApplyAt(packet, now)
 	b.observePhase6Packet(packet, now)
+	if b.handlePhase6SurvivalPacket(packet, now) {
+		return
+	}
 	b.observePhase6Lifecycle(now)
 	if worldHandled {
 		if self, known := b.world.Self(); known && self.PlayerID != 0 {
@@ -1002,6 +1021,7 @@ func (b *Bot) nextNPCSnapshotRequest(now time.Time) (uint32, time.Time, bool, bo
 		return 0, time.Time{}, false, false
 	}
 	var candidate uint32
+	bestRank, bestDistance := int(^uint(0)>>1), uint64(^uint64(0))
 	var next time.Time
 	inFlight := 0
 	active := false
@@ -1015,8 +1035,11 @@ func (b *Bot) nextNPCSnapshotRequest(now time.Time) (uint32, time.Time, bool, bo
 		}
 		active = true
 		if request.requestedAt.IsZero() || !now.Before(request.requestedAt.Add(npcRequestRetry)) {
-			if candidate == 0 || id < candidate {
-				candidate = id
+			rank, distance := b.npcSnapshotRequestRank(id, request, now)
+			if candidate == 0 || rank < bestRank ||
+				rank == bestRank && (distance < bestDistance ||
+					distance == bestDistance && id < candidate) {
+				candidate, bestRank, bestDistance = id, rank, distance
 			}
 			continue
 		}
@@ -1027,13 +1050,57 @@ func (b *Bot) nextNPCSnapshotRequest(now time.Time) (uint32, time.Time, bool, bo
 		}
 	}
 	pending := active
-	if candidate != 0 && inFlight < maxNpcRequestsInFlight {
+	urgentSlot := bestRank <= 1 && inFlight < maxNpcRequestsInFlight+1
+	if candidate != 0 && (inFlight < maxNpcRequestsInFlight || urgentSlot) {
 		return candidate, now, true, pending
 	}
 	if pending && next.IsZero() {
 		next = now.Add(taskPollInterval)
 	}
 	return 0, next, false, pending
+}
+
+func (b *Bot) npcSnapshotRequestRank(id uint32, request npcSnapshotRequest, now time.Time) (int, uint64) {
+	if b == nil || id == 0 {
+		return 99, ^uint64(0)
+	}
+	if id == b.phase6LeaderHitNpcID || id == b.phase6RotationHoldNpcID {
+		return 0, 0
+	}
+	if b.selfDefense != nil {
+		if attacker, ok := b.selfDefense.AttackerNPCID(now); ok && attacker == id {
+			return 0, 0
+		}
+	}
+	entity, known := b.world.Entity(id)
+	if known {
+		if b.worldBoss != nil && b.worldBoss.spawn.TemplateID != 0 &&
+			entity.TemplateID == b.worldBoss.spawn.TemplateID {
+			return 1, 0
+		}
+		self, selfKnown := b.world.Self()
+		if selfKnown {
+			distance := phase6DistanceSquared(self.Position, entity.Position)
+			if self.HasCurrentCamp && entity.HasCurrentCamp {
+				if hostile, hostilityKnown := phase6CurrentCampHostility(self.CurrentCamp, entity.CurrentCamp); hostilityKnown && hostile {
+					return 1, distance
+				}
+			}
+			if distance <= uint64(phase6SafeCastMax*phase6SafeCastMax) {
+				return 2, distance
+			}
+			if distance <= uint64(phase6HardLeashRadius*phase6HardLeashRadius) {
+				return 3, distance
+			}
+			return 4, distance
+		}
+	}
+	// An old request must eventually win over newly discovered IDs, but a
+	// fresh combat-near request gets the lower rank while it is actionable.
+	if !request.requestedAt.IsZero() && now.Sub(request.requestedAt) > 15*time.Second {
+		return 3, uint64(id)
+	}
+	return 5, uint64(id)
 }
 
 func (b *Bot) sendNPCSnapshotRequest(id uint32, now time.Time) error {
@@ -1137,6 +1204,17 @@ func (b *Bot) onDialog(payload []byte, now time.Time) {
 		"param", script.Param,
 		"text", dialogText(script))
 	b.log.Debug("DIALOG_RAW", "hex", hexPreview(script.Raw, 96))
+	if b.pkTransportRestricted(now) {
+		// Càn Khôn Phù opens a team-selection dialog. During every PK event the
+		// only permitted cross-map transport is the unlimited truyền tống phù;
+		// never let a delayed dialog continue an old recall.
+		if b.follower != nil {
+			b.follower.cancelTeleport(now, "pk_event_transport_restricted")
+		}
+		b.log.Event("PK_QIANKUN_DIALOG_IGNORED", "reason", "pk_event_transport_restricted",
+			"outbound", false)
+		return
+	}
 	owner := TaskID("")
 	if b.scheduler != nil {
 		owner = b.scheduler.Leases().DialogLease.Owner
@@ -1410,12 +1488,20 @@ func (b *Bot) phase7ActivityOwnsRole() bool {
 // immutable ReserveAt decision is READY but before GameServer returns the exact
 // native run binding. This is a local no-new-profile-work gate only; it never
 // fabricates role ownership or an activity binding.
-func (b *Bot) phase7ActivityReservedLocally() bool {
+func (b *Bot) phase7ActivityReservedLocally(now time.Time) bool {
 	if b == nil || b.activityDirector == nil {
 		return false
 	}
 	state := b.activityDirector.Snapshot()
-	if state.HasBinding || !state.HasCandidate {
+	if state.HasBinding {
+		return false
+	}
+	if b.worldBoss != nil {
+		if _, retained := b.worldBoss.retainedActivityWindowAt(now); retained {
+			return true
+		}
+	}
+	if !state.HasCandidate {
 		return false
 	}
 	return b.activityOccurrenceAccepted(state.Candidate)
@@ -1429,6 +1515,9 @@ func (b *Bot) Tick(now time.Time) {
 	}
 	b.observePhase6Lifecycle(now)
 	b.refreshPhase7Activity(now)
+	if b.pkTransportRestricted(now) && b.follower != nil {
+		b.follower.cancelTeleport(now, "pk_event_transport_restricted")
+	}
 	if b.sessionRecoveryReason != "" {
 		return
 	}
@@ -1506,7 +1595,10 @@ func (b *Bot) Tick(now time.Time) {
 		return
 	}
 	b.settlePhase6CombatAttempts(snapshot, now)
+	b.observePhase6SurvivalEmergency(snapshot, now)
 	if b.follower != nil {
+		b.follower.SetMountedCombatAllowed(b.pkTransportRestricted(now) &&
+			phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route))
 		b.follower.Observe(now, b.phase6FollowerCombatActive(now), phase6SafeCastMax)
 	}
 	// Reconcile once before the standalone planner so a newly eligible item
@@ -1531,7 +1623,7 @@ func (b *Bot) Tick(now time.Time) {
 	castSettled := b.SkillPlannerCastSettled()
 	onboardingBlocked := b.onboarder != nil && b.onboarder.BlocksProgression()
 	activityOwnsRole := b.phase7ActivityOwnsRole()
-	activityReserved := b.phase7ActivityReservedLocally()
+	activityReserved := b.phase7ActivityReservedLocally(now)
 	schedulerTransactionBusy, schedulerTransactionOwner := b.schedulerTransactionInFlight()
 	plannerTicked := false
 	if b.planner != nil && (b.planner.Blocking() ||

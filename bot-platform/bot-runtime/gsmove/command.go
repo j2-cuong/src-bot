@@ -49,6 +49,17 @@ func BuildRun(originX, originY, targetX, targetY int32) []byte {
 	return buildMove(ProtocolRun, originX, originY, targetX, targetY)
 }
 
+// BuildJump builds the native 13-byte c2s_npcjump command. The reserved DWORD
+// is kept zero, matching KNpc::SendCommand(do_jump, X, Y) in the GS source.
+func BuildJump(targetX, targetY int32) []byte {
+	packet := make([]byte, 13)
+	packet[0] = ProtocolJump
+	gsprotocol.PutI32(packet, 1, targetX)
+	gsprotocol.PutI32(packet, 5, targetY)
+	// bytes 9..12 are the native reserved field and remain zero.
+	return packet
+}
+
 // buildMove dựng phần thân chung của gói đi bộ và chạy.
 func buildMove(protocol uint8, originX, originY, targetX, targetY int32) []byte {
 	packet := make([]byte, 17)

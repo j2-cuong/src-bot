@@ -193,6 +193,9 @@ func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation 
 	if !ok {
 		return taskWaitingData("server_snapshot_unavailable")
 	}
+	if b.phase6SurvivalBlocksCombat(snapshot, context.Now) {
+		return taskParked("combat_survival_active")
+	}
 	if context.State.PendingOperation == "" {
 		if reason := b.phase6ContextBlockReason(snapshot, context.Now); reason != "" {
 			return taskParked(reason)
@@ -258,6 +261,10 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 	if !ok {
 		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "snapshot_pending",
 			BlockReason: "server_snapshot_unavailable"}
+	}
+	if b.phase6SurvivalBlocksCombat(snapshot, context.Now) {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "combat_survival_active",
+			BlockReason: "combat_survival_active"}
 	}
 	now := context.Now
 	if context.State.PendingOperation == "" {

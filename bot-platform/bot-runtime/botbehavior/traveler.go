@@ -128,6 +128,12 @@ func (t *Traveler) Tick(now time.Time) bool {
 // TickTo travels to organization maps through the unlimited teleport talisman.
 // A timeout retries the talisman; it never sends these bots back to Xa Phu.
 func (t *Traveler) TickTo(now time.Time, targetMapID int32) bool {
+	if t.world != nil && baiHuTangMap(t.world.MapTemplateID()) {
+		if t.phase != travelIdle || t.targetMapID != 0 || len(t.pendingSelectPacket) != 0 {
+			t.Reset(now, "bhd_transport_restricted")
+		}
+		return true
+	}
 	if targetMapID <= 0 {
 		t.lastSendError = fmt.Errorf("organization travel target map id must be positive")
 		return true
@@ -148,6 +154,10 @@ func (t *Traveler) TickTo(now time.Time, targetMapID int32) bool {
 	// Đã ở map đích rồi thì mọi bước liên quan tới Xa Phu đều thừa. Kiểm điều này
 	// TRƯỚC mọi bước khác để một cú dịch chuyển bằng Càn Khôn Phù cũng được nhận ra.
 	if t.world.MapTemplateID() == t.targetMapID {
+		// The rally gate is about reaching the destination map, not the later
+		// staging coordinate. Release the per-role transport claim immediately so
+		// the next controller pass cannot remain queued behind a stale request.
+		ProcessRally().ClearRequest(t.role)
 		if t.targetMapID == t.config.OrganizationMapID {
 			return t.tickAtDestination(now, selfPoint)
 		}
@@ -513,6 +523,12 @@ func (t *Traveler) envoySlot() mapdata.Point {
 // Trả về true khi đã xử lý hộp thoại này. Chỉ nhận khi ĐANG chờ đúng nó: một
 // hộp thoại khác bị bấm nhầm còn tệ hơn là không bấm.
 func (t *Traveler) HandleDialog(script gsitem.UIScript, now time.Time) bool {
+	if t.world != nil && baiHuTangMap(t.world.MapTemplateID()) {
+		if t.phase != travelIdle || t.targetMapID != 0 || len(t.pendingSelectPacket) != 0 {
+			t.Reset(now, "bhd_dialog_rejected")
+		}
+		return true
+	}
 	if t.phase != travelOpenDriver || t.targetMapID != t.config.OrganizationMapID {
 		return false
 	}

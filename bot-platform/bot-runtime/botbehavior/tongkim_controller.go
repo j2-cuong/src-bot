@@ -208,6 +208,13 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 		if readiness.Decision != activityReadinessReady {
 			return taskNotApplicable("tong_kim_occurrence_skipped:" + readiness.Reason)
 		}
+		if controller.worldBossHandoffBlocked(serverNow) {
+			return TaskEvaluation{Status: TaskStatusWaitingExternal,
+				TriggerReason:  "tong_kim_wait_world_boss_end",
+				BlockReason:    "accepted_world_boss_occurrence_active",
+				NextEligibleAt: context.Now.Add(tongKimPollInterval),
+				PeriodKey:      window.OccurrenceID}
+		}
 	}
 	if controller.hasReply && (controller.callback.Occurrence != window.OccurrenceID ||
 		controller.callback.ScheduleRevision != window.ScheduleRevision) {
@@ -331,35 +338,42 @@ func (controller *TongKimController) step(id TaskID, context TaskStepContext) Ta
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "tong_kim_occurrence_inactive"}
 	}
+	if !controller.bindingOwned() && controller.worldBossHandoffBlocked(serverNow) {
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "tong_kim_wait_world_boss_end",
+			BlockReason:    "accepted_world_boss_occurrence_active",
+			NextEligibleAt: context.Now.Add(tongKimPollInterval)}
+	}
 	action := context.State.Result
 	forcedAction := action == "INSPECT" || action == "REWARD" || action == "LEAVE"
+	camp := controller.authoritativeCamp()
 	var packet []byte
 	var err error
 	if forcedAction {
 		if action == "REWARD" {
 			packet, err = gsscript.BuildTongKimReward(window.OccurrenceID,
-				window.ScheduleRevision, controller.bot.config.TongKimCamp)
+				window.ScheduleRevision, camp)
 		} else if action == "LEAVE" {
 			packet, err = gsscript.BuildTongKimLeave(window.OccurrenceID,
-				window.ScheduleRevision, controller.bot.config.TongKimCamp)
+				window.ScheduleRevision, camp)
 		} else {
 			packet, err = gsscript.BuildTongKimInspect(window.OccurrenceID,
-				window.ScheduleRevision, controller.bot.config.TongKimCamp)
+				window.ScheduleRevision, camp)
 		}
 	} else {
 		switch id {
 		case TaskIDFutureTKCreateTeam:
 			action = "QUERY"
 			packet, err = gsscript.BuildTongKimQuery(window.OccurrenceID,
-				window.ScheduleRevision, controller.bot.config.TongKimCamp)
+				window.ScheduleRevision, camp)
 		case TaskIDFutureTKRegister:
 			action = "REGISTER"
 			packet, err = gsscript.BuildTongKimRegister(window.OccurrenceID,
-				window.ScheduleRevision, controller.bot.config.TongKimCamp)
+				window.ScheduleRevision, camp)
 		default:
 			action = "INSPECT"
 			packet, err = gsscript.BuildTongKimInspect(window.OccurrenceID,
-				window.ScheduleRevision, controller.bot.config.TongKimCamp)
+				window.ScheduleRevision, camp)
 		}
 	}
 	if err != nil {
@@ -382,11 +396,23 @@ func (controller *TongKimController) step(id TaskID, context TaskStepContext) Ta
 	controller.deadline = context.Now.Add(tongKimSendTimeout)
 	controller.event("TONG_KIM_REQUEST_SENT", "action", action,
 		"occurrence_id", window.OccurrenceID, "schedule_revision", window.ScheduleRevision,
-		"camp", controller.bot.config.TongKimCamp, "outbound", true)
+		"camp", camp, "outbound", true)
 	return TaskStepResult{Status: TaskStatusWaitingReceipt,
 		TriggerReason: "tong_kim_request_sent", NextEligibleAt: context.Now.Add(tongKimPollInterval),
 		PeriodKey: window.OccurrenceID, PendingOperation: "tong_kim:" + action,
 		Receipt: action}
+}
+
+func (controller *TongKimController) authoritativeCamp() uint8 {
+	if controller != nil && controller.hasReply &&
+		(controller.callback.Camp == uint8(gsscript.TongKimCampSong) ||
+			controller.callback.Camp == uint8(gsscript.TongKimCampJin)) {
+		return controller.callback.Camp
+	}
+	if controller == nil || controller.bot == nil {
+		return 0
+	}
+	return controller.bot.config.TongKimCamp
 }
 
 func (controller *TongKimController) recover(TaskRecoveryContext) TaskRecoveryResult {
@@ -415,10 +441,10 @@ func (controller *TongKimController) occurrenceWindow() (gsactivity.Window, bool
 	if window, selected := controller.bot.selectedActivityWindow(gsactivity.ActivityTongKim); selected {
 		return window, true
 	}
-	// ROLE_RELEASED deliberately returns the Director to IDLE. Retain the exact
-	// controller window long enough for the reward task to close this occurrence
-	// as DONE_FOR_PERIOD instead of losing it as occurrence_inactive.
-	if controller.hasReply && controller.callback.Phase == "RELEASED" &&
+	// Keep an exact native run even after the configured schedule ends or the
+	// Director changes state. Reward/exit ownership is released only by the
+	// server callback for this same occurrence and schedule revision.
+	if controller.hasReply && controller.roleBound() &&
 		controller.window.Activity == gsactivity.ActivityTongKim &&
 		controller.window.OccurrenceID == controller.callback.Occurrence &&
 		controller.window.ScheduleRevision == controller.callback.ScheduleRevision {
@@ -444,6 +470,14 @@ func (controller *TongKimController) authoritativeServerNow(localNow time.Time) 
 		return time.Time{}, "tong_kim_" + reason
 	}
 	return serverNow, ""
+}
+
+func (controller *TongKimController) worldBossHandoffBlocked(serverNow time.Time) bool {
+	if controller == nil || controller.bot == nil || controller.bot.worldBoss == nil {
+		return false
+	}
+	_, retained := controller.bot.worldBoss.retainedActivityWindow(serverNow)
+	return retained
 }
 
 func (controller *TongKimController) hasEquivalentEvidence(callback gsscript.TongKimCallback) bool {
@@ -528,10 +562,50 @@ func (controller *TongKimController) Active() bool {
 	return controller != nil && (controller.waiting != "" || controller.bindingOwned())
 }
 
+func (controller *TongKimController) BaiHuTangBlockReason() string {
+	if controller == nil {
+		return ""
+	}
+	if controller.waiting != "" {
+		return "tong_kim_request_pending:" + controller.waiting
+	}
+	if !controller.hasReply {
+		return ""
+	}
+	switch controller.callback.Phase {
+	case "ADMISSION", "ACTIVE", "CLOSING":
+		return "tong_kim_phase:" + controller.callback.Phase
+	default:
+		return ""
+	}
+}
+
+// CombatMapID is authoritative only after the native bridge has returned a
+// mission snapshot. It is deliberately not inferred from TeamState.MapID,
+// whose value is a SubWorld instance identifier.
+func (controller *TongKimController) CombatMapID() (int32, bool) {
+	if controller == nil || !controller.hasReply || controller.callback.MapID <= 0 {
+		return 0, false
+	}
+	switch controller.callback.Phase {
+	case "ADMISSION", "ACTIVE", "CLOSING":
+		return controller.callback.MapID, true
+	default:
+		return 0, false
+	}
+}
+
 func (controller *TongKimController) roleBound() bool {
-	return controller != nil && controller.hasReply && controller.callback.RunID != "" &&
-		controller.callback.Epoch != 0 && controller.callback.Phase != "SELECTED" &&
-		controller.callback.Phase != "IDLE"
+	if controller == nil || !controller.hasReply || controller.callback.RunID == "" ||
+		controller.callback.Epoch == 0 {
+		return false
+	}
+	switch controller.callback.Phase {
+	case "ADMISSION", "ACTIVE", "CLOSING", "RELEASED":
+		return true
+	default:
+		return false
+	}
 }
 
 func (controller *TongKimController) bindingOwned() bool {

@@ -16,12 +16,21 @@ func (b *Bot) phase6ContextBlockReason(snapshot ServerSnapshot, now time.Time) s
 	if !b.config.CombatShadow {
 		return "combat_shadow_disabled"
 	}
+	if b.phase6SurvivalBlocksCombat(snapshot, now) {
+		return "combat_survival_active"
+	}
+	// Formation recovery is stronger than the activity-owner/visible-target
+	// fast path: regroup movement must finish before normal PK casting resumes.
+	if reason := b.phase6RegroupCombatBlockReason(snapshot, now); reason != "" {
+		return reason
+	}
 	combatOwner := b.phase6PriorityCombatOwner(now)
 	// A visible target may preempt progression only for solo combat, or after
 	// the team's gather/rally gate has opened. Team PK must never pull members
 	// out of formation merely because an enemy entered view.
-	combatOwner = combatOwner || b.phase6ImmediateCombatTarget(snapshot, now)
-	if reason := b.phase6CombatGatherBlockReason(snapshot, now); reason != "" {
+	immediateTarget := b.phase6ImmediateCombatTarget(snapshot, now)
+	combatOwner = combatOwner || immediateTarget
+	if reason := b.phase6CombatGatherBlockReason(snapshot, now); reason != "" && !immediateTarget {
 		return reason
 	}
 	if !combatOwner {
@@ -53,6 +62,11 @@ func (b *Bot) phase6ContextBlockReason(snapshot ServerSnapshot, now time.Time) s
 func (b *Bot) phase6ImmediateCombatTarget(snapshot ServerSnapshot, now time.Time) bool {
 	if b == nil {
 		return false
+	}
+	if b.phase6PriorityCombatOwner(now) {
+		if _, found := b.phase6RotationTarget(snapshot, now); found {
+			return true
+		}
 	}
 	if snapshot.Organization.Team.InTeam && !b.phase6TeamGathered(snapshot) {
 		return false
@@ -243,11 +257,9 @@ func (b *Bot) progressionAuraBlockReason(_ time.Time) string {
 	if b == nil {
 		return "bot_unavailable"
 	}
-	if !b.config.ProgressionAuraEnabled {
-		return "progression_aura_disabled"
-	}
-	// Aura đã chọn là trạng thái nền xuyên suốt phiên online; đổi map, chết/hồi
-	// sinh hay vào phụ bản không làm phát sinh một lần chọn mới.
+	// Aura đã chọn là trạng thái nền xuyên suốt phiên online. Đổi map, chết/hồi
+	// sinh hay vào phụ bản không huỷ ý định; nếu server gỡ state thì task aura
+	// sẽ tự gửi lại sau khi snapshot xác nhận state đã mất.
 	//
 	// Chỉ thao tác CHỌN/ĐỔI aura mới cần gửi packet. Nó không phụ thuộc activity,
 	// onboarding, training hay vị trí, nhưng phải nhường chuỗi hộp thoại vật phẩm:

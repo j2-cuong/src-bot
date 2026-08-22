@@ -1870,7 +1870,8 @@ func (p *SkillPlanner) finishBookDeferred(now time.Time, reason string, delay ti
 // Trận pháp — FORMATION_ENSURE (spec 03 §8)
 // ---------------------------------------------------------------------------
 
-// enterFormationEnsure vào trạng thái đảm bảo trận pháp cấp 70:
+// enterFormationEnsure vào trạng thái đảm bảo trận pháp từ cấp 50, vì đây là
+// mức thấp nhất của các hoạt động PK đang được mở (World Boss 55).
 // 1/15/7/1 (Bát Quái Trận-Càn) mặc ở ô trận pháp.
 //
 // Vật phẩm trận pháp cuối 1/15/7/1 được XIN thẳng qua kênh item grant như
@@ -1892,7 +1893,7 @@ func (p *SkillPlanner) enterFormationEnsure(now time.Time) {
 
 func (p *SkillPlanner) tickFormationEnsure(now time.Time) {
 	state := p.character.State()
-	if state.Level < 70 {
+	if state.Level < 50 {
 		p.finishFormation(now, true, "below_level")
 		return
 	}

@@ -77,6 +77,9 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 	if !ok || b.phase6CastFSM == nil {
 		return taskWaitingData("cast_state_unavailable")
 	}
+	if b.phase6SurvivalBlocksCombat(snapshot, context.Now) {
+		return taskParked("combat_survival_active")
+	}
 	if b.phase6CastFSM.TerminalPending() {
 		return taskReady("cast_terminal_pending")
 	}
@@ -121,6 +124,10 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	snapshot, ok := taskServerSnapshot(context.Snapshot)
 	if !ok || b.phase6CastFSM == nil {
 		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "cast_state_unavailable"}
+	}
+	if b.phase6SurvivalBlocksCombat(snapshot, context.Now) {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "combat_survival_active",
+			BlockReason: "combat_survival_active"}
 	}
 	if attempt, pending := b.phase6CastFSM.Pending(); pending {
 		alive := snapshot.Character.LifeStateKnown && snapshot.Character.LifeState == CharacterLifeAlive &&

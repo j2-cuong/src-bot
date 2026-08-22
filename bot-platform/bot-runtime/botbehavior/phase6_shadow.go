@@ -102,6 +102,12 @@ func (b *Bot) registerPhase6ShadowTasks() error {
 	if err := b.registerPhase6CombatApproachTask(); err != nil {
 		return err
 	}
+	if err := b.registerPhase6RegroupTask(); err != nil {
+		return err
+	}
+	if err := b.registerPhase6SurvivalTask(); err != nil {
+		return err
+	}
 	return b.registerPhase6BuffTasks()
 }
 
@@ -252,14 +258,18 @@ func (b *Bot) observePhase6Lifecycle(now time.Time) {
 	b.lastShadowLifeState = state
 	switch state {
 	case CharacterLifeDead:
-		b.releasePhase6AuraDamage()
+		if b.phase6RegroupSupported(now) {
+			b.pkRegroupPending = true
+		}
 		b.abortPhase6Cast(now, "self_dead")
 		b.abortPhase6Buff(now, "self_dead")
 		b.postRevivePending = false
 		b.resetPostReviveStability()
 		b.closePhase6ActionGate(now, "dead")
 	case CharacterLifeReviving:
-		b.releasePhase6AuraDamage()
+		if b.phase6RegroupSupported(now) {
+			b.pkRegroupPending = true
+		}
 		b.abortPhase6Cast(now, "self_reviving")
 		b.abortPhase6Buff(now, "self_reviving")
 		b.postRevivePending = true
@@ -267,6 +277,9 @@ func (b *Bot) observePhase6Lifecycle(now time.Time) {
 		b.closePhase6ActionGate(now, "reviving")
 	case CharacterLifeAlive:
 		if previous == CharacterLifeDead || previous == CharacterLifeReviving || b.lifecycleBlocked {
+			if b.phase6RegroupSupported(now) {
+				b.pkRegroupPending = true
+			}
 			b.postRevivePending = true
 			b.resetPostReviveStability()
 			b.closePhase6ActionGate(now, "post_revive_pending")
@@ -382,6 +395,9 @@ func (b *Bot) recoverPhase6Revive(context TaskRecoveryContext) TaskRecoveryResul
 }
 
 func (b *Bot) reconcilePhase6TargetShadow(context TaskContext, snapshot ServerSnapshot) TaskEvaluation {
+	if b.phase6SurvivalBlocksCombat(snapshot, context.Now) {
+		return taskWaitingExternal("combat_survival_active")
+	}
 	registrySnapshot, member, ok := b.observePhase6Party(snapshot, context.Now)
 	if !ok {
 		if b.config.TeamNumber == 0 {
@@ -464,15 +480,20 @@ func (b *Bot) stepPhase6TargetShadow(context TaskStepContext, snapshot ServerSna
 	}
 	next := context.Now.Add(ttl)
 	if !ok {
-		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "target_snapshot_incomplete",
-			BlockReason: "leader_or_world_state_unknown", NextEligibleAt: next}
+		return TaskStepResult{Status: TaskStatusWaitingSnapshot, TriggerReason: "target_snapshot_incomplete",
+			BlockReason: "leader_or_world_state_unknown", NextEligibleAt: next,
+			PeriodKey: fmt.Sprintf("world:%d", b.world.Revision())}
 	}
 	selection, selected := gscombat.SelectTarget(input)
 	if !selected {
 		b.phase6RotationHoldNpcID = 0
 		b.phase6RotationHoldSince = time.Time{}
-		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "no_eligible_shadow_target",
-			NextEligibleAt: next, Result: "shadow_only"}
+		// A target can appear without any scheduler-owned receipt. Waiting on the
+		// world snapshot revision wakes this task on the very next NPC/player
+		// update instead of sleeping through a combat window.
+		return TaskStepResult{Status: TaskStatusWaitingSnapshot, TriggerReason: "no_eligible_shadow_target",
+			NextEligibleAt: next, PeriodKey: fmt.Sprintf("world:%d", b.world.Revision()),
+			Result: "shadow_only"}
 	}
 	b.phase6RotationHoldTarget(selection.Candidate.NpcID, selection.BuiltAt)
 	proposal := gscombat.TargetProposal{

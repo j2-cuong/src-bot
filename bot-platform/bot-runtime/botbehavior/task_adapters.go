@@ -775,6 +775,12 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		return taskReady("formation_step_due")
 	case TaskIDFollowLeader:
+		if b.pkTransportRestricted(context.Now) {
+			if b.follower != nil {
+				b.follower.cancelTeleport(context.Now, "pk_event_transport_restricted")
+			}
+			return taskNotApplicable("pk_event_transport_restricted")
+		}
 		// Trên chiến trường KHÔNG bám đội trưởng.
 		//
 		// Yêu cầu vận hành: "đội trưởng chết thì thành viên đứng im tại đó và pk
@@ -791,7 +797,7 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if !b.shouldFollowLeader() {
 			return taskNotApplicable("no_remote_team_leader")
 		}
-		if b.follower.phase != phaseIdle || b.shouldTeleportToLeader() {
+		if b.follower.phase != phaseIdle || b.shouldTeleportToLeader(context.Now) {
 			return taskNotApplicable("teleport_task_has_priority")
 		}
 		if b.shouldPrefetchTalisman(context.Now) {
@@ -804,6 +810,10 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 	case TaskIDUseQianKunTalisman:
 		if b.follower == nil {
 			return taskParked("follower_controller_unavailable")
+		}
+		if b.pkTransportRestricted(context.Now) {
+			b.follower.cancelTeleport(context.Now, "pk_event_transport_restricted")
+			return taskNotApplicable("pk_event_transport_restricted")
 		}
 		// Cổng hồ sơ phải nằm ở CẢ hai bên, không chỉ ở bước chạy.
 		//
@@ -828,7 +838,7 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 			if itemArrived || b.follower.grantWaitExpired(context.Now) {
 				return taskReady("teleport_grant_reconcile_due")
 			}
-			if !b.shouldTeleportToLeader() {
+			if !b.shouldTeleportToLeader(context.Now) {
 				return taskReadyWithLeases("teleport_grant_no_longer_needed", []LeaseKind{LeaseItem})
 			}
 			return taskWaitingReceiptWithLeases(context, "teleport_item_grant_pending",
@@ -838,7 +848,7 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 			return taskWaitingReceiptWithLeases(context, "teleport_confirmation_pending",
 				[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog})
 		}
-		if b.shouldTeleportToLeader() {
+		if b.shouldTeleportToLeader(context.Now) {
 			return taskReady("team_leader_on_different_map")
 		}
 		if b.follower.backgroundGrantPending(context.Now) {
@@ -1497,6 +1507,16 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		return b.movementStepResult("formation", context.Now)
 	case TaskIDFollowLeader:
+		if b.pkTransportRestricted(context.Now) {
+			if b.follower != nil {
+				b.follower.cancelTeleport(context.Now, "pk_event_transport_restricted")
+			}
+			if b.mover != nil && b.mover.Busy() {
+				b.mover.Stop(context.Now, "pk_event_transport_restricted")
+			}
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "pk_event_transport_restricted", Result: "movement_released"}
+		}
 		if b.training != nil && b.training.RouteOwnsMovement() {
 			return TaskStepResult{Status: TaskStatusNotApplicable,
 				TriggerReason: "training_route_owns_movement", Result: "movement_released"}
@@ -1508,6 +1528,10 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			return TaskStepResult{Status: TaskStatusNotApplicable,
 				TriggerReason: "profile_not_ready:" + reason, Result: "movement_released"}
 		}
+		if snapshot, ok := taskServerSnapshot(context.Snapshot); ok {
+			b.follower.SetMountedCombatAllowed(b.pkTransportRestricted(context.Now) &&
+				phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route))
+		}
 		b.follower.Observe(context.Now, b.phase6FollowerCombatActive(context.Now), phase6SafeCastMax)
 		if b.mover.Busy() && !b.follower.followDecisionDue(context.Now) {
 			b.mover.Tick(context.Now)
@@ -1516,6 +1540,13 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		return b.movementStepResult("follow", context.Now)
 	case TaskIDUseQianKunTalisman:
+		if b.pkTransportRestricted(context.Now) {
+			if b.follower != nil {
+				b.follower.cancelTeleport(context.Now, "pk_event_transport_restricted")
+			}
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "pk_event_transport_restricted", Result: "teleport_cancelled"}
+		}
 		if reason := requiredCombatProfileBlockReason(b, context.Now); reason != "" {
 			if b.follower != nil {
 				b.follower.cancelTeleport(context.Now, "profile_not_ready:"+reason)
@@ -1530,12 +1561,12 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			return TaskStepResult{Status: TaskStatusNotApplicable,
 				TriggerReason: "training_route_blocks_leader_teleport", Result: "teleport_cancelled"}
 		}
-		if b.follower.phase == phaseWaitItem && !b.shouldTeleportToLeader() {
+		if b.follower.phase == phaseWaitItem && !b.shouldTeleportToLeader(context.Now) {
 			b.follower.setPhase(context.Now, phaseIdle, "teleport_no_longer_required")
 			return TaskStepResult{Status: TaskStatusNotApplicable,
 				TriggerReason: "teleport_no_longer_required", Result: "grant_wait_cancelled"}
 		}
-		if b.follower.phase == phaseIdle && !b.shouldTeleportToLeader() {
+		if b.follower.phase == phaseIdle && !b.shouldTeleportToLeader(context.Now) {
 			if !b.shouldPrefetchTalisman(context.Now) {
 				return TaskStepResult{Status: TaskStatusNotApplicable,
 					TriggerReason: "teleport_not_required", Result: "no_action"}
@@ -2565,8 +2596,11 @@ func (b *Bot) shouldFollowLeader() bool {
 	return !known || self.PlayerID == 0 || b.team.LeaderID() != self.PlayerID
 }
 
-func (b *Bot) shouldTeleportToLeader() bool {
-	if !b.shouldFollowLeader() {
+func (b *Bot) shouldTeleportToLeader(now time.Time) bool {
+	if b == nil || b.pkTransportRestricted(now) || !b.shouldFollowLeader() {
+		return false
+	}
+	if b.baiHuTang != nil && b.baiHuTang.TransportRestricted() {
 		return false
 	}
 	leaderMapID, leaderName, known := b.team.LeaderMapID()
@@ -2578,8 +2612,11 @@ func (b *Bot) shouldTeleportToLeader() bool {
 }
 
 func (b *Bot) shouldPrefetchTalisman(now time.Time) bool {
-	if b == nil || b.follower == nil || !b.shouldFollowLeader() ||
+	if b == nil || b.pkTransportRestricted(now) || b.follower == nil || !b.shouldFollowLeader() ||
 		!b.follower.canPrefetchTeleportItem(now) {
+		return false
+	}
+	if b.baiHuTang != nil && b.baiHuTang.TransportRestricted() {
 		return false
 	}
 	if _, visible := b.world.EntityByPlayerID(b.team.LeaderID()); visible {

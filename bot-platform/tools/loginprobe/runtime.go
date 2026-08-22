@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/adminqueue"
 	"kiemthe/bot-platform/bot-runtime/botbehavior"
 	"kiemthe/bot-platform/bot-runtime/grantqueue"
+	"kiemthe/bot-platform/bot-runtime/gsactivity"
 	"kiemthe/bot-platform/bot-runtime/gschat"
 	"kiemthe/bot-platform/bot-runtime/gsfightplan"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -129,17 +131,25 @@ func organizationConfigFromCode() organization.Config {
 // database packaged beside the executable.
 func initRuntime() error {
 	runtimeBehavior = behaviorConfigFromCode()
-	if !runtimeBehavior.IsYoulongRollout() {
+	if err := loadActivitySchedule(&runtimeBehavior); err != nil {
+		return err
+	}
+	if runtimeBehavior.Phase7WorldBossEnabled {
+		if err := botbehavior.ValidateWorldBossSchedule(runtimeBehavior.Phase7ScheduleTimezone); err != nil {
+			return err
+		}
+	}
+	if !runtimeBehavior.IsEventRollout() {
 		return fmt.Errorf("behavior profile %q violated its fail-closed feature set",
-			botbehavior.BehaviorProfileYoulongRollout)
+			botbehavior.BehaviorProfileEventRollout)
 	}
 	fmt.Printf("ROLE_NAME_POLICY_OK windows_code_page=65001 max_display_width=%d char_show_width=2 width_rule=codepoint_lte_255_one\n",
 		rolename.MaxServerDisplayWidth)
 	enforceReleaseBehaviorSafety(&runtimeBehavior)
 	applyShardFleetBehaviorBudget(&runtimeBehavior)
-	if !runtimeBehavior.IsYoulongRollout() {
+	if !runtimeBehavior.IsEventRollout() {
 		return fmt.Errorf("behavior profile %q was widened during runtime normalization",
-			botbehavior.BehaviorProfileYoulongRollout)
+			botbehavior.BehaviorProfileEventRollout)
 	}
 	if runtimeBehavior.CombatCast {
 		if err := verifyCombatCostSources(); err != nil {
@@ -551,7 +561,79 @@ func closeRuntime() {
 // (IsYoulongRollout). Trả về CharacterStateOnlyConfig ở đây là worker chết ngay
 // lúc khởi động với STARTUP_ERROR, không phiên bot nào được tạo.
 func behaviorConfigFromCode() botbehavior.Config {
-	return botbehavior.YoulongRolloutConfig()
+	return botbehavior.EventRolloutConfig()
+}
+
+// loadActivitySchedule loads the only mutable event calendar from beside the
+// executable. Missing, malformed, or widened schedules abort startup.
+func loadActivitySchedule(config *botbehavior.Config) error {
+	if config == nil {
+		return fmt.Errorf("activity schedule: behavior config is nil")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("activity schedule: resolve executable: %w", err)
+	}
+	fileName := strings.TrimSpace(config.Phase7ScheduleFile)
+	if fileName == "" || filepath.Base(fileName) != fileName {
+		return fmt.Errorf("activity schedule: invalid code-controlled file name %q", fileName)
+	}
+	path := filepath.Join(filepath.Dir(executable), fileName)
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("activity schedule %q: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("activity schedule %q is not a regular file", path)
+	}
+	if info.Size() <= 0 || info.Size() > 1<<20 {
+		return fmt.Errorf("activity schedule %q has invalid size %d", path, info.Size())
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read activity schedule %q: %w", path, err)
+	}
+	schedule, err := gsactivity.ParseScheduleJSON(data)
+	if err != nil {
+		return fmt.Errorf("parse activity schedule %q: %w", path, err)
+	}
+	if strings.TrimSpace(schedule.Timezone) == "" ||
+		schedule.Timezone != config.Phase7ScheduleTimezone {
+		return fmt.Errorf("activity schedule %q timezone %q does not match required %q",
+			path, schedule.Timezone, config.Phase7ScheduleTimezone)
+	}
+	required := map[gsactivity.ActivityID]bool{
+		gsactivity.ActivityWorldBoss:   false,
+		gsactivity.ActivityTongKim:     false,
+		gsactivity.ActivityBachHoDuong: false,
+	}
+	for _, activity := range schedule.Activities {
+		group := activity.Activity
+		switch group {
+		case gsactivity.ActivityWorldBoss55, gsactivity.ActivityWorldBoss75,
+			gsactivity.ActivityWorldBoss95:
+			group = gsactivity.ActivityWorldBoss
+		}
+		if !activity.Enabled {
+			continue
+		}
+		if _, allowed := required[group]; !allowed {
+			return fmt.Errorf("activity schedule %q enables unsupported activity %q", path, activity.Activity)
+		}
+		required[group] = true
+	}
+	for activity, enabled := range required {
+		if !enabled {
+			return fmt.Errorf("activity schedule %q does not enable required activity %q", path, activity)
+		}
+	}
+	config.Phase7ScheduleFile = path
+	config.Phase7ScheduleRevision = strconv.FormatUint(schedule.Revision, 10)
+	config.Phase7Schedule = schedule
+	digest := sha256.Sum256(data)
+	fmt.Printf("PHASE7_SCHEDULE_OK file=%q revision=%d timezone=%q sha256=%x\n",
+		path, schedule.Revision, schedule.Timezone, digest[:])
+	return nil
 }
 
 func logBehaviorProfile(config botbehavior.Config) error {
@@ -563,9 +645,10 @@ func logBehaviorProfile(config botbehavior.Config) error {
 	// Banner phải nói ĐÚNG cái đang bật. Bản cũ in cứng combat=false
 	// activities=false, nên sau khi mở Mật Thất Du Long thì dòng này thành sai
 	// sự thật — mà đây chính là dòng dùng để đối chiếu hồ sơ lúc soak.
-	fmt.Printf("BEHAVIOR_PROFILE_OK source=code profile=%s sha256=%x combat_cast=%t pk=false tong_kim=%t youlong=%t chat=%t progression_allocate=%t progression_book=%t progression_formation=%t progression_aura=%t progression_governor=%t\n",
-		botbehavior.BehaviorProfileYoulongRollout, digest,
-		config.CombatCast, config.Phase7TongKimEnabled,
+	fmt.Printf("BEHAVIOR_PROFILE_OK source=code profile=%s sha256=%x combat_cast=%t pk=true world_boss=%t tong_kim=%t bhd=%t youlong=%t chat=%t progression_allocate=%t progression_book=%t progression_formation=%t progression_aura=%t progression_governor=%t\n",
+		botbehavior.BehaviorProfileEventRollout, digest,
+		config.CombatCast, config.Phase7WorldBossEnabled, config.Phase7TongKimEnabled,
+		config.Phase7BHDEnabled,
 		config.Phase8YoulongDirectEnabled, config.ChatEnabled,
 		config.ProgressionAllocateEnabled, config.ProgressionBookEnabled,
 		config.ProgressionFormationEnabled, config.ProgressionAuraEnabled,

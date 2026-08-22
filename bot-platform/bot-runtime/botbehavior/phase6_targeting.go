@@ -465,10 +465,12 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 		}
 	}
 	allowActivityHostility := snapshot.Event.Active && snapshot.Event.ActivityKnown &&
-		snapshot.Event.ActivityType == ActivityTongKim &&
 		snapshot.Event.ActivityGate == ActivityGateEventActive &&
-		snapshot.Event.ActivityBinding.Type == ActivityTongKim &&
-		snapshot.Event.ActivityBinding.Complete()
+		snapshot.Event.ActivityBinding.Complete() &&
+		(snapshot.Event.ActivityType == ActivityTongKim &&
+			snapshot.Event.ActivityBinding.Type == ActivityTongKim ||
+			snapshot.Event.ActivityType == ActivityBHD &&
+				snapshot.Event.ActivityBinding.Type == ActivityBHD)
 	allowRelationHostility := allowActivityHostility || b.rallyCombatAdmissionOpen(now)
 	b.phase6ApplyHostilePlayerPolicy(input.Candidates, leaderHit, leaderHitValid,
 		defenseTarget, defenseTargetValid, allowRelationHostility, now)

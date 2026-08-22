@@ -1,79 +1,961 @@
 package botbehavior
 
 import (
+	"fmt"
+	"strings"
+	"time"
+
 	"kiemthe/bot-platform/bot-runtime/gsactivity"
 	"kiemthe/bot-platform/bot-runtime/gsscript"
-	"time"
+	"kiemthe/bot-platform/bot-runtime/gsworld"
+	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
 
+const (
+	bhdPollInterval    = 500 * time.Millisecond
+	bhdInspectInterval = 2 * time.Second
+	bhdSendTimeout     = 8 * time.Second
+	bhdRetryInterval   = 2 * time.Second
+	bhdWatchdog        = 2 * time.Minute
+	bhdArriveRadius    = 2 * mapdata.CellSize
+)
+
+// Bai Hu Tang has several native hall families.  The standard event admits
+// six guilds, so the route is frozen per guild and split across halls 225 and
+// 274; each hall then has an independent 50-player gate capacity.
+type baiHuTangRoute struct {
+	HallMap       int32
+	Gate          uint8
+	FirstFloorMap int32
+	CityMap       int32
+}
+
+var bhdRoutes = [...]baiHuTangRoute{
+	{HallMap: 225, Gate: 1, FirstFloorMap: 226, CityMap: 23},
+	{HallMap: 225, Gate: 2, FirstFloorMap: 227, CityMap: 24},
+	{HallMap: 225, Gate: 3, FirstFloorMap: 228, CityMap: 25},
+	{HallMap: 274, Gate: 4, FirstFloorMap: 278, CityMap: 26},
+	{HallMap: 274, Gate: 1, FirstFloorMap: 275, CityMap: 27},
+	{HallMap: 274, Gate: 2, FirstFloorMap: 276, CityMap: 28},
+}
+
+var bhdTongRouteIndex = map[string]int{
+	"ThiênMinh": 0,
+	"HắcMinh":   1,
+	"TrườngVân": 2,
+	"XíchDiễm":  3,
+	"VânMộng":   4,
+	"BắcMạc":    5,
+}
+
+var bhdTaskIDs = [...]TaskID{
+	TaskIDFutureBHDCreateTeam,
+	TaskIDFutureBHDRegister,
+	TaskIDFutureBHDFloor1,
+	TaskIDFutureBHDFloor2,
+	TaskIDFutureBHDFloor3,
+	TaskIDFutureBHDExit,
+}
+
+var bhdCityGuards = map[int32]mapdata.Point{
+	23: {X: 49984, Y: 101728},
+	24: {X: 58816, Y: 108448},
+	25: {X: 51168, Y: 103968},
+	26: {X: 46560, Y: 102848},
+	27: {X: 50816, Y: 99616},
+	28: {X: 49600, Y: 103520},
+	29: {X: 54080, Y: 124480},
+}
+
+var bhdGatePoints = map[uint8]mapdata.Point{
+	1: {X: 54592, Y: 101376},
+	2: {X: 52064, Y: 104320},
+	3: {X: 49024, Y: 101440},
+	4: {X: 51872, Y: 98560},
+}
+
+var bhdPatrolPoints = []mapdata.Point{
+	{X: 50496, Y: 100672},
+	{X: 48000, Y: 98048},
+	{X: 54400, Y: 98048},
+	{X: 54400, Y: 104000},
+	{X: 48000, Y: 104000},
+}
+
+var bhdCombatTemplates = map[uint16]bool{
+	2660: true, 2661: true,
+	2681: true, 2682: true,
+	2685: true, 2686: true,
+}
+
 type BaiHuTangController struct {
-	bot      *Bot
-	send     Sender
-	waiting  bool
-	joined   bool
-	retryAt  time.Time
-	callback gsscript.BaiHuTangCallback
+	bot  *Bot
+	send Sender
+
+	window      gsactivity.Window
+	callback    gsscript.BaiHuTangCallback
+	callbackAt  time.Time
+	hasReply    bool
+	waiting     string
+	waitingTask TaskID
+	deadline    time.Time
+	nextPoll    time.Time
+	retryAt     time.Time
+	travelling  bool
+	// Admission rejection is terminal for this occurrence.  Keep it latched so
+	// a later scheduler pass cannot retry REGISTER_HALL/ENTER_GATE, while the
+	// exit task can still release a bot stranded inside a native BHD map.
+	admissionRejected     bool
+	admissionRejectReason string
 }
 
 func NewBaiHuTangController(bot *Bot, send Sender) *BaiHuTangController {
 	return &BaiHuTangController{bot: bot, send: send}
 }
-func (c *BaiHuTangController) register() error {
-	if c == nil || c.bot == nil || c.bot.scheduler == nil || !c.bot.config.Phase7Enabled || !c.bot.config.Phase7BHDEnabled {
+
+func (controller *BaiHuTangController) register() error {
+	if controller == nil || controller.bot == nil || controller.bot.scheduler == nil ||
+		!controller.bot.config.Phase7Enabled || !controller.bot.config.Phase7BHDEnabled {
 		return nil
 	}
-	def, ok := FutureTaskDefinition(TaskIDFutureBHDRegister)
-	if !ok {
-		return nil
+	for _, id := range bhdTaskIDs {
+		definition, ok := FutureTaskDefinition(id)
+		if !ok {
+			return fmt.Errorf("BHD task definition missing: %s", id)
+		}
+		definition.Dependencies = nil
+		definition.RequiredActivityType = ActivityNone
+		definition.EventConflictPolicy = EventConflictAllow
+		definition.SafeZoneRequired = false
+		definition.WatchdogTimeout = bhdWatchdog
+		definition.Priority = bhdPriority(id)
+		definition.RequiredSnapshots = []SnapshotKind{
+			SnapshotCharacter, SnapshotWorld, SnapshotTeam, SnapshotEvent,
+		}
+		switch id {
+		case TaskIDFutureBHDCreateTeam:
+			definition.RequiredLeases = []LeaseKind{LeaseAction}
+		case TaskIDFutureBHDFloor1, TaskIDFutureBHDFloor2, TaskIDFutureBHDFloor3:
+			definition.RequiredLeases = []LeaseKind{LeaseAction, LeaseMovement}
+		default:
+			definition.RequiredLeases = []LeaseKind{LeaseAction, LeaseMovement}
+		}
+		id := id
+		if err := controller.bot.scheduler.Register(TaskRegistration{
+			Definition: definition,
+			Reconcile: func(context TaskContext) TaskEvaluation {
+				return controller.reconcile(id, context)
+			},
+			Step: func(context TaskStepContext) TaskStepResult {
+				return controller.step(id, context)
+			},
+			Recover: controller.recover,
+		}); err != nil {
+			return err
+		}
 	}
-	def.Dependencies = nil
-	def.Priority = TaskPrioritySelfDefense + 25
-	def.WatchdogTimeout = 2 * time.Minute
-	return c.bot.scheduler.Register(TaskRegistration{Definition: def, Reconcile: func(ctx TaskContext) TaskEvaluation { return c.reconcile(ctx) }, Step: c.step})
+	return nil
 }
-func (c *BaiHuTangController) reconcile(ctx TaskContext) TaskEvaluation {
-	if c == nil || c.bot == nil || !c.bot.config.Phase7BHDEnabled {
-		return taskNotApplicable("bhd_disabled")
+
+func bhdPriority(id TaskID) int {
+	switch id {
+	case TaskIDFutureBHDExit:
+		return 2350
+	case TaskIDFutureBHDCreateTeam:
+		return 2300
+	case TaskIDFutureBHDRegister:
+		return 2290
+	case TaskIDFutureBHDFloor1:
+		return 2100
+	case TaskIDFutureBHDFloor2:
+		return 2090
+	case TaskIDFutureBHDFloor3:
+		return 2080
+	default:
+		return 2000
 	}
-	w, ok := c.bot.selectedActivityWindow(gsactivity.ActivityBachHoDuong)
-	if !ok || !c.bot.activityOccurrenceAccepted(w) {
-		return taskNotApplicable("bhd_occurrence_inactive")
-	}
-	if c.waiting {
-		return TaskEvaluation{Status: TaskStatusWaitingReceipt, TriggerReason: "bhd_register_pending", NextEligibleAt: ctx.Now.Add(500 * time.Millisecond), Receipt: "REGISTER", PendingOperation: "bhd:register"}
-	}
-	if c.joined {
-		return taskDone(w.OccurrenceID, "bhd_native_join_confirmed")
-	}
-	if !c.retryAt.IsZero() && ctx.Now.Before(c.retryAt) {
-		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "bhd_register_backoff", NextEligibleAt: c.retryAt}
-	}
-	return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "bhd_server_register_required", PeriodKey: w.OccurrenceID}
 }
-func (c *BaiHuTangController) step(ctx TaskStepContext) TaskStepResult {
-	p, err := gsscript.BuildBaiHuTangRegister()
-	if err != nil {
-		return TaskStepResult{Status: TaskStatusFailedSafe, TriggerReason: "bhd_packet_invalid", BlockReason: err.Error()}
+
+func (controller *BaiHuTangController) HandleScriptCallback(event gsscript.CallbackEvent,
+	now time.Time) bool {
+	if controller == nil {
+		return false
 	}
-	if err = c.send.Send(p); err != nil {
-		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "bhd_register_send_failed", NextEligibleAt: ctx.Now.Add(2 * time.Second)}
-	}
-	c.waiting = true
-	return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "bhd_register_sent", NextEligibleAt: ctx.Now.Add(500 * time.Millisecond), Receipt: "REGISTER", PendingOperation: "bhd:register"}
-}
-func (c *BaiHuTangController) HandleScriptCallback(e gsscript.CallbackEvent, now time.Time) bool {
-	cb, matched, err := gsscript.ParseBaiHuTangCallback(e)
+	callback, matched, err := gsscript.ParseBaiHuTangCallback(event)
 	if !matched {
 		return false
 	}
 	if err != nil {
+		controller.event("BHD_CALLBACK_REJECTED", "error", err)
 		return true
 	}
-	c.callback = cb
-	c.waiting = false
-	c.joined = cb.Status == "JOINED"
-	if !c.joined {
-		c.retryAt = now.Add(2 * time.Minute)
+	window, selected := controller.occurrenceWindow()
+	if !selected || callback.Occurrence != window.OccurrenceID ||
+		callback.ScheduleRevision != window.ScheduleRevision {
+		controller.event("BHD_CALLBACK_IGNORED", "reason", "occurrence_mismatch",
+			"callback_occurrence", callback.Occurrence)
+		return true
 	}
+	if controller.hasReply && callback.Revision < controller.callback.Revision {
+		return true
+	}
+	if controller.waiting != "" && callback.Action != controller.waiting {
+		controller.event("BHD_CALLBACK_IGNORED", "reason", "action_mismatch",
+			"waiting_action", controller.waiting, "callback_action", callback.Action)
+		return true
+	}
+	controller.window = window
+	controller.callback = callback
+	controller.callbackAt = now
+	controller.hasReply = true
+	controller.waiting = ""
+	controller.waitingTask = ""
+	controller.deadline = time.Time{}
+	controller.nextPoll = now.Add(bhdInspectInterval)
+	if callback.Status == "NOT_NEAR" || callback.Status == "WAIT_BOSS" {
+		controller.retryAt = now.Add(bhdRetryInterval)
+	} else if callback.Action == "QUERY" && callback.Status == "WINDOW_CLOSED" {
+		controller.retryAt = now.Add(bhdRetryInterval)
+	} else {
+		controller.retryAt = time.Time{}
+	}
+	controller.event("BHD_CALLBACK", "action", callback.Action, "status", callback.Status,
+		"occurrence_id", callback.Occurrence, "run_id", callback.RunID,
+		"epoch", callback.Epoch, "revision", callback.Revision, "phase", callback.Phase,
+		"map_id", callback.MapID, "floor", callback.Floor, "gate", callback.Gate,
+		"exit_open", callback.ExitOpen, "native_state", callback.ActionState,
+		"reason", callback.Reason)
+	if baiHuTangAdmissionRejected(callback) {
+		controller.admissionRejected = true
+		controller.admissionRejectReason = callback.Status + ":" + callback.Reason
+		controller.bot.rejectActivityOccurrence(window, now,
+			"server_"+callback.Status+":"+callback.Reason)
+		return true
+	}
+	controller.observeCallback(callback, now)
 	return true
+}
+
+func (controller *BaiHuTangController) observeCallback(callback gsscript.BaiHuTangCallback,
+	now time.Time) {
+	if controller == nil || controller.bot == nil || callback.RunID == "" || callback.Epoch == 0 {
+		return
+	}
+	var kind gsactivity.EvidenceKind
+	switch callback.Phase {
+	case "ADMISSION":
+		kind = gsactivity.EvidenceAdmissionStarted
+	case "ACTIVE":
+		kind = gsactivity.EvidenceRoleActive
+	case "CLOSING":
+		kind = gsactivity.EvidenceRoleClosing
+	case "RELEASED":
+		kind = gsactivity.EvidenceRoleReleased
+	default:
+		return
+	}
+	binding := gsactivity.RunBinding{Activity: gsactivity.ActivityBachHoDuong,
+		OccurrenceID: callback.Occurrence, RunID: callback.RunID, Epoch: callback.Epoch}
+	_, accepted := controller.bot.ObservePhase7Evidence(gsactivity.Evidence{
+		Kind: kind, Activity: gsactivity.ActivityBachHoDuong,
+		OccurrenceID: callback.Occurrence, Binding: binding,
+		Revision: callback.Revision, ObservedAt: now,
+	}, now)
+	if !accepted {
+		controller.event("BHD_EVIDENCE_REJECTED", "kind", kind,
+			"run_id", callback.RunID, "revision", callback.Revision)
+	}
+}
+
+func (controller *BaiHuTangController) reconcile(id TaskID, context TaskContext) TaskEvaluation {
+	if controller == nil || controller.bot == nil || controller.send == nil ||
+		!controller.bot.config.Phase7BHDEnabled {
+		return taskNotApplicable("bhd_disabled")
+	}
+	window, selected := controller.occurrenceWindow()
+	if !selected {
+		// A rejected admission may clear the director's candidate immediately.
+		// Preserve the controller-owned window long enough to query RELEASED and
+		// coach a role that is still standing in a BHD hall/floor.
+		if controller.admissionRejected && controller.window.OccurrenceID != "" {
+			window, selected = controller.window, true
+		}
+	}
+	if !selected {
+		return taskNotApplicable("bhd_occurrence_inactive")
+	}
+	if controller.hasReply && (controller.callback.Occurrence != window.OccurrenceID ||
+		controller.callback.ScheduleRevision != window.ScheduleRevision) {
+		controller.reset(window)
+	}
+	if !controller.ownsOccurrence() &&
+		(id == TaskIDFutureBHDCreateTeam || id == TaskIDFutureBHDRegister) &&
+		controller.bot.tongKim != nil {
+		if reason := controller.bot.tongKim.BaiHuTangBlockReason(); reason != "" {
+			return TaskEvaluation{Status: TaskStatusWaitingExternal,
+				TriggerReason: "bhd_waiting_tong_kim_release", BlockReason: reason,
+				NextEligibleAt: context.Now.Add(bhdPollInterval)}
+		}
+	}
+	if controller.sacrificed() && id != TaskIDFutureBHDExit {
+		return taskNotApplicable("bhd_sacrificed_terminal")
+	}
+	if id == TaskIDFutureBHDCreateTeam {
+		return controller.reconcileTeam(window, context)
+	}
+	if controller.admissionRejected && id != TaskIDFutureBHDExit {
+		return taskNotApplicable("bhd_admission_rejected:" + controller.admissionRejectReason)
+	}
+	if !controller.admissionRejected &&
+		!controller.activityReady(window, context.Now) && !controller.ownsOccurrence() {
+		serverNow, reason := controller.bot.authoritativeActivityServerNow(context.Now)
+		if reason != "" {
+			return taskWaitingData("bhd_" + reason)
+		}
+		readiness := controller.bot.refreshActivityReadiness(window, serverNow, context.Now)
+		if readiness.Decision == activityReadinessPending {
+			return taskWaitingData(readiness.Reason)
+		}
+		if readiness.Decision != activityReadinessReady {
+			return taskNotApplicable("bhd_occurrence_skipped:" + readiness.Reason)
+		}
+	}
+	if controller.waiting != "" {
+		if id != controller.waitingTask {
+			return taskParked("bhd_request_owned_by:" + string(controller.waitingTask))
+		}
+		if !controller.deadline.IsZero() && !context.Now.Before(controller.deadline) {
+			controller.waiting, controller.waitingTask = "", ""
+			controller.deadline = time.Time{}
+			return controller.readyAction(window, "bhd_receipt_timeout_query", "QUERY")
+		}
+		return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+			TriggerReason: "bhd_receipt_pending", BlockReason: controller.waiting,
+			NextEligibleAt: minTime(context.Now.Add(bhdPollInterval), controller.deadline),
+			PeriodKey:      window.OccurrenceID, PendingOperation: "bhd:" + controller.waiting,
+			Receipt: controller.waiting}
+	}
+	if !controller.hasReply {
+		if id == TaskIDFutureBHDRegister {
+			return controller.readyAction(window, "bhd_query_required", "QUERY")
+		}
+		return taskParked("bhd_server_state_pending")
+	}
+	switch id {
+	case TaskIDFutureBHDRegister:
+		return controller.reconcileRegister(window, context)
+	case TaskIDFutureBHDFloor1:
+		return controller.reconcileFloor(window, context, 1)
+	case TaskIDFutureBHDFloor2:
+		return controller.reconcileFloor(window, context, 2)
+	case TaskIDFutureBHDFloor3:
+		return controller.reconcileFloor(window, context, 3)
+	case TaskIDFutureBHDExit:
+		return controller.reconcileExit(window, context)
+	default:
+		return taskNotApplicable("bhd_unknown_task")
+	}
+}
+
+func (controller *BaiHuTangController) reconcileTeam(window gsactivity.Window,
+	context TaskContext) TaskEvaluation {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return taskWaitingData("bhd_team_snapshot_pending")
+	}
+	// Team assembly may run during the pre-event drain, but an immutable
+	// SKIPPED_NOT_READY decision must stop all event-specific preparation.
+	serverNow, reason := controller.bot.authoritativeActivityServerNow(context.Now)
+	if reason == "" {
+		readiness := controller.bot.refreshActivityReadiness(window, serverNow, context.Now)
+		if readiness.Decision == activityReadinessSkipped {
+			return taskNotApplicable("bhd_occurrence_skipped:" + readiness.Reason)
+		}
+	}
+	if snapshot.Organization.Team.InTeam {
+		return taskDone(window.OccurrenceID, "bhd_team_ready")
+	}
+	return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "bhd_team_pending",
+		PeriodKey: window.OccurrenceID, RequiredLeases: []LeaseKind{LeaseAction}}
+}
+
+func (controller *BaiHuTangController) reconcileRegister(window gsactivity.Window,
+	context TaskContext) TaskEvaluation {
+	if controller.admissionRejected {
+		return taskNotApplicable("bhd_admission_rejected:" + controller.admissionRejectReason)
+	}
+	callback := controller.callback
+	if callback.Floor > 0 && (callback.Phase == "ADMISSION" || callback.Phase == "ACTIVE") {
+		return taskDone(window.OccurrenceID, "bhd_native_gate_joined")
+	}
+	if callback.Phase == "RELEASED" {
+		return taskNotApplicable("bhd_admission_closed:" + callback.Reason)
+	}
+	if callback.Status == "WINDOW_CLOSED" {
+		if !controller.retryAt.IsZero() && context.Now.Before(controller.retryAt) {
+			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "bhd_window_not_open",
+				NextEligibleAt: controller.retryAt, PeriodKey: window.OccurrenceID}
+		}
+		return controller.readyAction(window, "bhd_window_recheck", "QUERY")
+	}
+	if !controller.retryAt.IsZero() && context.Now.Before(controller.retryAt) {
+		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "bhd_register_backoff",
+			NextEligibleAt: controller.retryAt, PeriodKey: window.OccurrenceID}
+	}
+	if controller.nextPollDue(context.Now) && callback.ActionState != "APPLY" {
+		return controller.readyAction(window, "bhd_admission_state_refresh", "QUERY")
+	}
+	if callback.Phase == "SELECTED" {
+		if !controller.bot.phase7ReserveReady() {
+			return TaskEvaluation{Status: TaskStatusWaitingExternal,
+				TriggerReason: "bhd_pre_event_drain", BlockReason: "reserve_not_ready",
+				NextEligibleAt: context.Now.Add(bhdPollInterval), PeriodKey: window.OccurrenceID}
+		}
+		if controller.atGuard(context.Snapshot) {
+			return controller.readyAction(window, "bhd_hall_registration_required", "REGISTER_HALL")
+		}
+		return controller.readyAction(window, "bhd_guard_move_required", "MOVE_GUARD")
+	}
+	if callback.Phase == "ADMISSION" && baiHuTangHallMap(callback.MapID) {
+		if controller.atGate(context.Snapshot, callback.MapID, callback.Gate) {
+			return controller.readyAction(window, "bhd_gate_entry_required", "ENTER_GATE")
+		}
+		return controller.readyAction(window, "bhd_gate_move_required", "MOVE_GATE")
+	}
+	if controller.nextPollDue(context.Now) {
+		return controller.readyAction(window, "bhd_register_state_refresh", "QUERY")
+	}
+	return TaskEvaluation{Status: TaskStatusWaitingExternal,
+		TriggerReason: "bhd_admission_transition", NextEligibleAt: controller.nextPoll,
+		PeriodKey: window.OccurrenceID}
+}
+
+func (controller *BaiHuTangController) reconcileFloor(window gsactivity.Window,
+	context TaskContext, floor uint8) TaskEvaluation {
+	callback := controller.callback
+	if callback.Phase == "RELEASED" || callback.Status == "SACRIFICED" || callback.Floor > floor {
+		return taskDone(window.OccurrenceID, fmt.Sprintf("bhd_floor_%d_complete", floor))
+	}
+	if callback.Floor != floor {
+		return taskParked(fmt.Sprintf("bhd_floor_%d_not_owned", floor))
+	}
+	if callback.Phase == "CLOSING" {
+		if controller.nextPollDue(context.Now) {
+			return controller.readyAction(window, "bhd_closing_refresh", "QUERY")
+		}
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason: "bhd_native_closing", NextEligibleAt: controller.nextPoll,
+			PeriodKey: window.OccurrenceID}
+	}
+	if callback.Phase != "ACTIVE" {
+		if controller.nextPollDue(context.Now) {
+			return controller.readyAction(window, "bhd_floor_admission_refresh", "QUERY")
+		}
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason: "bhd_waiting_fight_start", NextEligibleAt: controller.nextPoll,
+			PeriodKey: window.OccurrenceID}
+	}
+	if controller.nextPollDue(context.Now) {
+		return controller.readyAction(window, "bhd_floor_state_refresh", "QUERY")
+	}
+	if callback.ExitOpen {
+		if controller.atFloorExit(context.Snapshot) {
+			return controller.readyAction(window, "bhd_floor_advance_required", "ADVANCE")
+		}
+		return controller.readyAction(window, "bhd_floor_exit_move_required", "MOVE_EXIT")
+	}
+	if controller.combatVisible() {
+		return TaskEvaluation{Status: TaskStatusCooldown,
+			TriggerReason:  "bhd_phase6_combat_active",
+			NextEligibleAt: context.Now.Add(bhdPollInterval), PeriodKey: window.OccurrenceID}
+	}
+	return controller.readyAction(window, "bhd_guild_patrol_required", "MOVE_PATROL")
+}
+
+func (controller *BaiHuTangController) reconcileExit(window gsactivity.Window,
+	context TaskContext) TaskEvaluation {
+	callback := controller.callback
+	if controller.admissionRejected {
+		mapID := controller.bot.world.MapTemplateID()
+		if !baiHuTangMap(mapID) {
+			return taskDone(window.OccurrenceID, "bhd_rejected_admission_outside")
+		}
+		if callback.Phase == "RELEASED" && baiHuTangHallMap(mapID) {
+			if controller.atCoach(context.Snapshot, mapID) {
+				return controller.readyAction(window, "bhd_rejected_coach_exit_required", "EXIT")
+			}
+			return controller.readyAction(window, "bhd_rejected_coach_move_required", "MOVE_COACH")
+		}
+		if controller.nextPollDue(context.Now) {
+			return controller.readyAction(window, "bhd_rejected_release_refresh", "QUERY")
+		}
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "bhd_rejected_waiting_native_release",
+			BlockReason:    controller.admissionRejectReason,
+			NextEligibleAt: controller.nextPoll, PeriodKey: window.OccurrenceID}
+	}
+	if !baiHuTangMap(callback.MapID) &&
+		(callback.Phase == "RELEASED" || callback.Status == "EXITED") {
+		return taskDone(window.OccurrenceID, "bhd_native_coach_exit_confirmed")
+	}
+	if callback.Phase == "RELEASED" && baiHuTangMap(callback.MapID) &&
+		!baiHuTangHallMap(callback.MapID) {
+		if controller.nextPollDue(context.Now) {
+			return controller.readyAction(window, "bhd_native_hall_release_refresh", "QUERY")
+		}
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason: "bhd_native_hall_release_pending", NextEligibleAt: controller.nextPoll,
+			PeriodKey: window.OccurrenceID}
+	}
+	if baiHuTangHallMap(callback.MapID) && callback.Phase == "RELEASED" {
+		if !controller.retryAt.IsZero() && context.Now.Before(controller.retryAt) {
+			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "bhd_coach_backoff",
+				NextEligibleAt: controller.retryAt, PeriodKey: window.OccurrenceID}
+		}
+		if controller.atCoach(context.Snapshot, callback.MapID) {
+			return controller.readyAction(window, "bhd_coach_exit_required", "EXIT")
+		}
+		return controller.readyAction(window, "bhd_coach_move_required", "MOVE_COACH")
+	}
+	if callback.Phase == "CLOSING" || callback.ActionState == "REST" {
+		if controller.nextPollDue(context.Now) {
+			return controller.readyAction(window, "bhd_release_refresh", "QUERY")
+		}
+	}
+	return taskParked("bhd_release_not_ready")
+}
+
+func (controller *BaiHuTangController) step(id TaskID, context TaskStepContext) TaskStepResult {
+	window, selected := controller.occurrenceWindow()
+	if !selected && controller.admissionRejected && controller.window.OccurrenceID != "" {
+		window, selected = controller.window, true
+	}
+	if !selected {
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "bhd_occurrence_inactive"}
+	}
+	if id == TaskIDFutureBHDCreateTeam {
+		if controller.bot.organizer != nil {
+			controller.bot.organizer.RequestRallyPriority(true, context.Now)
+		}
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason: "bhd_team_requested", NextEligibleAt: context.Now.Add(2 * time.Second)}
+	}
+	if controller.admissionRejected && id != TaskIDFutureBHDExit {
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "bhd_admission_rejected", BlockReason: controller.admissionRejectReason}
+	}
+	action := context.State.Result
+	switch action {
+	case "QUERY", "REGISTER_HALL", "ENTER_GATE", "ADVANCE", "EXIT":
+		return controller.sendAction(id, window, action, context.Now)
+	case "MOVE_GUARD":
+		return controller.moveGuard(context)
+	case "MOVE_GATE":
+		return controller.moveTo(context.Now, bhdGatePoints[controller.callback.Gate], "bhd_gate_move")
+	case "MOVE_EXIT":
+		return controller.moveTo(context.Now, mapdata.Point{X: 52000, Y: 99392}, "bhd_floor_exit_move")
+	case "MOVE_COACH":
+		return controller.moveTo(context.Now, mapdata.Point{X: 51520, Y: 101600}, "bhd_coach_move")
+	case "MOVE_PATROL":
+		return controller.movePatrol(context)
+	default:
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason: "bhd_reconcile_required", NextEligibleAt: context.Now.Add(bhdPollInterval)}
+	}
+}
+
+func (controller *BaiHuTangController) sendAction(id TaskID, window gsactivity.Window,
+	action string, now time.Time) TaskStepResult {
+	var packet []byte
+	var err error
+	switch action {
+	case "QUERY":
+		packet, err = gsscript.BuildBaiHuTangQuery(window.OccurrenceID, window.ScheduleRevision)
+	case "REGISTER_HALL":
+		packet, err = gsscript.BuildBaiHuTangRegisterHall(window.OccurrenceID, window.ScheduleRevision)
+	case "ENTER_GATE":
+		packet, err = gsscript.BuildBaiHuTangEnterGate(window.OccurrenceID, window.ScheduleRevision)
+	case "ADVANCE":
+		packet, err = gsscript.BuildBaiHuTangAdvance(window.OccurrenceID, window.ScheduleRevision)
+	case "EXIT":
+		packet, err = gsscript.BuildBaiHuTangExit(window.OccurrenceID, window.ScheduleRevision)
+	}
+	if err != nil {
+		return TaskStepResult{Status: TaskStatusFailedSafe,
+			TriggerReason: "bhd_packet_invalid", BlockReason: err.Error()}
+	}
+	if err := controller.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason: "bhd_send_throttled", NextEligibleAt: now.Add(bhdRetryInterval)}
+		}
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "bhd_send_failed", BlockReason: err.Error(),
+			NextEligibleAt: now.Add(bhdRetryInterval)}
+	}
+	controller.window = window
+	controller.waiting = action
+	controller.waitingTask = id
+	controller.deadline = now.Add(bhdSendTimeout)
+	controller.event("BHD_REQUEST_SENT", "action", action,
+		"occurrence_id", window.OccurrenceID,
+		"schedule_revision", window.ScheduleRevision, "outbound", true)
+	return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		TriggerReason: "bhd_request_sent", NextEligibleAt: now.Add(bhdPollInterval),
+		PeriodKey: window.OccurrenceID, PendingOperation: "bhd:" + action, Receipt: action}
+}
+
+func (controller *BaiHuTangController) moveGuard(context TaskStepContext) TaskStepResult {
+	mapID, point := controller.preferredGuard()
+	if controller.bot.world.MapTemplateID() != mapID {
+		controller.travelling = true
+		controller.bot.traveler.TickTo(context.Now, mapID)
+		return TaskStepResult{Status: TaskStatusWaitingReceipt,
+			TriggerReason: "bhd_guard_travel", NextEligibleAt: context.Now.Add(bhdPollInterval),
+			PendingOperation: "bhd_guard_travel", RetainLeases: []LeaseKind{LeaseMovement}}
+	}
+	if controller.travelling {
+		controller.bot.traveler.Reset(context.Now, "bhd_guard_map_reached")
+		controller.travelling = false
+	}
+	return controller.moveTo(context.Now, point, "bhd_guard_move")
+}
+
+func (controller *BaiHuTangController) movePatrol(context TaskStepContext) TaskStepResult {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return TaskStepResult{Status: TaskStatusWaitingData,
+			TriggerReason: "bhd_patrol_snapshot_pending"}
+	}
+	target := controller.patrolTarget(snapshot, context.Now)
+	if target.X == 0 || target.Y == 0 {
+		if controller.bot.mover != nil && controller.bot.mover.Busy() {
+			controller.bot.mover.Stop(context.Now, "bhd_member_hold_for_leader")
+		}
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason:  "bhd_member_hold_for_leader",
+			NextEligibleAt: context.Now.Add(bhdPollInterval), Result: "hold_and_fight"}
+	}
+	return controller.moveTo(context.Now, target, "bhd_guild_patrol")
+}
+
+func (controller *BaiHuTangController) patrolTarget(snapshot ServerSnapshot, now time.Time) mapdata.Point {
+	self, selfKnown := controller.bot.world.Self()
+	if snapshot.Organization.Team.InTeam && snapshot.Organization.Team.LeaderID != 0 &&
+		(!selfKnown || self.PlayerID != snapshot.Organization.Team.LeaderID) {
+		if leader, known := controller.bot.world.EntityByPlayerID(snapshot.Organization.Team.LeaderID); known &&
+			!leader.Dead && !leader.Reviving && (!leader.HasVitals || leader.CurrentLife > 0) {
+			forwardX, forwardY := float64(leader.DeltaX), float64(leader.DeltaY)
+			if forwardX == 0 && forwardY == 0 {
+				if anchor, found := selectGuildFormationLeader(controller.tongName(),
+					controller.bot.world.MapTemplateID(), now); found {
+					forwardX = float64(anchor.position.X - leader.Position.X)
+					forwardY = float64(anchor.position.Y - leader.Position.Y)
+				}
+			}
+			if forwardX == 0 && forwardY == 0 {
+				forwardX = float64(leader.Position.X - self.Position.X)
+				forwardY = float64(leader.Position.Y - self.Position.Y)
+			}
+			point := partyFormationPoint(
+				mapdata.Point{X: leader.Position.X, Y: leader.Position.Y}, forwardX, forwardY,
+				controller.bot.config.TeamPosition, controller.bot.config.FollowDistance,
+				controller.bot.config.FollowSpacing,
+				snapshot.Character.Faction == formationTankerFaction)
+			if controller.bot.follower != nil {
+				point = controller.bot.follower.formationPointAtDistance(
+					mapdata.Point{X: self.Position.X, Y: self.Position.Y},
+					mapdata.Point{X: leader.Position.X, Y: leader.Position.Y},
+					mapdata.Point{X: int32(leader.DeltaX), Y: int32(leader.DeltaY)},
+					mapdata.Point{X: int32(forwardX), Y: int32(forwardY)},
+					leader.Moving(), controller.bot.config.FollowDistance,
+					snapshot.Character.Faction)
+			}
+			return point
+		}
+		return mapdata.Point{}
+	}
+	index := int(now.Unix()/6) % len(bhdPatrolPoints)
+	target := bhdPatrolPoints[index]
+	if !selfKnown || self.PlayerID == 0 {
+		return target
+	}
+	headingX, headingY := float64(self.DeltaX), float64(self.DeltaY)
+	if headingX == 0 && headingY == 0 {
+		headingX = float64(target.X - self.Position.X)
+		headingY = float64(target.Y - self.Position.Y)
+	}
+	observeGuildFormationLeader(controller.tongName(), guildFormationObservation{
+		teamNumber: controller.bot.config.TeamNumber,
+		playerID:   self.PlayerID, mapID: controller.bot.world.MapTemplateID(),
+		position: mapdata.Point{X: self.Position.X, Y: self.Position.Y},
+		headingX: headingX, headingY: headingY, observedAt: now,
+	}, !self.Dead && !self.Reviving && (!self.HasVitals || self.CurrentLife > 0))
+	anchor, found := selectGuildFormationLeader(controller.tongName(),
+		controller.bot.world.MapTemplateID(), now)
+	if found && anchor.playerID != self.PlayerID {
+		teamNumber := controller.bot.config.TeamNumber
+		if teamNumber == 0 {
+			teamNumber = 1
+		}
+		slot := byte((teamNumber-1)%formationTeamSize + 1)
+		row := float64((teamNumber - 1) / formationTeamSize)
+		distance := max(controller.bot.config.FollowDistance*2,
+			float64(mapdata.CellSize*6)) + row*controller.bot.config.FollowSpacing
+		spacing := max(controller.bot.config.FollowSpacing*2,
+			float64(mapdata.CellSize*4))
+		return partyFormationPoint(anchor.position, anchor.headingX, anchor.headingY,
+			slot, distance, spacing, false)
+	}
+	return target
+}
+
+func (controller *BaiHuTangController) tongName() string {
+	if controller == nil || controller.bot == nil || controller.bot.organizer == nil ||
+		controller.bot.organizer.coordinator == nil ||
+		controller.bot.organizer.coordinator.Catalog() == nil {
+		return ""
+	}
+	role, ok := controller.bot.organizer.coordinator.Catalog().Role(controller.bot.role)
+	if !ok {
+		return ""
+	}
+	return role.TongName
+}
+
+func (controller *BaiHuTangController) moveTo(now time.Time, target mapdata.Point,
+	reason string) TaskStepResult {
+	if target.X == 0 || target.Y == 0 {
+		return TaskStepResult{Status: TaskStatusFailedSafe,
+			TriggerReason: reason + "_target_missing"}
+	}
+	if controller.bot.mover.Busy() {
+		controller.bot.mover.Tick(now)
+	} else {
+		controller.bot.mover.GoToExactCell(now, target, true)
+	}
+	return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		TriggerReason: reason, NextEligibleAt: now.Add(bhdPollInterval),
+		PendingOperation: reason, RetainLeases: []LeaseKind{LeaseMovement}}
+}
+
+func (controller *BaiHuTangController) preferredGuard() (int32, mapdata.Point) {
+	mapID := int32(29)
+	if route, ok := controller.route(); ok {
+		mapID = route.CityMap
+	}
+	return mapID, bhdCityGuards[mapID]
+}
+
+func (controller *BaiHuTangController) route() (baiHuTangRoute, bool) {
+	if controller == nil || controller.bot == nil {
+		return baiHuTangRoute{}, false
+	}
+	if controller.bot.organizer != nil && controller.bot.organizer.coordinator != nil &&
+		controller.bot.organizer.coordinator.Catalog() != nil {
+		if role, ok := controller.bot.organizer.coordinator.Catalog().Role(controller.bot.role); ok {
+			for tongName, index := range bhdTongRouteIndex {
+				if strings.EqualFold(tongName, role.TongName) {
+					return bhdRoutes[index], true
+				}
+			}
+		}
+	}
+	// The server bridge uses the same deterministic fallback for a roster row
+	// whose catalog name has not synchronized yet.
+	if controller.bot.world != nil {
+		if self, known := controller.bot.world.Self(); known && self.TongID != 0 {
+			index := int((self.TongID - 1) % uint32(len(bhdRoutes)))
+			return bhdRoutes[index], true
+		}
+	}
+	return baiHuTangRoute{}, false
+}
+
+func (controller *BaiHuTangController) atGuard(snapshot TaskSnapshotView) bool {
+	server, ok := taskServerSnapshot(snapshot)
+	if !ok || !server.Character.PositionKnown {
+		return false
+	}
+	mapID, point := controller.preferredGuard()
+	return controller.bot.world.MapTemplateID() == mapID && bhdNear(server.Character.Position, point)
+}
+
+func (controller *BaiHuTangController) atGate(snapshot TaskSnapshotView, hallMap int32,
+	gate uint8) bool {
+	server, ok := taskServerSnapshot(snapshot)
+	point, found := bhdGatePoints[gate]
+	return ok && found && server.Character.PositionKnown &&
+		baiHuTangHallMap(hallMap) && controller.bot.world.MapTemplateID() == hallMap &&
+		bhdNear(server.Character.Position, point)
+}
+
+func (controller *BaiHuTangController) atFloorExit(snapshot TaskSnapshotView) bool {
+	server, ok := taskServerSnapshot(snapshot)
+	return ok && server.Character.PositionKnown &&
+		bhdNear(server.Character.Position, mapdata.Point{X: 52000, Y: 99392})
+}
+
+func (controller *BaiHuTangController) atCoach(snapshot TaskSnapshotView, hallMap int32) bool {
+	server, ok := taskServerSnapshot(snapshot)
+	return ok && server.Character.PositionKnown &&
+		baiHuTangHallMap(hallMap) && controller.bot.world.MapTemplateID() == hallMap &&
+		bhdNear(server.Character.Position, mapdata.Point{X: 51520, Y: 101600})
+}
+
+func bhdNear(position gsworld.Position, point mapdata.Point) bool {
+	return phase6DistanceSquared(position, gsworld.Position{X: point.X, Y: point.Y}) <=
+		uint64(bhdArriveRadius*bhdArriveRadius)
+}
+
+func (controller *BaiHuTangController) combatVisible() bool {
+	if controller == nil || controller.bot == nil || controller.bot.world == nil {
+		return false
+	}
+	self, known := controller.bot.world.Self()
+	if !known {
+		return false
+	}
+	for _, entity := range controller.bot.world.Entities() {
+		if entity.ID == self.ID || entity.Dead {
+			continue
+		}
+		if entity.Kind == 0 && bhdCombatTemplates[entity.TemplateID] {
+			return true
+		}
+		if entity.Kind != 1 || !entity.FightMode || controller.bot.phase6PartyMemberNpcID(entity.ID) {
+			continue
+		}
+		if self.TongID != 0 && entity.TongID == self.TongID {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func (controller *BaiHuTangController) nextPollDue(now time.Time) bool {
+	return controller.nextPoll.IsZero() || !now.Before(controller.nextPoll)
+}
+
+func (controller *BaiHuTangController) activityReady(window gsactivity.Window, now time.Time) bool {
+	return controller != nil && controller.bot != nil &&
+		controller.bot.activityOccurrenceAccepted(window) &&
+		(window.ReserveAt.IsZero() || !now.Before(window.ReserveAt))
+}
+
+func (controller *BaiHuTangController) ownsOccurrence() bool {
+	if controller == nil || !controller.hasReply {
+		return false
+	}
+	switch controller.callback.Phase {
+	case "ADMISSION", "ACTIVE", "CLOSING", "RELEASED":
+		return true
+	default:
+		return false
+	}
+}
+
+// ownsActiveOccurrence is the PK/transport ownership view. RELEASED remains
+// part of ownsOccurrence so the controller can reconcile the native coach/exit,
+// but it must not keep ordinary PK transport fenced after the role is outside.
+func (controller *BaiHuTangController) ownsActiveOccurrence() bool {
+	if controller == nil || !controller.hasReply {
+		return false
+	}
+	switch controller.callback.Phase {
+	case "ADMISSION", "ACTIVE", "CLOSING":
+		return true
+	default:
+		return false
+	}
+}
+
+func baiHuTangAdmissionRejected(callback gsscript.BaiHuTangCallback) bool {
+	if callback.Status == "NOT_READY" || callback.Status == "REJECTED" ||
+		callback.Status == "WINDOW_CLOSED" {
+		return callback.Action == "REGISTER_HALL" || callback.Action == "ENTER_GATE"
+	}
+	return false
+}
+
+func (controller *BaiHuTangController) sacrificed() bool {
+	return controller != nil && controller.hasReply && controller.callback.Status == "SACRIFICED"
+}
+
+func (controller *BaiHuTangController) occurrenceWindow() (gsactivity.Window, bool) {
+	if controller == nil || controller.bot == nil {
+		return gsactivity.Window{}, false
+	}
+	if window, selected := controller.bot.selectedActivityWindow(gsactivity.ActivityBachHoDuong); selected {
+		return window, true
+	}
+	if controller.hasReply && controller.window.Activity == gsactivity.ActivityBachHoDuong &&
+		controller.window.OccurrenceID == controller.callback.Occurrence &&
+		controller.window.ScheduleRevision == controller.callback.ScheduleRevision &&
+		controller.ownsOccurrence() {
+		return controller.window, true
+	}
+	return gsactivity.Window{}, false
+}
+
+func (controller *BaiHuTangController) readyAction(window gsactivity.Window,
+	reason, action string) TaskEvaluation {
+	return TaskEvaluation{Status: TaskStatusReady, TriggerReason: reason,
+		PeriodKey: window.OccurrenceID, Result: action}
+}
+
+func (controller *BaiHuTangController) recover(TaskRecoveryContext) TaskRecoveryResult {
+	if controller != nil {
+		controller.waiting = ""
+		controller.waitingTask = ""
+		controller.deadline = time.Time{}
+	}
+	return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: "bhd_query_retry"}
+}
+
+func (controller *BaiHuTangController) reset(window gsactivity.Window) {
+	if controller == nil {
+		return
+	}
+	controller.window = window
+	controller.callback = gsscript.BaiHuTangCallback{}
+	controller.callbackAt = time.Time{}
+	controller.hasReply = false
+	controller.waiting = ""
+	controller.waitingTask = ""
+	controller.deadline = time.Time{}
+	controller.nextPoll = time.Time{}
+	controller.retryAt = time.Time{}
+	controller.travelling = false
+	controller.admissionRejected = false
+	controller.admissionRejectReason = ""
+}
+
+func (controller *BaiHuTangController) event(name string, fields ...any) {
+	if controller != nil && controller.bot != nil && controller.bot.log != nil {
+		controller.bot.log.Event(name, fields...)
+	}
+}
+
+func baiHuTangMap(mapID int32) bool {
+	return mapID >= 225 && mapID <= 240 ||
+		mapID >= 274 && mapID <= 281 ||
+		mapID >= 333 && mapID <= 340 ||
+		mapID >= 821 && mapID <= 828
+}
+
+func baiHuTangHallMap(mapID int32) bool {
+	switch mapID {
+	case 225, 233, 274, 333, 821:
+		return true
+	default:
+		return false
+	}
+}
+
+func (controller *BaiHuTangController) TransportRestricted() bool {
+	return controller != nil && controller.bot != nil && controller.bot.world != nil &&
+		baiHuTangMap(controller.bot.world.MapTemplateID())
 }

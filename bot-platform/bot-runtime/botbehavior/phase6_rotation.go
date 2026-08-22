@@ -13,7 +13,7 @@ import (
 // Nga My, Thieu Lam Dao and Duong Mon Tu Tien can use their combat skills while mounted.
 // Every other build keeps the conservative dismount-before-cast policy.
 func phase6CanFightMounted(faction, route uint8) bool {
-	return faction == 5 || faction == 1 && route == 1 || faction == 3 && route == 2
+	return faction == 1 && route == 1 || faction == 3 && route == 2 || faction == 5 && route == 2
 }
 
 const (
@@ -83,6 +83,9 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, allowOu
 	if b == nil {
 		return Phase6CastPlan{}, TaskStatusFailedSafe, "rotation_unconfigured"
 	}
+	if b.phase6SurvivalBlocksCombat(snapshot, now) {
+		return Phase6CastPlan{}, TaskStatusParked, "combat_survival_active"
+	}
 	character := snapshot.Character
 	if !character.IdentityKnown || character.Faction == 0 || character.Route == 0 {
 		return Phase6CastPlan{}, TaskStatusNotApplicable, "rotation_route_state_mismatch"
@@ -105,7 +108,7 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, allowOu
 		if !character.MountedKnown {
 			return Phase6CastPlan{}, TaskStatusWaitingData, "mount_state_unknown"
 		}
-		if character.Mounted {
+		if character.Mounted && !phase6CanFightMounted(character.Faction, character.Route) {
 			return Phase6CastPlan{}, TaskStatusParked, "combat_mounted"
 		}
 	}

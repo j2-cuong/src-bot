@@ -774,7 +774,7 @@ func (controller *botController) SetRally(ctx context.Context, target string, en
 	}
 	if !runtimeBehavior.CombatShadow || !runtimeBehavior.CombatCast {
 		fmt.Printf("BOT_RALLY_REJECT target=%s reason=behavior_profile_disabled profile=%s\n",
-			target, botbehavior.BehaviorProfileYoulongRollout)
+			target, botbehavior.BehaviorProfileEventRollout)
 		return adminapi.ErrConflict
 	}
 	generation := rally.Enable(botbehavior.RallyMapHanThuy, now)

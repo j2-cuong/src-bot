@@ -5,6 +5,7 @@ import (
 	"sync"
 	"time"
 
+	"kiemthe/bot-platform/bot-runtime/grantqueue"
 	"kiemthe/bot-platform/bot-runtime/gsactivity"
 	"kiemthe/bot-platform/bot-runtime/gsfightplan"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
@@ -309,6 +310,9 @@ func activityReadinessBlockReason(snapshot ServerSnapshot, bot *Bot, now time.Ti
 	if reason := minimumCombatProfileBlockReason(snapshot); reason != "" {
 		return reason
 	}
+	if reason := requiredEventEquipmentBlockReason(snapshot); reason != "" {
+		return reason
+	}
 	if reason := requiredSocialProfileBlockReason(snapshot, bot); reason != "" {
 		return reason
 	}
@@ -404,6 +408,77 @@ func minimumCombatProfileBlockReason(snapshot ServerSnapshot) string {
 	}
 	if len(under) != 0 {
 		return "combat_equipment_below_+8:" + strings.Join(under, ",")
+	}
+	return ""
+}
+
+// requiredEventEquipmentBlockReason checks the non-combat pieces that are
+// still part of the event admission contract. The profile repair controllers
+// own the mutations; this function only decides whether the next occurrence
+// may be entered from an authoritative snapshot.
+func requiredEventEquipmentBlockReason(snapshot ServerSnapshot) string {
+	if !snapshot.Inventory.Meta.Known || !snapshot.Equipment.Meta.Known ||
+		!snapshot.Equipment.FieldsKnown {
+		return "event_special_equipment_not_authoritative"
+	}
+	worn := make(map[uint8][]gsitem.Item, len(snapshot.Equipment.Worn))
+	for _, entry := range snapshot.Equipment.Worn {
+		if entry.Item.Room != gsitem.RoomEquip || entry.Item.Y != 0 {
+			continue
+		}
+		slot := entry.Slot
+		if entry.Item.X != slot {
+			slot = entry.Item.X
+		}
+		worn[slot] = append(worn[slot], entry.Item)
+	}
+	wornItem := func(slot uint8, label string) (gsitem.Item, string) {
+		items := worn[slot]
+		switch {
+		case len(items) == 0:
+			return gsitem.Item{}, "event_" + label + "_missing"
+		case len(items) != 1:
+			return gsitem.Item{}, "event_" + label + "_not_authoritative"
+		}
+		item := items[0]
+		if !item.HasSyncFields(gsitem.SyncEquipmentFields) {
+			return gsitem.Item{}, "event_" + label + "_not_authoritative"
+		}
+		return item, ""
+	}
+	exact := func(slot uint8, wanted gsitem.Template, label string) string {
+		item, reason := wornItem(slot, label)
+		if reason != "" {
+			return reason
+		}
+		if item.Template != wanted {
+			return "event_" + label + "_wrong_template"
+		}
+		return ""
+	}
+	mantle, reason := wornItem(gsitem.SlotMantle, "mantle")
+	if reason != "" {
+		return reason
+	}
+	if int(mantle.Template.Genre) != grantqueue.MantleGenre ||
+		int(mantle.Template.Detail) != grantqueue.MantleDetail {
+		return "event_mantle_wrong_template"
+	}
+	tier := manualTierForLevel(snapshot.Character.Level)
+	if tier == 0 {
+		return "event_manual_not_required"
+	}
+	manual, found := manualRuleFor(snapshot.Character.Faction, snapshot.Character.Route, tier)
+	if !found {
+		return "event_manual_template_unavailable"
+	}
+	book := gsitem.Template{Genre: manual.Genre, Detail: manual.Detail,
+		Particular: manual.Particular, Level: manual.ItemLevel}
+	if reason := exact(gsitem.SlotBook, book, "manual"); reason != "" {
+		return reason
+	}
+	if reason := exact(gsitem.SlotZhen, formationTemplate, "formation"); reason != "" {
+		return reason
 	}
 	return ""
 }
@@ -705,6 +780,13 @@ func (b *Bot) rejectActivityOccurrence(window gsactivity.Window, now time.Time, 
 }
 
 func activityReadinessDataPending(reason string) bool {
+	if strings.HasPrefix(reason, "event_") &&
+		strings.HasSuffix(reason, "_not_authoritative") {
+		return true
+	}
+	if strings.HasPrefix(reason, "combat_equipment_not_authoritative:") {
+		return true
+	}
 	switch reason {
 	case "snapshot_builder_unavailable", "character_snapshot_not_authoritative",
 		"character_level_not_authoritative",

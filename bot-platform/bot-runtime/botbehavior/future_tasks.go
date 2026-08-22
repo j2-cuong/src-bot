@@ -67,6 +67,7 @@ const (
 	TaskIDFutureReviveRecovery          TaskID = "FUTURE_REVIVE_RECOVERY"
 	TaskIDFuturePostReviveReconcile     TaskID = "FUTURE_POST_REVIVE_RECONCILE"
 	TaskIDFutureCombatRegroup           TaskID = "FUTURE_COMBAT_REGROUP"
+	TaskIDFutureCombatSurvival          TaskID = "FUTURE_COMBAT_SURVIVAL"
 )
 
 // FutureTaskDefinitions is deliberately separate from CurrentTaskDefinitions
@@ -250,6 +251,10 @@ var FutureTaskDefinitions = []TaskDefinition{
 	futurePhase6Task(TaskIDFutureCombatRegroup, 2170,
 		[]SnapshotKind{SnapshotWorld, SnapshotTeam}, []TaskID{TaskIDFuturePostReviveReconcile},
 		[]LeaseKind{LeaseAction, LeaseMovement}, false, "Regroup with the party leader after combat or revive"),
+	futurePhase6Task(TaskIDFutureCombatSurvival, 2420,
+		[]SnapshotKind{SnapshotCharacter, SnapshotWorld, SnapshotTeam, SnapshotInventory, SnapshotCombat}, nil,
+		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem}, false,
+		"Keep a combat role alive with medicine, retreat, and return formation"),
 }
 
 func FutureTaskDefinition(id TaskID) (TaskDefinition, bool) {

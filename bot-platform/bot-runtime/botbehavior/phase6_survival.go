@@ -1,0 +1,829 @@
+package botbehavior
+
+import (
+	"fmt"
+	"math"
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/grantqueue"
+	"kiemthe/bot-platform/bot-runtime/gscombat"
+	"kiemthe/bot-platform/bot-runtime/gsitem"
+	"kiemthe/bot-platform/bot-runtime/gsmove"
+	"kiemthe/bot-platform/bot-runtime/gsprotocol"
+	"kiemthe/bot-platform/bot-runtime/gsworld"
+	"kiemthe/bot-platform/bot-runtime/mapdata"
+)
+
+const (
+	phase6SurvivalMedicinePermille = uint16(600)
+	phase6SurvivalRetreatPermille  = uint16(300)
+	phase6SurvivalResumePermille   = uint16(800)
+
+	phase6SurvivalPriority       = 2248 // Aura maintenance remains the absolute combat invariant at 2250.
+	phase6SurvivalUseTimeout     = 3 * time.Second
+	phase6SurvivalUseFloor       = 2500 * time.Millisecond
+	phase6SurvivalUseQuarantine  = 4 * time.Second
+	phase6SurvivalGrantCooldown  = 60 * time.Second
+	phase6SurvivalGrantRetry     = 5 * time.Second
+	phase6SurvivalJumpRetry      = 1200 * time.Millisecond
+	phase6SurvivalJumpSettle     = 700 * time.Millisecond
+	phase6SurvivalJumpDistance   = 820.0
+	phase6SurvivalReturnRadius   = 180
+	phase6SurvivalThreatRadius   = uint32(1400)
+	phase6SurvivalThreatScanCap  = 16
+	phase6SurvivalMaxRetreatJump = 3
+)
+
+type phase6SurvivalMode uint8
+
+const (
+	phase6SurvivalNormal phase6SurvivalMode = iota
+	phase6SurvivalRetreating
+	phase6SurvivalRecovering
+	phase6SurvivalReturning
+)
+
+func (mode phase6SurvivalMode) String() string {
+	switch mode {
+	case phase6SurvivalRetreating:
+		return "RETREATING"
+	case phase6SurvivalRecovering:
+		return "RECOVERING"
+	case phase6SurvivalReturning:
+		return "RETURNING"
+	default:
+		return "NORMAL"
+	}
+}
+
+// phase6SurvivalRuntime is intentionally role-local. Every party member owns
+// its medicine decision; a dead or disconnected leader cannot strand the team.
+type phase6SurvivalRuntime struct {
+	mode       phase6SurvivalMode
+	generation uint64
+	mapID      int32
+	startedAt  time.Time
+
+	returnPoint mapdata.Point
+	returnSet   bool
+
+	jumpFrom   mapdata.Point
+	jumpTarget mapdata.Point
+	jumpSentAt time.Time
+	jumpCount  int
+
+	medicineItemID          uint32
+	medicineTemplate        gsitem.Template
+	medicineSentAt          time.Time
+	medicineDeadline        time.Time
+	medicineResultSeen      bool
+	medicineAccepted        bool
+	medicineResultConflict  bool
+	medicineMalformed       bool
+	medicineCooldownUntil   time.Time
+	medicineQuarantineUntil time.Time
+
+	grantRequestID   string
+	grantRequestedAt time.Time
+	grantRetryAt     time.Time
+}
+
+func (b *Bot) registerPhase6SurvivalTask() error {
+	if b == nil || b.scheduler == nil || !b.config.CombatShadow || !b.config.CombatCast {
+		return nil
+	}
+	definition, ok := FutureTaskDefinition(TaskIDFutureCombatSurvival)
+	if !ok {
+		return fmt.Errorf("phase6 survival definition missing")
+	}
+	definition.Dependencies = nil
+	definition.Priority = phase6SurvivalPriority
+	definition.RequiredActivityType = ActivityNone
+	definition.EventConflictPolicy = EventConflictAllow
+	definition.RequiredSnapshots = []SnapshotKind{
+		SnapshotCharacter, SnapshotWorld,
+	}
+	// Reconcile chooses the exact leases for jump, medicine, or return. Keeping
+	// the catalog empty lets an emergency jump proceed while an unrelated item
+	// receipt is draining.
+	definition.RequiredLeases = nil
+	definition.ConflictsWithItemWorkflow = false
+	return b.scheduler.Register(TaskRegistration{
+		Definition: definition,
+		Reconcile:  b.reconcilePhase6Survival,
+		Step:       b.stepPhase6Survival,
+	})
+}
+
+func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.Time) {
+	if b == nil || !b.config.CombatShadow || !b.config.CombatCast {
+		return
+	}
+	character := snapshot.Character
+	if !character.LifeStateKnown || character.LifeState != CharacterLifeAlive || b.lifecycleBlocked {
+		if character.LifeStateKnown && character.LifeState != CharacterLifeAlive {
+			b.phase6Survival.resetActive()
+		}
+		return
+	}
+	self, hp, known := b.phase6SurvivalLife(snapshot)
+	if !known {
+		return
+	}
+	runtime := &b.phase6Survival
+	if runtime.generation != 0 && (runtime.generation != character.CombatGeneration ||
+		runtime.mapID != character.MapID) {
+		runtime.resetActive()
+	}
+	runtime.generation = character.CombatGeneration
+	runtime.mapID = character.MapID
+
+	if runtime.mode != phase6SurvivalNormal && hp >= phase6SurvivalResumePermille {
+		runtime.mode = phase6SurvivalReturning
+	}
+	if hp > phase6SurvivalRetreatPermille || !b.phase6SurvivalCombatContext(now) {
+		return
+	}
+	if runtime.mode == phase6SurvivalNormal || runtime.mode == phase6SurvivalReturning {
+		b.beginPhase6SurvivalRetreat(snapshot, self, now)
+	}
+}
+
+func (b *Bot) beginPhase6SurvivalRetreat(snapshot ServerSnapshot, self gsworld.Entity, now time.Time) {
+	runtime := &b.phase6Survival
+	if !runtime.returnSet {
+		runtime.returnPoint = mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+		if point, ok := b.phase6SurvivalFormationPoint(snapshot); ok {
+			runtime.returnPoint = point
+		}
+		runtime.returnSet = true
+	}
+	runtime.mode = phase6SurvivalRetreating
+	runtime.startedAt = now
+	runtime.jumpCount = 0
+	runtime.jumpSentAt = time.Time{}
+	b.abortPhase6Cast(now, "survival_retreat")
+	b.abortPhase6Buff(now, "survival_retreat")
+	if b.mover != nil {
+		b.mover.Stop(now, "survival_retreat")
+	}
+	b.invalidatePhase6SurvivalCombat(now)
+	if b.log != nil {
+		b.log.Event("COMBAT_SURVIVAL_RETREAT",
+			"life_permille", self.LifePermille,
+			"return_x", runtime.returnPoint.X, "return_y", runtime.returnPoint.Y,
+			"aura_released", false, "outbound", false)
+	}
+}
+
+func (b *Bot) invalidatePhase6SurvivalCombat(now time.Time) {
+	if b == nil {
+		return
+	}
+	targetID := b.phase6RotationHoldNpcID
+	if targetID != 0 && b.phase6PartyMember.PlayerID != 0 {
+		gscombat.ProcessPartyCombatRegistry.InvalidateTarget(
+			b.config.TeamNumber, b.phase6PartyMember, targetID, now,
+		)
+	}
+	b.phase6RotationHoldNpcID = 0
+	b.phase6RotationHoldSince = time.Time{}
+	b.phase6CombatPlanCache = phase6CombatPlanCache{}
+	b.phase6TargetPlanWorldRevision = 0
+	b.releasePhase6Engaged()
+}
+
+func (b *Bot) phase6SurvivalBlocksCombat(snapshot ServerSnapshot, now time.Time) bool {
+	if b == nil || !b.config.CombatShadow || !b.config.CombatCast {
+		return false
+	}
+	if b.phase6Survival.mode != phase6SurvivalNormal {
+		return true
+	}
+	_, hp, known := b.phase6SurvivalLife(snapshot)
+	return known && hp <= phase6SurvivalRetreatPermille && b.phase6SurvivalCombatContext(now)
+}
+
+func (b *Bot) phase6SurvivalCombatContext(now time.Time) bool {
+	if b == nil {
+		return false
+	}
+	if b.pkTransportRestricted(now) || b.phase6PriorityCombatOwner(now) ||
+		b.phase6FollowerCombatActive(now) || b.phase6EngagedClaimed ||
+		b.phase6CombatAttemptPending() || b.phase6RotationHoldNpcID != 0 {
+		return true
+	}
+	if b.selfDefense != nil {
+		_, found := b.selfDefense.AttackerNPCID(now)
+		return found
+	}
+	return false
+}
+
+func (b *Bot) phase6SurvivalLife(snapshot ServerSnapshot) (gsworld.Entity, uint16, bool) {
+	if b == nil || b.world == nil || !snapshot.Character.LifeStateKnown ||
+		snapshot.Character.LifeState != CharacterLifeAlive {
+		return gsworld.Entity{}, 0, false
+	}
+	self, known := b.world.Self()
+	if !known || self.Dead || self.Reviving || !self.HasVitals || self.MaxLife == 0 ||
+		self.LifePermille > 1000 {
+		return gsworld.Entity{}, 0, false
+	}
+	return self, self.LifePermille, true
+}
+
+func (b *Bot) reconcilePhase6Survival(context TaskContext) TaskEvaluation {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return taskWaitingData("survival_snapshot_unavailable")
+	}
+	b.observePhase6SurvivalEmergency(snapshot, context.Now)
+	character := snapshot.Character
+	if !character.LifeStateKnown {
+		return taskWaitingData("survival_life_unknown")
+	}
+	if character.LifeState != CharacterLifeAlive || b.lifecycleBlocked {
+		return taskNotApplicable("survival_not_alive")
+	}
+	_, hp, lifeKnown := b.phase6SurvivalLife(snapshot)
+	if !lifeKnown {
+		return taskWaitingData("survival_vitals_unknown")
+	}
+	runtime := &b.phase6Survival
+	period := fmt.Sprintf("survival:%d:%d", character.CombatGeneration, runtime.startedAt.UnixNano())
+
+	if runtime.medicineItemID != 0 {
+		leases := []LeaseKind{LeaseItem}
+		if runtime.mode != phase6SurvivalNormal {
+			leases = append(leases, LeaseMovement)
+		}
+		return TaskEvaluation{Status: TaskStatusReady, Priority: phase6SurvivalPriority,
+			TriggerReason: "survival_medicine_receipt_reconcile", RequiredLeases: leases,
+			PeriodKey: period, PendingOperation: "survival_medicine"}
+	}
+
+	if runtime.mode == phase6SurvivalReturning {
+		return taskReadyWithLeases("survival_return_due", []LeaseKind{LeaseMovement})
+	}
+	if runtime.mode == phase6SurvivalRetreating {
+		return taskReadyWithLeases("survival_jump_due", []LeaseKind{LeaseAction, LeaseMovement})
+	}
+	if runtime.mode == phase6SurvivalRecovering {
+		if hp >= phase6SurvivalResumePermille {
+			runtime.mode = phase6SurvivalReturning
+			return taskReadyWithLeases("survival_return_due", []LeaseKind{LeaseMovement})
+		}
+		if hp <= phase6SurvivalRetreatPermille && runtime.jumpCount < phase6SurvivalMaxRetreatJump &&
+			(runtime.jumpSentAt.IsZero() || !context.Now.Before(runtime.jumpSentAt.Add(phase6SurvivalJumpRetry))) {
+			return taskReadyWithLeases("survival_jump_retry_due", []LeaseKind{LeaseAction, LeaseMovement})
+		}
+		if hp <= phase6SurvivalMedicinePermille && context.Now.After(runtime.medicineCooldownUntil) &&
+			!context.Now.Before(runtime.medicineQuarantineUntil) {
+			if _, _, found := b.phase6SurvivalMedicine(); found {
+				return taskReadyWithLeases("survival_medicine_due",
+					[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem})
+			}
+			if b.phase6SurvivalGrantDue(context.Now) {
+				return taskReadyWithLeases("survival_medicine_grant_due",
+					[]LeaseKind{LeaseMovement})
+			}
+		}
+		return taskReadyWithLeases("survival_recovering", []LeaseKind{LeaseMovement})
+	}
+
+	combatContext := b.phase6SurvivalCombatContext(context.Now)
+	if !combatContext {
+		return taskNotApplicable("survival_not_needed")
+	}
+	if hp > phase6SurvivalMedicinePermille {
+		if _, _, found := b.phase6SurvivalMedicine(); found {
+			return taskNotApplicable("survival_medicine_stocked")
+		}
+		if b.phase6SurvivalGrantDue(context.Now) {
+			return taskReadyWithLeases("survival_medicine_prefetch_due", []LeaseKind{})
+		}
+		next := runtime.grantRequestedAt.Add(phase6SurvivalGrantCooldown)
+		if runtime.grantRetryAt.After(context.Now) && (next.IsZero() || runtime.grantRetryAt.Before(next)) {
+			next = runtime.grantRetryAt
+		}
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason: "survival_medicine_prefetch_pending", NextEligibleAt: next, PeriodKey: period}
+	}
+	if context.Now.Before(runtime.medicineCooldownUntil) {
+		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "survival_medicine_floor",
+			NextEligibleAt: runtime.medicineCooldownUntil, PeriodKey: period}
+	}
+	if context.Now.Before(runtime.medicineQuarantineUntil) {
+		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "survival_medicine_quarantine",
+			NextEligibleAt: runtime.medicineQuarantineUntil, PeriodKey: period}
+	}
+	if _, _, found := b.phase6SurvivalMedicine(); found {
+		return taskReadyWithLeases("survival_medicine_due", []LeaseKind{LeaseAction, LeaseItem})
+	}
+	if b.phase6SurvivalGrantDue(context.Now) {
+		return taskReadyWithLeases("survival_medicine_grant_due", []LeaseKind{})
+	}
+	next := runtime.grantRequestedAt.Add(phase6SurvivalGrantCooldown)
+	if runtime.grantRetryAt.After(context.Now) && (next.IsZero() || runtime.grantRetryAt.Before(next)) {
+		next = runtime.grantRetryAt
+	}
+	return TaskEvaluation{Status: TaskStatusWaitingExternal, TriggerReason: "survival_medicine_grant_pending",
+		NextEligibleAt: next, PeriodKey: period}
+}
+
+func (b *Bot) stepPhase6Survival(context TaskStepContext) TaskStepResult {
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return TaskStepResult{Status: TaskStatusWaitingData,
+			TriggerReason: "survival_snapshot_unavailable"}
+	}
+	b.observePhase6SurvivalEmergency(snapshot, context.Now)
+	self, hp, lifeKnown := b.phase6SurvivalLife(snapshot)
+	if !lifeKnown {
+		return TaskStepResult{Status: TaskStatusWaitingData,
+			TriggerReason: "survival_vitals_unknown"}
+	}
+	runtime := &b.phase6Survival
+	if runtime.medicineItemID != 0 {
+		return b.stepPhase6SurvivalMedicineReceipt(context.Now)
+	}
+	if runtime.mode == phase6SurvivalRetreating || runtime.mode == phase6SurvivalRecovering &&
+		hp <= phase6SurvivalRetreatPermille && runtime.jumpCount < phase6SurvivalMaxRetreatJump &&
+		(runtime.jumpSentAt.IsZero() || !context.Now.Before(runtime.jumpSentAt.Add(phase6SurvivalJumpRetry))) {
+		return b.stepPhase6SurvivalJump(snapshot, self, context.Now)
+	}
+	if runtime.mode == phase6SurvivalReturning || hp >= phase6SurvivalResumePermille &&
+		runtime.mode != phase6SurvivalNormal {
+		runtime.mode = phase6SurvivalReturning
+		return b.stepPhase6SurvivalReturn(snapshot, self, context.Now)
+	}
+	if hp <= phase6SurvivalMedicinePermille && !context.Now.Before(runtime.medicineCooldownUntil) &&
+		!context.Now.Before(runtime.medicineQuarantineUntil) {
+		if _, _, found := b.phase6SurvivalMedicine(); found {
+			return b.stepPhase6SurvivalUseMedicine(context.Now)
+		}
+		if b.phase6SurvivalGrantDue(context.Now) {
+			return b.stepPhase6SurvivalGrantMedicine(context.Now)
+		}
+	}
+	if runtime.mode == phase6SurvivalNormal && b.phase6SurvivalCombatContext(context.Now) {
+		if _, _, found := b.phase6SurvivalMedicine(); !found && b.phase6SurvivalGrantDue(context.Now) {
+			return b.stepPhase6SurvivalGrantMedicine(context.Now)
+		}
+	}
+	if runtime.mode == phase6SurvivalRecovering {
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
+			TriggerReason: "survival_waiting_recovery", NextEligibleAt: context.Now.Add(taskPollInterval),
+			PendingOperation: "survival_recovery", RetainLeases: []LeaseKind{LeaseMovement}}
+	}
+	return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "survival_not_needed"}
+}
+
+func (b *Bot) stepPhase6SurvivalMedicineReceipt(now time.Time) TaskStepResult {
+	runtime := &b.phase6Survival
+	retained := []LeaseKind{}
+	if runtime.mode != phase6SurvivalNormal {
+		retained = append(retained, LeaseMovement)
+	}
+	if runtime.medicineResultSeen {
+		accepted := runtime.medicineAccepted && !runtime.medicineResultConflict && !runtime.medicineMalformed
+		itemID := runtime.medicineItemID
+		malformed := runtime.medicineMalformed
+		conflict := runtime.medicineResultConflict
+		runtime.clearMedicineFlight()
+		if accepted {
+			runtime.medicineCooldownUntil = now.Add(phase6SurvivalUseFloor)
+			if b.log != nil {
+				b.log.Event("COMBAT_SURVIVAL_MEDICINE_RESULT", "item_id", itemID,
+					"accepted", true, "outbound", true)
+			}
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason: "survival_medicine_accepted", NextEligibleAt: runtime.medicineCooldownUntil,
+				RetainLeases: retained, Result: "authoritative_receipt"}
+		}
+		runtime.medicineQuarantineUntil = now.Add(phase6SurvivalUseQuarantine)
+		if b.log != nil {
+			b.log.Error("COMBAT_SURVIVAL_MEDICINE_RESULT", "item_id", itemID,
+				"accepted", false, "malformed", malformed,
+				"conflict", conflict, "outbound", true)
+		}
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason: "survival_medicine_rejected", NextEligibleAt: runtime.medicineQuarantineUntil,
+			RetainLeases: retained, Result: "authoritative_rejection"}
+	}
+	if !runtime.medicineDeadline.IsZero() && !now.Before(runtime.medicineDeadline) {
+		itemID := runtime.medicineItemID
+		runtime.clearMedicineFlight()
+		runtime.medicineQuarantineUntil = now.Add(phase6SurvivalUseQuarantine)
+		if b.log != nil {
+			b.log.Error("COMBAT_SURVIVAL_MEDICINE_TIMEOUT", "item_id", itemID,
+				"quarantine_ms", phase6SurvivalUseQuarantine.Milliseconds(), "outbound", true)
+		}
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason: "survival_medicine_timeout", NextEligibleAt: runtime.medicineQuarantineUntil,
+			RetainLeases: retained, Result: "timeout_not_success"}
+	}
+	retained = append([]LeaseKind{LeaseItem}, retained...)
+	return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		TriggerReason: "survival_medicine_receipt_pending", NextEligibleAt: now.Add(taskPollInterval),
+		PendingOperation: "survival_medicine", RetainLeases: retained}
+}
+
+func (b *Bot) stepPhase6SurvivalUseMedicine(now time.Time) TaskStepResult {
+	item, revision, found := b.phase6SurvivalMedicine()
+	if !found {
+		return TaskStepResult{Status: TaskStatusReady,
+			TriggerReason: "survival_medicine_moved", Result: "refind_before_write"}
+	}
+	current, currentFound := b.inventory.FindID(item.ID)
+	if !currentFound || current.Template != item.Template || !gsitem.IsBagRoom(current.Room) ||
+		b.inventory.Revision() != revision {
+		return TaskStepResult{Status: TaskStatusReady,
+			TriggerReason: "survival_medicine_moved", Result: "refind_before_write"}
+	}
+	runtime := &b.phase6Survival
+	if b.send == nil {
+		return TaskStepResult{Status: TaskStatusParked,
+			TriggerReason: "survival_medicine_sender_unavailable"}
+	}
+	runtime.beginMedicineFlight(current, now)
+	err := b.send.Send(gsitem.BuildUseItem(current.Room, current.X, current.Y))
+	if err != nil {
+		if SendThrottled(err) {
+			runtime.clearMedicineFlight()
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason: "survival_medicine_send_throttled", NextEligibleAt: b.phase6ThrottleRetryAt(now),
+				Result: "not_sent_retry"}
+		}
+		// A transport error after the write boundary is ambiguous. Keep the item
+		// fenced until the native receipt deadline; never resend immediately.
+		if b.log != nil {
+			b.log.Error("COMBAT_SURVIVAL_MEDICINE_SEND_UNCERTAIN", "item_id", current.ID,
+				"error", err, "outbound", true)
+		}
+	}
+	retained := []LeaseKind{LeaseItem}
+	if runtime.mode != phase6SurvivalNormal {
+		retained = append(retained, LeaseMovement)
+	}
+	if err == nil && b.log != nil {
+		b.log.Event("COMBAT_SURVIVAL_MEDICINE_SENT", "item_id", current.ID,
+			"template", fmt.Sprintf("%d/%d/%d/%d", current.Template.Genre, current.Template.Detail,
+				current.Template.Particular, current.Template.Level),
+			"life_threshold_permille", phase6SurvivalMedicinePermille, "outbound", true)
+	}
+	return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		TriggerReason: "survival_medicine_sent", NextEligibleAt: now.Add(taskPollInterval),
+		PendingOperation: "survival_medicine", RetainLeases: retained, Result: "outbound_pending"}
+}
+
+func (b *Bot) stepPhase6SurvivalGrantMedicine(now time.Time) TaskStepResult {
+	runtime := &b.phase6Survival
+	if b.granter == nil {
+		runtime.grantRetryAt = now.Add(phase6SurvivalGrantRetry)
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
+			TriggerReason: "survival_medicine_granter_unavailable", NextEligibleAt: runtime.grantRetryAt,
+			RetainLeases: b.phase6SurvivalMovementLease()}
+	}
+	template := grantqueue.Template{
+		Genre: int(gsitem.NineTurnRevivalPill.Genre), Detail: int(gsitem.NineTurnRevivalPill.Detail),
+		Particular: int(gsitem.NineTurnRevivalPill.Particular), Level: int(gsitem.NineTurnRevivalPill.Level),
+	}
+	requestID, err := b.granter.RequestItem(b.role, template, 5, now)
+	if err != nil {
+		runtime.grantRetryAt = now.Add(phase6SurvivalGrantRetry)
+		if b.log != nil {
+			b.log.Error("COMBAT_SURVIVAL_MEDICINE_GRANT_FAIL", "error", err)
+		}
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
+			TriggerReason: "survival_medicine_grant_failed", NextEligibleAt: runtime.grantRetryAt,
+			RetainLeases: b.phase6SurvivalMovementLease()}
+	}
+	runtime.grantRequestID = requestID
+	runtime.grantRequestedAt = now
+	runtime.grantRetryAt = time.Time{}
+	if b.log != nil {
+		b.log.Event("COMBAT_SURVIVAL_MEDICINE_GRANT_REQUESTED", "request", requestID,
+			"item", template.String(), "count", 5, "outbound", false)
+	}
+	return TaskStepResult{Status: TaskStatusWaitingExternal,
+		TriggerReason:  "survival_medicine_grant_pending",
+		NextEligibleAt: now.Add(taskPollInterval), PendingOperation: "survival_medicine_grant",
+		RetainLeases: b.phase6SurvivalMovementLease()}
+}
+
+func (b *Bot) stepPhase6SurvivalJump(snapshot ServerSnapshot, self gsworld.Entity, now time.Time) TaskStepResult {
+	target, threatID, ok := b.phase6SurvivalJumpTarget(snapshot, self, now)
+	if !ok {
+		return TaskStepResult{Status: TaskStatusWaitingData,
+			TriggerReason: "survival_jump_target_unavailable", RetainLeases: []LeaseKind{LeaseMovement}}
+	}
+	if b.mover != nil {
+		b.mover.Stop(now, "survival_jump")
+	}
+	if b.send == nil {
+		return TaskStepResult{Status: TaskStatusParked,
+			TriggerReason: "survival_jump_sender_unavailable", RetainLeases: []LeaseKind{LeaseMovement}}
+	}
+	if err := b.send.Send(gsmove.BuildJump(target.X, target.Y)); err != nil {
+		if SendThrottled(err) {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason: "survival_jump_send_throttled", NextEligibleAt: b.phase6ThrottleRetryAt(now),
+				RetainLeases: []LeaseKind{LeaseMovement}, Result: "not_sent_retry"}
+		}
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "survival_jump_send_failed", BlockReason: err.Error(),
+			NextEligibleAt: now.Add(phase6SurvivalJumpRetry), RetainLeases: []LeaseKind{LeaseMovement}}
+	}
+	runtime := &b.phase6Survival
+	runtime.mode = phase6SurvivalRecovering
+	runtime.jumpFrom = mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+	runtime.jumpTarget = target
+	runtime.jumpSentAt = now
+	runtime.jumpCount++
+	b.invalidatePhase6SurvivalCombat(now)
+	if b.log != nil {
+		b.log.Event("COMBAT_SURVIVAL_JUMP", "threat_npc_id", threatID,
+			"from_x", self.Position.X, "from_y", self.Position.Y,
+			"to_x", target.X, "to_y", target.Y, "jump", runtime.jumpCount,
+			"attack_blocked", true, "aura_released", false, "outbound", true)
+	}
+	return TaskStepResult{Status: TaskStatusWaitingSnapshot,
+		TriggerReason: "survival_jump_sent", NextEligibleAt: now.Add(phase6SurvivalJumpSettle),
+		PendingOperation: "survival_jump", RetainLeases: []LeaseKind{LeaseMovement},
+		Result: "outbound_pending"}
+}
+
+func (b *Bot) stepPhase6SurvivalReturn(snapshot ServerSnapshot, self gsworld.Entity, now time.Time) TaskStepResult {
+	runtime := &b.phase6Survival
+	target := runtime.returnPoint
+	if formation, ok := b.phase6SurvivalFormationPoint(snapshot); ok {
+		target = formation
+		runtime.returnPoint = formation
+		runtime.returnSet = true
+	}
+	if !runtime.returnSet {
+		runtime.mode = phase6SurvivalNormal
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason: "survival_return_anchor_unavailable", NextEligibleAt: now.Add(taskPollInterval)}
+	}
+	if phase6DistanceSquared(self.Position, gsworld.Position{X: target.X, Y: target.Y}) <=
+		uint64(phase6SurvivalReturnRadius*phase6SurvivalReturnRadius) {
+		runtime.finishReturn()
+		if b.log != nil {
+			b.log.Event("COMBAT_SURVIVAL_RETURNED", "x", self.Position.X, "y", self.Position.Y,
+				"aura_released", false, "outbound", false)
+		}
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason: "survival_returned", NextEligibleAt: now.Add(taskPollInterval), Result: "formation_restored"}
+	}
+	if b.mover == nil {
+		return TaskStepResult{Status: TaskStatusFailedSafe,
+			TriggerReason: "survival_return_mover_unavailable"}
+	}
+	if b.mover.Busy() {
+		if goal, known := b.mover.Goal(); known && mapdata.Distance(goal, target) > float64(phase6SurvivalReturnRadius) {
+			b.mover.Stop(now, "survival_return_anchor_moved")
+		} else {
+			b.mover.Tick(now)
+			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "survival_return_pending", NextEligibleAt: now.Add(300 * time.Millisecond),
+				PendingOperation: "survival_return", RetainLeases: []LeaseKind{LeaseMovement}}
+		}
+	}
+	if !b.mover.GoTo(now, target, true) {
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "survival_return_refused", BlockReason: "route_unavailable",
+			NextEligibleAt: now.Add(taskPollInterval), RetainLeases: []LeaseKind{LeaseMovement}}
+	}
+	return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		TriggerReason: "survival_return_pending", NextEligibleAt: now.Add(300 * time.Millisecond),
+		PendingOperation: "survival_return", RetainLeases: []LeaseKind{LeaseMovement}}
+}
+
+func (b *Bot) phase6SurvivalMedicine() (gsitem.Item, uint64, bool) {
+	if b == nil || b.inventory == nil {
+		return gsitem.Item{}, 0, false
+	}
+	items, revision := b.inventory.SnapshotWithRevision()
+	for _, template := range []gsitem.Template{gsitem.NineTurnRevivalPill, gsitem.FiveFlowerJadePill} {
+		for _, item := range items {
+			if item.Template == template && gsitem.IsBagRoom(item.Room) &&
+				(!item.HasSyncFields(gsitem.SyncCount) || item.Count > 0) {
+				return item, revision, true
+			}
+		}
+	}
+	return gsitem.Item{}, revision, false
+}
+
+func (b *Bot) phase6SurvivalGrantDue(now time.Time) bool {
+	runtime := &b.phase6Survival
+	if b.granter == nil || now.Before(runtime.grantRetryAt) {
+		return false
+	}
+	return runtime.grantRequestedAt.IsZero() ||
+		!now.Before(runtime.grantRequestedAt.Add(phase6SurvivalGrantCooldown))
+}
+
+func (b *Bot) phase6SurvivalMovementLease() []LeaseKind {
+	if b != nil && b.phase6Survival.mode != phase6SurvivalNormal {
+		return []LeaseKind{LeaseMovement}
+	}
+	return nil
+}
+
+func (b *Bot) phase6SurvivalFormationPoint(snapshot ServerSnapshot) (mapdata.Point, bool) {
+	if b == nil || b.world == nil || !snapshot.Organization.Team.InTeam ||
+		snapshot.Organization.Team.LeaderID == 0 {
+		return mapdata.Point{}, false
+	}
+	self, selfKnown := b.world.Self()
+	if !selfKnown || self.PlayerID == 0 || self.PlayerID == snapshot.Organization.Team.LeaderID {
+		return mapdata.Point{}, false
+	}
+	leader, known := b.world.EntityByPlayerID(snapshot.Organization.Team.LeaderID)
+	if !known || leader.Dead || leader.Reviving || leader.HasVitals && leader.CurrentLife == 0 {
+		return mapdata.Point{}, false
+	}
+	forwardX, forwardY := float64(leader.DeltaX), float64(leader.DeltaY)
+	if forwardX == 0 && forwardY == 0 {
+		forwardX = float64(leader.Position.X - self.Position.X)
+		forwardY = float64(leader.Position.Y - self.Position.Y)
+	}
+	distance := b.config.FollowDistance
+	if distance <= 0 {
+		distance = 180
+	}
+	spacing := b.config.FollowSpacing
+	if spacing <= 0 {
+		spacing = 120
+	}
+	point := partyFormationPoint(
+		mapdata.Point{X: leader.Position.X, Y: leader.Position.Y}, forwardX, forwardY,
+		b.config.TeamPosition, distance, spacing,
+		snapshot.Character.Faction == formationTankerFaction,
+	)
+	if b.follower != nil {
+		point = b.follower.formationPointAtDistance(
+			mapdata.Point{X: self.Position.X, Y: self.Position.Y},
+			mapdata.Point{X: leader.Position.X, Y: leader.Position.Y},
+			mapdata.Point{X: int32(leader.DeltaX), Y: int32(leader.DeltaY)},
+			mapdata.Point{}, leader.Moving(), distance, snapshot.Character.Faction)
+	}
+	return point, true
+}
+
+func (b *Bot) phase6SurvivalJumpTarget(snapshot ServerSnapshot, self gsworld.Entity,
+	now time.Time) (mapdata.Point, uint32, bool) {
+	threat, threatKnown := b.phase6SurvivalThreat(snapshot, self, now)
+	awayX, awayY := 0.0, 0.0
+	threatID := uint32(0)
+	if threatKnown {
+		awayX = float64(self.Position.X - threat.Position.X)
+		awayY = float64(self.Position.Y - threat.Position.Y)
+		threatID = threat.ID
+	}
+	if awayX == 0 && awayY == 0 {
+		angle := float64(phase6StableRoleHash(b.role)%360) * math.Pi / 180
+		awayX, awayY = math.Cos(angle), math.Sin(angle)
+	}
+	awayX, awayY = normalizedFormationHeading(awayX, awayY)
+	angles := [...]float64{0, 0.35, -0.35, 0.70, -0.70}
+	mapID := snapshot.Character.MapID
+	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+	for _, angle := range angles {
+		cosine, sine := math.Cos(angle), math.Sin(angle)
+		directionX := awayX*cosine - awayY*sine
+		directionY := awayX*sine + awayY*cosine
+		candidate := mapdata.Point{
+			X: self.Position.X + int32(math.Round(directionX*phase6SurvivalJumpDistance)),
+			Y: self.Position.Y + int32(math.Round(directionY*phase6SurvivalJumpDistance)),
+		}
+		if b.mover != nil && b.mover.router != nil {
+			if fixed, ok := b.mover.router.NearestWalkable(mapID, candidate); ok {
+				candidate = fixed
+			}
+		}
+		if mapdata.Distance(from, candidate) >= phase6SurvivalJumpDistance*0.45 {
+			return candidate, threatID, true
+		}
+	}
+	return mapdata.Point{}, threatID, false
+}
+
+func (b *Bot) phase6SurvivalThreat(snapshot ServerSnapshot, self gsworld.Entity,
+	now time.Time) (gsworld.Entity, bool) {
+	if b == nil || b.world == nil {
+		return gsworld.Entity{}, false
+	}
+	ids := [...]uint32{0, b.phase6RotationHoldNpcID, b.phase6LeaderHitNpcID}
+	if b.selfDefense != nil {
+		ids[0], _ = b.selfDefense.AttackerNPCID(now)
+	}
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		if entity, known := b.world.Entity(id); known && entity.RegionVisible && !entity.Dead &&
+			(!entity.HasVitals || entity.CurrentLife > 0) {
+			return entity, true
+		}
+	}
+	nearby := b.world.NearbyEntities(gsworld.NearbyEntityQuery{
+		Anchor: self.Position, Radius: phase6SurvivalThreatRadius, Limit: phase6SurvivalThreatScanCap,
+		Generation: snapshot.Character.CombatGeneration,
+	})
+	for _, entity := range nearby {
+		if entity.ID == self.ID || entity.Dead || entity.Reviving ||
+			entity.HasVitals && entity.CurrentLife == 0 || b.phase6PartyMemberNpcID(entity.ID) {
+			continue
+		}
+		if self.HasCurrentCamp && entity.HasCurrentCamp {
+			hostile, known := phase6CurrentCampHostility(self.CurrentCamp, entity.CurrentCamp)
+			if known && hostile {
+				return entity, true
+			}
+		}
+	}
+	return gsworld.Entity{}, false
+}
+
+func phase6StableRoleHash(role string) uint64 {
+	hash := uint64(14695981039346656037)
+	for index := 0; index < len(role); index++ {
+		hash ^= uint64(role[index])
+		hash *= 1099511628211
+	}
+	return hash
+}
+
+func (runtime *phase6SurvivalRuntime) beginMedicineFlight(item gsitem.Item, now time.Time) {
+	runtime.medicineItemID = item.ID
+	runtime.medicineTemplate = item.Template
+	runtime.medicineSentAt = now
+	runtime.medicineDeadline = now.Add(phase6SurvivalUseTimeout)
+	runtime.medicineResultSeen = false
+	runtime.medicineAccepted = false
+	runtime.medicineResultConflict = false
+	runtime.medicineMalformed = false
+}
+
+func (runtime *phase6SurvivalRuntime) clearMedicineFlight() {
+	runtime.medicineItemID = 0
+	runtime.medicineTemplate = gsitem.Template{}
+	runtime.medicineSentAt = time.Time{}
+	runtime.medicineDeadline = time.Time{}
+	runtime.medicineResultSeen = false
+	runtime.medicineAccepted = false
+	runtime.medicineResultConflict = false
+	runtime.medicineMalformed = false
+}
+
+func (runtime *phase6SurvivalRuntime) resetActive() {
+	runtime.mode = phase6SurvivalNormal
+	runtime.startedAt = time.Time{}
+	runtime.returnPoint = mapdata.Point{}
+	runtime.returnSet = false
+	runtime.jumpFrom = mapdata.Point{}
+	runtime.jumpTarget = mapdata.Point{}
+	runtime.jumpSentAt = time.Time{}
+	runtime.jumpCount = 0
+	runtime.clearMedicineFlight()
+}
+
+func (runtime *phase6SurvivalRuntime) finishReturn() {
+	runtime.mode = phase6SurvivalNormal
+	runtime.startedAt = time.Time{}
+	runtime.returnPoint = mapdata.Point{}
+	runtime.returnSet = false
+	runtime.jumpFrom = mapdata.Point{}
+	runtime.jumpTarget = mapdata.Point{}
+	runtime.jumpSentAt = time.Time{}
+	runtime.jumpCount = 0
+}
+
+func (b *Bot) handlePhase6SurvivalPacket(packet gsprotocol.Packet, now time.Time) bool {
+	if b == nil || packet.Protocol != gsitem.ProtocolUseResult || b.phase6Survival.medicineItemID == 0 {
+		return false
+	}
+	runtime := &b.phase6Survival
+	if len(packet.Payload) != 6 || packet.Payload[0] != gsitem.ProtocolUseResult {
+		runtime.medicineMalformed = true
+		runtime.medicineResultSeen = true
+		runtime.medicineDeadline = now
+		return true
+	}
+	itemID := gsprotocol.U32(packet.Payload, 1)
+	if itemID != runtime.medicineItemID {
+		return false
+	}
+	accepted := packet.Payload[5] != 0
+	if runtime.medicineResultSeen && runtime.medicineAccepted != accepted {
+		runtime.medicineResultConflict = true
+	}
+	runtime.medicineResultSeen = true
+	runtime.medicineAccepted = accepted
+	return true
+}

@@ -74,9 +74,13 @@ func ParseCastRequest(payload []byte) (CastRequest, error) {
 	return request, nil
 }
 
-// BuildAura builds a 5-byte c2s_changeauraskill packet. A skill ID of zero
-// asks the server to disable the current aura.
+// BuildAura builds an enable/reassert packet. Zero is deliberately rejected:
+// the bot's support aura is a persistent post-profile invariant and this
+// protocol helper must never provide a disable path to runtime callers.
 func BuildAura(skillID int32) []byte {
+	if skillID <= 0 {
+		return nil
+	}
 	packet := make([]byte, auraPacketSize)
 	packet[0] = ProtocolAuraC2S
 	gsprotocol.PutI32(packet, 1, skillID)

@@ -114,8 +114,10 @@ var (
 	processGovernors   *Governors
 )
 
-// AuraDamageQuota limits the persistent server-side work caused by damage
-// auras. Claims are session-owned and released on death, route change, or close.
+// AuraDamageQuota is retained as a compatibility shell for older configuration
+// and diagnostics. Aura state is mandatory per role, so it must never gate a
+// bot permanently based on fleet occupancy; packet governors still rate-limit
+// the actual outbound skill packet.
 type AuraDamageQuota struct {
 	mu     sync.Mutex
 	limit  int
@@ -335,19 +337,9 @@ func GetProcessAuraDamageQuota(limit int) *AuraDamageQuota {
 }
 
 func (quota *AuraDamageQuota) Acquire(bot *Bot) bool {
-	if quota == nil || bot == nil {
-		return false
-	}
-	quota.mu.Lock()
-	defer quota.mu.Unlock()
-	if _, exists := quota.owners[bot]; exists {
-		return true
-	}
-	if quota.limit <= 0 || len(quota.owners) >= quota.limit {
-		return false
-	}
-	quota.owners[bot] = struct{}{}
-	return true
+	// Every configured aura is a persistent character invariant. Do not use the
+	// old process-wide occupancy cap as an admission gate.
+	return quota != nil && bot != nil
 }
 
 func (quota *AuraDamageQuota) Release(bot *Bot) {
@@ -428,25 +420,14 @@ func (b *Bot) phase6AuraSwitchCommitted(now time.Time) {
 }
 
 func (b *Bot) phase6AuraDamageAllowed(skillID int32) bool {
-	if b == nil || skillID != 78 || b.auraDamageQuota == nil {
-		return true
-	}
-	if b.phase6AuraDamageClaimed {
-		return true
-	}
-	if !b.auraDamageQuota.Acquire(b) {
-		return false
-	}
-	b.phase6AuraDamageClaimed = true
-	return true
+	// Skill 78 is a configured aura, not an optional fleet resource. The shared
+	// combat governor handles packet rate; every eligible role may restore it.
+	return b != nil && skillID > 0
 }
 
 func (b *Bot) releasePhase6AuraDamage() {
-	if b == nil || !b.phase6AuraDamageClaimed {
+	if b == nil {
 		return
-	}
-	if b.auraDamageQuota != nil {
-		b.auraDamageQuota.Release(b)
 	}
 	b.phase6AuraDamageClaimed = false
 }

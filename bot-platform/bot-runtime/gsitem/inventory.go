@@ -63,6 +63,9 @@ var (
 	// talismans accepted by c2s:UseUnlimitedTrans.
 	UnlimitedTeleport195 = Template{Genre: 18, Detail: 1, Particular: 195, Level: 1}
 	UnlimitedTeleport235 = Template{Genre: 18, Detail: 1, Particular: 235, Level: 1}
+	// Combat medicines confirmed from the native item setting.
+	NineTurnRevivalPill = Template{Genre: 17, Detail: 1, Particular: 1, Level: 5}
+	FiveFlowerJadePill  = Template{Genre: 17, Detail: 3, Particular: 1, Level: 5}
 )
 
 const CustomTypeMaker uint8 = 1

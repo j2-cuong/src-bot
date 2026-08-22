@@ -12,6 +12,8 @@
 package botbehavior
 
 import (
+	"strconv"
+	"strings"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/gsactivity"
@@ -23,6 +25,10 @@ const BehaviorProfileCharacterStateOnly = "character-state-only"
 // BehaviorProfileYoulongRollout là hồ sơ đang chạy: character-state-only cộng
 // ĐÚNG hoạt động Mật Thất Du Long. Xem YoulongRolloutConfig.
 const BehaviorProfileYoulongRollout = "youlong-rollout"
+
+// BehaviorProfileEventRollout enables the three scheduled activities that are
+// implemented end to end, while keeping the Youlong fallback available.
+const BehaviorProfileEventRollout = "event-rollout"
 
 // Config gom mọi tham số điều chỉnh hành vi. Tất cả đều sửa được ở một chỗ,
 // không rải hằng số trong thân hàm, để siết tải về gần 0 mà không phải sửa code.
@@ -357,6 +363,98 @@ type Config struct {
 // widening this safe default.
 func DefaultConfig() Config {
 	return YoulongRolloutConfig()
+}
+
+// EventRolloutConfig enables only World Boss, Tong Kim, and Bach Ho Duong from
+// Phase 7. The external calendar is loaded beside loginprobe.exe during
+// startup; the constructor deliberately does not embed event times.
+func EventRolloutConfig() Config {
+	config := YoulongRolloutConfig()
+	reference := baseConfig()
+	config.Phase7Enabled = true
+	config.Phase7ClockEnabled = true
+	config.Phase7WorldBossEnabled = true
+	config.Phase7TongKimEnabled = true
+	config.Phase7BHDEnabled = true
+	config.Phase7QinEnabled = false
+	config.Phase7TerritoryEnabled = false
+	config.Phase7SiegeEnabled = false
+	config.Phase7AcceptUnscheduledEvidence = false
+	config.Phase7ScheduleFile = "activity-schedule.json"
+	config.Phase7ScheduleTimezone = reference.Phase7ScheduleTimezone
+	config.Phase7ScheduleRevision = ""
+	config.Phase7Schedule = gsactivity.ScheduleConfig{}
+	config.Phase7ClockRefreshInterval = reference.Phase7ClockRefreshInterval
+	config.Phase7ClockStaleAfter = reference.Phase7ClockStaleAfter
+	config.Phase7ClockDiscontinuityLimit = reference.Phase7ClockDiscontinuityLimit
+	return config
+}
+
+// IsEventRollout verifies the exact production feature set after the external
+// activity schedule has been loaded. Any extra scheduled activity fails closed.
+func (config Config) IsEventRollout() bool {
+	if !config.Phase7Enabled || !config.Phase7ClockEnabled ||
+		!config.Phase7WorldBossEnabled || !config.Phase7TongKimEnabled ||
+		!config.Phase7BHDEnabled || config.Phase7QinEnabled ||
+		config.Phase7TerritoryEnabled || config.Phase7SiegeEnabled ||
+		config.Phase7AcceptUnscheduledEvidence ||
+		strings.TrimSpace(config.Phase7ScheduleFile) == "" ||
+		strings.TrimSpace(config.Phase7ScheduleTimezone) == "" ||
+		config.Phase7Schedule.Revision == 0 ||
+		strings.TrimSpace(config.Phase7Schedule.Timezone) == "" ||
+		len(config.Phase7Schedule.Activities) == 0 ||
+		config.Phase7ScheduleRevision != strconv.FormatUint(config.Phase7Schedule.Revision, 10) {
+		return false
+	}
+	if config.Phase7Schedule.Timezone != config.Phase7ScheduleTimezone ||
+		config.Phase7ScheduleTimezone != config.AuthoritativeClockTimezone() ||
+		config.Phase7Schedule.Validate() != nil {
+		return false
+	}
+	required := map[gsactivity.ActivityID]bool{
+		gsactivity.ActivityWorldBoss:   false,
+		gsactivity.ActivityTongKim:     false,
+		gsactivity.ActivityBachHoDuong: false,
+	}
+	for _, activity := range config.Phase7Schedule.Activities {
+		group := activity.Activity
+		switch group {
+		case gsactivity.ActivityWorldBoss55, gsactivity.ActivityWorldBoss75,
+			gsactivity.ActivityWorldBoss95:
+			group = gsactivity.ActivityWorldBoss
+		}
+		if activity.Enabled {
+			if _, allowed := required[group]; !allowed {
+				return false
+			}
+			required[group] = true
+		}
+	}
+	for _, enabled := range required {
+		if !enabled {
+			return false
+		}
+	}
+	if !config.Phase8YoulongDirectEnabled || !config.Phase8YoulongHooksReady ||
+		config.Phase8ClockEnabled || config.Phase8ShadowEnabled ||
+		config.Phase8PrestigeDirectEnabled || config.Phase8PrestigeLedgerReady ||
+		config.Phase8BuybackDirectEnabled || config.Phase8BuybackHooksReady ||
+		config.Phase8BuybackLedgerReady || config.ChatEnabled ||
+		!config.CombatShadow || !config.CombatCast || !config.CombatBuff ||
+		!config.CombatGovernorEnabled || config.CombatBudgetPerSecond <= 0 ||
+		config.AuraDamageQuota <= 0 || config.MaxConcurrentEngaged <= 0 {
+		return false
+	}
+	if !config.AuthoritativeClockEnabled() ||
+		config.ServerClockRefreshInterval <= 0 || config.ServerClockStaleAfter <= 0 {
+		return false
+	}
+	return config.ProgressionAllocateEnabled && config.ProgressionBookEnabled &&
+		config.ProgressionFormationEnabled && config.ProgressionAuraEnabled &&
+		config.ProgressionGovernorEnabled && config.ProgressionBudgetPerSecond > 0 &&
+		config.MovementGovernorEnabled && config.DialogGovernorEnabled &&
+		config.ItemGovernorEnabled && config.SnapshotGovernorEnabled &&
+		config.ItemActionLimiterEnabled
 }
 
 // YoulongRolloutConfig mở ĐÚNG một hoạt động trên nền hồ sơ an toàn: Mật Thất

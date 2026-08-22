@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/gspk"
+	"kiemthe/bot-platform/bot-runtime/gsworld"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
 
@@ -251,12 +252,7 @@ func (b *Bot) rallyStep(snapshot ServerSnapshot, context TaskContext) TaskStepRe
 		b.rallyRecovering = true
 		b.rallyRegrouped = false
 		rally.DropStaged(guild, b.role)
-		if b.rallyOnBattlefield() {
-			return b.rallyReviveInPlace(mapID, context.Now)
-		}
-		// Chết ở nơi khác, tức chưa vào được trận: đường vào map vẫn cần một cú
-		// dịch chuyển, vì đổi bản đồ chỉ server làm được.
-		return b.rallyRequestTeleport(mapID, staging, guild, true, context.Now)
+		return b.rallyReviveInPlace(mapID, context.Now)
 	}
 
 	// KẸT #3: ngay sau một cú dịch chuyển, phiên bị dựng lại (map 88 nằm trên
@@ -288,6 +284,14 @@ func (b *Bot) rallyStep(snapshot ServerSnapshot, context TaskContext) TaskStepRe
 		if target, ok := b.rallyLivingTeamAnchor(); ok {
 			b.rallyRecoverySpot = target
 			b.rallyRecoverySet = true
+		}
+		if !b.rallyRecoverySet {
+			if b.mover != nil && b.mover.Busy() {
+				b.mover.Stop(context.Now, "rally_regroup_anchor_unavailable")
+			}
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason:  "rally_regroup_anchor_unavailable",
+				NextEligibleAt: context.Now.Add(rallyRecheckInterval), Result: "hold_and_fight"}
 		}
 		if b.rallyRecoverySet {
 			target := b.rallyRecoverySpot
@@ -353,27 +357,33 @@ func (b *Bot) rallyLivingTeamAnchor() (mapdata.Point, bool) {
 	if b == nil || b.team == nil || b.world == nil {
 		return mapdata.Point{}, false
 	}
-	ids := make([]uint32, 0, len(b.team.Members())+1)
-	if leaderID := b.team.LeaderID(); leaderID != 0 {
-		ids = append(ids, leaderID)
+	self, selfKnown := b.world.Self()
+	leaderID := b.team.LeaderID()
+	if !selfKnown || self.PlayerID == 0 || leaderID == 0 {
+		return mapdata.Point{}, false
+	}
+	if self.PlayerID != leaderID {
+		leader, visible := b.world.EntityByPlayerID(leaderID)
+		if visible && rallyLivingEntity(leader) {
+			return mapdata.Point{X: leader.Position.X, Y: leader.Position.Y}, true
+		}
+		return mapdata.Point{}, false
 	}
 	for _, member := range b.team.Members() {
-		if member.PlayerID != 0 && member.PlayerID != b.team.LeaderID() {
-			ids = append(ids, member.PlayerID)
-		}
-	}
-	self, _ := b.world.Self()
-	for _, playerID := range ids {
-		if playerID == self.PlayerID {
+		if member.PlayerID == 0 || member.PlayerID == self.PlayerID {
 			continue
 		}
-		entity, visible := b.world.EntityByPlayerID(playerID)
-		if visible && entity.ID != 0 && !entity.Dead && !entity.Reviving &&
-			(!entity.HasVitals || entity.CurrentLife > 0) {
+		entity, visible := b.world.EntityByPlayerID(member.PlayerID)
+		if visible && rallyLivingEntity(entity) {
 			return mapdata.Point{X: entity.Position.X, Y: entity.Position.Y}, true
 		}
 	}
 	return mapdata.Point{}, false
+}
+
+func rallyLivingEntity(entity gsworld.Entity) bool {
+	return entity.ID != 0 && !entity.Dead && !entity.Reviving &&
+		(!entity.HasVitals || entity.CurrentLife > 0)
 }
 
 // rallyAdvance cho bot đi bộ vào vòng giao tranh giữa bản đồ.
@@ -446,6 +456,34 @@ func (b *Bot) rallyRequestTeleport(mapID int32, spot mapdata.Point, guild string
 
 	rally := ProcessRally()
 	b.rallyArrivedAt = time.Time{}
+	rallyState := rally.Snapshot("")
+	if rallyState.Active || b.rallyOnBattlefield() {
+		if !rally.MarkRequested(b.role, now, rallyTeleportCooldown) {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason: "rally_unlimited_talisman_queued",
+				BlockReason:   "rally_admission", NextEligibleAt: now.Add(rallyAdmissionRetry)}
+		}
+		if b.traveler == nil {
+			rally.ClearRequest(b.role)
+			return TaskStepResult{Status: TaskStatusFailedSafe,
+				TriggerReason: "rally_unlimited_talisman_unavailable",
+				BlockReason:   "traveler_unavailable"}
+		}
+		b.traveler.TickTo(now, mapID)
+		if err := b.traveler.TakeSendError(); err != nil {
+			rally.ClearRequest(b.role)
+			return TaskStepResult{Status: TaskStatusFailedRetryable,
+				TriggerReason: "rally_unlimited_talisman_failed", BlockReason: err.Error(),
+				NextEligibleAt: now.Add(rallyTeleportCooldown)}
+		}
+		b.rallyTeleportFails = 0
+		b.rallyTeleportAttempts = 0
+		b.log.Event("RALLY_UNLIMITED_TALISMAN", "map_id", mapID,
+			"x", spot.X, "y", spot.Y, "tong", guild, "after_death", afterDeath, "outbound", true)
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason:  "rally_unlimited_talisman_transport",
+			NextEligibleAt: now.Add(rallyAdmissionRetry), Result: "traveler_pending"}
+	}
 	if !rally.MarkRequested(b.role, now, rallyTeleportCooldown) {
 		// KẸT #4: phải là COOLDOWN, không được là WAITING_RECEIPT.
 		//

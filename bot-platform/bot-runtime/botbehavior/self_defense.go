@@ -1235,7 +1235,7 @@ func (b *Bot) selfDefenseTriggerEligible(now time.Time) bool {
 	if b == nil || b.operations == nil || !b.config.CombatShadow || !b.config.CombatCast ||
 		!b.loginReady || b.sessionRecoveryReason != "" || b.lifecycleBlocked ||
 		b.postRevivePending || b.CharacterLifeState() != CharacterLifeAlive ||
-		b.onboarder != nil && b.onboarder.Active() || b.phase7ActivityReservedLocally() {
+		b.onboarder != nil && b.onboarder.Active() || b.phase7ActivityReservedLocally(now) {
 		return false
 	}
 	if b.activityDirector != nil && b.activityDirector.Snapshot().Gate != gsactivity.GateNormal {

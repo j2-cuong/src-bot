@@ -188,7 +188,11 @@ const (
 	TaskPriorityAutoEquip                  = 1470
 	TaskPriorityEnsureMounted              = 1460
 	// Full NPC discovery may burst at login, so onboarding gets the first turns.
-	TaskPriorityRefreshNPCSnapshot = 1450
+	// Full NPC identity is required before an in-range enemy can be validated
+	// for casting. Keep this read-only request above event movement and cast
+	// tasks while a PK controller has queued it; otherwise identity resolution
+	// can sit behind a long movement queue for several seconds.
+	TaskPriorityRefreshNPCSnapshot = 2235
 
 	// Tập kết PK đứng NGAY TRÊN nhóm lập tộc/bang và dưới onboarding.
 	//

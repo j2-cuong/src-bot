@@ -27,17 +27,18 @@ type SnapshotMeta struct {
 
 // ServerSnapshot is the read-only, server-derived input shared by task planners.
 type ServerSnapshot struct {
-	CapturedAt   time.Time
-	Generation   uint64
-	Character    CharacterSnapshot
-	Equipment    EquipmentSnapshot
-	Inventory    InventorySnapshot
-	Resources    ResourcesSnapshot
-	Crafting     CraftingSnapshot
-	Organization OrganizationSnapshot
-	Event        EventSnapshot
-	Combat       gscombat.Snapshot
-	Skills       gsskill.Snapshot
+	CapturedAt    time.Time
+	Generation    uint64
+	WorldRevision uint64
+	Character     CharacterSnapshot
+	Equipment     EquipmentSnapshot
+	Inventory     InventorySnapshot
+	Resources     ResourcesSnapshot
+	Crafting      CraftingSnapshot
+	Organization  OrganizationSnapshot
+	Event         EventSnapshot
+	Combat        gscombat.Snapshot
+	Skills        gsskill.Snapshot
 }
 
 type CharacterLifeState string
@@ -484,6 +485,9 @@ func (builder *ServerSnapshotBuilder) Capture(bot *Bot, now time.Time, generatio
 	if bot != nil {
 		snapshot.Combat = bot.CombatSnapshot()
 		snapshot.Skills = bot.SkillSnapshot()
+		if bot.world != nil {
+			snapshot.WorldRevision = bot.world.Revision()
+		}
 	}
 	loginReady := bot != nil && bot.loginReady
 	snapshotSettled := loginReady && bot.snapshotLogged
@@ -1563,8 +1567,10 @@ func (snapshot ServerSnapshot) Known(kind SnapshotKind) bool {
 
 func (snapshot ServerSnapshot) Revision(kind SnapshotKind) uint64 {
 	switch kind {
-	case SnapshotLogin, SnapshotCharacter, SnapshotWorld:
+	case SnapshotLogin, SnapshotCharacter:
 		return snapshot.Character.Meta.Revision
+	case SnapshotWorld:
+		return snapshot.WorldRevision
 	case SnapshotCombat:
 		return snapshot.Combat.ContentRevision
 	case SnapshotSkills:
@@ -1594,6 +1600,7 @@ func (snapshot ServerSnapshot) MaxRevision() uint64 {
 	maximum := uint64(0)
 	for _, revision := range []uint64{
 		snapshot.Character.Meta.Revision,
+		snapshot.WorldRevision,
 		snapshot.Equipment.Meta.Revision,
 		snapshot.Inventory.Meta.Revision,
 		snapshot.Resources.Meta.Revision,
@@ -1615,6 +1622,7 @@ func (snapshot ServerSnapshot) RevisionKey() string {
 	values := []uint64{
 		snapshot.Generation,
 		snapshot.Character.Meta.Revision,
+		snapshot.WorldRevision,
 		snapshot.Equipment.Meta.Revision,
 		snapshot.Inventory.Meta.Revision,
 		snapshot.Resources.Meta.Revision,
@@ -1726,6 +1734,29 @@ func buildEventSnapshot(bot *Bot, now time.Time) EventSnapshot {
 	if event.ActivityType != ActivityNone {
 		event.PurposeKnown = true
 		event.TeamPurpose = activityTeamPurpose(event.ActivityType)
+	}
+	if !state.HasBinding && bot.worldBoss != nil {
+		serverNow := time.Time{}
+		if event.ServerTimeKnown {
+			serverNow = event.ServerTime
+		}
+		if window, retained := bot.worldBoss.retainedActivityWindow(serverNow); retained {
+			// World Boss has no authoritative per-role run binding. Preserve the
+			// accepted local reservation until EndAt while the Director evaluates
+			// an overlapping candidate such as late Tong Kim.
+			event.ActivityKnown = true
+			event.WindowKnown = true
+			event.ActivityType = ActivityWorldBoss
+			event.ActivityGate = ActivityGateEventReserved
+			event.Active = true
+			event.Window = EventWindowSnapshot{
+				ID: window.OccurrenceID, Active: true,
+				StartsAt: window.ReserveAt, EndsAt: window.EndAt,
+				TeamPurpose: TeamPurposeBoss,
+			}
+			event.PurposeKnown = true
+			event.TeamPurpose = TeamPurposeBoss
+		}
 	}
 	return event
 }
