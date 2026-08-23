@@ -260,9 +260,17 @@ func (t *NPCShopTrigger) EnsureMaterialNearby(now time.Time) (bool, error) {
 		return false, nil
 	}
 	mapID, mapIndex := t.world.MapTemplateID(), t.world.MapIndex()
-	if !t.station.valid() || !t.station.VisualOnly ||
-		t.station.TemplateID != materialVendorTemplateID ||
-		t.station.MapID != mapID || t.station.MapIndex != mapIndex {
+	selectionMatches := t.station.valid() && t.station.VisualOnly &&
+		t.station.TemplateID == materialVendorTemplateID &&
+		t.station.MapID == mapID && t.station.MapIndex == mapIndex &&
+		t.hasReservation && t.reservation.mapID == mapID &&
+		t.reservation.mapIndex == mapIndex &&
+		!stationCellOccupied(mapdata.Cell{X: t.reservation.cellX, Y: t.reservation.cellY},
+			t.world.Entities(), t.world.SelfID())
+	if selectionMatches && !reserveCraftStationCell(t.reservation, t.token, now) {
+		selectionMatches = false
+	}
+	if !selectionMatches {
 		t.releaseStation()
 		spots := staticCraftStationSpots[mapID][materialVendorTemplateID]
 		var npcPoint mapdata.Point
@@ -276,10 +284,11 @@ func (t *NPCShopTrigger) EnsureMaterialNearby(now time.Time) (bool, error) {
 			return false, fmt.Errorf("material vendor %d is unavailable on map %d",
 				materialVendorTemplateID, mapID)
 		}
-		standPoint, found := visualCraftStandPoint(t.mover, mapID, npcPoint,
-			materialVendorTemplateID, t.stableHash())
-		if !found {
-			return false, fmt.Errorf("material vendor stand point is unavailable on map %d", mapID)
+		standPoint, key, reserved := reserveServiceStandPoint(t.world, t.mover, t.token,
+			npcPoint, materialVendorTemplateID, t.world.Entities(), t.stableHash(), now)
+		if !reserved {
+			t.capacityWait = true
+			return false, nil
 		}
 		t.station = craftStationSelection{
 			TemplateID: materialVendorTemplateID,
@@ -291,6 +300,9 @@ func (t *NPCShopTrigger) EnsureMaterialNearby(now time.Time) (bool, error) {
 			NPCPoint:   npcPoint,
 			StandPoint: standPoint,
 		}
+		t.reservation = key
+		t.hasReservation = true
+		t.capacityWait = false
 		if t.log != nil {
 			t.log.Event("CRAFT_STATION_SELECTED",
 				"template", materialVendorTemplateID,
@@ -320,21 +332,6 @@ func (t *NPCShopTrigger) EnsureMaterialNearby(now time.Time) (bool, error) {
 		t.mover.Stop(now, "at_visual_craft_station")
 	}
 	return true, nil
-}
-
-func visualCraftStandPoint(mover *Mover, mapID int32, npcPoint mapdata.Point,
-	templateID uint16, hash uint64) (mapdata.Point, bool) {
-	npcCell := mapdata.PointToCell(npcPoint)
-	var standPoint mapdata.Point
-	found := forEachServiceStandCell(npcCell, hash+uint64(templateID), func(cell mapdata.Cell) bool {
-		point := mapdata.CellCenter(cell)
-		if !walkableServiceStationPoint(mover, mapID, cell, &point) {
-			return false
-		}
-		standPoint = point
-		return true
-	})
-	return standPoint, found
 }
 
 func (t *NPCShopTrigger) SetOwner(role string) {
@@ -448,13 +445,18 @@ func (t *NPCShopTrigger) resetShop(now time.Time, reason string) {
 
 func (t *NPCShopTrigger) keepCurrentStation(shopID int, now time.Time) bool {
 	if !t.station.valid() || !stationSupports(t.station.TemplateID, shopID) ||
-		t.station.MapID != t.world.MapTemplateID() || t.station.MapIndex != t.world.MapIndex() {
+		t.station.MapID != t.world.MapTemplateID() || t.station.MapIndex != t.world.MapIndex() ||
+		!t.hasReservation {
 		return false
 	}
 	npc, found := t.world.Entity(t.station.NPCID)
 	if !found || npc.TemplateID != 0 && npc.TemplateID != t.station.TemplateID ||
 		mapdata.PointToCell(mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}) !=
 			mapdata.PointToCell(t.station.NPCPoint) {
+		return false
+	}
+	if stationCellOccupied(mapdata.Cell{X: t.reservation.cellX, Y: t.reservation.cellY},
+		t.world.Entities(), t.world.SelfID()) {
 		return false
 	}
 	return reserveCraftStationCell(t.reservation, t.token, now)
@@ -644,18 +646,16 @@ func (t *NPCShopTrigger) reserveStation(entity gsworld.Entity, templateID uint16
 // NPC chỉ là chốt VỊ TRÍ để cảnh trong game hợp lý (đứng ở Dã Luyện Đại Sư thì
 // mới được chuyển cường hoá, đứng ở Tiền Trang thì mới được nhận phi phong).
 //
-// Vì thế bán kính lấy theo đúng hợp đồng của server, không lấy theo bán kính đối
-// thoại. Ba chốt phía Lua đều là 16 ô: bot_operations.lua nForgeMasterRange,
-// nCraftMaterialVendorRange và bot_item_grant.lua nMoneyBankRange. Phía Go dùng
-// 14 để chừa hai ô biên an toàn.
+// This is the fleet-wide placement contract for every service NPC: storage,
+// weapon, armor, jewelry, grocery, forge master, and money bank. Active work,
+// ambient hangout, and settled parking all share these rings.
 //
-// Vành cũ chỉ có 28 ô cố định ở bán kính 4 và 6. Một GS có hơn 140 bot, nên 112
-// con không nhận được ô nào: chúng dồn về đúng điểm cấu hình rồi đứng chồng lên
-// nhau, hoặc quay vòng "đổi ô — gửi lại — bị từ chối" (đo 17/08/2026: 1.375 lần
-// FORGE_EXCHANGE_REPOSITION). Đĩa 2..14 cho 8 × (2+3+…+14) = 832 ô ứng viên.
+// Keep the crowd inside the server's exact 8-cell validation range. Rings 2..8
+// provide roughly 200 usable cells after the Euclidean distance and walkability
+// checks, but bots no longer look detached from the service NPC.
 const (
 	serviceStandMinimumRadiusCells = 2
-	serviceStandMaximumRadiusCells = 14
+	serviceStandMaximumRadiusCells = 8
 	// serviceStationBandMPS là cùng một ngưỡng, tính bằng MPS, dùng cho các phép
 	// so khoảng cách không quy về ô.
 	serviceStationBandMPS = float64(serviceStandMaximumRadiusCells * mapdata.CellSize)
@@ -683,11 +683,13 @@ func serviceRingOffset(radius, index int) mapdata.Cell {
 	}
 }
 
-// forEachServiceStandCell duyệt đĩa đứng quanh npcCell theo thứ tự tất định phụ
-// thuộc seed, từ vành trong ra vành ngoài. Trả về true ngay khi visit nhận một ô.
+// This odd stride rotates adjacent spread slots to different cells in a ring.
+const serviceStandSlotStride = 313
+
+// Search inner rings before outer rings. The seed only rotates candidates
+// inside a ring, so distance never grows while a closer cell remains free.
 func forEachServiceStandCell(npcCell mapdata.Cell, seed uint64,
 	visit func(cell mapdata.Cell) bool) bool {
-
 	for radius := serviceStandMinimumRadiusCells; radius <= serviceStandMaximumRadiusCells; radius++ {
 		ringCount := radius * 8
 		start := int((seed + uint64(radius)*131) % uint64(ringCount))
@@ -716,12 +718,17 @@ func reserveServiceStandPoint(world *gsworld.World, mover *Mover, token uint64,
 	npcCell := mapdata.PointToCell(npcPoint)
 	seed := hash + uint64(templateID) + uint64(uint32(npcCell.X))*33 +
 		uint64(uint32(npcCell.Y))*97
+	if mover.config.SpreadSlot > 0 {
+		seed = uint64(mover.config.SpreadSlot-1)*serviceStandSlotStride + uint64(templateID)*131 +
+			uint64(uint32(npcCell.X))*33 + uint64(uint32(npcCell.Y))*97
+	}
 	var standPoint mapdata.Point
 	var standKey craftStationCellKey
 	reserved := forEachServiceStandCell(npcCell, seed, func(cell mapdata.Cell) bool {
 		point := mapdata.CellCenter(cell)
 		if !walkableServiceStationPoint(mover, world.MapTemplateID(), cell, &point) ||
-			staticCraftStationCellOccupied(world.MapTemplateID(), cell) ||
+			!withinServiceStationBand(point, npcPoint) ||
+			configuredServiceStationCellOccupied(mover, world.MapTemplateID(), cell) ||
 			stationCellOccupied(cell, entities, world.SelfID()) {
 			return false
 		}
@@ -747,6 +754,26 @@ func staticCraftStationCellOccupied(mapID int32, cell mapdata.Cell) bool {
 			if mapdata.PointToCell(spot) == cell {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+func configuredServiceStationCellOccupied(mover *Mover, mapID int32, cell mapdata.Cell) bool {
+	if staticCraftStationCellOccupied(mapID, cell) {
+		return true
+	}
+	if mover == nil {
+		return false
+	}
+	for _, spot := range mover.config.ForgeMasterSpots[mapID] {
+		if mapdata.PointToCell(spot) == cell {
+			return true
+		}
+	}
+	for _, spot := range mover.config.MoneyBankSpots[mapID] {
+		if mapdata.PointToCell(spot) == cell {
+			return true
 		}
 	}
 	return false
@@ -846,52 +873,41 @@ func (t *NPCShopTrigger) seekStationSnapshot(self gsworld.Entity, shopID int,
 		t.resetIdentityRequest()
 		return false, nil
 	}
-	spot := target.point
-	found := hasTarget
-	if hasTarget {
-		if t.discoveryStandPoint == (mapdata.Point{}) {
-			pseudoNPC := gsworld.Entity{Position: gsworld.Position{X: target.point.X, Y: target.point.Y}}
-			standPoint, key, reserved := t.reserveStandPoint(
-				pseudoNPC, target.templateID, t.world.Entities(), t.stationHash(), now)
-			if !reserved {
-				t.capacityWait = true
-				return false, nil
-			}
-			t.discoveryStandPoint = standPoint
-			t.reservation = key
-			t.hasReservation = true
-			if t.log != nil {
-				t.log.Event("CRAFT_STATION_DISCOVERY_SLOT",
-					"template", target.templateID,
-					"station", target.name,
-					"shop", shopID,
-					"npc_x", target.point.X,
-					"npc_y", target.point.Y,
-					"stand_x", standPoint.X,
-					"stand_y", standPoint.Y)
-			}
-		}
-		spot = t.discoveryStandPoint
-	}
-	if !found {
-		spot, found = nearestShopSpot(t.spots[t.world.MapTemplateID()], self.Position)
-	}
-	if !found {
+	// Never walk to an unreserved legacy fallback. Every supported city and
+	// village has an authoritative station catalog; unknown maps wait for a
+	// live/catalog target and then fail safe at the bounded discovery limit.
+	if !hasTarget {
 		return false, nil
 	}
+	if t.discoveryStandPoint == (mapdata.Point{}) {
+		pseudoNPC := gsworld.Entity{Position: gsworld.Position{X: target.point.X, Y: target.point.Y}}
+		standPoint, key, reserved := t.reserveStandPoint(
+			pseudoNPC, target.templateID, t.world.Entities(), t.stationHash(), now)
+		if !reserved {
+			t.capacityWait = true
+			return false, nil
+		}
+		t.discoveryStandPoint = standPoint
+		t.reservation = key
+		t.hasReservation = true
+		if t.log != nil {
+			t.log.Event("CRAFT_STATION_DISCOVERY_SLOT",
+				"template", target.templateID,
+				"station", target.name,
+				"shop", shopID,
+				"npc_x", target.point.X,
+				"npc_y", target.point.Y,
+				"stand_x", standPoint.X,
+				"stand_y", standPoint.Y)
+		}
+	}
+	spot := t.discoveryStandPoint
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if hasTarget && mapdata.PointToCell(from) != mapdata.PointToCell(spot) {
+	if mapdata.PointToCell(from) != mapdata.PointToCell(spot) {
 		if t.mover.Busy() {
 			t.mover.Tick(now)
 		} else if !now.Before(t.nextMovementAt) {
 			t.mover.GoToExactCell(now, spot, true)
-			t.nextMovementAt = now.Add(craftStationMoveRetry)
-		}
-	} else if !hasTarget && !withinServiceStationBand(from, spot) {
-		if t.mover.Busy() {
-			t.mover.Tick(now)
-		} else if !now.Before(t.nextMovementAt) {
-			t.mover.GoTo(now, spot, true)
 			t.nextMovementAt = now.Add(craftStationMoveRetry)
 		}
 	} else if t.mover.Busy() {
@@ -981,39 +997,4 @@ func nearestShopSpot(spots []mapdata.Point, from gsworld.Position) (mapdata.Poin
 		}
 	}
 	return best, true
-}
-
-func ensureNearNPCStation(world *gsworld.World, mover *Mover, spots map[int32][]mapdata.Point,
-	templateID uint16, now time.Time, stopReason string) (bool, error) {
-	if world == nil || mover == nil {
-		return false, fmt.Errorf("npc station %d is unavailable", templateID)
-	}
-	self, known := world.Self()
-	if !known {
-		return false, nil
-	}
-	target := mapdata.Point{}
-	if npc, found := world.NearestByTemplate(templateID, self.Position); found {
-		target = mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}
-	} else {
-		var ok bool
-		target, ok = nearestShopSpot(spots[world.MapTemplateID()], self.Position)
-		if !ok {
-			return false, fmt.Errorf("npc station %d is unavailable on map %d",
-				templateID, world.MapTemplateID())
-		}
-	}
-	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if !withinServiceStationBand(from, target) {
-		if mover.Busy() {
-			mover.Tick(now)
-		} else {
-			mover.GoTo(now, target, true)
-		}
-		return false, nil
-	}
-	if mover.Busy() {
-		mover.Stop(now, stopReason)
-	}
-	return true, nil
 }

@@ -18,21 +18,12 @@ const (
 	trainingRallyRefresh   = 10 * time.Minute
 	trainingWaitTimeout    = 4 * time.Minute
 
-	// Số lần watchdog training sửa cục bộ liên tiếp trước khi chấp nhận rằng
-	// chỉ còn rebuild session mới gỡ được.
-	trainingWatchdogReconnectStrikes = 3
-
 	// Khoảng cấp được nhận vào vòng train. Cận trên phải phủ được cấp mà
 	// server cấp cho nhân vật mới (playerevent.lua OnFirstLogin: AddLevel về 90),
 	// nếu không thì trainingDestinationFor luôn trả false và kéo theo
 	// FUTURE_AURA_SELECT + toàn bộ FUTURE_COMBAT_* bị PARK vĩnh viễn.
 	trainingMinLevel = 75
 	trainingMaxLevel = 119
-
-	// trainingProgressionGrace là hạn chờ chuỗi việc cá nhân trước khi mở cổng
-	// luyện cấp bằng mọi giá. Cùng tinh thần với youlongProgressionGrace: sai
-	// thứ tự thì chỉ chậm một nhịp, mất hẳn hoạt động thì tệ hơn.
-	trainingProgressionGrace = 20 * time.Minute
 
 	// trainingLatchGrace là hạn sống của chốt điểm đến sau lần CUỐI admission
 	// còn hợp lệ.
@@ -166,11 +157,6 @@ type TrainingController struct {
 	latchedLevel   uint8
 	admissionValid time.Time
 	lastObservedAt time.Time
-
-	// progressionWaitSince là mốc lần ĐẦU chuỗi việc cá nhân chặn luyện cấp.
-	progressionWaitSince time.Time
-	// Event time does not consume the personal-progression grace window.
-	progressionPausedAt time.Time
 }
 
 func NewTrainingController(bot *Bot) *TrainingController {
@@ -186,6 +172,13 @@ func (c *TrainingController) Observe(snapshot ServerSnapshot, now time.Time) {
 	if c == nil {
 		return
 	}
+	// Bot.Tick and all three scheduler adapters share the same tick timestamp.
+	// Admission is expensive and authoritative; evaluate it once per tick rather
+	// than four times against the identical snapshot.
+	if !now.IsZero() && c.lastObservedAt.Equal(now) {
+		return
+	}
+	c.lastObservedAt = now
 	// Self-defense owns the whole scheduler while handling an incident. Keep the
 	// training phase parked so a temporary map change cannot start a return trip.
 	if c.bot != nil && c.bot.selfDefense != nil && c.bot.selfDefense.OwnsScheduler(now) {
@@ -199,7 +192,6 @@ func (c *TrainingController) Observe(snapshot ServerSnapshot, now time.Time) {
 		return
 	}
 
-	c.lastObservedAt = now
 	c.refreshDestinationLatch(snapshot)
 
 	admission := c.evaluateAdmission(snapshot, now)
@@ -373,12 +365,14 @@ func (c *TrainingController) evaluateAdmission(snapshot ServerSnapshot, now time
 		admission.reason = "activity_snapshot_unknown"
 		return admission
 	} else if !activity.Normal() {
-		c.pauseProgressionClock(now)
 		admission.reason = "activity_gate_" + string(activity.Gate)
 		return admission
 	}
-	c.resumeProgressionClock(now)
 	if reason := minimumCombatProfileBlockReason(snapshot); reason != "" {
+		admission.reason = reason
+		return admission
+	}
+	if reason := requiredEventEquipmentBlockReason(snapshot); reason != "" {
 		admission.reason = reason
 		return admission
 	}
@@ -398,7 +392,7 @@ func (c *TrainingController) evaluateAdmission(snapshot ServerSnapshot, now time
 		admission.reason = reason
 		return admission
 	}
-	if reason := c.personalProgressionBlock(snapshot, now); reason != "" {
+	if reason := c.personalProgressionBlock(snapshot); reason != "" {
 		admission.reason = reason
 		return admission
 	}
@@ -454,7 +448,7 @@ func (c *TrainingController) onboardingSettled() (bool, TaskID) {
 	if c == nil {
 		return false, TaskIDOnboardGrantItems
 	}
-	return taskSetSettled(c.bot, requiredCharacterProfileTaskIDs[:])
+	return requiredCharacterProfileWorkSettled(c.bot)
 }
 
 // personalProgressionBlock giữ luyện cấp SAU chuỗi việc cá nhân.
@@ -466,44 +460,23 @@ func (c *TrainingController) onboardingSettled() (bool, TaskID) {
 // 18:03:38 trong khi BUY_MANTLE còn PARKED và chưa có một sự kiện FORGE_ENHANCE
 // nào — đúng báo cáo "chưa hoàn thành info mà đã ra luyện công rồi".
 //
-// Có đáy: quá trainingProgressionGrace thì mở, vì chuỗi vật phẩm có thể đậu vì
-// lý do ngoài tầm với (thiếu nguyên liệu, cầu ops nghẽn).
-func (c *TrainingController) personalProgressionBlock(snapshot ServerSnapshot, now time.Time) string {
+// Training is idle work. It never bypasses an unfinished personal workflow,
+// even when that workflow has been waiting for a long time.
+func (c *TrainingController) personalProgressionBlock(snapshot ServerSnapshot) string {
 	if c == nil || c.bot == nil {
-		return ""
+		return "personal_progression_runtime_unavailable"
 	}
 	taskID, detail, pending := personalItemWorkGap(c.bot, snapshot)
-	if !pending && c.bot.youlongSettledForDay() {
-		c.progressionWaitSince = time.Time{}
-		return ""
-	}
-	if c.progressionWaitSince.IsZero() {
-		c.progressionWaitSince = now
-	}
-	if !now.Before(c.progressionWaitSince.Add(trainingProgressionGrace)) {
-		return ""
-	}
 	if pending {
 		return "personal_progression_pending_" + string(taskID) + ":" + detail
 	}
-	return "personal_progression_pending_" + string(TaskIDYoulongInstance)
-}
-
-func (c *TrainingController) pauseProgressionClock(now time.Time) {
-	if c == nil || !c.progressionPausedAt.IsZero() {
-		return
+	if reason := mandatorySkillProfileBlockReason(snapshot, c.bot); reason != "" {
+		return "personal_progression_pending_mandatory_skills:" + reason
 	}
-	c.progressionPausedAt = now
-}
-
-func (c *TrainingController) resumeProgressionClock(now time.Time) {
-	if c == nil || c.progressionPausedAt.IsZero() {
-		return
+	if !c.bot.youlongSettledForDay() {
+		return "personal_progression_pending_" + string(TaskIDYoulongInstance)
 	}
-	if !c.progressionWaitSince.IsZero() && now.After(c.progressionPausedAt) {
-		c.progressionWaitSince = c.progressionWaitSince.Add(now.Sub(c.progressionPausedAt))
-	}
-	c.progressionPausedAt = time.Time{}
+	return ""
 }
 
 func (c *TrainingController) itemWorkflowBlock() string {
@@ -1165,11 +1138,6 @@ func (c *TrainingController) setPhase(next trainingPhase, now time.Time, reason 
 	c.phase = next
 	c.phaseSince = now
 	c.phaseReason = reason
-	if c.bot != nil && (next == trainingPhaseFollowing || next == trainingPhaseActive) {
-		// Về được tới đội hình nghĩa là lần sửa cục bộ vừa rồi có tác dụng: xoá
-		// bộ đếm để lần kẹt sau lại được sửa cục bộ trước khi nghĩ tới reconnect.
-		c.bot.trainingWatchdogStrikes = 0
-	}
 	if c.bot != nil {
 		logFSMTransition(c.bot.log, "training", string(previous), string(next), reason,
 			now, enteredAt, "team_number", c.bot.config.TeamNumber,

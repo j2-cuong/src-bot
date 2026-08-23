@@ -257,25 +257,13 @@ func (b *Bot) progressionAuraBlockReason(_ time.Time) string {
 	if b == nil {
 		return "bot_unavailable"
 	}
-	// Aura đã chọn là trạng thái nền xuyên suốt phiên online. Đổi map, chết/hồi
-	// sinh hay vào phụ bản không huỷ ý định; nếu server gỡ state thì task aura
-	// sẽ tự gửi lại sau khi snapshot xác nhận state đã mất.
-	//
-	// Chỉ thao tác CHỌN/ĐỔI aura mới cần gửi packet. Nó không phụ thuộc activity,
-	// onboarding, training hay vị trí, nhưng phải nhường chuỗi hộp thoại vật phẩm:
-	// workflow có thể nhả LeaseAction khi chờ receipt trong khi vẫn giữ Item/Dialog,
-	// nên chỉ LeaseAction không đủ bảo vệ tính nguyên tử của giao dịch.
-	if b.contextGate != nil {
-		state := b.contextGate.State()
-		if state.Held() && runtimeContextBlocksSelfBuff(state.Owner) {
-			return "runtime_context_owned_by:" + string(state.Owner)
-		}
-	}
+	// AURA_ENSURE only changes the active aura id on the GameServer. It does not
+	// open a dialog or mutate inventory, so profile work must never postpone it.
 	return ""
 }
 
 // runtimeContextBlocksSelfBuff keeps ordinary self/team buffs out of item
-// dialogs. Aura selection uses the same narrow gate; combat contexts do not.
+// dialogs. Server-side aura selection does not need this gate.
 func runtimeContextBlocksSelfBuff(owner RuntimeContextOwner) bool {
 	switch owner {
 	case ContextForge, ContextPrestige, ContextBuyback:

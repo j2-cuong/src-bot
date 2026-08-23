@@ -21,7 +21,11 @@ const (
 	minAutomaticCrystalExchangeLevel = 4
 	maxTransferEnhance               = 16
 	forgeCheckpointVersion           = 1
-	forgeStationProofTTL             = 5 * time.Second
+	forgeStationProofTTL             = 2 * time.Minute
+	forgeStationProbePollInterval    = time.Second
+	forgeStationProbeTimeout         = 7 * time.Minute
+	forgeStationRejectBackoffBase    = 15 * time.Second
+	forgeStationRejectBackoffCap     = 5 * time.Minute
 	forgeStationResolveTimeout       = 90 * time.Second
 	forgeStationBackoffBase          = 1 * time.Second
 	// Trần bậc thang chờ chỗ đứng ở quầy. Hạ 30 -> 8 giây: đĩa dịch vụ giờ có 832
@@ -200,6 +204,16 @@ type ForgeController struct {
 	stationProofMapTemplateID int32
 	stationProofSubWorldID    int32
 	stationProofSelfID        uint32
+	stationProbeRequest       string
+	stationProbeDeadline      time.Time
+	stationProbeNextPollAt    time.Time
+	stationProbeMapGeneration uint64
+	stationProbeMapTemplateID int32
+	stationProbeSubWorldID    int32
+	stationProbeSelfID        uint32
+	stationProbeStandPoint    mapdata.Point
+	stationProbeRetryAt       time.Time
+	stationProbeFailures      int
 
 	state      forgeState
 	stateSince time.Time
@@ -450,8 +464,10 @@ func (c *ForgeController) EnsureStation(now time.Time) (bool, error) {
 			"npc_x", c.stationNPCPoint.X, "npc_y", c.stationNPCPoint.Y,
 			"stand_x", c.stationStandPoint.X, "stand_y", c.stationStandPoint.Y)
 	}
-	c.recordStationProof(now)
-	return true, nil
+	if c.validStationProof(now) {
+		return true, nil
+	}
+	return c.ensureServerStationProof(now)
 }
 
 func (c *ForgeController) ensureReservedStation(now time.Time) (bool, error) {
@@ -470,7 +486,9 @@ func (c *ForgeController) ensureReservedStation(now time.Time) (bool, error) {
 	targetCell := mapdata.PointToCell(target)
 	selectionMatches := c.stationHasReservation &&
 		c.stationMapID == c.world.MapTemplateID() && c.stationMapIndex == c.world.MapIndex() &&
-		mapdata.PointToCell(c.stationNPCPoint) == targetCell
+		mapdata.PointToCell(c.stationNPCPoint) == targetCell &&
+		!stationCellOccupied(mapdata.Cell{X: c.stationReservation.cellX,
+			Y: c.stationReservation.cellY}, c.world.Entities(), c.world.SelfID())
 	if selectionMatches && !reserveCraftStationCell(c.stationReservation, c.stationToken, now) {
 		selectionMatches = false
 	}
@@ -540,6 +558,8 @@ func (c *ForgeController) releaseStationReservation() {
 	if c.stationHasReservation {
 		releaseCraftStationCell(c.stationReservation, c.stationToken)
 	}
+	c.clearStationProof()
+	c.clearStationProbe()
 	c.stationMapID = 0
 	c.stationMapIndex = 0
 	c.stationNPCPoint = mapdata.Point{}
@@ -554,6 +574,15 @@ func (c *ForgeController) releaseStationReservation() {
 func (c *ForgeController) StationWaitEligibleAt(now time.Time) time.Time {
 	if c == nil {
 		return now.Add(forgeStationBackoffBase)
+	}
+	if c.stationProbeRetryAt.After(now) {
+		return c.stationProbeRetryAt
+	}
+	if c.stationProbeRequest != "" {
+		if c.stationProbeNextPollAt.After(now) {
+			return c.stationProbeNextPollAt
+		}
+		return now.Add(forgeStationProbePollInterval)
 	}
 	if c.stationWaitBackoffIndex < 1 {
 		c.stationWaitBackoffIndex = 1
@@ -573,15 +602,19 @@ func (c *ForgeController) recordStationProof(now time.Time) {
 		return
 	}
 	self, ok := c.world.Self()
-	if !ok {
+	if !ok || !c.nearForgeStation(self) {
 		c.invalidateStationProof()
 		return
 	}
+	c.clearStationProbe()
+	c.stationReady = true
 	c.stationProofAt = now
 	c.stationProofMapGeneration = c.world.MapGeneration()
 	c.stationProofMapTemplateID = c.world.MapTemplateID()
 	c.stationProofSubWorldID = c.world.MapIndex()
 	c.stationProofSelfID = self.ID
+	c.stationProbeFailures = 0
+	c.stationProbeRetryAt = time.Time{}
 }
 
 func (c *ForgeController) invalidateStationProof() {
@@ -589,6 +622,14 @@ func (c *ForgeController) invalidateStationProof() {
 		return
 	}
 	c.stationReady = false
+	c.clearStationProof()
+	c.clearStationProbe()
+}
+
+func (c *ForgeController) clearStationProof() {
+	if c == nil {
+		return
+	}
 	c.stationProofAt = time.Time{}
 	c.stationProofMapGeneration = 0
 	c.stationProofMapTemplateID = 0
@@ -596,14 +637,31 @@ func (c *ForgeController) invalidateStationProof() {
 	c.stationProofSelfID = 0
 }
 
+func (c *ForgeController) clearStationProbe() {
+	if c == nil {
+		return
+	}
+	c.stationProbeRequest = ""
+	c.stationProbeDeadline = time.Time{}
+	c.stationProbeNextPollAt = time.Time{}
+	c.stationProbeMapGeneration = 0
+	c.stationProbeMapTemplateID = 0
+	c.stationProbeSubWorldID = 0
+	c.stationProbeSelfID = 0
+	c.stationProbeStandPoint = mapdata.Point{}
+}
+
 func (c *ForgeController) validStationProof(now time.Time) bool {
-	if c == nil || c.world == nil || !c.stationReady || c.stationProofAt.IsZero() ||
-		c.world.MapGeneration() != c.stationProofMapGeneration ||
+	if c == nil || c.world == nil || !c.stationReady {
+		return false
+	}
+	if c.stationProofAt.IsZero() {
+		return false
+	}
+	if c.world.MapGeneration() != c.stationProofMapGeneration ||
 		c.world.MapTemplateID() != c.stationProofMapTemplateID ||
 		c.world.MapIndex() != c.stationProofSubWorldID {
-		if c != nil {
-			c.invalidateStationProof()
-		}
+		c.invalidateStationProof()
 		return false
 	}
 	if now.Before(c.stationProofAt) {
@@ -620,9 +678,123 @@ func (c *ForgeController) validStationProof(now time.Time) bool {
 		return false
 	}
 	if now.Sub(c.stationProofAt) > forgeStationProofTTL {
-		c.recordStationProof(now)
+		c.clearStationProof()
+		return false
 	}
 	return true
+}
+
+func (c *ForgeController) ensureServerStationProof(now time.Time) (bool, error) {
+	if c == nil || c.world == nil || !c.stationReady {
+		return false, nil
+	}
+	if c.operations == nil {
+		return false, errors.New("forge station server probe is unavailable")
+	}
+	if c.stationProbeRetryAt.After(now) {
+		return false, nil
+	}
+	if c.stationProbeRequest != "" {
+		if !c.stationProbeContextMatches() {
+			c.clearStationProbe()
+			c.clearStationProof()
+			return false, nil
+		}
+		if c.stationProbeNextPollAt.After(now) {
+			return false, nil
+		}
+		c.stationProbeNextPollAt = now.Add(forgeStationProbePollInterval)
+		status, detail, tracking := inspectAdminOperation(c.operations, c.stationProbeRequest)
+		if tracking != adminOperationTrackingReceipt {
+			if tracking == adminOperationTrackingMissing && !c.stationProbeDeadline.IsZero() &&
+				!now.Before(c.stationProbeDeadline) {
+				c.rejectForgeStation(now, "forge_station_probe_timeout")
+			}
+			return false, nil
+		}
+		requestID := c.stationProbeRequest
+		c.clearStationProbe()
+		if status != "OK" {
+			c.rejectForgeStation(now, detail)
+			return false, nil
+		}
+		c.recordStationProof(now)
+		if !c.validStationProof(now) {
+			return false, nil
+		}
+		c.logEvent("FORGE_STATION_PROBE_OK", "request_id", requestID, "detail", detail)
+		return true, nil
+	}
+	operations, ok := c.operations.(ForgeStationProbeOperations)
+	if !ok {
+		return false, errors.New("forge station server probe is unavailable")
+	}
+	self, known := c.world.Self()
+	if !known || !c.nearForgeStation(self) || !c.allow(now) {
+		return false, nil
+	}
+	requestID, err := operations.RequestForgeStationProbe(c.config.Role, now)
+	if err != nil {
+		return false, fmt.Errorf("request forge station probe: %w", err)
+	}
+	if requestID == "" {
+		return false, errors.New("forge station probe request id is missing")
+	}
+	c.stationProbeRequest = requestID
+	c.stationProbeDeadline = now.Add(forgeStationProbeTimeout)
+	c.stationProbeNextPollAt = now.Add(forgeStationProbePollInterval)
+	c.stationProbeMapGeneration = c.world.MapGeneration()
+	c.stationProbeMapTemplateID = c.world.MapTemplateID()
+	c.stationProbeSubWorldID = c.world.MapIndex()
+	c.stationProbeSelfID = self.ID
+	c.stationProbeStandPoint = c.stationStandPoint
+	c.logEvent("FORGE_STATION_PROBE_REQUESTED", "request_id", requestID,
+		"map_id", c.stationProbeMapTemplateID, "map_index", c.stationProbeSubWorldID,
+		"stand_x", c.stationProbeStandPoint.X, "stand_y", c.stationProbeStandPoint.Y)
+	return false, nil
+}
+
+func (c *ForgeController) stationProbeContextMatches() bool {
+	if c == nil || c.world == nil || c.stationProbeRequest == "" ||
+		c.world.MapGeneration() != c.stationProbeMapGeneration ||
+		c.world.MapTemplateID() != c.stationProbeMapTemplateID ||
+		c.world.MapIndex() != c.stationProbeSubWorldID ||
+		c.stationStandPoint != c.stationProbeStandPoint {
+		return false
+	}
+	self, known := c.world.Self()
+	return known && self.ID == c.stationProbeSelfID && c.nearForgeStation(self)
+}
+
+func (c *ForgeController) rejectForgeStation(now time.Time, detail string) time.Time {
+	if c == nil {
+		return now.Add(forgeStationRejectBackoffBase)
+	}
+	c.invalidateStationProof()
+	c.releaseStationReservation()
+	c.stationProbeFailures++
+	delay := forgeStationRejectBackoffBase
+	for strike := 1; strike < c.stationProbeFailures && delay < forgeStationRejectBackoffCap; strike++ {
+		delay *= 2
+		if delay >= forgeStationRejectBackoffCap {
+			delay = forgeStationRejectBackoffCap
+			break
+		}
+	}
+	c.stationProbeRetryAt = now.Add(delay)
+	c.stationWaitStartedAt = time.Time{}
+	c.stationWaitBackoffIndex = 0
+	c.logError("FORGE_STATION_REJECTED", "detail", detail,
+		"failure", c.stationProbeFailures, "retry_after", delay)
+	return c.stationProbeRetryAt
+}
+
+func forgeStationRejection(detail string) bool {
+	detail = strings.ToLower(strings.TrimSpace(detail))
+	return strings.Contains(detail, "forge_master_not_nearby") ||
+		strings.Contains(detail, "forge_master_absent") ||
+		strings.Contains(detail, "forge_player_position_unavailable") ||
+		strings.Contains(detail, "forge_station_probe")
 }
 
 func (c *ForgeController) nearForgeStation(self gsworld.Entity) bool {
@@ -916,12 +1088,9 @@ func (c *ForgeController) tickExchange(now time.Time) {
 	}
 	if c.operations == nil {
 		c.logError("FORGE_EXCHANGE_FAIL", "error", "admin operations unavailable")
-		c.pendingExchange = nil
-		c.pendingOrigin = ""
 		c.exchangeRetryAt = now.Add(c.config.RetryDelay)
-		if c.state != forgeIdle {
-			c.block(now, "crystal_exchange_admin_unavailable")
-		}
+		c.logEvent("FORGE_EXCHANGE_DEFERRED", "reason", "crystal_exchange_admin_unavailable",
+			"retry_at", c.exchangeRetryAt)
 		return
 	}
 	if !c.arbiter.Acquire(forgeOwner, now) || !c.allow(now) {
@@ -964,10 +1133,12 @@ func (c *ForgeController) submitExchange(request CrystalExchangeRequest, origin 
 	}
 	if err != nil {
 		c.logError("FORGE_EXCHANGE_FAIL", "error", err)
-		c.pendingExchange = nil
-		c.pendingOrigin = ""
+		c.pendingExchange = &request
+		c.pendingOrigin = origin
 		c.exchangeRetryAt = now.Add(c.config.RetryDelay)
 		c.arbiter.Release(forgeOwner)
+		c.logEvent("FORGE_EXCHANGE_DEFERRED", "reason", "request_enqueue_failed",
+			"retry_at", c.exchangeRetryAt)
 		return
 	}
 	c.logEvent("FORGE_EXCHANGE_REQUESTED", "request_id", requestID,
@@ -991,24 +1162,25 @@ func (c *ForgeController) waitExchange(now time.Time) {
 		return
 	}
 	flight.nextPollAt = now.Add(forgeExchangePollInterval)
-	status, detail, receiptFound := c.operations.OperationStatus(flight.requestID)
+	status, detail, tracking := inspectAdminOperation(c.operations, flight.requestID)
+	receiptFound := tracking == adminOperationTrackingReceipt
 	if !flight.receiptOK {
 		if !receiptFound {
-			if !flight.deadline.IsZero() && !now.Before(flight.deadline) {
+			if tracking == adminOperationTrackingMissing && !flight.deadline.IsZero() &&
+				!now.Before(flight.deadline) {
 				c.failExchange(now, "crystal_exchange_receipt_timeout")
 			}
 			return
 		}
 		if status != "OK" {
-			detailLower := strings.ToLower(detail)
-			if strings.Contains(detailLower, "forge_master_not_nearby") ||
-				strings.Contains(detailLower, "forge_master_absent") {
+			if forgeStationRejection(detail) {
 				c.retryExchangeAtStation(now, detail)
 				return
 			}
 			c.failExchange(now, "crystal_exchange_rejected: "+detail)
 			return
 		}
+		c.recordStationProof(now)
 		flight.receiptOK = true
 		flight.deadline = now.Add(c.config.ActionTimeout)
 	}
@@ -1039,15 +1211,9 @@ func (c *ForgeController) waitExchange(now time.Time) {
 	}
 }
 
-// forgeExchangeRepositionLimit chặn vòng "đổi ô rồi gửi lại" vô hạn.
-//
-// Trước đây mỗi lần server trả forge_master_not_nearby thì hàm dưới nhả luôn ô
-// đã đặt, nên lượt sau reserveServiceStandPoint chọn một ô KHÁC trên vành quanh
-// NPC, bot đi sang đó, gửi lại, lại bị từ chối. Đo 17/08/2026: 1.375
-// FORGE_EXCHANGE_REPOSITION, và UyểnThanh lập 130 lần đường đi tới đúng một
-// điểm ở Vĩnh Lạc Trấn — chính là hiện tượng "chạy đi chạy lại cùng 1 vị trí".
-const forgeExchangeRepositionLimit = 3
-
+// A server rejection invalidates the local position proof immediately. The
+// queued exchange is retained, but another mutation cannot be sent until a
+// fresh server probe succeeds after the bounded station backoff.
 func (c *ForgeController) retryExchangeAtStation(now time.Time, detail string) {
 	flight := c.exchangeFlight
 	if flight == nil {
@@ -1061,27 +1227,14 @@ func (c *ForgeController) retryExchangeAtStation(now time.Time, detail string) {
 		"batches", flight.request.Batches,
 		"origin", flight.origin,
 		"attempt", c.exchangeRepositions,
-		"limit", forgeExchangeRepositionLimit,
 		"detail", detail)
-	if c.exchangeRepositions >= forgeExchangeRepositionLimit {
-		// Dời chỗ thêm cũng không cứu được: lỗi nằm ở chốt phía server chứ không
-		// ở chỗ đứng. Bỏ lượt này để workflow lùi có bậc, thay vì quay vòng.
-		c.exchangeRepositions = 0
-		c.failExchange(now, "crystal_exchange_station_rejected: "+detail)
-		return
-	}
 	request := flight.request
 	origin := flight.origin
+	c.exchangeRepositions = 0
 	c.exchangeFlight = nil
 	c.pendingExchange = &request
 	c.pendingOrigin = origin
-	c.exchangeRetryAt = now.Add(forgeExchangeSettleDelay)
-	// GIỮ chỗ đã đặt. Mỗi bot có một ô riêng quanh NPC để không con nào chồng lên
-	// con nào ở Tiền Trang / Dã Luyện Đại Sư; nhả ra rồi đặt lại chỉ làm bot đi
-	// lòng vòng và có thể tranh ô với bot khác. Đứng lại đúng chỗ cũ và thử lại.
-	c.invalidateStationProof()
-	c.stationWaitStartedAt = now
-	c.stationWaitBackoffIndex = 0
+	c.exchangeRetryAt = c.rejectForgeStation(now, detail)
 	c.arbiter.Release(forgeOwner)
 }
 
@@ -1679,8 +1832,8 @@ func (c *ForgeController) submitTransfer(now time.Time) {
 }
 
 func (c *ForgeController) waitTransferReceipt(now time.Time) {
-	status, detail, found := c.operations.OperationStatus(c.transferRequest)
-	if !found {
+	status, detail, tracking := inspectAdminOperation(c.operations, c.transferRequest)
+	if tracking != adminOperationTrackingReceipt {
 		newItem, newOK := c.inventory.FindID(c.newID)
 		_, oldExists := c.inventory.FindID(c.oldID)
 		newSlot, newWorn := exactWornEquipmentSlot(newItem)
@@ -1694,12 +1847,19 @@ func (c *ForgeController) waitTransferReceipt(now time.Time) {
 		// Keep the lane while the GS queue normally owns the request, but fail
 		// boundedly if the receipt channel disappears instead of deadlocking all
 		// later item workflows.
-		if c.expired(now) {
+		if tracking == adminOperationTrackingMissing && c.expired(now) {
 			c.block(now, "enhance_transfer_receipt_timeout")
 		}
 		return
 	}
 	if status != "OK" {
+		if forgeStationRejection(detail) {
+			c.transferRequest = ""
+			c.setState(forgeSubmitTransfer, now)
+			retryAt := c.rejectForgeStation(now, detail)
+			c.parkReplacementForStation(now, "enhance_transfer_station_rejected: "+detail, retryAt)
+			return
+		}
 		reason := "enhance_transfer_rejected: " + detail
 		oldItem, oldExists := c.inventory.FindID(c.oldID)
 		if oldExists && c.matchesSwitchSource(oldItem) {
@@ -1710,8 +1870,25 @@ func (c *ForgeController) waitTransferReceipt(now time.Time) {
 		c.block(now, reason)
 		return
 	}
+	c.recordStationProof(now)
 	c.logEvent("FORGE_TRANSFER_RECEIPT_OK", "request_id", c.transferRequest, "detail", detail)
 	c.setState(forgeWaitTransferSync, now)
+}
+
+func (c *ForgeController) parkReplacementForStation(now time.Time, reason string,
+	retryAt time.Time) {
+
+	if c == nil {
+		return
+	}
+	if !retryAt.After(now) {
+		retryAt = now.Add(forgeStationRejectBackoffBase)
+	}
+	c.blockedBy = reason
+	c.blockedUntil = retryAt
+	c.arbiter.Release(forgeOwner)
+	c.logError("FORGE_REPLACEMENT_STATION_BACKOFF", "reason", reason,
+		"old_id", c.oldID, "new_id", c.newID, "retry_at", retryAt)
 }
 
 func (c *ForgeController) waitTransferSync(now time.Time) {

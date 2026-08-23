@@ -734,10 +734,10 @@ func normalizeWorldBossText(value string) string {
 }
 
 func worldBossAnnouncement(message gschat.Message, now time.Time) (worldBossNotice, bool) {
-	// System announcements are rendered on the "Chung" tab. Depending on the
-	// GS build they arrive as nearby (1) or world (3), so accept both broadcast
-	// channels but never private/tong/kin chatter.
-	if message.Channel != gschat.ChannelWorld && message.Channel != gschat.ChannelNearby {
+	// MsgToGlobal is relayed through GC, then the legacy GS repackages it as the
+	// server-only GM channel. nSrcPlayerId is uninitialized on that old packet,
+	// so authenticate it with the channel and the localized system sender.
+	if message.Channel != gschat.ChannelGM || gschat.Normalize(message.Sender) != "thong bao" {
 		return worldBossNotice{}, false
 	}
 	text := normalizeWorldBossText(message.Text)
@@ -838,6 +838,8 @@ func (c *WorldBossController) register() error {
 		def.Priority += 180
 		def.EventConflictPolicy = EventConflictAllow
 		def.RequiredActivityType = ActivityNone
+		def.RecheckInterval = time.Second
+		def.RecheckSnapshots = []SnapshotKind{SnapshotEvent}
 		id := id
 		if err := c.bot.scheduler.Register(TaskRegistration{Definition: def,
 			Reconcile: func(ctx TaskContext) TaskEvaluation { return c.reconcile(id, ctx) },

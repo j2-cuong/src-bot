@@ -98,6 +98,7 @@ type Window struct {
 	OccurrenceID     string
 	DrainAt          time.Time
 	ReserveAt        time.Time
+	AdmissionUntil   time.Time
 	EndAt            time.Time
 	Priority         int
 	ScheduleRevision uint64
@@ -117,8 +118,14 @@ func (window Window) Validate() error {
 	if window.ReserveAt.Before(window.DrainAt) {
 		return errors.New("gsactivity: reserve time precedes drain time")
 	}
+	if !window.AdmissionUntil.IsZero() && window.AdmissionUntil.Before(window.ReserveAt) {
+		return errors.New("gsactivity: admission deadline precedes reserve time")
+	}
 	if !window.EndAt.After(window.ReserveAt) {
 		return errors.New("gsactivity: window end must follow reserve time")
+	}
+	if !window.AdmissionUntil.IsZero() && window.AdmissionUntil.After(window.EndAt) {
+		return errors.New("gsactivity: admission deadline exceeds window end")
 	}
 	if window.Origin == "" {
 		window.Origin = WindowConfigured
@@ -128,6 +135,13 @@ func (window Window) Validate() error {
 
 func (window Window) Contains(now time.Time) bool {
 	return !now.IsZero() && !now.Before(window.DrainAt) && now.Before(window.EndAt)
+}
+
+func (window Window) AdmissionDeadline() time.Time {
+	if !window.AdmissionUntil.IsZero() {
+		return window.AdmissionUntil
+	}
+	return window.ReserveAt
 }
 
 // RunBinding exists only after authoritative role selection/admission evidence.

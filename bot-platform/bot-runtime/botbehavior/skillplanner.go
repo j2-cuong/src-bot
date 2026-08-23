@@ -821,44 +821,22 @@ func (p *SkillPlanner) tickWaitAdmission(now time.Time, state gschar.State) {
 		return
 	}
 	if !p.allocationAdmission.Poll(p.allocationToken, now) {
-		// XẾP HÀNG PHẢI CÓ ĐÁY.
-		//
-		// MandatoryPending trả về true KHÔNG ĐIỀU KIỆN khi máy đang ở
-		// WAIT_ADMISSION, và cái true đó không chỉ dừng riêng phần cộng điểm: nó
-		// khiến Tick chọn RunOnePreparedBlockNewItems (bỏ qua mọi tác vụ READY có
-		// giữ LeaseItem), nó park cả nhóm FUTURE_PHASE6 với
-		// block_reason=mandatory_skill_planner_pending, và nó làm MOVE trả về
-		// profile_skill_planner_pending. Nói cách khác, một chỗ trong hàng đợi
-		// không xin được sẽ khoá gần như toàn bộ nhân vật.
-		//
-		// Trước đây trạng thái này không có hạn nào cả, nên "không bao giờ tới
-		// lượt" và "kẹt vĩnh viễn" là cùng một thứ. Đo trên phase16 (19/08/2026):
-		// 149 lượt vào WAIT_ADMISSION nhưng chỉ 148 lượt tới TRIGGERED. Đúng một
-		// nhân vật ở lại — TiểuLongNữ, char_id=10c2822e32c8 — vào WAIT_ADMISSION
-		// lúc 02:33:34.889 và KHÔNG có thêm một dòng fsm=skill_planner nào trong
-		// 24 phút còn lại. Cùng lúc đó EQUIP_NEW_EQUIPMENT của nhân vật này nằm
-		// READY với progress_age_ms lên tới 1.166.063 và lease_acquired_window=0,
-		// còn FUTURE_TRAIN_MOVE_ROUTE và MOVE đều mang lý do *skill_planner_pending.
-		// Người vận hành thấy đúng hậu quả: nhân vật đứng im ở Tiền Trang Vân
-		// Trung Trấn, không chế đồ, không cường hoá, không đeo gì.
-		//
-		// Hết hạn thì THẢ, không phải chờ thêm: trả lại chỗ trong hàng, về IDLE.
-		// tickIDLE sẽ đánh giá lại và xếp hàng lần nữa nếu vẫn còn việc, nhưng
-		// lần này với một mốc queuedAt mới nên nhánh "oldest" của
-		// SkillAllocationAdmission.promoteLocked có cơ hội chọn nó. Trong lúc chờ
-		// lượt sau, mọi tác vụ khác của nhân vật chạy bình thường — cộng điểm
-		// muộn vài phút rẻ hơn hẳn một nhân vật chết đứng cả phiên.
-		if !p.allocationQueuedAt.IsZero() &&
-			now.Sub(p.allocationQueuedAt) >= skillAllocationWaitLimit {
-			waited := now.Sub(p.allocationQueuedAt)
-			p.log.Error("SKILL_ALLOC_ADMISSION_TIMEOUT",
-				"spent", p.allocationSpent,
-				"waited_seconds", int(waited.Seconds()),
-				"limit_seconds", int(skillAllocationWaitLimit.Seconds()),
-				"action", "release_and_reevaluate", "outbound", false)
-			p.releaseAllocationAdmission(now)
-			p.changeKey = ""
-			p.setState(now, SkillPlannerIDLE)
+		if p.allocationAdmission.Contains(p.allocationToken, now) {
+			return
+		}
+		waited := now.Sub(p.allocationQueuedAt)
+		p.log.Error("SKILL_ALLOC_ADMISSION_LOST",
+			"spent", p.allocationSpent,
+			"waited_seconds", int(waited.Seconds()),
+			"action", "requeue_missing_token", "outbound", false)
+		p.allocationQueuedAt = now
+		p.allocationToken, p.allocationHeld = p.allocationAdmission.Enqueue(
+			p.role, p.allocationSpent, now)
+		p.allocationQueued = !p.allocationHeld
+		if p.allocationHeld {
+			p.log.Event("SKILL_ALLOC_ADMISSION_GRANTED", "spent", p.allocationSpent,
+				"wait_ms", int64(0), "outbound", false)
+			p.beginRun(now, p.stateReason, state)
 		}
 		return
 	}
@@ -1066,8 +1044,8 @@ func (p *SkillPlanner) nextResetGeneration(now time.Time, level byte) uint64 {
 // tickWaitResetReceipt chờ biên nhận bridge. Biên nhận KHÔNG phải trạng thái
 // game: applied/already_done mới sang WAIT_RESET_STATE, rejected là chết cứng.
 func (p *SkillPlanner) tickWaitResetReceipt(now time.Time, snapshot gsskill.Snapshot) {
-	status, detail, found := p.operations.OperationStatus(p.resetRequestID)
-	if !found {
+	status, detail, tracking := inspectAdminOperation(p.operations, p.resetRequestID)
+	if tracking != adminOperationTrackingReceipt {
 		if p.resetStateConfirmed(snapshot) {
 			p.dangerous = true
 			p.setState(now, SkillPlannerPlan)
@@ -1075,7 +1053,7 @@ func (p *SkillPlanner) tickWaitResetReceipt(now time.Time, snapshot gsskill.Snap
 				"reason", "authoritative_state_without_receipt", "outbound", false)
 			return
 		}
-		if now.After(p.resetDeadline) {
+		if tracking == adminOperationTrackingMissing && now.After(p.resetDeadline) {
 			p.retryReset(now, "reset_receipt_timeout")
 		}
 		return
@@ -1524,9 +1502,9 @@ func (p *SkillPlanner) tickBookEnsure(now time.Time) {
 		p.log.Event("SKILL_BOOK_PURCHASE_REQUESTED", "request", requestID,
 			"wanted", bookTemplateString(p.bookWanted), "outbound", true)
 	case bookStageWaitPurchase:
-		status, detail, found := p.operations.OperationStatus(p.bookRequestID)
-		if !found {
-			if now.After(p.bookDeadline) {
+		status, detail, tracking := inspectAdminOperation(p.operations, p.bookRequestID)
+		if tracking != adminOperationTrackingReceipt {
+			if tracking == adminOperationTrackingMissing && now.After(p.bookDeadline) {
 				p.finishBookDeferred(now, "book_purchase_receipt_timeout", skillPlannerBookRetryDelay)
 			}
 			return
@@ -1618,9 +1596,9 @@ func (p *SkillPlanner) tickBookTrain(now time.Time) {
 	// without turning a reconnect into an unbounded training loop.
 	switch p.bookStage {
 	case bookStageWaitTrainReceipt:
-		status, detail, found := p.operations.OperationStatus(p.bookTrainRequestID)
-		if !found {
-			if now.After(p.bookTrainDeadline) {
+		status, detail, tracking := inspectAdminOperation(p.operations, p.bookTrainRequestID)
+		if tracking != adminOperationTrackingReceipt {
+			if tracking == adminOperationTrackingMissing && now.After(p.bookTrainDeadline) {
 				if p.bookTrainRetries >= 1 {
 					p.finishBookDeferred(now, "book_train_receipt_timeout", skillPlannerBookRetryDelay)
 					return
@@ -2109,12 +2087,7 @@ func (p *SkillPlanner) MandatoryPending(now time.Time) bool {
 		return false
 	}
 	if p.state == SkillPlannerWaitAdmission {
-		// Chỉ giữ "bắt buộc" trong đúng cửa sổ chờ có hạn. Quá hạn thì hàng đợi
-		// coi như hỏng và nhân vật phải được trả tự do ngay trong nhịp này, không
-		// đợi tickWaitAdmission chạy — Tick của planner có thể đang bị chính các
-		// cổng ở bot.Tick đóng lại. Xem tickWaitAdmission.
-		return p.allocationQueuedAt.IsZero() ||
-			now.Sub(p.allocationQueuedAt) < skillAllocationWaitLimit
+		return true
 	}
 	if p.state != SkillPlannerIDLE {
 		return false
@@ -2140,6 +2113,16 @@ func (p *SkillPlanner) MandatoryPending(now time.Time) bool {
 	key := fmt.Sprintf("l=%d|q=%t|r=%d|%t", state.Level, p.quest110Done(),
 		snapshot.ContentRevision, true)
 	return key != p.resolvedKey
+}
+
+// BlocksNewItemWork is narrower than MandatoryPending. A planner that is only
+// queued for admission still has its old skill table, so profile item work can
+// continue while activities remain blocked by MandatoryPending.
+func (p *SkillPlanner) BlocksNewItemWork(now time.Time) bool {
+	if p == nil || p.state == SkillPlannerWaitAdmission {
+		return false
+	}
+	return p.MandatoryPending(now)
 }
 
 func (p *SkillPlanner) Diagnostics(now time.Time) (state, reason string, ageSeconds int64, failure string) {

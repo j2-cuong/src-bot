@@ -129,6 +129,8 @@ func (controller *BaiHuTangController) register() error {
 		definition.SafeZoneRequired = false
 		definition.WatchdogTimeout = bhdWatchdog
 		definition.Priority = bhdPriority(id)
+		definition.RecheckInterval = time.Second
+		definition.RecheckSnapshots = []SnapshotKind{SnapshotEvent}
 		definition.RequiredSnapshots = []SnapshotKind{
 			SnapshotCharacter, SnapshotWorld, SnapshotTeam, SnapshotEvent,
 		}

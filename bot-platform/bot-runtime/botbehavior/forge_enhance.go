@@ -144,6 +144,9 @@ func (c *ForgeController) enhancementWorkflowRetryAt() time.Time {
 	if c.enhanceYieldUntil.After(retryAt) {
 		retryAt = c.enhanceYieldUntil
 	}
+	if c.stationProbeRetryAt.After(retryAt) {
+		retryAt = c.stationProbeRetryAt
+	}
 	return retryAt
 }
 
@@ -263,7 +266,8 @@ func (c *ForgeController) WorkPending(now time.Time) bool {
 // giữa hai bước, tức nó đến từ một lần thất bại chứ không từ nhịp cắt lượt.
 func (c *ForgeController) workflowBackoffBeyondSlice(now time.Time) bool {
 	limit := now.Add(forgeEnhancementSliceYield)
-	return c.enhanceRetryAt.After(limit) || c.exchangeRetryAt.After(limit)
+	return c.enhanceRetryAt.After(limit) || c.exchangeRetryAt.After(limit) ||
+		c.stationProbeRetryAt.After(limit)
 }
 
 // planNextEnhancementAction keeps crystal conversion and direct enhancement on
@@ -688,17 +692,23 @@ func (c *ForgeController) submitEnhance(now time.Time) {
 }
 
 func (c *ForgeController) waitEnhanceReceipt(now time.Time) {
-	status, detail, found := c.operations.OperationStatus(c.enhanceRequest)
-	if !found {
-		if deadlineReached(now, c.enhanceReceiptDeadline) {
+	status, detail, tracking := inspectAdminOperation(c.operations, c.enhanceRequest)
+	if tracking != adminOperationTrackingReceipt {
+		if tracking == adminOperationTrackingMissing && deadlineReached(now, c.enhanceReceiptDeadline) {
 			c.suppressEnhance(now, "enhance_direct_receipt_timeout", c.inventory.Snapshot())
 		}
 		return
 	}
 	if status != "OK" {
+		if forgeStationRejection(detail) {
+			retryAt := c.rejectForgeStation(now, detail)
+			c.deferEnhanceAtStation(now, "enhance_direct_station_rejected: "+detail, retryAt)
+			return
+		}
 		c.suppressEnhance(now, "enhance_direct_rejected: "+detail, c.inventory.Snapshot())
 		return
 	}
+	c.recordStationProof(now)
 	c.logEvent("FORGE_ENHANCE_DIRECT_RECEIPT_OK", "request_id", c.enhanceRequest,
 		"detail", detail)
 	c.enhanceReceiptConfirmed = true
@@ -776,6 +786,20 @@ func (c *ForgeController) suppressEnhance(now time.Time, reason string, items []
 	c.enhanceSuppressedUntil = now.Add(delay)
 	c.failEnhance(now, reason)
 	c.enhanceRetryAt = now.Add(delay)
+}
+
+// deferEnhanceAtStation handles a location-proof rejection before the server
+// mutates equipment. Keep the current item slice, but release the item lane so
+// movement can establish a fresh station proof after the short station backoff.
+func (c *ForgeController) deferEnhanceAtStation(now time.Time, reason string, retryAt time.Time) {
+	c.logError("FORGE_ENHANCE_STATION_DEFERRED", "reason", reason,
+		"request_id", c.enhanceRequest,
+		"equipment_id", c.enhancePlan.equipmentID,
+		"target", c.enhancePlan.targetEnhance,
+		"retry_at", retryAt.Format(time.RFC3339Nano))
+	c.enhanceRetryAt = retryAt
+	c.reset()
+	c.arbiter.Release(forgeOwner)
 }
 
 // fenceEnhanceReceipt terminates controller ownership after an authoritative OK

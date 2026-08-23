@@ -63,6 +63,7 @@ type shardBridgeRequest struct {
 	FromEnhance     uint8                               `json:"from_enhance,omitempty"`
 	TargetEnhance   uint8                               `json:"target_enhance,omitempty"`
 	ExpectedEnhance uint8                               `json:"expected_enhance,omitempty"`
+	SkillID         int32                               `json:"skill_id,omitempty"`
 	Level           uint8                               `json:"level,omitempty"`
 	Faction         uint8                               `json:"faction,omitempty"`
 	Route           uint8                               `json:"route,omitempty"`
@@ -95,6 +96,7 @@ type shardBridgeResponse struct {
 	Status        string                              `json:"status,omitempty"`
 	Detail        string                              `json:"detail,omitempty"`
 	Found         bool                                `json:"found,omitempty"`
+	Pending       bool                                `json:"pending,omitempty"`
 	Granted       bool                                `json:"granted,omitempty"`
 	Incident      adminqueue.DefenseIncident          `json:"incident,omitempty"`
 	Buyback       adminqueue.ActivityBuybackCandidate `json:"buyback,omitempty"`
@@ -235,6 +237,8 @@ func (broker *shardBridgeBroker) process(input shardBridgeRequest) (response sha
 		requestID, err = broker.admin.RequestRecycleCraftItemsWithID(input.IdempotencyKey, input.Role, input.ItemIDs, now)
 	case "admin_kimte":
 		requestID, err = broker.admin.RequestKimTeWithID(input.IdempotencyKey, input.Role, input.EquipmentID, now)
+	case "admin_forge_station_probe":
+		requestID, err = broker.admin.RequestForgeStationProbeWithID(input.IdempotencyKey, input.Role, now)
 	case "admin_exchange":
 		requestID, err = broker.admin.RequestCrystalExchangeWithID(input.IdempotencyKey, input.Role, input.FromLevel, input.ToLevel, input.Bind, input.Batches, now)
 	case "admin_exchange_from":
@@ -253,6 +257,9 @@ func (broker *shardBridgeBroker) process(input shardBridgeRequest) (response sha
 		requestID, err = broker.admin.RequestSkillBookPurchaseWithID(input.IdempotencyKey, input.Role, input.Faction, input.Route, input.Level, now)
 	case "admin_book_train":
 		requestID, err = broker.admin.RequestSkillBookTrainWithID(input.IdempotencyKey, input.Role, now)
+	case "admin_aura_ensure":
+		requestID, err = broker.admin.RequestAuraEnsureWithID(
+			input.IdempotencyKey, input.Role, input.SkillID, now)
 	case "admin_reset_pk":
 		requestID, err = broker.admin.RequestResetPKValueWithID(input.IdempotencyKey, input.Role,
 			input.ExpectedPK, input.Generation, now)
@@ -286,6 +293,9 @@ func (broker *shardBridgeBroker) process(input shardBridgeRequest) (response sha
 		return response
 	case "admin_status":
 		response.Status, response.Detail, response.Found = broker.admin.OperationStatus(input.RequestID)
+		return response
+	case "admin_pending":
+		response.Pending, response.Found = broker.admin.OperationPending(input.RequestID)
 		return response
 	case "admin_daily_granted":
 		response.Granted = broker.admin.DailyResourceGranted(input.TeamNumber, input.Role, now)
@@ -329,9 +339,9 @@ func shardBridgeMutation(action string) bool {
 	switch action {
 	case "grant_item", "grant_mantle", "grant_cash", "admin_lifeskill", "admin_daily", "admin_craft_cash",
 		"admin_craft_targets",
-		"admin_recycle", "admin_kimte", "admin_exchange", "admin_exchange_from", "admin_enhance",
+		"admin_recycle", "admin_kimte", "admin_forge_station_probe", "admin_exchange", "admin_exchange_from", "admin_enhance",
 		"admin_transfer", "admin_reset_skill", "admin_book_purchase", "admin_book_train",
-		"admin_reset_pk", "activity_buyback_request", "defense_publish",
+		"admin_aura_ensure", "admin_reset_pk", "activity_buyback_request", "defense_publish",
 		"admin_rally_teleport", "admin_rally_revive":
 		return true
 	default:
@@ -421,12 +431,13 @@ type shardBridgePending struct {
 }
 
 type shardBridgeLocalStatus struct {
-	forwarded bool
-	status    string
-	detail    string
-	signature string
-	expiresAt time.Time
-	updatedAt time.Time
+	forwarded       bool
+	status          string
+	detail          string
+	signature       string
+	remoteRequestID string
+	expiresAt       time.Time
+	updatedAt       time.Time
 }
 
 type shardBridgeReadRequest struct {
@@ -558,7 +569,7 @@ func (client *shardBridgeClient) flushOnline(ctx context.Context) {
 func (client *shardBridgeClient) call(ctx context.Context, input shardBridgeRequest) (shardBridgeResponse, error) {
 	timeout := 750 * time.Millisecond
 	switch input.Action {
-	case "admin_status", "admin_daily_granted", "defense_active", "activity_buyback_effect":
+	case "admin_status", "admin_pending", "admin_daily_granted", "defense_active", "activity_buyback_effect":
 		timeout = 250 * time.Millisecond
 		select {
 		case client.readSlots <- struct{}{}:
@@ -730,6 +741,13 @@ func (client *shardBridgeClient) refreshRead(ctx context.Context, pending shardB
 		} else {
 			entry.refreshAt = now.Add(250 * time.Millisecond)
 		}
+	case "admin_pending":
+		if output.Found && !output.Pending {
+			client.releaseMutationFenceLocked(pending.input.RequestID)
+			entry.refreshAt = now.Add(10 * time.Minute)
+		} else {
+			entry.refreshAt = now.Add(250 * time.Millisecond)
+		}
 	case "admin_daily_granted":
 		if output.Granted {
 			entry.refreshAt = now.Add(24 * time.Hour)
@@ -782,16 +800,16 @@ func (client *shardBridgeClient) cachedRead(key string, input shardBridgeRequest
 func (client *shardBridgeClient) forwardMutation(ctx context.Context, pending shardBridgePending) {
 	issuedAt := time.Unix(0, pending.input.NowUnixNano)
 	if time.Since(issuedAt) > shardBridgeMutationFence {
-		client.setLocalStatus(pending.requestID, "REJECTED", "bridge_unavailable_timeout", false)
+		client.setDefinitiveRejection(pending.requestID, "bridge_unavailable_timeout")
 		return
 	}
 	output, err := client.call(ctx, pending.input)
 	if err == nil {
-		if output.RequestID != pending.requestID {
-			client.setLocalStatus(pending.requestID, "REJECTED", "bridge_request_id_mismatch", false)
+		if output.RequestID == "" {
+			client.setDefinitiveRejection(pending.requestID, "bridge_request_id_missing")
 			return
 		}
-		client.setLocalStatus(pending.requestID, "", "", true)
+		client.setForwardedStatus(pending.requestID, output.RequestID)
 		return
 	}
 	if output.Error != "" && output.Error != "shard bridge mutation queue is full" {
@@ -815,7 +833,7 @@ func (client *shardBridgeClient) scheduleMutationRetry(ctx context.Context, pend
 	select {
 	case client.mutationRetry <- struct{}{}:
 	default:
-		client.setLocalStatus(pending.requestID, "REJECTED", "bridge_retry_capacity_full", false)
+		client.setDefinitiveRejection(pending.requestID, "bridge_retry_capacity_full")
 		return
 	}
 	time.AfterFunc(pending.backoff, func() {
@@ -826,19 +844,20 @@ func (client *shardBridgeClient) scheduleMutationRetry(ctx context.Context, pend
 		case client.mutationQueue <- pending:
 			return
 		default:
-			client.setLocalStatus(pending.requestID, "REJECTED", "bridge_retry_queue_full", false)
+			client.setDefinitiveRejection(pending.requestID, "bridge_retry_queue_full")
 		}
 	})
 }
 
-func (client *shardBridgeClient) setLocalStatus(requestID, status, detail string, forwarded bool) {
+func (client *shardBridgeClient) setForwardedStatus(localRequestID, remoteRequestID string) {
 	client.mu.Lock()
-	if existing, exists := client.statuses[requestID]; exists {
-		existing.forwarded = forwarded
-		existing.status = status
-		existing.detail = detail
+	if existing, exists := client.statuses[localRequestID]; exists {
+		existing.forwarded = true
+		existing.status = ""
+		existing.detail = ""
+		existing.remoteRequestID = remoteRequestID
 		existing.updatedAt = time.Now()
-		client.statuses[requestID] = existing
+		client.statuses[localRequestID] = existing
 	}
 	client.mu.Unlock()
 }
@@ -857,11 +876,22 @@ func (client *shardBridgeClient) setDefinitiveRejection(requestID, detail string
 }
 
 func (client *shardBridgeClient) releaseMutationFenceLocked(requestID string) {
-	status, exists := client.statuses[requestID]
+	localRequestID := requestID
+	status, exists := client.statuses[localRequestID]
+	if !exists {
+		for candidateID, candidate := range client.statuses {
+			if candidate.remoteRequestID == requestID {
+				localRequestID = candidateID
+				status = candidate
+				exists = true
+				break
+			}
+		}
+	}
 	if !exists || status.signature == "" {
 		return
 	}
-	if client.mutationKeys[status.signature] == requestID {
+	if client.mutationKeys[status.signature] == localRequestID {
 		delete(client.mutationKeys, status.signature)
 	}
 }
@@ -1005,6 +1035,9 @@ func (client *shardBridgeClient) RequestRecycleCraftItems(role string, itemIDs [
 func (client *shardBridgeClient) RequestKimTe(role string, equipmentID uint32, now time.Time) (string, error) {
 	return client.request(shardBridgeRequest{Action: "admin_kimte", Role: role, EquipmentID: equipmentID}, now)
 }
+func (client *shardBridgeClient) RequestForgeStationProbe(role string, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_forge_station_probe", Role: role}, now)
+}
 func (client *shardBridgeClient) RequestCrystalExchange(role string, fromLevel, toLevel, bind, batches int, now time.Time) (string, error) {
 	return client.request(shardBridgeRequest{Action: "admin_exchange", Role: role, FromLevel: fromLevel, ToLevel: toLevel, Bind: bind, Batches: batches}, now)
 }
@@ -1025,6 +1058,9 @@ func (client *shardBridgeClient) RequestSkillBookPurchase(role string, faction, 
 }
 func (client *shardBridgeClient) RequestSkillBookTrain(role string, now time.Time) (string, error) {
 	return client.request(shardBridgeRequest{Action: "admin_book_train", Role: role}, now)
+}
+func (client *shardBridgeClient) RequestAuraEnsure(role string, skillID int32, now time.Time) (string, error) {
+	return client.request(shardBridgeRequest{Action: "admin_aura_ensure", Role: role, SkillID: skillID}, now)
 }
 func (client *shardBridgeClient) RequestResetPKValue(role string, expected int32, generation uint64, now time.Time) (string, error) {
 	return client.request(shardBridgeRequest{Action: "admin_reset_pk", Role: role, ExpectedPK: expected, Generation: generation}, now)
@@ -1104,6 +1140,7 @@ func (client *shardBridgeClient) OperationStatus(requestID string) (string, stri
 	client.mu.Lock()
 	local, localRequest := client.statuses[requestID]
 	client.mu.Unlock()
+	remoteRequestID := requestID
 	if localRequest {
 		if local.status != "" {
 			return local.status, local.detail, true
@@ -1111,13 +1148,39 @@ func (client *shardBridgeClient) OperationStatus(requestID string) (string, stri
 		if !local.forwarded {
 			return "", "", false
 		}
+		if local.remoteRequestID != "" {
+			remoteRequestID = local.remoteRequestID
+		}
 	}
 	output, valid := client.cachedRead("status:"+requestID,
-		shardBridgeRequest{Action: "admin_status", RequestID: requestID})
+		shardBridgeRequest{Action: "admin_status", RequestID: remoteRequestID})
 	if !valid {
 		return "", "", false
 	}
 	return output.Status, output.Detail, output.Found
+}
+func (client *shardBridgeClient) OperationPending(requestID string) (bool, bool) {
+	client.mu.Lock()
+	local, localRequest := client.statuses[requestID]
+	client.mu.Unlock()
+	remoteRequestID := requestID
+	if localRequest {
+		if local.status != "" {
+			return false, true
+		}
+		if !local.forwarded {
+			return false, false
+		}
+		if local.remoteRequestID != "" {
+			remoteRequestID = local.remoteRequestID
+		}
+	}
+	output, valid := client.cachedRead("pending:"+requestID,
+		shardBridgeRequest{Action: "admin_pending", RequestID: remoteRequestID})
+	if !valid {
+		return false, false
+	}
+	return output.Pending, output.Found
 }
 func (client *shardBridgeClient) DailyResourceGranted(team uint16, role string, now time.Time) bool {
 	if team == 0 || strings.TrimSpace(role) == "" || now.IsZero() {

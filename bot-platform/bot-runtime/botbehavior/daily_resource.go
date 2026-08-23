@@ -73,9 +73,9 @@ func (controller *DailyResourceController) Tick(now time.Time) {
 		return
 	}
 	if controller.pendingID != "" {
-		status, detail, found := controller.operations.OperationStatus(controller.pendingID)
-		if !found {
-			if controller.config.AdminRequestWait > 0 &&
+		status, detail, tracking := inspectAdminOperation(controller.operations, controller.pendingID)
+		if tracking != adminOperationTrackingReceipt {
+			if tracking == adminOperationTrackingMissing && controller.config.AdminRequestWait > 0 &&
 				now.Sub(controller.pendingSince) >= controller.config.AdminRequestWait {
 				requestID := controller.pendingID
 				controller.pendingID = ""

@@ -733,8 +733,8 @@ func (d *selfDefenseController) stepReturnHome(context TaskStepContext) TaskStep
 
 func (d *selfDefenseController) pollPKReset(now time.Time) bool {
 	if d.pkResetRequestID != "" {
-		status, detail, found := d.bot.operations.OperationStatus(d.pkResetRequestID)
-		if found {
+		status, detail, tracking := inspectAdminOperation(d.bot.operations, d.pkResetRequestID)
+		if tracking == adminOperationTrackingReceipt {
 			requestID := d.pkResetRequestID
 			d.pkResetRequestID = ""
 			d.pkResetRequestedAt = time.Time{}
@@ -768,7 +768,7 @@ func (d *selfDefenseController) pollPKReset(now time.Time) bool {
 					"status", status, "detail", detail, "generation", rejectedGeneration,
 					"same_observation_retry", staleRetry)
 			}
-		} else if !d.pkResetRequestedAt.IsZero() &&
+		} else if tracking == adminOperationTrackingMissing && !d.pkResetRequestedAt.IsZero() &&
 			!now.Before(d.pkResetRequestedAt.Add(selfDefensePKResetTimeout)) {
 			requestID := d.pkResetRequestID
 			waited := now.Sub(d.pkResetRequestedAt)

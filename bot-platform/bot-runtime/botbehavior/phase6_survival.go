@@ -15,13 +15,13 @@ import (
 )
 
 const (
-	phase6SurvivalMedicinePermille = uint16(600)
+	phase6SurvivalMedicinePermille = uint16(900)
 	phase6SurvivalRetreatPermille  = uint16(300)
 	phase6SurvivalResumePermille   = uint16(800)
 
 	phase6SurvivalPriority       = 2248 // Aura maintenance remains the absolute combat invariant at 2250.
 	phase6SurvivalUseTimeout     = 3 * time.Second
-	phase6SurvivalUseFloor       = 2500 * time.Millisecond
+	phase6SurvivalUseFloor       = 400 * time.Millisecond // Native CDType 1 is 6 frames at 18 FPS.
 	phase6SurvivalUseQuarantine  = 4 * time.Second
 	phase6SurvivalGrantCooldown  = 60 * time.Second
 	phase6SurvivalGrantRetry     = 5 * time.Second
@@ -486,9 +486,15 @@ func (b *Bot) stepPhase6SurvivalGrantMedicine(now time.Time) TaskStepResult {
 			TriggerReason: "survival_medicine_granter_unavailable", NextEligibleAt: runtime.grantRetryAt,
 			RetainLeases: b.phase6SurvivalMovementLease()}
 	}
+	medicine, known := b.phase6SurvivalGrantTemplate()
+	if !known {
+		return TaskStepResult{Status: TaskStatusWaitingData,
+			TriggerReason: "survival_medicine_level_unknown",
+			RetainLeases:  b.phase6SurvivalMovementLease()}
+	}
 	template := grantqueue.Template{
-		Genre: int(gsitem.NineTurnRevivalPill.Genre), Detail: int(gsitem.NineTurnRevivalPill.Detail),
-		Particular: int(gsitem.NineTurnRevivalPill.Particular), Level: int(gsitem.NineTurnRevivalPill.Level),
+		Genre: int(medicine.Genre), Detail: int(medicine.Detail),
+		Particular: int(medicine.Particular), Level: int(medicine.Level),
 	}
 	requestID, err := b.granter.RequestItem(b.role, template, 5, now)
 	if err != nil {
@@ -607,7 +613,7 @@ func (b *Bot) phase6SurvivalMedicine() (gsitem.Item, uint64, bool) {
 		return gsitem.Item{}, 0, false
 	}
 	items, revision := b.inventory.SnapshotWithRevision()
-	for _, template := range []gsitem.Template{gsitem.NineTurnRevivalPill, gsitem.FiveFlowerJadePill} {
+	for _, template := range b.phase6SurvivalMedicineTemplates() {
 		for _, item := range items {
 			if item.Template == template && gsitem.IsBagRoom(item.Room) &&
 				(!item.HasSyncFields(gsitem.SyncCount) || item.Count > 0) {
@@ -618,9 +624,69 @@ func (b *Bot) phase6SurvivalMedicine() (gsitem.Item, uint64, bool) {
 	return gsitem.Item{}, revision, false
 }
 
+func (b *Bot) phase6SurvivalMedicineTemplates() []gsitem.Template {
+	if b == nil || b.character == nil {
+		return nil
+	}
+	state := b.character.State()
+	if !state.HasLevel {
+		return nil
+	}
+	tier := phase6SurvivalMedicineTier(state.Level)
+	templates := make([]gsitem.Template, 0, int(tier)*2+1)
+	for level := int(tier); level >= 1; level-- {
+		medicineLevel := uint8(level)
+		templates = append(templates,
+			gsitem.Template{Genre: 17, Detail: 1, Particular: 1, Level: medicineLevel})
+		// This alternate level-90 medicine is present in the current GS table
+		// and was one of the valid fallbacks in the old client auto.
+		if medicineLevel == 5 {
+			templates = append(templates,
+				gsitem.Template{Genre: 17, Detail: 20000, Particular: 1, Level: 5})
+		}
+		templates = append(templates,
+			gsitem.Template{Genre: 17, Detail: 3, Particular: 1, Level: medicineLevel})
+	}
+	return templates
+}
+
+func (b *Bot) phase6SurvivalGrantTemplate() (gsitem.Template, bool) {
+	if b == nil || b.character == nil {
+		return gsitem.Template{}, false
+	}
+	state := b.character.State()
+	if !state.HasLevel {
+		return gsitem.Template{}, false
+	}
+	return gsitem.Template{
+		Genre: 17, Detail: 1, Particular: 1,
+		Level: phase6SurvivalMedicineTier(state.Level),
+	}, true
+}
+
+func phase6SurvivalMedicineTier(characterLevel byte) uint8 {
+	switch {
+	case characterLevel >= 100:
+		return 6
+	case characterLevel >= 90:
+		return 5
+	case characterLevel >= 70:
+		return 4
+	case characterLevel >= 50:
+		return 3
+	case characterLevel >= 30:
+		return 2
+	default:
+		return 1
+	}
+}
+
 func (b *Bot) phase6SurvivalGrantDue(now time.Time) bool {
 	runtime := &b.phase6Survival
 	if b.granter == nil || now.Before(runtime.grantRetryAt) {
+		return false
+	}
+	if _, known := b.phase6SurvivalGrantTemplate(); !known {
 		return false
 	}
 	return runtime.grantRequestedAt.IsZero() ||

@@ -187,6 +187,14 @@ type Mover struct {
 	pathsFail     int
 	directRuns    int
 	lastSendError error
+
+	// Một ô riêng cho hành vi đi lang thang/đỗ quanh NPC dịch vụ.
+	ambientToken       uint64
+	ambientReservation craftStationCellKey
+	ambientReserved    bool
+	ambientTemplateID  uint16
+	ambientNPCPoint    mapdata.Point
+	ambientStandPoint  mapdata.Point
 }
 
 // NewMover tạo bộ thực thi di chuyển.
@@ -199,6 +207,7 @@ func NewMover(config Config, log *botlog.Logger, send Sender, world *gsworld.Wor
 		router:         router,
 		random:         random,
 		visitedRegions: make(map[mapdata.RegionIndex]bool),
+		ambientToken:   nextCraftStationOwner(),
 	}
 }
 
@@ -358,6 +367,7 @@ func parsePlayerMountSync(protocol uint8, payload []byte) (uint32, bool, bool) {
 
 // Tick chạy một bước của máy trạng thái. Gọi định kỳ từ vòng lặp chính.
 func (m *Mover) Tick(now time.Time) {
+	m.renewAmbientReservation(now)
 	if m.expireDismountDeadline(now) || m.expireMountDeadline(now) {
 		return
 	}
@@ -418,8 +428,9 @@ func (m *Mover) Wander(now time.Time) {
 		return
 	}
 	current := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if target, ok := m.hangoutTarget(mapID); ok {
-		if !m.GoTo(now, target, false) {
+	if target, ok := m.hangoutTarget(now, mapID); ok {
+		if !m.goToReservedAmbientCell(now, target, true) {
+			m.releaseAmbientReservation()
 			m.rest(now, "no_path")
 		}
 		return
@@ -440,34 +451,103 @@ func (m *Mover) Wander(now time.Time) {
 //
 // Mỗi lần gọi chọn LẠI một điểm tụ tập ngẫu nhiên trong danh sách — đây chính
 // là phần "thỉnh thoảng tự di chuyển" giữa các tiệm, tần suất vẫn theo đúng
-// nhịp IdleMin/IdleMax như Wander thường. Độ lệch quanh điểm đó dùng chung đội
-// hình lục giác với Spreader (hexOffset) để nhiều bot không đứng chồng lên
-// nhau tại cùng một NPC.
-func (m *Mover) hangoutTarget(mapID int32) (mapdata.Point, bool) {
+// nhịp IdleMin/IdleMax như Wander thường. Mỗi bot phải giữ một ô đi được riêng;
+// chỉ nắn nhiều offset qua NearestWalkable có thể làm chúng co về cùng một ô.
+func (m *Mover) hangoutTarget(now time.Time, mapID int32) (mapdata.Point, bool) {
 	spots := hangoutSpotsFor(mapID)
 	if len(spots) == 0 {
 		return mapdata.Point{}, false
 	}
-	spot := spots[m.random.Intn(len(spots))]
-	center := mapdata.Point{X: spot.X, Y: spot.Y}
-	// Never reserve the NPC center for a hangout slot; the first bot starts on
-	// the outer ring just like every other visitor.
-	sequenceSlot := m.config.SpreadSlot + 1
-	offsetX, offsetY := hexOffset(sequenceSlot, m.config.HangoutSpacing)
-	if m.config.SpreadSlot <= 0 {
-		offsetX, offsetY = randomRingOffset(m.random, m.config.HangoutSpacing)
+	m.releaseAmbientReservation()
+	start := m.random.Intn(len(spots))
+	for offset := range spots {
+		spot := spots[(start+offset)%len(spots)]
+		center := mapdata.Point{X: spot.X, Y: spot.Y}
+		target, reserved := m.reserveAmbientServicePoint(now, center,
+			hangoutSpotTemplateID(spot.Name))
+		if !reserved {
+			continue
+		}
+		m.log.Debug("WANDER_HANGOUT", "spot", spot.Name, "spot_x", center.X, "spot_y", center.Y,
+			"target_x", target.X, "target_y", target.Y)
+		return target, true
 	}
-	target := mapdata.Point{
-		X: center.X + int32(math.Round(offsetX)),
-		Y: center.Y + int32(math.Round(offsetY)),
+	return mapdata.Point{}, false
+}
+
+func hangoutSpotTemplateID(name string) uint16 {
+	switch name {
+	case "Thủ Khố":
+		return storageKeeperTemplateID
+	case "Binh Khí":
+		return weaponVendorTemplateID
+	case "Phòng Cụ":
+		return armorVendorTemplateID
+	case "Trang Sức":
+		return jewelryVendorTemplateID
+	case "Tạp Hóa":
+		return materialVendorTemplateID
+	case "Dã Luyện Đại Sư":
+		return forgeMasterTemplateID
+	case "Tiền Trang":
+		return moneyBankTemplateID
+	default:
+		return 0
 	}
-	walkable, ok := m.router.NearestWalkable(mapID, target)
-	if !ok {
+}
+
+func (m *Mover) reserveAmbientServicePoint(now time.Time, npcPoint mapdata.Point,
+	templateID uint16) (mapdata.Point, bool) {
+	if m == nil || m.world == nil || m.ambientToken == 0 {
 		return mapdata.Point{}, false
 	}
-	m.log.Debug("WANDER_HANGOUT", "spot", spot.Name, "spot_x", center.X, "spot_y", center.Y,
-		"target_x", walkable.X, "target_y", walkable.Y)
-	return walkable, true
+	mapID, mapIndex := m.world.MapTemplateID(), m.world.MapIndex()
+	selectionMatches := m.ambientReserved &&
+		m.ambientReservation.mapID == mapID && m.ambientReservation.mapIndex == mapIndex &&
+		m.ambientTemplateID == templateID &&
+		mapdata.PointToCell(m.ambientNPCPoint) == mapdata.PointToCell(npcPoint) &&
+		!stationCellOccupied(mapdata.Cell{X: m.ambientReservation.cellX,
+			Y: m.ambientReservation.cellY}, m.world.Entities(), m.world.SelfID())
+	if selectionMatches && reserveCraftStationCell(m.ambientReservation, m.ambientToken, now) {
+		return m.ambientStandPoint, true
+	}
+	m.releaseAmbientReservation()
+	standPoint, key, reserved := reserveServiceStandPoint(m.world, m, m.ambientToken,
+		npcPoint, templateID, m.world.Entities(), m.ambientToken, now)
+	if !reserved {
+		return mapdata.Point{}, false
+	}
+	m.ambientReservation = key
+	m.ambientReserved = true
+	m.ambientTemplateID = templateID
+	m.ambientNPCPoint = npcPoint
+	m.ambientStandPoint = standPoint
+	return standPoint, true
+}
+
+func (m *Mover) renewAmbientReservation(now time.Time) {
+	if m == nil || !m.ambientReserved || m.world == nil {
+		return
+	}
+	if m.ambientReservation.mapID != m.world.MapTemplateID() ||
+		m.ambientReservation.mapIndex != m.world.MapIndex() ||
+		!reserveCraftStationCell(m.ambientReservation, m.ambientToken, now) {
+		m.releaseAmbientReservation()
+	}
+}
+
+func (m *Mover) releaseAmbientReservation() {
+	if m == nil {
+		return
+	}
+	if m.ambientReserved {
+		releaseCraftStationCell(m.ambientReservation, m.ambientToken)
+	}
+	m.ambientReservation = craftStationCellKey{}
+	m.ambientReserved = false
+	m.ambientTemplateID = 0
+	m.ambientNPCPoint = mapdata.Point{}
+	m.ambientStandPoint = mapdata.Point{}
 }
 
 // GoTo huỷ hành trình hiện tại và đi tới một điểm cụ thể.
@@ -475,12 +555,14 @@ func (m *Mover) hangoutTarget(mapID int32) (mapdata.Point, bool) {
 // keepMounted = true nghĩa là không xuống ngựa khi tới nơi, dùng cho chế độ bám
 // đội trưởng vì gần như chắc chắn vài giây nữa lại phải đi tiếp.
 func (m *Mover) GoTo(now time.Time, destination mapdata.Point, keepMounted bool) bool {
+	m.releaseAmbientReservation()
 	return m.goTo(now, destination, keepMounted, false, false)
 }
 
 // GoToExactCell is for service stations whose server-side proof requires the
 // character to occupy one specific map cell.
 func (m *Mover) GoToExactCell(now time.Time, destination mapdata.Point, keepMounted bool) bool {
+	m.releaseAmbientReservation()
 	return m.goTo(now, destination, keepMounted, false, true)
 }
 
@@ -488,7 +570,23 @@ func (m *Mover) GoToExactCell(now time.Time, destination mapdata.Point, keepMoun
 // nhận đã lên ngựa. Follower dùng đường này: ở xa đội trưởng thì hoặc cưỡi ngựa,
 // hoặc tiếp tục chờ và thử lại; không có trạng thái chạy bộ đuổi theo.
 func (m *Mover) GoToMounted(now time.Time, destination mapdata.Point, keepMounted bool) bool {
+	m.releaseAmbientReservation()
 	return m.goTo(now, destination, keepMounted, true, false)
+}
+
+func (m *Mover) goToReservedAmbientCell(now time.Time, destination mapdata.Point,
+	keepMounted bool) bool {
+	if m == nil || !m.ambientReserved ||
+		mapdata.PointToCell(destination) != mapdata.PointToCell(m.ambientStandPoint) {
+		return false
+	}
+	if self, known := m.world.Self(); known &&
+		mapdata.PointToCell(mapdata.Point{X: self.Position.X, Y: self.Position.Y}) ==
+			mapdata.PointToCell(destination) {
+		m.rest(now, "arrived")
+		return true
+	}
+	return m.goTo(now, destination, keepMounted, false, true)
 }
 
 func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requireMounted, exactCell bool) bool {
@@ -1031,6 +1129,9 @@ func (m *Mover) Dismount(now time.Time, reason string) {
 
 // rest chuyển sang trạng thái nghỉ với thời gian ngẫu nhiên.
 func (m *Mover) rest(now time.Time, reason string) {
+	if reason != "arrived" {
+		m.releaseAmbientReservation()
+	}
 	m.setState(now, stateIdle, reason)
 	m.path = nil
 	m.legIndex = 0
@@ -1063,6 +1164,10 @@ func (m *Mover) movementThrottleRetryAt(now time.Time) time.Time {
 // Stop dừng hành trình ngay và cho phép nhận lệnh mới ở nhịp kế tiếp. Khác rest
 // ở chỗ không hẹn giờ nghỉ, dùng khi có việc gấp hơn (đội trưởng vừa đổi map).
 func (m *Mover) Stop(now time.Time, reason string) {
+	if m == nil {
+		return
+	}
+	m.releaseAmbientReservation()
 	if m.state == stateIdle && len(m.path) == 0 {
 		return
 	}
@@ -1094,6 +1199,7 @@ func (m *Mover) Stop(now time.Time, reason string) {
 // cộng điểm kỹ năng, watchdog) khiến ENSURE_MOUNTED tự vô hiệu hoá kết quả
 // vừa nhận và gửi lại lệnh lên ngựa vô hạn.
 func (m *Mover) Reset(now time.Time, reason string) {
+	m.releaseAmbientReservation()
 	m.ResetMovement(now, reason)
 	// Đổi map thì mọi lý do đứng dưới đất của map cũ đều hết hiệu lực.
 	m.ReleaseDismountHold(reason)

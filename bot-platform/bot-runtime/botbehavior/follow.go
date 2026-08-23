@@ -193,9 +193,27 @@ func (b *Bot) phase6FollowerCombatActive(now time.Time) bool {
 		return false
 	}
 	if !b.phase6LeaderHitAt.IsZero() && now.Sub(b.phase6LeaderHitAt) <= phase6LeaderTargetTTL {
-		return true
+		if b.world != nil {
+			generation := b.world.CombatGeneration()
+			if target, known := b.world.Entity(b.phase6LeaderHitNpcID); known && generation != 0 &&
+				target.Generation == generation && !target.Dead && !target.Reviving {
+				return true
+			}
+		}
+		b.phase6LeaderHitNpcID = 0
+		b.phase6LeaderHitAt = time.Time{}
 	}
-	return b.phase6RotationHoldNpcID != 0
+	if b.phase6RotationHoldNpcID == 0 || b.world == nil {
+		return false
+	}
+	generation := b.world.CombatGeneration()
+	target, known := b.world.Entity(b.phase6RotationHoldNpcID)
+	if !known || generation == 0 || target.Generation != generation || target.Dead || target.Reviving ||
+		target.HasVitals && target.CurrentLife == 0 {
+		b.invalidatePhase6SurvivalCombat(now)
+		return false
+	}
+	return true
 }
 
 // Observe cập nhật ngữ cảnh chiến đấu cho quyết định bám theo (spec 09
@@ -243,8 +261,7 @@ func (f *Follower) Observe(now time.Time, combatActive bool, combatRadius uint32
 }
 
 // SetMountedCombatAllowed is updated from the authoritative character route.
-// It is deliberately enabled only for an active PK occurrence; ordinary
-// travel still dismounts near the anchor as before.
+// Outside combat, reaching a formation slot must not change mount state.
 func (f *Follower) SetMountedCombatAllowed(allowed bool) {
 	if f != nil {
 		f.mountedCombatAllowed = allowed
@@ -440,18 +457,13 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 		if f.mover.Busy() {
 			f.mover.Stop(now, "leader_in_range")
 		}
-		// Gọi cả khi Mover đang idle: bot có thể đã cưỡi ngựa từ hành trình trước
-		// hoặc vừa nhận một ACK lên ngựa muộn sau khi đích đã bị huỷ.
-		//
-		// Phải GIỮ ý định đứng dưới đất, không chỉ gửi một lệnh xuống ngựa:
-		// ENSURE_MOUNTED thấy "chưa cưỡi + có ngựa" là lên lại ngay, rồi nhịp
-		// follower sau lại cho xuống. Đó chính là cảnh bot đứng một chỗ trước
-		// NPC tạp hoá mà lên xuống ngựa liên tục.
-		if !f.mountedCombatAllowed || !f.combatActive {
+		// Chỉ giữ dưới đất khi đang thực sự chiến đấu và route không thi triển
+		// được trên ngựa. Đi tới điểm đứng trong thành không được đổi mount state.
+		if f.combatActive && !f.mountedCombatAllowed {
 			f.mover.HoldDismounted("leader_near")
 			f.mover.Dismount(now, "leader_near")
 		} else {
-			f.mover.ReleaseDismountHold("mounted_pk_formation")
+			f.mover.ReleaseDismountHold("formation_no_dismount")
 		}
 		f.log.Debug("FOLLOW_IN_RANGE",
 			"leader", leaderName,

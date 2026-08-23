@@ -68,9 +68,8 @@ const (
 	requestHeaderLine = "Version\tRequestId\tRoleId\tRoleName\tGeneration\t" +
 		"ExpectedGs\tKind\tRunId\tEpoch\tIssuedAt\tPayloadSha256"
 	// requestLedgerMaxAge là tuổi mà một dòng yêu cầu chắc chắn đã chết ở CẢ HAI
-	// phía: Lua bỏ qua từ nMaxAgeSeconds = 300 giây, còn phía Go hết hạn chờ biên
-	// nhận ở AdminRequestWait = 120 giây. Dọn ở mốc gấp đôi để không bao giờ cắt
-	// mất một dòng còn có thể được phục vụ.
+	// phía: Lua bỏ qua từ nMaxAgeSeconds = 300 giây, còn phía Go hiện chờ biên
+	// nhận tới 6 phút. Dọn ở 10 phút để không cắt mất một dòng còn có thể được phục vụ.
 	requestLedgerMaxAge = 10 * time.Minute
 
 	// MaxCountPerRequest chặn số lượng mỗi lần xin. Phía Lua chặn lần nữa;

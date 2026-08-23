@@ -10,9 +10,13 @@ import (
 )
 
 const (
-	defaultTaskRetryBase            = 5 * time.Second
-	defaultTaskRetryCap             = 30 * time.Minute
-	defaultTaskWatchdogTimeout      = 90 * time.Second
+	defaultTaskRetryBase       = 5 * time.Second
+	defaultTaskRetryCap        = 30 * time.Minute
+	defaultTaskWatchdogTimeout = 90 * time.Second
+	// Admin bridge receipts can remain live until the server's 300-second row
+	// expiry plus a final poll/ledger margin. Keep the scheduler fence outside
+	// that window so a slow receipt never creates a second mutation.
+	adminTaskWatchdogTimeout        = 7 * time.Minute
 	longTaskWatchdogTimeout         = 180 * time.Second
 	snapshotTaskWatchdogTimeout     = 30 * time.Second
 	organizationTaskWatchdogTimeout = 4 * time.Minute
@@ -338,17 +342,30 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 			switch {
 			case recovered && recovery.Action == TaskRecoveryRetry:
 				scheduler.releaseOwner(id)
-				state.Status = TaskStatusFailedRetryable
-				state.TriggerReason = "watchdog_timeout"
-				state.BlockReason = "in_flight_wait_overdue"
-				state.PendingOperation = ""
-				state.Receipt = ""
-				state.OperationFence = TaskOperationFence{}
-				state.RetryFence = TaskRetryFence{}
-				state.SnapshotWakePending = false
-				state.Result = "watchdog_recovery"
-				state.NextEligibleAt = time.Time{}
-				state.RequiredLeases = registration.Definition.RequiredLeases
+				if id == TaskIDClaimCraftMaterials &&
+					preserveCraftMaterialWatchdogCorrelation(oldState, &state, now) {
+					// The GameServer request is idempotent but may still be queued after
+					// the local watchdog expires. Keep its request ID and poll it again;
+					// clearing it here would enqueue a duplicate batch for every retry.
+					if scheduler.log != nil {
+						scheduler.log.Event("TASK_WATCHDOG_CORRELATION_PRESERVED",
+							"task_id", id, "pending_operation", state.PendingOperation,
+							"old_status", oldState.Status, "new_status", state.Status,
+							"next_poll_at", formatTaskTime(state.NextEligibleAt))
+					}
+				} else {
+					state.Status = TaskStatusFailedRetryable
+					state.TriggerReason = "watchdog_timeout"
+					state.BlockReason = "in_flight_wait_overdue"
+					state.PendingOperation = ""
+					state.Receipt = ""
+					state.OperationFence = TaskOperationFence{}
+					state.RetryFence = TaskRetryFence{}
+					state.SnapshotWakePending = false
+					state.Result = "watchdog_recovery"
+					state.NextEligibleAt = time.Time{}
+					state.RequiredLeases = registration.Definition.RequiredLeases
+				}
 			case recovered && recovery.Action == TaskRecoveryReconnect:
 				// Keep operation identity for diagnostics, but release scheduler leases;
 				// the fatal callback fences all new work while the session closes.
@@ -487,7 +504,13 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 		normalizeTaskOutcome(oldState, &state, now,
 			scheduler.character+":"+string(state.TaskID))
 		updateTaskRetryFence(oldState, &state, now)
-		updateTaskOperationFence(registration.Definition, oldState, &state, state.SnapshotRevision, now)
+		fenceSource := oldState
+		if watchdogTimedOut[id] {
+			// A recovery retry starts a new bounded observation window. Reusing the
+			// expired old fence would immediately fire the watchdog again next tick.
+			fenceSource = TaskRuntimeState{}
+		}
+		updateTaskOperationFence(registration.Definition, fenceSource, &state, state.SnapshotRevision, now)
 		if state.RequiredActivityType != ActivityNone && !state.ActivityBinding.Complete() &&
 			oldState.PendingOperation == "" && oldState.Status != TaskStatusWaitingReceipt {
 			if activityState, ok := activityStateFromSnapshot(snapshot); ok && activityState.Known &&
@@ -1626,13 +1649,42 @@ func preserveTaskWaitUntilWake(definition TaskDefinition, oldState TaskRuntimeSt
 		if evaluation.Receipt == "" {
 			state.Receipt = oldState.Receipt
 		}
+		if evaluation.Result == "" {
+			state.Result = oldState.Result
+		}
+		if evaluation.PeriodKey == "" {
+			state.PeriodKey = oldState.PeriodKey
+		}
 		if evaluation.RequiredLeases == nil {
 			state.RequiredLeases = cloneLeaseKinds(oldState.RequiredLeases)
 		}
 		if !oldState.NextEligibleAt.IsZero() {
 			state.NextEligibleAt = oldState.NextEligibleAt
+			if !now.Before(oldState.NextEligibleAt) && evaluation.NextEligibleAt.After(now) {
+				// The fixed deadline fired and reconciliation deliberately scheduled
+				// another observation window. Accept that forward-only rearm instead of
+				// polling the same expired deadline on every bot tick.
+				state.NextEligibleAt = evaluation.NextEligibleAt
+			}
 		}
 		state.OperationFence = oldState.OperationFence
+		semanticProgress := evaluation.Receipt != "" && evaluation.Receipt != oldState.Receipt ||
+			evaluation.Result != "" && evaluation.Result != oldState.Result ||
+			evaluation.PeriodKey != "" && evaluation.PeriodKey != oldState.PeriodKey ||
+			evaluation.RequiredLeases != nil &&
+				!sameLeaseKinds(evaluation.RequiredLeases, oldState.RequiredLeases)
+		if evaluation.ActivityBinding != nil &&
+			(!oldState.ActivityBinding.SameRun(*evaluation.ActivityBinding) ||
+				oldState.ActivityBinding.ParticipationRevision != evaluation.ActivityBinding.ParticipationRevision) {
+			semanticProgress = true
+		}
+		if !semanticProgress {
+			// Reconcile and Step often describe the same in-flight poll with
+			// different diagnostic wording. Keep the first wording stable until an
+			// authoritative receipt, result, binding, or lease contract changes.
+			state.TriggerReason = oldState.TriggerReason
+			state.BlockReason = oldState.BlockReason
+		}
 		return
 	}
 	if state.Status == TaskStatusFailedSafe || currentRevision != oldState.SnapshotRevision ||
@@ -1843,6 +1895,37 @@ func taskWatchdogExpired(definition TaskDefinition, state TaskRuntimeState,
 
 func effectiveTaskWatchdogTimeout(definition TaskDefinition, _ TaskRuntimeState) time.Duration {
 	return definition.WatchdogTimeout
+}
+
+// preserveCraftMaterialWatchdogCorrelation keeps a still-live server request
+// attached to CLAIM_CRAFT_MATERIALS after a local watchdog timeout. The old
+// fence is intentionally discarded; the next reconcile creates a fresh bounded
+// fence while the request ID remains the single source of truth.
+func preserveCraftMaterialWatchdogCorrelation(oldState TaskRuntimeState,
+	state *TaskRuntimeState, now time.Time) bool {
+	if state == nil || oldState.PendingOperation == "" ||
+		oldState.Generation != state.Generation || now.IsZero() {
+		return false
+	}
+	status := TaskStatusWaitingReceipt
+	if oldState.Status == TaskStatusWaitingSnapshot || oldState.Receipt != "" {
+		status = TaskStatusWaitingSnapshot
+	}
+	state.Status = status
+	state.TriggerReason = "watchdog_craft_material_reconcile"
+	state.BlockReason = "in_flight_wait_overdue_preserved"
+	state.PendingOperation = oldState.PendingOperation
+	state.Receipt = oldState.Receipt
+	state.Result = oldState.Result
+	// Give the queue a complete receipt window before declaring an absent request
+	// lost. No action/movement/item lease is needed while polling by request ID.
+	state.NextEligibleAt = now.Add(adminTaskWatchdogTimeout / 2)
+	state.RequiredLeases = []LeaseKind{}
+	state.OperationFence = TaskOperationFence{}
+	state.RetryFence = TaskRetryFence{}
+	state.SnapshotWakePending = false
+	state.WaitingSince = time.Time{}
+	return true
 }
 
 func updateTaskWaitingSince(oldState TaskRuntimeState, state *TaskRuntimeState, now time.Time) {

@@ -407,7 +407,8 @@ func (r *RepairController) reconcileWait(snapshot []gsitem.Item, now time.Time) 
 			r.skipCurrent("equipment_state_changed", 0, 0)
 			return
 		}
-		status, detail, found := r.operations.OperationStatus(r.pendingID)
+		status, detail, tracking := inspectAdminOperation(r.operations, r.pendingID)
+		found := tracking == adminOperationTrackingReceipt
 		if found && status != "OK" {
 			r.event("REPAIR_KIMTE_RESULT", "equipment", r.equipmentID, "request", r.pendingID,
 				"status", status, "detail", detail)
@@ -434,7 +435,7 @@ func (r *RepairController) reconcileWait(snapshot []gsitem.Item, now time.Time) 
 			}
 			return
 		}
-		if now.Sub(r.waitSince) >= repairGrantTimeout {
+		if tracking == adminOperationTrackingMissing && now.Sub(r.waitSince) >= repairGrantTimeout {
 			r.event("REPAIR_KIMTE_REQUEST_TIMEOUT", "equipment", r.equipmentID,
 				"request", r.pendingID)
 			r.skipRemaining("kimte_grant_timeout")

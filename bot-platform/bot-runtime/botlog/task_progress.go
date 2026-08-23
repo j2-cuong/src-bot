@@ -454,7 +454,8 @@ func (tracker *taskProgressTracker) reportsLocked(now time.Time) []taskProgressR
 			churnFocus = state
 			churnFocusAge = age
 		}
-		if age < taskBusinessStuckAfter || !churning || state.stuckReported {
+		if !taskBusinessStuckEligible(state.status) || age < taskBusinessStuckAfter ||
+			!churning || state.stuckReported {
 			continue
 		}
 		state.stuckReported = true
@@ -579,6 +580,17 @@ func taskProgressActive(status, pendingOperation string) bool {
 		return pendingOperation != ""
 	default:
 		return pendingOperation != ""
+	}
+}
+
+func taskBusinessStuckEligible(status string) bool {
+	switch strings.ToUpper(status) {
+	case "READY", "RUNNING", "WAITING_RECEIPT", "WAITING_SNAPSHOT":
+		return true
+	default:
+		// WAITING_EXTERNAL/WAITING_DATA/PARKED are waiting on another authority;
+		// repeated observation is not evidence that the task itself is stuck.
+		return false
 	}
 }
 

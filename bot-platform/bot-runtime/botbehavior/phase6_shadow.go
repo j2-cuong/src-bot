@@ -390,7 +390,6 @@ func (b *Bot) recoverPhase6Revive(context TaskRecoveryContext) TaskRecoveryResul
 		}
 		return TaskRecoveryResult{Action: TaskRecoveryRetry, Detail: detail}
 	}
-	b.requestSessionRecovery(TaskIDFutureReviveRecovery, context)
 	return TaskRecoveryResult{Action: TaskRecoveryReconnect, Detail: "post_revive_snapshot_unstable_after_refresh"}
 }
 

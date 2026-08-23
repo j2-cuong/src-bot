@@ -159,7 +159,8 @@ func sameWindow(left, right Window) bool {
 	return left.Activity == right.Activity && left.OccurrenceID == right.OccurrenceID &&
 		left.ScheduleRevision == right.ScheduleRevision && left.Origin == right.Origin &&
 		left.DrainAt.Equal(right.DrainAt) && left.ReserveAt.Equal(right.ReserveAt) &&
-		left.EndAt.Equal(right.EndAt) && left.Priority == right.Priority
+		left.AdmissionUntil.Equal(right.AdmissionUntil) && left.EndAt.Equal(right.EndAt) &&
+		left.Priority == right.Priority
 }
 
 func applyEvidence(state State, evidence Evidence, acceptUnscheduled bool) (State, bool, string) {

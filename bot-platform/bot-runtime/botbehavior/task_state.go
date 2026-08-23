@@ -768,7 +768,9 @@ func taskWatchdogTimeout(id TaskID, group TaskGroup) time.Duration {
 	case TaskIDAutoAcceptNormalTeam, TaskIDReturnHome:
 		return organizationTaskWatchdogTimeout
 	case TaskIDClaimCraftMaterials, TaskIDClaimCraftRecipe, TaskIDClaimDailyEnergy,
-		TaskIDRepairEquipment, TaskIDEquipNewEquipment, TaskIDTradeShell:
+		TaskIDRepairEquipment:
+		return adminTaskWatchdogTimeout
+	case TaskIDEquipNewEquipment, TaskIDTradeShell:
 		return defaultTaskWatchdogTimeout
 	case TaskIDCraftCurrentEquipment, TaskIDCraftFutureEquipment, TaskIDCraftShell,
 		TaskIDTransferEnhancement, TaskIDEnhanceEquipment, TaskIDConvertCrystals:

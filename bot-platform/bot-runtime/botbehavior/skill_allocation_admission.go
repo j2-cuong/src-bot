@@ -42,17 +42,6 @@ const (
 	skillAllocationAdmissionMaxWait       = 30 * time.Second
 )
 
-// skillAllocationWaitLimit là hạn CHỜ TỚI LƯỢT của một planner, đo từ lúc xếp
-// hàng.
-//
-// Gấp ba skillAllocationAdmissionMaxWait: qua mốc 30 giây, promoteLocked đã
-// chuyển sang chọn theo "người chờ lâu nhất" thay vì theo số điểm đã tiêu, nên
-// một hàng đợi còn hoạt động luôn giải quyết xong trong khoảng đó. Chờ quá 90
-// giây nghĩa là chỗ trong hàng đã mất chứ không phải đông người, và lúc ấy chờ
-// thêm chỉ đổi một lần cộng điểm muộn lấy cả một nhân vật chết đứng — xem
-// SkillPlanner.tickWaitAdmission.
-const skillAllocationWaitLimit = 90 * time.Second
-
 // NewSkillAllocationAdmission creates an isolated admission lane. Most bots
 // use GetProcessSkillAllocationAdmission so all sessions share one lane.
 func NewSkillAllocationAdmission() *SkillAllocationAdmission {
@@ -161,6 +150,22 @@ func (a *SkillAllocationAdmission) Poll(token uint64, now time.Time) bool {
 	}
 	active.leaseUntil = now.Add(skillAllocationAdmissionLeaseTTL)
 	return true
+}
+
+// Contains distinguishes a valid queued request from a token that disappeared
+// after its active lease expired. Poll alone cannot make that distinction.
+func (a *SkillAllocationAdmission) Contains(token uint64, now time.Time) bool {
+	if a == nil || token == 0 {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.promoteLocked(now)
+	if _, ok := a.active[token]; ok {
+		return true
+	}
+	_, ok := a.waiters[token]
+	return ok
 }
 
 // Release drops either an active lease or a queued request. It is safe to

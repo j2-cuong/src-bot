@@ -349,11 +349,19 @@ type CraftController struct {
 	noCandidateUntil   time.Time
 	noCandidateFence   craftPlanFingerprint
 
-	recycleIDs         []uint32
-	recycleIndex       int
-	recycleBatchIDs    []uint32
-	recycleStoneBefore int
-	recycleAfterGoal   bool
+	recycleIDs             []uint32
+	recycleIndex           int
+	recycleBatchIDs        []uint32
+	recycleStoneBefore     int
+	recycleAfterGoal       bool
+	recycleStationMapID    int32
+	recycleStationMapIndex int32
+	recycleNPCPoint        mapdata.Point
+	recycleStandPoint      mapdata.Point
+	recycleReservation     craftStationCellKey
+	recycleHasReservation  bool
+	recycleStationToken    uint64
+	recycleNextMovementAt  time.Time
 }
 
 type craftReadiness struct {
@@ -376,23 +384,24 @@ func NewCraftController(log *botlog.Logger, send Sender, character *gschar.Track
 		stationTrigger.SetOwner(role)
 	}
 	return &CraftController{
-		log:            log,
-		send:           send,
-		character:      character,
-		inventory:      inventory,
-		operations:     operations,
-		role:           role,
-		arbiter:        arbiter,
-		limiter:        limiter,
-		shopTrigger:    shopTrigger,
-		world:          world,
-		mover:          mover,
-		moneyBankSpots: moneyBankSpots,
-		catalog:        catalog,
-		recipes:        recipes,
-		skillLevels:    make(map[int]int),
-		knownRecipes:   make(map[uint16]bool),
-		actionRetry:    craftActionRetryDelay(role),
+		log:                 log,
+		send:                send,
+		character:           character,
+		inventory:           inventory,
+		operations:          operations,
+		role:                role,
+		arbiter:             arbiter,
+		limiter:             limiter,
+		shopTrigger:         shopTrigger,
+		world:               world,
+		mover:               mover,
+		moneyBankSpots:      moneyBankSpots,
+		catalog:             catalog,
+		recipes:             recipes,
+		skillLevels:         make(map[int]int),
+		knownRecipes:        make(map[uint16]bool),
+		actionRetry:         craftActionRetryDelay(role),
+		recycleStationToken: nextCraftStationOwner(),
 	}
 }
 
@@ -1751,8 +1760,9 @@ func (c *CraftController) reconcileAdminReceipt(now time.Time) bool {
 		return false
 	}
 	c.waitPollAt = now.Add(craftAdminPollInterval)
-	status, detail, found := c.operations.OperationStatus(c.waitRequestID)
-	if !found && now.Sub(c.waitSince) >= craftOperationTimeout {
+	status, detail, tracking := inspectAdminOperation(c.operations, c.waitRequestID)
+	found := tracking == adminOperationTrackingReceipt
+	if tracking == adminOperationTrackingMissing && now.Sub(c.waitSince) >= craftOperationTimeout {
 		c.event("CRAFT_ADMIN_TIMEOUT", "request", c.waitRequestID)
 		c.abort(now, "admin_result_timeout")
 		return false
@@ -2285,6 +2295,7 @@ func (c *CraftController) startCraftRecycleIfNeeded(now time.Time, afterGoal boo
 	c.waitPollAt = time.Time{}
 	c.waitConfirmed = time.Time{}
 	c.waitLogged = false
+	c.releaseRecycleStation()
 	c.setWait(now, craftWaitRecycleStation, "recycle_station_required")
 	c.stationReady = false
 	if c.shopTrigger != nil {
@@ -2299,8 +2310,7 @@ func (c *CraftController) reconcileRecycleStation(now time.Time) bool {
 		c.abort(now, "craft_recycle_unavailable")
 		return false
 	}
-	ready, err := ensureNearNPCStation(c.world, c.mover, c.moneyBankSpots,
-		moneyBankTemplateID, now, "at_money_bank")
+	ready, err := c.ensureRecycleStation(now)
 	if err != nil {
 		c.abort(now, "craft_recycle_station_unavailable")
 		return false
@@ -2311,6 +2321,7 @@ func (c *CraftController) reconcileRecycleStation(now time.Time) bool {
 	if c.recycleIndex >= len(c.recycleIDs) {
 		c.recycleIDs = nil
 		c.recycleIndex = 0
+		c.releaseRecycleStation()
 		if c.recycleAfterGoal {
 			c.finish()
 		} else {
@@ -2361,6 +2372,99 @@ func (c *CraftController) reconcileRecycleStation(now time.Time) bool {
 	return true
 }
 
+func (c *CraftController) ensureRecycleStation(now time.Time) (bool, error) {
+	if c == nil || c.world == nil || c.mover == nil {
+		return false, fmt.Errorf("npc station %d is unavailable", moneyBankTemplateID)
+	}
+	self, known := c.world.Self()
+	if !known {
+		return false, nil
+	}
+	mapID, mapIndex := c.world.MapTemplateID(), c.world.MapIndex()
+	selectionMatches := c.recycleHasReservation &&
+		c.recycleStationMapID == mapID && c.recycleStationMapIndex == mapIndex &&
+		!stationCellOccupied(mapdata.Cell{X: c.recycleReservation.cellX,
+			Y: c.recycleReservation.cellY}, c.world.Entities(), c.world.SelfID())
+	if selectionMatches && !reserveCraftStationCell(c.recycleReservation,
+		c.recycleStationToken, now) {
+		selectionMatches = false
+	}
+	if !selectionMatches {
+		c.releaseRecycleStation()
+		npcPoint := mapdata.Point{}
+		if npc, found := c.world.NearestByTemplate(moneyBankTemplateID, self.Position); found {
+			npcPoint = mapdata.Point{X: npc.Position.X, Y: npc.Position.Y}
+		} else {
+			var found bool
+			npcPoint, found = nearestShopSpot(c.moneyBankSpots[mapID], self.Position)
+			if !found {
+				return false, fmt.Errorf("npc station %d is unavailable on map %d",
+					moneyBankTemplateID, mapID)
+			}
+		}
+		standPoint, key, reserved := reserveServiceStandPoint(c.world, c.mover,
+			c.recycleStationToken, npcPoint, moneyBankTemplateID, c.world.Entities(),
+			c.recycleStationHash(), now)
+		if !reserved {
+			return false, nil
+		}
+		c.recycleStationMapID = mapID
+		c.recycleStationMapIndex = mapIndex
+		c.recycleNPCPoint = npcPoint
+		c.recycleStandPoint = standPoint
+		c.recycleReservation = key
+		c.recycleHasReservation = true
+		c.event("CRAFT_RECYCLE_STATION_RESERVED",
+			"template", moneyBankTemplateID,
+			"npc_x", npcPoint.X, "npc_y", npcPoint.Y,
+			"stand_x", standPoint.X, "stand_y", standPoint.Y)
+	}
+
+	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+	if mapdata.PointToCell(from) != mapdata.PointToCell(c.recycleStandPoint) {
+		if c.mover.Busy() {
+			c.mover.Tick(now)
+		} else if !now.Before(c.recycleNextMovementAt) {
+			c.mover.GoToExactCell(now, c.recycleStandPoint, true)
+			c.recycleNextMovementAt = now.Add(craftStationMoveRetry)
+		}
+		return false, nil
+	}
+	if c.mover.Busy() {
+		c.mover.Stop(now, "at_money_bank")
+	}
+	return withinServiceStationBand(from, c.recycleNPCPoint), nil
+}
+
+func (c *CraftController) recycleStationHash() uint64 {
+	hash := uint64(1469598103934665603)
+	identity := c.role
+	if identity == "" {
+		identity = fmt.Sprintf("recycle:%d", c.recycleStationToken)
+	}
+	for index := range identity {
+		hash ^= uint64(identity[index])
+		hash *= 1099511628211
+	}
+	return hash
+}
+
+func (c *CraftController) releaseRecycleStation() {
+	if c == nil {
+		return
+	}
+	if c.recycleHasReservation {
+		releaseCraftStationCell(c.recycleReservation, c.recycleStationToken)
+	}
+	c.recycleStationMapID = 0
+	c.recycleStationMapIndex = 0
+	c.recycleNPCPoint = mapdata.Point{}
+	c.recycleStandPoint = mapdata.Point{}
+	c.recycleReservation = craftStationCellKey{}
+	c.recycleHasReservation = false
+	c.recycleNextMovementAt = time.Time{}
+}
+
 func (c *CraftController) reconcileRecycleReceipt(now time.Time) bool {
 	if c.operations == nil || c.waitRequestID == "" {
 		c.abort(now, "craft_recycle_tracking_unavailable")
@@ -2370,8 +2474,9 @@ func (c *CraftController) reconcileRecycleReceipt(now time.Time) bool {
 		return false
 	}
 	c.waitPollAt = now.Add(craftAdminPollInterval)
-	status, detail, found := c.operations.OperationStatus(c.waitRequestID)
-	if !found && now.Sub(c.waitSince) >= craftOperationTimeout {
+	status, detail, tracking := inspectAdminOperation(c.operations, c.waitRequestID)
+	found := tracking == adminOperationTrackingReceipt
+	if tracking == adminOperationTrackingMissing && now.Sub(c.waitSince) >= craftOperationTimeout {
 		c.event("CRAFT_RECYCLE_TIMEOUT", "request", c.waitRequestID)
 		c.abort(now, "craft_recycle_receipt_timeout")
 		return false
@@ -2515,6 +2620,7 @@ func (c *CraftController) release() {
 }
 
 func (c *CraftController) finish() {
+	c.releaseRecycleStation()
 	c.goal = nil
 	c.hasSelected = false
 	c.selected = CraftRecipe{}

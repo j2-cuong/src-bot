@@ -1,6 +1,7 @@
 package botbehavior
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -239,6 +240,16 @@ func (b *Bot) refreshActivityReadiness(window gsactivity.Window, _ time.Time, lo
 		}
 		return decision
 	}
+	if b.activityReadinessWaitsForWorldBoss(window, serverNow) {
+		decision := activityReadinessLatch{
+			OccurrenceID: window.OccurrenceID, ScheduleRevision: window.ScheduleRevision,
+			Decision: activityReadinessPending, Reason: "tong_kim_wait_world_boss_end",
+			EvaluatedAt: localNow, ServerEvaluatedAt: serverNow,
+			Source: "world_boss_handoff",
+		}
+		b.activityReadiness = decision
+		return decision
+	}
 	previous := b.activityReadiness
 	current := b.evaluateActivityReadiness(window, localNow)
 	current.ServerEvaluatedAt = serverNow
@@ -251,6 +262,19 @@ func (b *Bot) refreshActivityReadiness(window gsactivity.Window, _ time.Time, lo
 		return current
 	}
 	if !activityReadinessBoundaryObserved(previous, window) {
+		if activityLateHandoffReadinessAllowed(window, serverNow) {
+			current.Source = "late_activity_handoff"
+			if current.Decision == activityReadinessPending ||
+				activityReadinessTemporaryAdmissionBlock(current.Reason) {
+				current.Decision = activityReadinessPending
+				b.activityReadiness = current
+				return current
+			}
+			if current.Decision == activityReadinessReady {
+				current.Reason = "minimum_combat_profile_ready_after_activity_handoff"
+			}
+			return b.commitActivityReadiness(window, current)
+		}
 		current.Decision = activityReadinessSkipped
 		current.Reason = "readiness_not_observed_at_reserve"
 		current.Source = "reserve_deadline"
@@ -306,7 +330,36 @@ func activityReadinessBoundaryObserved(observation activityReadinessLatch,
 	return age >= 0 && age <= activityReadinessBoundaryObservationMaxAge
 }
 
+func activityLateHandoffReadinessAllowed(window gsactivity.Window, serverNow time.Time) bool {
+	deadline := window.AdmissionUntil
+	return !window.ReserveAt.IsZero() && !deadline.IsZero() && deadline.After(window.ReserveAt) &&
+		!serverNow.IsZero() && !serverNow.Before(window.ReserveAt) && !serverNow.After(deadline)
+}
+
+func (b *Bot) activityReadinessWaitsForWorldBoss(window gsactivity.Window,
+	serverNow time.Time) bool {
+
+	if b == nil || b.worldBoss == nil || window.Activity != gsactivity.ActivityTongKim {
+		return false
+	}
+	_, retained := b.worldBoss.retainedActivityWindow(serverNow)
+	return retained
+}
+
+func activityReadinessTemporaryAdmissionBlock(reason string) bool {
+	return reason == "item_or_instance_transaction_in_flight" ||
+		reason == "item_or_dialog_lease_in_flight" ||
+		strings.HasPrefix(reason, "organization_profile_pending:") ||
+		strings.HasPrefix(reason, "scheduler_transaction_in_flight:")
+}
+
 func activityReadinessBlockReason(snapshot ServerSnapshot, bot *Bot, now time.Time) string {
+	return activityReadinessBlockReasonForTask(snapshot, bot, now, "")
+}
+
+func activityReadinessBlockReasonForTask(snapshot ServerSnapshot, bot *Bot, now time.Time,
+	allowedOwner TaskID) string {
+
 	if reason := minimumCombatProfileBlockReason(snapshot); reason != "" {
 		return reason
 	}
@@ -327,7 +380,7 @@ func activityReadinessBlockReason(snapshot ServerSnapshot, bot *Bot, now time.Ti
 	if reason := mandatorySkillProfileBlockReason(snapshot, bot); reason != "" {
 		return reason
 	}
-	if reason := combatAdmissionTransactionBlockReason(bot); reason != "" {
+	if reason := combatAdmissionTransactionBlockReasonForTask(bot, allowedOwner); reason != "" {
 		return reason
 	}
 	return ""
@@ -338,14 +391,22 @@ func requiredProfileWorkSettled(bot *Bot) (bool, TaskID) {
 }
 
 func requiredCombatProfileBlockReason(bot *Bot, now time.Time) string {
+	return requiredCombatProfileBlockReasonForTask(bot, now, "")
+}
+
+func requiredCombatProfileBlockReasonForTask(bot *Bot, now time.Time, allowedOwner TaskID) string {
 	if bot == nil || bot.snapshots == nil {
 		return "snapshot_builder_unavailable"
 	}
 	snapshot := bot.snapshots.Capture(bot, now, bot.generation)
-	return activityReadinessBlockReason(snapshot, bot, now)
+	return activityReadinessBlockReasonForTask(snapshot, bot, now, allowedOwner)
 }
 
 func combatAdmissionTransactionBlockReason(bot *Bot) string {
+	return combatAdmissionTransactionBlockReasonForTask(bot, "")
+}
+
+func combatAdmissionTransactionBlockReasonForTask(bot *Bot, allowedOwner TaskID) string {
 	if bot == nil {
 		return "runtime_unavailable"
 	}
@@ -356,11 +417,12 @@ func combatAdmissionTransactionBlockReason(bot *Bot) string {
 	}
 	if bot.scheduler != nil {
 		leases := bot.scheduler.Leases()
-		if leases.ItemLease.Held() || leases.DialogLease.Held() {
+		if leases.ItemLease.Held() && leases.ItemLease.Owner != allowedOwner ||
+			leases.DialogLease.Held() && leases.DialogLease.Owner != allowedOwner {
 			return "item_or_dialog_lease_in_flight"
 		}
 	}
-	if busy, owner := bot.schedulerAtomicTransactionInFlight(); busy {
+	if busy, owner := bot.schedulerAtomicTransactionInFlight(); busy && owner != allowedOwner {
 		return "scheduler_transaction_in_flight:" + string(owner)
 	}
 	return ""
@@ -535,14 +597,6 @@ func mandatorySkillProfileBlockReason(snapshot ServerSnapshot, bot *Bot) string 
 	return ""
 }
 
-var requiredCharacterProfileTaskIDs = [...]TaskID{
-	TaskIDOnboardGrantItems,
-	TaskIDOnboardInitializeCharacter,
-	TaskIDOnboardHorse,
-	TaskIDAutoEquip,
-	TaskIDEnsureMounted,
-}
-
 // requiredCharacterProfileWorkSettled checks the finite onboarding controller,
 // not the transient status of its multiplexed scheduler tasks. Those task IDs
 // are NOT_APPLICABLE whenever another onboarding phase owns the controller, so
@@ -561,56 +615,6 @@ func requiredCharacterProfileWorkSettled(bot *Bot) (bool, TaskID) {
 		return false, TaskIDOnboardGrantItems
 	default:
 		return false, onboardingTaskForPhase(bot.onboarder.Phase())
-	}
-	if bot.scheduler == nil {
-		return false, TaskIDOnboardGrantItems
-	}
-	for _, id := range requiredCharacterProfileTaskIDs {
-		state, exists := bot.scheduler.State(id)
-		if !exists {
-			return false, id
-		}
-		// Phải soi TRẠNG THÁI chứ không chỉ sự tồn tại. Bản trước bỏ state đi và
-		// chỉ hỏi exists, nên hàm này trả về true ngay khi bộ lập lịch vừa đăng ký
-		// xong danh mục — tức vài giây sau khi vào game. Đo trên log phase10: nhân
-		// vật đầu tiên đăng nhập 11:57:45, YOULONG_PHASE_CHANGE đầu tiên 11:58:09,
-		// đúng 24 giây sau, trong khi chưa ai kịp chế đồ hay cường hoá.
-		if !taskProfileStepSettled(state.Status) {
-			return false, id
-		}
-	}
-	return true, ""
-}
-
-// taskProfileStepSettled coi một bước hồ sơ là xong khi nó không còn việc trong
-// vòng này. COOLDOWN được tính là xong: bước đã chạy và đang đợi chu kỳ sau.
-//
-// Cố ý KHÔNG dùng taskDependencySatisfied ở đây. Hàm đó chỉ nhận
-// DONE_FOR_PERIOD/NOT_APPLICABLE, mà onboarding multiplex nhiều task lên một
-// controller nên chúng nằm ở COOLDOWN khá lâu; buộc chặt hơn là tự khoá chết,
-// đúng cái bẫy đã ghi ở TaskPriorityBuyMantle.
-func taskProfileStepSettled(status TaskStatus) bool {
-	switch status {
-	case TaskStatusDoneForPeriod, TaskStatusNotApplicable, TaskStatusCooldown,
-		TaskStatusFailedSafe:
-		return true
-	default:
-		return false
-	}
-}
-
-func taskSetSettled(bot *Bot, ids []TaskID) (bool, TaskID) {
-	if bot == nil || bot.scheduler == nil {
-		if len(ids) != 0 {
-			return false, ids[0]
-		}
-		return false, ""
-	}
-	for _, id := range ids {
-		state, exists := bot.scheduler.State(id)
-		if !exists || !taskDependencySatisfied(state.Status) {
-			return false, id
-		}
 	}
 	return true, ""
 }
@@ -632,6 +636,13 @@ func personalItemWorkGap(b *Bot, snapshot ServerSnapshot) (TaskID, string, bool)
 	if b == nil {
 		return TaskIDCraftCurrentEquipment, "bot_unavailable", true
 	}
+	if !snapshot.Crafting.Meta.Known {
+		return TaskIDCraftCurrentEquipment, "crafting_snapshot_not_authoritative", true
+	}
+	if missing := len(snapshot.Crafting.CurrentLevelMissingSlots); missing > 0 {
+		return TaskIDCraftCurrentEquipment,
+			fmt.Sprintf("current_level_equipment_missing_slots:%d", missing), true
+	}
 	for _, gap := range blockingLoginStateGaps(b.loginStateGaps(snapshot)) {
 		switch gap.task {
 		case TaskIDClanCreate, TaskIDClanJoinCreateTeam,
@@ -646,58 +657,6 @@ func personalItemWorkGap(b *Bot, snapshot ServerSnapshot) (TaskID, string, bool)
 	// states blocking characters whose authoritative equipment profile was
 	// already complete. loginStateGaps above remains the server-backed gate for
 	// missing gear, enhancement, transfer and mantle work.
-	return "", "", false
-}
-
-// personalItemTaskIDs là toàn bộ chuỗi việc VẬT PHẨM cá nhân của một vòng: nhận
-// nguyên liệu, chế đồ, mặc đồ, chuyển/đập cường hoá, đổi tinh thạch, chế vỏ và
-// cuối cùng là phi phong.
-//
-// KHÔNG có CLAIM_DAILY_ENERGY / CLAIM_CRAFT_MATERIALS / CLAIM_CRAFT_RECIPE:
-// ba task đó đậu ở WAITING_EXTERNAL khi còn chờ đội trưởng hoặc chờ cầu ops,
-// tức chờ NGƯỜI KHÁC chứ không phải chờ chính mình. Nếu chúng kẹt thì
-// CRAFT_CURRENT_LEVEL_EQUIPMENT cũng không về terminal, nên chuỗi vẫn được đo
-// đúng mà không rước thêm một điều kiện ngoài tầm với vào cổng.
-var personalItemTaskIDs = [...]TaskID{
-	TaskIDRepairEquipment,
-	TaskIDCraftCurrentEquipment,
-	TaskIDCraftFutureEquipment,
-	TaskIDEquipNewEquipment,
-	TaskIDTransferEnhancement,
-	TaskIDEnhanceEquipment,
-	TaskIDConvertCrystals,
-	TaskIDCraftShell,
-	TaskIDBuyMantle,
-}
-
-// personalItemTaskGap đo chuỗi việc vật phẩm bằng TRẠNG THÁI TASK, không bằng
-// ảnh chụp trang bị.
-//
-// Vì sao cần thêm thước này bên cạnh loginStateGaps: loginStateGaps chỉ hỏi
-// "mười ô chiến đấu đã đủ và đã ≥ +8 chưa". Bộ đồ Túi Tân Thủ đã thoả điều kiện
-// đó ngay sau khi nhập môn, nên cổng mở trong khi CRAFT_*, ENHANCE_EQUIPMENT và
-// BUY_MANTLE còn nguyên trong hàng đợi. Đó đúng là cảnh người vận hành báo:
-// "bot chưa hoàn thành info sao vào du long rồi. nó chưa cường hóa, chưa chế
-// đồ, chưa đổi phi phong mà".
-//
-// Dùng taskDependencySatisfied (chỉ DONE_FOR_PERIOD / NOT_APPLICABLE) chứ
-// KHÔNG dùng taskProfileStepSettled: COOLDOWN nghĩa là "còn việc, đang đợi nhịp
-// sau", đúng thứ phải chờ. Cả hai bên gọi hàm này đều có hạn ân xá riêng nên
-// chỗ này không thể khoá chết.
-func personalItemTaskGap(b *Bot) (TaskID, string, bool) {
-	if b == nil || b.scheduler == nil {
-		return "", "", false
-	}
-	for _, id := range personalItemTaskIDs {
-		state, exists := b.scheduler.State(id)
-		if !exists {
-			continue
-		}
-		if taskDependencySatisfied(state.Status) || state.Status == TaskStatusFailedSafe {
-			continue
-		}
-		return id, "task_status=" + string(state.Status), true
-	}
 	return "", "", false
 }
 

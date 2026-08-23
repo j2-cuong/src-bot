@@ -2,6 +2,7 @@ package botbehavior
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/gscombat"
@@ -20,7 +21,7 @@ const (
 	// phase6BuffHoldLogInterval giới hạn nhật ký BUFF_HELD_TEAM_INCOMPLETE
 	// xuống còn một dòng mỗi 30 giây cho mỗi bot (spec 06 §4).
 	phase6BuffHoldLogInterval = 30 * time.Second
-	phase6AuraProofTimeout    = 8 * time.Second
+	phase6BuffTimeoutBackoff  = 30 * time.Second
 )
 
 type phase6BuffStateKind uint8
@@ -29,15 +30,6 @@ const (
 	buffStateMissing phase6BuffStateKind = iota
 	buffStatePresent
 	buffStateWindow
-)
-
-type phase6AuraStateKind uint8
-
-const (
-	auraStateMissing phase6AuraStateKind = iota
-	auraStatePresent
-	auraStateRemoved
-	auraStateUnknown
 )
 
 // registerPhase6BuffTasks đăng ký hai task duy trì trạng thái dùng chung cho
@@ -83,16 +75,13 @@ func (b *Bot) registerPhase6AuraTask() error {
 		return fmt.Errorf("phase6 aura definition missing: %s", TaskIDFutureAuraSelect)
 	}
 	definition.Dependencies = nil
-	definition.RequiredSnapshots = []SnapshotKind{SnapshotCharacter, SnapshotSkills, SnapshotCombat}
-	definition.RequiredLeases = []LeaseKind{LeaseAction}
-	// Restore the mandatory aura before ordinary cast/approach work when the
-	// authoritative state says it is missing. Once present, reconcile returns
-	// DONE immediately and does not starve combat.
+	definition.RequiredSnapshots = []SnapshotKind{SnapshotCharacter, SnapshotSkills}
+	definition.RequiredLeases = nil
+	// Submit the mandatory server-side aura repair before ordinary work. The
+	// request itself is asynchronous and never holds combat behind its receipt.
 	definition.Priority = 2250
-	// The scheduler's item/dialog leases still serialize atomic mutations. The
-	// aura itself must not inherit the broad "any item workflow" admission gate:
-	// once the profile is settled it is a permanent maintenance state and must
-	// be able to restore after a server-side removal.
+	// Aura selection is now a server-authoritative admin operation. Waiting for
+	// its receipt must not reserve LeaseAction or delay combat/profile work.
 	definition.ConflictsWithItemWorkflow = false
 	if err := b.scheduler.Register(TaskRegistration{
 		Definition: definition,
@@ -128,9 +117,6 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 	if b.lifecycleBlocked {
 		return taskParked("aura_lifecycle_gate_closed")
 	}
-	if character.CombatGeneration == 0 {
-		return taskWaitingData("aura_combat_generation_unknown")
-	}
 	if character.LifecycleGeneration == 0 {
 		return taskWaitingData("aura_lifecycle_generation_unknown")
 	}
@@ -146,56 +132,53 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 		return taskNotApplicable(phase6AuraUnavailableReason(rule, snapshot.Character.Level))
 	}
 	period := phase6AuraPeriod(snapshot, rule.SkillID, b.sessionObserverGeneration(), b.phase6AuraRevision)
-	if b.phase6AuraPendingPeriod != "" {
-		if b.phase6AuraPendingPeriod != period || b.phase6AuraPendingSkillID != rule.SkillID ||
-			b.phase6AuraPendingNpcID != character.NpcID {
+	if b.phase6AuraPendingRequestID != "" {
+		if b.phase6AuraPendingSkillID != rule.SkillID {
 			b.clearPhase6AuraPending()
-		} else if proof, ok := phase6AuraProof(snapshot, rule, character.NpcID,
-			b.phase6AuraPendingRevision, b.phase6AuraPendingSentAt, true); ok {
-			b.log.Event("AURA_SELECT_CONFIRMED", "skill_id", rule.SkillID,
-				"proof_skill_id", proof.Key.SkillID, "state_revision", proof.ObservationRevision,
-				"period", period, "outbound", false)
-			b.clearPhase6AuraPending()
-			return taskDone(period, "aura_state_confirmed")
-		} else if !context.Now.Before(b.phase6AuraPendingDeadline) {
-			b.log.Event("AURA_SELECT_RESULT", "status", "unconfirmed", "skill_id", rule.SkillID,
-				"reason", "state_effect_timeout", "period", period, "outbound", false)
-			b.clearPhase6AuraPending()
-			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "aura_state_unconfirmed",
-				BlockReason: "state_effect_timeout", NextEligibleAt: context.Now.Add(phase6AuraSwitchInterval),
-				PeriodKey: period}
 		} else {
-			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
-				TriggerReason: "aura_state_pending", BlockReason: "state_effect_pending",
-				NextEligibleAt: context.Now.Add(taskPollInterval), PendingOperation: "aura_state",
-				RequiredLeases: []LeaseKind{LeaseAction}, PeriodKey: period, Result: "outbound_pending"}
+			requestID := b.phase6AuraPendingRequestID
+			pendingPeriod := b.phase6AuraPendingPeriod
+			status, detail, tracking := inspectAdminOperation(b.operations, requestID)
+			if tracking == adminOperationTrackingReceipt {
+				b.clearPhase6AuraPending()
+				if strings.EqualFold(status, "OK") {
+					b.phase6AuraSwitchCommitted(context.Now)
+					b.log.Event("AURA_SELECT_CONFIRMED", "skill_id", rule.SkillID,
+						"request_id", requestID, "detail", detail, "period", period,
+						"outbound", false)
+					if pendingPeriod == period {
+						return taskDone(period, "aura_server_confirmed")
+					}
+					return TaskEvaluation{Status: TaskStatusReady,
+						TriggerReason: "aura_period_changed_after_receipt", PeriodKey: period}
+				}
+				b.log.Event("AURA_SELECT_RESULT", "status", "rejected", "skill_id", rule.SkillID,
+					"request_id", requestID, "reason", detail, "period", period, "outbound", false)
+				return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "aura_server_rejected",
+					BlockReason: detail, NextEligibleAt: context.Now.Add(b.phase6AuraRetryDelay()), PeriodKey: period}
+			}
+			if tracking == adminOperationTrackingMissing &&
+				!context.Now.Before(b.phase6AuraPendingDeadline) {
+				b.log.Event("AURA_SELECT_RESULT", "status", "missing", "skill_id", rule.SkillID,
+					"request_id", requestID, "reason", "admin_request_missing",
+					"period", period, "outbound", false)
+				b.clearPhase6AuraPending()
+				return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "aura_request_missing",
+					BlockReason: "admin_request_missing", NextEligibleAt: context.Now.Add(b.phase6AuraRetryDelay()),
+					PeriodKey: period}
+			}
+			return TaskEvaluation{Status: TaskStatusDoneForPeriod,
+				TriggerReason: "aura_receipt_pending", BlockReason: "admin_receipt_pending",
+				PeriodKey: period, Result: "server_request_pending"}
 		}
 	}
-	auraState, stateRetryAt := phase6AuraState(snapshot, rule, character.NpcID, context.Now)
-	if auraState == auraStatePresent {
-		return taskDone(period, "aura_state_already_present")
+	if context.State.Status == TaskStatusDoneForPeriod && context.State.PeriodKey == period {
+		return taskDone(period, "aura_server_confirmed")
 	}
-	if auraState == auraStateUnknown && context.Now.Before(stateRetryAt) {
-		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "aura_state_sync_window",
-			BlockReason: "aura_state_unknown", NextEligibleAt: stateRetryAt, PeriodKey: period}
+	if b.operations == nil {
+		return taskParked("aura_server_bridge_unavailable")
 	}
-	if b.phase6CastFSM != nil {
-		if _, pending := b.phase6CastFSM.Pending(); pending || b.phase6CastFSM.TerminalPending() {
-			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "aura_held_cast_pending",
-				NextEligibleAt: context.Now.Add(taskPollInterval), PeriodKey: period}
-		}
-	}
-	if b.phase6BuffFSM != nil {
-		if _, pending := b.phase6BuffFSM.Pending(); pending || b.phase6BuffFSM.TerminalPending() {
-			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "aura_held_buff_pending",
-				NextEligibleAt: context.Now.Add(taskPollInterval), PeriodKey: period}
-		}
-	}
-	// Reasserting the configured aura after an explicit removal/lifecycle
-	// invalidation is not a tactical switch. SetAuraSkill is idempotent for the
-	// same skill ID, so recovery must not wait behind the switch throttle.
-	restore := auraState == auraStateRemoved || auraState == auraStateUnknown
-	if !restore && !b.phase6AuraSwitchAt.IsZero() {
+	if !b.phase6AuraSwitchAt.IsZero() {
 		readyAt := b.phase6AuraSwitchAt.Add(phase6AuraSwitchInterval)
 		if context.Now.Before(readyAt) {
 			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "aura_switch_quota",
@@ -229,64 +212,103 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 		b.releasePhase6AuraDamage()
 	}
 	period := phase6AuraPeriod(snapshot, rule.SkillID, b.sessionObserverGeneration(), b.phase6AuraRevision)
-	auraState, stateRetryAt := phase6AuraState(snapshot, rule, snapshot.Character.NpcID, context.Now)
-	if auraState == auraStatePresent {
+	if b.phase6AuraPendingRequestID != "" {
+		if b.phase6AuraPendingSkillID != rule.SkillID {
+			b.clearPhase6AuraPending()
+		} else {
+			requestID := b.phase6AuraPendingRequestID
+			pendingPeriod := b.phase6AuraPendingPeriod
+			status, detail, tracking := inspectAdminOperation(b.operations, requestID)
+			if tracking == adminOperationTrackingReceipt {
+				b.clearPhase6AuraPending()
+				if strings.EqualFold(status, "OK") {
+					b.phase6AuraSwitchCommitted(context.Now)
+					b.log.Event("AURA_SELECT_CONFIRMED", "skill_id", rule.SkillID,
+						"request_id", requestID, "detail", detail, "period", period,
+						"outbound", false)
+					if pendingPeriod == period {
+						return TaskStepResult{Status: TaskStatusDoneForPeriod,
+							TriggerReason: "aura_server_confirmed", PeriodKey: period, Result: "confirmed"}
+					}
+					return TaskStepResult{Status: TaskStatusReady,
+						TriggerReason: "aura_period_changed_after_receipt", PeriodKey: period}
+				}
+				b.log.Event("AURA_SELECT_RESULT", "status", "rejected", "skill_id", rule.SkillID,
+					"request_id", requestID, "reason", detail, "period", period, "outbound", false)
+				return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "aura_server_rejected",
+					BlockReason: detail, NextEligibleAt: context.Now.Add(b.phase6AuraRetryDelay()), PeriodKey: period}
+			}
+			if tracking == adminOperationTrackingMissing &&
+				!context.Now.Before(b.phase6AuraPendingDeadline) {
+				b.log.Event("AURA_SELECT_RESULT", "status", "missing", "skill_id", rule.SkillID,
+					"request_id", requestID, "reason", "admin_request_missing",
+					"period", period, "outbound", false)
+				b.clearPhase6AuraPending()
+				return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "aura_request_missing",
+					BlockReason: "admin_request_missing", NextEligibleAt: context.Now.Add(b.phase6AuraRetryDelay()),
+					PeriodKey: period}
+			}
+			return TaskStepResult{Status: TaskStatusDoneForPeriod,
+				TriggerReason: "aura_receipt_pending", BlockReason: "admin_receipt_pending",
+				PeriodKey: period, Result: "server_request_pending"}
+		}
+	}
+	if context.State.Status == TaskStatusDoneForPeriod && context.State.PeriodKey == period {
 		return TaskStepResult{Status: TaskStatusDoneForPeriod, TriggerReason: "aura_state_already_present",
 			PeriodKey: period, Result: "confirmed"}
 	}
-	if auraState == auraStateUnknown && context.Now.Before(stateRetryAt) {
-		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "aura_state_sync_window",
-			BlockReason: "aura_state_unknown", NextEligibleAt: stateRetryAt, PeriodKey: period}
-	}
-	restore := auraState == auraStateRemoved || auraState == auraStateUnknown
-	if !restore && !b.phase6AuraSwitchAllowed(context.Now) {
+	if !b.phase6AuraSwitchAllowed(context.Now) {
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "aura_switch_quota",
 			NextEligibleAt: b.phase6AuraSwitchAt.Add(phase6AuraSwitchInterval), PeriodKey: period}
 	}
-	if !b.phase6AuraDamageAllowed(rule.SkillID) {
+	if rule.SkillID <= 0 || !b.phase6AuraDamageAllowed(rule.SkillID) {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "aura_unconfigured",
 			BlockReason: "aura_skill_invalid", PeriodKey: period}
 	}
-	if b.send == nil {
-		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "aura_sender_unavailable",
+	if b.operations == nil {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "aura_server_bridge_unavailable",
 			PeriodKey: period}
 	}
-	packet := gscombat.BuildAura(rule.SkillID)
-	if len(packet) == 0 {
-		return TaskStepResult{Status: TaskStatusFailedSafe,
-			TriggerReason: "aura_packet_invalid", BlockReason: "configured_skill_id_not_positive",
-			PeriodKey: period}
-	}
-	if err := b.send.Send(packet); err != nil {
+	requestID, err := b.operations.RequestAuraEnsure(b.role, rule.SkillID, context.Now)
+	if err != nil {
 		b.log.Event("AURA_SELECT_RESULT", "status", "send_failed", "skill_id", rule.SkillID,
 			"reason", err.Error(), "period", period, "outbound", true)
-		if SendThrottled(err) {
-			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "aura_send_throttled",
-				BlockReason: "packet_circuit_breaker", NextEligibleAt: b.phase6ThrottleRetryAt(context.Now),
-				PeriodKey: period, Result: "not_sent_retry"}
-		}
 		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "aura_send_failed",
-			BlockReason: err.Error(), NextEligibleAt: context.Now.Add(phase6AuraSwitchInterval),
+			BlockReason: err.Error(), NextEligibleAt: context.Now.Add(b.phase6AuraRetryDelay()),
 			PeriodKey: period, Result: "not_sent_retry"}
 	}
-	b.phase6AuraSwitchCommitted(context.Now)
+	if requestID == "" {
+		return TaskStepResult{Status: TaskStatusFailedSafe, TriggerReason: "aura_request_id_missing",
+			BlockReason: "server_bridge_returned_empty_request_id", PeriodKey: period}
+	}
+	b.phase6AuraPendingRequestID = requestID
 	b.phase6AuraPendingSkillID = rule.SkillID
 	b.phase6AuraPendingPeriod = period
-	b.phase6AuraPendingNpcID = snapshot.Character.NpcID
-	b.phase6AuraPendingRevision = snapshot.Combat.ObservationRevision
-	b.phase6AuraPendingSentAt = context.Now
-	b.phase6AuraPendingDeadline = context.Now.Add(phase6AuraProofTimeout)
+	b.phase6AuraPendingDeadline = context.Now.Add(b.phase6AuraRequestWait())
 	b.log.Event("AURA_SELECT_SENT", "skill_id", rule.SkillID, "skill_name", rule.SkillName,
+		"request_id", requestID,
 		"combat_generation", snapshot.Character.CombatGeneration,
 		"lifecycle_generation", snapshot.Character.LifecycleGeneration, "outbound", true)
 	b.log.Event("AURA_SELECT_RESULT", "status", "pending", "skill_id", rule.SkillID,
 		"skill_name", rule.SkillName, "route", fmt.Sprintf("%d:%d",
 			snapshot.Character.Faction, snapshot.Character.Route), "level", snapshot.Character.Level,
 		"period", period, "outbound", true)
-	return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "aura_select_sent",
-		BlockReason: "state_effect_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
-		PendingOperation: "aura_state", RetainLeases: []LeaseKind{LeaseAction},
-		PeriodKey: period, Result: "outbound_pending"}
+	return TaskStepResult{Status: TaskStatusDoneForPeriod, TriggerReason: "aura_select_sent",
+		BlockReason: "admin_receipt_pending", PeriodKey: period, Result: "server_request_pending"}
+}
+
+func (b *Bot) phase6AuraRequestWait() time.Duration {
+	if b != nil && b.config.AdminRequestWait > 0 {
+		return b.config.AdminRequestWait
+	}
+	return 6 * time.Minute
+}
+
+func (b *Bot) phase6AuraRetryDelay() time.Duration {
+	if b != nil && b.config.AdminRequestCooldown > 0 {
+		return b.config.AdminRequestCooldown
+	}
+	return 5 * time.Second
 }
 
 // phase6AuraUnavailableReason nói RÕ vì sao nội công của nhánh chưa bật được.
@@ -352,96 +374,10 @@ func phase6AuraPeriod(snapshot ServerSnapshot, skillID int32, sessionGeneration,
 }
 
 func (b *Bot) clearPhase6AuraPending() {
+	b.phase6AuraPendingRequestID = ""
 	b.phase6AuraPendingSkillID = 0
 	b.phase6AuraPendingPeriod = ""
-	b.phase6AuraPendingNpcID = 0
-	b.phase6AuraPendingRevision = 0
-	b.phase6AuraPendingSentAt = time.Time{}
 	b.phase6AuraPendingDeadline = time.Time{}
-}
-
-func phase6AuraProof(snapshot ServerSnapshot, rule gsfightplan.BuffRule, affectedID uint32,
-	baseline uint64, sentAt time.Time, requireFresh bool) (gscombat.TrackedState, bool) {
-
-	var latest gscombat.TrackedState
-	found := false
-	for _, state := range snapshot.Combat.States {
-		if snapshot.Combat.Generation == 0 || state.Generation != snapshot.Combat.Generation ||
-			state.Key.AffectedID != affectedID || !phase6AuraProofSkill(rule, state.Key.SkillID) {
-			continue
-		}
-		if !found || phase6AuraStateNewer(state, latest) {
-			latest = state
-			found = true
-		}
-	}
-	if !found || latest.Knowledge != gscombat.StatePresent || latest.Effect.Level == 0 {
-		return gscombat.TrackedState{}, false
-	}
-	if requireFresh && (latest.ObservationRevision <= baseline || latest.ObservedAt.Before(sentAt)) {
-		return gscombat.TrackedState{}, false
-	}
-	return latest, true
-}
-
-func phase6AuraProofSkill(rule gsfightplan.BuffRule, skillID uint16) bool {
-	if rule.SkillID == int32(skillID) {
-		return true
-	}
-	for _, effectSkillID := range rule.EffectSkillIDs {
-		if effectSkillID == int32(skillID) {
-			return true
-		}
-	}
-	return false
-}
-
-func phase6AuraState(snapshot ServerSnapshot, rule gsfightplan.BuffRule, affectedID uint32,
-	now time.Time) (phase6AuraStateKind, time.Time) {
-
-	var latest gscombat.TrackedState
-	found := false
-	for _, state := range snapshot.Combat.States {
-		if snapshot.Combat.Generation == 0 || state.Generation != snapshot.Combat.Generation ||
-			state.Key.AffectedID != affectedID || !phase6AuraProofSkill(rule, state.Key.SkillID) {
-			continue
-		}
-		if !found || phase6AuraStateNewer(state, latest) {
-			latest = state
-			found = true
-		}
-	}
-	if !found {
-		return auraStateMissing, time.Time{}
-	}
-	switch latest.Knowledge {
-	case gscombat.StatePresent:
-		if latest.Effect.Level != 0 {
-			return auraStatePresent, time.Time{}
-		}
-		return auraStateRemoved, time.Time{}
-	case gscombat.StateRemoved:
-		return auraStateRemoved, time.Time{}
-	case gscombat.StateUnknown:
-		if latest.ObservedAt.IsZero() {
-			return auraStateUnknown, now
-		}
-		return auraStateUnknown, latest.ObservedAt.Add(phase6BuffStateWindow)
-	default:
-		return auraStateMissing, time.Time{}
-	}
-}
-
-func phase6AuraStateNewer(candidate, current gscombat.TrackedState) bool {
-	if candidate.ObservationRevision != current.ObservationRevision {
-		return candidate.ObservationRevision > current.ObservationRevision
-	}
-	if !candidate.ObservedAt.Equal(current.ObservedAt) {
-		return candidate.ObservedAt.After(current.ObservedAt)
-	}
-	// A lifecycle invalidation can touch all keys in one revision. Never let an
-	// older PRESENT view win a tie against UNKNOWN/REMOVED evidence.
-	return candidate.Knowledge != gscombat.StatePresent && current.Knowledge == gscombat.StatePresent
 }
 
 func (b *Bot) reconcilePhase6Buff(id TaskID, context TaskContext) TaskEvaluation {
@@ -653,6 +589,10 @@ func (b *Bot) finishPhase6BuffTerminal(now time.Time, terminal gscombat.CastTerm
 		trigger = "buff_receipt_timeout"
 		result = "timeout_not_success"
 		level = "error"
+		timeoutBackoff := now.Add(phase6BuffTimeoutBackoff)
+		if timeoutBackoff.After(next) {
+			next = timeoutBackoff
+		}
 	case gscombat.CastTerminalAborted:
 		trigger = "buff_aborted"
 		result = "invalidated"
@@ -737,6 +677,58 @@ func (b *Bot) phase6BuffPick(snapshot ServerSnapshot, kind gsfightplan.BuffKind,
 		level := phase6BuffSkillLevel(snapshot, rule.SkillID)
 		if level <= 0 {
 			continue
+		}
+		profile, profileKnown := data.Profile(rule.SkillID)
+		if !profileKnown {
+			if blockedStatus == TaskStatusNotApplicable {
+				blockedStatus = TaskStatusWaitingData
+				blockedReason = "buff_skill_profile_unknown"
+				blockedRule, blockedLevel = rule, level
+			}
+			continue
+		}
+		if !profile.PeaceCanUse {
+			if !character.SafeZoneKnown {
+				if blockedStatus == TaskStatusNotApplicable {
+					blockedStatus = TaskStatusWaitingData
+					blockedReason = "buff_safe_zone_unknown"
+					blockedRule, blockedLevel = rule, level
+				}
+				continue
+			}
+			if character.SafeZone {
+				if blockedStatus == TaskStatusNotApplicable || blockedStatus == TaskStatusWaitingData {
+					blockedStatus = TaskStatusCooldown
+					blockedReason = "buff_requires_fight_mode"
+					blockedRule, blockedLevel = rule, level
+				}
+				continue
+			}
+			if b.world == nil {
+				if blockedStatus == TaskStatusNotApplicable {
+					blockedStatus = TaskStatusWaitingData
+					blockedReason = "buff_self_entity_unknown"
+					blockedRule, blockedLevel = rule, level
+				}
+				continue
+			}
+			self, selfKnown := b.world.Self()
+			if !selfKnown || self.ID != character.NpcID || !self.HasFightMode {
+				if blockedStatus == TaskStatusNotApplicable {
+					blockedStatus = TaskStatusWaitingData
+					blockedReason = "buff_fight_mode_unknown"
+					blockedRule, blockedLevel = rule, level
+				}
+				continue
+			}
+			if !self.FightMode {
+				if blockedStatus == TaskStatusNotApplicable || blockedStatus == TaskStatusWaitingData {
+					blockedStatus = TaskStatusCooldown
+					blockedReason = "buff_requires_fight_mode"
+					blockedRule, blockedLevel = rule, level
+				}
+				continue
+			}
 		}
 		switch b.phase6BuffStateOf(snapshot, rule, character.NpcID, now) {
 		case buffStatePresent:

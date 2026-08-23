@@ -39,6 +39,7 @@ const (
 	ChannelWorld  Channel = 3
 	ChannelTong   Channel = 7
 	ChannelKin    Channel = 9
+	ChannelGM     Channel = 11
 )
 
 func (channel Channel) Supported() bool {
@@ -48,6 +49,10 @@ func (channel Channel) Supported() bool {
 	default:
 		return false
 	}
+}
+
+func (channel Channel) supportedInbound() bool {
+	return channel.Supported() || channel == ChannelGM
 }
 
 func (channel Channel) String() string {
@@ -60,6 +65,8 @@ func (channel Channel) String() string {
 		return "tong"
 	case ChannelKin:
 		return "kin"
+	case ChannelGM:
+		return "gm"
 	default:
 		return fmt.Sprintf("channel_%d", channel)
 	}
@@ -134,7 +141,7 @@ func parseChannel(payload []byte, command Command) (Message, error) {
 		return Message{}, parseFailure("short_channel_header", command, 0, len(payload))
 	}
 	channel := Channel(int32(binary.LittleEndian.Uint32(payload[36:40])))
-	if !channel.Supported() {
+	if !channel.supportedInbound() {
 		return Message{}, parseFailure("unsupported_channel", command, channel, len(payload))
 	}
 	text, err := parseMessageText(payload, command, channel)

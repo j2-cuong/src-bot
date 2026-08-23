@@ -797,10 +797,10 @@ func baseConfig() Config {
 		GrantWait:     30 * time.Second,
 
 		AdminRequestCooldown: 5 * time.Second,
-		// 3 lần thử x 120s = 360s > 300s của server, nên request nào thật sự
-		// quá hạn cũng kịp về tới bot dưới dạng biên nhận REJECTED thay vì bị
-		// đoán mò thành "mất biên nhận" rồi ép reconnect.
-		AdminRequestWait:         120 * time.Second,
+		// Sáu phút vượt TTL 300 giây của server, nên request nào thật sự quá hạn
+		// cũng kịp về tới bot dưới dạng biên nhận REJECTED thay vì bị đoán mò
+		// thành "mất biên nhận" rồi ép reconnect.
+		AdminRequestWait:         6 * time.Minute,
 		ItemActionLimiterEnabled: true,
 		// 18/08/2026 (đợt 2): nâng 100 -> 150 (gấp 1,5 lần) cùng đợt với
 		// forgeEnhancementSliceLimit 36 -> 54 và bot_operations.lua nMaxPerPoll

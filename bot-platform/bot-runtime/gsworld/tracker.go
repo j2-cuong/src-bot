@@ -739,6 +739,9 @@ func (w *World) applyVitalsLifecycleLocked(entity *Entity, id uint32) {
 		return
 	}
 	if entity.CurrentLife > 0 {
+		if entity.LifecycleGeneration == 0 {
+			entity.LifecycleGeneration = 1
+		}
 		entity.Dead = false
 		entity.Reviving = false
 		entity.DeathEpochActive = false

@@ -33,6 +33,9 @@ type AdminOperations interface {
 	// RequestSkillBookTrain runs the server-owned bounded fast-training flow on
 	// the currently equipped manual (spec 03 SS5.3).
 	RequestSkillBookTrain(role string, now time.Time) (string, error)
+	// RequestAuraEnsure selects a learned aura on the GameServer and persists it
+	// for login restoration. Skill id zero is never valid on this path.
+	RequestAuraEnsure(role string, skillID int32, now time.Time) (string, error)
 	RequestResetPKValue(role string, expected int32, generation uint64, now time.Time) (string, error)
 	// RequestRallyTeleport nhờ GameServer dời nhân vật sang toạ độ tập kết PK.
 	// Toạ độ là MPS thế giới; đổi bản đồ chỉ server làm được nên phải đi qua
@@ -57,8 +60,61 @@ type AdminOperations interface {
 	OperationStatus(requestID string) (status, detail string, found bool)
 }
 
+type adminOperationStatusReader interface {
+	OperationStatus(requestID string) (status, detail string, found bool)
+}
+
+// AdminOperationPendingReader is optional because external bridge
+// implementations may only expose terminal receipts. When available it lets a
+// controller distinguish a slow request from a row that was actually removed.
+type AdminOperationPendingReader interface {
+	OperationPending(requestID string) (pending, known bool)
+}
+
+type adminOperationTracking uint8
+
+const (
+	adminOperationTrackingUnknown adminOperationTracking = iota
+	adminOperationTrackingPending
+	adminOperationTrackingMissing
+	adminOperationTrackingReceipt
+)
+
+// inspectAdminOperation keeps mutation controllers from treating a slow GS
+// request as lost. A retry is safe only after the durable queue confirms that
+// the original request is no longer pending.
+func inspectAdminOperation(operations adminOperationStatusReader,
+	requestID string) (status, detail string, tracking adminOperationTracking) {
+
+	if operations == nil || requestID == "" {
+		return "", "", adminOperationTrackingUnknown
+	}
+	if status, detail, found := operations.OperationStatus(requestID); found {
+		return status, detail, adminOperationTrackingReceipt
+	}
+	pendingReader, ok := operations.(AdminOperationPendingReader)
+	if !ok {
+		return "", "", adminOperationTrackingUnknown
+	}
+	pending, known := pendingReader.OperationPending(requestID)
+	if !known {
+		return "", "", adminOperationTrackingUnknown
+	}
+	if pending {
+		return "", "", adminOperationTrackingPending
+	}
+	return "", "", adminOperationTrackingMissing
+}
+
 // ActivityBuybackEffectReader is optional so older bridge implementations fail
 // closed in WAITING_RECEIPT instead of weakening the AdminOperations contract.
 type ActivityBuybackEffectReader interface {
 	ActivityBuybackEffectPhase(role, requestID string, now time.Time) (phase int, found bool)
+}
+
+// ForgeStationProbeOperations is optional so non-runtime AdminOperations
+// implementations remain source-compatible. Forge mutations fail closed when
+// this server-authoritative proximity check is unavailable.
+type ForgeStationProbeOperations interface {
+	RequestForgeStationProbe(role string, now time.Time) (string, error)
 }

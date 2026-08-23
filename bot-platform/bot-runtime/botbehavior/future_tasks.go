@@ -208,7 +208,7 @@ var FutureTaskDefinitions = []TaskDefinition{
 		[]SnapshotKind{SnapshotInventory, SnapshotEquipment}, nil,
 		[]LeaseKind{LeaseAction, LeaseItem, LeaseDialog}, true, "Ensure a formation item is owned and equipped"),
 	futurePhase6Task(TaskIDFutureAuraSelect, 1630,
-		[]SnapshotKind{SnapshotCharacter}, nil, []LeaseKind{LeaseAction}, false,
+		[]SnapshotKind{SnapshotCharacter, SnapshotSkills}, nil, nil, false,
 		"Select the appropriate aura after login or a verified skill change"),
 	futurePhase6Task(TaskIDFutureSelfBuff, 1620,
 		[]SnapshotKind{SnapshotCharacter}, []TaskID{TaskIDFutureAuraSelect}, []LeaseKind{LeaseAction}, false,

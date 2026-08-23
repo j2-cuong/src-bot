@@ -69,12 +69,14 @@ const (
 	OpCraftGoodsTargetBatch  Operation = "CRAFT_GOODS_TARGET_BATCH"
 	OpRecycleCraftItems      Operation = "RECYCLE_CRAFT_ITEMS"
 	OpRepairKimTe            Operation = "REPAIR_KIMTE"
+	OpForgeStationProbe      Operation = "FORGE_STATION_PROBE"
 	OpCrystalExchange        Operation = "CRYSTAL_EXCHANGE"
 	OpEnhanceEquipmentDirect Operation = "ENHANCE_EQUIPMENT_DIRECT"
 	OpEnhanceTransferDirect  Operation = "ENHANCE_TRANSFER_DIRECT"
 	OpResetSkillPoint        Operation = "RESET_SKILL_POINT"
 	OpSkillBookPurchase      Operation = "SKILLBOOK_PURCHASE"
 	OpSkillBookTrain         Operation = "SKILLBOOK_TRAIN"
+	OpAuraEnsure             Operation = "AURA_ENSURE"
 	OpResetPKValue           Operation = "RESET_PK_VALUE"
 	OpDuLongReputeConvert    Operation = "DU_LONG_REPUTE_CONVERT"
 	// OpRallyTeleport dời một nhân vật sang bản đồ chiến trường PK.
@@ -201,6 +203,10 @@ type Queue struct {
 	receiptFiles   map[string]*receiptFileState
 	receiptChecked time.Time
 	compactPending bool
+	// Fence duplicate mutations while the original row still awaits a receipt.
+	pendingRequests   map[string]string
+	pendingSignatures map[string]string
+	pendingIndexedAt  time.Time
 	// pending là số dòng yêu cầu chưa có biên nhận trong RequestFileName, đếm
 	// tăng dần từ lần compact gần nhất. Xem MaxPendingRequests.
 	pending       int
@@ -233,17 +239,29 @@ func Open(directory string) (*Queue, error) {
 		return nil, fmt.Errorf("create boot id: %w", err)
 	}
 	queue := &Queue{
-		directory:    directory,
-		bootID:       hex.EncodeToString(boot[:]),
-		online:       make(map[string]time.Time),
-		receipts:     make(map[string]Receipt),
-		receiptFiles: make(map[string]*receiptFileState),
-		dailyGranted: make(map[string]struct{}),
-		dailyFiles:   make(map[string]dailyFileState),
+		directory:         directory,
+		bootID:            hex.EncodeToString(boot[:]),
+		online:            make(map[string]time.Time),
+		receipts:          make(map[string]Receipt),
+		receiptFiles:      make(map[string]*receiptFileState),
+		pendingRequests:   make(map[string]string),
+		pendingSignatures: make(map[string]string),
+		dailyGranted:      make(map[string]struct{}),
+		dailyFiles:        make(map[string]dailyFileState),
 	}
 	if err := queue.normalizeRequestFile(); err != nil {
 		return nil, fmt.Errorf("normalize request queue: %w", err)
 	}
+	queue.mu.Lock()
+	if err := queue.refreshReceiptsLockedForce(true); err != nil {
+		queue.mu.Unlock()
+		return nil, fmt.Errorf("load request receipts: %w", err)
+	}
+	if err := queue.reloadPendingRequestIndexLocked(time.Now()); err != nil {
+		queue.mu.Unlock()
+		return nil, fmt.Errorf("index pending request queue: %w", err)
+	}
+	queue.mu.Unlock()
 	return queue, nil
 }
 
@@ -628,6 +646,26 @@ func (q *Queue) RequestSkillBookTrainWithID(requestID, role string, now time.Tim
 	return q.requestWithID(requestID, role, OpSkillBookTrain, now)
 }
 
+// RequestAuraEnsure asks the GameServer to select and persist one learned aura.
+// The server validates the skill type and confirms the active aura before it
+// writes a terminal receipt.
+func (q *Queue) RequestAuraEnsure(role string, skillID int32, now time.Time) (string, error) {
+	return q.requestAuraEnsure("", role, skillID, now)
+}
+
+func (q *Queue) RequestAuraEnsureWithID(requestID, role string, skillID int32,
+	now time.Time) (string, error) {
+	return q.requestAuraEnsure(requestID, role, skillID, now)
+}
+
+func (q *Queue) requestAuraEnsure(requestID, role string, skillID int32,
+	now time.Time) (string, error) {
+	if skillID <= 0 {
+		return "", fmt.Errorf("aura skill id must be positive")
+	}
+	return q.requestWithID(requestID, role, OpAuraEnsure, now, skillID)
+}
+
 // RequestResetPKValue asks the GameServer to atomically clear one authoritative
 // PK value observation. Generation makes retries idempotent across restarts.
 func (q *Queue) RequestResetPKValue(role string, expected int32, generation uint64, now time.Time) (string, error) {
@@ -791,6 +829,18 @@ func absInt64(value int64) int64 {
 	return value
 }
 
+// RequestForgeStationProbe asks the GameServer to confirm that the role is
+// currently inside the forge master's service radius. It does not mutate any
+// item and exists only as a server-authoritative precondition for forge work.
+func (q *Queue) RequestForgeStationProbe(role string, now time.Time) (string, error) {
+	return q.RequestForgeStationProbeWithID("", role, now)
+}
+
+func (q *Queue) RequestForgeStationProbeWithID(requestID, role string,
+	now time.Time) (string, error) {
+	return q.requestWithID(requestID, role, OpForgeStationProbe, now)
+}
+
 // RequestCrystalExchange exchanges adjacent levels and keeps the input binding
 // state on every produced crystal.
 func (q *Queue) RequestCrystalExchange(role string, fromLevel, toLevel, bind, batches int, now time.Time) (string, error) {
@@ -916,8 +966,47 @@ func (q *Queue) requestWithID(requestID, role string, operation Operation, now t
 	if requestID != "" && !validRequestID(requestID) {
 		return "", fmt.Errorf("request id is invalid")
 	}
+	arguments := make([]string, requestArgumentColumns)
+	for index := range arguments {
+		arguments[index] = "0"
+		if index < len(args) {
+			arguments[index] = fmt.Sprint(args[index])
+		}
+		if strings.ContainsAny(arguments[index], "\t\r\n") {
+			return "", fmt.Errorf("invalid admin operation argument")
+		}
+	}
+	signature := pendingRequestSignature(role, operation, arguments)
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if err := q.refreshReceiptsLocked(); err != nil {
+		return "", fmt.Errorf("refresh admin operation receipts: %w", err)
+	}
+	if requestID != "" {
+		if receipt, completed := q.receipts[requestID]; completed {
+			if !strings.EqualFold(strings.TrimSpace(receipt.RoleName), role) ||
+				receipt.Operation != operation {
+				return "", fmt.Errorf("request id already belongs to another operation")
+			}
+			return requestID, nil
+		}
+	}
+	if err := q.refreshPendingRequestIndexLocked(now); err != nil {
+		return "", fmt.Errorf("refresh pending request index: %w", err)
+	}
+	if requestID != "" {
+		if existingSignature, exists := q.pendingRequests[requestID]; exists {
+			if existingSignature != signature {
+				return "", fmt.Errorf("request id is already pending with a different payload")
+			}
+			return requestID, nil
+		}
+	}
+	// A restarted shard generates a new local idempotency key. Return the
+	// durable canonical row for the same mutation instead of appending an alias.
+	if existingID := q.pendingSignatures[signature]; existingID != "" {
+		return existingID, nil
+	}
 	if requestID == "" {
 		q.sequence++
 		requestID = fmt.Sprintf("%s-%d-%s-%d", q.bootID, now.Unix(), sanitize(role), q.sequence)
@@ -925,14 +1014,7 @@ func (q *Queue) requestWithID(requestID, role string, operation Operation, now t
 
 	var builder strings.Builder
 	fmt.Fprintf(&builder, "v2\t%s\t%s\t%s\t%s", requestID, role, operation, q.bootID)
-	for index := 0; index < requestArgumentColumns; index++ {
-		value := "0"
-		if index < len(args) {
-			value = fmt.Sprint(args[index])
-		}
-		if strings.ContainsAny(value, "\t\r\n") {
-			return "", fmt.Errorf("invalid admin operation argument")
-		}
+	for _, value := range arguments {
 		builder.WriteByte('\t')
 		builder.WriteString(value)
 	}
@@ -940,15 +1022,16 @@ func (q *Queue) requestWithID(requestID, role string, operation Operation, now t
 	if err := q.appendLocked(builder.String()); err != nil {
 		return "", err
 	}
+	q.indexPendingRequestLocked(requestID, signature)
 	return requestID, nil
 }
 
 var allowedOperations = map[Operation]struct{}{
 	OpLifeSkillLevel: {}, OpPartyDailyResource: {}, OpCraftGoodsCash: {}, OpCraftGoodsTargetBatch: {},
 	OpRecycleCraftItems: {},
-	OpRepairKimTe:       {}, OpCrystalExchange: {}, OpEnhanceEquipmentDirect: {},
+	OpRepairKimTe:       {}, OpForgeStationProbe: {}, OpCrystalExchange: {}, OpEnhanceEquipmentDirect: {},
 	OpEnhanceTransferDirect: {}, OpResetSkillPoint: {}, OpSkillBookPurchase: {},
-	OpSkillBookTrain: {}, OpResetPKValue: {}, OpDuLongReputeConvert: {},
+	OpSkillBookTrain: {}, OpAuraEnsure: {}, OpResetPKValue: {}, OpDuLongReputeConvert: {},
 	OpRallyTeleport: {}, OpRallyRevive: {}, OpMantleLadderRefresh: {},
 }
 
@@ -1221,6 +1304,110 @@ func normalizeRequestLine(line string) string {
 	return strings.Join(normalized, "\t")
 }
 
+func pendingRequestSignature(role string, operation Operation, arguments []string) string {
+	parts := make([]string, 0, 2+len(arguments))
+	parts = append(parts, strings.ToLower(strings.TrimSpace(role)), string(operation))
+	parts = append(parts, arguments...)
+	return strings.Join(parts, "\x1f")
+}
+
+func (q *Queue) pendingRequestFromFields(fields []string) (requestID, signature string, ok bool) {
+	if q == nil || len(fields) != requestColumnCount || fields[0] != "v2" ||
+		!validRequestID(fields[1]) {
+		return "", "", false
+	}
+	operation := Operation(fields[3])
+	if _, allowed := allowedOperations[operation]; !allowed {
+		return "", "", false
+	}
+	return fields[1], pendingRequestSignature(fields[2], operation,
+		append([]string(nil), fields[5:5+requestArgumentColumns]...)), true
+}
+
+func (q *Queue) indexPendingRequestLocked(requestID, signature string) {
+	if requestID == "" || signature == "" {
+		return
+	}
+	if q.pendingRequests == nil {
+		q.pendingRequests = make(map[string]string)
+	}
+	if q.pendingSignatures == nil {
+		q.pendingSignatures = make(map[string]string)
+	}
+	q.pendingRequests[requestID] = signature
+	q.pendingSignatures[signature] = requestID
+	q.pendingIndexedAt = time.Now()
+}
+
+func (q *Queue) removePendingRequestLocked(requestID string) {
+	signature, exists := q.pendingRequests[requestID]
+	if !exists {
+		return
+	}
+	delete(q.pendingRequests, requestID)
+	if q.pendingSignatures[signature] == requestID {
+		delete(q.pendingSignatures, signature)
+		for candidateID, candidateSignature := range q.pendingRequests {
+			if candidateSignature == signature {
+				q.pendingSignatures[signature] = candidateID
+				break
+			}
+		}
+	}
+}
+
+func (q *Queue) refreshPendingRequestIndexLocked(now time.Time) error {
+	if q.pendingRequests == nil || q.pendingSignatures == nil || q.pendingIndexedAt.IsZero() {
+		return q.reloadPendingRequestIndexLocked(now)
+	}
+	for requestID := range q.pendingRequests {
+		if _, completed := q.receipts[requestID]; completed {
+			q.removePendingRequestLocked(requestID)
+		}
+	}
+	return nil
+}
+
+func (q *Queue) reloadPendingRequestIndexLocked(now time.Time) error {
+	raw, err := os.ReadFile(filepath.Join(q.directory, RequestFileName))
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	requests := make(map[string]string)
+	signatures := make(map[string]string)
+	pending := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(normalizeRequestLine(line), "\t")
+		if len(fields) < 2 {
+			continue
+		}
+		if _, completed := q.receipts[fields[1]]; completed {
+			continue
+		}
+		pending++
+		if validRequestID(fields[1]) {
+			requests[fields[1]] = ""
+		}
+		requestID, signature, indexed := q.pendingRequestFromFields(fields)
+		if !indexed {
+			continue
+		}
+		requests[requestID] = signature
+		if _, exists := signatures[signature]; !exists {
+			signatures[signature] = requestID
+		}
+	}
+	q.pendingRequests = requests
+	q.pendingSignatures = signatures
+	q.pending = pending
+	q.pendingKnown = true
+	q.pendingIndexedAt = now
+	return nil
+}
+
 func (q *Queue) normalizeRequestFile() error {
 	path := filepath.Join(q.directory, RequestFileName)
 	raw, err := os.ReadFile(path)
@@ -1257,6 +1444,7 @@ func (q *Queue) storeReceiptLocked(receipt Receipt) {
 		q.receiptOrder = append(q.receiptOrder, receipt.RequestID)
 	}
 	q.receipts[receipt.RequestID] = receipt
+	q.removePendingRequestLocked(receipt.RequestID)
 	if len(q.receiptOrder) <= maxReceiptCache+receiptCacheTrim {
 		return
 	}
@@ -1388,10 +1576,40 @@ func (q *Queue) OperationStatus(requestID string) (status, detail string, found 
 	return receipt.Status, receipt.Detail, true
 }
 
+// OperationPending distinguishes a slow GameServer receipt from a request that
+// no longer exists in bot_ops.tsv. Callers can keep the original correlation
+// while pending and retry only after the durable row is genuinely gone.
+func (q *Queue) OperationPending(requestID string) (pending, known bool) {
+	if q == nil || strings.TrimSpace(requestID) == "" {
+		return false, false
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if err := q.refreshReceiptsLocked(); err != nil {
+		return false, false
+	}
+	if _, completed := q.receipts[requestID]; completed {
+		return false, true
+	}
+	if err := q.refreshPendingRequestIndexLocked(time.Now()); err != nil {
+		return false, false
+	}
+	_, pending = q.pendingRequests[requestID]
+	return pending, true
+}
+
 func (q *Queue) Cleanup() error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return writeFileAtomic(filepath.Join(q.directory, RequestFileName), "")
+	if err := writeFileAtomic(filepath.Join(q.directory, RequestFileName), ""); err != nil {
+		return err
+	}
+	q.pending = 0
+	q.pendingKnown = true
+	q.pendingRequests = make(map[string]string)
+	q.pendingSignatures = make(map[string]string)
+	q.pendingIndexedAt = time.Now()
+	return nil
 }
 
 const heartbeatInterval = 5 * time.Second
@@ -1582,6 +1800,9 @@ func (q *Queue) compactLocked() error {
 			q.pending = 0
 			q.pendingKnown = true
 			q.lastCompactAt = time.Now()
+			q.pendingRequests = make(map[string]string)
+			q.pendingSignatures = make(map[string]string)
+			q.pendingIndexedAt = q.lastCompactAt
 			return nil
 		}
 		return err
@@ -1590,6 +1811,8 @@ func (q *Queue) compactLocked() error {
 	var builder strings.Builder
 	pending := 0
 	dropped := 0
+	requests := make(map[string]string)
+	signatures := make(map[string]string)
 	for _, line := range strings.Split(string(requestRaw), "\n") {
 		if line == "" {
 			continue
@@ -1606,9 +1829,25 @@ func (q *Queue) compactLocked() error {
 			dropped++
 			continue
 		}
+		requestID, signature, indexed := q.pendingRequestFromFields(fields)
+		if indexed {
+			if canonicalID := signatures[signature]; canonicalID != "" && canonicalID != requestID {
+				// Keep one durable mutation row per semantic payload. A restarted
+				// shard receives canonicalID when it resubmits and follows that receipt.
+				dropped++
+				continue
+			}
+			signatures[signature] = requestID
+		}
 		builder.WriteString(line)
 		builder.WriteByte('\n')
 		pending++
+		if validRequestID(fields[1]) {
+			requests[fields[1]] = ""
+		}
+		if indexed {
+			requests[requestID] = signature
+		}
 	}
 	if err := writeFileAtomic(filepath.Join(q.directory, RequestFileName), builder.String()); err != nil {
 		return err
@@ -1616,6 +1855,9 @@ func (q *Queue) compactLocked() error {
 	q.pending = pending
 	q.pendingKnown = true
 	q.lastCompactAt = now
+	q.pendingRequests = requests
+	q.pendingSignatures = signatures
+	q.pendingIndexedAt = now
 	return nil
 }
 

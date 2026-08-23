@@ -2,6 +2,7 @@ package botbehavior
 
 import (
 	"strings"
+	"time"
 
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
@@ -29,9 +30,6 @@ import (
 // phải tính ra ĐÚNG chỗ đỗ cũ, nếu không cả đàn sẽ đổi chỗ mỗi phiên và sinh ra
 // một đợt di chuyển toàn cụm chẳng để làm gì.
 const (
-	// botParkRadius là bán kính coi như "đã đỗ". Rộng hơn vành rải của PT để một
-	// bot bị đẩy lệch vài bước không đi lại từ đầu.
-	botParkRadius = 900.0
 	// parkSpotClassName là lớp NPC được chọn làm chỗ đỗ. Thủ Khố (wupinbaoguanren,
 	// template 2599) là NPC mà người thật cũng đứng quanh nhiều nhất, và mọi map
 	// thành thị lẫn tân thủ thôn đều có ít nhất hai cái.
@@ -42,8 +40,8 @@ const (
 //
 // Ưu tiên Thủ Khố; map nào không có thì lấy điểm tụ tập đầu tiên theo cùng phép
 // băm, để một map lạ vẫn có chỗ đỗ ổn định thay vì quay lại đi lang thang.
-func (b *Bot) parkSpot(mapID int32) (mapdata.Point, bool) {
-	if b == nil {
+func (b *Bot) parkSpot(now time.Time, mapID int32) (mapdata.Point, bool) {
+	if b == nil || b.mover == nil {
 		return mapdata.Point{}, false
 	}
 	spots := hangoutSpotsFor(mapID)
@@ -59,19 +57,16 @@ func (b *Bot) parkSpot(mapID int32) (mapdata.Point, bool) {
 	if len(preferred) == 0 {
 		preferred = spots
 	}
-	index := int(parkSpotHash(b.role, mapID) % uint32(len(preferred)))
-	spot := preferred[index]
-	center := mapdata.Point{X: spot.X, Y: spot.Y}
-	// Rải quanh NPC bằng cùng đội hình lục giác mà Spreader dùng, để nhiều bot đỗ
-	// cùng một Thủ Khố không chồng hình lên nhau hay lên NPC.
-	offsetX, offsetY := hexOffset(b.config.SpreadSlot+1, b.config.HangoutSpacing)
-	target := mapdata.Point{X: center.X + int32(offsetX), Y: center.Y + int32(offsetY)}
-	if b.mover != nil && b.mover.router != nil {
-		if walkable, ok := b.mover.router.NearestWalkable(mapID, target); ok {
-			return walkable, true
+	start := int(parkSpotHash(b.role, mapID) % uint32(len(preferred)))
+	for offset := range preferred {
+		spot := preferred[(start+offset)%len(preferred)]
+		center := mapdata.Point{X: spot.X, Y: spot.Y}
+		if target, reserved := b.mover.reserveAmbientServicePoint(now, center,
+			hangoutSpotTemplateID(spot.Name)); reserved {
+			return target, true
 		}
 	}
-	return target, true
+	return mapdata.Point{}, false
 }
 
 func parkSpotHash(role string, mapID int32) uint32 {
@@ -124,14 +119,21 @@ func (b *Bot) personalProgressionSettled(snapshot ServerSnapshot) (bool, string)
 //
 // DONE_FOR_PERIOD và NOT_APPLICABLE là hai câu trả lời đều có nghĩa "hôm nay
 // không còn việc Du Long": một là đã chạy xong, một là vai này không đủ điều kiện
-// tham gia. PARKED thì KHÔNG tính — đó là "đang chờ tới lượt".
+// tham gia. PARKED, scheduler chưa sẵn sàng hoặc task bị mất đăng ký đều KHÔNG
+// tính — Du Long đang bật thì chỉ bằng chứng terminal mới được mở cổng train.
 func (b *Bot) youlongSettledForDay() bool {
-	if b == nil || b.scheduler == nil {
+	if b == nil {
+		return false
+	}
+	if b.youlong == nil || !b.config.Phase8YoulongDirectEnabled {
 		return true
+	}
+	if b.scheduler == nil {
+		return false
 	}
 	state, exists := b.scheduler.State(TaskIDYoulongInstance)
 	if !exists {
-		return true
+		return false
 	}
 	switch state.Status {
 	case TaskStatusDoneForPeriod, TaskStatusNotApplicable:
@@ -167,7 +169,7 @@ func (b *Bot) settledParkEvaluation(snapshot ServerSnapshot, context TaskContext
 		return TaskEvaluation{}, false
 	}
 	mapID := b.world.MapTemplateID()
-	target, ok := b.parkSpot(mapID)
+	target, ok := b.parkSpot(context.Now, mapID)
 	if !ok {
 		// Map không có bảng điểm tụ tập: đứng yên tại chỗ vẫn đúng yêu cầu "không
 		// cần di chuyển nữa", và tốt hơn là đi lang thang trên một map lạ.
@@ -178,7 +180,7 @@ func (b *Bot) settledParkEvaluation(snapshot ServerSnapshot, context TaskContext
 		return taskWaitingData("park_self_unknown"), true
 	}
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if mapdata.Distance(from, target) <= botParkRadius {
+	if mapdata.PointToCell(from) == mapdata.PointToCell(target) {
 		return taskNotApplicable("settled_at_park_spot"), true
 	}
 	if b.mover.Busy() {
@@ -203,7 +205,7 @@ func (b *Bot) settledParkStep(context TaskStepContext) (TaskStepResult, bool) {
 	if settled, _ := b.personalProgressionSettled(snapshot); !settled {
 		return TaskStepResult{}, false
 	}
-	target, found := b.parkSpot(b.world.MapTemplateID())
+	target, found := b.parkSpot(context.Now, b.world.MapTemplateID())
 	if !found {
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "settled_no_park_spot"}, true
@@ -212,7 +214,7 @@ func (b *Bot) settledParkStep(context TaskStepContext) (TaskStepResult, bool) {
 		b.mover.Tick(context.Now)
 		return b.movementStepResult("park", context.Now), true
 	}
-	if !b.mover.GoTo(context.Now, target, false) {
+	if !b.mover.goToReservedAmbientCell(context.Now, target, true) {
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "park_route_unavailable",
 			BlockReason:    "next_eligible_at",
 			NextEligibleAt: context.Now.Add(taskPollInterval)}, true

@@ -63,10 +63,10 @@ var (
 )
 
 const (
-	runtimeGSPacketRate      = 72
-	runtimeGSPacketBurst     = 16
-	runtimeGSCombatCostRate  = 36
-	runtimeGSCombatCostBurst = 16
+	runtimeGSPacketRate      = 240
+	runtimeGSPacketBurst     = 48
+	runtimeGSCombatCostRate  = 180
+	runtimeGSCombatCostBurst = 48
 	runtimeMapCacheSize      = 20
 )
 
@@ -184,9 +184,9 @@ func initRuntime() error {
 	gsCombatCostBurst := runtimeGSCombatCostBurst
 	if releaseBuild {
 		gsPacketRate, gsPacketBurst = releaseBudgetPair(
-			"gs_packet_budget", gsPacketRate, gsPacketBurst, 72, 16)
+			"gs_packet_budget", gsPacketRate, gsPacketBurst, 240, 48)
 		gsCombatCostRate, gsCombatCostBurst = releaseBudgetPair(
-			"gs_combat_cost_budget", gsCombatCostRate, gsCombatCostBurst, 36, 16)
+			"gs_combat_cost_budget", gsCombatCostRate, gsCombatCostBurst, 180, 48)
 	}
 	gsPacketRate = shardFleetInt(gsPacketRate)
 	gsPacketBurst = shardFleetInt(gsPacketBurst)

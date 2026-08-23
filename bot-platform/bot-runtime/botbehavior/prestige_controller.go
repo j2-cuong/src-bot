@@ -646,10 +646,9 @@ func (controller *PrestigeController) reconcileConversion(now time.Time) TaskEva
 		summary.Token[level] == baseline.TokenCount+1
 	unchanged := summary.Money == baseline.CurrencyCount && summary.Token[level] == baseline.TokenCount &&
 		sameReputeValue(state, baseline.Repute)
-	status, detail, found := "", "", false
-	if controller.operations != nil && controller.conversion.RequestID != "" {
-		status, detail, found = controller.operations.OperationStatus(controller.conversion.RequestID)
-	}
+	status, detail, tracking := inspectAdminOperation(controller.operations,
+		controller.conversion.RequestID)
+	found := tracking == adminOperationTrackingReceipt
 	if found && status == "OK" && converted {
 		if !sameReputeValue(state, baseline.Repute) {
 			controller.beginRelease(true, "convert_applied_repute_changed")
@@ -703,7 +702,11 @@ func (controller *PrestigeController) reconcileConversion(now time.Time) TaskEva
 		}
 	}
 	if controller.conversion.Deadline.IsZero() || !now.Before(controller.conversion.Deadline) {
-		controller.fence(prestigePhaseFencedConvert, now, "convert_receipt_timeout")
+		if tracking == adminOperationTrackingMissing {
+			controller.fence(prestigePhaseFencedConvert, now, "convert_receipt_timeout")
+		} else {
+			controller.conversion.Deadline = now.Add(taskPollInterval)
+		}
 	}
 	result := "waiting"
 	next := controller.conversion.Deadline

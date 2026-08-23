@@ -39,16 +39,6 @@ const (
 	youlongReconnectAfter          = 90 * time.Second
 	youlongWatchdogTimeout         = 8 * time.Minute
 	youlongFreshRoundBudget        = 7 * time.Minute
-	// youlongProgressionGrace là hạn chờ chuỗi việc cá nhân trước khi mở cổng
-	// bằng mọi giá. Dài hơn một vòng chế đồ + cường hoá đầy đủ, ngắn hơn một
-	// phiên soak, nên thứ tự vẫn đúng trong phiên chạy bình thường.
-	//
-	// 45 -> 20 phút cùng lúc với việc personalItemWorkGap được bổ sung thước thứ
-	// hai (trạng thái task, không chỉ ảnh chụp trang bị). Thước chặt hơn thì chạm
-	// hạn ân xá thường xuyên hơn, mà 45 phút dài hơn phần lớn phiên soak — giữ
-	// nguyên thì đổi "vào Du Long quá sớm" lấy "không bao giờ vào Du Long".
-	// Bằng đúng trainingProgressionGrace để hai cổng không lệch nhau.
-	youlongProgressionGrace = 20 * time.Minute
 
 	youlongMapPositionHash  = "cd227979c3e5de8394faceba24bf9c6d78e92b76a746521953a314f5b9394fe5"
 	youlongRewardSourceHash = "6df941d5c008d6d7816af47f53684f954fd98aa825c3362f5d7d6f73402e4ff5"
@@ -295,11 +285,6 @@ type YoulongController struct {
 	lastMapID         int32
 	lastMapGeneration uint64
 	lastBlockedKey    string
-
-	// progressionWaitSince là mốc lần ĐẦU chuỗi việc cá nhân chặn hoạt động này.
-	// Nó cấp đáy thời gian cho cổng chờ: chặn sai thứ tự thì chỉ chậm một nhịp,
-	// còn chặn vĩnh viễn thì mất luôn hoạt động.
-	progressionWaitSince time.Time
 
 	// departureMapID là map nhân vật đứng khi gửi ENTER. Giữ riêng vì lúc biên
 	// nhận về thì nhân vật có thể đã ở trong phòng, không còn đọc được nữa.
@@ -713,6 +698,14 @@ func (controller *YoulongController) reconcileIdle(snapshot ServerSnapshot, now 
 		return youlongEvaluation(TaskStatusParked, "youlong_profile_incomplete", reason,
 			now.Add(taskPollInterval), day, nil)
 	}
+	if reason := requiredEventEquipmentBlockReason(snapshot); reason != "" {
+		if activityReadinessDataPending(reason) {
+			return youlongEvaluation(TaskStatusWaitingData, "youlong_special_equipment_snapshot_unknown",
+				reason, time.Time{}, day, nil)
+		}
+		return youlongEvaluation(TaskStatusParked, "youlong_special_equipment_incomplete", reason,
+			now.Add(taskPollInterval), day, nil)
+	}
 	if reason := youlongSocialProfileBlockReason(snapshot, controller.bot); reason != "" {
 		if activityReadinessDataPending(reason) {
 			return youlongEvaluation(TaskStatusWaitingData, "youlong_social_snapshot_unknown",
@@ -742,25 +735,30 @@ func (controller *YoulongController) reconcileIdle(snapshot ServerSnapshot, now 
 	// NPC 3689 và kẹt trong phòng — log phase10 đếm được 118 lượt vào SOLO_COMBAT
 	// và 0 lượt ra.
 	//
-	// Cổng có đáy: quá youlongProgressionGrace thì mở, vì chuỗi vật phẩm có thể
-	// đậu vì lý do ngoài tầm với (thiếu nguyên liệu, cầu ops nghẽn) và mất hẳn
-	// hoạt động thì tệ hơn là chạy sai thứ tự.
 	if taskID, detail, pending := personalItemWorkGap(controller.bot, snapshot); pending {
-		// Du Long must never bypass unfinished character work. The old grace
-		// timeout admitted partially equipped roles and also stole scheduler time
-		// from clan/guild rituals.
 		return youlongEvaluation(TaskStatusParked, "youlong_personal_progression_pending",
 			string(taskID)+":"+detail, now.Add(taskPollInterval), day, nil)
 	}
-	controller.progressionWaitSince = time.Time{}
+	if reason := mandatorySkillProfileBlockReason(snapshot, controller.bot); reason != "" {
+		if activityReadinessDataPending(reason) {
+			return youlongEvaluation(TaskStatusWaitingData, "youlong_skill_snapshot_unknown",
+				reason, time.Time{}, day, nil)
+		}
+		return youlongEvaluation(TaskStatusParked, "youlong_mandatory_skills_pending",
+			reason, now.Add(taskPollInterval), day, nil)
+	}
 	if !snapshot.Inventory.Meta.Known || !snapshot.Character.IdentityKnown ||
 		!snapshot.Character.LevelKnown || !snapshot.Character.SafeZoneKnown {
 		return youlongEvaluation(TaskStatusWaitingData, "youlong_admission_snapshot_unknown", "",
 			time.Time{}, day, nil)
 	}
-	if snapshot.Character.Level < 50 || snapshot.Character.Faction == 0 || !snapshot.Character.SafeZone {
+	if snapshot.Character.Level < 50 || snapshot.Character.Faction == 0 {
 		return youlongEvaluation(TaskStatusNotApplicable, "youlong_native_entry_guard_not_met", "",
 			time.Time{}, day, nil)
+	}
+	if !snapshot.Character.SafeZone {
+		return youlongEvaluation(TaskStatusParked, "youlong_safe_zone_required",
+			"return_to_safe_zone", now.Add(taskPollInterval), day, nil)
 	}
 	// GameServer của map này không có phòng Du Long thì đứng đây thử bao nhiêu
 	// lần cũng chỉ nhận lại native_join_rejected. Đổi thành rồi thử lại — đúng
@@ -1146,8 +1144,16 @@ func (controller *YoulongController) reconcileInside(snapshot ServerSnapshot, no
 			return youlongEvaluation(TaskStatusReady, "youlong_finish_ready", "",
 				time.Time{}, controller.day, []LeaseKind{LeaseAction, LeaseDialog})
 		}
-		// Once admitted, Du Long is atomic: finish every server-authorized ticket
-		// before leaving. Event-gap admission is checked only before entry.
+		// Finish the current reward atomically, then drain between rounds so the
+		// role can hand off to the next scheduled activity and resume later.
+		if controller.shouldDrain(now, maximumRounds-controller.debits) {
+			controller.event("YOULONG_DRAIN_REQUESTED", "day", controller.day,
+				"completed_rounds", controller.rewards,
+				"remaining_rounds", maximumRounds-controller.debits)
+			controller.latchExit("PARKED_RESUME", "event_drain_after_reward")
+			return youlongEvaluation(TaskStatusReady, "youlong_safe_exit_due",
+				"event_drain_after_reward", time.Time{}, controller.day, nil)
+		}
 		if !snapshot.Inventory.CapacityKnown {
 			controller.markUnknown(now, "bag_capacity_unknown_inside")
 			return youlongEvaluation(TaskStatusWaitingData, "youlong_bag_capacity_unknown_inside", "",
@@ -2081,10 +2087,18 @@ func (controller *YoulongController) Restore(checkpoint YoulongCheckpoint,
 	if !controller.config.Enabled || !controller.config.HooksReady || !controller.config.Combat {
 		return fmt.Errorf("youlong active checkpoint is disabled by mutation policy")
 	}
-	if !validYoulongDayKey(checkpoint.Day) || checkpoint.DebitedFightStarts < 0 ||
-		checkpoint.DebitedFightStarts > 4 || checkpoint.ConfirmedRewards < 0 ||
+	ledgerLimit := youlongMaximumRounds
+	if checkpoint.TargetRoundsKnown {
+		ledgerLimit = checkpoint.TargetRounds
+	}
+	if !validYoulongDayKey(checkpoint.Day) || checkpoint.TargetRounds < 0 ||
+		checkpoint.TargetRounds > youlongMaximumRounds ||
+		checkpoint.TargetRoundsKnown && checkpoint.TargetRounds < checkpoint.DebitedFightStarts ||
+		checkpoint.DebitedFightStarts < 0 || checkpoint.DebitedFightStarts > ledgerLimit ||
+		checkpoint.ConfirmedRewards < 0 ||
 		checkpoint.ConfirmedRewards > checkpoint.DebitedFightStarts || checkpoint.Round < 0 ||
-		checkpoint.Round > 4 {
+		checkpoint.Round > ledgerLimit || checkpoint.Round > checkpoint.DebitedFightStarts+1 ||
+		checkpoint.EntryOrdinal > uint64(youlongMaximumEntries) {
 		return fmt.Errorf("youlong checkpoint ledger is invalid")
 	}
 	if youlongPhaseRequiresContextAtMap(phase, inside) && checkpoint.ContextKey == "" {
@@ -2371,7 +2385,10 @@ func (controller *YoulongController) admissionGap(now time.Time, remaining int32
 	if err != nil {
 		return false, false, time.Time{}, "event_schedule_invalid"
 	}
-	required := time.Duration(remaining) * youlongFreshRoundBudget
+	// Admission only promises enough time for one round. The controller checks
+	// again after every committed reward and leaves with PARKED_RESUME when the
+	// next event drain window approaches.
+	required := youlongFreshRoundBudget
 	for _, window := range windows {
 		if !clock.ServerTime.Before(window.DrainAt) && clock.ServerTime.Before(window.EndAt) {
 			return false, true, now.Add(window.EndAt.Sub(clock.ServerTime)), "inside_event_drain_window"

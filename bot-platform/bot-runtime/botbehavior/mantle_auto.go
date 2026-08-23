@@ -26,19 +26,10 @@ import (
 // đó chạy trước scheduler (bot.go) nên tự nhiên xảy ra TRƯỚC Mật Thất Du Long —
 // YoulongController.reconcileIdle đỗ lại khi mover hoặc arbiter đang bận.
 const (
-	// mantleAutoRetryInterval là khoảng cách tối thiểu giữa hai lần xin mở lượt
-	// khi lượt trước không dựng được. Đủ dài để không rải yêu cầu vào bot_ops.tsv,
-	// vì mỗi dòng còn nằm lại đó đều là chi phí phân tích cho cả 9 GameServer.
-	mantleAutoRetryInterval = 15 * time.Minute
-	// mantleAutoSuccessInterval là khoảng cách sau một lượt đã dựng được cho một
-	// nhân vật CHƯA có phi phong.
-	//
-	// Hạ 3 giờ -> 20 phút. Ba giờ là khoảng cách của chu kỳ vật phẩm, đúng khi
-	// lượt trước đã thành công; nhưng lượt trước có thể kết thúc bằng
-	// NOT_AT_MONEY_BANK hay BAG_FULL, và khi đó ba giờ là ba giờ chết. Hai mươi
-	// phút chặn trên số chuyến đi Tiền Trang mà vẫn cho nhân vật thử lại trong
-	// cùng một phiên soak.
-	mantleAutoSuccessInterval = 20 * time.Minute
+	// A failed terminal is retried from authoritative state after a short bounded
+	// pause. The controller owns the run while it is active, so this does not
+	// duplicate an in-flight request.
+	mantleAutoRetryInterval = time.Minute
 	// mantleUpgradeInterval là khoảng cách tối thiểu giữa hai lượt ĐỔI phi phong
 	// lên cấp cao hơn. Chỉ áp dụng khi nhân vật ĐANG mặc phi phong và ĐIỂM TÀI
 	// PHÚ đã TĂNG — xem mantleWealthScore.
@@ -181,6 +172,11 @@ func (b *Bot) reconcileBuyMantle(snapshot ServerSnapshot, context TaskContext) T
 	}
 	// Lượt đã được giao: MantleController chạy NGOÀI bộ lập lịch (bot.go gọi Tick
 	// trước scheduler), nên task chỉ cần đứng ngoài và không giữ lease nào.
+	if b.mantle.OwnsRun() {
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason: "mantle_run_active", BlockReason: "mantle_controller_owns_run",
+			NextEligibleAt: context.Now.Add(mantleAutoTaskPoll)}
+	}
 	if _, _, assigned := ProcessMantleFleet().assignment(b.role, b.generation); assigned {
 		return TaskEvaluation{Status: TaskStatusWaitingExternal,
 			TriggerReason: "mantle_run_assigned", BlockReason: "mantle_controller_owns_run",
@@ -195,6 +191,14 @@ func (b *Bot) reconcileBuyMantle(snapshot ServerSnapshot, context TaskContext) T
 	equipped, known := b.mantleWorn()
 	if !known {
 		return taskWaitingData("inventory_snapshot_unknown")
+	}
+	if !equipped {
+		if retryAt, terminalReason, terminal := b.mantle.terminalRetryAt(); terminal && context.Now.Before(retryAt) {
+			return TaskEvaluation{Status: TaskStatusCooldown,
+				TriggerReason:  "mantle_terminal_retry_backoff",
+				BlockReason:    "last_terminal:" + strings.ToLower(terminalReason),
+				NextEligibleAt: retryAt}
+		}
 	}
 	if equipped {
 		// Đã mặc KHÔNG có nghĩa là xong. Yêu cầu: đập cường hoá / chế đồ xong thì
@@ -224,12 +228,9 @@ func (b *Bot) stepBuyMantle(context TaskStepContext) TaskStepResult {
 	case reason == "mantle_already_equipped":
 		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: reason}
 	case reason == "mantle_ladder_requested":
-		next := mantleAutoSuccessInterval
-		if worn, known := b.mantleWorn(); known && worn {
-			next = mantleUpgradeInterval
-		}
-		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: reason,
-			NextEligibleAt: context.Now.Add(next), Result: "run_requested"}
+		return TaskStepResult{Status: TaskStatusWaitingExternal, TriggerReason: reason,
+			BlockReason:    "mantle_controller_owns_run",
+			NextEligibleAt: context.Now.Add(mantleAutoTaskPoll), Result: "run_requested"}
 	case reason == "mantle_run_already_assigned":
 		return TaskStepResult{Status: TaskStatusWaitingExternal, TriggerReason: reason,
 			BlockReason:    "mantle_controller_owns_run",

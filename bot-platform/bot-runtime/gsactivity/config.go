@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"time"
 )
@@ -27,29 +28,50 @@ type ActivitySchedule struct {
 }
 
 // OccurrenceSpec supports recurring weekdays, DAILY, explicit calendar dates,
-// and multiple entries on the same day. Start is the nominal event time;
-// leads derive the two schedule-only gates before it.
+// and multiple entries on the same day. Start and Duration describe the native
+// server window. Transition derives the bot preparation phases and may delay a
+// flexible admission without extending the native end time.
 type OccurrenceSpec struct {
-	ID          string   `json:"id"`
-	Days        []string `json:"days,omitempty"`
-	Dates       []string `json:"dates,omitempty"`
-	Start       string   `json:"start"`
-	DrainLead   string   `json:"drain_lead"`
-	ReserveLead string   `json:"reserve_lead"`
-	Duration    string   `json:"duration"`
+	ID          string          `json:"id"`
+	Days        []string        `json:"days,omitempty"`
+	Dates       []string        `json:"dates,omitempty"`
+	Start       string          `json:"start"`
+	DrainLead   string          `json:"drain_lead,omitempty"`
+	ReserveLead string          `json:"reserve_lead,omitempty"`
+	Duration    string          `json:"duration"`
+	Transition  *TransitionSpec `json:"transition,omitempty"`
+}
+
+// TransitionSpec is an explicit handoff budget. Settle belongs between the
+// previous native window and this occurrence; Prepare covers profile/team
+// assembly; Admission and Travel are the time reserved after readiness is
+// committed. MaxDelay is zero for fixed events and positive only when the
+// server permits late admission.
+type TransitionSpec struct {
+	Settle          string `json:"settle"`
+	Prepare         string `json:"prepare"`
+	HandoffPrepare  string `json:"handoff_prepare"`
+	Admission       string `json:"admission"`
+	Travel          string `json:"travel"`
+	MaxDelay        string `json:"max_delay"`
+	AdmissionWindow string `json:"admission_window"`
 }
 
 type compiledOccurrence struct {
-	spec        OccurrenceSpec
-	hour        int
-	minute      int
-	second      int
-	drainLead   time.Duration
-	reserveLead time.Duration
-	duration    time.Duration
-	daily       bool
-	weekdays    map[time.Weekday]struct{}
-	dates       map[string]struct{}
+	spec            OccurrenceSpec
+	hour            int
+	minute          int
+	second          int
+	drainLead       time.Duration
+	reserveLead     time.Duration
+	duration        time.Duration
+	settle          time.Duration
+	handoffPrepare  time.Duration
+	maxDelay        time.Duration
+	admissionWindow time.Duration
+	daily           bool
+	weekdays        map[time.Weekday]struct{}
+	dates           map[string]struct{}
 }
 
 const (
@@ -168,7 +190,7 @@ func (config ScheduleConfig) BuildWindows(from, to time.Time, locationOverride *
 	}
 	day := time.Date(from.Year(), from.Month(), from.Day(), 0, 0, 0, 0, location).AddDate(0, 0, -lookbackDays)
 	endDay := time.Date(to.Year(), to.Month(), to.Day(), 0, 0, 0, 0, location).AddDate(0, 0, lookaheadDays)
-	windows := make([]Window, 0)
+	plans := make([]plannedWindow, 0)
 	for !day.After(endDay) {
 		dateKey := day.Format("2006-01-02")
 		for _, activity := range config.Activities {
@@ -194,14 +216,97 @@ func (config ScheduleConfig) BuildWindows(from, to time.Time, locationOverride *
 					ScheduleRevision: config.Revision,
 					Origin:           WindowConfigured,
 				}
-				if window.EndAt.After(from) && window.DrainAt.Before(to) {
-					windows = append(windows, window)
+				if compiled.spec.Transition != nil {
+					window.AdmissionUntil = window.ReserveAt.Add(compiled.admissionWindow)
 				}
+				plans = append(plans, plannedWindow{window: window, startAt: startAt,
+					settle: compiled.settle, handoffPrepare: compiled.handoffPrepare,
+					maxDelay: compiled.maxDelay, hasTransition: compiled.spec.Transition != nil})
 			}
 		}
 		day = day.AddDate(0, 0, 1)
 	}
-	return windows, nil
+	windows, err := resolveTransitionPlans(plans)
+	if err != nil {
+		return nil, err
+	}
+	filtered := windows[:0]
+	for _, window := range windows {
+		if window.EndAt.After(from) && window.DrainAt.Before(to) {
+			filtered = append(filtered, window)
+		}
+	}
+	return filtered, nil
+}
+
+type plannedWindow struct {
+	window         Window
+	startAt        time.Time
+	settle         time.Duration
+	handoffPrepare time.Duration
+	maxDelay       time.Duration
+	hasTransition  bool
+}
+
+// resolveTransitionPlans applies handoff budgets only between native windows
+// that do not overlap. Overlapping windows are competing activities: priority
+// selects an unbound role, while an existing authoritative binding keeps its
+// role until release. Statically serializing those windows would incorrectly
+// move a native signup time such as Tống Kim 22:50.
+func resolveTransitionPlans(plans []plannedWindow) ([]Window, error) {
+	sort.Slice(plans, func(left, right int) bool {
+		if !plans[left].startAt.Equal(plans[right].startAt) {
+			return plans[left].startAt.Before(plans[right].startAt)
+		}
+		if plans[left].window.Priority != plans[right].window.Priority {
+			return plans[left].window.Priority > plans[right].window.Priority
+		}
+		return plans[left].window.OccurrenceID < plans[right].window.OccurrenceID
+	})
+	resolved := make([]Window, 0, len(plans))
+	for _, plan := range plans {
+		window := plan.window
+		previous, found := latestCompletedPredecessor(resolved, plan.startAt)
+		if plan.hasTransition && found {
+			handoffDrain := previous.EndAt.Add(plan.settle)
+			handoffReserve := handoffDrain.Add(plan.handoffPrepare)
+			if window.DrainAt.Before(handoffDrain) {
+				window.DrainAt = handoffDrain
+			}
+			if window.ReserveAt.Before(handoffReserve) {
+				delay := handoffReserve.Sub(window.ReserveAt)
+				if delay > plan.maxDelay {
+					return nil, fmt.Errorf("gsactivity: transition %s -> %s needs delay %s but max_delay is %s",
+						previous.OccurrenceID, window.OccurrenceID, delay, plan.maxDelay)
+				}
+				if !window.AdmissionUntil.IsZero() {
+					window.AdmissionUntil = window.AdmissionUntil.Add(delay)
+				}
+				window.ReserveAt = handoffReserve
+			}
+		}
+		if err := window.Validate(); err != nil {
+			return nil, fmt.Errorf("gsactivity: resolved occurrence %s: %w", window.OccurrenceID, err)
+		}
+		resolved = append(resolved, window)
+	}
+	return resolved, nil
+}
+
+func latestCompletedPredecessor(windows []Window, nativeStart time.Time) (Window, bool) {
+	var selected Window
+	found := false
+	for _, window := range windows {
+		if window.EndAt.After(nativeStart) {
+			continue
+		}
+		if !found || window.EndAt.After(selected.EndAt) ||
+			(window.EndAt.Equal(selected.EndAt) && window.Priority > selected.Priority) {
+			selected = window
+			found = true
+		}
+	}
+	return selected, found
 }
 
 func (config ScheduleConfig) calendarLookbackDays() (int, error) {
@@ -220,6 +325,9 @@ func (config ScheduleConfig) calendarLookbackDays() (int, error) {
 			}
 			if compiled.drainLead > maxSpan {
 				maxSpan = compiled.drainLead
+			}
+			if compiled.maxDelay > maxSpan {
+				maxSpan = compiled.maxDelay
 			}
 		}
 	}
@@ -256,19 +364,53 @@ func compileOccurrence(spec OccurrenceSpec) (compiledOccurrence, error) {
 	if err != nil {
 		return compiled, err
 	}
-	if compiled.drainLead, err = time.ParseDuration(strings.TrimSpace(spec.DrainLead)); err != nil {
-		return compiled, fmt.Errorf("invalid drain_lead: %w", err)
-	}
-	if compiled.reserveLead, err = time.ParseDuration(strings.TrimSpace(spec.ReserveLead)); err != nil {
-		return compiled, fmt.Errorf("invalid reserve_lead: %w", err)
+	if spec.Transition != nil {
+		if strings.TrimSpace(spec.DrainLead) != "" || strings.TrimSpace(spec.ReserveLead) != "" {
+			return compiled, errors.New("transition cannot be combined with drain_lead or reserve_lead")
+		}
+		var prepare, admission, travel time.Duration
+		if compiled.settle, err = parseTransitionDuration("settle", spec.Transition.Settle); err != nil {
+			return compiled, err
+		}
+		if prepare, err = parseTransitionDuration("prepare", spec.Transition.Prepare); err != nil {
+			return compiled, err
+		}
+		if compiled.handoffPrepare, err = parseTransitionDuration("handoff_prepare", spec.Transition.HandoffPrepare); err != nil {
+			return compiled, err
+		}
+		if admission, err = parseTransitionDuration("admission", spec.Transition.Admission); err != nil {
+			return compiled, err
+		}
+		if travel, err = parseTransitionDuration("travel", spec.Transition.Travel); err != nil {
+			return compiled, err
+		}
+		if compiled.maxDelay, err = parseTransitionDuration("max_delay", spec.Transition.MaxDelay); err != nil {
+			return compiled, err
+		}
+		if compiled.admissionWindow, err = parseTransitionDuration("admission_window", spec.Transition.AdmissionWindow); err != nil {
+			return compiled, err
+		}
+		compiled.reserveLead = admission + travel
+		compiled.drainLead = prepare + compiled.reserveLead
+	} else {
+		if compiled.drainLead, err = time.ParseDuration(strings.TrimSpace(spec.DrainLead)); err != nil {
+			return compiled, fmt.Errorf("invalid drain_lead: %w", err)
+		}
+		if compiled.reserveLead, err = time.ParseDuration(strings.TrimSpace(spec.ReserveLead)); err != nil {
+			return compiled, fmt.Errorf("invalid reserve_lead: %w", err)
+		}
 	}
 	if compiled.duration, err = time.ParseDuration(strings.TrimSpace(spec.Duration)); err != nil {
 		return compiled, fmt.Errorf("invalid duration: %w", err)
 	}
-	if compiled.drainLead < 0 || compiled.reserveLead < 0 || compiled.duration <= 0 {
+	if compiled.drainLead < 0 || compiled.reserveLead < 0 || compiled.settle < 0 ||
+		compiled.handoffPrepare < 0 ||
+		compiled.maxDelay < 0 || compiled.admissionWindow < 0 || compiled.duration <= 0 {
 		return compiled, errors.New("leads must be non-negative and duration must be positive")
 	}
-	if compiled.drainLead > maximumScheduleLead || compiled.reserveLead > maximumScheduleLead {
+	if compiled.drainLead > maximumScheduleLead || compiled.reserveLead > maximumScheduleLead ||
+		compiled.settle > maximumScheduleLead || compiled.handoffPrepare > maximumScheduleLead ||
+		compiled.maxDelay > maximumScheduleLead || compiled.admissionWindow > maximumScheduleLead {
 		return compiled, fmt.Errorf("lead exceeds maximum %s", maximumScheduleLead)
 	}
 	if compiled.duration > maximumScheduleDuration {
@@ -300,6 +442,18 @@ func compileOccurrence(spec OccurrenceSpec) (compiledOccurrence, error) {
 		return compiled, errors.New("at least one day selector or explicit date is required")
 	}
 	return compiled, nil
+}
+
+func parseTransitionDuration(field, value string) (time.Duration, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0, fmt.Errorf("transition.%s is required", field)
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("invalid transition.%s: %w", field, err)
+	}
+	return duration, nil
 }
 
 func (compiled compiledOccurrence) matches(weekday time.Weekday, date string) bool {

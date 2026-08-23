@@ -382,11 +382,8 @@ func (controller *ActivityBuybackController) stepSubmit(context TaskStepContext)
 }
 
 func (controller *ActivityBuybackController) reconcileReceipt(now time.Time) TaskEvaluation {
-	status, detail, found := "", "", false
-	if controller.operations != nil && controller.requestID != "" {
-		status, detail, found = controller.operations.OperationStatus(controller.requestID)
-	}
-	if found {
+	status, detail, tracking := inspectAdminOperation(controller.operations, controller.requestID)
+	if tracking == adminOperationTrackingReceipt {
 		controller.beginRelease(status == "OK", "operation_"+strings.ToLower(status))
 		controller.event("ACTIVITY_BUYBACK_RECEIPT", "period", controller.period,
 			"request_id", controller.requestID, "status", status, "detail", detail)
@@ -408,7 +405,11 @@ func (controller *ActivityBuybackController) reconcileReceipt(now time.Time) Tas
 	}
 	if controller.phase == activityBuybackWait &&
 		(controller.deadline.IsZero() || !now.Before(controller.deadline)) {
-		controller.fence(now, "receipt_timeout", false)
+		if tracking == adminOperationTrackingMissing {
+			controller.fence(now, "receipt_timeout", false)
+		} else {
+			controller.deadline = now.Add(taskPollInterval)
+		}
 	}
 	result := "waiting"
 	if controller.phase == activityBuybackFenced {

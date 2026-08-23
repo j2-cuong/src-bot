@@ -201,19 +201,19 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 		if !tongKimWindowAdmissionOpen(window, serverNow) {
 			return taskNotApplicable("tong_kim_occurrence_inactive")
 		}
-		readiness := controller.bot.refreshActivityReadiness(window, serverNow, context.Now)
-		if readiness.Decision == activityReadinessPending {
-			return taskWaitingData(readiness.Reason)
-		}
-		if readiness.Decision != activityReadinessReady {
-			return taskNotApplicable("tong_kim_occurrence_skipped:" + readiness.Reason)
-		}
 		if controller.worldBossHandoffBlocked(serverNow) {
 			return TaskEvaluation{Status: TaskStatusWaitingExternal,
 				TriggerReason:  "tong_kim_wait_world_boss_end",
 				BlockReason:    "accepted_world_boss_occurrence_active",
 				NextEligibleAt: context.Now.Add(tongKimPollInterval),
 				PeriodKey:      window.OccurrenceID}
+		}
+		readiness := controller.bot.refreshActivityReadiness(window, serverNow, context.Now)
+		if readiness.Decision == activityReadinessPending {
+			return taskWaitingData(readiness.Reason)
+		}
+		if readiness.Decision != activityReadinessReady {
+			return taskNotApplicable("tong_kim_occurrence_skipped:" + readiness.Reason)
 		}
 	}
 	if controller.hasReply && (controller.callback.Occurrence != window.OccurrenceID ||
@@ -458,7 +458,11 @@ func tongKimWindowAdmissionOpen(window gsactivity.Window, now time.Time) bool {
 		window.ReserveAt.IsZero() || window.EndAt.IsZero() {
 		return false
 	}
-	return !now.Before(window.ReserveAt) && now.Before(window.EndAt)
+	deadline := window.AdmissionUntil
+	if deadline.IsZero() {
+		deadline = window.EndAt
+	}
+	return !now.Before(window.ReserveAt) && !now.After(deadline) && now.Before(window.EndAt)
 }
 
 func (controller *TongKimController) authoritativeServerNow(localNow time.Time) (time.Time, string) {

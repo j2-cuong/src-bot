@@ -114,7 +114,6 @@ type Bot struct {
 	homeReturnWindowStart     time.Time
 	homeReturnTrips           int
 	mapChangedAt              time.Time
-	trainingWatchdogStrikes   int
 
 	lastStats                 time.Time
 	lastSentPackets           uint64
@@ -233,11 +232,9 @@ type Bot struct {
 	phase6EngagedLogAt            time.Time
 	phase6AuraSwitchAt            time.Time
 	phase6AuraRevision            uint64
+	phase6AuraPendingRequestID    string
 	phase6AuraPendingSkillID      int32
 	phase6AuraPendingPeriod       string
-	phase6AuraPendingNpcID        uint32
-	phase6AuraPendingRevision     uint64
-	phase6AuraPendingSentAt       time.Time
 	phase6AuraPendingDeadline     time.Time
 	phase6ThrottleSequence        uint64
 	phase6DefenseDedupe           phase6DefenseDedupeKey
@@ -438,6 +435,8 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 		Role: role, ShadowEnabled: config.Phase8ShadowEnabled,
 		DirectEnabled:           config.Phase8PrestigeDirectEnabled,
 		SharedPeriodLedgerReady: config.Phase8PrestigeLedgerReady,
+		ConvertTimeout:          config.AdminRequestWait,
+		ReconnectAfter:          config.AdminRequestWait + time.Minute,
 	}, log, governedSend, operations, limiter, inventory, bot.repute, bot.serverClock,
 		bot.contextGate, arbiter)
 	bot.activityBuyback = NewActivityBuybackController(ActivityBuybackControllerConfig{
@@ -445,6 +444,8 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 		DirectEnabled:           config.Phase8BuybackDirectEnabled,
 		AuthoritativeHooksReady: config.Phase8BuybackHooksReady,
 		SharedPeriodLedgerReady: config.Phase8BuybackLedgerReady,
+		SubmitTimeout:           config.AdminRequestWait,
+		ReconnectAfter:          config.AdminRequestWait + time.Minute,
 	}, log, operations, limiter, bot.serverClock, bot.contextGate, arbiter)
 	bot.youlong = NewYoulongController(YoulongControllerConfig{
 		Role: role, Enabled: config.Phase8YoulongDirectEnabled,
@@ -565,7 +566,8 @@ func (b *Bot) profileTaskAdmission(id TaskID, group TaskGroup) (string, bool) {
 		TaskIDEquipNewEquipment,
 		TaskIDTransferEnhancement,
 		TaskIDEnhanceEquipment,
-		TaskIDConvertCrystals:
+		TaskIDConvertCrystals,
+		TaskIDBuyMantle:
 		return "", false
 	default:
 		return "minimum_combat_profile_pending", true
@@ -1174,6 +1176,9 @@ func (b *Bot) onWorldSync(now time.Time) {
 		"safe", b.itemWorkflowSafeMap())
 	b.abortPhase6Cast(now, "map_changed")
 	b.abortPhase6Buff(now, "map_changed")
+	b.phase6LeaderHitNpcID = 0
+	b.phase6LeaderHitAt = time.Time{}
+	b.invalidatePhase6SurvivalCombat(now)
 	b.mover.Reset(now, "map_changed")
 	b.moveSnapshotBudgetNextAt = time.Time{}
 	b.moveSnapshotBudgetBackoff = 0
@@ -1529,8 +1534,8 @@ func (b *Bot) Tick(now time.Time) {
 	if b.role != "" && (b.lastOnlineMark.IsZero() || now.Sub(b.lastOnlineMark) >= onlineMarkInterval) {
 		if b.granter != nil {
 			if marker, ok := b.granter.(SessionPresenceMarker); ok && b.loginReady {
-				if self, known := b.world.Self(); known && self.PlayerID != 0 {
-					marker.MarkOnlineSession(b.role, self.PlayerID, b.generation, 0, now)
+				if roleID := b.stableSelfPlayerID(); roleID != 0 {
+					marker.MarkOnlineSession(b.role, roleID, b.generation, 0, now)
 				} else {
 					b.granter.MarkOnline(b.role, now)
 				}
@@ -1655,11 +1660,11 @@ func (b *Bot) Tick(now time.Time) {
 		b.planner.guardSummary(now, reason, "item_owner", b.itemWorkflowOwner(),
 			"task_owner", schedulerTransactionOwner)
 	}
-	mandatoryPending := b.planner != nil && !activityOwnsRole && !activityReserved && !defensePriority &&
-		!onboardingBlocked && b.planner.MandatoryPending(now)
+	blocksNewItemWork := b.planner != nil && !activityOwnsRole && !activityReserved && !defensePriority &&
+		!onboardingBlocked && b.planner.BlocksNewItemWork(now)
 	if skillBlocking {
 		b.mover.ResetMovement(now, "skill_alloc")
-	} else if mandatoryPending {
+	} else if blocksNewItemWork {
 		b.scheduler.RunOnePreparedBlockNewItems(snapshot, now)
 	} else {
 		b.scheduler.RunOnePrepared(snapshot, now)
@@ -2026,6 +2031,59 @@ func (b *Bot) TakeSessionRecoveryRequest() (string, bool) {
 	return reason, true
 }
 
+func (b *Bot) stableSelfPlayerID() uint32 {
+	if b == nil {
+		return 0
+	}
+	if b.world != nil {
+		if self, known := b.world.Self(); known && self.PlayerID != 0 {
+			return self.PlayerID
+		}
+	}
+	if b.team != nil {
+		return b.team.selfPlayerID
+	}
+	return 0
+}
+
+func (b *Bot) requestSelfSnapshot(now time.Time, reason string) bool {
+	if b == nil || b.send == nil || b.world == nil {
+		return false
+	}
+	if !b.lastMoveSnapshotRequest.IsZero() &&
+		now.Before(b.lastMoveSnapshotRequest.Add(moveSnapshotRequestInterval)) {
+		return false
+	}
+	if now.Before(b.moveSnapshotBudgetNextAt) {
+		return false
+	}
+	id := b.world.SelfID()
+	if id == 0 {
+		return false
+	}
+	if err := b.send.Send(buildRequestNpc(id)); err != nil {
+		if SendThrottled(err) {
+			if b.moveSnapshotBudgetBackoff < taskPollInterval {
+				b.moveSnapshotBudgetBackoff = taskPollInterval
+			} else {
+				b.moveSnapshotBudgetBackoff *= 2
+				if b.moveSnapshotBudgetBackoff > npcSnapshotBudgetMaxBackoff {
+					b.moveSnapshotBudgetBackoff = npcSnapshotBudgetMaxBackoff
+				}
+			}
+			b.moveSnapshotBudgetNextAt = now.Add(b.moveSnapshotBudgetBackoff)
+		} else {
+			b.log.Error("SELF_FULL_SYNC_REQUEST_FAIL", "npc_id", id, "reason", reason, "error", err)
+		}
+		return false
+	}
+	b.moveSnapshotBudgetBackoff = 0
+	b.moveSnapshotBudgetNextAt = time.Time{}
+	b.lastMoveSnapshotRequest = now
+	b.log.Debug("SELF_FULL_SYNC_REQUESTED", "npc_id", id, "reason", reason)
+	return true
+}
+
 // requestMovingSelfSnapshot asks the server for an authoritative self snapshot
 // while a leg is active. Movement sync packets carry only destinations; the
 // full NPC snapshot is the source of the actual server position.
@@ -2041,37 +2099,7 @@ func (b *Bot) requestMovingSelfSnapshot(now time.Time) {
 		// otherwise 300 moving bots would add hundreds of redundant GS requests.
 		return
 	}
-	if !b.lastMoveSnapshotRequest.IsZero() &&
-		now.Before(b.lastMoveSnapshotRequest.Add(moveSnapshotRequestInterval)) {
-		return
-	}
-	if now.Before(b.moveSnapshotBudgetNextAt) {
-		return
-	}
-	id := b.world.SelfID()
-	if id == 0 {
-		return
-	}
-	if err := b.send.Send(buildRequestNpc(id)); err != nil {
-		if SendThrottled(err) {
-			if b.moveSnapshotBudgetBackoff < taskPollInterval {
-				b.moveSnapshotBudgetBackoff = taskPollInterval
-			} else {
-				b.moveSnapshotBudgetBackoff *= 2
-				if b.moveSnapshotBudgetBackoff > npcSnapshotBudgetMaxBackoff {
-					b.moveSnapshotBudgetBackoff = npcSnapshotBudgetMaxBackoff
-				}
-			}
-			b.moveSnapshotBudgetNextAt = now.Add(b.moveSnapshotBudgetBackoff)
-		} else {
-			b.log.Error("MOVE_SELF_SNAPSHOT_REQUEST_FAIL", "npc_id", id, "error", err)
-		}
-		return
-	}
-	b.moveSnapshotBudgetBackoff = 0
-	b.moveSnapshotBudgetNextAt = time.Time{}
-	b.lastMoveSnapshotRequest = now
-	b.log.Debug("MOVE_SELF_SNAPSHOT_REQUESTED", "npc_id", id)
+	b.requestSelfSnapshot(now, "movement_stale")
 }
 
 func (b *Bot) sentPackets() uint64 {
