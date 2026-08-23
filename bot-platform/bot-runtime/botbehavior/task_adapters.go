@@ -1259,7 +1259,13 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				TriggerReason: "craft_current_failed", BlockReason: reason, Result: "retry_scheduled"}
 		}
 		if !b.crafter.Busy() {
-			if err := b.crafter.QueueEquipment(b.config.CraftCount); err != nil {
+			var err error
+			if b.progressionWaveCraftExhaustive() {
+				err = b.crafter.queueEquipmentExhaustive(b.config.CraftCount)
+			} else {
+				err = b.crafter.QueueEquipment(b.config.CraftCount)
+			}
+			if err != nil {
 				return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "craft_queue_failed",
 					BlockReason: err.Error(), Result: "queue_failed"}
 			}
@@ -2118,6 +2124,13 @@ func (b *Bot) requiredMissingRecipe(snapshot ServerSnapshot) (uint16, bool) {
 		}
 		return 0, false
 	}
+	if b != nil && b.progressionWaveCraftExhaustive() && b.crafter != nil {
+		readiness := b.crafter.equipmentReadinessExhaustive(taskDailyResourceProjection(snapshot))
+		if readiness.recipe.ID != 0 && !b.crafter.knownRecipes[readiness.recipe.ID] {
+			return readiness.recipe.ID, true
+		}
+		return 0, false
+	}
 	if b.crafter != nil {
 		readiness := b.crafter.futureEquipmentReadiness(taskDailyResourceProjection(snapshot))
 		if readiness.recipe.ID != 0 && !b.crafter.knownRecipes[readiness.recipe.ID] {
@@ -2185,25 +2198,32 @@ func (b *Bot) reconcileCurrentEquipmentCraft(snapshot ServerSnapshot, context Ta
 		return taskParked("minimum_combat_equipment_pending:no_matching_equipment_recipe:" +
 			equipmentSlotNames(missing))
 	}
-	if len(snapshot.Crafting.CurrentLevelMissingSlots) == 0 {
+	exhaustive := b.progressionWaveCraftExhaustive()
+	if len(snapshot.Crafting.CurrentLevelMissingSlots) == 0 && !exhaustive {
 		return taskNotApplicable("current_level_equipment_complete")
 	}
-	if direct := snapshotDirectCombatProfileUpgradeSlots(snapshot,
-		snapshot.Crafting.CurrentLevelMissingSlots); len(direct) != 0 {
-		return taskParked("minimum_combat_equipment_pending:direct_equipment_upgrade_pending:" +
-			equipmentSlotNames(direct))
+	if len(snapshot.Crafting.CurrentLevelMissingSlots) != 0 {
+		direct := snapshotDirectCombatProfileUpgradeSlots(snapshot,
+			snapshot.Crafting.CurrentLevelMissingSlots)
+		if len(direct) != 0 {
+			return taskParked("minimum_combat_equipment_pending:direct_equipment_upgrade_pending:" +
+				equipmentSlotNames(direct))
+		}
 	}
 	if next, reason, backingOff := b.crafter.NoCandidateBackoff(craftGoalEquipment, context.Now); backingOff {
 		return TaskEvaluation{Status: TaskStatusCooldown,
 			TriggerReason: "craft_current_no_candidate_backoff", BlockReason: reason, NextEligibleAt: next}
 	}
-	readiness := b.crafter.equipmentReadiness(taskDailyResourceProjection(snapshot))
+	readiness := b.currentEquipmentCraftReadiness(snapshot)
 	if readiness.needsDaily {
 		return taskParked("daily_resource_dependency")
 	}
 	if !readiness.ready {
 		if craftReadinessUnknown(readiness.reason) {
 			return taskWaitingData(readiness.reason)
+		}
+		if exhaustive && len(snapshot.Crafting.CurrentLevelMissingSlots) == 0 {
+			return taskNotApplicable("exhaustive_current_craft_complete:" + readiness.reason)
 		}
 		// Missing combat slots are mandatory profile work. A temporary resource,
 		// recipe, catalog, or admin limitation must remain visibly pending instead
@@ -2538,6 +2558,12 @@ func (b *Bot) craftStationWaitEvaluation(context TaskContext, operation string) 
 	pendingOperation := context.State.PendingOperation
 	if pendingOperation == "" {
 		pendingOperation = operation + ":station"
+	}
+	if context.State.Status == TaskStatusWaitingReceipt &&
+		!context.State.NextEligibleAt.IsZero() && !context.Now.Before(context.State.NextEligibleAt) {
+		return TaskEvaluation{Status: TaskStatusReady,
+			TriggerReason: operation + "_station_poll_due", PendingOperation: pendingOperation,
+			RequiredLeases: b.craftControllerLeases()}
 	}
 	return TaskEvaluation{
 		Status: TaskStatusWaitingReceipt, TriggerReason: operation + "_station_pending",
@@ -2989,6 +3015,11 @@ func taskMovementPollingWithLeases(context TaskContext, reason string, leases []
 	if operation == "" {
 		operation = reason
 	}
+	if context.State.Status == TaskStatusWaitingReceipt &&
+		!context.State.NextEligibleAt.IsZero() && !context.Now.Before(context.State.NextEligibleAt) {
+		return TaskEvaluation{Status: TaskStatusReady, TriggerReason: reason + "_poll_due",
+			PendingOperation: operation, RequiredLeases: cloneLeaseKinds(leases)}
+	}
 	return TaskEvaluation{Status: TaskStatusWaitingReceipt, TriggerReason: reason,
 		BlockReason: "movement_in_progress", NextEligibleAt: context.Now.Add(taskPollInterval),
 		PendingOperation: operation, RequiredLeases: cloneLeaseKinds(leases)}
@@ -3012,6 +3043,12 @@ func reconcileForgeStationWait(b *Bot, context TaskContext) (TaskEvaluation, boo
 		reason := context.State.TriggerReason
 		if reason == "" {
 			reason = "forge_station_pending"
+		}
+		if context.State.Status == TaskStatusWaitingReceipt &&
+			!context.State.NextEligibleAt.IsZero() && !context.Now.Before(context.State.NextEligibleAt) {
+			return TaskEvaluation{Status: TaskStatusReady,
+				TriggerReason: reason + "_poll_due", PendingOperation: pendingOperation,
+				RequiredLeases: forgeStationWaitLeases(b)}, true
 		}
 		return TaskEvaluation{Status: TaskStatusWaitingReceipt,
 			TriggerReason: reason, BlockReason: context.State.BlockReason,

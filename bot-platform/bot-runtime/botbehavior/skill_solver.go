@@ -36,7 +36,7 @@ const (
 // SkillPlanBuildVersion là phiên bản bảng xây dựng mà solver đang áp dụng.
 // Nâng phiên bản này có chủ ý là một kích hoạt hợp lệ để chạy lại tẩy tủy +
 // phân bổ (spec 03 §3.2). Tham gia vào PlanHash.
-const SkillPlanBuildVersion = "phase6-build-v1"
+const SkillPlanBuildVersion = "phase6-build-v2-emy107-cap1"
 
 // SkillPointStep là một lần bấm cộng đúng 1 điểm vào một kỹ năng.
 type SkillPointStep struct {

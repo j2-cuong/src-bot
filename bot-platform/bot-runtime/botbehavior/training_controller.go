@@ -368,7 +368,7 @@ func (c *TrainingController) evaluateAdmission(snapshot ServerSnapshot, now time
 		admission.reason = "activity_gate_" + string(activity.Gate)
 		return admission
 	}
-	if reason := minimumCombatProfileBlockReason(snapshot); reason != "" {
+	if reason := postForgeCombatProfileBlockReason(snapshot, c.bot); reason != "" {
 		admission.reason = reason
 		return admission
 	}
@@ -465,6 +465,12 @@ func (c *TrainingController) onboardingSettled() (bool, TaskID) {
 func (c *TrainingController) personalProgressionBlock(snapshot ServerSnapshot) string {
 	if c == nil || c.bot == nil {
 		return "personal_progression_runtime_unavailable"
+	}
+	if c.bot.progressionWaveRegistered {
+		if !c.bot.progressionWaveReady || c.bot.progressionWaveStage != progressionWaveComplete {
+			return "progression_wave_pending:" + c.bot.progressionWaveStage.String()
+		}
+		return ""
 	}
 	taskID, detail, pending := personalItemWorkGap(c.bot, snapshot)
 	if pending {

@@ -201,7 +201,7 @@ func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation 
 			return taskParked(reason)
 		}
 	}
-	if b.onboarder != nil && b.onboarder.BlocksProgression() &&
+	if b.onboardingProgressionBlocked() &&
 		!b.phase6PriorityCombatOwner(context.Now) && !b.phase6ImmediateCombatTarget(snapshot, context.Now) &&
 		context.State.Status != TaskStatusWaitingReceipt {
 		return taskParked("onboarding_active")
@@ -273,7 +273,7 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 				TriggerReason: "combat_approach_context_blocked", BlockReason: reason}
 		}
 	}
-	if b.onboarder != nil && b.onboarder.BlocksProgression() &&
+	if b.onboardingProgressionBlocked() &&
 		!b.phase6PriorityCombatOwner(context.Now) && !b.phase6ImmediateCombatTarget(snapshot, context.Now) &&
 		context.State.PendingOperation == "" {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",

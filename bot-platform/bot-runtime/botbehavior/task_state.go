@@ -217,13 +217,15 @@ const (
 	TaskPriorityGuildReleaseCreateTeam = 1170
 	TaskPriorityGuildAppointOfficers   = 1160
 
-	TaskPriorityRepairEquipment       = 1000
-	TaskPriorityClaimDailyEnergy      = 990
-	TaskPriorityClaimCraftMaterials   = 980
-	TaskPriorityClaimCraftRecipe      = 970
+	TaskPriorityRepairEquipment     = 1000
+	TaskPriorityClaimDailyEnergy    = 990
+	TaskPriorityClaimCraftMaterials = 980
+	TaskPriorityClaimCraftRecipe    = 970
+	// A newly crafted 4% item is equipped before the next recipe/material batch
+	// is prepared, so each slot immediately feeds the following craft decision.
+	TaskPriorityEquipNewEquipment     = 985
 	TaskPriorityCraftCurrentEquipment = 960
 	TaskPriorityCraftFutureEquipment  = 950
-	TaskPriorityEquipNewEquipment     = 940
 	TaskPriorityTransferEnhancement   = 930
 	TaskPriorityEnhanceEquipment      = 920
 	TaskPriorityConvertCrystals       = 910

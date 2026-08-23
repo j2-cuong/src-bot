@@ -1,7 +1,6 @@
 package botbehavior
 
 import (
-	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -433,6 +432,19 @@ func combatAdmissionTransactionBlockReasonForTask(bot *Bot, allowedOwner TaskID)
 // sent into combat before faction, route, and the ten +8 combat slots are
 // authoritative.
 func minimumCombatProfileBlockReason(snapshot ServerSnapshot) string {
+	return minimumCombatProfileBlockReasonWithEnhancement(snapshot, true)
+}
+
+// postForgeCombatProfileBlockReason relaxes only the +8 threshold after the
+// startup forge stage has definitively run out of enhancement work. Missing or
+// non-authoritative equipment remains a hard admission failure.
+func postForgeCombatProfileBlockReason(snapshot ServerSnapshot, bot *Bot) string {
+	requireEnhancement := bot == nil || !bot.progressionWavePersonalWorkSettled()
+	return minimumCombatProfileBlockReasonWithEnhancement(snapshot, requireEnhancement)
+}
+
+func minimumCombatProfileBlockReasonWithEnhancement(snapshot ServerSnapshot,
+	requireEnhancement bool) string {
 	character := snapshot.Character
 	if !character.LoginCompleted || !character.IdentityKnown {
 		return "character_snapshot_not_authoritative"
@@ -464,12 +476,14 @@ func minimumCombatProfileBlockReason(snapshot ServerSnapshot) string {
 	if len(unknown) != 0 {
 		return "combat_equipment_not_authoritative:" + strings.Join(unknown, ",")
 	}
-	under := make([]string, 0, len(underSlots))
-	for _, slot := range underSlots {
-		under = append(under, gsitem.SlotName(slot))
-	}
-	if len(under) != 0 {
-		return "combat_equipment_below_+8:" + strings.Join(under, ",")
+	if requireEnhancement {
+		under := make([]string, 0, len(underSlots))
+		for _, slot := range underSlots {
+			under = append(under, gsitem.SlotName(slot))
+		}
+		if len(under) != 0 {
+			return "combat_equipment_below_+8:" + strings.Join(under, ",")
+		}
 	}
 	return ""
 }
@@ -606,6 +620,9 @@ func requiredCharacterProfileWorkSettled(bot *Bot) (bool, TaskID) {
 	if bot == nil || bot.onboarder == nil {
 		return false, TaskIDOnboardGrantItems
 	}
+	if bot.progressionWavePersonalWorkSettled() {
+		return true, ""
+	}
 	switch bot.onboarder.Phase() {
 	case "done", "idle":
 		// Authoritative faction/route/equipment checks remain the actual success
@@ -639,14 +656,14 @@ func personalItemWorkGap(b *Bot, snapshot ServerSnapshot) (TaskID, string, bool)
 	if !snapshot.Crafting.Meta.Known {
 		return TaskIDCraftCurrentEquipment, "crafting_snapshot_not_authoritative", true
 	}
-	if missing := len(snapshot.Crafting.CurrentLevelMissingSlots); missing > 0 {
-		return TaskIDCraftCurrentEquipment,
-			fmt.Sprintf("current_level_equipment_missing_slots:%d", missing), true
+	if pending, detail := b.currentEquipmentWorkPending(snapshot); pending {
+		return TaskIDCraftCurrentEquipment, detail, true
 	}
 	for _, gap := range blockingLoginStateGaps(b.loginStateGaps(snapshot)) {
 		switch gap.task {
 		case TaskIDClanCreate, TaskIDClanJoinCreateTeam,
-			TaskIDGuildCreate, TaskIDGuildJoinCreateTeam:
+			TaskIDGuildCreate, TaskIDGuildJoinCreateTeam,
+			TaskIDCraftCurrentEquipment, TaskIDEquipNewEquipment:
 			continue
 		}
 		return gap.task, gap.detail, true

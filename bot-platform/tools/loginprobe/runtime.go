@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -50,6 +51,7 @@ var (
 	runtimeGSPacketBudgets = newGSPacketBudgetRegistry(0, 0, 0, 0)
 	runtimeCraftCatalog    *botbehavior.CraftCatalog
 	runtimeFightPlan       *gsfightplan.Data
+	runtimeSpreadMapSlots  map[string]int
 
 	// runtimeCoordinator là bộ điều phối tổ chức DÙNG CHUNG cho cả tiến trình.
 	// Đúng một cái: việc chọn đội hình lập tộc cần nhìn nhiều phiên cùng lúc.
@@ -700,6 +702,10 @@ func behaviorForAccount(record accounts.Account) botbehavior.Config {
 	// đúng thứ accounts.ValidateCatalog đã bảo đảm — nên hai bot không bao giờ
 	// đứng chồng lên nhau.
 	config.SpreadSlot = int(record.Sequence)
+	config.SpreadMapSlot = runtimeSpreadMapSlots[strings.ToLower(record.Username)]
+	if config.SpreadMapSlot <= 0 {
+		config.SpreadMapSlot = config.SpreadSlot
+	}
 	// Chỗ đứng trong hàng khi bám theo đội trưởng, để sáu con cùng đội giãn đều
 	// thay vì bốc ngẫu nhiên rồi trùng nhau.
 	config.TeamPosition = record.TeamPosition
@@ -718,4 +724,34 @@ func behaviorForAccount(record accounts.Account) botbehavior.Config {
 		config.OnboardRoute = 0
 	}
 	return config
+}
+
+// configureMapSpreadSlots assigns a compact 1-based formation independently
+// for every home map. It uses the full catalog even in shard mode so positions
+// stay stable when the fleet is repartitioned.
+func configureMapSpreadSlots(records []accounts.Account) {
+	ordered := append([]accounts.Account(nil), records...)
+	sort.SliceStable(ordered, func(left, right int) bool {
+		if ordered[left].Sequence != ordered[right].Sequence {
+			return ordered[left].Sequence < ordered[right].Sequence
+		}
+		return ordered[left].Username < ordered[right].Username
+	})
+	counters := make(map[int32]int)
+	slots := make(map[string]int, len(ordered))
+	maxSlots := 0
+	for _, record := range ordered {
+		if record.HomeMapID <= 0 || strings.TrimSpace(record.Username) == "" {
+			continue
+		}
+		counters[record.HomeMapID]++
+		slot := counters[record.HomeMapID]
+		slots[strings.ToLower(record.Username)] = slot
+		if slot > maxSlots {
+			maxSlots = slot
+		}
+	}
+	runtimeSpreadMapSlots = slots
+	fmt.Printf("SPREAD_CATALOG_OK maps=%d roles=%d max_map_slots=%d scope=home_map\n",
+		len(counters), len(slots), maxSlots)
 }

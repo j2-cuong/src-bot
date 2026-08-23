@@ -104,6 +104,11 @@ type Bot struct {
 	generation                uint64
 	loginReady                bool
 	loginReadyAt              time.Time
+	progressionWaveRegistered bool
+	progressionWaveStage      progressionWaveStage
+	progressionWaveStageSince time.Time
+	progressionWaveReady      bool
+	progressionWaveCatchUp    bool
 	loginSelfRepairs          int
 	loginSelfRepairAt         time.Time
 	snapshotQuietAt           time.Time
@@ -232,6 +237,7 @@ type Bot struct {
 	phase6EngagedLogAt            time.Time
 	phase6AuraSwitchAt            time.Time
 	phase6AuraRevision            uint64
+	phase6AuraUrgentRevision      uint64
 	phase6AuraPendingRequestID    string
 	phase6AuraPendingSkillID      int32
 	phase6AuraPendingPeriod       string
@@ -498,7 +504,7 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 		if bot.organizer != nil && bot.organizer.RitualActive() {
 			return true
 		}
-		if bot.onboarder.BlocksProgression() {
+		if bot.onboardingProgressionBlocked() {
 			return false
 		}
 		return !bot.itemWorkflowInFlight()
@@ -522,11 +528,14 @@ func (b *Bot) profileTaskAdmission(id TaskID, group TaskGroup) (string, bool) {
 			return "", false
 		}
 	}
+	if reason, blocked := b.progressionWaveTaskBlock(id, group); blocked {
+		return reason, true
+	}
 	if b != nil && b.organizer != nil && b.organizer.RitualActive() &&
 		group != TaskGroupSnapshot && group != TaskGroupClan && group != TaskGroupGuild {
 		return "organization_ritual_active", true
 	}
-	if b == nil || b.onboarder == nil || !b.onboarder.BlocksProgression() {
+	if b == nil || !b.onboardingProgressionBlocked() {
 		return "", false
 	}
 	if group == TaskGroupSnapshot || id == TaskIDSelfDefense || id == TaskIDReturnHome {
@@ -662,6 +671,8 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 			b.loginReadyAt = now
 			b.snapshotQuietAt = now
 			ProcessMantleFleet().Register(b.role, b.generation)
+			ProcessProgressionWave().Register(b.role, b.generation, now)
+			b.progressionWaveRegistered = true
 			if b.organizer != nil {
 				b.organizer.MarkLoginReady(now)
 			}
@@ -1440,7 +1451,7 @@ func (b *Bot) syncPhase7DrainPolicy(state gsactivity.State) {
 		b.scheduler.SetActivityDrain(0, false)
 		return
 	}
-	onboardingBlocked := b.onboarder != nil && b.onboarder.BlocksProgression()
+	onboardingBlocked := b.onboardingProgressionBlocked()
 	b.scheduler.SetActivityDrain(state.BindingRevision, onboardingBlocked)
 }
 
@@ -1471,7 +1482,7 @@ func (b *Bot) phase7ActivityEnabled(activity gsactivity.ActivityID) bool {
 func (b *Bot) phase7ReserveReady() bool {
 	if b == nil || b.scheduler == nil || b.itemWorkflowInFlight() ||
 		b.phase8CheckpointPendingSet || b.youlong != nil && b.youlong.Active() ||
-		b.onboarder != nil && b.onboarder.BlocksProgression() ||
+		b.onboardingProgressionBlocked() ||
 		b.planner != nil && b.planner.Blocking() ||
 		b.team != nil && (b.team.MembershipPending() || b.team.MemberMutationPending()) {
 		return false
@@ -1564,6 +1575,7 @@ func (b *Bot) Tick(now time.Time) {
 		b.logLoginTaskSnapshot(now)
 	}
 	snapshot := b.snapshots.Capture(b, now, b.generation)
+	b.updateProgressionWave(snapshot, now)
 	if b.items != nil {
 		if activity := snapshot.ActivityState(); activity.Known && !activity.Normal() {
 			b.items.pause(now)
@@ -1626,7 +1638,8 @@ func (b *Bot) Tick(now time.Time) {
 	itemLaneBusy := b.itemWorkflowInFlight()
 	forgeActive := b.forge != nil && b.forge.Active()
 	castSettled := b.SkillPlannerCastSettled()
-	onboardingBlocked := b.onboarder != nil && b.onboarder.BlocksProgression()
+	onboardingBlocked := b.onboardingProgressionBlocked() &&
+		!b.progressionWaveAllowsSkillPlanner()
 	activityOwnsRole := b.phase7ActivityOwnsRole()
 	activityReserved := b.phase7ActivityReservedLocally(now)
 	schedulerTransactionBusy, schedulerTransactionOwner := b.schedulerTransactionInFlight()
@@ -1664,6 +1677,10 @@ func (b *Bot) Tick(now time.Time) {
 		!onboardingBlocked && b.planner.BlocksNewItemWork(now)
 	if skillBlocking {
 		b.mover.ResetMovement(now, "skill_alloc")
+		// Aura selection only changes server-side aura state. Let exactly this
+		// task pass while the planner owns the bot, without opening item, combat,
+		// or movement work before book and formation maintenance finish.
+		b.scheduler.RunOnePreparedTask(snapshot, now, TaskIDFutureAuraSelect)
 	} else if blocksNewItemWork {
 		b.scheduler.RunOnePreparedBlockNewItems(snapshot, now)
 	} else {
@@ -2818,6 +2835,10 @@ func (b *Bot) Close(now time.Time) {
 		b.mantle.Close(now)
 	}
 	ProcessMantleFleet().Unregister(b.role, b.generation)
+	if b.progressionWaveRegistered {
+		ProcessProgressionWave().Unregister(b.role, b.generation, now)
+		b.progressionWaveRegistered = false
+	}
 	if b.chat != nil {
 		b.chat.Close(now)
 	}
@@ -2930,6 +2951,7 @@ func (b *Bot) SkillPlannerInvalidateAura() {
 		return
 	}
 	b.phase6AuraRevision++
+	b.phase6AuraUrgentRevision = b.phase6AuraRevision
 }
 
 // SkillPlannerRequestRecovery implements the dangerous-failure escape hatch:

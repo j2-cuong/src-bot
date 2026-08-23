@@ -196,7 +196,7 @@ func (b *Bot) downstreamProfileBlockReason(now time.Time) string {
 	if b == nil {
 		return "bot_unavailable"
 	}
-	if b.onboarder != nil && b.onboarder.BlocksProgression() {
+	if b.onboardingProgressionBlocked() {
 		return "onboarding_active"
 	}
 	if b.training != nil && b.training.Enabled() {

@@ -565,7 +565,7 @@ func (scheduler *TaskScheduler) RunOne(snapshot TaskSnapshotView, now time.Time)
 		now = time.Now()
 	}
 	scheduler.Reconcile(snapshot, now)
-	return scheduler.runOneReconciled(snapshot, now, false)
+	return scheduler.runOneReconciled(snapshot, now, false, "")
 }
 
 // RunOnePrepared selects and steps a task after the caller has already called
@@ -573,32 +573,43 @@ func (scheduler *TaskScheduler) RunOne(snapshot TaskSnapshotView, now time.Time)
 // graph reconciliation in the main bot tick, while RunOne remains safe for
 // standalone callers.
 func (scheduler *TaskScheduler) RunOnePrepared(snapshot TaskSnapshotView, now time.Time) (TaskID, bool) {
-	return scheduler.runOnePrepared(snapshot, now, false)
+	return scheduler.runOnePrepared(snapshot, now, false, "")
 }
 
 // RunOnePreparedBlockNewItems keeps already-issued item receipts and all
 // non-item tasks moving, while preventing a fresh item mutation from starting
 // before the mandatory skill planner has obtained its authoritative snapshot.
 func (scheduler *TaskScheduler) RunOnePreparedBlockNewItems(snapshot TaskSnapshotView, now time.Time) (TaskID, bool) {
-	return scheduler.runOnePrepared(snapshot, now, true)
+	return scheduler.runOnePrepared(snapshot, now, true, "")
+}
+
+// RunOnePreparedTask executes only one named task after the caller has already
+// reconciled the graph. This opens a narrow exception without admitting every
+// other READY task through the caller's broader runtime gate.
+func (scheduler *TaskScheduler) RunOnePreparedTask(snapshot TaskSnapshotView, now time.Time,
+	taskID TaskID) (TaskID, bool) {
+	return scheduler.runOnePrepared(snapshot, now, false, taskID)
 }
 
 func (scheduler *TaskScheduler) runOnePrepared(snapshot TaskSnapshotView, now time.Time,
-	blockNewItems bool) (TaskID, bool) {
+	blockNewItems bool, taskID TaskID) (TaskID, bool) {
 	if scheduler == nil || scheduler.graphErr != nil {
 		return "", false
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
-	return scheduler.runOneReconciled(snapshot, now, blockNewItems)
+	return scheduler.runOneReconciled(snapshot, now, blockNewItems, taskID)
 }
 
 func (scheduler *TaskScheduler) runOneReconciled(snapshot TaskSnapshotView, now time.Time,
-	blockNewItems bool) (TaskID, bool) {
+	blockNewItems bool, onlyTask TaskID) (TaskID, bool) {
 
 	candidates := scheduler.readyTasks(now)
 	for _, id := range candidates {
+		if onlyTask != "" && id != onlyTask {
+			continue
+		}
 		state := cloneTaskRuntimeState(scheduler.states[id])
 		if blockNewItems && state.Status == TaskStatusReady && !state.SnapshotWakePending &&
 			hasLeaseKind(state.RequiredLeases, LeaseItem) {

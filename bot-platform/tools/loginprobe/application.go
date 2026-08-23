@@ -163,6 +163,7 @@ func runApplication() error {
 		return err
 	}
 	allRecords := botCharacterRecords(vault)
+	configureMapSpreadSlots(allRecords)
 	records := partition.filterRecords(allRecords)
 	var bridgeClient *shardBridgeClient
 	if partition.config.Index == 0 {

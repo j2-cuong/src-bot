@@ -95,9 +95,11 @@ func (s *Spreader) Tick(now time.Time) bool {
 	// vòng lặp, và đứng sai chỗ một chút không đáng để đánh đổi.
 	s.armed = false
 
-	offsetX, offsetY := s.offset()
+	mapSlot := s.mapSlot()
+	offsetX, offsetY := s.offset(mapSlot)
 	if offsetX == 0 && offsetY == 0 {
-		s.log.Debug("SPREAD_SKIP", "reason", "center_slot", "slot", s.config.SpreadSlot)
+		s.log.Debug("SPREAD_SKIP", "reason", "center_slot", "slot", mapSlot,
+			"catalog_slot", s.config.SpreadSlot, "home_map_id", s.config.HomeMapID)
 		return false
 	}
 	target := mapdata.Point{
@@ -105,7 +107,8 @@ func (s *Spreader) Tick(now time.Time) bool {
 		Y: self.Position.Y + int32(math.Round(offsetY)),
 	}
 	s.log.Event("SPREAD_MOVE",
-		"slot", s.config.SpreadSlot,
+		"slot", mapSlot, "catalog_slot", s.config.SpreadSlot,
+		"home_map_id", s.config.HomeMapID,
 		"from_x", self.Position.X, "from_y", self.Position.Y,
 		"to_x", target.X, "to_y", target.Y)
 	// keepMounted = false: đây là chặng đứng vào chỗ rồi ở yên, không phải đang
@@ -132,17 +135,28 @@ func (s *Spreader) Moves() int {
 // 6r chỗ trên bán kính r * SpreadSpacing. Nhờ vậy bán kính chỉ lớn theo CĂN của
 // số bot — 300 bot nằm gọn trong 10 vòng — thay vì kéo dài mãi ra như khi rải
 // tất cả lên một vòng tròn duy nhất.
-func (s *Spreader) offset() (x, y float64) {
+func (s *Spreader) offset(slot int) (x, y float64) {
 	spacing := s.config.SpreadSpacing
 	if spacing <= 0 {
 		return 0, 0
 	}
 	// Không có STT thì không có cách nào chia chỗ cho khỏi đụng nhau; lệch ngẫu
 	// nhiên vẫn hơn đứng chồng khít.
-	if s.config.SpreadSlot <= 0 {
+	if slot <= 0 {
 		return randomRingOffset(s.random, spacing)
 	}
-	return hexOffset(s.config.SpreadSlot, spacing)
+	return hexOffset(slot, spacing)
+}
+
+func (s *Spreader) mapSlot() int {
+	// The compact ordinal is unique only inside the configured home map. When
+	// several home-map groups meet elsewhere, keep the fleet-wide slot so two
+	// characters from different groups cannot be assigned the same cell.
+	if s.world != nil && s.config.HomeMapID > 0 &&
+		s.world.MapTemplateID() == s.config.HomeMapID && s.config.SpreadMapSlot > 0 {
+		return s.config.SpreadMapSlot
+	}
+	return s.config.SpreadSlot
 }
 
 // hexOffset trả về độ lệch MPS của "slot" (đếm từ 1) trong đội hình lục giác

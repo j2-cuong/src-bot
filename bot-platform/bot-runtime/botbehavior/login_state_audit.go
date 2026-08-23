@@ -139,34 +139,20 @@ func (b *Bot) loginStateGaps(snapshot ServerSnapshot) []loginStateGap {
 	// Dùng lại đúng bộ đo mà cổng hoạt động đang dùng, không tự dựng thước riêng:
 	// profileSnapshotStatus là bên duy nhất biết mười ô chiến đấu nào còn thiếu,
 	// ô nào chưa có thẩm quyền, ô nào còn dưới +8.
-	_, missingSlots, _, underSlots := profileSnapshotStatus(snapshot)
+	_, missingSlots, _, _ := profileSnapshotStatus(snapshot)
 	if len(missingSlots) != 0 {
 		detail := "missing_slots=" + itoa(len(missingSlots))
 		gaps = append(gaps, loginStateGap{TaskIDCraftCurrentEquipment, detail, false})
 		gaps = append(gaps, loginStateGap{TaskIDEquipNewEquipment, detail, false})
 	}
-	if len(underSlots) != 0 {
-		detail := "below_+8_slots=" + itoa(len(underSlots))
-		gaps = append(gaps, loginStateGap{TaskIDEnhanceEquipment, detail, false})
-		gaps = append(gaps, loginStateGap{TaskIDConvertCrystals, detail, false})
+	// +8 -> +12 is still real startup work while the authoritative planner has
+	// an executable enhance/exchange action. Once crystals are exhausted both
+	// plans disappear, which is the requested terminal for the forge stage.
+	if snapshot.Crafting.NextEnhancement != nil {
+		gaps = append(gaps, loginStateGap{TaskIDEnhanceEquipment, "next_enhancement=true", false})
 	}
-	// Trên mốc +8 mà món thấp nhất chưa tới đích +12 thì vẫn còn việc cường hoá.
-	//
-	// Đo trên CombatMinEnhance chứ không MinEnhance. MinEnhance quét cả những ô
-	// không cường hoá được (ngựa, Ngũ Hành Ấn, phi phong...) nên nó đứng ở 0 vĩnh
-	// viễn, và điều kiện này khi đó mâu thuẫn với chính dòng ngay trên: underSlots
-	// rỗng nghĩa là cả mười ô chiến đấu đều ≥ +8, không thể có món nào ở +0.
-	//
-	// Hậu quả của việc đo sai thước: nhân vật hoàn thiện nhất lại là nhân vật
-	// đứng im lâu nhất. Log phase12 cho AdaWong đỗ Du Long với
-	// block_reason="ENHANCE_EQUIPMENT:min_enhance=0", và cả hạm đội có 105 lần
-	// YOULONG_PROGRESSION_GRACE_EXPIRED — tức 105 lần phải chờ đủ 45 phút ân hạn
-	// rồi cổng mới mở.
-	if snapshot.Equipment.CombatEnhanceKnown && len(missingSlots) == 0 && len(underSlots) == 0 &&
-		snapshot.Equipment.CombatMinEnhance < normalEquipmentEnhanceTarget {
-		detail := "min_enhance=" + itoa(int(snapshot.Equipment.CombatMinEnhance))
-		gaps = append(gaps, loginStateGap{TaskIDEnhanceEquipment, detail, true})
-		gaps = append(gaps, loginStateGap{TaskIDConvertCrystals, detail, true})
+	if snapshot.Crafting.NextCrystalExchange != nil {
+		gaps = append(gaps, loginStateGap{TaskIDConvertCrystals, "next_crystal_exchange=true", false})
 	}
 	// Chuyển cường hoá: server đã tự xác nhận là còn chuyển được.
 	if snapshot.Equipment.CanTransferEnhance || snapshotNeedsEnhancementTransfer(snapshot) {

@@ -566,8 +566,9 @@ func (controller *MantleController) terminalRetryAt() (time.Time, string, bool) 
 
 func (controller *MantleController) safeToAdopt() bool {
 	bot := controller.bot
-	if !bot.loginReady || bot.sessionRecoveryReason != "" ||
-		bot.onboarder != nil && bot.onboarder.BlocksProgression() ||
+	profileBlocked := bot.onboarder != nil && bot.onboarder.BlocksProgression() &&
+		!bot.progressionWaveAllowsMantleController()
+	if !bot.loginReady || bot.sessionRecoveryReason != "" || profileBlocked ||
 		bot.itemWorkflowInFlight() || bot.forge != nil && bot.forge.Active() ||
 		bot.planner != nil && bot.planner.Blocking() {
 		return false

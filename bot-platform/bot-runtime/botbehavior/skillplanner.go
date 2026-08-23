@@ -135,6 +135,9 @@ type SkillCombatQuiesce interface {
 	// SkillPlannerRequestRecovery rebuilds the session after a dangerous
 	// allocation failure instead of parking a partially reset bot forever.
 	SkillPlannerRequestRecovery(reason string)
+	// SkillPlannerProgressionStage gates book and formation maintenance behind
+	// the fleet-wide startup sequence. A zero stage means legacy standalone mode.
+	SkillPlannerProgressionStage() (progressionWaveStage, bool)
 }
 
 // skillBookStage là bước nhỏ trong trạng thái BOOK_ENSURE.
@@ -726,19 +729,61 @@ func (p *SkillPlanner) tickIDLE(now time.Time) {
 }
 
 func (p *SkillPlanner) tickStandaloneProgression(now time.Time, state gschar.State) bool {
+	stage, ready, coordinated := p.progressionStage()
+	if coordinated {
+		if !ready {
+			return false
+		}
+		switch stage {
+		case progressionWaveBook:
+			if p.config.ProgressionBookEnabled && p.bookLevel < state.Level && state.Level >= 20 &&
+				p.bookFailedLevel != state.Level && p.bookRetryDue(state.Level, now) {
+				p.latchStandaloneIdentity(state)
+				p.enterBookEnsure(now)
+				return true
+			}
+		case progressionWaveFormation:
+			if p.config.ProgressionFormationEnabled && p.formationLevel < state.Level && state.Level >= 50 &&
+				p.formationFailedLevel != state.Level && p.formationRetryDue(state.Level, now) {
+				p.latchStandaloneIdentity(state)
+				p.enterFormationEnsure(now)
+				return true
+			}
+		}
+		return false
+	}
 	if p.config.ProgressionBookEnabled && p.bookLevel < state.Level && state.Level >= 20 &&
 		p.bookFailedLevel != state.Level && p.bookRetryDue(state.Level, now) {
 		p.latchStandaloneIdentity(state)
 		p.enterBookEnsure(now)
 		return true
 	}
-	if p.config.ProgressionFormationEnabled && p.formationLevel < state.Level && state.Level >= 70 &&
+	if p.config.ProgressionFormationEnabled && p.formationLevel < state.Level && state.Level >= 50 &&
 		p.formationFailedLevel != state.Level && p.formationRetryDue(state.Level, now) {
 		p.latchStandaloneIdentity(state)
 		p.enterFormationEnsure(now)
 		return true
 	}
 	return false
+}
+
+func (p *SkillPlanner) progressionStage() (progressionWaveStage, bool, bool) {
+	if p == nil || p.quiesce == nil {
+		return 0, false, false
+	}
+	stage, ready := p.quiesce.SkillPlannerProgressionStage()
+	return stage, ready, stage != 0
+}
+
+// WakeProgression bypasses the unchanged-snapshot debounce when the fleet
+// barrier opens a new book or formation stage.
+func (p *SkillPlanner) WakeProgression(_ time.Time) {
+	if p == nil {
+		return
+	}
+	p.changeKey = ""
+	p.lastEvalAt = time.Time{}
+	p.nextEvalAt = time.Time{}
 }
 
 func (p *SkillPlanner) latchStandaloneIdentity(state gschar.State) {
@@ -1305,8 +1350,11 @@ func (p *SkillPlanner) tickWaitRouteCommit(now time.Time, state gschar.State) {
 func (p *SkillPlanner) tickReapplyAura(now time.Time, _ gsskill.Snapshot) {
 	aura := auraForRoute(p.faction, p.route)
 	p.auraSkillID = aura
+	if aura > 0 && p.quiesce != nil {
+		p.quiesce.SkillPlannerInvalidateAura()
+	}
 	p.setState(now, SkillPlannerVerifyDigest)
-	p.log.Event("SKILL_ALLOC_AURA_DEFERRED", "skill", aura,
+	p.log.Event("SKILL_ALLOC_AURA_REQUESTED", "skill", aura,
 		"owner", TaskIDFutureAuraSelect, "outbound", false)
 }
 
@@ -1330,9 +1378,6 @@ func (p *SkillPlanner) tickVerifyDigest(now time.Time, snapshot gsskill.Snapshot
 				fmt.Sprintf("verify skill=%d level=%d want=%d", skillID, level, desired), true)
 			return
 		}
-	}
-	if p.quiesce != nil {
-		p.quiesce.SkillPlannerInvalidateAura()
 	}
 	p.setState(now, SkillPlannerResume)
 	p.log.Event("SKILL_ALLOC_DIGEST_OK", "hash", p.plan.PlanHash, "steps", len(p.plan.Steps),
@@ -1360,11 +1405,23 @@ func (p *SkillPlanner) tickResume(now time.Time) {
 	p.formationFailedLevel = 0
 	p.formationRetryLevel = 0
 	p.formationRetryAt = time.Time{}
+	if stage, ready, coordinated := p.progressionStage(); coordinated {
+		if ready && stage == progressionWaveBook && p.config.ProgressionBookEnabled {
+			p.enterBookEnsure(now)
+			return
+		}
+		if ready && stage == progressionWaveFormation && p.config.ProgressionFormationEnabled {
+			p.enterFormationEnsure(now)
+			return
+		}
+		p.finishCycle(now)
+		return
+	}
 	if p.config.ProgressionBookEnabled {
 		p.enterBookEnsure(now)
 		return
 	}
-	if p.config.ProgressionFormationEnabled {
+	if _, _, coordinated := p.progressionStage(); !coordinated && p.config.ProgressionFormationEnabled {
 		p.enterFormationEnsure(now)
 		return
 	}
@@ -1398,6 +1455,11 @@ func (p *SkillPlanner) enterBookEnsure(now time.Time) {
 	state := p.character.State()
 	tier := manualTierForLevel(state.Level)
 	if tier == 0 {
+		if _, _, coordinated := p.progressionStage(); coordinated {
+			p.bookLevel = state.Level
+			p.finishCycle(now)
+			return
+		}
 		p.enterFormationEnsure(now)
 		return
 	}
@@ -1808,7 +1870,7 @@ func (p *SkillPlanner) finishBook(now time.Time, done bool, reason string) {
 	} else {
 		p.bookFailedLevel = p.level
 	}
-	if p.config.ProgressionFormationEnabled {
+	if _, _, coordinated := p.progressionStage(); !coordinated && p.config.ProgressionFormationEnabled {
 		p.enterFormationEnsure(now)
 		return
 	}
@@ -1837,7 +1899,7 @@ func (p *SkillPlanner) finishBookDeferred(now time.Time, reason string, delay ti
 	p.log.Event("SKILL_BOOK_FINISH", "done", false, "deferred", true,
 		"retry_exhausted", p.bookRetryCount >= skillPlannerBookRetryLimit, "reason", reason,
 		"retry_at", p.bookRetryAt.Format(time.RFC3339), "outbound", false)
-	if p.config.ProgressionFormationEnabled {
+	if _, _, coordinated := p.progressionStage(); !coordinated && p.config.ProgressionFormationEnabled {
 		p.enterFormationEnsure(now)
 		return
 	}

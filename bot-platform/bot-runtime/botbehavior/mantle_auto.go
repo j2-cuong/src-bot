@@ -192,8 +192,11 @@ func (b *Bot) reconcileBuyMantle(snapshot ServerSnapshot, context TaskContext) T
 	if !known {
 		return taskWaitingData("inventory_snapshot_unknown")
 	}
-	if !equipped {
-		if retryAt, terminalReason, terminal := b.mantle.terminalRetryAt(); terminal && context.Now.Before(retryAt) {
+	forcedSecond := b.progressionMantleSecondForced()
+	if !equipped || forcedSecond {
+		if retryAt, terminalReason, terminal := b.mantle.terminalRetryAt(); terminal &&
+			(!forcedSecond || !b.mantle.lastTerminalAt.Before(b.progressionWaveStageSince)) &&
+			!mantleTerminalSuccessful(terminalReason) && context.Now.Before(retryAt) {
 			return TaskEvaluation{Status: TaskStatusCooldown,
 				TriggerReason:  "mantle_terminal_retry_backoff",
 				BlockReason:    "last_terminal:" + strings.ToLower(terminalReason),
@@ -204,8 +207,11 @@ func (b *Bot) reconcileBuyMantle(snapshot ServerSnapshot, context TaskContext) T
 		// Đã mặc KHÔNG có nghĩa là xong. Yêu cầu: đập cường hoá / chế đồ xong thì
 		// kiểm lại tài phú, mua được cấp cao hơn thì đổi luôn — không để tài phú
 		// mức Hỗn Thiên mà vẫn đeo phi phong Ngự Không.
-		if !b.mantleUpgradeDue(context.Now) {
+		if !forcedSecond && !b.mantleUpgradeDue(context.Now) {
 			return taskNotApplicable("mantle_already_equipped")
+		}
+		if forcedSecond {
+			return taskReady("mantle_second_forced")
 		}
 		return taskReady("mantle_wealth_changed")
 	}
@@ -220,7 +226,8 @@ func (b *Bot) stepBuyMantle(context TaskStepContext) TaskStepResult {
 			BlockReason: "server_snapshot_unavailable"}
 	}
 	disposition, reason := b.startMantleRun(snapshot.Inventory.Meta.Known,
-		snapshot.Character.IdentityKnown && snapshot.Character.Faction != 0, context.Now)
+		snapshot.Character.IdentityKnown && snapshot.Character.Faction != 0,
+		b.progressionMantleSecondForced(), context.Now)
 	switch {
 	case disposition == taskDefer:
 		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: reason,
@@ -251,13 +258,14 @@ func (b *Bot) stepBuyMantle(context TaskStepContext) TaskStepResult {
 // Bước này chỉ xin mở lượt rồi kết thúc vòng.
 func (b *Bot) tryStartMantle(snapshot botTaskSnapshot, now time.Time) (taskDisposition, string) {
 	return b.startMantleRun(snapshot.Inventory.Known,
-		snapshot.Character.HasCurPlayer && snapshot.Character.Faction != 0, now)
+		snapshot.Character.HasCurPlayer && snapshot.Character.Faction != 0,
+		b.progressionMantleSecondForced(), now)
 }
 
 // startMantleRun là phần thân dùng chung cho cả task BUY_MANTLE và nhánh chu kỳ
 // vật phẩm. Nhận sẵn hai điều kiện dữ liệu để không phụ thuộc vào hình dạng ảnh
 // chụp của bên gọi.
-func (b *Bot) startMantleRun(inventoryKnown, characterReady bool,
+func (b *Bot) startMantleRun(inventoryKnown, characterReady, forceUpgrade bool,
 	now time.Time) (taskDisposition, string) {
 
 	if b.mantle == nil || b.operations == nil {
@@ -276,7 +284,7 @@ func (b *Bot) startMantleRun(inventoryKnown, characterReady bool,
 	if !known {
 		return taskDefer, "inventory_snapshot_unknown"
 	}
-	if equipped && !b.mantleUpgradeDue(now) {
+	if equipped && !forceUpgrade && !b.mantleUpgradeDue(now) {
 		return taskSkip, "mantle_already_equipped"
 	}
 	// Đã có lượt đang chạy thì không xin thêm; MantleController sẽ tự nhận việc.
@@ -297,7 +305,9 @@ func (b *Bot) startMantleRun(inventoryKnown, characterReady bool,
 	}
 	b.noteMantleRunArmed(now)
 	reason := "self_serve_money_bank"
-	if equipped {
+	if equipped && forceUpgrade {
+		reason = "self_serve_progression_second_pass"
+	} else if equipped {
 		reason = "self_serve_wealth_upgrade"
 	}
 	b.log.Event("BOT_MANTLE_AUTO_REQUESTED", "request", command.RequestID, "run", command.RunID,

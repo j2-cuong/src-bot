@@ -188,6 +188,10 @@ type Config struct {
 	// 0 nghĩa là bảng tài khoản không có cột STT; khi đó bot lùi về offset ngẫu
 	// nhiên, vẫn hơn là đứng chồng.
 	SpreadSlot int
+	// SpreadMapSlot is the ordinal among characters assigned to the same home
+	// map. Spreader uses this bounded value while SpreadSlot remains the stable
+	// fleet-wide identity for workflows that may converge on another map.
+	SpreadMapSlot int
 	// SpreadReadyTimeout là thời gian chờ biết vị trí của chính mình trước khi bỏ
 	// qua bước tản.
 	SpreadReadyTimeout time.Duration

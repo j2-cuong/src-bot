@@ -147,6 +147,7 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 						"request_id", requestID, "detail", detail, "period", period,
 						"outbound", false)
 					if pendingPeriod == period {
+						b.clearPhase6AuraUrgent()
 						return taskDone(period, "aura_server_confirmed")
 					}
 					return TaskEvaluation{Status: TaskStatusReady,
@@ -173,12 +174,13 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 		}
 	}
 	if context.State.Status == TaskStatusDoneForPeriod && context.State.PeriodKey == period {
+		b.clearPhase6AuraUrgent()
 		return taskDone(period, "aura_server_confirmed")
 	}
 	if b.operations == nil {
 		return taskParked("aura_server_bridge_unavailable")
 	}
-	if !b.phase6AuraSwitchAt.IsZero() {
+	if !b.phase6AuraUrgent() && !b.phase6AuraSwitchAt.IsZero() {
 		readyAt := b.phase6AuraSwitchAt.Add(phase6AuraSwitchInterval)
 		if context.Now.Before(readyAt) {
 			return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "aura_switch_quota",
@@ -227,6 +229,7 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 						"request_id", requestID, "detail", detail, "period", period,
 						"outbound", false)
 					if pendingPeriod == period {
+						b.clearPhase6AuraUrgent()
 						return TaskStepResult{Status: TaskStatusDoneForPeriod,
 							TriggerReason: "aura_server_confirmed", PeriodKey: period, Result: "confirmed"}
 					}
@@ -254,10 +257,11 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 		}
 	}
 	if context.State.Status == TaskStatusDoneForPeriod && context.State.PeriodKey == period {
+		b.clearPhase6AuraUrgent()
 		return TaskStepResult{Status: TaskStatusDoneForPeriod, TriggerReason: "aura_state_already_present",
 			PeriodKey: period, Result: "confirmed"}
 	}
-	if !b.phase6AuraSwitchAllowed(context.Now) {
+	if !b.phase6AuraUrgent() && !b.phase6AuraSwitchAllowed(context.Now) {
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "aura_switch_quota",
 			NextEligibleAt: b.phase6AuraSwitchAt.Add(phase6AuraSwitchInterval), PeriodKey: period}
 	}
@@ -380,6 +384,17 @@ func (b *Bot) clearPhase6AuraPending() {
 	b.phase6AuraPendingDeadline = time.Time{}
 }
 
+func (b *Bot) phase6AuraUrgent() bool {
+	return b != nil && b.phase6AuraUrgentRevision != 0 &&
+		b.phase6AuraUrgentRevision == b.phase6AuraRevision
+}
+
+func (b *Bot) clearPhase6AuraUrgent() {
+	if b != nil {
+		b.phase6AuraUrgentRevision = 0
+	}
+}
+
 func (b *Bot) reconcilePhase6Buff(id TaskID, context TaskContext) TaskEvaluation {
 	snapshot, ok := taskServerSnapshot(context.Snapshot)
 	if !ok {
@@ -402,7 +417,7 @@ func (b *Bot) reconcilePhase6Buff(id TaskID, context TaskContext) TaskEvaluation
 	if reason := b.phase6SelfBuffBlockReason(context.Now); reason != "" {
 		return taskParked(reason)
 	}
-	if b.onboarder != nil && b.onboarder.BlocksProgression() {
+	if b.onboardingProgressionBlocked() {
 		return taskParked("onboarding_active")
 	}
 	kind, label := gsfightplan.BuffSelf, "self"
@@ -454,7 +469,7 @@ func (b *Bot) stepPhase6Buff(id TaskID, context TaskStepContext) TaskStepResult 
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "buff_context_blocked",
 			BlockReason: reason}
 	}
-	if b.onboarder != nil && b.onboarder.BlocksProgression() {
+	if b.onboardingProgressionBlocked() {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "onboarding_active",
 			BlockReason: "onboarding_owns_combat_admission"}
 	}

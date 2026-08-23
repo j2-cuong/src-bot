@@ -81,7 +81,7 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	if currentMapID == b.config.HomeMapID {
 		return taskNotApplicable("already_on_home_map")
 	}
-	onboardingRecovery := b.onboarder != nil && b.onboarder.BlocksProgression() && !b.itemWorkflowSafeMap()
+	onboardingRecovery := b.onboardingProgressionBlocked() && !b.itemWorkflowSafeMap()
 	homeTransaction := context.State.PendingOperation == "home_travel" &&
 		b.traveler.targetMapID == b.config.HomeMapID
 	if context.State.PendingOperation == "home_travel" &&
@@ -102,7 +102,7 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	if b.lifecycleBlocked {
 		return taskParked("character_lifecycle_blocked")
 	}
-	if b.onboarder != nil && b.onboarder.BlocksProgression() && !onboardingRecovery {
+	if b.onboardingProgressionBlocked() && !onboardingRecovery {
 		return taskParked("onboarding_progression_blocked:" + b.onboarder.Phase())
 	}
 	if b.team != nil {

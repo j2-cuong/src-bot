@@ -690,7 +690,7 @@ func (controller *YoulongController) reconcileIdle(snapshot ServerSnapshot, now 
 	if controller.doneFor == day {
 		return youlongEvaluation(TaskStatusDoneForPeriod, "youlong_day_terminal", "", time.Time{}, day, nil)
 	}
-	if reason := minimumCombatProfileBlockReason(snapshot); reason != "" {
+	if reason := postForgeCombatProfileBlockReason(snapshot, controller.bot); reason != "" {
 		if activityReadinessDataPending(reason) {
 			return youlongEvaluation(TaskStatusWaitingData, "youlong_profile_snapshot_unknown",
 				reason, time.Time{}, day, nil)
