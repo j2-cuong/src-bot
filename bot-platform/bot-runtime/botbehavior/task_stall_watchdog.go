@@ -120,10 +120,11 @@ func stallWatchedState(definition TaskDefinition, state TaskRuntimeState, now ti
 		return false
 	}
 	switch state.Status {
-	case TaskStatusReady, TaskStatusRunning, TaskStatusCooldown, TaskStatusFailedRetryable:
-		// Bốn trạng thái này có chung một tính chất: NGƯỜI PHẢI HÀNH ĐỘNG LÀ CHÍNH
-		// TÁC VỤ NÀY. Nó đứng im tức là vòng lặp của nó hỏng, và nhả lease rồi xếp
-		// lại là việc có nghĩa.
+	case TaskStatusReady:
+		// READY means queued, not selected. Resetting a healthy lower-priority
+		// task cannot make the scheduler choose it sooner.
+		return false
+	case TaskStatusRunning, TaskStatusCooldown, TaskStatusFailedRetryable:
 		return true
 	case TaskStatusWaitingReceipt, TaskStatusWaitingSnapshot:
 		// Không có watchdog riêng thì chờ ở đây là chờ vô hạn thật.

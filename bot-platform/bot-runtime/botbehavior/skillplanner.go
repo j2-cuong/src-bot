@@ -135,8 +135,8 @@ type SkillCombatQuiesce interface {
 	// SkillPlannerRequestRecovery rebuilds the session after a dangerous
 	// allocation failure instead of parking a partially reset bot forever.
 	SkillPlannerRequestRecovery(reason string)
-	// SkillPlannerProgressionStage gates book and formation maintenance behind
-	// the fleet-wide startup sequence. A zero stage means legacy standalone mode.
+	// SkillPlannerProgressionStage exposes this character's personal startup
+	// stage. A zero stage means legacy standalone mode.
 	SkillPlannerProgressionStage() (progressionWaveStage, bool)
 }
 
@@ -775,8 +775,8 @@ func (p *SkillPlanner) progressionStage() (progressionWaveStage, bool, bool) {
 	return stage, ready, stage != 0
 }
 
-// WakeProgression bypasses the unchanged-snapshot debounce when the fleet
-// barrier opens a new book or formation stage.
+// WakeProgression bypasses the unchanged-snapshot debounce when this character
+// enters a new book or formation stage.
 func (p *SkillPlanner) WakeProgression(_ time.Time) {
 	if p == nil {
 		return

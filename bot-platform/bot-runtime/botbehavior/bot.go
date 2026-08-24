@@ -104,11 +104,8 @@ type Bot struct {
 	generation                uint64
 	loginReady                bool
 	loginReadyAt              time.Time
-	progressionWaveRegistered bool
 	progressionWaveStage      progressionWaveStage
 	progressionWaveStageSince time.Time
-	progressionWaveReady      bool
-	progressionWaveCatchUp    bool
 	loginSelfRepairs          int
 	loginSelfRepairAt         time.Time
 	snapshotQuietAt           time.Time
@@ -671,8 +668,7 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 			b.loginReadyAt = now
 			b.snapshotQuietAt = now
 			ProcessMantleFleet().Register(b.role, b.generation)
-			ProcessProgressionWave().Register(b.role, b.generation, now)
-			b.progressionWaveRegistered = true
+			b.startProgressionWave(now)
 			if b.organizer != nil {
 				b.organizer.MarkLoginReady(now)
 			}
@@ -2835,10 +2831,6 @@ func (b *Bot) Close(now time.Time) {
 		b.mantle.Close(now)
 	}
 	ProcessMantleFleet().Unregister(b.role, b.generation)
-	if b.progressionWaveRegistered {
-		ProcessProgressionWave().Unregister(b.role, b.generation, now)
-		b.progressionWaveRegistered = false
-	}
 	if b.chat != nil {
 		b.chat.Close(now)
 	}

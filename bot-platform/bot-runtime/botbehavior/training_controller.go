@@ -466,9 +466,9 @@ func (c *TrainingController) personalProgressionBlock(snapshot ServerSnapshot) s
 	if c == nil || c.bot == nil {
 		return "personal_progression_runtime_unavailable"
 	}
-	if c.bot.progressionWaveRegistered {
-		if !c.bot.progressionWaveReady || c.bot.progressionWaveStage != progressionWaveComplete {
-			return "progression_wave_pending:" + c.bot.progressionWaveStage.String()
+	if c.bot.progressionWaveStage != 0 {
+		if c.bot.progressionWaveStage != progressionWaveComplete {
+			return "personal_progression_pending:" + c.bot.progressionWaveStage.String()
 		}
 		return ""
 	}

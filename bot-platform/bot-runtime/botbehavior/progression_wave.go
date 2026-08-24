@@ -2,15 +2,9 @@ package botbehavior
 
 import (
 	"strings"
-	"sync"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/gsitem"
-)
-
-const (
-	progressionWaveRosterSettle = 8 * time.Second
-	progressionWaveRosterCap    = 90 * time.Second
 )
 
 type progressionWaveStage uint8
@@ -45,7 +39,7 @@ func (stage progressionWaveStage) String() string {
 	case progressionWaveComplete:
 		return "complete"
 	default:
-		return "pending_roster"
+		return "pending"
 	}
 }
 
@@ -56,233 +50,41 @@ func (stage progressionWaveStage) next() progressionWaveStage {
 	return progressionWaveComplete
 }
 
-type progressionWaveMember struct {
-	generation uint64
-	active     bool
-	cohort     bool
-	stage      progressionWaveStage
-	stageSince time.Time
-}
-
-type progressionWaveDecision struct {
-	Stage      progressionWaveStage
-	StageSince time.Time
-	Ready      bool
-	CatchUp    bool
-	RosterSize int
-}
-
-// ProgressionWaveCoordinator keeps the login fleet on one monotonic startup
-// sequence. Reconnected or late roles catch up locally without moving the
-// already-frozen cohort backwards.
-type ProgressionWaveCoordinator struct {
-	mu sync.Mutex
-
-	members  map[string]progressionWaveMember
-	firstAt  time.Time
-	lastAt   time.Time
-	sealed   bool
-	global   progressionWaveStage
-	globalAt time.Time
-}
-
-var processProgressionWave = &ProgressionWaveCoordinator{
-	members: make(map[string]progressionWaveMember),
-	global:  progressionWaveMantleFirst,
-}
-
-func ProcessProgressionWave() *ProgressionWaveCoordinator {
-	return processProgressionWave
-}
-
-func (coordinator *ProgressionWaveCoordinator) Register(role string, generation uint64, now time.Time) {
-	role = progressionWaveRole(role)
-	if coordinator == nil || role == "" || generation == 0 {
-		return
-	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-	coordinator.mu.Lock()
-	member, exists := coordinator.members[role]
-	if !exists || member.generation != generation {
-		member = progressionWaveMember{stage: progressionWaveMantleFirst, stageSince: now}
-	}
-	member.generation = generation
-	member.active = true
-	if !coordinator.sealed {
-		member.cohort = true
-		if coordinator.firstAt.IsZero() {
-			coordinator.firstAt = now
-		}
-		coordinator.lastAt = now
-	}
-	coordinator.members[role] = member
-	coordinator.mu.Unlock()
-}
-
-func (coordinator *ProgressionWaveCoordinator) Unregister(role string, generation uint64, now time.Time) {
-	role = progressionWaveRole(role)
-	if coordinator == nil || role == "" {
-		return
-	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-	coordinator.mu.Lock()
-	member, exists := coordinator.members[role]
-	if exists && (generation == 0 || member.generation == generation) {
-		member.active = false
-		coordinator.members[role] = member
-		coordinator.advanceLocked(now)
-		coordinator.resetIfIdleLocked()
-	}
-	coordinator.mu.Unlock()
-}
-
-// A controller process can stop one batch and start another without exiting.
-// Once the last session leaves, discard the sealed cohort so the next batch is
-// coordinated from the first mantle pass instead of being treated as catch-up.
-func (coordinator *ProgressionWaveCoordinator) resetIfIdleLocked() {
-	for _, member := range coordinator.members {
-		if member.active {
-			return
-		}
-	}
-	coordinator.members = make(map[string]progressionWaveMember)
-	coordinator.firstAt = time.Time{}
-	coordinator.lastAt = time.Time{}
-	coordinator.sealed = false
-	coordinator.global = progressionWaveMantleFirst
-	coordinator.globalAt = time.Time{}
-}
-
-func (coordinator *ProgressionWaveCoordinator) Decision(role string, generation uint64,
-	now time.Time) progressionWaveDecision {
-	role = progressionWaveRole(role)
-	if coordinator == nil || role == "" || generation == 0 {
-		return progressionWaveDecision{}
-	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-	coordinator.mu.Lock()
-	defer coordinator.mu.Unlock()
-	coordinator.sealIfDueLocked(now)
-	member, exists := coordinator.members[role]
-	if !exists || !member.active || member.generation != generation {
-		return progressionWaveDecision{}
-	}
-	return coordinator.decisionLocked(member)
-}
-
-func (coordinator *ProgressionWaveCoordinator) Complete(role string, generation uint64,
-	stage progressionWaveStage, now time.Time) progressionWaveDecision {
-	role = progressionWaveRole(role)
-	if coordinator == nil || role == "" || generation == 0 || stage == 0 {
-		return progressionWaveDecision{}
-	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-	coordinator.mu.Lock()
-	defer coordinator.mu.Unlock()
-	coordinator.sealIfDueLocked(now)
-	member, exists := coordinator.members[role]
-	if !exists || !member.active || member.generation != generation || !coordinator.sealed ||
-		member.stage != stage || member.stage > coordinator.global {
-		return coordinator.decisionLocked(member)
-	}
-	member.stage = member.stage.next()
-	member.stageSince = now
-	coordinator.members[role] = member
-	coordinator.advanceLocked(now)
-	return coordinator.decisionLocked(coordinator.members[role])
-}
-
-func (coordinator *ProgressionWaveCoordinator) sealIfDueLocked(now time.Time) {
-	if coordinator.sealed || coordinator.firstAt.IsZero() {
-		return
-	}
-	settled := !coordinator.lastAt.IsZero() && !now.Before(coordinator.lastAt.Add(progressionWaveRosterSettle))
-	capped := !now.Before(coordinator.firstAt.Add(progressionWaveRosterCap))
-	if !settled && !capped {
-		return
-	}
-	coordinator.sealed = true
-	coordinator.global = progressionWaveMantleFirst
-	coordinator.globalAt = now
-	coordinator.advanceLocked(now)
-}
-
-func (coordinator *ProgressionWaveCoordinator) advanceLocked(now time.Time) {
-	if !coordinator.sealed {
-		return
-	}
-	for coordinator.global < progressionWaveComplete {
-		settled := true
-		for _, member := range coordinator.members {
-			if member.cohort && member.active && member.stage <= coordinator.global {
-				settled = false
-				break
-			}
-		}
-		if !settled {
-			return
-		}
-		coordinator.global = coordinator.global.next()
-		coordinator.globalAt = now
-	}
-}
-
-func (coordinator *ProgressionWaveCoordinator) decisionLocked(member progressionWaveMember) progressionWaveDecision {
-	decision := progressionWaveDecision{Stage: member.stage, StageSince: member.stageSince}
-	for _, candidate := range coordinator.members {
-		if candidate.cohort {
-			decision.RosterSize++
-		}
-	}
-	if !coordinator.sealed || !member.active {
-		return decision
-	}
-	decision.CatchUp = member.stage < coordinator.global
-	decision.Ready = member.stage <= coordinator.global || member.stage == progressionWaveComplete
-	if member.stage == coordinator.global && coordinator.globalAt.After(decision.StageSince) {
-		decision.StageSince = coordinator.globalAt
-	}
-	return decision
-}
-
-func progressionWaveRole(role string) string {
-	return strings.ToLower(strings.TrimSpace(role))
-}
-
 func (b *Bot) updateProgressionWave(snapshot ServerSnapshot, now time.Time) {
-	if b == nil || !b.progressionWaveRegistered {
+	if b == nil || b.progressionWaveStage == 0 {
 		return
 	}
-	decision := ProcessProgressionWave().Decision(b.role, b.generation, now)
 	for attempts := 0; attempts < int(progressionWaveComplete); attempts++ {
-		if !decision.Ready || decision.Stage == 0 || decision.Stage == progressionWaveComplete ||
-			!b.progressionWaveStageTerminal(decision.Stage, decision.StageSince, snapshot, now) {
+		stage := b.progressionWaveStage
+		if stage == progressionWaveComplete ||
+			!b.progressionWaveStageTerminal(stage, b.progressionWaveStageSince, snapshot, now) {
 			break
 		}
-		decision = ProcessProgressionWave().Complete(b.role, b.generation, decision.Stage, now)
+		b.setProgressionWaveStage(stage.next(), now)
 	}
-	changed := b.progressionWaveStage != decision.Stage ||
-		b.progressionWaveReady != decision.Ready || b.progressionWaveCatchUp != decision.CatchUp
-	b.progressionWaveStage = decision.Stage
-	b.progressionWaveStageSince = decision.StageSince
-	b.progressionWaveReady = decision.Ready
-	b.progressionWaveCatchUp = decision.CatchUp
-	if changed {
-		b.wakeProgressionWave(decision.Stage, now)
+}
+
+func (b *Bot) startProgressionWave(now time.Time) {
+	if b == nil || b.progressionWaveStage != 0 {
+		return
 	}
-	if changed && b.log != nil {
-		b.log.Event("PROGRESSION_WAVE_STAGE", "stage", decision.Stage.String(),
-			"ready", decision.Ready, "catch_up", decision.CatchUp,
-			"roster", decision.RosterSize, "generation", b.generation,
-			"stage_since", formatTaskTime(decision.StageSince), "outbound", false)
+	b.setProgressionWaveStage(progressionWaveMantleFirst, now)
+}
+
+func (b *Bot) setProgressionWaveStage(stage progressionWaveStage, now time.Time) {
+	if b == nil || stage == 0 || stage > progressionWaveComplete {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	b.progressionWaveStage = stage
+	b.progressionWaveStageSince = now
+	b.wakeProgressionWave(stage, now)
+	if b.log != nil {
+		b.log.Event("PROGRESSION_STAGE", "stage", stage.String(),
+			"generation", b.generation,
+			"stage_since", formatTaskTime(now), "outbound", false)
 	}
 }
 
@@ -404,23 +206,20 @@ func mantleTerminalSuccessful(reason string) bool {
 }
 
 func (b *Bot) progressionMantleSecondForced() bool {
-	return b != nil && b.progressionWaveRegistered && b.progressionWaveReady &&
+	return b != nil && b.progressionWaveStage != 0 &&
 		b.progressionWaveStage == progressionWaveMantleSecond &&
 		!b.mantleSecondRunSucceeded(b.progressionWaveStageSince)
 }
 
 func (b *Bot) SkillPlannerProgressionStage() (progressionWaveStage, bool) {
-	if b == nil || !b.progressionWaveRegistered {
+	if b == nil || b.progressionWaveStage == 0 {
 		return 0, false
 	}
-	if b.progressionWaveStage == 0 {
-		return progressionWaveMantleFirst, false
-	}
-	return b.progressionWaveStage, b.progressionWaveReady
+	return b.progressionWaveStage, true
 }
 
 func (b *Bot) progressionWaveAllowsSkillPlanner() bool {
-	if b == nil || !b.progressionWaveRegistered || !b.progressionWaveReady {
+	if b == nil || b.progressionWaveStage == 0 {
 		return false
 	}
 	return b.progressionWaveStage == progressionWaveBook ||
@@ -428,7 +227,7 @@ func (b *Bot) progressionWaveAllowsSkillPlanner() bool {
 }
 
 func (b *Bot) progressionWaveAllowsMantleController() bool {
-	if b == nil || !b.progressionWaveRegistered || !b.progressionWaveReady {
+	if b == nil || b.progressionWaveStage == 0 {
 		return false
 	}
 	return b.progressionWaveStage == progressionWaveMantleFirst ||
@@ -436,12 +235,12 @@ func (b *Bot) progressionWaveAllowsMantleController() bool {
 }
 
 func (b *Bot) progressionWaveCraftExhaustive() bool {
-	return b != nil && b.progressionWaveRegistered && b.progressionWaveReady &&
+	return b != nil && b.progressionWaveStage != 0 &&
 		b.progressionWaveStage == progressionWaveCraftEquip
 }
 
 func (b *Bot) progressionWavePersonalWorkSettled() bool {
-	return b != nil && b.progressionWaveRegistered && b.progressionWaveReady &&
+	return b != nil && b.progressionWaveStage != 0 &&
 		b.progressionWaveStage >= progressionWaveYoulong
 }
 
@@ -489,43 +288,43 @@ func (b *Bot) wakeProgressionWave(stage progressionWaveStage, now time.Time) {
 			TaskIDPrestigeMaintenance, TaskIDActivityBuyback)
 	}
 	for _, id := range tasks {
-		b.scheduler.RearmTask(id, "progression_wave_stage:"+stage.String())
+		b.scheduler.RearmTask(id, "personal_progression_stage:"+stage.String())
 	}
 }
 
 func (b *Bot) progressionWaveTaskBlock(id TaskID, group TaskGroup) (string, bool) {
-	if b == nil || !b.progressionWaveRegistered {
+	if b == nil || b.progressionWaveStage == 0 {
 		return "", false
 	}
-	stage, ready := b.progressionWaveStage, b.progressionWaveReady
+	stage := b.progressionWaveStage
 	blocked := func(want progressionWaveStage) (string, bool) {
-		if ready && stage == want {
+		if stage == want {
 			return "", false
 		}
-		return "progression_wave_wait:" + want.String() + ":current=" + stage.String(), true
+		return "personal_progression_wait:" + want.String() + ":current=" + stage.String(), true
 	}
 	switch id {
 	case TaskIDRepairEquipment, TaskIDFutureAuraSelect:
 		return "", false
 	case TaskIDBuyMantle:
-		if ready && (stage == progressionWaveMantleFirst || stage == progressionWaveMantleSecond) {
+		if stage == progressionWaveMantleFirst || stage == progressionWaveMantleSecond {
 			return "", false
 		}
-		return "progression_wave_wait:mantle:current=" + stage.String(), true
+		return "personal_progression_wait:mantle:current=" + stage.String(), true
 	case TaskIDClaimDailyEnergy, TaskIDClaimCraftMaterials, TaskIDClaimCraftRecipe,
 		TaskIDCraftCurrentEquipment, TaskIDEquipNewEquipment, TaskIDTransferEnhancement:
 		return blocked(progressionWaveCraftEquip)
 	case TaskIDEnhanceEquipment, TaskIDConvertCrystals:
 		return blocked(progressionWaveForge)
 	case TaskIDCraftFutureEquipment, TaskIDCraftShell:
-		return "progression_wave_background_craft_disabled", true
+		return "personal_progression_background_craft_disabled", true
 	case TaskIDYoulongInstance:
 		return blocked(progressionWaveYoulong)
 	case TaskIDPrestigeMaintenance, TaskIDActivityBuyback:
-		if ready && stage == progressionWaveComplete {
+		if stage == progressionWaveComplete {
 			return "", false
 		}
-		return "progression_wave_personal_sequence_pending", true
+		return "personal_progression_sequence_pending", true
 	}
 	if group == TaskGroupFutureTrain {
 		return blocked(progressionWaveComplete)

@@ -401,6 +401,7 @@ type MantleController struct {
 	series              byte
 	sex                 byte
 	particular          int
+	requestRoleID       uint32
 	requestID           string
 	payloadHash         string
 	receipt             grantqueue.MantleReceipt
@@ -528,6 +529,7 @@ func (controller *MantleController) resetRun(command MantleFleetCommand, started
 	controller.series = 0
 	controller.sex = 0
 	controller.particular = 0
+	controller.requestRoleID = 0
 	controller.requestID = ""
 	controller.payloadHash = ""
 	controller.receipt = grantqueue.MantleReceipt{}
@@ -634,6 +636,7 @@ func (controller *MantleController) moveAndRequest(now time.Time) bool {
 		controller.bot.requestSelfSnapshot(now, "mantle_role_id_missing")
 		return controller.active()
 	}
+	controller.requestRoleID = roleID
 	requestID, payloadHash, err := controller.granter.RequestMantle(grantqueue.MantleRequest{
 		RoleID: roleID, RoleName: controller.role, SessionGeneration: controller.generation,
 		ExpectedGS: 0, RunID: controller.command.RunID, LadderEpoch: controller.command.LadderEpoch,
@@ -688,8 +691,8 @@ func (controller *MantleController) waitReceipt(now time.Time) bool {
 }
 
 func (controller *MantleController) acceptReceipt(receipt grantqueue.MantleReceipt) bool {
-	self, known := controller.station.world.Self()
-	if !known || receipt.RequestID != controller.requestID || receipt.RoleID != self.PlayerID ||
+	if controller.requestRoleID == 0 || receipt.RequestID != controller.requestID ||
+		receipt.RoleID != controller.requestRoleID ||
 		receipt.SessionGeneration != controller.generation || receipt.RunID != controller.command.RunID ||
 		receipt.LadderEpoch != controller.command.LadderEpoch ||
 		!strings.EqualFold(receipt.PayloadSHA256, controller.payloadHash) {

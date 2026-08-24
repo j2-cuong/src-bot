@@ -354,9 +354,15 @@ func (tracker *taskProgressTracker) updateTaskFieldsLocked(state *trackedTaskPro
 	}
 	if value, exists := findLogValue(keyValues, "pending_operation"); exists {
 		state.pendingOperation = fmt.Sprint(value)
+		if state.pendingOperation == "" {
+			state.lastOperation = ""
+		}
 	}
 	if value, exists := findLogValue(keyValues, "receipt"); exists {
 		state.receipt = fmt.Sprint(value)
+		if state.receipt == "" {
+			state.lastReceipt = ""
+		}
 	}
 	if value, exists := findLogValue(keyValues, "result"); exists {
 		state.result = fmt.Sprint(value)
@@ -447,7 +453,6 @@ func (tracker *taskProgressTracker) reportsLocked(now time.Time) []taskProgressR
 		}
 		leaseHold := tracker.leaseHoldDurationLocked(state.taskID, now)
 		churning := state.stepsSinceProgress >= taskBusinessStuckMinSteps ||
-			state.eventsSinceProgress >= taskBusinessStuckMinEvents ||
 			leaseHold >= taskBusinessStuckAfter ||
 			state.status == "WAITING_RECEIPT" || state.status == "WAITING_SNAPSHOT"
 		if churning && (churnFocus == nil || age > churnFocusAge) {

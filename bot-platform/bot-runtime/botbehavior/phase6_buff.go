@@ -677,7 +677,7 @@ func (b *Bot) phase6BuffPick(snapshot ServerSnapshot, kind gsfightplan.BuffKind,
 				"expected_size", phase6BuffPartyTeamSize, "map_id", character.MapID,
 				"outbound", false)
 		}
-		return empty, 0, TaskStatusCooldown, "party_gate_closed"
+		return empty, 0, TaskStatusWaitingExternal, "party_gate_closed"
 	}
 	routeKey := fmt.Sprintf("%d:%d", character.Faction, character.Route)
 	data := gsfightplan.Canonical()
@@ -713,7 +713,7 @@ func (b *Bot) phase6BuffPick(snapshot ServerSnapshot, kind gsfightplan.BuffKind,
 			}
 			if character.SafeZone {
 				if blockedStatus == TaskStatusNotApplicable || blockedStatus == TaskStatusWaitingData {
-					blockedStatus = TaskStatusCooldown
+					blockedStatus = TaskStatusWaitingExternal
 					blockedReason = "buff_requires_fight_mode"
 					blockedRule, blockedLevel = rule, level
 				}
@@ -738,7 +738,7 @@ func (b *Bot) phase6BuffPick(snapshot ServerSnapshot, kind gsfightplan.BuffKind,
 			}
 			if !self.FightMode {
 				if blockedStatus == TaskStatusNotApplicable || blockedStatus == TaskStatusWaitingData {
-					blockedStatus = TaskStatusCooldown
+					blockedStatus = TaskStatusWaitingExternal
 					blockedReason = "buff_requires_fight_mode"
 					blockedRule, blockedLevel = rule, level
 				}

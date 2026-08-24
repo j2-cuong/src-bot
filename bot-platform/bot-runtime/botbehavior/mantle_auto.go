@@ -8,23 +8,9 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 )
 
-// Tự động mua phi phong ở CUỐI chu kỳ vật phẩm định kỳ.
-//
-// Trước đây phi phong chỉ chạy khi một GM bấm "Bot mua phi phong" trong thẻ
-// Admin (admincard.lua:ConfirmBotAIBuyMantle). Đo trên log 17/08/2026: không một
-// dòng nào chứa MANTLE trong toàn bộ log hạm đội, và
-// "[BotItemGrant] summary ... mantle=0" lặp lại suốt phiên — tức là chưa bao giờ
-// có nhân vật nào mặc phi phong nếu không có người bấm tay.
-//
-// Cách nối vào: itemWorkflowMantle là mục CUỐI CÙNG của periodicTaskPriority,
-// nên nó chạy sau khi chế đồ, cường hoá, mặc đồ và sửa đồ đã xong trong cùng một
-// vòng. Vòng này lặp lại mỗi Config.ItemWorkflowInterval (mặc định 3 giờ), đúng
-// chỗ mà yêu cầu mô tả là "gắn kèm vào cuối state machine đập đồ / chế đồ".
-//
-// Bước này KHÔNG giữ làn vật phẩm. Nó chỉ xin mở một lượt cho cả hạm đội rồi trả
-// làn ngay; việc đi Tiền Trang và mặc đồ do MantleController lo, và bộ điều khiển
-// đó chạy trước scheduler (bot.go) nên tự nhiên xảy ra TRƯỚC Mật Thất Du Long —
-// YoulongController.reconcileIdle đỗ lại khi mover hoặc arbiter đang bận.
+// Automatic mantle maintenance is self-service per character. BUY_MANTLE only
+// arms that character's controller; movement, the server request, and equip
+// confirmation stay local to the same Bot instance.
 const (
 	// A failed terminal is retried from authoritative state after a short bounded
 	// pause. The controller owns the run while it is active, so this does not
@@ -218,7 +204,7 @@ func (b *Bot) reconcileBuyMantle(snapshot ServerSnapshot, context TaskContext) T
 	return taskReady("mantle_ladder_request_due")
 }
 
-// stepBuyMantle xin Gamecenter mở một lượt phi phong cho cả hạm đội.
+// stepBuyMantle starts one mantle run for this character.
 func (b *Bot) stepBuyMantle(context TaskStepContext) TaskStepResult {
 	snapshot, ok := taskServerSnapshot(context.Snapshot)
 	if !ok {
@@ -251,7 +237,7 @@ func (b *Bot) stepBuyMantle(context TaskStepContext) TaskStepResult {
 	}
 }
 
-// tryStartMantle xin mở một lượt phi phong cho cả hạm đội.
+// tryStartMantle starts one mantle run for this character.
 //
 // Nó cố ý KHÔNG activateItemWorkflow: giữ làn ở đây thì MantleController không
 // bao giờ nhận được lượt, vì safeToAdopt() từ chối khi itemWorkflowInFlight().

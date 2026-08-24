@@ -30,12 +30,14 @@ type skillAllocationRequest struct {
 	owner      string
 	spent      int32
 	queuedAt   time.Time
+	lastPollAt time.Time
 	leaseUntil time.Time
 }
 
 const (
 	skillAllocationAdmissionCollectWindow = 150 * time.Millisecond
 	skillAllocationAdmissionLeaseTTL      = 45 * time.Second
+	skillAllocationAdmissionWaiterLive    = 10 * time.Second
 	// Keep most bots available for organization/crafting while a small wave
 	// performs the expensive reset plus dozens of point mutations on each GS.
 	skillAllocationAdmissionMaxConcurrent = 4
@@ -123,13 +125,14 @@ func (a *SkillAllocationAdmission) Enqueue(owner string, spent int32, now time.T
 		a.nextSeq++
 	}
 	req := &skillAllocationRequest{
-		token:    a.nextSeq,
-		owner:    owner,
-		spent:    spent,
-		queuedAt: now,
+		token:      a.nextSeq,
+		owner:      owner,
+		spent:      spent,
+		queuedAt:   now,
+		lastPollAt: now,
 	}
 	a.waiters[req.token] = req
-	a.promoteLocked(now)
+	a.grantPollingWaiterLocked(req.token, now)
 	_, granted = a.active[req.token]
 	return req.token, granted
 }
@@ -143,13 +146,19 @@ func (a *SkillAllocationAdmission) Poll(token uint64, now time.Time) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.expireActiveLocked(now)
-	a.promoteLocked(now)
 	active, ok := a.active[token]
-	if !ok {
+	if ok {
+		active.leaseUntil = now.Add(skillAllocationAdmissionLeaseTTL)
+		return true
+	}
+	waiter, queued := a.waiters[token]
+	if !queued {
 		return false
 	}
-	active.leaseUntil = now.Add(skillAllocationAdmissionLeaseTTL)
-	return true
+	waiter.lastPollAt = now
+	a.grantPollingWaiterLocked(token, now)
+	_, ok = a.active[token]
+	return ok
 }
 
 // Contains distinguishes a valid queued request from a token that disappeared
@@ -160,7 +169,7 @@ func (a *SkillAllocationAdmission) Contains(token uint64, now time.Time) bool {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.promoteLocked(now)
+	a.expireActiveLocked(now)
 	if _, ok := a.active[token]; ok {
 		return true
 	}
@@ -169,7 +178,7 @@ func (a *SkillAllocationAdmission) Contains(token uint64, now time.Time) bool {
 }
 
 // Release drops either an active lease or a queued request. It is safe to
-// call more than once and also advances the next eligible waiter.
+// call more than once; the next waiter claims the free slot on its own Poll.
 func (a *SkillAllocationAdmission) Release(token uint64, now time.Time) {
 	if a == nil || token == 0 {
 		return
@@ -181,41 +190,45 @@ func (a *SkillAllocationAdmission) Release(token uint64, now time.Time) {
 	} else {
 		delete(a.waiters, token)
 	}
-	a.promoteLocked(now)
 }
 
-func (a *SkillAllocationAdmission) promoteLocked(now time.Time) {
+// grantPollingWaiterLocked only grants the token whose owner is polling now.
+// A peer must never turn another bot's queued request into an expiring active
+// lease before that bot has observed ownership.
+func (a *SkillAllocationAdmission) grantPollingWaiterLocked(token uint64, now time.Time) {
 	a.expireActiveLocked(now)
-	for len(a.active) < skillAllocationAdmissionMaxConcurrent {
-		var best *skillAllocationRequest
-		var oldest *skillAllocationRequest
-		for _, req := range a.waiters {
-			if now.Sub(req.queuedAt) < skillAllocationAdmissionCollectWindow {
-				continue
-			}
-			if now.Sub(req.queuedAt) >= skillAllocationAdmissionMaxWait &&
-				(oldest == nil || req.queuedAt.Before(oldest.queuedAt) ||
-					req.queuedAt.Equal(oldest.queuedAt) && req.token < oldest.token) {
-				oldest = req
-			}
-			if best == nil || req.spent < best.spent ||
-				(req.spent == best.spent && req.token < best.token) {
-				best = req
-			}
-		}
-		if oldest != nil {
-			best = oldest
-		}
-		if best == nil {
-			return
-		}
-		if !a.takeStartTokenLocked(now) {
-			return
-		}
-		delete(a.waiters, best.token)
-		best.leaseUntil = now.Add(skillAllocationAdmissionLeaseTTL)
-		a.active[best.token] = best
+	if len(a.active) >= skillAllocationAdmissionMaxConcurrent {
+		return
 	}
+	if _, queued := a.waiters[token]; !queued {
+		return
+	}
+	var best *skillAllocationRequest
+	var oldest *skillAllocationRequest
+	for _, req := range a.waiters {
+		if req.lastPollAt.IsZero() || now.After(req.lastPollAt.Add(skillAllocationAdmissionWaiterLive)) ||
+			now.Sub(req.queuedAt) < skillAllocationAdmissionCollectWindow {
+			continue
+		}
+		if now.Sub(req.queuedAt) >= skillAllocationAdmissionMaxWait &&
+			(oldest == nil || req.queuedAt.Before(oldest.queuedAt) ||
+				req.queuedAt.Equal(oldest.queuedAt) && req.token < oldest.token) {
+			oldest = req
+		}
+		if best == nil || req.spent < best.spent ||
+			(req.spent == best.spent && req.token < best.token) {
+			best = req
+		}
+	}
+	if oldest != nil {
+		best = oldest
+	}
+	if best == nil || best.token != token || !a.takeStartTokenLocked(now) {
+		return
+	}
+	delete(a.waiters, best.token)
+	best.leaseUntil = now.Add(skillAllocationAdmissionLeaseTTL)
+	a.active[best.token] = best
 }
 
 func (a *SkillAllocationAdmission) takeStartTokenLocked(now time.Time) bool {
