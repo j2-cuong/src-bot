@@ -218,13 +218,38 @@ func (controller *DailyResourceController) AwaitingSnapshot() bool {
 	return controller != nil && controller.receiptOK && !controller.confirmed
 }
 
+// CanRequest phải hỏi ĐÚNG những gì Tick sẽ hỏi, kể cả cỡ tổ đội.
+//
+// Bản cũ chỉ đòi canReceive() (từ 2 người trở lên) trong khi Tick đòi đủ
+// expectedPartySize() (mặc định 6). Hai thước đo lệch nhau sinh ra livelock:
+// bộ điều phối đọc CanRequest thấy true nên đặt task về READY, bước chạy vào
+// Tick thấy PT chưa đủ người nên lặng lẽ quay ra, controllerStepResult lại trả
+// READY, và vòng đó quay mãi.
+//
+// Đo trên log 24/08/2026: ShaoKahn (char d3e6adc60094) sinh 9.865 lượt
+// TASK_STATE_CHANGE của CLAIM_DAILY_ENERGY trong mười tám phút, tất cả đều là
+// READY -> READY với hai lý do thay nhau daily_resource_request_allowed /
+// daily_resource_step_complete. Tổ đội của nó không bao giờ đủ người vì các
+// thành viên nằm trên GameServer vừa sập.
 func (controller *DailyResourceController) CanRequest() bool {
 	if controller == nil {
 		return false
 	}
 	now := controller.currentTime()
 	return controller.operations != nil && controller.config.TeamPosition == 1 && controller.canReceive() &&
+		controller.PartyReady() &&
 		(controller.nextTry.IsZero() || !now.Before(controller.nextTry))
+}
+
+// PartyReady là cổng cỡ tổ đội mà Tick dùng trước khi bắn lệnh.
+//
+// Server đòi nMemberCount == ConfiguredTeamSize và trả party_size_mismatch nếu
+// lệch, nên hỏi sớm là ném đi một vòng round-trip chắc chắn hỏng.
+func (controller *DailyResourceController) PartyReady() bool {
+	if controller == nil || controller.team == nil || !controller.team.InTeam() {
+		return false
+	}
+	return len(controller.team.MemberNames()) >= controller.expectedPartySize()
 }
 
 func (controller *DailyResourceController) NextEligibleAt(now time.Time) (time.Time, bool) {

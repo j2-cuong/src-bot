@@ -72,6 +72,8 @@ type Bot struct {
 	prestige         *PrestigeController
 	activityBuyback  *ActivityBuybackController
 	youlong          *YoulongController
+	dailyJadeFlower  *DailyBoonController
+	dailyBlessing    *DailyBoonController
 	tongKim          *TongKimController
 	baiHuTang        *BaiHuTangController
 	worldBoss        *WorldBossController
@@ -451,9 +453,14 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 		ReconnectAfter:          config.AdminRequestWait + time.Minute,
 	}, log, operations, limiter, bot.serverClock, bot.contextGate, arbiter)
 	bot.youlong = NewYoulongController(YoulongControllerConfig{
-		Role: role, Enabled: config.Phase8YoulongDirectEnabled,
-		HooksReady: config.Phase8YoulongHooksReady, Combat: config.CombatCast,
-	}, log, bot, governedSend, limiter, bot.contextGate, arbiter)
+		Role: role, Enabled: config.Phase8YoulongEnabled,
+	}, log, bot, governedSend, limiter, random)
+	// Hai việc hằng ngày: xin Ngọc Trúc Mai Hoa Tháng để dùng, và xin lệnh bài
+	// chúc phúc rồi quay hết lượt. Xem daily_boon.go.
+	bot.dailyJadeFlower = NewDailyBoonController(bot, log, governedSend, granter, limiter,
+		TaskIDDailyJadeFlower, jadeFlowerTemplate, false)
+	bot.dailyBlessing = NewDailyBoonController(bot, log, governedSend, granter, limiter,
+		TaskIDDailyBlessing, blessingTokenTemplate, true)
 	bot.organizer = NewOrganizer(config, log, governedSend, world, character, team, mover, traveler,
 		organization.Coordinator, organization.Cash, role, organization.Generation)
 	bot.training = NewTrainingController(bot)
@@ -974,7 +981,7 @@ func (b *Bot) npcSnapshotConsumerActive(now time.Time) bool {
 	}
 	if b.contextGate != nil {
 		state := b.contextGate.State()
-		if state.Held() && (state.Owner == ContextEvent || state.Owner == ContextYoulong) {
+		if state.Held() && state.Owner == ContextEvent {
 			return true
 		}
 	}
@@ -1241,6 +1248,12 @@ func (b *Bot) onDialog(payload []byte, now time.Time) {
 	if organizationDialogOwner(owner) && b.traveler.HandleDialog(script, now) {
 		return
 	}
+	// Lệnh bài chúc phúc mở hộp thoại hai lựa chọn. Chỉ nhận khi task đó ĐANG
+	// giữ khoá hộp thoại, nên không cướp hộp thoại của Càn Khôn Phù hay Xa Phu.
+	if b.dailyBlessing != nil && owner == TaskIDDailyBlessing &&
+		b.dailyBlessing.HandleDialog(script, now) {
+		return
+	}
 	if b.onboarder != nil && owner == onboardingTaskForPhase(b.onboarder.Phase()) {
 		b.onboarder.HandleDialog(script, now)
 	}
@@ -1316,14 +1329,14 @@ const (
 //
 // "Không khai báo" khác hẳn "khai báo sai". Hồ sơ youlong-rollout cố ý xoá sạch
 // Phase7Schedule (characterStateOnly), nên ScheduleConfig.Validate() trả về lỗi
-// "schedule revision must be non-zero" — và admissionGap của Du Long đọc lỗi đó
-// thành event_schedule_invalid rồi fail-closed vĩnh viễn.
+// "schedule revision must be non-zero".
 //
-// Đo trên log phase9: phiên A có 34/35 nhịp YOULONG_INSTANCE_SESSION dừng ở
-// block_reason=event_schedule_invalid; phiên B quay đúng một vòng kín 143 lần
-// PARKED → READY (youlong_outside_inspect_ready) → WAITING_RECEIPT
-// (youlong_inspect_sent) → WAITING_DATA (event_schedule_invalid) → PARKED, trên
-// cả 144 nhân vật, và không một nhân vật nào vào được Mật Thất.
+// Vì sao vẫn phải tách bạch dù chỗ từng dính lỗi đã biến mất: bản Du Long cũ có
+// một cổng admissionGap đọc lỗi đó thành event_schedule_invalid rồi fail-closed
+// vĩnh viễn — trên log phase9, 34/35 nhịp Du Long của phiên A dừng ở đúng đó và
+// không một nhân vật nào trong 144 vào được Mật Thất. Cổng đó nay không còn,
+// nhưng mọi cổng tương lai đọc lịch đều sẽ vấp lại đúng cái bẫy này nếu hàm dưới
+// đây trả "chưa biết" thay vì "không có".
 //
 // Không có lịch nghĩa là không có hoạt động nào phải nhường đường, tức KHÔNG có
 // cửa sổ nào — chứ không phải "chưa biết".

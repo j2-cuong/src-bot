@@ -107,7 +107,7 @@ func (b *Bot) personalProgressionSettled(snapshot ServerSnapshot) (bool, string)
 		}
 		return false, string(gap.task) + ":" + gap.detail
 	}
-	if b.youlong != nil && b.config.Phase8YoulongDirectEnabled &&
+	if b.youlong != nil && b.config.Phase8YoulongEnabled &&
 		!b.youlongSettledForDay() {
 		return false, "youlong_pending"
 	}
@@ -125,13 +125,13 @@ func (b *Bot) youlongSettledForDay() bool {
 	if b == nil {
 		return false
 	}
-	if b.youlong == nil || !b.config.Phase8YoulongDirectEnabled {
+	if b.youlong == nil || !b.config.Phase8YoulongEnabled {
 		return true
 	}
 	if b.scheduler == nil {
 		return false
 	}
-	state, exists := b.scheduler.State(TaskIDYoulongInstance)
+	state, exists := b.scheduler.State(TaskIDYoulongVisit)
 	if !exists {
 		return false
 	}

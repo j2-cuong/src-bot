@@ -14,7 +14,6 @@ type RuntimeContextOwner string
 const (
 	ContextNone     RuntimeContextOwner = ""
 	ContextPrestige RuntimeContextOwner = "PRESTIGE_TRANSACTION"
-	ContextYoulong  RuntimeContextOwner = "YOULONG_INSTANCE"
 	ContextEvent    RuntimeContextOwner = "ACTIVITY_EVENT"
 	ContextForge    RuntimeContextOwner = "FORGE_TRANSACTION"
 	ContextBuyback  RuntimeContextOwner = "BUYBACK_TRANSACTION"
@@ -45,10 +44,7 @@ type RuntimeContextReleaseProof struct {
 	// TerminalObserved means the controller reconciled an authoritative terminal
 	// receipt instead of merely timing out a local wait.
 	TerminalObserved bool
-	// OutsideInstance is mandatory for YOULONG_INSTANCE so no timeout or callback
-	// can release ownership while the character is still inside the room.
-	OutsideInstance bool
-	Reason          string
+	Reason           string
 }
 
 // RuntimeContextGate is role-local and used only by the serialized bot event
@@ -147,9 +143,6 @@ func (gate *RuntimeContextGate) Release(token RuntimeContextToken, proof Runtime
 	if gate == nil || !gate.matches(token) || !proof.TerminalObserved {
 		return false
 	}
-	if token.Owner == ContextYoulong && !proof.OutsideInstance {
-		return false
-	}
 	old := gate.state
 	gate.state = RuntimeContextState{}
 	gate.logChange("released", old, RuntimeContextState{}, proof.Reason)
@@ -198,7 +191,7 @@ func (gate *RuntimeContextGate) logChange(action string, old, current RuntimeCon
 
 func knownRuntimeContextOwner(owner RuntimeContextOwner) bool {
 	switch owner {
-	case ContextPrestige, ContextYoulong, ContextEvent, ContextForge, ContextBuyback:
+	case ContextPrestige, ContextEvent, ContextForge, ContextBuyback:
 		return true
 	default:
 		return false

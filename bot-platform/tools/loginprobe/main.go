@@ -330,6 +330,16 @@ func runBot(record accounts.Account, port int, gameVersion int32, nativePlace ui
 	gameResult := binary.LittleEndian.Uint32(gameNotice[33:37])
 	if gameResult != 1 {
 		logRoleSelectError(account, roleName, "result", fmt.Errorf("result=%d", gameResult))
+		// Ghi ĐÚNG lý do thay vì để nguyên "connection_ended" mặc định.
+		//
+		// Đây là chỗ 24 tài khoản của GameServer 2 kẹt lại sau lần sập
+		// 24/08/2026 20:36: tất cả đều DISCONNECTED khỏi cổng 6042 rồi thử lại
+		// tám lượt, lượt nào cũng dừng ở ROLE_SELECT result=2
+		// (ACTION_FAILED của accountlogindef.h) — nhưng RECONNECT_SCHEDULED lại
+		// in reason=connection_ended, nên nhìn log không thể biết chuyện gì đang
+		// xảy ra. Nhãn này là điều kiện để lớp thử lại phân biệt được lỗi phiên
+		// cũ chưa dọn với một lần rớt mạng bình thường.
+		result.Reason = fmt.Sprintf("role_select_result_%d", gameResult)
 		return
 	}
 	fmt.Printf("ROLE_SELECT_OK account=%s role=%s\n", account, roleName)

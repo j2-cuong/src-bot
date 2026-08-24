@@ -179,6 +179,20 @@ func (b *Bot) registerPhase8TaskAdapters() error {
 			first = fmt.Errorf("register %s: %w", TaskIDActivityBuyback, err)
 		}
 	}
+	for _, controller := range []*DailyBoonController{b.dailyJadeFlower, b.dailyBlessing} {
+		if controller == nil {
+			continue
+		}
+		err := b.scheduler.Register(TaskRegistration{
+			Definition: controller.Definition(),
+			Reconcile:  controller.Reconcile,
+			Step:       controller.Step,
+			Recover:    controller.Recover,
+		})
+		if err != nil && first == nil {
+			first = fmt.Errorf("register %s: %w", controller.Definition().TaskID, err)
+		}
+	}
 	if b.youlong != nil {
 		err := b.scheduler.Register(TaskRegistration{
 			Definition: YoulongTaskDefinition(),
@@ -192,7 +206,7 @@ func (b *Bot) registerPhase8TaskAdapters() error {
 			Recover: b.youlong.Recover,
 		})
 		if err != nil && first == nil {
-			first = fmt.Errorf("register %s: %w", TaskIDYoulongInstance, err)
+			first = fmt.Errorf("register %s: %w", TaskIDYoulongVisit, err)
 		}
 	}
 	return first
@@ -501,6 +515,12 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.repairer == nil || !b.repairer.HasDamagedEquipment() {
 			return taskParked("repair_controller_unavailable")
 		}
+		// Nhịp ba tiếng KHÔNG nằm ở đây. Sửa đồ là một làn của
+		// itemWorkflowScheduler (itemWorkflowRepair), và bộ lập lịch đó chạy trọn
+		// một vòng chế đồ / cường hoá / mặc đồ / sửa đồ / phi phong rồi hẹn vòng
+		// sau sau ItemWorkflowInterval = 3 tiếng. Thêm một cổng chu kỳ thứ hai ở
+		// đây là hai thước đo cho cùng một việc — đúng loại lệch đã sinh ra
+		// livelock ở CLAIM_DAILY_ENERGY.
 		return taskReady("damaged_worn_equipment")
 	case TaskIDClaimDailyEnergy:
 		if b.daily == nil {
@@ -525,6 +545,12 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		if b.daily.CanRequest() {
 			return taskReady("daily_resource_request_allowed")
+		}
+		// Đội trưởng đủ điều kiện nhưng tổ đội chưa đủ người là một cuộc chờ
+		// NGOÀI, không phải một việc sẵn sàng làm. Trả READY ở đây là quay vòng
+		// nóng: bước chạy không làm gì được rồi lại trả READY.
+		if b.config.TeamPosition == 1 && b.daily.CanReceive() && !b.daily.PartyReady() {
+			return taskWaitingExternal("waiting_daily_party_size")
 		}
 		if b.daily.CanReceive() {
 			return taskWaitingExternal("waiting_team_leader_daily_request")
@@ -2708,8 +2734,13 @@ func (b *Bot) controllerStepResult(active, inFlight, awaitingSnapshot bool, oper
 			NextEligibleAt: now.Add(taskPollInterval), PendingOperation: operation,
 			RetainLeases: retained, Result: result}
 	}
-	return TaskStepResult{Status: TaskStatusReady, TriggerReason: operation + "_step_complete",
-		Result: "reconcile_required"}
+	// READY mà không có mốc kế tiếp là một vòng quay nóng nếu bên đối chiếu vẫn
+	// nói "làm được đi": task quay lại reconcile ngay trong nhịp sau, bước chạy
+	// lại không làm gì được, và cứ thế. COOLDOWN một nhịp thăm dò vẫn cho FSM
+	// tiến đúng như cũ — Tick của controller chạy ở MỖI bước — nhưng đặt trần
+	// cho tần suất, đúng như movementStepResult vẫn làm.
+	return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: operation + "_step_complete",
+		NextEligibleAt: now.Add(taskPollInterval), Result: "reconcile_required"}
 }
 
 func (b *Bot) onboardingStepResult(id TaskID, now time.Time) TaskStepResult {

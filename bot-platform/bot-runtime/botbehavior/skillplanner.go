@@ -527,13 +527,35 @@ func (p *SkillPlanner) pendingEquip() (uint8, bool) {
 	}
 }
 
+// finishPendingEquip đóng một lượt trang bị mật tịch / trận pháp.
+//
+// Thất bại ở đây đi qua đường HOÃN chứ không phải đường chốt-vĩnh-viễn, và đó
+// là chỗ sửa của lỗi "nhân vật đập đồ chế đồ xong mà thiếu trận pháp với bí
+// kíp". Đường cũ gọi thẳng finishBook/finishFormation với done=false, mà hai
+// hàm đó đặt bookFailedLevel/formationFailedLevel = cấp hiện tại — và cổng vào
+// lại ở tickIdle đọc đúng hai biến đó (`p.bookFailedLevel != state.Level`). Một
+// lần hỏng phục hồi trang bị là nhân vật KHÔNG BAO GIỜ thử lại bí kíp hay trận
+// pháp nữa cho tới khi lên cấp.
+//
+// Hậu quả không dừng ở chỗ thiếu hai món: requiredEventEquipmentBlockReason vẫn
+// trả event_manual_missing / event_formation_missing mãi mãi, nên
+// FUTURE_TRAIN_MOVE_ROUTE đứng ở WAITING_EXTERNAL và nhân vật đứng im — đúng
+// hiện tượng của ShaoKahn trên log 24/08/2026.
 func (p *SkillPlanner) finishPendingEquip(now time.Time, success bool, reason string) {
 	p.clearPendingEquip()
 	if p.state == SkillPlannerBookEnsure {
-		p.finishBook(now, success, reason)
+		if success {
+			p.finishBook(now, true, reason)
+			return
+		}
+		p.finishBookDeferred(now, reason, skillPlannerBookRetryDelay)
 		return
 	}
-	p.finishFormation(now, success, reason)
+	if success {
+		p.finishFormation(now, true, reason)
+		return
+	}
+	p.finishFormationDeferred(now, reason)
 }
 
 func (p *SkillPlanner) confirmPendingEquip(now time.Time) {
@@ -2039,6 +2061,12 @@ func (p *SkillPlanner) tickFormationEnsure(now time.Time) {
 	}
 }
 
+// finishFormation chỉ còn đường THÀNH CÔNG.
+//
+// formationFailedLevel là chốt "cấp này thôi đừng thử nữa", và mọi nhánh hỏng
+// của trận pháp giờ đều đi qua finishFormationDeferred để còn thử lại. Giữ tham
+// số done để chữ ký khớp với finishBook và để một nhánh hỏng-vĩnh-viễn tương lai
+// có chỗ cắm vào mà không phải sửa lại lời gọi.
 func (p *SkillPlanner) finishFormation(now time.Time, done bool, reason string) {
 	p.releaseArbiter()
 	p.log.Event("SKILL_FORMATION_FINISH", "done", done, "reason", reason, "outbound", false)

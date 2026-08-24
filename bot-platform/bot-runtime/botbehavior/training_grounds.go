@@ -189,8 +189,99 @@ var under90TrainingGrounds = []trainingGround{
 	{MapID: 113, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1566, 3324})},
 }
 
-// legacyGrounds dựng bãi một-chỗ-đứng từ bảng anchor cũ. Ba khoảng cấp trên
-// chưa có toạ độ bãi thật; giữ nguyên hành vi cũ ở đó thay vì bịa toạ độ.
+// level90TrainingGrounds là bảng bãi thật cho khoảng cấp 90-99, chép từ danh
+// sách vận hành 24/08/2026 dưới dạng <pos=map,x,y> của lệnh GM. Trước đó khoảng
+// cấp này chạy legacyGrounds(level95TrainingDestinations) — tám bãi một chỗ
+// đứng, mỗi map đúng một điểm, và điểm đó là chỗ phù đưa tới chứ không phải chỗ
+// có quái; đó là nguyên nhân của "no_eligible_shadow_target" ở cấp 9x, y hệt
+// vết cũ đã sửa cho dưới cấp 90.
+//
+// Bảy bãi ba chỗ đứng đứng đầu để phần chia bãi đọc ra tier víp ngay; thứ tự
+// trong bảng KHÔNG quyết định ai được bãi nào — trainingGroundAssignment lo việc
+// đó theo bang và chức vụ.
+var level90TrainingGrounds = []trainingGround{
+	// Bãi víp: ba chỗ đứng.
+	{MapID: 118, Tier: trainingGroundVIP, Spots: trainingSpots([2]int32{1627, 3934}, [2]int32{1682, 3947}, [2]int32{1733, 3941})},
+	{MapID: 114, Tier: trainingGroundVIP, Spots: trainingSpots([2]int32{1907, 3472}, [2]int32{1858, 3446}, [2]int32{1882, 3373})},
+	{MapID: 115, Tier: trainingGroundVIP, Spots: trainingSpots([2]int32{1708, 3077}, [2]int32{1759, 3067}, [2]int32{1749, 2976})},
+	{MapID: 115, Tier: trainingGroundVIP, Spots: trainingSpots([2]int32{1498, 3129}, [2]int32{1441, 3134}, [2]int32{1461, 3045})},
+	{MapID: 115, Tier: trainingGroundVIP, Spots: trainingSpots([2]int32{1553, 3019}, [2]int32{1599, 2992}, [2]int32{1511, 2971})},
+	{MapID: 121, Tier: trainingGroundVIP, Spots: trainingSpots([2]int32{1612, 3082}, [2]int32{1562, 3040}, [2]int32{1567, 3107})},
+	{MapID: 121, Tier: trainingGroundVIP, Spots: trainingSpots([2]int32{1705, 3097}, [2]int32{1722, 3008}, [2]int32{1789, 3012})},
+
+	// Bãi trung bình: hai chỗ đứng.
+	{MapID: 121, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1829, 3195}, [2]int32{1771, 3194})},
+	{MapID: 121, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1769, 3091}, [2]int32{1822, 3113})},
+	{MapID: 121, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1589, 3175}, [2]int32{1633, 3168})},
+	{MapID: 119, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1725, 3193}, [2]int32{1779, 3211})},
+	{MapID: 119, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1673, 3252}, [2]int32{1641, 3189})},
+	{MapID: 117, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1597, 3016}, [2]int32{1597, 3064})},
+	{MapID: 117, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1735, 3040}, [2]int32{1676, 2972})},
+	{MapID: 117, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1759, 3252}, [2]int32{1689, 3254})},
+	{MapID: 116, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1786, 3637}, [2]int32{1744, 3632})},
+	{MapID: 116, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1932, 3736}, [2]int32{1866, 3695})},
+	{MapID: 116, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1908, 3584}, [2]int32{1950, 3645})},
+	{MapID: 116, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1965, 3509}, [2]int32{1921, 3439})},
+	{MapID: 115, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1727, 2889}, [2]int32{1676, 2921})},
+	{MapID: 118, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1679, 3765}, [2]int32{1736, 3773})},
+	{MapID: 118, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1770, 3681}, [2]int32{1828, 3667})},
+	{MapID: 118, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1696, 3646}, [2]int32{1649, 3645})},
+	{MapID: 118, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1560, 3717}, [2]int32{1516, 3666})},
+	{MapID: 118, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1469, 3635}, [2]int32{1461, 3544})},
+	{MapID: 118, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1565, 3605}, [2]int32{1577, 3490})},
+	{MapID: 118, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1829, 3569}, [2]int32{1886, 3584})},
+	{MapID: 114, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1878, 3691}, [2]int32{1837, 3629})},
+	{MapID: 114, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1876, 3295}, [2]int32{1815, 3342})},
+	{MapID: 114, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1764, 3337}, [2]int32{1779, 3237})},
+	{MapID: 114, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1719, 3301}, [2]int32{1673, 3256})},
+	{MapID: 114, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1626, 3307}, [2]int32{1635, 3401})},
+	{MapID: 114, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1653, 3597}, [2]int32{1705, 3616})},
+	{MapID: 114, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1630, 3694}, [2]int32{1685, 3711})},
+	{MapID: 114, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1742, 3763}, [2]int32{1789, 3831})},
+	{MapID: 115, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1778, 3161}, [2]int32{1699, 3152})},
+	{MapID: 121, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1655, 3394}, [2]int32{1598, 3388})},
+	{MapID: 121, Tier: trainingGroundMedium, Spots: trainingSpots([2]int32{1536, 3539}, [2]int32{1630, 3526})},
+
+	// Bãi lẻ: một chỗ đứng.
+	{MapID: 121, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1591, 3477})},
+	{MapID: 121, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1703, 3181})},
+	{MapID: 119, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1559, 3779})},
+	{MapID: 117, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1497, 3401})},
+	{MapID: 117, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1408, 3322})},
+	{MapID: 117, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1490, 3138})},
+	{MapID: 117, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1497, 3261})},
+	{MapID: 117, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1484, 2934})},
+	{MapID: 117, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1421, 3077})},
+	{MapID: 117, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1537, 3034})},
+	{MapID: 117, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1698, 3108})},
+	{MapID: 117, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1764, 3143})},
+	{MapID: 115, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1555, 3170})},
+	{MapID: 115, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1747, 3241})},
+	{MapID: 114, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1640, 3790})},
+	{MapID: 114, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1624, 3497})},
+	{MapID: 114, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1683, 3462})},
+	{MapID: 118, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1775, 3779})},
+	{MapID: 118, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1634, 3796})},
+	{MapID: 118, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1511, 3562})},
+	{MapID: 118, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1629, 3541})},
+	{MapID: 118, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1883, 3503})},
+	{MapID: 118, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1822, 3466})},
+	{MapID: 114, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1881, 3854})},
+	{MapID: 114, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1919, 3746})},
+	{MapID: 114, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1843, 3542})},
+	{MapID: 116, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1835, 3420})},
+	{MapID: 116, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1862, 3332})},
+	{MapID: 116, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1880, 3271})},
+	{MapID: 116, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1793, 3267})},
+	{MapID: 116, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1732, 3249})},
+	{MapID: 116, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1717, 3352})},
+	{MapID: 119, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1618, 3749})},
+	{MapID: 119, Tier: trainingGroundSingle, Spots: trainingSpots([2]int32{1666, 3630})},
+}
+
+// legacyGrounds dựng bãi một-chỗ-đứng từ bảng anchor cũ. Hai khoảng cấp trên
+// (100-109, 110+) chưa có toạ độ bãi thật; giữ nguyên hành vi cũ ở đó thay vì
+// bịa toạ độ.
 func legacyGrounds(destinations []trainingDestination) []trainingGround {
 	grounds := make([]trainingGround, 0, len(destinations))
 	for _, destination := range destinations {
@@ -204,7 +295,7 @@ func legacyGrounds(destinations []trainingDestination) []trainingGround {
 
 var trainingGroundTables = map[trainingLevelBracket][]trainingGround{
 	trainingBracketUnder90: under90TrainingGrounds,
-	trainingBracket90:      legacyGrounds(level95TrainingDestinations[:]),
+	trainingBracket90:      level90TrainingGrounds,
 	trainingBracket100:     legacyGrounds(level105TrainingDestinations[:]),
 	trainingBracket110:     legacyGrounds(level115TrainingDestinations[:]),
 }

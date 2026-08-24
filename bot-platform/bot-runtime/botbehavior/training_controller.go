@@ -37,6 +37,24 @@ const (
 	// youlongGateBlock.
 	trainingYoulongGiveUp = 45 * time.Minute
 
+	// trainingEventEquipmentGiveUp là đáy của cổng phi phong / bí kíp / trận
+	// pháp.
+	//
+	// Ba món này là hợp đồng vào hoạt động, nên requiredEventEquipmentBlockReason
+	// chặn cứng khi thiếu — và chặn cứng KHÔNG CÓ ĐÁY là cách một nhân vật đứng
+	// im tới hết phiên. Đo trên log 24/08/2026: ShaoKahn (char d3e6adc60094) lập
+	// tộc xong, cộng skill xong, có aura xong, rồi FUTURE_TRAIN_MOVE_ROUTE đỗ ở
+	// WAITING_EXTERNAL với block_reason=event_manual_missing lúc 20:35:54 và
+	// không bao giờ chạy lại; mười tám phút cuối của log nó chỉ còn quay vòng
+	// CLAIM_DAILY_ENERGY.
+	//
+	// Mười lăm phút đủ cho hai lượt thử lại của SkillPlanner
+	// (skillPlannerBookRetryDelay là hai phút, skillPlannerBookGateRetry là mười
+	// phút). Quá mốc đó thì thứ hỏng nằm ngoài tầm với của cổng này, và một nhân
+	// vật thiếu bí kíp mà vẫn đi luyện cấp thì hơn hẳn một nhân vật đủ đồ mà
+	// đứng im.
+	trainingEventEquipmentGiveUp = 15 * time.Minute
+
 	// trainingLatchGrace là hạn sống của chốt điểm đến sau lần CUỐI admission
 	// còn hợp lệ.
 	//
@@ -193,9 +211,14 @@ type TrainingController struct {
 	// Cổng Du Long: đồng hồ chỉ chạy khi mọi việc trước Du Long đã xong.
 	youlongGateSince     time.Time
 	youlongGateAbandoned bool
-	spotCursor           int
-	spotEnteredAt        time.Time
-	spotClearSince       time.Time
+	// Cổng trang bị hoạt động (phi phong / bí kíp / trận pháp), xem
+	// eventEquipmentGateBlock.
+	equipmentGateSince     time.Time
+	equipmentGateReason    string
+	equipmentGateAbandoned bool
+	spotCursor             int
+	spotEnteredAt          time.Time
+	spotClearSince         time.Time
 }
 
 func NewTrainingController(bot *Bot) *TrainingController {
@@ -460,7 +483,7 @@ func (c *TrainingController) evaluateAdmission(snapshot ServerSnapshot, now time
 		admission.reason = reason
 		return admission
 	}
-	if reason := requiredEventEquipmentBlockReason(snapshot); reason != "" {
+	if reason := c.eventEquipmentGateBlock(snapshot); reason != "" {
 		admission.reason = reason
 		return admission
 	}
@@ -570,7 +593,7 @@ func (c *TrainingController) personalProgressionBlock(snapshot ServerSnapshot) s
 		//
 		// Bản cũ trả rỗng ngay khi làn sóng tới bậc complete. Mà làn sóng đi tiếp
 		// được cả khi bước chưa xong — nó có hạn chờ riêng — nên chỉ cần bước
-		// youlong quá hạn là cổng train mở toang dù Du Long còn PARKED. Đúng cái
+		// Du Long quá hạn là cổng train mở toang dù task còn PARKED. Đúng cái
 		// đã thấy trên log 24/08/2026.
 		return c.youlongGateBlock()
 	}
@@ -582,6 +605,51 @@ func (c *TrainingController) personalProgressionBlock(snapshot ServerSnapshot) s
 		return "personal_progression_pending_mandatory_skills:" + reason
 	}
 	return c.youlongGateBlock()
+}
+
+// eventEquipmentGateBlock là cổng trang bị hoạt động, CÓ ĐÁY.
+//
+// requiredEventEquipmentBlockReason vẫn là thước đo duy nhất về việc phi phong,
+// bí kíp và trận pháp đã đủ chưa — cổng vào hoạt động (Du Long, Tống Kim, thẻ
+// bài) vẫn dùng nó nguyên vẹn và vẫn chặn cứng. Riêng LUYỆN CẤP thì không:
+// luyện cấp là việc nền, thiếu một món trang bị chỉ làm nó chậm đi chứ không
+// làm nó sai, còn đứng im thì hỏng hoàn toàn.
+//
+// Đồng hồ đo LIÊN TỤC theo một lý do: đổi lý do (mantle -> manual -> formation)
+// là có tiến triển thật, nên đồng hồ đặt lại. Chỉ khi cùng một lý do đứng yên
+// quá trainingEventEquipmentGiveUp thì mới coi là hỏng và mở cổng.
+func (c *TrainingController) eventEquipmentGateBlock(snapshot ServerSnapshot) string {
+	if c == nil || c.bot == nil {
+		return ""
+	}
+	reason := requiredEventEquipmentBlockReason(snapshot)
+	if reason == "" {
+		c.equipmentGateSince = time.Time{}
+		c.equipmentGateReason = ""
+		c.equipmentGateAbandoned = false
+		return ""
+	}
+	now := c.lastObservedAt
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if c.equipmentGateReason != reason {
+		c.equipmentGateReason = reason
+		c.equipmentGateSince = now
+		c.equipmentGateAbandoned = false
+	}
+	if now.Sub(c.equipmentGateSince) < trainingEventEquipmentGiveUp {
+		return reason
+	}
+	if !c.equipmentGateAbandoned {
+		c.equipmentGateAbandoned = true
+		if c.bot.log != nil {
+			c.bot.log.Event("TRAINING_EQUIPMENT_GATE_ABANDONED",
+				"team_number", c.bot.config.TeamNumber, "block_reason", reason,
+				"waited", now.Sub(c.equipmentGateSince).String(), "outbound", false)
+		}
+	}
+	return ""
 }
 
 // youlongGateBlock là cổng "xong Mật Thất Du Long mới được đi luyện cấp".
@@ -613,14 +681,14 @@ func (c *TrainingController) youlongGateBlock() string {
 		c.youlongGateSince = now
 	}
 	if now.Sub(c.youlongGateSince) < trainingYoulongGiveUp {
-		return "personal_progression_pending_" + string(TaskIDYoulongInstance)
+		return "personal_progression_pending_" + string(TaskIDYoulongVisit)
 	}
 	if !c.youlongGateAbandoned {
 		c.youlongGateAbandoned = true
 		if c.bot.log != nil {
 			status := "unregistered"
 			if c.bot.scheduler != nil {
-				if state, exists := c.bot.scheduler.State(TaskIDYoulongInstance); exists {
+				if state, exists := c.bot.scheduler.State(TaskIDYoulongVisit); exists {
 					status = string(state.Status)
 				}
 			}

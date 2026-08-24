@@ -1,29 +1,48 @@
 package gsscript
 
-import (
-	"fmt"
-	"strconv"
-	"strings"
-)
+import "fmt"
 
 const (
 	botYoulongCommand = "BotYoulongCmd"
 	maxYoulongKeyLen  = 160
-	maxYoulongEntries = 64
-	maxYoulongRounds  = int32(1000000)
+
+	// maxYoulongFastRuns là trần SỐ LƯỢT ghi nhận trong MỘT lệnh.
+	//
+	// Hạn mức thật của server là ServerOpenDay * 50, tức sau vài tuần mở server
+	// nó lên tới hàng nghìn. Ghi nghìn lượt trong một lệnh thì mọi thứ hỏng ở
+	// giữa đều không chia nhỏ lại được, còn ghi từng lượt một thì tốn đúng bằng
+	// số lượt trên cầu nối 8 lệnh/3 giây. Năm mươi là hạn một NGÀY của server —
+	// một lệnh gói trọn phần thưởng của một ngày, và phần dư ngày cũ được ghi
+	// bằng nhiều lệnh liên tiếp.
+	maxYoulongFastRuns = int32(50)
+
+	// maxYoulongQuota chặn trên mọi con số đếm lượt trong biên nhận. Mở server
+	// 20 năm cũng chỉ tới 365000.
+	maxYoulongQuota = int32(1000000)
+
+	// maxYoulongNoticeLen giới hạn dòng thông báo thế giới. Chuỗi này đi thẳng
+	// vào KDialog.NewsMsg nên phải chặn cả độ dài lẫn ký tự điều khiển: một dòng
+	// dài vô hạn hoặc có ký tự xuống dòng là một kênh phá giao diện của mọi
+	// người chơi đang online.
+	maxYoulongNoticeLen = 240
+
+	youlongReceiptSize = 12
 )
 
-type YoulongClaimMode int32
+// Ai được gọi những lệnh này.
+//
+// c2s_scriptcall đi thẳng vào dispatcher c2s của GameServer, nên bất kỳ client
+// nào cũng GỬI được gói này — kể cả người chơi thật dùng client sửa đổi. Cầu
+// nối Lua vì thế không tin gói, nó tin DANH TÍNH NGƯỜI GỌI: server tự giải ra
+// `me`, rồi Lua đối chiếu me.szName với danh bạ bot (bot_ops_roster.tsv) và
+// nhịp tim phiên (bot_ops_online.tsv) — cả hai đều do tiến trình bot ghi ra
+// trong thư mục bot-control phía server.
+//
+// Không có bí mật nào đi trong gói, nên cũng không có gì để nghe lén hay phát
+// lại: người chơi thật muốn qua được cửa này thì phải đăng nhập bằng chính tài
+// khoản bot, mà khi đó họ đã sở hữu con bot rồi.
 
-const (
-	YoulongClaimKeep    YoulongClaimMode = 1
-	YoulongClaimConvert YoulongClaimMode = 2
-)
-
-func (mode YoulongClaimMode) Valid() bool {
-	return mode == YoulongClaimKeep || mode == YoulongClaimConvert
-}
-
+// YoulongItemIdentity là bộ bốn số định danh một vật phẩm của server.
 type YoulongItemIdentity struct {
 	Genre      uint8
 	Detail     uint16
@@ -35,56 +54,13 @@ func (identity YoulongItemIdentity) Valid() bool {
 	return identity.Genre != 0 && identity.Detail != 0 && identity.Particular != 0 && identity.Level != 0
 }
 
-// BotYoulongCmd is a server-side typed dispatcher. These builders deliberately
-// expose no free-form action or Lua function name.
-func BuildYoulongTickets(day, intent string) ([]byte, error) {
-	if !validYoulongDay(day) || !validYoulongKey(intent) {
-		return nil, fmt.Errorf("gsscript: invalid Youlong ticket identity")
-	}
-	return BuildCall(Table(Str(botYoulongCommand), Str("TICKETS"), Str(day), Str(intent)))
+func (identity YoulongItemIdentity) String() string {
+	return fmt.Sprintf("%d,%d,%d,%d", identity.Genre, identity.Detail,
+		identity.Particular, identity.Level)
 }
 
-func BuildYoulongEnter(day, intent string, entryOrdinal uint32) ([]byte, error) {
-	if !validYoulongDay(day) || !validYoulongKey(intent) || entryOrdinal == 0 ||
-		entryOrdinal > maxYoulongEntries {
-		return nil, fmt.Errorf("gsscript: invalid Youlong entry identity")
-	}
-	return BuildCall(Table(Str(botYoulongCommand), Str("ENTER"), Str(day), Str(intent),
-		Uint32(entryOrdinal)))
-}
-
-func BuildYoulongStartFight(day, intent string, round int32) ([]byte, error) {
-	if !validYoulongDay(day) || !validYoulongKey(intent) || round < 1 || round > maxYoulongRounds {
-		return nil, fmt.Errorf("gsscript: invalid Youlong fight start")
-	}
-	return BuildCall(Table(Str(botYoulongCommand), Str("START"), Str(day), Str(intent), Int(round)))
-}
-
-func BuildYoulongShowAward(day, intent string, round int32) ([]byte, error) {
-	if !validYoulongDay(day) || !validYoulongKey(intent) || round < 1 || round > maxYoulongRounds {
-		return nil, fmt.Errorf("gsscript: invalid Youlong award reveal")
-	}
-	return BuildCall(Table(Str(botYoulongCommand), Str("SHOW"), Str(day), Str(intent), Int(round)))
-}
-
-func BuildYoulongClaim(day, intent string, round int32, mode YoulongClaimMode,
-	reward YoulongItemIdentity, changeCoin int32) ([]byte, error) {
-	if !validYoulongDay(day) || !validYoulongKey(intent) || round < 1 || round > maxYoulongRounds ||
-		!mode.Valid() || !reward.Valid() || changeCoin <= 0 {
-		return nil, fmt.Errorf("gsscript: invalid Youlong reward claim")
-	}
-	return BuildCall(Table(Str(botYoulongCommand), Str("CLAIM"), Str(day), Str(intent),
-		Int(round), Int(int32(mode)), Int(int32(reward.Genre)), Int(int32(reward.Detail)),
-		Int(int32(reward.Particular)), Int(int32(reward.Level)), Int(changeCoin)))
-}
-
-func BuildYoulongFinishLeave(day, intent, outcome string) ([]byte, error) {
-	if !validYoulongDay(day) || !validYoulongKey(intent) || !validYoulongOutcome(outcome) {
-		return nil, fmt.Errorf("gsscript: invalid Youlong finish identity")
-	}
-	return BuildCall(Table(Str(botYoulongCommand), Str("FINISH"), Str(day), Str(intent), Str(outcome)))
-}
-
+// BuildYoulongInspect hỏi sổ Du Long QUYỀN LỰC của server: đã dùng bao nhiêu
+// lượt, hạn mức bao nhiêu, nhân vật có đang ở trong mật thất không. Chỉ đọc.
 func BuildYoulongInspect(day string) ([]byte, error) {
 	if !validYoulongDay(day) {
 		return nil, fmt.Errorf("gsscript: invalid Youlong inspect day")
@@ -92,223 +68,144 @@ func BuildYoulongInspect(day string) ([]byte, error) {
 	return BuildCall(Table(Str(botYoulongCommand), Str("INSPECT"), Str(day)))
 }
 
-type YoulongCallbackKind uint8
-
-const (
-	YoulongCallbackResult YoulongCallbackKind = iota + 1
-	YoulongCallbackAward
-	YoulongCallbackReceipt
-)
-
-type YoulongAward struct {
-	Item       YoulongItemIdentity
-	ChangeCoin int32
-	BindType   int32
-	Name       string
+// BuildYoulongEnter đưa nhân vật vào một phòng mật thất bằng đúng đường của
+// hoạt động thật (Youlongmibao.Manager:JoinPlayer).
+//
+// Bot không đánh NPC trong đó, nhưng vẫn phải đứng trong phòng suốt lượt: một
+// nhân vật đứng giữa thôn mà có thông báo thế giới "trong mật thất Du Long nhận
+// được…" là thứ người chơi nhận ra ngay.
+func BuildYoulongEnter(day string) ([]byte, error) {
+	if !validYoulongDay(day) {
+		return nil, fmt.Errorf("gsscript: invalid Youlong enter day")
+	}
+	return BuildCall(Table(Str(botYoulongCommand), Str("ENTER"), Str(day)))
 }
 
+// BuildYoulongLeave dọn phòng rồi đưa nhân vật ra điểm thoát chuẩn của hoạt
+// động. Gọi được cả khi nhân vật đã ở ngoài — khi đó nó chỉ dọn nốt phần dư.
+func BuildYoulongLeave(day string) ([]byte, error) {
+	if !validYoulongDay(day) {
+		return nil, fmt.Errorf("gsscript: invalid Youlong leave day")
+	}
+	return BuildCall(Table(Str(botYoulongCommand), Str("LEAVE"), Str(day)))
+}
+
+// BuildYoulongFastComplete ghi nhận `runs` lượt Du Long ĐÃ HOÀN TẤT và cấp phần
+// thưởng mà Go đã quay.
+//
+// usedBefore là chốt so-rồi-mới-ghi (compare-and-swap): server chỉ áp dụng khi
+// bộ đếm 2106:14 còn đúng bằng con số Go đọc được ở lần INSPECT gần nhất. Nhờ
+// vậy lệnh này AN TOÀN khi gửi lại — bản sao thứ hai thấy bộ đếm đã nhích nên
+// trả ALREADY_DONE thay vì cộng thưởng lần nữa. Đây là lý do không cần sổ ghi
+// TSV nào bên Lua: bộ đếm của chính server là nguồn xác thực duy nhất, và nó
+// không bị rách như tệp chung của chín GameServer.
+//
+// Phần thưởng do Go quay và dòng thông báo do Go soạn; Lua chỉ cấp đúng bộ bốn
+// số nhận được và phát đúng dòng chữ nhận được.
+func BuildYoulongFastComplete(day, intent string, runs, usedBefore int32,
+	reward YoulongItemIdentity, count int32, notice string) ([]byte, error) {
+
+	if !validYoulongDay(day) || !validYoulongKey(intent) {
+		return nil, fmt.Errorf("gsscript: invalid Youlong fast-complete identity")
+	}
+	if runs < 1 || runs > maxYoulongFastRuns {
+		return nil, fmt.Errorf("gsscript: invalid Youlong run count %d", runs)
+	}
+	if usedBefore < 0 || usedBefore > maxYoulongQuota {
+		return nil, fmt.Errorf("gsscript: invalid Youlong used-before %d", usedBefore)
+	}
+	if !reward.Valid() || count < 1 || count > 20000 {
+		return nil, fmt.Errorf("gsscript: invalid Youlong reward payload")
+	}
+	if !validYoulongNotice(notice) {
+		return nil, fmt.Errorf("gsscript: invalid Youlong notice")
+	}
+	return BuildCall(Table(Str(botYoulongCommand), Str("FAST"), Str(day), Str(intent),
+		Int(runs), Int(usedBefore), Int(int32(reward.Genre)), Int(int32(reward.Detail)),
+		Int(int32(reward.Particular)), Int(int32(reward.Level)), Int(count), Str(notice)))
+}
+
+// YoulongReceipt là câu trả lời của server cho mọi lệnh Du Long.
 type YoulongReceipt struct {
-	Action             string
-	Intent             string
-	Status             string
-	Day                string
-	Round              int32
-	MapID              int32
-	RoomID             int32
-	AnchorX            int32
-	AnchorY            int32
-	MapPositionHash    string
-	RewardSourceHash   string
-	TicketBefore       int32
-	TicketAfter        int32
-	DebitedFightStarts int32
-	ConfirmedRewards   int32
-	Detail             string
-	EntryCount         int32
-	TargetRounds       int32
+	Action     string
+	Intent     string
+	Status     string
+	Day        string
+	Runs       int32 // số lượt lệnh này vừa ghi nhận; chỉ FAST khác 0
+	UsedBefore int32
+	UsedAfter  int32
+	Limit      int32
+	Granted    int32
+	Inside     bool // nhân vật có đang đứng trong mật thất không
+	Detail     string
 }
 
-type YoulongCallback struct {
-	Kind    YoulongCallbackKind
-	Step    int32
-	Award   YoulongAward
-	Receipt YoulongReceipt
+// Remaining là số lượt còn lại theo sổ của server sau lệnh này.
+func (receipt YoulongReceipt) Remaining() int32 {
+	remaining := receipt.Limit - receipt.UsedAfter
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
 }
 
-// ParseYoulongCallback copies only typed scalars out of the nested protocol-204
-// value. No decoded slice or map is exposed to callback subscribers.
-func ParseYoulongCallback(event CallbackEvent) (YoulongCallback, bool, error) {
-	if event.callback.Name == "BotYoulong:Receipt" {
-		receipt, err := parseYoulongReceipt(event.callback.Args)
-		return YoulongCallback{Kind: YoulongCallbackReceipt, Receipt: receipt}, true, err
+// ParseYoulongReceipt đọc biên nhận BotYoulong:Receipt. Trả về ok=false khi
+// callback không phải của Du Long, để bộ điều phối chuyển tiếp cho chủ khác.
+func ParseYoulongReceipt(event CallbackEvent) (YoulongReceipt, bool, error) {
+	if event.callback.Name != "BotYoulong:Receipt" {
+		return YoulongReceipt{}, false, nil
 	}
-	if event.callback.Name != "Ui:ServerCall" || len(event.callback.Args) != 3 {
-		return YoulongCallback{}, false, nil
-	}
-	ui, uiOK := callbackString(event.callback.Args, 0)
-	method, methodOK := callbackString(event.callback.Args, 1)
-	if !uiOK || !methodOK || ui != "UI_YOULONGMIBAO" {
-		return YoulongCallback{}, false, nil
-	}
-	payload := event.callback.Args[2]
-	if payload.Kind != KindTable {
-		return YoulongCallback{}, true, fmt.Errorf("gsscript: Youlong callback payload is not a table")
-	}
-	switch method {
-	case "OnGetResult":
-		step, ok := youlongTableInt(payload, "nStep")
-		if !ok || step < 1 || step > 3 {
-			return YoulongCallback{}, true, fmt.Errorf("gsscript: invalid Youlong result step")
-		}
-		return YoulongCallback{Kind: YoulongCallbackResult, Step: step}, true, nil
-	case "OnShowAward":
-		award, err := parseYoulongAward(payload)
-		return YoulongCallback{Kind: YoulongCallbackAward, Award: award}, true, err
-	default:
-		return YoulongCallback{}, false, nil
-	}
-}
-
-func parseYoulongAward(value Value) (YoulongAward, error) {
-	idText, idOK := youlongTableString(value, "Id")
-	changeCoin, coinOK := youlongTableInt(value, "ChangeCoin")
-	if !idOK || !coinOK || changeCoin <= 0 {
-		return YoulongAward{}, fmt.Errorf("gsscript: incomplete Youlong award identity")
-	}
-	identity, err := parseYoulongItemIdentity(idText)
-	if err != nil {
-		return YoulongAward{}, err
-	}
-	bindType, _ := youlongTableInt(value, "BindType")
-	name, _ := youlongTableString(value, "Name")
-	return YoulongAward{Item: identity, ChangeCoin: changeCoin, BindType: bindType, Name: name}, nil
-}
-
-func parseYoulongReceipt(args []Value) (YoulongReceipt, error) {
-	if len(args) != 18 {
-		return YoulongReceipt{}, fmt.Errorf("gsscript: Youlong receipt has %d fields", len(args))
+	args := event.callback.Args
+	if len(args) != youlongReceiptSize {
+		return YoulongReceipt{}, true,
+			fmt.Errorf("gsscript: Youlong receipt has %d fields", len(args))
 	}
 	var receipt YoulongReceipt
 	var ok bool
 	if receipt.Action, ok = callbackString(args, 0); !ok || !validYoulongReceiptAction(receipt.Action) {
-		return YoulongReceipt{}, fmt.Errorf("gsscript: invalid Youlong receipt action")
+		return YoulongReceipt{}, true, fmt.Errorf("gsscript: invalid Youlong receipt action")
 	}
 	if receipt.Intent, ok = callbackString(args, 1); !ok ||
-		receipt.Action != "INSPECT" && !validYoulongKey(receipt.Intent) {
-		return YoulongReceipt{}, fmt.Errorf("gsscript: invalid Youlong receipt intent")
+		receipt.Action == "FAST" && !validYoulongKey(receipt.Intent) {
+		return YoulongReceipt{}, true, fmt.Errorf("gsscript: invalid Youlong receipt intent")
 	}
 	if receipt.Status, ok = callbackString(args, 2); !ok || !validYoulongReceiptStatus(receipt.Status) {
-		return YoulongReceipt{}, fmt.Errorf("gsscript: invalid Youlong receipt status")
+		return YoulongReceipt{}, true, fmt.Errorf("gsscript: invalid Youlong receipt status")
 	}
 	if receipt.Day, ok = callbackString(args, 3); !ok || !validYoulongDay(receipt.Day) {
-		return YoulongReceipt{}, fmt.Errorf("gsscript: invalid Youlong receipt day")
+		return YoulongReceipt{}, true, fmt.Errorf("gsscript: invalid Youlong receipt day")
 	}
-	integerTargets := []struct {
+	integers := []struct {
 		index int
 		value *int32
 	}{
-		{4, &receipt.Round}, {5, &receipt.MapID}, {6, &receipt.RoomID},
-		{7, &receipt.AnchorX}, {8, &receipt.AnchorY}, {11, &receipt.TicketBefore},
-		{12, &receipt.TicketAfter}, {13, &receipt.DebitedFightStarts},
-		{14, &receipt.ConfirmedRewards}, {17, &receipt.TargetRounds},
+		{4, &receipt.Runs}, {5, &receipt.UsedBefore}, {6, &receipt.UsedAfter},
+		{7, &receipt.Limit}, {8, &receipt.Granted},
 	}
-	for _, target := range integerTargets {
-		if *target.value, ok = callbackInt(args, target.index); !ok {
-			return YoulongReceipt{}, fmt.Errorf("gsscript: invalid Youlong receipt integer %d", target.index)
+	for _, target := range integers {
+		value, valid := callbackInt(args, target.index)
+		if !valid || value < 0 || value > maxYoulongQuota {
+			return YoulongReceipt{}, true,
+				fmt.Errorf("gsscript: invalid Youlong receipt integer %d", target.index)
 		}
+		*target.value = value
 	}
-	if receipt.MapPositionHash, ok = callbackString(args, 9); !ok {
-		return YoulongReceipt{}, fmt.Errorf("gsscript: invalid Youlong map-position hash")
+	if receipt.UsedAfter < receipt.UsedBefore || receipt.Runs > maxYoulongFastRuns {
+		return YoulongReceipt{}, true, fmt.Errorf("gsscript: Youlong receipt range check failed")
 	}
-	if receipt.RewardSourceHash, ok = callbackString(args, 10); !ok {
-		return YoulongReceipt{}, fmt.Errorf("gsscript: invalid Youlong reward-source hash")
+	inside, valid := callbackInt(args, 9)
+	if !valid || inside < 0 || inside > 1 {
+		return YoulongReceipt{}, true, fmt.Errorf("gsscript: invalid Youlong inside flag")
 	}
-	if receipt.Detail, ok = callbackString(args, 15); !ok {
-		return YoulongReceipt{}, fmt.Errorf("gsscript: invalid Youlong receipt detail")
+	receipt.Inside = inside == 1
+	if receipt.Detail, ok = callbackString(args, 10); !ok {
+		return YoulongReceipt{}, true, fmt.Errorf("gsscript: invalid Youlong receipt detail")
 	}
-	if receipt.EntryCount, ok = callbackInt(args, 16); !ok ||
-		receipt.EntryCount < 0 || receipt.EntryCount > maxYoulongEntries ||
-		receipt.Round < 0 || receipt.Round > maxYoulongRounds ||
-		receipt.DebitedFightStarts < 0 || receipt.DebitedFightStarts > maxYoulongRounds ||
-		receipt.ConfirmedRewards < 0 || receipt.ConfirmedRewards > maxYoulongRounds ||
-		receipt.TargetRounds < receipt.DebitedFightStarts || receipt.TargetRounds > maxYoulongRounds ||
-		receipt.TicketBefore < 0 || receipt.TicketAfter < 0 {
-		return YoulongReceipt{}, fmt.Errorf("gsscript: Youlong receipt range check failed")
+	// Ô cuối là dấu thời gian của server, chỉ dùng để đọc log.
+	if _, valid := callbackInt(args, 11); !valid {
+		return YoulongReceipt{}, true, fmt.Errorf("gsscript: invalid Youlong receipt timestamp")
 	}
-	return receipt, nil
-}
-
-func parseYoulongItemIdentity(value string) (YoulongItemIdentity, error) {
-	parts := strings.Split(value, ",")
-	if len(parts) != 4 {
-		return YoulongItemIdentity{}, fmt.Errorf("gsscript: invalid Youlong item id %q", value)
-	}
-	parsed := [4]uint64{}
-	limits := [4]uint64{1<<8 - 1, 1<<16 - 1, 1<<16 - 1, 1<<8 - 1}
-	for index := range parts {
-		number, err := strconv.ParseUint(strings.TrimSpace(parts[index]), 10, 16)
-		if err != nil || number == 0 || number > limits[index] {
-			return YoulongItemIdentity{}, fmt.Errorf("gsscript: invalid Youlong item id %q", value)
-		}
-		parsed[index] = number
-	}
-	return YoulongItemIdentity{
-		Genre: uint8(parsed[0]), Detail: uint16(parsed[1]),
-		Particular: uint16(parsed[2]), Level: uint8(parsed[3]),
-	}, nil
-}
-
-func youlongTableString(table Value, key string) (string, bool) {
-	value, ok := youlongTableValue(table, key)
-	if !ok {
-		return "", false
-	}
-	switch value.Kind {
-	case KindString:
-		return value.Str, true
-	case KindInt:
-		return strconv.FormatInt(int64(value.Int), 10), true
-	case KindFloat:
-		integer, valid := valueAsInt32(value)
-		if valid {
-			return strconv.FormatInt(int64(integer), 10), true
-		}
-	}
-	return "", false
-}
-
-func youlongTableInt(table Value, key string) (int32, bool) {
-	value, ok := youlongTableValue(table, key)
-	if !ok {
-		return 0, false
-	}
-	if integer, valid := valueAsInt32(value); valid {
-		return integer, true
-	}
-	if value.Kind != KindString {
-		return 0, false
-	}
-	parsed, err := strconv.ParseInt(strings.TrimSpace(value.Str), 10, 32)
-	return int32(parsed), err == nil
-}
-
-func youlongTableValue(table Value, key string) (Value, bool) {
-	if table.Kind != KindTable || key == "" {
-		return Value{}, false
-	}
-	found := false
-	var result Value
-	for _, pair := range table.Map {
-		if pair.Key.Kind != KindString || pair.Key.Str != key {
-			continue
-		}
-		if found {
-			return Value{}, false
-		}
-		result = pair.Value
-		found = true
-	}
-	return result, found
+	return receipt, true, nil
 }
 
 func callbackString(args []Value, index int) (string, bool) {
@@ -353,18 +250,26 @@ func validYoulongKey(value string) bool {
 	return true
 }
 
-func validYoulongOutcome(value string) bool {
-	switch value {
-	case "DONE_DAY", "PARTIAL_FAILED", "PARKED_RESUME", "PARKED_BAG", "WAITING_DATA_OUTSIDE":
+func validYoulongNotice(value string) bool {
+	if value == "" {
 		return true
-	default:
+	}
+	if len(value) > maxYoulongNoticeLen {
 		return false
 	}
+	for index := 0; index < len(value); index++ {
+		// Chặn mọi ký tự điều khiển, kể cả NUL và xuống dòng. Ký tự tiếng Việt
+		// là UTF-8 nhiều byte, tất cả đều >= 0x80 nên không dính bộ lọc này.
+		if value[index] < 0x20 || value[index] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func validYoulongReceiptAction(value string) bool {
 	switch value {
-	case "TICKETS", "ENTER", "START", "SHOW", "CLAIM", "FINISH", "INSPECT":
+	case "INSPECT", "ENTER", "FAST", "LEAVE":
 		return true
 	default:
 		return false
@@ -373,7 +278,7 @@ func validYoulongReceiptAction(value string) bool {
 
 func validYoulongReceiptStatus(value string) bool {
 	switch value {
-	case "OK", "ALREADY_DONE", "REJECTED", "UNKNOWN_INTENT", "OUTSIDE", "INSIDE":
+	case "OK", "ALREADY_DONE", "EXHAUSTED", "REJECTED", "UNAUTHORIZED":
 		return true
 	default:
 		return false

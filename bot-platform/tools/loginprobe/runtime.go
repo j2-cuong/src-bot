@@ -651,7 +651,7 @@ func logBehaviorProfile(config botbehavior.Config) error {
 		botbehavior.BehaviorProfileEventRollout, digest,
 		config.CombatCast, config.Phase7WorldBossEnabled, config.Phase7TongKimEnabled,
 		config.Phase7BHDEnabled,
-		config.Phase8YoulongDirectEnabled, config.ChatEnabled,
+		config.Phase8YoulongEnabled, config.ChatEnabled,
 		config.ProgressionAllocateEnabled, config.ProgressionBookEnabled,
 		config.ProgressionFormationEnabled, config.ProgressionAuraEnabled,
 		config.ProgressionGovernorEnabled)

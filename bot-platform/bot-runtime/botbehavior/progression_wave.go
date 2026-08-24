@@ -25,18 +25,19 @@ const progressionWaveStageStall = 120 * time.Second
 //
 // 120 giây là hạn của những bước đo bằng ảnh chụp — chế đồ, cường hoá, phi
 // phong — nơi "quá hạn" thật sự có nghĩa là server không trả biên nhận. Du Long
-// thì khác: một lượt là một phiên đánh có thật, youlongFightTimeout đã là 5 phút
-// 15 và youlongWatchdogTimeout là 8 phút, nên 120 giây LUÔN hết hạn trước khi
-// nhân vật kịp đánh xong.
+// thì khác: một lượt là một lần vào phòng đứng đủ mười tới mười bốn phút
+// (youlongDwellMinimum + youlongDwellJitter), nên 120 giây LUÔN hết hạn trước
+// khi nhân vật kịp đi ra.
 //
-// Đo trên log 24/08/2026: cả 144 nhân vật đều đi qua bước này bằng
-// PROGRESSION_STAGE stalled_from=youlong — không một ai xong Du Long, và ngay
-// sau đó nhóm FUTURE_TRAIN mở cửa (335 lượt FUTURE_TRAIN_MOVE_ROUTE vào RUNNING
-// trong khi YOULONG_INSTANCE_SESSION còn PARKED). Đó đúng là lỗi "bot không đi
-// du long mà lại chuyển qua đi train".
+// Đo trên log 24/08/2026 với bản đánh NPC cũ: cả 144 nhân vật đều đi qua bước
+// này bằng PROGRESSION_STAGE stalled_from=youlong — không một ai xong Du Long,
+// và ngay sau đó nhóm FUTURE_TRAIN mở cửa (335 lượt FUTURE_TRAIN_MOVE_ROUTE vào
+// RUNNING trong khi task Du Long còn PARKED). Đó đúng là lỗi "bot không đi du
+// long mà lại chuyển qua đi train".
 //
-// Ba mươi phút phủ được một ngày Du Long đầy đủ: vào phòng, đánh hết lượt, đổi
-// thưởng, đi ra. Quá mốc đó thì thứ hỏng nằm ngoài Du Long.
+// Ba mươi phút phủ được một lượt đầy đủ của bản hoàn tất nhanh: đọc sổ, vào
+// phòng, đứng hết giờ, phát thưởng rải rác, đi ra — kể cả khi có một lần thử
+// lại ở giữa. Quá mốc đó thì thứ hỏng nằm ngoài Du Long.
 const progressionWaveYoulongStall = 30 * time.Minute
 
 func progressionWaveStallBudget(stage progressionWaveStage) time.Duration {
@@ -212,18 +213,29 @@ func (b *Bot) progressionWaveStageTerminal(stage progressionWaveStage, stageSinc
 		}
 		equipped, known := b.mantleWorn()
 		return known && equipped
+	// Hai bước dưới đây CHỈ nhận "đã trang bị xong" là terminal.
+	//
+	// Bản cũ nhận thêm bookFailedLevel/formationFailedLevel == cấp hiện tại, tức
+	// coi một lần THẤT BẠI là một bước ĐÃ XONG. Đó là chỗ hai thước đo lệch
+	// nhau: làn sóng tiến trình đi tiếp như thể có bí kíp và trận pháp, trong
+	// khi requiredEventEquipmentBlockReason vẫn thấy hai ô trang bị trống và trả
+	// event_manual_missing / event_formation_missing. Task train đứng vĩnh viễn
+	// ở WAITING_EXTERNAL còn nhân vật thì đứng im giữa thôn.
+	//
+	// Bỏ vế đó đi KHÔNG làm nhân vật kẹt lại ở bước này: quá
+	// progressionWaveStageStall thì đường hết-hạn vẫn đẩy làn sóng đi tiếp, và
+	// nó ghi rõ stalled_from=book / stalled_from=formation để đọc log biết được
+	// đây là bước bị bỏ dở chứ không phải bước đã xong.
 	case progressionWaveBook:
 		if !b.config.ProgressionBookEnabled || !snapshot.Character.LevelKnown || snapshot.Character.Level < 20 {
 			return snapshot.Character.LevelKnown
 		}
-		return b.planner != nil && (b.planner.bookLevel >= snapshot.Character.Level ||
-			b.planner.bookFailedLevel == snapshot.Character.Level)
+		return b.planner != nil && b.planner.bookLevel >= snapshot.Character.Level
 	case progressionWaveFormation:
 		if !b.config.ProgressionFormationEnabled || !snapshot.Character.LevelKnown || snapshot.Character.Level < 50 {
 			return snapshot.Character.LevelKnown
 		}
-		if b.planner != nil && (b.planner.formationLevel >= snapshot.Character.Level ||
-			b.planner.formationFailedLevel == snapshot.Character.Level) {
+		if b.planner != nil && b.planner.formationLevel >= snapshot.Character.Level {
 			return true
 		}
 		item, found := b.inventory.FindAt(gsitem.RoomEquip, gsitem.SlotZhen, 0)
@@ -396,7 +408,7 @@ func (b *Bot) wakeProgressionWave(stage progressionWaveStage, now time.Time) {
 	case progressionWaveForge:
 		tasks = append(tasks, TaskIDEnhanceEquipment, TaskIDConvertCrystals)
 	case progressionWaveYoulong:
-		tasks = append(tasks, TaskIDYoulongInstance)
+		tasks = append(tasks, TaskIDYoulongVisit)
 	case progressionWaveComplete:
 		tasks = append(tasks, TaskIDFutureTrainCreateTeam, TaskIDFutureTrainMoveRoute,
 			TaskIDFutureTrainClearMonsters, TaskIDFutureTrainRepeat, TaskIDFutureDailyRestart,
@@ -408,7 +420,21 @@ func (b *Bot) wakeProgressionWave(stage progressionWaveStage, now time.Time) {
 }
 
 func (b *Bot) progressionWaveTaskBlock(id TaskID, group TaskGroup) (string, bool) {
-	if b == nil || b.progressionWaveStage == 0 {
+	if b == nil {
+		return "", false
+	}
+	// Đang đứng TRONG phòng Du Long thì chỉ tự vệ và chính task Du Long được
+	// chạy. Không có chốt này thì FUTURE_TRAIN_MOVE_ROUTE hoặc RETURN_TO_HOME_MAP
+	// kéo nhân vật ra giữa chừng, và phần thưởng còn lại của lô sẽ nổ thông báo
+	// thế giới trong lúc nhân vật đang đứng ngoài thôn — đúng cái phải tránh.
+	//
+	// Chốt này đứng TRƯỚC cửa làn sóng tiến trình vì nó không liên quan gì tới
+	// bậc tiến trình: nhân vật ở trong phòng thì ở trong phòng, bất kể bậc nào.
+	if b.youlong.InsideRoom() && id != TaskIDYoulongVisit && id != TaskIDSelfDefense &&
+		group != TaskGroupSnapshot {
+		return "youlong_room_occupied", true
+	}
+	if b.progressionWaveStage == 0 {
 		return "", false
 	}
 	stage := b.progressionWaveStage
@@ -443,7 +469,7 @@ func (b *Bot) progressionWaveTaskBlock(id TaskID, group TaskGroup) (string, bool
 		return blocked(progressionWaveForge)
 	case TaskIDCraftFutureEquipment, TaskIDCraftShell:
 		return "personal_progression_background_craft_disabled", true
-	case TaskIDYoulongInstance:
+	case TaskIDYoulongVisit:
 		return blocked(progressionWaveYoulong)
 	case TaskIDPrestigeMaintenance, TaskIDActivityBuyback:
 		if stage == progressionWaveComplete {

@@ -78,6 +78,30 @@ const (
 	roleCreateWarnAfter       = 3
 	roleCreateQuarantineAfter = 5
 	roleCreateQuarantine      = 30 * time.Minute
+
+	// roleSelectStalePrefix, roleSelectStaleRetryCap và roleSelectStaleWarnAfter
+	// xử lý một lớp lỗi riêng: chọn nhân vật bị từ chối vì PHIÊN CŨ CHƯA ĐƯỢC
+	// DỌN.
+	//
+	// Nó xảy ra khi một GameServer chết đột ngột: Gamecenter vẫn coi nhân vật là
+	// đang trong game nên mọi lần chọn lại đều trả ACTION_FAILED. Đo trên log
+	// 24/08/2026: GS2 (cổng 6042) chết lúc 20:36, đúng 24 tài khoản dính, mỗi
+	// tài khoản 8 lượt ROLE_SELECT result=2, và không tài khoản nào vào lại được
+	// cho tới hết log.
+	//
+	// Hai điều bản cũ làm sai. Một, nó đẩy lớp lỗi này vào cùng đường lùi mũ với
+	// lỗi mạng, nên tới lượt thứ tám khoảng cách đã là 226 giây — trong khi trạng
+	// thái phía server thường tự hết sau vài chục giây, tức bot ngủ qua đúng lúc
+	// nó có thể vào được. Hai, nó không kêu gì cả: nhìn RECONNECT_SCHEDULED chỉ
+	// thấy reason=connection_ended nên người vận hành không biết có 24 nhân vật
+	// đang nằm ngoài cuộc.
+	//
+	// Trần 30 giây đủ thưa để không thành vòng lặp nóng (mỗi lần thử là một phiên
+	// Bishop đầy đủ, và loginAdmission vẫn giới hạn số phiên đồng thời) nhưng đủ
+	// dày để bắt được cửa sổ mở ra ngay sau khi Gamecenter dọn xong.
+	roleSelectStalePrefix    = "role_select_result_"
+	roleSelectStaleRetryCap  = 30 * time.Second
+	roleSelectStaleWarnAfter = 4
 )
 
 type botWorkerLease struct {
@@ -1473,6 +1497,7 @@ func (controller *botController) startCredentialWithLeases(credential accountvau
 		}()
 		failureStreak := 0
 		roleCreateStreak := 0
+		roleSelectStreak := 0
 		for attempt := 1; ; attempt++ {
 			if err := workerLease.quota.Allowed(); err != nil {
 				fmt.Fprintf(os.Stderr,
@@ -1517,6 +1542,18 @@ func (controller *botController) startCredentialWithLeases(credential accountvau
 			//
 			// Nhưng thất bại tạo nhân vật lặp lại vẫn là việc người vận hành phải
 			// biết, nên đếm và kêu to thay vì im lặng thử mãi.
+			// Phiên cũ chưa dọn: thử lại dày và kêu to. Xem roleSelectStalePrefix.
+			if strings.HasPrefix(result.Reason, roleSelectStalePrefix) {
+				roleSelectStreak++
+				if roleSelectStreak == roleSelectStaleWarnAfter {
+					fmt.Fprintf(os.Stderr,
+						"ROLE_SELECT_SESSION_STALE account=%s role=%s attempts=%d reason=%s hint=%q\n",
+						record.Username, record.RoleName, roleSelectStreak, result.Reason,
+						"GameServer vẫn giữ nhân vật ở trạng thái đang-trong-game, thường là dư âm của một GS vừa chết; bot tiếp tục thử lại mỗi 30 giây")
+				}
+			} else {
+				roleSelectStreak = 0
+			}
 			if strings.HasPrefix(result.Reason, "role_create_") {
 				roleCreateStreak++
 				if roleCreateStreak == roleCreateWarnAfter {
@@ -1547,6 +1584,12 @@ func (controller *botController) startCredentialWithLeases(credential accountvau
 			}
 			failureStreak++
 			delay := controller.policy.retryDelay(failureStreak, record.Username)
+			// Trần riêng cho lớp "phiên cũ chưa dọn": đường lùi mũ chung đưa
+			// khoảng cách lên gần bốn phút, mà cửa sổ vào lại chỉ mở sau vài chục
+			// giây.
+			if roleSelectStreak > 0 && delay > roleSelectStaleRetryCap {
+				delay = roleSelectStaleRetryCap
+			}
 			fmt.Printf("RECONNECT_SCHEDULED account=%s attempt=%d failures=%d delay_seconds=%.3f reason=%s\n",
 				record.Username, attempt, failureStreak, delay.Seconds(), result.Reason)
 			timer := time.NewTimer(delay)

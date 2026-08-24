@@ -406,9 +406,9 @@ func (b *Bot) phase6RotationSkillForbidden(snapshot ServerSnapshot, skillID int3
 // KHÔNG được khởi tạo ở NewBot, nên mọi phép gán trực tiếp là
 // "assignment to entry in nil map" và làm panic đúng lúc nhân vật chuẩn bị đánh.
 // Đo trên log phase10: 236 dòng TASK_STATE_CHANGE ... trigger_reason=reconcile_panic
-// block_reason="panic:assignment to entry in nil map" trên task
-// YOULONG_INSTANCE_SESSION, khiến task về FAILED_SAFE mà không nhả
-// RuntimeContextGate — 126 nhân vật chiếm ngữ cảnh, chỉ 6 nhân vật nhả ra.
+// block_reason="panic:assignment to entry in nil map" trên task Du Long, khiến
+// task về FAILED_SAFE mà không nhả RuntimeContextGate — 126 nhân vật chiếm ngữ
+// cảnh, chỉ 6 nhân vật nhả ra.
 func (b *Bot) phase6RotationRecordCastLevel(skillID, level int32) {
 	if b == nil {
 		return

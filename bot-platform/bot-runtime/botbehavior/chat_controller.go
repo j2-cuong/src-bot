@@ -982,8 +982,6 @@ func (b *Bot) chatActivity(now time.Time) (string, bool) {
 		state := b.contextGate.State()
 		if state.Held() {
 			switch state.Owner {
-			case ContextYoulong:
-				return "chạy Mật Thất Du Long", true
 			case ContextPrestige:
 				return "xử lý danh vọng và trang bị", true
 			case ContextForge:

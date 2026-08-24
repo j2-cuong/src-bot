@@ -46,7 +46,7 @@ type loginStateGap struct {
 	// dưỡng ENHANCE_EQUIPMENT chạy nền, không phải cửa vào Mật Thất Du Long —
 	// server chỉ đòi cấp 50 và đứng trong khu an toàn.
 	//
-	// Vì sao phải tách: trên phase14, YOULONG_INSTANCE_SESSION đỗ 1.309 lần với
+	// Vì sao phải tách: trên phase14, task Du Long đỗ 1.309 lần với
 	// block_reason="ENHANCE_EQUIPMENT:min_enhance=10" — nhiều hơn mọi lý do đỗ
 	// khác cộng lại — và 0 lượt Du Long chạy trong 24 phút. Đích +12 là mục tiêu
 	// của cả ngày; buộc nó thành điều kiện vào phòng là tự khoá hoạt động duy

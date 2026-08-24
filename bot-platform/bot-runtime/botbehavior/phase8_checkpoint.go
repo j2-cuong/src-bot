@@ -164,22 +164,11 @@ func (b *Bot) restorePhase8CheckpointIfReady(snapshot ServerSnapshot, now time.T
 		prestigeActive = false
 		buybackActive = false
 	}
-	youlongActive := youlongPhaseValid && youlongPhase != youlongIdle
-	if youlongActive && !youlongPhaseMapCompatible(youlongPhase, insideYoulong) {
-		if b.log != nil {
-			b.log.Event("PHASE8_YOULONG_CHECKPOINT_MAP_FENCED",
-				"checkpoint_phase", checkpoint.Youlong.Phase,
-				"map_id", snapshot.Character.MapID,
-				"inside_instance", insideYoulong)
-		}
-		checkpoint.Youlong = YoulongCheckpoint{
-			Version: youlongCheckpointVersion,
-			Role:    b.role,
-			Phase:   youlongIdle.String(),
-			DoneFor: checkpoint.Youlong.DoneFor,
-		}
-		youlongActive = false
-	}
+	// Bản đồ quyền lực thắng pha ghi trong checkpoint, nên KHÔNG cần đối chiếu
+	// pha với bản đồ ở đây nữa: YoulongController.Restore nhận thẳng ảnh chụp và
+	// tự quyết "còn trong phòng thì đi ra". Bản cũ xoá pha về IDLE ở chỗ này,
+	// và đó chính là cách nhân vật bị bỏ lại trong phòng tới hết phiên.
+	youlongActive := youlongPhaseValid && youlongPhase != youlongIdle || insideYoulong
 
 	type restoreStep struct {
 		stage    string

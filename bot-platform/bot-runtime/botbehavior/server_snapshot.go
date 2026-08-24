@@ -131,12 +131,11 @@ type EquipmentSnapshot struct {
 	// tiến độ cá nhân của Du Long so MinEnhance với mốc +12, nên nó KHÔNG BAO GIỜ
 	// thoả và nhân vật hoàn thiện nhất lại là nhân vật đứng im lâu nhất.
 	//
-	// Đo trên log phase12: AdaWong (p24544-s000135) đỗ YOULONG_INSTANCE_SESSION
-	// với block_reason="ENHANCE_EQUIPMENT:min_enhance=0" trong khi không có ô
-	// chiến đấu nào dưới +8 (underSlots rỗng — hai điều kiện đó mâu thuẫn nhau
-	// nếu cùng đo trên một tập ô). Toàn hạm đội có 105 lần
-	// YOULONG_PROGRESSION_GRACE_EXPIRED, tức 105 lần phải chờ hết 45 phút ân hạn
-	// rồi mới đi Du Long được.
+	// Đo trên log phase12: AdaWong (p24544-s000135) đỗ task Du Long với
+	// block_reason="ENHANCE_EQUIPMENT:min_enhance=0" trong khi không có ô chiến
+	// đấu nào dưới +8 (underSlots rỗng — hai điều kiện đó mâu thuẫn nhau nếu cùng
+	// đo trên một tập ô). Toàn hạm đội có 105 lần phải chờ hết 45 phút ân hạn rồi
+	// mới đi Du Long được.
 	CombatMinEnhance   uint8
 	CombatEnhanceKnown bool
 	RequiredLevel      uint8

@@ -76,8 +76,7 @@ type Config struct {
 	Phase8BuybackDirectEnabled  bool
 	Phase8BuybackHooksReady     bool
 	Phase8BuybackLedgerReady    bool
-	Phase8YoulongDirectEnabled  bool
-	Phase8YoulongHooksReady     bool
+	Phase8YoulongEnabled        bool
 
 	// Chat is opt-in so a new build cannot unexpectedly speak on public or
 	// private channels before its response policy has been reviewed.
@@ -439,7 +438,7 @@ func (config Config) IsEventRollout() bool {
 			return false
 		}
 	}
-	if !config.Phase8YoulongDirectEnabled || !config.Phase8YoulongHooksReady ||
+	if !config.Phase8YoulongEnabled ||
 		config.Phase8ClockEnabled || config.Phase8ShadowEnabled ||
 		config.Phase8PrestigeDirectEnabled || config.Phase8PrestigeLedgerReady ||
 		config.Phase8BuybackDirectEnabled || config.Phase8BuybackHooksReady ||
@@ -468,11 +467,10 @@ func (config Config) IsEventRollout() bool {
 // an toàn có bộ kiểm fail-closed riêng và còn dùng để quay về khi cần. Nới nó
 // thì mất luôn cái mốc.
 //
-// Ba cờ, không phải một. YoulongController đòi Enabled VÀ HooksReady VÀ Combat
-// (youlong_controller.go:607-615, 1354, 1908); Combat lấy từ CombatCast, mà
-// casting còn phải qua governor nên CombatBudgetPerSecond, AuraDamageQuota và
-// MaxConcurrentEngaged đều phải khác 0 — lấy đúng giá trị của baseConfig thay vì
-// tự nghĩ số mới.
+// Một cờ, không phải ba. Bản trước đòi Enabled VÀ HooksReady VÀ Combat vì
+// controller còn phải đánh NPC trong phòng; bản hoàn tất nhanh không đánh gì
+// nữa nên hai cờ kia chỉ còn là chỗ để cấu hình sai. Vẫn giữ nguyên giá trị
+// chiến đấu của baseConfig cho phần tự vệ trên đường đi.
 //
 // Sự kiện theo lịch (Tống Kim, Công Thành, Lãnh Thổ, World Boss, Qin, BHD) vẫn
 // TẮT. Yêu cầu là "lúc không có sự kiện thì ít nhất phải đi được Mật Thất Du
@@ -484,11 +482,10 @@ func (config Config) IsEventRollout() bool {
 func YoulongRolloutConfig() Config {
 	config := CharacterStateOnlyConfig()
 	reference := baseConfig()
-	config.Phase8YoulongDirectEnabled = true
-	config.Phase8YoulongHooksReady = true
+	config.Phase8YoulongEnabled = true
 	// Đồng hồ GS là ĐIỀU KIỆN CỨNG của Mật Thất Du Long, không phải tuỳ chọn.
 	//
-	// YoulongController.reconcileIdle gọi serverDay(), mà serverDay() đọc
+	// YoulongController.Reconcile gọi serverDay(), mà serverDay() đọc
 	// bot.serverClock; bot.serverClock chỉ được dựng khi
 	// Config.AuthoritativeClockEnabled() đúng (bot.go:328). Hồ sơ trước đây bật Du
 	// Long nhưng vẫn để ServerClockEnabled = false theo nền character-state-only,
@@ -549,7 +546,7 @@ func (config Config) IsYoulongRollout() bool {
 		config.Phase8BuybackLedgerReady || config.ChatEnabled {
 		return false
 	}
-	if !config.Phase8YoulongDirectEnabled || !config.Phase8YoulongHooksReady ||
+	if !config.Phase8YoulongEnabled ||
 		!config.CombatShadow || !config.CombatCast || !config.CombatGovernorEnabled ||
 		config.CombatBudgetPerSecond <= 0 || config.AuraDamageQuota <= 0 ||
 		config.MaxConcurrentEngaged <= 0 {
@@ -596,8 +593,7 @@ func CharacterStateOnlyConfig() Config {
 	config.Phase8BuybackDirectEnabled = false
 	config.Phase8BuybackHooksReady = false
 	config.Phase8BuybackLedgerReady = false
-	config.Phase8YoulongDirectEnabled = false
-	config.Phase8YoulongHooksReady = false
+	config.Phase8YoulongEnabled = false
 	config.ChatEnabled = false
 	config.CombatShadow = false
 	config.CombatCast = false
@@ -637,8 +633,8 @@ func (config Config) IsCharacterStateOnly() bool {
 		!config.Phase8ClockEnabled && !config.Phase8ShadowEnabled &&
 		!config.Phase8PrestigeDirectEnabled && !config.Phase8PrestigeLedgerReady &&
 		!config.Phase8BuybackDirectEnabled && !config.Phase8BuybackHooksReady &&
-		!config.Phase8BuybackLedgerReady && !config.Phase8YoulongDirectEnabled &&
-		!config.Phase8YoulongHooksReady && !config.ChatEnabled &&
+		!config.Phase8BuybackLedgerReady && !config.Phase8YoulongEnabled &&
+		!config.ChatEnabled &&
 		!config.CombatShadow && !config.CombatCast && !config.CombatBuff &&
 		!config.CombatAllocate && !config.CombatBook && !config.CombatFormation &&
 		!config.CombatViewEquip && config.ProgressionAllocateEnabled &&
@@ -679,8 +675,7 @@ func baseConfig() Config {
 		Phase8BuybackDirectEnabled:      false,
 		Phase8BuybackHooksReady:         false,
 		Phase8BuybackLedgerReady:        false,
-		Phase8YoulongDirectEnabled:      false,
-		Phase8YoulongHooksReady:         false,
+		Phase8YoulongEnabled:            false,
 		ChatEnabled:                     false,
 		CombatShadow:                    true,
 		CombatCast:                      true,
