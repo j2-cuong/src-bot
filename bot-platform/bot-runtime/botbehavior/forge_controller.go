@@ -617,13 +617,34 @@ func (c *ForgeController) recordStationProof(now time.Time) {
 	c.stationProbeRetryAt = time.Time{}
 }
 
+// invalidateStationProof huỷ BẰNG CHỨNG chỗ đứng, và chỉ bằng chứng. Nó KHÔNG
+// còn huỷ luôn lần thăm dò đang bay.
+//
+// Vứt probe ở đây là nguồn của một vòng lãng phí trọn vẹn. Ảnh chụp thế giới của
+// bot chớp liên tục — NPC ra vào tầm nhìn, thực thể được đánh số lại — nên
+// nearForgeStation trượt vài nhịp là chuyện thường. Mỗi lần trượt, hàm này xoá
+// stationProbeRequest, biên nhận đang trên đường về không còn ai nhận, và nhịp
+// sau bot gửi một gói thăm dò MỚI cho đúng NPC đó, đúng chỗ đứng đó.
+//
+// Đo trên log 24/08/2026: nhân vật LiuZhigang bắn 116 lần FORGE_STATION_PROBE
+// trong 16 phút — đều đặn 2,4 giây một lần, cùng map 29, cùng stand
+// (50672,129520), cùng NPC 3574 — và KHÔNG một lần nào ghi được
+// FORGE_STATION_PROBE_OK. Trên toàn hạm đội, FORGE_STATION_PROBE chiếm
+// 1.474/3.393 = 43% TOÀN BỘ lệnh bot, trong khi nó chỉ là một phép hỏi
+// "tôi đứng đúng chỗ chưa". Phía Lua mỗi lệnh gọi KNpc.GetAroundNpcList bán
+// kính 20 ô trên một tiến trình đơn luồng 18 FPS — đó là phần đóng góp của bot
+// vào LostFps sau khi đăng nhập.
+//
+// Giữ lại probe là an toàn: ensureServerStationProof luôn gọi
+// stationProbeContextMatches trước khi nhận biên nhận, và chính hàm đó dọn probe
+// khi bối cảnh đã đổi thật (map, map index, thế hệ map, chỗ đứng, id nhân vật).
+// Bối cảnh chớp rồi trở lại nguyên trạng thì biên nhận vẫn dùng được.
 func (c *ForgeController) invalidateStationProof() {
 	if c == nil {
 		return
 	}
 	c.stationReady = false
 	c.clearStationProof()
-	c.clearStationProbe()
 }
 
 func (c *ForgeController) clearStationProof() {
@@ -708,6 +729,9 @@ func (c *ForgeController) ensureServerStationProof(now time.Time) (bool, error) 
 		if tracking != adminOperationTrackingReceipt {
 			if tracking == adminOperationTrackingMissing && !c.stationProbeDeadline.IsZero() &&
 				!now.Before(c.stationProbeDeadline) {
+				// Quá hạn thì phải tự dọn: invalidateStationProof không còn dọn
+				// probe hộ nữa, để nguyên thì hạn chót cũ bắn lại mỗi nhịp.
+				c.clearStationProbe()
 				c.rejectForgeStation(now, "forge_station_probe_timeout")
 			}
 			return false, nil

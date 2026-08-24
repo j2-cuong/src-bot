@@ -2,10 +2,89 @@ package botbehavior
 
 import (
 	"strings"
+	"sync"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 )
+
+// progressionWaveStageStall là hạn TỐI ĐA một bước được giữ cửa trước khi nhân
+// vật được đi tiếp.
+//
+// Bước không xong KHÔNG có nghĩa là nhân vật phải đứng im. Đo trên log
+// 24/08/2026: 129/165 nhân vật vào stage=craft_equip rồi không bao giờ ra, nên
+// không một ai tới stage=forge và cả hạm đội KHÔNG cường hoá được món nào; bot
+// p22388-s000002 nằm ở craft_equip từ 15:34:59 tới hết log và trong hai phút
+// cuối chỉ còn sinh đúng FOLLOW_LEADER với REFRESH_SERVER_TIME.
+//
+// Chọn 120 giây cho khớp với ngưỡng TASK_BUSINESS_STUCK: quá mốc đó thì watchdog
+// đã coi là kẹt, giữ cửa thêm cũng không đổi được gì.
+const progressionWaveStageStall = 120 * time.Second
+
+// progressionWaveYoulongStall là hạn RIÊNG của bước Mật Thất Du Long.
+//
+// 120 giây là hạn của những bước đo bằng ảnh chụp — chế đồ, cường hoá, phi
+// phong — nơi "quá hạn" thật sự có nghĩa là server không trả biên nhận. Du Long
+// thì khác: một lượt là một phiên đánh có thật, youlongFightTimeout đã là 5 phút
+// 15 và youlongWatchdogTimeout là 8 phút, nên 120 giây LUÔN hết hạn trước khi
+// nhân vật kịp đánh xong.
+//
+// Đo trên log 24/08/2026: cả 144 nhân vật đều đi qua bước này bằng
+// PROGRESSION_STAGE stalled_from=youlong — không một ai xong Du Long, và ngay
+// sau đó nhóm FUTURE_TRAIN mở cửa (335 lượt FUTURE_TRAIN_MOVE_ROUTE vào RUNNING
+// trong khi YOULONG_INSTANCE_SESSION còn PARKED). Đó đúng là lỗi "bot không đi
+// du long mà lại chuyển qua đi train".
+//
+// Ba mươi phút phủ được một ngày Du Long đầy đủ: vào phòng, đánh hết lượt, đổi
+// thưởng, đi ra. Quá mốc đó thì thứ hỏng nằm ngoài Du Long.
+const progressionWaveYoulongStall = 30 * time.Minute
+
+func progressionWaveStallBudget(stage progressionWaveStage) time.Duration {
+	if stage == progressionWaveYoulong {
+		return progressionWaveYoulongStall
+	}
+	return progressionWaveStageStall
+}
+
+// progressionWaveMemory nhớ bước đã đạt của TỪNG NHÂN VẬT trong cả tiến trình.
+//
+// Bậc tiến trình nằm trên Bot, mà Bot thì dựng lại mỗi lần vào game. Một lần
+// GameServer bàn giao (SOAK_SESSION_END reason=gs_exchange) là một Bot mới, nên
+// nhân vật bị kéo ngược về mantle_first dù đã đi tới đâu. Đo trên log
+// 24/08/2026: 22 nhân vật dính 54 lượt bàn giao; riêng EzioAuditore bị tua lại
+// hai lần (15:36:28 và 15:37:13) nên mãi 15:43 mới quay lại được craft_equip —
+// mất 9 phút cho quãng đường nó đã đi xong từ 15:35.
+//
+// Khoá theo TÊN NHÂN VẬT chứ không theo generation, đúng như ProcessMantleFleet:
+// generation đổi theo từng lượt vào game, mà thứ cần giữ lại là tiến độ của
+// nhân vật.
+var progressionWaveMemory = struct {
+	mu     sync.Mutex
+	stages map[string]progressionWaveStage
+}{stages: make(map[string]progressionWaveStage)}
+
+func rememberProgressionWaveStage(role string, stage progressionWaveStage) {
+	role = strings.TrimSpace(role)
+	if role == "" || stage == 0 {
+		return
+	}
+	progressionWaveMemory.mu.Lock()
+	if stage > progressionWaveMemory.stages[role] {
+		progressionWaveMemory.stages[role] = stage
+	}
+	progressionWaveMemory.mu.Unlock()
+}
+
+func recallProgressionWaveStage(role string) progressionWaveStage {
+	role = strings.TrimSpace(role)
+	if role == "" {
+		return 0
+	}
+	progressionWaveMemory.mu.Lock()
+	stage := progressionWaveMemory.stages[role]
+	progressionWaveMemory.mu.Unlock()
+	return stage
+}
 
 type progressionWaveStage uint8
 
@@ -54,24 +133,58 @@ func (b *Bot) updateProgressionWave(snapshot ServerSnapshot, now time.Time) {
 	if b == nil || b.progressionWaveStage == 0 {
 		return
 	}
-	for attempts := 0; attempts < int(progressionWaveComplete); attempts++ {
+	for range int(progressionWaveComplete) {
 		stage := b.progressionWaveStage
-		if stage == progressionWaveComplete ||
-			!b.progressionWaveStageTerminal(stage, b.progressionWaveStageSince, snapshot, now) {
+		if stage == progressionWaveComplete {
 			break
 		}
-		b.setProgressionWaveStage(stage.next(), now)
+		if b.progressionWaveStageTerminal(stage, b.progressionWaveStageSince, snapshot, now) {
+			b.setProgressionWaveStage(stage.next(), now)
+			continue
+		}
+		// Bước chưa xong nhưng đã quá hạn thì vẫn cho đi tiếp. An toàn được đúng
+		// vì cổng ở progressionWaveTaskBlock là "bước này TRỞ ĐI": đi tiếp chỉ MỞ
+		// thêm việc, không đóng việc nào đang dở — task của bước cũ vẫn chạy
+		// được ở mọi bước sau.
+		if !b.progressionWaveStageStalled(stage, now) {
+			break
+		}
+		b.setProgressionWaveStageStalled(stage.next(), now, stage)
 	}
+}
+
+func (b *Bot) progressionWaveStageStalled(stage progressionWaveStage, now time.Time) bool {
+	if b == nil || b.progressionWaveStageSince.IsZero() {
+		return false
+	}
+	return now.Sub(b.progressionWaveStageSince) >= progressionWaveStallBudget(stage)
 }
 
 func (b *Bot) startProgressionWave(now time.Time) {
 	if b == nil || b.progressionWaveStage != 0 {
 		return
 	}
-	b.setProgressionWaveStage(progressionWaveMantleFirst, now)
+	// Nối lại đúng chỗ nhân vật đã đi tới ở phiên trước, không tua về đầu.
+	stage := recallProgressionWaveStage(b.role)
+	if stage == 0 {
+		stage = progressionWaveMantleFirst
+	}
+	b.setProgressionWaveStage(stage, now)
 }
 
 func (b *Bot) setProgressionWaveStage(stage progressionWaveStage, now time.Time) {
+	b.applyProgressionWaveStage(stage, now, "")
+}
+
+// setProgressionWaveStageStalled đi tiếp vì hết hạn chờ chứ không phải vì xong
+// việc. Ghi rõ bước bị bỏ lại để lúc đọc log còn phân biệt được hai chuyện.
+func (b *Bot) setProgressionWaveStageStalled(stage progressionWaveStage, now time.Time,
+	stalled progressionWaveStage) {
+	b.applyProgressionWaveStage(stage, now, stalled.String())
+}
+
+func (b *Bot) applyProgressionWaveStage(stage progressionWaveStage, now time.Time,
+	stalledFrom string) {
 	if b == nil || stage == 0 || stage > progressionWaveComplete {
 		return
 	}
@@ -80,11 +193,13 @@ func (b *Bot) setProgressionWaveStage(stage progressionWaveStage, now time.Time)
 	}
 	b.progressionWaveStage = stage
 	b.progressionWaveStageSince = now
+	rememberProgressionWaveStage(b.role, stage)
 	b.wakeProgressionWave(stage, now)
 	if b.log != nil {
 		b.log.Event("PROGRESSION_STAGE", "stage", stage.String(),
 			"generation", b.generation,
-			"stage_since", formatTaskTime(now), "outbound", false)
+			"stage_since", formatTaskTime(now), "outbound", false,
+			"stalled_from", stalledFrom)
 	}
 }
 
@@ -297,8 +412,16 @@ func (b *Bot) progressionWaveTaskBlock(id TaskID, group TaskGroup) (string, bool
 		return "", false
 	}
 	stage := b.progressionWaveStage
+	// Cổng là "bước này TRỞ ĐI", không phải "đúng bước này".
+	//
+	// Với dấu bằng, một task chỉ sống đúng một bước rồi bị khoá vĩnh viễn khi
+	// làn sóng đi qua: nhân vật ở forge không còn chế đồ được nữa, và ở complete
+	// thì mất luôn cả mua phi phong lẫn chế đồ lẫn cường hoá. Nó cũng biến một
+	// bước kẹt thành đứng im hoàn toàn, đúng cái đã thấy trên log 24/08/2026.
+	//
+	// Thứ tự lúc khởi động vẫn giữ nguyên: chưa tới bước thì vẫn chặn.
 	blocked := func(want progressionWaveStage) (string, bool) {
-		if stage == want {
+		if stage >= want {
 			return "", false
 		}
 		return "personal_progression_wait:" + want.String() + ":current=" + stage.String(), true
@@ -307,7 +430,9 @@ func (b *Bot) progressionWaveTaskBlock(id TaskID, group TaskGroup) (string, bool
 	case TaskIDRepairEquipment, TaskIDFutureAuraSelect:
 		return "", false
 	case TaskIDBuyMantle:
-		if stage == progressionWaveMantleFirst || stage == progressionWaveMantleSecond {
+		// Lượt phi phong thứ hai cố ý nằm SAU lò rèn, nên quãng book..forge vẫn
+		// phải đóng; từ mantle_second trở đi thì mở hẳn.
+		if stage == progressionWaveMantleFirst || stage >= progressionWaveMantleSecond {
 			return "", false
 		}
 		return "personal_progression_wait:mantle:current=" + stage.String(), true

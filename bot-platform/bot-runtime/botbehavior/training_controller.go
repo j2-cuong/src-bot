@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/gscombat"
+	"kiemthe/bot-platform/bot-runtime/gsworld"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
+	"kiemthe/bot-platform/bot-runtime/organization"
 )
 
 const (
@@ -25,6 +27,16 @@ const (
 	trainingMinLevel = 75
 	trainingMaxLevel = 119
 
+	// trainingMinPartyMembers là số người ONLINE tối thiểu để PT được ra bãi.
+	// Đội trưởng cộng một người: dưới mức đó thì không còn là tổ đội và cơ chế
+	// leash mất ý nghĩa.
+	trainingMinPartyMembers = 2
+
+	// trainingYoulongGiveUp là đáy của cổng Du Long: quá mốc này mà task vẫn
+	// không ra được kết luận terminal thì cho đi luyện cấp và ghi log. Xem
+	// youlongGateBlock.
+	trainingYoulongGiveUp = 45 * time.Minute
+
 	// trainingLatchGrace là hạn sống của chốt điểm đến sau lần CUỐI admission
 	// còn hợp lệ.
 	//
@@ -32,6 +44,27 @@ const (
 	// chốt luôn còn hiệu lực, còn hỏng thật (rời PT, tộc tan, cấu hình đổi) thì
 	// quá mười phút chốt tự nhả và nhân vật lại về thôn được như cũ.
 	trainingLatchGrace = 10 * time.Minute
+
+	// trainingSpotClearRadius là "phạm vi cố định" quanh chỗ đứng mà PT phải dọn
+	// sạch trước khi sang chỗ kế tiếp.
+	//
+	// Nhỏ hơn phase6HardLeashRadius (1200) để cụm quái của chỗ đứng này nằm gọn
+	// trong tầm quét mục tiêu — nếu lấy bằng hoặc lớn hơn thì "dọn sạch" sẽ đếm
+	// cả quái mà bộ chọn mục tiêu không với tới và PT đứng lì tại chỗ.
+	trainingSpotClearRadius = uint32(700)
+
+	// trainingSpotClearDwell là khoảng lặng phải giữ trước khi công nhận đã dọn
+	// sạch. Quái chết theo đợt và ảnh chụp thế giới tới rời rạc, nên một nhịp
+	// rỗng chưa đủ kết luận.
+	trainingSpotClearDwell = 6 * time.Second
+
+	// trainingSpotMaxDwell buộc đổi chỗ đứng dù quái vẫn hồi liên tục. Không có
+	// nó thì bãi nhiều chỗ đứng thoái hoá thành bãi một chỗ.
+	trainingSpotMaxDwell = 4 * time.Minute
+
+	// trainingSpotScanLimit chặn trên số thực thể lấy về mỗi lần đếm quái. Một
+	// cụm bãi khoảng 19 con; lấy dư gấp đôi là đủ để biết "còn hay hết".
+	trainingSpotScanLimit = 48
 )
 
 type trainingPhase string
@@ -44,30 +77,22 @@ const (
 	trainingPhaseActive    trainingPhase = "active"
 )
 
+// trainingDestination là CHỖ ĐỨNG hiện tại của PT, không phải cả bãi.
+//
+// Ground/SpotIndex nói bãi nào và đang ở chỗ đứng thứ mấy; Anchor là toạ độ của
+// đúng chỗ đứng đó. Giữ Anchor lại vì mọi thứ đã dựng quanh nó — rally, leash,
+// atRallyAnchor, RETURN_TO_HOME_MAP — chỉ cần biết một điểm.
 type trainingDestination struct {
-	MapID  int32
-	Anchor mapdata.Point
+	MapID     int32
+	Anchor    mapdata.Point
+	Spot      trainingSpotRef
+	SpotIndex int
+	SpotCount int
 }
 
-var level75TrainingDestinations = [...]trainingDestination{
-	{MapID: 100, Anchor: mapdata.Point{X: 63136, Y: 106240}},
-	{MapID: 101, Anchor: mapdata.Point{X: 51296, Y: 123200}},
-	{MapID: 102, Anchor: mapdata.Point{X: 51168, Y: 101088}},
-	{MapID: 103, Anchor: mapdata.Point{X: 58656, Y: 124672}},
-	{MapID: 104, Anchor: mapdata.Point{X: 50400, Y: 119680}},
-	{MapID: 105, Anchor: mapdata.Point{X: 43712, Y: 112032}},
-	{MapID: 106, Anchor: mapdata.Point{X: 61344, Y: 105824}},
-}
-
-var level85TrainingDestinations = [...]trainingDestination{
-	{MapID: 107, Anchor: mapdata.Point{X: 63584, Y: 109280}},
-	{MapID: 108, Anchor: mapdata.Point{X: 53440, Y: 102848}},
-	{MapID: 109, Anchor: mapdata.Point{X: 61728, Y: 113440}},
-	{MapID: 110, Anchor: mapdata.Point{X: 44224, Y: 104928}},
-	{MapID: 111, Anchor: mapdata.Point{X: 62592, Y: 113568}},
-	{MapID: 112, Anchor: mapdata.Point{X: 61216, Y: 113184}},
-	{MapID: 113, Anchor: mapdata.Point{X: 60576, Y: 108256}},
-}
+// Cấp dưới 90 dùng bảng bãi thật ở training_grounds.go (under90TrainingGrounds),
+// không còn dùng một anchor cho mỗi map nữa. Hai bảng anchor cũ cho cấp 75 và 85
+// đã bỏ hẳn: chúng chỉ ghi chỗ phù đưa tới, không phải chỗ có quái.
 
 var level95TrainingDestinations = [...]trainingDestination{
 	{MapID: 114, Anchor: mapdata.Point{X: 61568, Y: 121856}},
@@ -112,10 +137,12 @@ type trainingAdmission struct {
 }
 
 type trainingRallyState struct {
-	teamID      uint32
-	leaderID    uint32
-	mapID       int32
-	publishedAt time.Time
+	teamID       uint32
+	leaderID     uint32
+	mapID        int32
+	spotRevision uint64
+	spotIndex    int
+	publishedAt  time.Time
 }
 
 var processTrainingRallies = struct {
@@ -157,6 +184,18 @@ type TrainingController struct {
 	latchedLevel   uint8
 	admissionValid time.Time
 	lastObservedAt time.Time
+
+	// Vòng chỗ đứng trong bãi. spotIndex là chỗ đứng hiện tại; spotEnteredAt và
+	// spotClearSince là hai đồng hồ quyết định lúc nào được sang chỗ kế tiếp.
+	// Cả ba chỉ có nghĩa với ĐỘI TRƯỞNG — follower đọc chỗ đứng từ rally.
+	spots        []trainingSpotRef
+	spotRevision uint64
+	// Cổng Du Long: đồng hồ chỉ chạy khi mọi việc trước Du Long đã xong.
+	youlongGateSince     time.Time
+	youlongGateAbandoned bool
+	spotCursor           int
+	spotEnteredAt        time.Time
+	spotClearSince       time.Time
 }
 
 func NewTrainingController(bot *Bot) *TrainingController {
@@ -192,9 +231,20 @@ func (c *TrainingController) Observe(snapshot ServerSnapshot, now time.Time) {
 		return
 	}
 
-	c.refreshDestinationLatch(snapshot)
+	c.refreshDestinationLatch(snapshot, now)
 
 	admission := c.evaluateAdmission(snapshot, now)
+	if admission.valid {
+		// Chỉ tới đây PT mới được tính vào bảng chia chỗ đứng. Đập nhịp sớm hơn
+		// là để một PT còn đang chế đồ trong thành khoá mất bãi víp của PT đã
+		// lên tới nơi.
+		if target, claimed := c.resolveDestination(snapshot.Character.Level, now, true); claimed {
+			admission.target = target
+			if c.latchedValid {
+				c.latchedTarget = target
+			}
+		}
+	}
 	previous := c.admission
 	c.admission = admission
 	if admission.valid {
@@ -209,6 +259,13 @@ func (c *TrainingController) Observe(snapshot ServerSnapshot, now time.Time) {
 		return
 	}
 
+	// So MAP chứ không so chỗ đứng.
+	//
+	// Đổi chỗ đứng là việc bình thường: hết vòng bãi, hoặc bảng vừa chia lại vì
+	// có PT mới lên. Cả hai chỉ cần đi bộ vài trăm MPS, mà một PT có thể được
+	// chia chỗ đứng thuộc hai bãi khác nhau trên CÙNG map. Đưa chỗ đứng vào đây
+	// là mỗi lần xoay bãi lại kéo cả PT về pha waiting rồi dựng lại rally từ
+	// đầu — vòng bãi sẽ không bao giờ chạy hết được một lượt.
 	identityChanged := previous.valid && (previous.teamID != admission.teamID ||
 		previous.leaderID != admission.leaderID || previous.target.MapID != admission.target.MapID)
 	if identityChanged {
@@ -250,6 +307,29 @@ func (c *TrainingController) NPCOnlyTargeting(now time.Time) bool {
 		(c.bot.selfDefense == nil || !c.bot.selfDefense.OwnsScheduler(now))
 }
 
+// OnTrainingRoute cho biết nhân vật ĐANG ở trên tuyến luyện cấp của nó: hoặc
+// đang đứng trên bãi, hoặc đang bám đội trưởng trên bãi.
+//
+// Cơ chế tự vệ dùng nó làm bằng chứng "bị đánh khi đang luyện cấp". Chốt chặt
+// hơn RouteOwnsMovement một bậc: chốt kia đúng cả lúc còn đang đi đường, mà bị
+// đánh giữa đường thì không phải là bị phá bãi.
+func (c *TrainingController) OnTrainingRoute() bool {
+	if c == nil || !c.Enabled() {
+		return false
+	}
+	if c.DestinationLatched() {
+		return true
+	}
+	return c.admission.valid &&
+		(c.phase == trainingPhaseActive || c.phase == trainingPhaseFollowing)
+}
+
+// HasTrainingAssignment cho biết nhân vật này có một chỗ đứng luyện cấp để lui
+// về. Cơ chế tự vệ dùng nó để không lùa nhân vật về thôn sau một trận PK.
+func (c *TrainingController) HasTrainingAssignment() bool {
+	return c != nil && c.Enabled() && (c.admission.valid || c.latchedValid)
+}
+
 func (c *TrainingController) RouteOwnsMovement() bool {
 	return c != nil && c.Enabled() && c.admission.valid &&
 		c.phase != trainingPhaseFollowing && c.phase != trainingPhaseActive
@@ -260,11 +340,11 @@ func (c *TrainingController) RouteOwnsMovement() bool {
 // Chốt này KHÔNG đi qua evaluateAdmission: nó chỉ cần cấp nhân vật và số PT,
 // hai thứ không đổi trong một phiên soak. Nhờ vậy nó vẫn đúng ngay sau khi đổi
 // GameServer, lúc mọi ảnh chụp khác còn rỗng.
-func (c *TrainingController) refreshDestinationLatch(snapshot ServerSnapshot) {
+func (c *TrainingController) refreshDestinationLatch(snapshot ServerSnapshot, now time.Time) {
 	if c == nil || !c.Enabled() || !snapshot.Character.LevelKnown {
 		return
 	}
-	target, ok := trainingDestinationFor(snapshot.Character.Level, c.bot.config.TeamNumber)
+	target, ok := c.resolveDestination(snapshot.Character.Level, now, false)
 	if !ok {
 		// Cấp ra ngoài khoảng luyện thì bãi cũ hết hiệu lực thật, phải nhả chốt
 		// nếu không nhân vật sẽ không bao giờ về được thôn nhà nữa.
@@ -346,6 +426,12 @@ func (c *TrainingController) Close(now time.Time) {
 	}
 	c.ready = false
 	c.clearPublishedRally()
+	// Đội trưởng rời cuộc thì cả PT không luyện được nữa: trả bãi ngay cho PT
+	// còn online thay vì để trống tới hết trainingGroundLeaseTTL. Thành viên
+	// thường thì không trả — PT vẫn đang đứng trên bãi đó.
+	if c.admission.selfLeader && c.bot != nil {
+		trainingBoardRelease(c.bot.config.TeamNumber)
+	}
 	c.setPhase(trainingPhaseDisabled, now, "session_close")
 }
 
@@ -355,7 +441,9 @@ func (c *TrainingController) evaluateAdmission(snapshot ServerSnapshot, now time
 		admission.reason = "level_snapshot_unknown"
 		return admission
 	}
-	target, ok := trainingDestinationFor(snapshot.Character.Level, c.bot.config.TeamNumber)
+	// Bước xét chỉ XEM bảng chia, không giữ chỗ: giữ chỗ là việc của PT đã được
+	// nhận vào vòng luyện, xem claimSpots.
+	target, ok := c.resolveDestination(snapshot.Character.Level, now, false)
 	if !ok {
 		admission.reason = fmt.Sprintf("level_%d_has_no_authoritative_route", snapshot.Character.Level)
 		return admission
@@ -425,9 +513,15 @@ func (c *TrainingController) evaluateAdmission(snapshot ServerSnapshot, now time
 	admission.valid = true
 	admission.teamID = team.TeamID
 	admission.leaderID = team.LeaderID
-	admission.memberIDs = make([]uint32, len(team.Members))
-	for index, member := range team.Members {
-		admission.memberIDs[index] = member.PlayerID
+	// Chỉ đếm người ĐANG ONLINE vào vòng leash. Người offline không có thực thể
+	// trong thế giới nên configuredRosterWithinLeaderLeash sẽ không bao giờ đóng
+	// được nếu đưa họ vào danh sách.
+	admission.memberIDs = make([]uint32, 0, len(team.Members))
+	for _, member := range team.Members {
+		if !member.Online || member.PlayerID == 0 {
+			continue
+		}
+		admission.memberIDs = append(admission.memberIDs, member.PlayerID)
 	}
 	admission.selfLeader = snapshot.Character.RoleIDKnown &&
 		snapshot.Character.RoleID != 0 && snapshot.Character.RoleID == team.LeaderID
@@ -467,10 +561,18 @@ func (c *TrainingController) personalProgressionBlock(snapshot ServerSnapshot) s
 		return "personal_progression_runtime_unavailable"
 	}
 	if c.bot.progressionWaveStage != 0 {
-		if c.bot.progressionWaveStage != progressionWaveComplete {
+		// Chưa tới bước Du Long thì chặn theo bước.
+		if c.bot.progressionWaveStage < progressionWaveYoulong {
 			return "personal_progression_pending:" + c.bot.progressionWaveStage.String()
 		}
-		return ""
+		// Từ bước Du Long trở đi thì CHÍNH CỔNG DU LONG quyết định, không phải
+		// bậc của làn sóng.
+		//
+		// Bản cũ trả rỗng ngay khi làn sóng tới bậc complete. Mà làn sóng đi tiếp
+		// được cả khi bước chưa xong — nó có hạn chờ riêng — nên chỉ cần bước
+		// youlong quá hạn là cổng train mở toang dù Du Long còn PARKED. Đúng cái
+		// đã thấy trên log 24/08/2026.
+		return c.youlongGateBlock()
 	}
 	taskID, detail, pending := personalItemWorkGap(c.bot, snapshot)
 	if pending {
@@ -479,8 +581,54 @@ func (c *TrainingController) personalProgressionBlock(snapshot ServerSnapshot) s
 	if reason := mandatorySkillProfileBlockReason(snapshot, c.bot); reason != "" {
 		return "personal_progression_pending_mandatory_skills:" + reason
 	}
-	if !c.bot.youlongSettledForDay() {
+	return c.youlongGateBlock()
+}
+
+// youlongGateBlock là cổng "xong Mật Thất Du Long mới được đi luyện cấp".
+//
+// Cổng đóng cho tới khi task Du Long có kết luận TERMINAL trong ngày: xong
+// (DONE_FOR_PERIOD) hoặc không áp dụng cho vai này (NOT_APPLICABLE). PARKED
+// không tính — xem youlongSettledForDay.
+//
+// Có đáy, và đáy phải có: đồng hồ chỉ bắt đầu chạy khi MỌI việc trước Du Long đã
+// xong, tức đúng lúc nhân vật thật sự chỉ còn chờ Du Long. Nếu quá
+// trainingYoulongGiveUp mà task vẫn không ra được kết luận nào thì thứ hỏng nằm
+// ngoài Du Long, và giữ cả hạm đội đứng im thêm cũng không sửa được nó — ghi một
+// dòng log rồi cho đi luyện cấp. Không có đáy này thì một lần server ngừng trả
+// biên nhận chế đồ là khoá chết cả fleet tới hết phiên.
+func (c *TrainingController) youlongGateBlock() string {
+	if c == nil || c.bot == nil {
+		return ""
+	}
+	if c.bot.youlongSettledForDay() {
+		c.youlongGateSince = time.Time{}
+		c.youlongGateAbandoned = false
+		return ""
+	}
+	now := c.lastObservedAt
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if c.youlongGateSince.IsZero() {
+		c.youlongGateSince = now
+	}
+	if now.Sub(c.youlongGateSince) < trainingYoulongGiveUp {
 		return "personal_progression_pending_" + string(TaskIDYoulongInstance)
+	}
+	if !c.youlongGateAbandoned {
+		c.youlongGateAbandoned = true
+		if c.bot.log != nil {
+			status := "unregistered"
+			if c.bot.scheduler != nil {
+				if state, exists := c.bot.scheduler.State(TaskIDYoulongInstance); exists {
+					status = string(state.Status)
+				}
+			}
+			c.bot.log.Event("TRAINING_YOULONG_GATE_ABANDONED",
+				"team_number", c.bot.config.TeamNumber,
+				"waited", now.Sub(c.youlongGateSince).String(),
+				"youlong_status", status, "outbound", false)
+		}
 	}
 	return ""
 }
@@ -565,27 +713,34 @@ func (c *TrainingController) authoritativeConfiguredTeam(snapshot ServerSnapshot
 	if !ok || spec == nil || len(spec.MemberNames) == 0 {
 		return TeamSnapshot{}, "configured_team_missing"
 	}
-	if len(team.Members) != len(spec.MemberNames) {
-		return TeamSnapshot{}, "configured_team_roster_incomplete"
-	}
+	// Đủ NGƯỜI ĐANG ONLINE là đi luyện được; không đòi đủ cả sáu.
+	//
+	// Bản cũ đòi len(team.Members) == len(spec.MemberNames) và từ chối ngay khi
+	// có một người offline. Một nhân vật kẹt ở bước chế đồ hay rớt mạng là khoá
+	// chết cả PT: năm người còn lại đứng chờ ở thôn cho tới hết phiên. Đó đúng là
+	// kiểu "chờ cả loạt xong một bước rồi mới đi tiếp" mà vận hành yêu cầu bỏ.
+	//
+	// Ba điều kiện còn lại vẫn giữ nguyên vì chúng bảo đảm đây là PT ĐÚNG chứ
+	// không phải một nhóm ngẫu nhiên: không có người ngoài danh sách, có mặt
+	// chính mình, và đội trưởng đúng người được cấu hình.
 	wanted := make(map[string]struct{}, len(spec.MemberNames))
 	for _, name := range spec.MemberNames {
 		wanted[strings.ToLower(strings.TrimSpace(name))] = struct{}{}
 	}
 	selfPresent := false
 	leaderName := ""
+	online := 0
 	for _, member := range team.Members {
 		name := strings.ToLower(strings.TrimSpace(member.Name))
 		if member.PlayerID == 0 || name == "" {
 			return TeamSnapshot{}, "configured_team_identity_incomplete"
 		}
-		if !member.Online {
-			return TeamSnapshot{}, "configured_team_member_offline"
-		}
 		if _, exists := wanted[name]; !exists {
 			return TeamSnapshot{}, "configured_team_has_outsider"
 		}
-		delete(wanted, name)
+		if member.Online {
+			online++
+		}
 		if strings.EqualFold(member.Name, c.bot.role) {
 			selfPresent = true
 		}
@@ -593,8 +748,11 @@ func (c *TrainingController) authoritativeConfiguredTeam(snapshot ServerSnapshot
 			leaderName = member.Name
 		}
 	}
-	if len(wanted) != 0 || !selfPresent {
-		return TeamSnapshot{}, "configured_team_roster_incomplete"
+	if !selfPresent {
+		return TeamSnapshot{}, "configured_team_self_absent"
+	}
+	if online < trainingMinPartyMembers {
+		return TeamSnapshot{}, "configured_team_quorum_not_met"
 	}
 	if !strings.EqualFold(strings.TrimSpace(leaderName), strings.TrimSpace(spec.LeaderName)) {
 		return TeamSnapshot{}, "configured_team_leader_mismatch"
@@ -602,25 +760,260 @@ func (c *TrainingController) authoritativeConfiguredTeam(snapshot ServerSnapshot
 	return team, ""
 }
 
+// trainingDestinationFor giữ lại đường lui KHÔNG CẦN CATALOG: chia bãi theo số
+// PT theo vòng tròn, mỗi PT một chỗ đứng. Dùng khi coordinator chưa dựng xong
+// catalog tổ chức, để nhân vật không phải đứng chờ cấu hình mới biết đi đâu.
 func trainingDestinationFor(level uint8, teamNumber uint16) (trainingDestination, bool) {
-	if level < trainingMinLevel || level > trainingMaxLevel || teamNumber == 0 {
+	bracket := trainingBracketFor(level)
+	if bracket == trainingBracketNone || teamNumber == 0 {
 		return trainingDestination{}, false
 	}
-	var destinations []trainingDestination
-	switch {
-	case level < 80:
-		destinations = level75TrainingDestinations[:]
-	case level < 90:
-		destinations = level85TrainingDestinations[:]
-	case level < 100:
-		destinations = level95TrainingDestinations[:]
-	case level < 110:
-		destinations = level105TrainingDestinations[:]
-	default:
-		destinations = level115TrainingDestinations[:]
+	table := trainingGroundTables[bracket]
+	if len(table) == 0 {
+		return trainingDestination{}, false
 	}
-	index := int(teamNumber-1) % len(destinations)
-	return destinations[index], true
+	ground := uint16(int(teamNumber-1) % len(table))
+	return trainingDestinationAtSpot(
+		[]trainingSpotRef{{Bracket: bracket, Ground: ground, Spot: 0}}, 0)
+}
+
+// trainingDestinationAtSpot dựng điểm đến từ danh sách chỗ đứng của PT và con
+// trỏ vòng hiện tại.
+func trainingDestinationAtSpot(spots []trainingSpotRef, cursor int) (trainingDestination, bool) {
+	if len(spots) == 0 {
+		return trainingDestination{}, false
+	}
+	if cursor < 0 || cursor >= len(spots) {
+		cursor = 0
+	}
+	mapID, point, ok := trainingSpotPoint(spots[cursor])
+	if !ok {
+		return trainingDestination{}, false
+	}
+	return trainingDestination{
+		MapID: mapID, Anchor: point, Spot: spots[cursor],
+		SpotIndex: cursor, SpotCount: len(spots),
+	}, true
+}
+
+// resolveDestination lấy phần chỗ đứng của PT từ bảng điều phối rồi trả về chỗ
+// đứng đang tới.
+//
+// Ba tầng, theo đúng thứ tự yêu cầu vận hành:
+//
+//  1. Chia bãi đều cho từng bang, trong bang thì bãi víp ba chỗ đứng thuộc về PT
+//     bang chủ (buildTrainingAssignment).
+//  2. Chia CHỖ ĐỨNG theo số PT đang thật sự luyện: bang chủ giữ nguyên ba chỗ,
+//     phó bang chủ và trưởng lão được hai hoặc ba, bang viên có đáy là một; PT
+//     nào rời cuộc thì phần của nó sang tay PT còn online, PT nào vừa lên bãi
+//     thì bảng chia lại ngay (trainingBoardClaim).
+//  3. Không có catalog thì lui về chia theo số PT như cũ.
+//
+// Hàm này gọi mỗi nhịp quan sát; trainingBoardClaim vừa đập nhịp vừa trả phần
+// chia, nên nhịp gọi đều đặn chính là nhịp giữ chỗ.
+func (c *TrainingController) resolveDestination(level uint8, now time.Time,
+	claim bool) (trainingDestination, bool) {
+	if c == nil || c.bot == nil {
+		return trainingDestination{}, false
+	}
+	teamNumber := c.bot.config.TeamNumber
+	bracket := trainingBracketFor(level)
+	if bracket == trainingBracketNone || teamNumber == 0 {
+		return trainingDestination{}, false
+	}
+	var catalog *organization.Catalog
+	if c.bot.organizer != nil && c.bot.organizer.coordinator != nil {
+		catalog = c.bot.organizer.coordinator.Catalog()
+	}
+	var (
+		spots    []trainingSpotRef
+		revision uint64
+		ok       bool
+	)
+	if claim {
+		spots, revision, ok = trainingBoardClaim(catalog, bracket, teamNumber, now)
+	} else {
+		spots, revision, ok = trainingBoardPeek(catalog, bracket, teamNumber)
+	}
+	if !ok || len(spots) == 0 {
+		// Bảng chưa chia cho PT này (chưa từng đi luyện, hoặc suất đã hết hạn):
+		// bỏ luôn phần chia cũ, nếu không vòng bãi sẽ xoay trên một danh sách
+		// không còn khớp với điểm đến đang dùng.
+		c.spots = nil
+		c.spotRevision = 0
+		c.spotCursor = 0
+		return trainingDestinationFor(level, teamNumber)
+	}
+	if revision != c.spotRevision || !sameTrainingSpots(c.spots, spots) {
+		c.applySpotPlan(spots, revision, now)
+	}
+	cursor := c.spotCursor
+	// Follower dùng chung con trỏ do đội trưởng công bố, nếu không thì cả PT tản
+	// ra mấy chỗ đứng khác nhau và leash không bao giờ đóng.
+	if index, adopted := c.publishedSpotCursor(revision, now); adopted {
+		cursor = index
+		c.spotCursor = index
+	}
+	return trainingDestinationAtSpot(spots, cursor)
+}
+
+func sameTrainingSpots(left, right []trainingSpotRef) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		if left[index] != right[index] {
+			return false
+		}
+	}
+	return true
+}
+
+// applySpotPlan nhận một bản chia mới. Giữ lại chỗ đứng đang đứng nếu nó còn
+// trong phần được chia, để một lần chia lại vì PT khác vừa lên bãi không kéo cả
+// PT này đi lại từ đầu.
+func (c *TrainingController) applySpotPlan(spots []trainingSpotRef, revision uint64, now time.Time) {
+	previous := trainingSpotRef{}
+	if c.spotCursor >= 0 && c.spotCursor < len(c.spots) {
+		previous = c.spots[c.spotCursor]
+	}
+	c.spots = spots
+	c.spotRevision = revision
+	c.spotCursor = 0
+	for index, ref := range spots {
+		if ref == previous {
+			c.spotCursor = index
+			break
+		}
+	}
+	c.spotEnteredAt = now
+	c.spotClearSince = time.Time{}
+	if c.bot != nil && c.bot.log != nil {
+		mapID, point, _ := trainingSpotPoint(spots[c.spotCursor])
+		c.bot.log.Event("TRAINING_SPOT_PLAN", "team_number", c.bot.config.TeamNumber,
+			"spot_revision", revision, "spot_count", len(spots), "spot_index", c.spotCursor,
+			"map_id", mapID, "x", point.X, "y", point.Y,
+			"kept_previous", previous != trainingSpotRef{} && spots[c.spotCursor] == previous,
+			"outbound", false)
+	}
+}
+
+// publishedSpotCursor đọc chỗ đứng mà đội trưởng PT đang công bố.
+func (c *TrainingController) publishedSpotCursor(revision uint64, now time.Time) (int, bool) {
+	if c == nil || c.bot == nil || c.bot.config.TeamNumber == 0 {
+		return 0, false
+	}
+	processTrainingRallies.RLock()
+	rally, exists := processTrainingRallies.byTeam[c.bot.config.TeamNumber]
+	processTrainingRallies.RUnlock()
+	if !exists || rally.spotRevision != revision || rally.publishedAt.IsZero() ||
+		now.Sub(rally.publishedAt) > trainingRallyTTL ||
+		rally.spotIndex < 0 || rally.spotIndex >= len(c.spots) {
+		return 0, false
+	}
+	return rally.spotIndex, true
+}
+
+// advanceSpotIfClear đổi chỗ đứng khi cụm quái quanh chỗ hiện tại đã hết, hoặc
+// khi đã đứng quá lâu ở một chỗ.
+//
+// Chỉ ĐỘI TRƯỞNG được đổi: chỗ đứng đi kèm rally, mà rally là thứ follower bám
+// theo. Trả về true khi vừa đổi chỗ.
+func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now time.Time) bool {
+	if c == nil || c.bot == nil || !c.admission.valid || !c.admission.selfLeader {
+		return false
+	}
+	if len(c.spots) <= 1 {
+		// PT chỉ được một chỗ đứng: đứng yên dọn cụm đó, quái hồi thì dọn tiếp.
+		return false
+	}
+	if c.spotEnteredAt.IsZero() {
+		c.spotEnteredAt = now
+	}
+	remaining, counted := c.hostileNPCsNearSpot(snapshot, now)
+	switch {
+	case !counted:
+		return false
+	case remaining > 0:
+		c.spotClearSince = time.Time{}
+		if now.Sub(c.spotEnteredAt) < trainingSpotMaxDwell {
+			return false
+		}
+	default:
+		if c.spotClearSince.IsZero() {
+			c.spotClearSince = now
+			return false
+		}
+		if now.Sub(c.spotClearSince) < trainingSpotClearDwell {
+			return false
+		}
+	}
+	previous := c.spotCursor
+	next := (previous + 1) % len(c.spots)
+	destination, resolved := trainingDestinationAtSpot(c.spots, next)
+	if !resolved {
+		return false
+	}
+	c.spotCursor = next
+	c.spotEnteredAt = now
+	c.spotClearSince = time.Time{}
+	c.admission.target = destination
+	if c.latchedValid && c.latchedTarget.MapID == destination.MapID {
+		c.latchedTarget = destination
+	}
+	c.storeRally(now, "TRAINING_SPOT_ADVANCED")
+	if c.bot.log != nil {
+		c.bot.log.Event("TRAINING_SPOT_ADVANCED", "team_number", c.bot.config.TeamNumber,
+			"map_id", destination.MapID, "spot_revision", c.spotRevision,
+			"spot_count", len(c.spots), "from_spot", previous, "to_spot", next,
+			"x", destination.Anchor.X, "y", destination.Anchor.Y,
+			"remaining_npcs", remaining, "outbound", false)
+	}
+	return true
+}
+
+// hostileNPCsNearSpot đếm quái còn sống trong phạm vi cố định quanh chỗ đứng.
+//
+// Đếm quanh CHỖ ĐỨNG chứ không quanh nhân vật: nhân vật đuổi theo một con lạc
+// đàn ra rìa phạm vi thì cụm phía sau vẫn phải tính là chưa dọn xong.
+func (c *TrainingController) hostileNPCsNearSpot(snapshot ServerSnapshot, now time.Time) (int, bool) {
+	if c == nil || c.bot == nil || c.bot.world == nil || !c.admission.valid {
+		return 0, false
+	}
+	generation := snapshot.Character.CombatGeneration
+	if generation == 0 || c.bot.world.MapTemplateID() != c.admission.target.MapID {
+		return 0, false
+	}
+	self, known := c.bot.world.Self()
+	if !known || self.ID == 0 || self.Generation != generation || !self.HasCurrentCamp {
+		return 0, false
+	}
+	anchor := c.admission.target.Anchor
+	entities := c.bot.world.NearbyEntities(gsworld.NearbyEntityQuery{
+		Anchor:     gsworld.Position{X: anchor.X, Y: anchor.Y},
+		Radius:     trainingSpotClearRadius,
+		Limit:      trainingSpotScanLimit,
+		Generation: generation,
+		MatchKind:  true,
+		Kind:       0,
+	})
+	remaining := 0
+	for _, entity := range entities {
+		if entity.ID == 0 || entity.Kind != 0 || entity.PlayerID != 0 ||
+			entity.Generation != generation || entity.Dead || entity.Reviving ||
+			entity.Protected || !entity.HasVitals || entity.CurrentLife == 0 ||
+			!entity.HasCurrentCamp {
+			continue
+		}
+		if entity.ObservedAt.IsZero() || entity.ObservedAt.After(now) {
+			continue
+		}
+		if hostile, resolved := phase6CurrentCampHostility(self.CurrentCamp, entity.CurrentCamp); !resolved || !hostile {
+			continue
+		}
+		remaining++
+	}
+	return remaining, true
 }
 
 func (c *TrainingController) reconcileMoveRoute(context TaskContext) TaskEvaluation {
@@ -970,15 +1363,41 @@ func (c *TrainingController) stepRepeat(context TaskStepContext) TaskStepResult 
 	}
 	c.bot.claimMovementLease(TaskIDFutureTrainRepeat, context)
 	if c.hasCombatTarget(context.Now) || c.bot.phase6CombatAttemptPending() {
+		// Còn mục tiêu thì cụm chưa dọn xong: xoá đồng hồ lặng để lát nữa phải
+		// đếm lại từ đầu.
+		c.spotClearSince = time.Time{}
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "training_combat_started", Result: "movement_released"}
 	}
+	// Vòng bãi: dọn sạch cụm quái quanh chỗ đứng rồi chạy sang chỗ kế tiếp.
+	//
+	// Bản cũ gọi Mover.Wander ở đây, tức đi ngẫu nhiên trong bán kính lang
+	// thang quanh chỗ phù đưa tới. Đi ngẫu nhiên không bao giờ chạm được cụm
+	// quái nào nên FUTURE_COMBAT_TARGET_SELECT chỉ trả no_eligible_shadow_target
+	// và nhân vật đứng im tại toạ độ phù đến.
+	advanced := c.advanceSpotIfClear(snapshot, context.Now)
 	if c.bot.mover.Busy() {
-		c.bot.mover.Tick(context.Now)
-	} else {
-		c.bot.mover.Wander(context.Now)
+		if !advanced {
+			c.bot.mover.Tick(context.Now)
+			return c.bot.movementStepResult("training_spot_move", context.Now)
+		}
+		c.bot.mover.Stop(context.Now, "training_spot_changed")
 	}
-	return c.bot.movementStepResult("training_wander", context.Now)
+	if c.atRallyAnchor(snapshot) {
+		// Đứng đúng chỗ và cụm chưa hồi: giữ nguyên vị trí, KHÔNG giữ làn di
+		// chuyển — bộ điều khiển chiến đấu còn cần nó để áp sát mục tiêu mới.
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason: "training_spot_holding", BlockReason: "waiting_for_respawn",
+			NextEligibleAt: context.Now.Add(taskPollInterval),
+			Result: fmt.Sprintf("map:%d,spot:%d,x:%d,y:%d", c.admission.target.MapID,
+				c.admission.target.SpotIndex, c.admission.target.Anchor.X,
+				c.admission.target.Anchor.Y)}
+	}
+	if !c.bot.mover.GoTo(context.Now, c.admission.target.Anchor, false) {
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "training_spot_path_failed", BlockReason: "no_route_to_training_spot"}
+	}
+	return c.bot.movementStepResult("training_spot_move", context.Now)
 }
 
 func (c *TrainingController) atRallyAnchor(snapshot ServerSnapshot) bool {
@@ -1093,7 +1512,8 @@ func (c *TrainingController) storeRally(now time.Time, event string) {
 	}
 	rally := trainingRallyState{
 		teamID: c.admission.teamID, leaderID: c.admission.leaderID,
-		mapID: c.admission.target.MapID, publishedAt: now,
+		mapID: c.admission.target.MapID, spotRevision: c.spotRevision,
+		spotIndex: c.admission.target.SpotIndex, publishedAt: now,
 	}
 	processTrainingRallies.Lock()
 	processTrainingRallies.byTeam[c.bot.config.TeamNumber] = rally
@@ -1102,6 +1522,8 @@ func (c *TrainingController) storeRally(now time.Time, event string) {
 	if c.bot.log != nil {
 		c.bot.log.Event(event, "team_number", c.bot.config.TeamNumber,
 			"team_id", rally.teamID, "leader_id", rally.leaderID, "map_id", rally.mapID,
+			"spot_revision", rally.spotRevision, "spot_index", rally.spotIndex,
+			"spot_count", c.admission.target.SpotCount,
 			"x", c.admission.target.Anchor.X, "y", c.admission.target.Anchor.Y, "outbound", false)
 	}
 }

@@ -78,6 +78,20 @@ type TargetCandidate struct {
 	KindAllowed bool
 	Denied      bool
 
+	// ForceHostile bỏ qua BẢNG DOANH TRẠI cho đúng ứng viên này.
+	//
+	// Bảng doanh trại là bộ lọc phỏng đoán của phía bot: cùng camp thì coi như
+	// không đánh được. Nó sai đúng ở trường hợp quan trọng nhất — một người chơi
+	// cùng phe (hoặc một GM ở camp trung lập) bật chế độ PK rồi đánh vào bot.
+	// Người đó VỪA đánh mình, nên server đã trả lời câu hỏi "có đánh được nhau
+	// không" rồi; giữ bộ lọc phỏng đoán ở đây chỉ làm bot đứng yên chịu đòn.
+	//
+	// Chỉ bỏ qua bảng doanh trại. Mọi chốt còn lại vẫn nguyên: chết, được bảo
+	// hộ, không ở trạng thái đánh được, ngoài tầm leash, và đặc biệt là
+	// playerRelationAllowsTarget — chốt đó mới là thứ giữ cho bot không đánh
+	// nhầm người cùng tộc, cùng bang hay cùng liên minh.
+	ForceHostile bool
+
 	Position           PositionObservation
 	CurrentCamp        Uint8Observation
 	Dead               BoolObservation
@@ -372,9 +386,11 @@ func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPoli
 		candidate.Vitals.MaxLife == 0 || candidate.Vitals.LifePermille > 1000 {
 		return 0, 0, false
 	}
-	hostile, known := input.ResolveHostility(input.LeaderCurrentCamp.Value, candidate.CurrentCamp.Value)
-	if !known || !hostile {
-		return 0, 0, false
+	if !candidate.ForceHostile {
+		hostile, known := input.ResolveHostility(input.LeaderCurrentCamp.Value, candidate.CurrentCamp.Value)
+		if !known || !hostile {
+			return 0, 0, false
+		}
 	}
 	if candidate.Kind == 1 {
 		if !playerRelationAllowsTarget(input.SelfPlayerRelation, candidate.PlayerRelation,

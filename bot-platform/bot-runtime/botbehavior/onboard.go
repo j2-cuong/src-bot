@@ -495,11 +495,21 @@ func (o *Onboarder) Active() bool {
 // BlocksProgression remains true until the authoritative equipment snapshot
 // confirms the complete minimum profile. profile_repair_pending deliberately
 // does not count as Active because repair controllers must run in that phase.
+//
+// onboardFailed KHÔNG chặn. Đây là trạng thái MỘT CHIỀU: fail() cố ý không thử
+// lại vì một chuỗi hộp thoại đã lệch thì chạy lại chỉ hỏng thêm. Nhưng "khởi
+// tạo đã bỏ cuộc" và "khởi tạo còn đang chạy" là hai câu trả lời khác hẳn nhau.
+// Gộp chúng làm một biến việc bỏ cuộc thành bản án chung thân: nhân vật bị park
+// mọi task tới hết phiên mà không còn đường nào hạ cờ xuống.
+//
+// Hồ sơ trang bị có thiếu thật hay không thì đã có cổng riêng trả lời —
+// loginStateGaps / minimum_combat_profile_pending — và cổng đó đọc ảnh chụp
+// nên tự sửa được khi trang bị về. Đứng im vĩnh viễn thì không sửa được gì.
 func (o *Onboarder) BlocksProgression() bool {
 	if o == nil {
 		return false
 	}
-	return o.state != onboardIdle && o.state != onboardDone
+	return o.state != onboardIdle && o.state != onboardDone && o.state != onboardFailed
 }
 
 func (o *Onboarder) ProfileRepairPending() bool {
@@ -2287,12 +2297,25 @@ func (o *Onboarder) chooseRootMenu(script gsitem.UIScript, now time.Time,
 		o.closeDialog(now, pendingUICloseJoinOptionAbsent, "")
 		return true
 	}
-	if o.profileRecovery && o.state == onboardGearRoot {
-		o.closeDialog(now, pendingUICloseProfileRepair, "root_option_missing",
-			"want", want, "options", strings.Join(script.Options, " | "))
-		return true
-	}
-	o.closeDialog(now, pendingUICloseFail, "root_option_missing",
+	// Thiếu dòng "Hỗ Trợ Tân Thủ" KHÔNG phải lỗi. Đúng như ghi chú ở đầu hàm,
+	// menu gốc co lại theo trạng thái nhân vật: nhận rồi thì dòng đó biến mất.
+	// Một nhân vật đã được cấp đồ từ phiên trước — hoặc đơn giản là đã lên cấp
+	// cao — luôn rơi vào đây.
+	//
+	// Trước đây nhánh này gọi fail(), mà onboardFailed là trạng thái MỘT CHIỀU:
+	// BlocksProgression giữ nguyên true nên MỌI task bị park với
+	// "onboarding_progression_blocked:failed" tới hết phiên. Đo trên log
+	// 24/08/2026: TâyĐộc (cấp 80, bang chủ HắcMinh) dính đúng nhánh này lúc
+	// 12:35:14, sau đó packets_sent = 1/phút suốt 14 phút. Vì FSM tộc của bang
+	// chủ ngừng nhịp, kinFoundationReady mãi false, bang HắcMinh nằm ở wait_kins
+	// và 4 tộc — HuyếtẢnh, MaDiễm (ShaoKahn), UMinh, VôThường — không bao giờ
+	// vào được bang. Một nhân vật hỏng khoá chết 24 nhân vật khác.
+	//
+	// Đường đúng là đường mà nhánh profileRecovery đã đi sẵn: giao lại cho
+	// onboardProfileRepairPending. Ở đó ProfileRepairPending() bật, nên
+	// AutoEquip và CLAN_*/GUILD_* vẫn được chạy, và ảnh chụp trang bị mới là
+	// thứ quyết định hồ sơ đã đủ hay chưa — không phải một dòng menu vắng mặt.
+	o.closeDialog(now, pendingUICloseProfileRepair, "root_option_missing",
 		"want", want, "options", strings.Join(script.Options, " | "))
 	return true
 }

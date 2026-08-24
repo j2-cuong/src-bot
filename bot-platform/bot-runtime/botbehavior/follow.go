@@ -364,6 +364,32 @@ func (f *Follower) Tick(now time.Time) bool {
 	return true
 }
 
+// NextDecisionAt nói lại ĐÚNG điều kiện thoát sớm của Tick, để bộ lập lịch
+// đừng đánh thức task bám đội trưởng sớm hơn nhịp mà Tick thật sự làm việc.
+//
+// Không có nó, reconcile trả READY mỗi nhịp, step gọi Tick, Tick thấy chưa tới
+// nhịp xem xét nên trả về ngay, task rơi xuống COOLDOWN rồi lại READY. Đo trên
+// log 24/08/2026: FOLLOW_LEADER chiếm 48.238/66.134 TASK_STATE_CHANGE trong hai
+// phút — nhiều hơn mọi task khác cộng lại — trong khi bot chỉ đang đứng yên
+// đúng chỗ của mình cạnh đội trưởng.
+func (f *Follower) NextDecisionAt(now time.Time) (time.Time, bool) {
+	if f == nil || f.team == nil || f.config.FollowRecheck <= 0 {
+		return time.Time{}, true
+	}
+	// Dịch chuyển đang dở thì Tick phải chạy mỗi nhịp: hộp thoại có thể vừa tới.
+	if f.phase == phaseUsedItem || f.phase == phaseDialogAnswered {
+		return time.Time{}, true
+	}
+	if f.lastCheck.IsZero() || f.team.Revision() != f.teamRevision {
+		return time.Time{}, true
+	}
+	due := f.lastCheck.Add(f.config.FollowRecheck)
+	if !now.Before(due) {
+		return time.Time{}, true
+	}
+	return due, false
+}
+
 func (f *Follower) followDecisionDue(now time.Time) bool {
 	if f == nil || f.team == nil {
 		return false

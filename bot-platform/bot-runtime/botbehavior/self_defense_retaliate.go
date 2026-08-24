@@ -1,0 +1,325 @@
+package botbehavior
+
+import (
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/gspk"
+)
+
+// Phản kháng tại chỗ khi bị người chơi khác đánh.
+//
+// Vì sao phải có, tách khỏi selfDefenseController sẵn có: cơ chế cũ là một cuộc
+// điều động TOÀN HẠM ĐỘI. Nó chỉ chạy khi có một adminqueue.DefenseIncident đang
+// hiệu lực, mà sự vụ đó chỉ được đăng khi selfDefenseTriggerEligible trả true —
+// và điều kiện của hàm đó là nhân vật ĐANG CÓ mục tiêu quái tươi trên tuyến
+// luyện cấp. Một nhân vật đứng im tại toạ độ phù đến thì không có mục tiêu nào,
+// nên không sự vụ nào được đăng, nên không ai đánh trả.
+//
+// Đo trên log 24/08/2026: 221 lượt SELF_DEFENSE vào NOT_APPLICABLE với
+// block_reason=no_active_defense_incident, 0 lượt vào RUNNING, và cả 41 sự kiện
+// SELF_DEFENSE_PK_MODE đều là mode=0 — tức toàn hạm đội đứng ở chế độ Hoà Bình,
+// trạng thái mà server KHÔNG cho phép đánh người. Dù có chọn được mục tiêu thì
+// gói chiêu thức cũng bị chặn.
+//
+// Đường này là NỬA ĐẦU của cơ chế phản kháng: PT bị đánh tự chuyển sang PK bang
+// hội (hoặc PK phe khi kẻ tấn công khác phe) rồi đánh trả ngay tại chỗ, không
+// chờ cầu nối ops và không chiếm bộ lập lịch.
+//
+// Nửa sau — gọi các PT ĐANG RẢNH trong cùng bang lên đánh cùng — vẫn do
+// selfDefenseController và adminqueue.DefenseIncident lo: publishSelfDefenseIncident
+// đăng sự vụ, các bot cùng TongID nhận, chuyển chế độ PK, chạy tới toạ độ rồi
+// đánh. Hai nửa chạy song song vì chúng có nhịp khác nhau: nửa đầu tính bằng
+// giây, nửa sau phải qua hàng đợi dùng chung nên tính bằng chục giây.
+
+const (
+	// selfDefenseRetaliationWindow là hạn của một lượt đánh trả, tính từ đòn
+	// CUỐI CÙNG nhận được. Mỗi đòn mới đẩy hạn ra tiếp, nên đánh dai thì bot
+	// đánh trả dai; kẻ tấn công bỏ đi thì bot về Hoà Bình sau đúng một cửa sổ.
+	selfDefenseRetaliationWindow = 45 * time.Second
+
+	// selfDefenseRetaliationPKAttempts là trần số lần gửi gói đổi chế độ PK cho
+	// một lượt đánh trả. Có trần để một server từ chối đổi chế độ không biến
+	// thành vòng gửi gói vô hạn.
+	selfDefenseRetaliationPKAttempts = 3
+)
+
+type selfDefenseRetaliation struct {
+	attackerNpcID    uint32
+	attackerPlayerID uint32
+	mapTemplateID    int32
+	lastHitAt        time.Time
+	pkSendAttempts   int
+	pkAckDeadline    time.Time
+	pkWantState      uint8
+	releasing        bool
+	releaseAttempts  int
+	announced        bool
+}
+
+// noteLocalAttack ghi nhận một đòn thù địch nhắm vào chính mình hoặc đồng đội.
+//
+// Gọi từ observePhase6PartyAttacker, tức trên đường quan sát gói, nên chỉ ghi
+// trạng thái chứ TUYỆT ĐỐI không gửi gói: mọi gói đi ra phải qua bước task để
+// còn chịu governor.
+func (d *selfDefenseController) noteLocalAttack(attackerNpcID, attackerPlayerID uint32,
+	now time.Time) {
+
+	if d == nil || d.bot == nil || attackerNpcID == 0 || attackerPlayerID == 0 || now.IsZero() {
+		return
+	}
+	if !d.bot.config.CombatShadow || !d.bot.config.CombatCast {
+		return
+	}
+	mapID := int32(0)
+	if d.bot.world != nil {
+		mapID = d.bot.world.MapTemplateID()
+	}
+	if mapID <= 0 {
+		return
+	}
+	changed := d.retaliation.attackerNpcID != attackerNpcID
+	d.retaliation.attackerNpcID = attackerNpcID
+	d.retaliation.attackerPlayerID = attackerPlayerID
+	d.retaliation.mapTemplateID = mapID
+	d.retaliation.lastHitAt = now
+	d.retaliation.releasing = false
+	d.retaliation.releaseAttempts = 0
+	if changed {
+		d.retaliation.pkSendAttempts = 0
+		d.retaliation.pkAckDeadline = time.Time{}
+		d.retaliation.pkWantState = 0
+		d.retaliation.announced = false
+	}
+	if d.bot.scheduler != nil {
+		d.bot.scheduler.RearmTask(TaskIDSelfDefense, "self_defense_local_attack")
+	}
+}
+
+// retaliationFresh cho biết cửa sổ đánh trả còn hiệu lực.
+func (d *selfDefenseController) retaliationFresh(now time.Time) bool {
+	if d == nil || d.retaliation.attackerNpcID == 0 || d.retaliation.lastHitAt.IsZero() {
+		return false
+	}
+	if d.bot == nil || d.bot.world == nil ||
+		d.bot.world.MapTemplateID() != d.retaliation.mapTemplateID {
+		return false
+	}
+	age := now.Sub(d.retaliation.lastHitAt)
+	return age >= 0 && age <= selfDefenseRetaliationWindow
+}
+
+// RetaliationTarget trả về kẻ tấn công đang được phép đánh trả.
+//
+// Bộ chọn mục tiêu dùng nó để MỞ NGOẠI LỆ đúng một người: mọi người chơi khác
+// vẫn bị chặn như cũ, kể cả khi chế độ PK hiện tại về nguyên tắc cho phép đánh
+// họ.
+func (d *selfDefenseController) RetaliationTarget(now time.Time) (uint32, bool) {
+	if d == nil || !d.retaliationFresh(now) {
+		return 0, false
+	}
+	if d.bot == nil || d.bot.world == nil {
+		return 0, false
+	}
+	attacker, known := d.bot.world.Entity(d.retaliation.attackerNpcID)
+	if !known || attacker.ID == 0 || attacker.Kind != 1 ||
+		attacker.PlayerID != d.retaliation.attackerPlayerID || attacker.Dead || attacker.Reviving {
+		return 0, false
+	}
+	return d.retaliation.attackerNpcID, true
+}
+
+// clearRetaliation xoá trạng thái đánh trả. Dùng khi phiên đóng hoặc khi một sự
+// vụ toàn hạm đội tiếp quản.
+func (d *selfDefenseController) clearRetaliation() {
+	if d == nil {
+		return
+	}
+	d.retaliation = selfDefenseRetaliation{}
+}
+
+// reconcileRetaliation quyết định lượt cho đường đánh trả tại chỗ.
+//
+// KHÔNG chiếm bộ lập lịch (ownsScheduler) và KHÔNG giữ lease khi không cần gửi
+// gói. Đây là điểm khác cốt lõi với đường sự vụ toàn hạm đội: nhân vật vẫn phải
+// chạy được các task chiến đấu để thật sự đánh trả, mà những task đó cần
+// LeaseAction. Giữ lease ở đây là bot đổi xong chế độ PK rồi đứng nhìn.
+//
+// Trả (đánh giá, true) khi đường này quyết định lượt.
+func (d *selfDefenseController) reconcileRetaliation(context TaskContext) (TaskEvaluation, bool) {
+	if d == nil || d.bot == nil || d.bot.send == nil ||
+		!d.bot.config.CombatShadow || !d.bot.config.CombatCast {
+		return TaskEvaluation{}, false
+	}
+	if d.ownsScheduler || d.retiringGeneration != 0 {
+		return TaskEvaluation{}, false
+	}
+	if d.retaliation.attackerNpcID == 0 {
+		return TaskEvaluation{}, false
+	}
+	if d.bot.sessionRecoveryReason != "" || d.bot.lifecycleBlocked || d.bot.postRevivePending ||
+		d.bot.CharacterLifeState() != CharacterLifeAlive {
+		return TaskEvaluation{}, false
+	}
+
+	if !d.retaliationFresh(context.Now) {
+		// Hết hạn: trả chế độ về Hoà Bình rồi mới buông. Bỏ qua bước này là để
+		// nhân vật mang chế độ PK mở suốt phiên và ai đi ngang cũng đánh được nó.
+		if d.pkModeKnown && d.pkMode != gspk.StatePractice &&
+			d.retaliation.releaseAttempts < selfDefenseRetaliationPKAttempts {
+			d.retaliation.releasing = true
+			return TaskEvaluation{Status: TaskStatusReady,
+				TriggerReason:  "self_defense_retaliation_release_due",
+				RequiredLeases: []LeaseKind{LeaseAction}}, true
+		}
+		d.clearRetaliation()
+		return TaskEvaluation{}, false
+	}
+
+	if !d.pkModeKnown {
+		return TaskEvaluation{Status: TaskStatusWaitingData,
+			TriggerReason:  "self_defense_retaliation_pk_mode_unknown",
+			BlockReason:    "pk_mode_snapshot_pending",
+			NextEligibleAt: context.Now.Add(selfDefensePollInterval)}, true
+	}
+	if d.pkMode == d.retaliationPKState() {
+		// Chế độ đã đúng: buông lease cho làn chiến đấu làm việc của nó.
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "self_defense_retaliation_engaged",
+			BlockReason:    "combat_controller_owns_attack",
+			NextEligibleAt: context.Now.Add(selfDefensePollInterval)}, true
+	}
+	if !d.retaliation.pkAckDeadline.IsZero() && context.Now.Before(d.retaliation.pkAckDeadline) {
+		return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+			TriggerReason:  "self_defense_retaliation_pk_ack_pending",
+			BlockReason:    "pk_mode_ack_pending",
+			NextEligibleAt: minTime(context.Now.Add(selfDefensePollInterval), d.retaliation.pkAckDeadline)}, true
+	}
+	if d.retaliation.pkSendAttempts >= selfDefenseRetaliationPKAttempts {
+		// Server không đổi chế độ. Đừng gửi thêm; vẫn giữ ngoại lệ mục tiêu để
+		// nếu chế độ hiện tại đã đủ đánh thì bot vẫn đánh trả được.
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "self_defense_retaliation_pk_mode_refused",
+			BlockReason:    "pk_mode_change_not_acknowledged",
+			NextEligibleAt: context.Now.Add(selfDefensePollInterval)}, true
+	}
+	return TaskEvaluation{Status: TaskStatusReady,
+		TriggerReason:  "self_defense_retaliation_pk_enable_due",
+		RequiredLeases: []LeaseKind{LeaseAction}}, true
+}
+
+// stepRetaliation gửi đúng một gói đổi chế độ PK mỗi lượt.
+func (d *selfDefenseController) stepRetaliation(context TaskStepContext) (TaskStepResult, bool) {
+	if d == nil || d.bot == nil || d.bot.send == nil || d.ownsScheduler ||
+		d.retiringGeneration != 0 || d.retaliation.attackerNpcID == 0 {
+		return TaskStepResult{}, false
+	}
+	if d.retaliation.releasing {
+		return d.sendRetaliationFlag(context, gspk.StatePractice), true
+	}
+	if !d.retaliationFresh(context.Now) {
+		return TaskStepResult{}, false
+	}
+	if d.pkModeKnown && d.pkMode == d.retaliationPKState() {
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "self_defense_retaliation_engaged",
+			NextEligibleAt: context.Now.Add(selfDefensePollInterval)}, true
+	}
+	return d.sendRetaliationFlag(context, d.retaliationPKState()), true
+}
+
+func (d *selfDefenseController) sendRetaliationFlag(context TaskStepContext,
+	state uint8) TaskStepResult {
+
+	packet := gspk.BuildFlag(state)
+	if packet == nil {
+		d.clearRetaliation()
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "self_defense_retaliation_invalid_pk_state"}
+	}
+	if err := d.bot.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason:  "self_defense_retaliation_send_throttled",
+				NextEligibleAt: context.Now.Add(250 * time.Millisecond)}
+		}
+		if state == gspk.StatePractice {
+			d.retaliation.releaseAttempts++
+		} else {
+			d.retaliation.pkSendAttempts++
+		}
+		d.bot.log.Error("SELF_DEFENSE_RETALIATION_PK_SEND_FAIL", "pk_state", state,
+			"attacker_npc_id", d.retaliation.attackerNpcID, "error", err)
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason:  "self_defense_retaliation_pk_send_failed",
+			BlockReason:    err.Error(),
+			NextEligibleAt: context.Now.Add(selfDefensePKRetryGap)}
+	}
+	if state == gspk.StatePractice {
+		d.retaliation.releaseAttempts++
+	} else {
+		d.retaliation.pkSendAttempts++
+	}
+	d.retaliation.pkAckDeadline = context.Now.Add(selfDefensePKAckWait)
+	if !d.retaliation.announced && state != gspk.StatePractice {
+		d.retaliation.announced = true
+		d.bot.log.Event("SELF_DEFENSE_RETALIATION_STARTED",
+			"attacker_npc_id", d.retaliation.attackerNpcID,
+			"attacker_player_id", d.retaliation.attackerPlayerID,
+			"map_id", d.retaliation.mapTemplateID, "outbound", false)
+	}
+	d.bot.log.Event("SELF_DEFENSE_RETALIATION_PK_SENT", "pk_state", state,
+		"attacker_npc_id", d.retaliation.attackerNpcID,
+		"attempt", d.retaliation.pkSendAttempts+d.retaliation.releaseAttempts,
+		"bytes", len(packet), "outbound", true)
+	return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		TriggerReason:  "self_defense_retaliation_pk_ack_pending",
+		BlockReason:    "pk_mode_ack_pending",
+		NextEligibleAt: context.Now.Add(selfDefensePollInterval)}
+}
+
+// retaliationPKState chốt chế độ PK cho lượt đánh trả tại chỗ và giữ tới hết
+// lượt. Xem defensePKState về cách chọn giữa PK phe và PK bang hội.
+func (d *selfDefenseController) retaliationPKState() uint8 {
+	if d == nil {
+		return gspk.StateTong
+	}
+	if d.retaliation.pkWantState != 0 {
+		return d.retaliation.pkWantState
+	}
+	state := d.defensePKState(d.retaliation.attackerNpcID)
+	d.retaliation.pkWantState = state
+	return state
+}
+
+// defensePKState chọn giữa PK PHE và PK BANG HỘI.
+//
+// Yêu cầu vận hành là "chuyển sang PK bang hội hoặc phe", không phải Đồ Sát.
+// Hai chế độ này khác nhau ở phạm vi bắn nhầm:
+//
+//   - StateCamp cho đánh người KHÁC PHE. Hẹp nhất, và đủ khi kẻ tấn công đúng là
+//     phe đối địch — hạm đội có ba bang Tống và ba bang Kim, nên chế độ này
+//     không bao giờ cho bot đánh nhầm bot cùng phe.
+//   - StateTong cho đánh mọi người KHÔNG CÙNG BANG. Rộng hơn, nhưng là chế độ
+//     DUY NHẤT phủ được kẻ tấn công cùng phe — đúng trường hợp một GM hay một
+//     người chơi ngoài hạm đội bật đồ sát rồi đánh vào bãi luyện.
+//
+// Chọn StateCamp khi doanh trại của kẻ tấn công được xác nhận là đối địch, lui
+// về StateTong trong mọi trường hợp còn lại. Không bao giờ chọn StateButcher:
+// nó dồn sát khí và cho phép đánh cả bot cùng bang.
+func (d *selfDefenseController) defensePKState(attackerNpcID uint32) uint8 {
+	if d == nil || d.bot == nil || d.bot.world == nil || attackerNpcID == 0 {
+		return gspk.StateTong
+	}
+	self, known := d.bot.world.Self()
+	if !known || !self.HasCurrentCamp {
+		return gspk.StateTong
+	}
+	attacker, found := d.bot.world.Entity(attackerNpcID)
+	if !found || !attacker.HasCurrentCamp {
+		return gspk.StateTong
+	}
+	if hostile, resolved := phase6CurrentCampHostility(self.CurrentCamp, attacker.CurrentCamp); resolved && hostile {
+		return gspk.StateCamp
+	}
+	return gspk.StateTong
+}

@@ -49,7 +49,7 @@ const (
 	selfDefenseStagger
 	selfDefenseTravel
 	selfDefenseFormation
-	selfDefenseEnableButcher
+	selfDefenseEnablePK
 	selfDefenseCombat
 	selfDefenseReleasePK
 	selfDefenseReturnHome
@@ -63,8 +63,8 @@ func (stage selfDefenseStage) String() string {
 		return "travel_map"
 	case selfDefenseFormation:
 		return "formation_move"
-	case selfDefenseEnableButcher:
-		return "enable_butcher"
+	case selfDefenseEnablePK:
+		return "enable_pk_mode"
 	case selfDefenseCombat:
 		return "combat_active"
 	case selfDefenseReleasePK:
@@ -110,6 +110,9 @@ type selfDefenseController struct {
 	pkSendAttempts int
 	pkAckDeadline  time.Time
 	pkNextEnsureAt time.Time
+	// pkWantState là chế độ PK đã chốt cho lượt phản kháng hiện tại: 0 nghĩa là
+	// chưa chốt. Xem desiredPKState.
+	pkWantState uint8
 
 	pkResetRequestID           string
 	pkResetRequestedAt         time.Time
@@ -120,6 +123,10 @@ type selfDefenseController struct {
 	pkResetRetryExpected       int32
 	pkResetSubmitAttempts      int
 	pkResetNextAt              time.Time
+
+	// retaliation là đường đánh trả TẠI CHỖ, độc lập với sự vụ toàn hạm đội.
+	// Xem self_defense_retaliate.go.
+	retaliation selfDefenseRetaliation
 }
 
 func newSelfDefenseController(bot *Bot) *selfDefenseController {
@@ -256,8 +263,14 @@ func (d *selfDefenseController) reconcile(context TaskContext) TaskEvaluation {
 			return d.retirementEvaluation(context)
 		}
 		d.teardown(context.Now, "incident_expired")
+		// Không có sự vụ toàn hạm đội, nhưng chính mình vừa bị người chơi khác
+		// đánh: bật Đồ Sát tại chỗ rồi đánh trả, không gọi ai tới.
+		if evaluation, handled := d.reconcileRetaliation(context); handled {
+			return evaluation
+		}
 		return taskNotApplicable("no_active_defense_incident")
 	}
+	d.clearRetaliation()
 	if incident.Generation == d.completedGeneration {
 		return taskNotApplicable("defense_incident_complete_or_skipped")
 	}
@@ -351,11 +364,11 @@ func (d *selfDefenseController) reconcile(context TaskContext) TaskEvaluation {
 		d.transition(context.Now, selfDefenseTravel, "map_mismatch")
 	}
 	if d.stage == selfDefenseCombat && d.bot.world.MapTemplateID() == d.incident.MapTemplateID &&
-		!d.butcherModeConfirmed() &&
+		!d.defensePKModeConfirmed() &&
 		(d.pkNextEnsureAt.IsZero() || !context.Now.Before(d.pkNextEnsureAt)) {
 		d.pkSendAttempts = 0
 		d.pkAckDeadline = time.Time{}
-		d.transition(context.Now, selfDefenseEnableButcher, "pk_mode_not_butcher")
+		d.transition(context.Now, selfDefenseEnablePK, "pk_mode_not_engaged")
 	}
 
 	switch d.stage {
@@ -368,8 +381,8 @@ func (d *selfDefenseController) reconcile(context TaskContext) TaskEvaluation {
 		return d.readyEvaluation("defense_stagger_complete")
 	case selfDefenseTravel, selfDefenseFormation:
 		return d.waitOrReadyEvaluation(context, d.stage.String())
-	case selfDefenseEnableButcher:
-		if d.butcherModeConfirmed() {
+	case selfDefenseEnablePK:
+		if d.defensePKModeConfirmed() {
 			d.transition(context.Now, selfDefenseCombat, "pk_mode_confirmed")
 			return d.combatEvaluation(context)
 		}
@@ -453,6 +466,9 @@ func (d *selfDefenseController) retirementEvaluation(context TaskContext) TaskEv
 func (d *selfDefenseController) step(context TaskStepContext) TaskStepResult {
 	retiring := d != nil && d.retiringGeneration != 0 &&
 		(d.stage == selfDefenseReleasePK || d.stage == selfDefenseReturnHome)
+	if result, handled := d.stepRetaliation(context); handled {
+		return result
+	}
 	if d == nil || !d.ownsScheduler || !retiring && !d.incident.Active(context.Now) {
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "defense_incident_inactive"}
@@ -474,8 +490,8 @@ func (d *selfDefenseController) step(context TaskStepContext) TaskStepResult {
 		return d.stepTravel(context)
 	case selfDefenseFormation:
 		return d.stepFormation(context)
-	case selfDefenseEnableButcher:
-		return d.stepEnableButcher(context)
+	case selfDefenseEnablePK:
+		return d.stepEnablePK(context)
 	case selfDefenseCombat:
 		return d.stepPKReset(context)
 	case selfDefenseReleasePK:
@@ -534,7 +550,7 @@ func (d *selfDefenseController) stepFormation(context TaskStepContext) TaskStepR
 		if d.bot.mover.Busy() {
 			d.bot.mover.Stop(context.Now, "self_defense_formation_timeout")
 		}
-		d.transition(context.Now, selfDefenseEnableButcher, "formation_timeout_bounded")
+		d.transition(context.Now, selfDefenseEnablePK, "formation_timeout_bounded")
 		return TaskStepResult{Status: TaskStatusReady, TriggerReason: "defense_formation_timeout",
 			PeriodKey: d.periodKey(), Result: d.stage.String()}
 	}
@@ -551,7 +567,7 @@ func (d *selfDefenseController) stepFormation(context TaskStepContext) TaskStepR
 		if d.bot.mover.Busy() {
 			d.bot.mover.Stop(context.Now, "self_defense_formation_reached")
 		}
-		d.transition(context.Now, selfDefenseEnableButcher, "formation_reached")
+		d.transition(context.Now, selfDefenseEnablePK, "formation_reached")
 		return TaskStepResult{Status: TaskStatusReady, TriggerReason: "defense_formation_reached",
 			PeriodKey: d.periodKey(), Result: d.stage.String()}
 	}
@@ -564,14 +580,22 @@ func (d *selfDefenseController) stepFormation(context TaskStepContext) TaskStepR
 		context.Now.Add(selfDefensePollInterval), true)
 }
 
-func (d *selfDefenseController) stepEnableButcher(context TaskStepContext) TaskStepResult {
-	if d.butcherModeConfirmed() {
+func (d *selfDefenseController) stepEnablePK(context TaskStepContext) TaskStepResult {
+	if d.defensePKModeConfirmed() {
 		d.transition(context.Now, selfDefenseCombat, "pk_mode_already_confirmed")
 		return TaskStepResult{Status: TaskStatusWaitingExternal,
 			TriggerReason: "defense_combat_active", NextEligibleAt: context.Now.Add(selfDefensePollInterval),
 			PeriodKey: d.periodKey()}
 	}
-	if err := d.bot.send.Send(gspk.BuildButcherFlag()); err != nil {
+	want := d.desiredPKState()
+	packet := gspk.BuildFlag(want)
+	if packet == nil {
+		d.transition(context.Now, selfDefenseCombat, "pk_state_invalid")
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
+			TriggerReason: "defense_combat_active", NextEligibleAt: context.Now.Add(selfDefensePollInterval),
+			PeriodKey: d.periodKey()}
+	}
+	if err := d.bot.send.Send(packet); err != nil {
 		if SendThrottled(err) {
 			return d.waitStep("defense:pk_send", "send_throttled",
 				context.Now.Add(250*time.Millisecond), true)
@@ -584,8 +608,8 @@ func (d *selfDefenseController) stepEnableButcher(context TaskStepContext) TaskS
 	}
 	d.pkSendAttempts++
 	d.pkAckDeadline = context.Now.Add(selfDefensePKAckWait)
-	d.bot.log.Event("SELF_DEFENSE_PK_BUTCHER_SENT", "generation", d.incident.Generation,
-		"attempt", d.pkSendAttempts, "bytes", 5, "outbound", true)
+	d.bot.log.Event("SELF_DEFENSE_PK_MODE_SENT", "generation", d.incident.Generation,
+		"pk_state", want, "attempt", d.pkSendAttempts, "bytes", len(packet), "outbound", true)
 	return d.waitStep("defense:pk_ack", "packet_sent",
 		context.Now.Add(selfDefensePollInterval), true)
 }
@@ -833,6 +857,8 @@ func (d *selfDefenseController) acceptIncident(incident adminqueue.DefenseIncide
 	d.incident = incident
 	d.stage = selfDefenseStagger
 	d.stageSince = now
+	// Sự vụ mới thì chọn lại chế độ PK từ đầu: kẻ tấn công khác, doanh trại khác.
+	d.pkWantState = 0
 	d.bot.log.Event("SELF_DEFENSE_INCIDENT_ACCEPTED", "generation", incident.Generation,
 		"request", incident.RequestID, "map_id", incident.MapTemplateID,
 		"x", incident.X, "y", incident.Y, "attacker_npc_id", incident.AttackerNPCID,
@@ -875,8 +901,15 @@ func (d *selfDefenseController) beginRetirement(now time.Time, reason string, re
 	d.completedGeneration = d.incident.Generation
 	d.retireReason = reason
 	d.retireToHome = returnHome
+	// Bị gọi đi TỪ BÃI LUYỆN thì lui về BÃI, không lui về thôn nhà.
+	//
+	// Về thôn là một chuyến đi phù nữa, và tuyến luyện cấp sẽ kéo ngược ra ngay
+	// nhịp sau — đúng cái dao động luyện cấp ↔ về nhà đã đo được trên phase18.
+	// Cứ đứng yên tại chỗ, FUTURE_TRAIN_MOVE_ROUTE tự đưa nhân vật về chỗ đứng
+	// của nó.
 	if returnHome && (d.bot.config.HomeMapID <= 0 || d.bot.world == nil ||
-		d.bot.world.MapTemplateID() == d.bot.config.HomeMapID) {
+		d.bot.world.MapTemplateID() == d.bot.config.HomeMapID ||
+		d.bot.training.HasTrainingAssignment()) {
 		d.retireToHome = false
 	}
 	d.ownsScheduler = true
@@ -981,7 +1014,7 @@ func (d *selfDefenseController) transition(now time.Time, stage selfDefenseStage
 		d.bot.traveler.Reset(now, "self_defense_formation")
 		d.stageDeadline = boundedDefenseDeadline(now, selfDefenseFormationLimit,
 			d.incident.DeadlineUnixNano)
-	case selfDefenseEnableButcher:
+	case selfDefenseEnablePK:
 		d.stageDeadline = boundedDefenseDeadline(now, 3*selfDefensePKAckWait+2*selfDefensePKRetryGap,
 			d.incident.DeadlineUnixNano)
 		d.pkAckDeadline = time.Time{}
@@ -1019,6 +1052,54 @@ func (d *selfDefenseController) startBlocker(view TaskSnapshotView, now time.Tim
 	if b.sessionRecoveryReason != "" || b.lifecycleBlocked || b.postRevivePending ||
 		b.CharacterLifeState() != CharacterLifeAlive {
 		return "character_not_stable"
+	}
+	if reason := b.selfDefenseBusyReason(); reason != "" {
+		return reason
+	}
+	return ""
+}
+
+// selfDefenseBusyReason nói vì sao nhân vật này KHÔNG rảnh để được gọi lên đánh
+// tiếp viện.
+//
+// Yêu cầu vận hành là "call thêm các team trong bang ĐANG RẢNH". Không có bộ lọc
+// này thì một sự vụ kéo cả nhân vật đang trong phòng Mật Thất, đang giữ lượt lò
+// rèn, hay đang dở nghi thức lập tộc ra ngoài — và những việc đó đều mất trắng
+// khi bị cắt ngang, khác hẳn một vòng dọn quái bỏ dở.
+//
+// Ba nhóm, theo đúng thứ tự thiệt hại nếu cắt ngang:
+//
+//   - Đang trong một phiên có phòng/lượt riêng: Mật Thất Du Long, lò rèn.
+//   - Đang giữ một giao dịch vật phẩm hoặc một cổng ngữ cảnh chưa nhả.
+//   - Chưa xong chuỗi việc cá nhân bắt buộc — nhân vật còn đang chế đồ thì mang
+//     ra trận cũng không đánh được gì.
+func (b *Bot) selfDefenseBusyReason() string {
+	if b == nil {
+		return "bot_unavailable"
+	}
+	if b.youlong != nil && b.youlong.Active() {
+		return "youlong_session_active"
+	}
+	if b.forge != nil && b.forge.Active() {
+		return "forge_session_active"
+	}
+	if b.onboarder != nil && b.onboarder.Active() {
+		return "onboarding_active"
+	}
+	if b.organizer != nil && b.organizer.RitualActive() {
+		return "organization_ritual_active"
+	}
+	if b.itemWorkflowInFlight() {
+		return "item_workflow_in_flight"
+	}
+	if b.contextGate != nil && b.contextGate.State().Held() {
+		return "runtime_context_held"
+	}
+	if b.planner != nil && b.planner.Blocking() {
+		return "mandatory_skill_planner_pending"
+	}
+	if b.progressionWaveStage != 0 && b.progressionWaveStage < progressionWaveYoulong {
+		return "personal_progression_pending:" + b.progressionWaveStage.String()
 	}
 	return ""
 }
@@ -1083,8 +1164,36 @@ func (d *selfDefenseController) CombatAnchor(now time.Time) (gsworld.Position, b
 	return gsworld.Position{X: d.incident.X, Y: d.incident.Y}, true
 }
 
-func (d *selfDefenseController) butcherModeConfirmed() bool {
-	return d.pkModeConfirmed(gspk.StateButcher)
+// defensePKModeConfirmed kiểm chế độ PK mà LƯỢT NÀY cần.
+//
+// Không dùng Đồ Sát nữa. Yêu cầu vận hành là chuyển sang PK BANG HỘI hoặc PHE:
+// hai chế độ đó cho phép đánh kẻ tấn công mà KHÔNG cho phép đánh nhầm đồng đội
+// cùng bang, và không dồn sát khí như Đồ Sát. Xem defensePKState.
+func (d *selfDefenseController) defensePKModeConfirmed() bool {
+	return d.pkModeConfirmed(d.desiredPKState())
+}
+
+// desiredPKState chốt chế độ PK cho lượt phản kháng hiện tại và giữ nguyên tới
+// hết lượt.
+//
+// Chốt lại chứ không tính lại mỗi nhịp: quan sát doanh trại của kẻ tấn công tới
+// muộn hoặc mất đi sẽ làm chế độ mong muốn nhảy qua lại, và mỗi lần nhảy là một
+// gói đổi chế độ nữa gửi lên server.
+func (d *selfDefenseController) desiredPKState() uint8 {
+	if d == nil {
+		return gspk.StateTong
+	}
+	if d.pkWantState != 0 {
+		return d.pkWantState
+	}
+	state := d.defensePKState(d.incident.AttackerNPCID)
+	d.pkWantState = state
+	if d.bot != nil && d.bot.log != nil {
+		d.bot.log.Event("SELF_DEFENSE_PK_MODE_CHOSEN", "generation", d.incident.Generation,
+			"pk_state", state, "camp_mode", state == gspk.StateCamp,
+			"attacker_npc_id", d.incident.AttackerNPCID, "outbound", false)
+	}
+	return state
 }
 
 // pkModeConfirmed cho biết server đã xác nhận chế độ PK mong muốn TRÊN ĐÚNG
@@ -1168,7 +1277,7 @@ func (d *selfDefenseController) pkAckWaitActive(now time.Time) bool {
 	if d == nil || d.pkAckDeadline.IsZero() || !now.Before(d.pkAckDeadline) {
 		return false
 	}
-	return d.stage == selfDefenseEnableButcher || d.stage == selfDefenseReleasePK
+	return d.stage == selfDefenseEnablePK || d.stage == selfDefenseReleasePK
 }
 
 func (d *selfDefenseController) periodKey() string {
@@ -1266,9 +1375,18 @@ func (b *Bot) selfDefenseTrainEvidence(now time.Time) (string, uint32, bool) {
 		// between packs, so its authoritative binding is sufficient evidence.
 		return "team_binding", 0, true
 	case TeamPurposeNone, TeamPurposeNormalGroup:
-		// The currently deployed open-world combat path predates the TRAIN task
-		// owner. Require a fresh, held hostile NPC target so ordinary player PK or
-		// a stale normal-party binding cannot summon the licensed fleet.
+		// Đang ĐỨNG TRÊN BÃI LUYỆN của mình thì bị đánh ở đây là bị đánh khi đang
+		// luyện cấp, kể cả lúc chưa giữ mục tiêu quái nào.
+		//
+		// Đây là chỗ bịt kín cả cơ chế gọi viện: điều kiện cũ đòi một mục tiêu
+		// quái TƯƠI đang được giữ, mà nhân vật đứng chờ quái hồi thì không có.
+		// Log 24/08/2026 không có lấy một sự vụ nào được đăng — 221 lượt
+		// SELF_DEFENSE vào NOT_APPLICABLE với no_active_defense_incident.
+		if b.training != nil && b.training.OnTrainingRoute() {
+			return "training_route", 0, true
+		}
+		// Ngoài bãi luyện thì vẫn đòi mục tiêu quái tươi, để một trận PK ngoài
+		// đường hay một ràng buộc PT cũ không gọi được cả hạm đội.
 		targetID, active := b.phase6OpenWorldTrainTarget(now)
 		return "phase6_hostile_npc", targetID, active
 	default:

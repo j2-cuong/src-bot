@@ -10,6 +10,12 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsteam"
 )
 
+// maxKinRelocationAttempts là số lần thử đưa tộc trưởng rời Dương Châu trước
+// khi bỏ hẳn chuyến đi. Mỗi lượt kéo dài TravelTimeout (180 giây) và cứ 3 lượt
+// lại thêm một quãng nghỉ SyncTimeout, nên 6 lượt là hơn 20 phút — quá đủ cho
+// một chuyến đi lẽ ra chỉ mất vài chục giây.
+const maxKinRelocationAttempts = 6
+
 // kinState là bước hiện tại của việc lập một tộc.
 type kinState int
 
@@ -709,6 +715,34 @@ func (c *Coordinator) stepKinReturn(kin *kinRuntime, leader *roleState, now time
 				return Plan{Hold: true, State: kin.state.String()}
 			}
 			kin.relocationAttempts++
+			// Phân tán là việc DỌN DẸP, không phải điều kiện của bang.
+			//
+			// Bước này chỉ đưa tộc trưởng rời Dương Châu sau nghi thức lập tộc.
+			// Nhưng kinFoundationReady lại đòi relocationDone, mà tongTaskPending
+			// và stepTong đều đi qua cổng đó — nên một chuyến đi không bao giờ
+			// tới đích sẽ giam cả BANG ở wait_kins vĩnh viễn. Bản trước không có
+			// trần: cứ hết hạn là đổi map rồi thử lại, không đường nào thoát.
+			//
+			// Đo trên log 24/08/2026: tộc HuyếtẢnh của bang chủ TâyĐộc nằm ở
+			// return_travel từ 12:35:07 tới hết phiên, và bang HắcMinh không bao
+			// giờ được lập — kéo theo 4 tộc (HuyếtẢnh, MaDiễm, UMinh, VôThường)
+			// không vào được bang.
+			//
+			// Hết lượt thì bỏ chuyến đi và đi tiếp: chuyển sang kinReturnRelease
+			// để giải tán PT vận chuyển đúng quy trình, ở đó relocationDone được
+			// bật và tộc trở lại kinInviteMembers. Tộc trưởng đứng lại Dương Châu
+			// là một khiếm khuyết về chỗ đứng; giam cả bang mới là lỗi.
+			if kin.relocationAttempts >= maxKinRelocationAttempts {
+				c.log("ORG_KIN_RELOCATION_ABANDONED", "kin", kin.spec.Name,
+					"leader", kin.spec.LeaderName,
+					"attempts", kin.relocationAttempts,
+					"map_id", kin.returnMapID,
+					"leader_map_id", snapshot.MapTemplateID,
+					"action", "release_transport_and_continue")
+				c.setKinState(kin, kinReturnRelease, now, "relocation_abandoned")
+				return Plan{Hold: true, State: kin.state.String(),
+					Reason: "relocation_abandoned"}
+			}
 			leaderArrived := snapshot.MapTemplateID == kin.returnMapID
 			if !leaderArrived {
 				kin.returnMapID = c.dispersalMapForRole(kin.spec.LeaderName, kin.relocationAttempts)

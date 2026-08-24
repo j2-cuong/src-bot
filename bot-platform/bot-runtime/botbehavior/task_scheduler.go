@@ -2034,10 +2034,33 @@ func knownLeaseKind(kind LeaseKind) bool {
 	}
 }
 
+// taskBlockReasonClass gom các lý do chặn TẠM THỜI cùng một họ về một nhãn, chỉ
+// dùng cho việc so sánh "có đáng ghi log không". Dòng log vẫn in lý do thật.
+//
+// item_or_instance_transaction_in_flight và item_or_dialog_lease_in_flight là
+// hai cách nói của cùng một câu: làn item đang bận, quay lại sau. Chúng thay
+// nhau mỗi nhịp khi làn item chuyền tay giữa một luồng đang chạy và một chủ
+// lease, nên tự chúng sinh ra một "thay đổi" giả ở MỖI nhịp dù task đứng yên.
+//
+// Đo trên log 24/08/2026, riêng file bots-...-005.log (2 phút): USE_QIANKUN_
+// TALISMAN sinh 3.833 dòng PARKED->PARKED chỉ vì hai chuỗi này đổi chỗ cho nhau
+// — chiếm phần lớn TASK_STATE_CHANGE của cả file. Đó là lý do bots.log xoay
+// vòng sau mỗi ~2 phút ở mức 67MB và không còn dùng để lần lại việc gì được.
+func taskBlockReasonClass(reason string) string {
+	trimmed := strings.TrimPrefix(reason, "profile_not_ready:")
+	if activityReadinessTemporaryAdmissionBlock(trimmed) {
+		return "temporary_admission_block"
+	}
+	return reason
+}
+
 func significantTaskChange(oldState, newState TaskRuntimeState) bool {
 	if oldState.Status != newState.Status ||
-		oldState.BlockReason != newState.BlockReason ||
 		oldState.Generation != newState.Generation {
+		return true
+	}
+	// Trạng thái không đổi thì chỉ một lý do chặn khác HỌ mới đáng ghi.
+	if taskBlockReasonClass(oldState.BlockReason) != taskBlockReasonClass(newState.BlockReason) {
 		return true
 	}
 	// Snapshot revisions advance for every nearby NPC packet. Logging that

@@ -842,6 +842,12 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.mover != nil && b.mover.Busy() {
 			return taskMovementPolling(context, "follow_movement_pending")
 		}
+		// Đứng yên đúng chỗ rồi thì chờ tới nhịp xem xét, đừng quay vòng
+		// READY->COOLDOWN->READY ở tần số của bộ lập lịch.
+		if due, ready := b.follower.NextDecisionAt(context.Now); !ready {
+			return TaskEvaluation{Status: TaskStatusCooldown,
+				TriggerReason: "follow_recheck_pending", NextEligibleAt: due}
+		}
 		return taskReady("remote_team_leader")
 	case TaskIDUseQianKunTalisman:
 		if b.follower == nil {
@@ -1843,6 +1849,21 @@ func organizationTaskForReason(reason string, snapshot ServerSnapshot) TaskID {
 	}
 }
 
+// craftReadinessMissingRecipe trả về công thức mà chính bộ đo của task chế đồ
+// đang chờ được học. Dùng currentEquipmentCraftReadiness chứ không gọi thẳng
+// equipmentReadinessExhaustive: đó đúng là hàm mà reconcileCurrentEquipmentCraft
+// dùng để quyết định PARKED, nên hai bên không thể lệch nhau nữa.
+func (b *Bot) craftReadinessMissingRecipe(snapshot ServerSnapshot) (uint16, bool) {
+	if b == nil || b.crafter == nil {
+		return 0, false
+	}
+	readiness := b.currentEquipmentCraftReadiness(snapshot)
+	if readiness.recipe.ID != 0 && !b.crafter.knownRecipes[readiness.recipe.ID] {
+		return readiness.recipe.ID, true
+	}
+	return 0, false
+}
+
 func (b *Bot) reconcileRecipeClaim(snapshot ServerSnapshot, context TaskContext) TaskEvaluation {
 	_, missing := b.requiredMissingRecipe(snapshot)
 	if context.State.Receipt != "" {
@@ -2129,12 +2150,26 @@ func (b *Bot) requiredMissingRecipe(snapshot ServerSnapshot) (uint16, bool) {
 			!snapshot.Crafting.SelectedRecipeLearned {
 			return recipe.ID, true
 		}
+		// Còn ô trang bị thiếu mà công thức ĐƯỢC CHỌN đã học rồi thì việc chế đồ
+		// vẫn có thể đang tắc ở một công thức KHÁC — nhất là ở bước craft_equip,
+		// nơi bộ đo quét mọi ô chứ không chỉ ô được chọn.
+		//
+		// Hai thước đo trả lời ngược nhau chính là chỗ hỏng. Đo trên log
+		// 24/08/2026: CRAFT_CURRENT_LEVEL_EQUIPMENT của 95/198 nhân vật dừng hẳn ở
+		// PARKED minimum_combat_equipment_pending:recipe_not_known, trong khi
+		// CLAIM_CRAFT_RECIPE của 177 nhân vật kết ở NOT_APPLICABLE
+		// no_required_recipe_missing. Không ai đi học cái công thức đang chặn, nên
+		// bước craft_equip không bao giờ xong và cả hạm đội không tới được lò rèn.
+		//
+		// Hỏi đúng bộ đo mà task chế đồ đang dùng để hai bên nói cùng một câu.
+		if recipe, ok := b.craftReadinessMissingRecipe(snapshot); ok {
+			return recipe, true
+		}
 		return 0, false
 	}
 	if b != nil && b.progressionWaveCraftExhaustive() && b.crafter != nil {
-		readiness := b.crafter.equipmentReadinessExhaustive(taskDailyResourceProjection(snapshot))
-		if readiness.recipe.ID != 0 && !b.crafter.knownRecipes[readiness.recipe.ID] {
-			return readiness.recipe.ID, true
+		if recipe, ok := b.craftReadinessMissingRecipe(snapshot); ok {
+			return recipe, true
 		}
 		return 0, false
 	}

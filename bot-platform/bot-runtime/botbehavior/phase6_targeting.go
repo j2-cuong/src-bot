@@ -210,6 +210,15 @@ func (b *Bot) observePhase6PartyAttacker(cast gscombat.SkillCast, now time.Time)
 	if !phase6HostileCastEvidence(cast, launcher, target, now) {
 		return
 	}
+	// Đánh trả TẠI CHỖ trước, rồi mới xét tới việc gọi cả hạm đội.
+	//
+	// Hai đường độc lập nhau có chủ ý: publishSelfDefenseIncident còn đòi bằng
+	// chứng "đang luyện cấp" và đòi nhân vật có tộc/bang, nên nó im lặng đúng
+	// lúc cần nhất — nhân vật đứng một mình ở bãi và bị đánh. Đường tại chỗ chỉ
+	// cần đúng một điều kiện: vừa có người đánh mình.
+	if b.selfDefense != nil {
+		b.selfDefense.noteLocalAttack(cast.LauncherID, launcher.PlayerID, now)
+	}
 	b.publishSelfDefenseIncident(cast.LauncherID, targetNPCID, launcher, target, now)
 	key := b.phase6HostilePlayerKey()
 	party := phase6HostilePartyFor(key)
@@ -446,8 +455,13 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 	input.ExcludedNpcIDs = b.phase6BannedNpcIDs(now)
 	leaderHit, leaderHitValid := b.phase6LeaderHitTarget(now)
 	defenseTarget, defenseTargetValid := uint32(0), false
+	retaliationTarget, retaliationValid := uint32(0), false
 	if b.selfDefense != nil {
 		defenseTarget, defenseTargetValid = b.selfDefense.AttackerNPCID(now)
+		retaliationTarget, retaliationValid = b.selfDefense.RetaliationTarget(now)
+	}
+	if !defenseTargetValid && retaliationValid {
+		defenseTarget, defenseTargetValid = retaliationTarget, true
 	}
 	if lockedNpcID == 0 && defenseTargetValid {
 		input.LeaderLockNpcID = defenseTarget
@@ -455,7 +469,7 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 		input.LeaderLockNpcID = leaderHit
 	}
 	if scanAll {
-		for _, npcID := range []uint32{holdNpcID, leaderHit, defenseTarget} {
+		for _, npcID := range []uint32{holdNpcID, leaderHit, defenseTarget, retaliationTarget} {
 			if npcID == 0 || phase6CandidatePresent(input.Candidates, npcID) {
 				continue
 			}
@@ -474,12 +488,39 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 	allowRelationHostility := allowActivityHostility || b.rallyCombatAdmissionOpen(now)
 	b.phase6ApplyHostilePlayerPolicy(input.Candidates, leaderHit, leaderHitValid,
 		defenseTarget, defenseTargetValid, allowRelationHostility, now)
-	if b.training != nil && b.training.NPCOnlyTargeting(now) {
+	// Kẻ vừa đánh mình được bỏ qua bảng doanh trại. Xem TargetCandidate.ForceHostile.
+	if defenseTargetValid || retaliationValid {
 		for index := range input.Candidates {
 			candidate := &input.Candidates[index]
-			if candidate.Kind == 1 {
-				candidate.Denied = true
+			if candidate.Kind != 1 {
+				continue
 			}
+			if defenseTargetValid && candidate.NpcID == defenseTarget ||
+				retaliationValid && candidate.NpcID == retaliationTarget {
+				candidate.ForceHostile = true
+			}
+		}
+	}
+	if b.training != nil && b.training.NPCOnlyTargeting(now) {
+		// Trên tuyến luyện cấp chỉ đánh quái — TRỪ đúng người vừa đánh mình.
+		//
+		// Bản cũ chặn thẳng mọi ứng viên Kind==1 ở đây, kể cả người đã được
+		// phase6ApplyHostilePlayerPolicy cho phép vì là kẻ tấn công. Đó là nút
+		// cuối cùng làm bot đứng yên chịu đòn: mục tiêu đã chọn xong rồi bị gạch
+		// lại ngay trước khi ra quyết định.
+		for index := range input.Candidates {
+			candidate := &input.Candidates[index]
+			if candidate.Kind != 1 {
+				continue
+			}
+			if retaliationValid && candidate.NpcID == retaliationTarget ||
+				defenseTargetValid && candidate.NpcID == defenseTarget ||
+				leaderHitValid && candidate.NpcID == leaderHit {
+				candidate.KindAllowed = true
+				candidate.Denied = false
+				continue
+			}
+			candidate.Denied = true
 		}
 	}
 	input.HoldNpcID = holdNpcID
