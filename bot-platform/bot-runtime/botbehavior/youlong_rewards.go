@@ -142,11 +142,34 @@ func rollYoulongBatch(random *rand.Rand, runs int32) []youlongBatchEntry {
 		if counts[index] == 0 {
 			continue
 		}
-		entries = append(entries, youlongBatchEntry{
-			key: outcome.key, name: outcome.name, runs: counts[index],
-			reward: outcome.reward, count: outcome.count * counts[index],
-			announce: outcome.announce,
-		})
+		// TIỀN thì gộp được: cộng dồn Tiền Du Long của nhiều lượt vào một lệnh
+		// không đổi ý nghĩa gì, và đó mới là chỗ tiết kiệm cầu nối thật sự
+		// (dòng tiền chiếm 41% trọng số bảng).
+		if outcome.reward == youlongCoinItem {
+			entries = append(entries, youlongBatchEntry{
+				key: outcome.key, name: outcome.name, runs: counts[index],
+				reward: outcome.reward, count: outcome.count * counts[index],
+				announce: outcome.announce,
+			})
+			continue
+		}
+		// VẬT PHẨM thì mỗi lượt một dòng, số lượng luôn x1.
+		//
+		// Gộp lại vẫn đúng về kinh tế — bot_youlong.lua trừ nRuns lượt cho
+		// nCount món, nên hai lượt trúng thì mất hai lượt và nhận hai viên. Cái
+		// hỏng là ở CHỖ NHÌN THẤY: hai lượt trúng Huyền Tinh cấp 9 gộp thành
+		// một lệnh count=2 và MỘT dòng thông báo thế giới, đọc lên thành "một
+		// lượt ra hai viên" — thứ không bao giờ xảy ra với người chơi thật.
+		//
+		// Mà dòng thông báo đó tồn tại chính là để người chơi thật tin đây là
+		// người. Nó tự tố cáo thì thà đừng có.
+		for range counts[index] {
+			entries = append(entries, youlongBatchEntry{
+				key: outcome.key, name: outcome.name, runs: 1,
+				reward: outcome.reward, count: outcome.count,
+				announce: outcome.announce,
+			})
+		}
 	}
 	return entries
 }

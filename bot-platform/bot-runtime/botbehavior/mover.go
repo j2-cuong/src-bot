@@ -136,7 +136,8 @@ type Mover struct {
 	hasGoal bool
 	// exactGoal requires the final leg to enter the destination cell instead of
 	// accepting the normal broad arrival radius used for following players.
-	exactGoal bool
+	exactGoal        bool
+	goalArriveRadius float64
 	// keepMounted giữ bot trên lưng ngựa sau khi tới nơi. Bám theo đội trưởng
 	// thì xuống ngựa mỗi lần đuổi kịp là vô nghĩa, vài giây sau lại phải lên.
 	keepMounted bool
@@ -556,14 +557,27 @@ func (m *Mover) releaseAmbientReservation() {
 // đội trưởng vì gần như chắc chắn vài giây nữa lại phải đi tiếp.
 func (m *Mover) GoTo(now time.Time, destination mapdata.Point, keepMounted bool) bool {
 	m.releaseAmbientReservation()
-	return m.goTo(now, destination, keepMounted, false, false)
+	return m.goTo(now, destination, keepMounted, false, false, 0)
+}
+
+// GoToWithin keeps the broad arrival radius for intermediate path legs but
+// requires the final position to be within finalRadius of the requested goal.
+// Combat approach uses this to prove that a run actually entered skill range.
+func (m *Mover) GoToWithin(now time.Time, destination mapdata.Point, keepMounted bool,
+	finalRadius float64) bool {
+
+	m.releaseAmbientReservation()
+	if finalRadius < 0 {
+		finalRadius = 0
+	}
+	return m.goTo(now, destination, keepMounted, false, false, finalRadius)
 }
 
 // GoToExactCell is for service stations whose server-side proof requires the
 // character to occupy one specific map cell.
 func (m *Mover) GoToExactCell(now time.Time, destination mapdata.Point, keepMounted bool) bool {
 	m.releaseAmbientReservation()
-	return m.goTo(now, destination, keepMounted, false, true)
+	return m.goTo(now, destination, keepMounted, false, true, 0)
 }
 
 // GoToMounted giống GoTo nhưng không cho phép xuất phát trước khi server xác
@@ -571,7 +585,7 @@ func (m *Mover) GoToExactCell(now time.Time, destination mapdata.Point, keepMoun
 // hoặc tiếp tục chờ và thử lại; không có trạng thái chạy bộ đuổi theo.
 func (m *Mover) GoToMounted(now time.Time, destination mapdata.Point, keepMounted bool) bool {
 	m.releaseAmbientReservation()
-	return m.goTo(now, destination, keepMounted, true, false)
+	return m.goTo(now, destination, keepMounted, true, false, 0)
 }
 
 // normalizedDestination returns the same terrain-safe point that goTo will
@@ -599,10 +613,11 @@ func (m *Mover) goToReservedAmbientCell(now time.Time, destination mapdata.Point
 		m.rest(now, "arrived")
 		return true
 	}
-	return m.goTo(now, destination, keepMounted, false, true)
+	return m.goTo(now, destination, keepMounted, false, true, 0)
 }
 
-func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requireMounted, exactCell bool) bool {
+func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requireMounted,
+	exactCell bool, finalRadius float64) bool {
 	if m == nil || now.Before(m.nextAction) {
 		return false
 	}
@@ -620,6 +635,7 @@ func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requ
 	m.ReleaseDismountHold("journey_started")
 	m.keepMounted = keepMounted
 	m.exactGoal = exactCell
+	m.goalArriveRadius = finalRadius
 	// Only callers that explicitly need mounted travel may block on the ride ACK.
 	// Ordinary city movement still tries to mount, then falls back to running so
 	// a character without an equipped horse cannot hold the movement lease forever.
@@ -1006,7 +1022,11 @@ func (m *Mover) advance(now time.Time, self gsworld.Entity) {
 	}
 	target := m.path[m.legIndex]
 	current := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	reached := mapdata.Distance(current, target) <= m.config.ArriveRadius
+	arrivalRadius := m.config.ArriveRadius
+	if m.goalArriveRadius > 0 && m.legIndex == len(m.path)-1 {
+		arrivalRadius = m.goalArriveRadius
+	}
+	reached := mapdata.Distance(current, target) <= arrivalRadius
 	if m.exactGoal && m.legIndex == len(m.path)-1 {
 		reached = mapdata.PointToCell(current) == mapdata.PointToCell(target)
 	}
@@ -1153,6 +1173,7 @@ func (m *Mover) rest(now time.Time, reason string) {
 	m.legProtocol = 0
 	m.hasGoal = false
 	m.exactGoal = false
+	m.goalArriveRadius = 0
 	m.requireMounted = false
 	m.mountDeadline = time.Time{}
 	m.selfMissingSince = time.Time{}
@@ -1192,6 +1213,7 @@ func (m *Mover) Stop(now time.Time, reason string) {
 	m.legProtocol = 0
 	m.hasGoal = false
 	m.exactGoal = false
+	m.goalArriveRadius = 0
 	m.requireMounted = false
 	m.mountDeadline = time.Time{}
 	m.selfMissingSince = time.Time{}

@@ -477,6 +477,11 @@ func (b *Bot) stepPhase6TargetShadow(context TaskStepContext, snapshot ServerSna
 	if ttl <= 0 {
 		ttl = 2 * time.Second
 	}
+	// A two-second lease is shorter than one round-robin NPC sync on a crowded
+	// battlefield. Keep the shared target alive through the measured observation
+	// window; otherwise the same world revision expires, cannot be republished,
+	// and every member appears to lose its opponent until the next sync.
+	ttl = maxDuration(ttl, b.phase6SyncWindow())
 	next := context.Now.Add(ttl)
 	if !ok {
 		return TaskStepResult{Status: TaskStatusWaitingSnapshot, TriggerReason: "target_snapshot_incomplete",
@@ -767,8 +772,9 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 		candidates = make([]gscombat.TargetCandidate, 0, len(entities))
 	}
 	for _, entity := range entities {
+		fullIdentity := fullSyncGuaranteed || b.world.HasFullNpc(entity.ID)
 		candidates = append(candidates,
-			b.phase6TargetCandidateWithFullSync(snapshot, entity, fullSyncGuaranteed))
+			b.phase6TargetCandidateWithFullSync(snapshot, entity, fullIdentity))
 	}
 	b.phase6TargetScratch = candidates
 	input.Candidates = candidates

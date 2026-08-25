@@ -1,0 +1,148 @@
+
+  Review code BOT Kiếm Thế - 25/08/2026
+Review độc lập · 25/08/2026
+Chưa đủ an toànđể mở rộng 500 bot.
+Rà soát code hiện tại của bot-platform cùng log GameServer và log bot. Kết luận tập trung vào lỗi logic, rủi ro tài sản, admission Du Long, combat, reconnect và các điểm có thể làm hạm đội đứng im.
+        BLOCK / NO-GO
+Không nên merge/deploy bản hiện tại hoặc dùng làm bằng chứng rằng 300–500 bot PK liên tục đã an toàn.
+        Review-only: không sửa source, không tạo test.go.
+      Phạm vi
+      Tổng quan
+      Findings
+      Du Long / 500
+      Đối chiếu yêu cầu
+      Điều kiện đóng
+Phạm vi và cách đọc
+Đã đọc diff trong worktree, các path runtime liên quan và log tại server/bot. Các patch cuối của combat/training/You Long được ghi nhận sau khi soak kết thúc, vì vậy log 16:xx chỉ chứng minh soak cũ thất bại; những lỗi có thể suy ra trực tiếp từ source hiện tại mới được đánh dấu là deterministic.
+28
+file source đang modified + 1 controller mới
+16:18–16:53
+cửa sổ log server/bot được xem xét
+17:05–17:16
+thời điểm các patch cuối được ghi vào source
+        Chronology: training_controller.go (17:05), phase6_admission.go (17:06), phase6_cast.go (17:07), config.go (17:08), youlong_controller.go (17:16). Không có post-patch soak tương ứng trong tập log đã giao. task_scheduler.go và Golden Bag đã tồn tại trước soak, nên log của hai phần này là bằng chứng trực tiếp hơn.
+Kết luận điều hành
+Mức | Điểm yếu | Trạng thái review | Tác động chính | 
+CRITICAL | Golden Bag tự động mở vượt quota | Chứng minh được từ code + server Lua + log | Có thể xóa túi và chỉ trả 100 bạc khóa sau hạn mức. | 
+CRITICAL/HIGH | Timeout combat 90 giây bị admission gate phía sau khóa lại | Deterministic trong source hiện tại | PT vẫn có thể đứng im dù đã quá thời gian bỏ cuộc. | 
+HIGH | Dwell đội hình 10 giây không được enforce | Deterministic trong source hiện tại | Snapshot true lẻ mở combat; snapshot false kế tiếp lại park. | 
+HIGH | Scheduler release dependency áp dụng quá rộng | Deterministic + đã thấy 436 event | Task phụ thuộc có thể chạy khi prerequisite chưa hoàn tất. | 
+HIGH | Du Long không bảo đảm admission 500 account | Code/config hiện tại không đủ chứng minh | Map local, GS dead-end và thiếu relocation làm mất lượt. | 
+HIGH | LostFps chưa có feedback control; cấu hình combat không khớp limiter GS | Log vẫn xấu; post-patch chưa chứng minh | Tăng concurrency có thể làm tải GameServer nặng hơn. | 
+HIGH | Tài phú có đường hạ giá trị khi refresh ranking | Deterministic ở Lua; root cause runtime cần xác nhận thêm | Max wealth có thể tụt khi snapshot trang bị thiếu/incomplete. | 
+HIGH | EngagedQuota bị giữ trong lúc approach, không chỉ khi cast bay | Deterministic trong source hiện tại | Bot đang chạy tới mục tiêu có thể chiếm hết quota và làm bot khác đứng chờ. | 
+MEDIUM/HIGH | PT HồngTuyết / disconnect chưa có recovery authoritative | Log cho thấy GS split và transfer loop | Party scan local thất bại; session kết thúc theo GS exchange. | 
+MEDIUM | Engaged quota leak ở nhánh transport uncertainty và FIFO không thật sự FIFO | Deterministic trong source | Slot bị giữ tới TTL; waiter sau có thể vượt đầu hàng. | 
+Findings chi tiết
+F-01
+Golden Bag có thể tự đốt tài sản sau quotaCRITICAL
+GoldenBagController mô tả rõ mục tiêu là mở mọi túi trong inventory. Controller nhận dialog có câu hỏi chứa “Túi Phúc” và tự chọn “Đồng ý” hoặc “Ta đồng ý mở”, không có guard theo quota server, giá trị phần thưởng hay xác nhận người dùng.
+bot-runtime/botbehavior/golden_bag_controller.go:40-42, 200-225, 385-398
+Server contractserver/Gameserver/script/item/class/fudainew.lua:112-153 cho thấy sau ngưỡng 10/20, server vẫn xóa túi nhưng chỉ cộng 100 bạc khóa; dialog vẫn có lựa chọn xác nhận.
+Soak evidenceEvent stream đã gom có khoảng 3.144 GOLDEN_BAG_OPENED trên 144 nhân vật và 144 dialog confirmed; raw rotated logs có hơn 10.000 dòng, trong đó cần dedupe vì các file có thể chứa bản ghi cùng phiên.
+Tác động: mất phần thưởng phong phú/túi tồn, tăng item traffic, làm sai kỳ vọng tài phú và có thể khiến người vận hành không thể khôi phục tài sản. Đây không phải chỉ là “task chạy thành công”; nó là policy nguy hiểm khi task tự động hóa mọi confirm.
+Cần đóng trước deploy: chứng minh quota/benefit bằng snapshot authoritative; khi vượt quota phải chuyển NOT_APPLICABLE hoặc park, không tự confirm. Acceptance phải kiểm tra inventory delta và số túi sau quota.
+F-02
+Van bỏ cuộc combat bị chặn lại ngay sau khi mởCRITICAL/HIGH
+phase6CombatGatherBlockReason có fail-open sau 90 giây. Tuy nhiên cùng luồng admission vẫn gọi training.AdmissionBlockReason() và kiểm tra lại !training.CombatReady(). Vì vậy điều kiện vừa được bỏ qua ở lớp gather lại được áp dụng ở lớp sau.
+bot-runtime/botbehavior/phase6_admission.go:52-76, 81-94, 102-145
+Control flowimmediateTarget trả false khi team chưa gathered; khi đó combatOwner không bypass được các check cuối.
+Observed symptomEvent stream cũ có FUTURE_COMBAT_CAST bị training_gathering hàng loạt; COMBAT_GATHER_GATE_ABANDONED bằng 0.
+Thêm một điểm reset: phase6CombatGatherBlockReason xóa phase6GatherBlockSince và phase6GatherAbandoned ngay khi phase6RawGatherBlockReason trả rỗng ở một snapshot. Vì snapshot đội hình có thể nhấp nháy, một mẫu “đủ” thoáng qua có thể bấm lại đồng hồ 90 giây; đáy timeout vì thế vẫn có thể không bao giờ chạm.
+Tác động: fix “PT phải đánh dù một thành viên không tới” có thể không có hiệu lực trong training thường. Bot vẫn park vô hạn hoặc chỉ đánh được nhờ một fast path hiếm.
+Cần đóng trước deploy: vẽ lại admission truth table cho solo/team/training, chứng minh branch sau timeout thực sự đi tới cast, và log một event riêng khi timeout bypass thành công.
+F-03
+Dwell 10 giây chỉ reset watchdog, không gate readinessHIGH
+Trong configuredRosterWithinLeaderLeash, mẫu đầu tiên trả về true ngay sau khi đặt rosterGatheredSince. Khoảng 10 giây chỉ được dùng để xóa rosterGatherSince và cờ abandonment; nó không ngăn combat trước khi đủ dwell liên tục.
+bot-runtime/botbehavior/training_controller.go:1584-1614
+Logicif gathered { set timestamp; if elapsed >= dwell { reset }; return true }.
+Failure modeSnapshot true lẻ mở combat, snapshot false kế tiếp đóng lại; đây chính là dạng “đánh một tí rồi nghỉ”.
+Tác động: tên biến/comment quảng bá “liên tục đủ 10 giây” nhưng hành vi thực tế không đảm bảo điều đó. Nếu mục tiêu là ổn định đội hình, readiness hiện vẫn nhấp nháy theo freshness round-robin.
+F-04
+Scheduler mở dependency sau 4 vòng cho mọi loại prerequisiteHIGH
+taskDependencyDurablyIdle chấp nhận chung các trạng thái COOLDOWN, PARKED và WAITING_EXTERNAL. Sau bốn vòng reconcile, observeIdleDependency trả released=true mà không giới hạn cặp task hay phân loại dependency.
+bot-runtime/botbehavior/task_scheduler.go:1122-1165, 1172-1240
+Scope leakComment nói ví dụ là EQUIP_NEW_EQUIPMENT → ENHANCE_EQUIPMENT, nhưng code dùng cho mọi dependency được khai báo trong TaskDefinition.
+Soak evidenceĐã thấy 436 event TASK_DEPENDENCY_IDLE_RELEASED, gồm cả dependency equipment/forge.
+Tác động: có thể bypass onboarding, clan/guild, craft hoặc prerequisite nghiệp vụ chỉ vì upstream đang cooldown dài. Lease tránh một số race vật lý nhưng không đảm bảo business ordering.
+F-05
+Du Long chưa có admission/rebalance để chứa 500 tài khoảnHIGH
+Server giới hạn MAX_MAP_PLAYERCOUNT = 30 và FindMap() chỉ chọn map mà SubWorldID2Idx(nMapId) >= 0, tức map phải tồn tại trên chính GameServer hiện tại. Controller chỉ retry cùng town khi full; không có reservation pool, relocation sang GS có map, hay global admission.
+server/Gameserver/script/event/youlongmibao/youlongmibao_mapmgr.lua:9, 65-74, 87-103bot-runtime/botbehavior/youlong_controller.go:655-669, 1197-1216, 1238-1258tools/loginprobe/controller.go:1191-1222
+Capacity modelTheo mapping/deployment note hiện có trong controller, các map Du Long được chia theo GS, không phải một pool 840 chỗ dùng chung. 4 map × 30 chỉ là khoảng 120 chỗ cho một GS có đủ map; GS dead-end không có chỗ local.
+Observed/configSoak có 26 YOULONG_TOWN_FULL; config diagnostic đang khóa BOT_FLEET_MAX_ACTIVE_BOTS=300 và BOT_FLEET_SHARD_COUNT=1. Với selection hiện tại, khoảng 18/300 và 36/500 account có thể rơi vào GS8, nơi không host map Du Long.
+Tác động: không thể suy ra “500 account vào được” từ việc 111 receipt entered/107 complete của soak nhỏ. Một phần selection rơi vào GS8/GS9 hoặc town không có map sẽ retry cùng dead-end.
+Lưu ý mapping: cần kiểm tra lại semantics của Gamecenter/setting/worldset.txt:544-571 đúng với deployment đang chạy; nếu bảng được đổi, bản sao map trong controller sẽ trở thành stale configuration. Catalog đầy đủ hiện phân bố khoảng GS1=132, GS2=132, GS3–GS7=126 và GS8=66; các GS1–GS7 chỉ có khoảng 120 chỗ local, nên không thể coi capacity là pool chung.
+Rủi ro slot leak cần xác minh: timer tại youlongmibao_mapmgr.lua:411-418, 430-436 return ngay khi không lấy được player object mà không gọi ResetRoom. Nếu disconnect không luôn kích hoạt OnLeave, nPlayerCount/room có thể bị giữ tới khi có cleanup khác hoặc restart GS.
+F-06
+LostFps vẫn xảy ra; cấu hình combat còn lệch limiter GSHIGH
+Server logs vẫn ghi LostFps trên nhiều GS trong cửa sổ soak. Đếm toàn bộ file GameServer cho thấy khoảng 1.742 dòng LostFps, trong đó khoảng 850 là delta tăng. Chưa có feedback loop nào hạ nhịp cast theo LostFps hoặc chứng minh ngưỡng an toàn sau patch.
+bot-runtime/botbehavior/config.go:718, 725 đặt MaxConcurrentEngaged=200, CombatBudgetPerSecond=300; runtime GS limiter ở tools/loginprobe/runtime.go:68-71 là runtimeGSCombatCostRate=180.
+Load mismatchConfig bot cho phép 300 work units/s trong khi limiter combat cost weighted ở bridge là 180/s; skill cost còn biến thiên.
+Coverage gapSoak cũ có combat thực tế rất thấp (chỉ khoảng 192 packet cast trong event stream đã gom), nên không phải tải đại diện cho 300 bot PK liên tục.
+Tác động: tăng trần engaged có thể chuyển lỗi “đứng im” thành quá tải GS. Không có số liệu p95 LostFps, cast cost, queue depth theo GS thì chưa thể đánh giá an toàn.
+F-07
+Refresh ranking có thể làm tài phú tụt khi snapshot thiếuHIGH
+Đây là rủi ro code server, không phải chỉ thiếu log bot. RefreshHonorLevel luôn gọi ClearMaxWealth; hàm đó gọi UpdataEquipWealth(..., 1) cho mọi slot rồi ghi lại UpdataMaxWealth. Nếu snapshot trang bị chưa đầy đủ tại thời điểm reconnect/ranking, max wealth bị ghi theo snapshot thiếu.
+server/Gameserver/script/player/playerhonor.lua:1132-1138, 1488-1493
+Monotonicity conflictRefreshWealthFromEquip chỉ nâng giá trị, nhưng ClearMaxWealth chủ động hạ mốc theo dữ liệu hiện tại.
+Observed patternLog ranking cho thấy MộDungPhục khoảng 27,89–27,92m rồi tụt về khoảng 24,18m lúc batch refresh 16:43:42; nhiều nhân vật tụt cùng thời điểm.
+Kết luận: chưa đủ bằng chứng để gọi đây là duy nhất root cause của mọi sai lệch tài phú, nhưng đây là đường hạ giá trị deterministic cần chặn hoặc chứng minh bằng snapshot completeness trước khi ghi.
+F-08
+Party HồngTuyết và disconnect chưa được giải quyết ở lớp authoritativeMEDIUM/HIGH
+Server ghi nhiều lần PARTY_DAILY_RESOURCE ... party_member_not_on_this_gameserver cho HồngTuyết. TruyềnGiáp xuất hiện trong chuỗi transfer/login lặp. Bot logs có 366 SOAK_SESSION_END, tất cả mang reason=gs_exchange reconnect=false; server lại có mass Gamecenter Connection Lost! lúc 16:52:51.
+server/Gameserver/log/gameserver/gameserver2026_08_25.txt:1915, 1952, 2145, 2153, 2261, 3013-3029
+Tác động: leader-owned/local scan không thể thấy thành viên đang ở GS khác; training gathering và daily resource bị park. Gọi toàn bộ session end là “bot disconnect” sẽ che mất phần lỗi Gamecenter/network.
+Cần đóng: mapping party→GS phải authoritative, có admission fence khi exchange, và reconnect phải phân biệt normal handoff với connection loss.
+F-09
+EngagedQuota có hai lỗi fairness/lease ở nhánh lỗi mạngMEDIUM
+Ở nhánh MarkSendUncertain/TakeTerminal và nhánh tracking lost, cast/buff return mà không gọi releasePhase6Engaged(). Slot chỉ được reap khi TTL khoảng 15 giây. Ngoài ra, Acquire xét waiter theo queuePlace <= free, nên waiter thứ hai có thể vào khi waiter đầu đang bị eligibleAt chặn.
+bot-runtime/botbehavior/phase6_cast.go:220-232bot-runtime/botbehavior/phase6_buff.go:544-556bot-runtime/botbehavior/governors.go:224-257
+Tác động: nhiều lỗi transport đồng thời giữ slot ảo, làm combat pause; queue không còn FIFO thật ở quy mô 300–500 bot và có thể gây starvation/oscillation.
+F-10
+Quota combat bị giữ trong lúc approach, trái với contract “cast đang bay”HIGH
+phase6CombatControllerState gọi phase6EngagedQuotaAllowed ngay khi movement plan trả READY, trước khi kiểm tra mục tiêu đã trong tầm. Cả reconcile và step approach đều đi qua đường này. Owner tiếp tục renew quota; cơ chế yield chỉ nhả sau quantum 5 giây nếu có waiter.
+bot-runtime/botbehavior/phase6_combat_controller.go:63-76, 109-114, 209-243, 282-293bot-runtime/botbehavior/governors.go:206-220, 408-417
+Contract mismatchComment tại config.go:706-718 và phase6_cast.go:277-290 nói slot đại diện cho “một gói cast đang bay”, nhưng approach chưa gửi cast vẫn giữ slot.
+Scale effectVới trần 200, nhiều bot approach đồng thời có thể làm bot sau nhận STANDING_BY; yield mỗi 5 giây tạo nhịp di chuyển/đánh giật cục.
+Tác động: việc nhả quota ở cast terminal không giải quyết bottleneck chính nếu quota đã bị chiếm từ lúc chạy tới mục tiêu. Đây là ứng viên trực tiếp cho triệu chứng “đánh một tí rồi nghỉ” khi tải lớn.
+F-11
+Các residual warning vẫn cho thấy hệ thống chưa hội tụMEDIUM
+Bot/runtime
+Khoảng 722 TASK_BUSINESS_STUCK ở nhiều nhóm blessing, jade, follow, craft material.
+88 ORG_TRAVEL_MAP_TIMEOUT trong tổng hợp log.
+7 TRAINING_WATCHDOG_RESET.
+Server/operation
+Startup lặp [ERROR] Skill{hotro_ff11} not found! tại Gameserver/script/fightskill/fightskill.lua:63.
+Fleet supervisor nhiều lần cảnh báo RAM trống dưới 2 GB, có lúc khoảng 1,5–1,9 GB.
+Không có post-patch soak đủ tải để phân biệt regression mới với lỗi cũ.
+Những dòng này không tự động chứng minh mọi patch hiện tại sai, nhưng chúng là điều kiện vận hành chưa đóng trước khi tăng fleet.
+Du Long: phép tính capacity không đồng nghĩa với admission
+Ngay cả khi lấy mô hình 28 map × 30 người = 840 chỗ, code hiện tại không có pool toàn cục. FindMap() lọc map local trên GS hiện tại; vì vậy capacity thực tế phụ thuộc phân bố bot và town/GS.
+Đơn vị | Giới hạn / quan sát | Ý nghĩa review | 
+Mỗi map | MAX_MAP_PLAYERCOUNT=30 | Không có reservation chống race giữa nhiều account cùng lúc. | 
+Mỗi GS có map | Khoảng 4 map × 30 = 120 chỗ theo deployment note hiện tại | Không phải 120 chỗ dùng chung cho mọi GS. | 
+GS không có map local | FindMap() trả 0; controller retry cùng town | Dead-end nếu không relocation/admission liên GS. | 
+Fleet hiện tại | BOT_FLEET_MAX_ACTIVE_BOTS=300, một shard diagnostic | Chưa có bằng chứng 500 account đã được chạy với phân bố hợp lệ. | 
+Soak đã có | 1475 receipts, 146 batches, 111 entered, 107 complete, 26 full | Đây là kết quả của fleet nhỏ và flow FAST; không chứng minh combat/capacity thật. | 
+Điểm cần đặc biệt lưu ý: youlong_controller.go:13-40 thay flow 24 pha bằng YOULONG_FAST_COMPLETE, bỏ đánh NPC và trực tiếp credit reward/ledger. Vì vậy occupancy/dwell của flow này không mô phỏng chi phí PK thật; không được dùng soak Du Long FAST để suy ra LostFps hoặc khả năng 300–500 bot đánh liên tục.
+Đối chiếu yêu cầu ban đầu
+Yêu cầu | Đánh giá review | Căn cứ | 
+1. Fix LostFps trên các GS | CHƯA ĐẠT / CHƯA CHỨNG MINH | 1.742 LostFps, 850 delta tăng; không có feedback control và không có post-patch combat soak đại diện. | 
+2. PT HồngTuyết không cast | CHƯA ĐẠT | Admission gate/dwell còn lỗi deterministic; party member khác GS bị reject. | 
+3. Nhân vật disconnect | CHƯA ĐỊNH VỊ XONG | 366 session end là GS exchange; mass Gamecenter loss xảy ra riêng, recovery chưa authoritative. | 
+4. MộDungPhục không tăng tài phú | CHƯA ĐẠT | Lua có đường clear/hạ max wealth; log ranking cho thấy tụt cùng batch. | 
+5. Skill không đồng nhất, đánh rồi nghỉ | CHƯA ĐẠT | Dwell/readiness nhấp nháy, timeout bị khóa lại, quota leak/fairness; combat soak cũ cast rất thấp. | 
+500 tài khoản / Du Long | NO-GO | Local GS capacity, GS dead-end, retry cùng town, config diagnostic chỉ 300. | 
+Điều kiện cần có trước khi đóng issue
+Soak sau patch cuối: chạy lại sau mốc 17:16, ghi commit hash/config hash, đủ 9 GS và có combat thật; không dùng log trước patch để claim fixed.
+Combat gate: chứng minh bằng counter rằng team chưa gathered vẫn có đường timeout bypass hợp lệ; đo thời gian giữa các cast, tỷ lệ training_gathering, cast_packet_sent và receipt.
+LostFps budget: dashboard theo GS gồm p50/p95 LostFps, positive delta, combat cost units/s, packet queue và engaged queue; đặt rollback threshold trước khi tăng concurrency.
+Du Long admission: test 500 account với phân bố GS/town xấu nhất; reservation atomic, relocation khi GS không có map, không retry vô hạn cùng town, và báo rõ capacity còn lại.
+Asset safety: test Golden Bag tại quota 0/10/20 và reconnect; không tự xác nhận dialog vượt quota; kiểm tra item count, bind money và reward ledger bằng snapshot server.
+Wealth monotonicity: refresh ranking trong lúc inventory/equipment snapshot thiếu và reconnect; max wealth không được tụt nếu không có một mutation hợp lệ làm giảm theo policy.
+Disconnect recovery: tách test normal GS exchange, Gamecenter loss và socket reset; mỗi case phải có state transition, retry budget và authoritative party/GS mapping.
+Operational headroom: không mở rộng fleet khi supervisor còn báo RAM trống dưới 2 GB; cần chứng minh memory/CPU headroom cho 500 bot, không chỉ worker RAM.
+Review verdict: source hiện tại có nhiều nỗ lực sửa lỗi và static checks có thể pass, nhưng các gate trên chưa được chứng minh. Khuyến nghị giữ trạng thái BLOCK cho merge/deploy/scale 500 cho tới khi có evidence mới theo đúng chronology.
+Phạm vi trách nhiệm: đây là báo cáo review, không phải patch. Không có source nào bị sửa trong lượt review này; không tạo test.go.
+Nguồn chính: D:\Soucre\dev_kiemthe\src-bot\bot-platform, D:\Soucre\dev_kiemthe\server, D:\Soucre\dev_kiemthe\src-bot\build\bot-platform-diagnostic\logs. Số đếm event trong rotated logs có thể lặp; các số tổng hợp đã được ghi rõ là event stream đã gom khi cần.

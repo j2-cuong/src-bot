@@ -467,6 +467,15 @@ func (w *World) applyWorldSync(payload []byte) bool {
 	clear(w.fullSynced)
 	clear(w.players)
 	clear(w.owners)
+	// Region density and server load can change sharply across a transfer. Do
+	// not let the previous SubWorld's percentile determine target freshness.
+	clear(w.syncCadenceRing[:])
+	w.syncCadenceScratch = w.syncCadenceScratch[:0]
+	w.syncCadenceIndex = 0
+	w.syncCadenceFilled = false
+	w.syncCadenceVersion++
+	w.syncCadenceCachedVersion = w.syncCadenceVersion
+	w.syncCadenceCached = 0
 	w.outOfRegionPlayers = 0
 	w.hasSelf = false
 	w.mapChanges++

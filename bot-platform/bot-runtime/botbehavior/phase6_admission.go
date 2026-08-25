@@ -6,25 +6,6 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsactivity"
 )
 
-// phase6GatherGiveUp là ĐÁY của cổng tập hợp trước khi đánh.
-//
-// phase6CombatGatherBlockReason phụ thuộc vào TrainingController.CombatReady()
-// và vào vị trí của những nhân vật KHÁC. Cả hai đều có thể không bao giờ đúng:
-// đo trên log 25/08/2026, chỉ 11/144 nhân vật từng vào được pha training
-// "active", nên 133 nhân vật còn lại nhận "training_gathering" vĩnh viễn và
-// FUTURE_COMBAT_CAST bị PARK cả phiên. Kết quả: 144/144 nhân vật dính
-// block_reason=training_gathering, mà chỉ 18/144 từng gửi được một đòn.
-//
-// trainingRosterGatherGiveUp đã đặt đáy cho MỘT nhánh (đội hình trong leash),
-// nhưng nhánh "chưa vào được pha active" thì không có đáy nào. Một cổng phụ
-// thuộc vai khác thì phải có đáy — nếu không, một nhân vật kẹt ở bước tạo info
-// khoá chết cả PT.
-//
-// Mở cổng KHÔNG làm PT tan hàng: bộ chọn mục tiêu vẫn quét quanh đội trưởng
-// trong phase6HardLeashRadius, nên ai đứng xa vẫn không tìm được ứng viên nào.
-// Ai đã đứng đúng chỗ thì được đánh.
-const phase6GatherGiveUp = 90 * time.Second
-
 // phase6ContextBlockReason closes the gap between the generic task adapters
 // and the independently registered Phase 6 controllers. Lifecycle reducers
 // remain live, but no fresh combat mutation may overlap a business context.
@@ -44,14 +25,27 @@ func (b *Bot) phase6ContextBlockReason(snapshot ServerSnapshot, now time.Time) s
 		return reason
 	}
 	combatOwner := b.phase6PriorityCombatOwner(now)
+	// Cổng tập hợp là luật của LUYỆN CẤP và PK thường. Một hoạt động đang chạy
+	// — Tống Kim, world boss, hoặc rally đã mở — CHÍNH NÓ là chủ sở hữu chiến
+	// đấu, và bắt nó chờ đội hình luyện cấp thì khoá chết cả chiến trường.
+	//
+	// Vì sao phải chốt ở đây: TrainingController.Enabled() chỉ xét CombatShadow,
+	// CombatCast và TeamNumber — nó KHÔNG biết tới hoạt động nào, nên luôn true
+	// kể cả giữa Tống Kim. Mà lúc đó evaluateAdmission gặp gate EVENT_ACTIVE
+	// (Normal() false) nên admission hỏng, phase rời "active", CombatReady()
+	// thành false, và phase6RawGatherBlockReason trả "training_gathering" vĩnh
+	// viễn. Không có nhánh nào dưới đây mở lại được: 300–400 bot vào chiến
+	// trường sẽ không ai thi triển nổi một chiêu.
+	if !combatOwner {
+		if reason := b.phase6CombatGatherBlockReason(snapshot, now); reason != "" {
+			return reason
+		}
+	}
 	// A visible target may preempt progression only for solo combat, or after
 	// the team's gather/rally gate has opened. Team PK must never pull members
 	// out of formation merely because an enemy entered view.
 	immediateTarget := b.phase6ImmediateCombatTarget(snapshot, now)
 	combatOwner = combatOwner || immediateTarget
-	if reason := b.phase6CombatGatherBlockReason(snapshot, now); reason != "" && !immediateTarget {
-		return reason
-	}
 	if !combatOwner {
 		if reason := b.downstreamProfileBlockReason(now); reason != "" {
 			return reason
@@ -69,6 +63,15 @@ func (b *Bot) phase6ContextBlockReason(snapshot ServerSnapshot, now time.Time) s
 	if b.training == nil {
 		return "training_controller_unavailable"
 	}
+	// Cùng một thước đo với cổng tập hợp ở trên.
+	//
+	// Nếu ở trên đã kết luận "tuyến luyện cấp không cầm lái nhân vật này" thì
+	// dưới đây không được phép kết luận ngược lại — đó đúng là kiểu hai thước
+	// đo lệch nhau từng gây livelock: một bên bảo có việc, một bên bảo không
+	// làm được, và tác vụ quay vòng mãi.
+	if !b.training.OwnsCombatAdmission(snapshot) {
+		return ""
+	}
 	if reason := b.training.AdmissionBlockReason(); reason != "" {
 		return reason
 	}
@@ -82,57 +85,21 @@ func (b *Bot) phase6ImmediateCombatTarget(snapshot ServerSnapshot, now time.Time
 	if b == nil {
 		return false
 	}
-	if b.phase6PriorityCombatOwner(now) {
-		if _, found := b.phase6RotationTarget(snapshot, now); found {
-			return true
-		}
-	}
-	if snapshot.Organization.Team.InTeam && !b.phase6TeamGathered(snapshot) {
+	if b.phase6RawGatherBlockReason(snapshot, now) != "" {
 		return false
 	}
-	_, status, _ := b.phase6CombatMovementPlan(snapshot, now)
+	_, status, _ := b.phase6CombatCastPlan(snapshot, now)
 	return status == TaskStatusReady
 }
 
 // phase6CombatGatherBlockReason is the hard formation gate for team PK. Solo
 // PK remains immediate; a team first follows its leader and reaches its rally
 // point, while members may keep fighting in place when the leader is dead.
-//
-// Cổng này CÓ ĐÁY, xem phase6GatherGiveUp.
 func (b *Bot) phase6CombatGatherBlockReason(snapshot ServerSnapshot, now time.Time) string {
 	if b == nil {
 		return "bot_unavailable"
 	}
-	reason := b.phase6RawGatherBlockReason(snapshot, now)
-	if reason == "" {
-		b.phase6GatherBlockSince = time.Time{}
-		b.phase6GatherAbandoned = false
-		return ""
-	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-	if b.phase6GatherAbandoned {
-		return ""
-	}
-	// Đồng hồ chạy theo quãng BỊ CHẶN LIÊN TỤC, không theo từng lý do. Ba lý do
-	// dưới đây thay phiên nhau trả về khi đội hình nhấp nháy, nên đếm riêng
-	// từng lý do là đồng hồ không bao giờ chạy hết.
-	if b.phase6GatherBlockSince.IsZero() {
-		b.phase6GatherBlockSince = now
-	}
-	if now.Sub(b.phase6GatherBlockSince) < phase6GatherGiveUp {
-		return reason
-	}
-	b.phase6GatherAbandoned = true
-	if b.log != nil {
-		b.log.Event("COMBAT_GATHER_GATE_ABANDONED",
-			"last_reason", reason,
-			"waited", now.Sub(b.phase6GatherBlockSince).String(),
-			"in_team", snapshot.Organization.Team.InTeam,
-			"map_id", snapshot.Character.MapID, "outbound", false)
-	}
-	return ""
+	return b.phase6RawGatherBlockReason(snapshot, now)
 }
 
 // phase6RawGatherBlockReason là cổng gốc, chưa có đáy.
@@ -140,7 +107,10 @@ func (b *Bot) phase6RawGatherBlockReason(snapshot ServerSnapshot, now time.Time)
 	if b.rallyOwnsMovement() && !b.rallyCombatAdmissionOpen(now) {
 		return "rally_gathering"
 	}
-	if b.training != nil && b.training.Enabled() && !b.training.CombatReady() {
+	// OwnsCombatAdmission chứ không phải Enabled(): tuyến luyện cấp chỉ được
+	// chặn chiến đấu khi CHÍNH NÓ đang cầm lái nhân vật. Xem
+	// TrainingController.OwnsCombatAdmission.
+	if b.training != nil && b.training.OwnsCombatAdmission(snapshot) && !b.training.CombatReady() {
 		return "training_gathering"
 	}
 	if !snapshot.Organization.Team.InTeam {
@@ -159,20 +129,41 @@ func (b *Bot) phase6TeamGathered(snapshot ServerSnapshot) bool {
 	if b == nil || !snapshot.Organization.Team.InTeam || b.world == nil {
 		return false
 	}
+	team := snapshot.Organization.Team
+	if !team.Meta.Known || team.LeaderID == 0 || len(team.Members) == 0 ||
+		snapshot.Character.SubWorldID == 0 {
+		return false
+	}
 	self, known := b.world.Self()
 	if !known {
 		return false
 	}
 	// A dead leader does not stop the surviving members from defending their
 	// current position. Once revived, the leader must regroup before attacking.
-	team := snapshot.Organization.Team
 	leader, leaderKnown := b.world.EntityByPlayerID(team.LeaderID)
 	if leaderKnown && leader.Dead && self.PlayerID != team.LeaderID {
 		return true
 	}
 	const gatherRadius = int64(260)
 	for _, member := range team.Members {
-		if !member.Online || !member.PositionKnown || (member.MapID != 0 && int32(member.MapID) != snapshot.Character.MapID) {
+		if !member.Online {
+			continue
+		}
+		// CHƯA BIẾT vị trí thì bỏ qua, không coi là đứng xa.
+		//
+		// GameServer đồng bộ npc round-robin mỗi khung hình một con, nên vị trí
+		// của một đồng đội thường xuyên chưa về — nhất là ở region đông người,
+		// đúng nơi cần đánh nhất. Coi "chưa biết" là "chưa tập hợp" biến cổng
+		// này thành cổng không có đáy: nó đóng vì thiếu gói tin, mà thiếu gói
+		// tin thì không có mốc thời gian nào mở nó ra.
+		//
+		// So SubWorldID (bản sao thật của map) chứ không so MapTemplateID vẫn
+		// giữ nguyên — đó là chỗ đúng phải sửa, và nó không liên quan tới việc
+		// xử lý thành viên chưa có dữ liệu.
+		if member.PlayerID == 0 || !member.PositionKnown || member.MapID == 0 {
+			continue
+		}
+		if int32(member.MapID) != snapshot.Character.SubWorldID {
 			continue
 		}
 		dx := int64(member.Position.X) - int64(self.Position.X)

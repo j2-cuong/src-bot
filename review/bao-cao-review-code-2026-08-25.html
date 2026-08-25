@@ -1,0 +1,346 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Review code BOT Kiếm Thế - 25/08/2026</title>
+  <style>
+    :root {
+      --ink: #17252a;
+      --muted: #5d6b6d;
+      --paper: #f4f0e7;
+      --card: #fffdf8;
+      --line: #d8d0c2;
+      --teal: #176d68;
+      --teal-soft: #dceee9;
+      --red: #a33a31;
+      --red-soft: #f8dfd8;
+      --amber: #a8631d;
+      --amber-soft: #f7e8c9;
+      --blue: #285879;
+      --blue-soft: #dce9f1;
+      --shadow: 0 14px 34px rgba(31, 49, 53, .11);
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at 8% 2%, rgba(23,109,104,.15), transparent 25rem),
+        radial-gradient(circle at 92% 8%, rgba(168,99,29,.12), transparent 23rem),
+        linear-gradient(180deg, #ece6da 0, var(--paper) 30rem, #faf8f2 100%);
+      font-family: "Trebuchet MS", "Segoe UI", sans-serif;
+      line-height: 1.6;
+    }
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      z-index: -1;
+      pointer-events: none;
+      opacity: .16;
+      background-image:
+        linear-gradient(rgba(23,109,104,.12) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(23,109,104,.12) 1px, transparent 1px);
+      background-size: 34px 34px;
+      mask-image: linear-gradient(to bottom, #000, transparent 72%);
+    }
+    a { color: var(--teal); text-underline-offset: 3px; }
+    code, .mono {
+      font-family: Consolas, "Courier New", monospace;
+      font-size: .91em;
+      overflow-wrap: anywhere;
+    }
+    code { padding: .1rem .3rem; border-radius: 4px; background: rgba(23,109,104,.08); }
+    .wrap { width: min(1180px, calc(100% - 2rem)); margin: 0 auto; }
+    .hero { padding: 4.2rem 0 2.5rem; }
+    .hero-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(280px, .8fr); gap: 2rem; align-items: end; }
+    .eyebrow { display: inline-flex; gap: .6rem; align-items: center; color: var(--teal); font-size: .78rem; font-weight: 800; letter-spacing: .13em; text-transform: uppercase; }
+    .eyebrow::before { content: ""; width: 2.6rem; height: 3px; background: var(--amber); }
+    h1, h2, h3, h4 { margin: 0; color: #173d4c; font-family: "Palatino Linotype", "Book Antiqua", Georgia, serif; line-height: 1.18; }
+    h1 { margin-top: 1rem; font-size: clamp(2.35rem, 6vw, 5.1rem); letter-spacing: -.055em; }
+    h2 { margin-bottom: 1rem; font-size: clamp(1.7rem, 3vw, 2.45rem); }
+    h3 { margin-bottom: .55rem; font-size: 1.3rem; }
+    h4 { margin-bottom: .35rem; font-size: 1.05rem; }
+    p { margin: 0 0 .85rem; }
+    ul, ol { margin: .35rem 0 .95rem; padding-left: 1.35rem; }
+    li + li { margin-top: .32rem; }
+    .subtitle { max-width: 790px; margin-top: 1.2rem; color: var(--muted); font-size: 1.1rem; }
+    .hero-card, .card, .finding, .callout { background: rgba(255,253,248,.91); border: 1px solid var(--line); border-radius: 18px; box-shadow: var(--shadow); }
+    .hero-card { padding: 1.35rem; }
+    .hero-card strong { display: block; margin-bottom: .25rem; color: var(--red); font-size: 1.4rem; }
+    .hero-card small { color: var(--muted); }
+    .nav { position: sticky; top: 0; z-index: 5; margin: 0 0 2.2rem; padding: .65rem 0; background: rgba(244,240,231,.9); border-block: 1px solid var(--line); backdrop-filter: blur(10px); }
+    .nav-inner { display: flex; flex-wrap: wrap; gap: .45rem .9rem; }
+    .nav a { font-size: .86rem; font-weight: 700; text-decoration: none; }
+    section { padding: 1.2rem 0 2rem; }
+    .lead { max-width: 850px; font-size: 1.08rem; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 1rem; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 1rem; }
+    .card { padding: 1.2rem; box-shadow: none; }
+    .metric { font-size: 2rem; font-weight: 800; color: var(--teal); line-height: 1; }
+    .metric-label { margin-top: .45rem; color: var(--muted); font-size: .92rem; }
+    .status { display: inline-flex; align-items: center; gap: .35rem; padding: .25rem .6rem; border-radius: 999px; font-size: .76rem; font-weight: 800; letter-spacing: .03em; }
+    .critical { color: #7e211b; background: var(--red-soft); }
+    .high { color: #7b4b0c; background: var(--amber-soft); }
+    .medium { color: #244d67; background: var(--blue-soft); }
+    .unverified { color: #4f5c60; background: #e8e8e3; }
+    table { width: 100%; border-collapse: collapse; font-size: .94rem; }
+    th, td { padding: .72rem .65rem; vertical-align: top; border-bottom: 1px solid var(--line); text-align: left; }
+    th { color: #214d5e; font-size: .82rem; letter-spacing: .04em; text-transform: uppercase; }
+    .table-scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 14px; background: var(--card); }
+    .finding { margin: 1rem 0; padding: 1.25rem; border-left: 7px solid var(--amber); }
+    .finding.critical-border { border-left-color: var(--red); }
+    .finding.medium-border { border-left-color: var(--blue); }
+    .finding-head { display: flex; gap: .8rem; align-items: flex-start; justify-content: space-between; margin-bottom: .7rem; }
+    .finding-title { display: flex; gap: .7rem; align-items: baseline; }
+    .finding-id { color: var(--teal); font-family: Consolas, monospace; font-size: .86rem; font-weight: 800; }
+    .evidence { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: .8rem; margin-top: .9rem; }
+    .evidence > div { padding: .85rem; border-radius: 12px; background: #f7f4ec; }
+    .evidence b { display: block; margin-bottom: .25rem; color: #245466; font-size: .8rem; letter-spacing: .04em; text-transform: uppercase; }
+    .path { margin-top: .75rem; padding: .65rem .8rem; border-radius: 10px; background: #eef3f1; color: #274b53; }
+    .callout { margin: 1rem 0; padding: 1.1rem 1.2rem; border-left: 6px solid var(--teal); box-shadow: none; }
+    .callout.warn { border-left-color: var(--red); background: #fff4ef; }
+    .timeline { border-left: 3px solid var(--teal); margin: .6rem 0 0 .55rem; padding-left: 1.2rem; }
+    .timeline p { position: relative; }
+    .timeline p::before { content: ""; position: absolute; left: -1.58rem; top: .48rem; width: .65rem; height: .65rem; border-radius: 50%; background: var(--teal); }
+    .footnote { color: var(--muted); font-size: .88rem; }
+    footer { margin-top: 2rem; padding: 2rem 0 3.5rem; border-top: 1px solid var(--line); color: var(--muted); font-size: .9rem; }
+    @media (max-width: 820px) {
+      .hero-grid, .grid-2, .grid-3, .evidence { grid-template-columns: 1fr; }
+      .hero { padding-top: 2.8rem; }
+      .finding-head { display: block; }
+      .finding-head .status { margin-top: .55rem; }
+      th, td { min-width: 9rem; }
+    }
+  </style>
+</head>
+<body>
+  <header class="hero wrap">
+    <div class="hero-grid">
+      <div>
+        <div class="eyebrow">Review độc lập · 25/08/2026</div>
+        <h1>Chưa đủ an toàn<br>để mở rộng 500 bot.</h1>
+        <p class="subtitle">Rà soát code hiện tại của <code>bot-platform</code> cùng log GameServer và log bot. Kết luận tập trung vào lỗi logic, rủi ro tài sản, admission Du Long, combat, reconnect và các điểm có thể làm hạm đội đứng im.</p>
+      </div>
+      <aside class="hero-card">
+        <strong>BLOCK / NO-GO</strong>
+        <p>Không nên merge/deploy bản hiện tại hoặc dùng làm bằng chứng rằng 300–500 bot PK liên tục đã an toàn.</p>
+        <small>Review-only: không sửa source, không tạo <code>test.go</code>.</small>
+      </aside>
+    </div>
+  </header>
+
+  <nav class="nav">
+    <div class="wrap nav-inner">
+      <a href="#pham-vi">Phạm vi</a>
+      <a href="#tong-quan">Tổng quan</a>
+      <a href="#findings">Findings</a>
+      <a href="#du-long">Du Long / 500</a>
+      <a href="#yeu-cau">Đối chiếu yêu cầu</a>
+      <a href="#acceptance">Điều kiện đóng</a>
+    </div>
+  </nav>
+
+  <main class="wrap">
+    <section id="pham-vi">
+      <h2>Phạm vi và cách đọc</h2>
+      <p class="lead">Đã đọc diff trong worktree, các path runtime liên quan và log tại server/bot. Các patch cuối của combat/training/You Long được ghi nhận sau khi soak kết thúc, vì vậy log 16:xx chỉ chứng minh soak cũ thất bại; những lỗi có thể suy ra trực tiếp từ source hiện tại mới được đánh dấu là deterministic.</p>
+      <div class="grid-3">
+        <div class="card"><div class="metric">28</div><div class="metric-label">file source đang modified + 1 controller mới</div></div>
+        <div class="card"><div class="metric">16:18–16:53</div><div class="metric-label">cửa sổ log server/bot được xem xét</div></div>
+        <div class="card"><div class="metric">17:05–17:16</div><div class="metric-label">thời điểm các patch cuối được ghi vào source</div></div>
+      </div>
+      <div class="callout">
+        <b>Chronology:</b> <code>training_controller.go</code> (17:05), <code>phase6_admission.go</code> (17:06), <code>phase6_cast.go</code> (17:07), <code>config.go</code> (17:08), <code>youlong_controller.go</code> (17:16). Không có post-patch soak tương ứng trong tập log đã giao. <code>task_scheduler.go</code> và Golden Bag đã tồn tại trước soak, nên log của hai phần này là bằng chứng trực tiếp hơn.
+      </div>
+    </section>
+
+    <section id="tong-quan">
+      <h2>Kết luận điều hành</h2>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>Mức</th><th>Điểm yếu</th><th>Trạng thái review</th><th>Tác động chính</th></tr></thead>
+          <tbody>
+            <tr><td><span class="status critical">CRITICAL</span></td><td>Golden Bag tự động mở vượt quota</td><td>Chứng minh được từ code + server Lua + log</td><td>Có thể xóa túi và chỉ trả 100 bạc khóa sau hạn mức.</td></tr>
+            <tr><td><span class="status critical">CRITICAL/HIGH</span></td><td>Timeout combat 90 giây bị admission gate phía sau khóa lại</td><td>Deterministic trong source hiện tại</td><td>PT vẫn có thể đứng im dù đã quá thời gian bỏ cuộc.</td></tr>
+            <tr><td><span class="status high">HIGH</span></td><td>Dwell đội hình 10 giây không được enforce</td><td>Deterministic trong source hiện tại</td><td>Snapshot true lẻ mở combat; snapshot false kế tiếp lại park.</td></tr>
+            <tr><td><span class="status high">HIGH</span></td><td>Scheduler release dependency áp dụng quá rộng</td><td>Deterministic + đã thấy 436 event</td><td>Task phụ thuộc có thể chạy khi prerequisite chưa hoàn tất.</td></tr>
+            <tr><td><span class="status high">HIGH</span></td><td>Du Long không bảo đảm admission 500 account</td><td>Code/config hiện tại không đủ chứng minh</td><td>Map local, GS dead-end và thiếu relocation làm mất lượt.</td></tr>
+            <tr><td><span class="status high">HIGH</span></td><td>LostFps chưa có feedback control; cấu hình combat không khớp limiter GS</td><td>Log vẫn xấu; post-patch chưa chứng minh</td><td>Tăng concurrency có thể làm tải GameServer nặng hơn.</td></tr>
+            <tr><td><span class="status high">HIGH</span></td><td>Tài phú có đường hạ giá trị khi refresh ranking</td><td>Deterministic ở Lua; root cause runtime cần xác nhận thêm</td><td>Max wealth có thể tụt khi snapshot trang bị thiếu/incomplete.</td></tr>
+            <tr><td><span class="status high">HIGH</span></td><td>EngagedQuota bị giữ trong lúc approach, không chỉ khi cast bay</td><td>Deterministic trong source hiện tại</td><td>Bot đang chạy tới mục tiêu có thể chiếm hết quota và làm bot khác đứng chờ.</td></tr>
+            <tr><td><span class="status medium">MEDIUM/HIGH</span></td><td>PT HồngTuyết / disconnect chưa có recovery authoritative</td><td>Log cho thấy GS split và transfer loop</td><td>Party scan local thất bại; session kết thúc theo GS exchange.</td></tr>
+            <tr><td><span class="status medium">MEDIUM</span></td><td>Engaged quota leak ở nhánh transport uncertainty và FIFO không thật sự FIFO</td><td>Deterministic trong source</td><td>Slot bị giữ tới TTL; waiter sau có thể vượt đầu hàng.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="findings">
+      <h2>Findings chi tiết</h2>
+
+      <article class="finding critical-border" id="f1">
+        <div class="finding-head"><div class="finding-title"><span class="finding-id">F-01</span><h3>Golden Bag có thể tự đốt tài sản sau quota</h3></div><span class="status critical">CRITICAL</span></div>
+        <p><code>GoldenBagController</code> mô tả rõ mục tiêu là mở mọi túi trong inventory. Controller nhận dialog có câu hỏi chứa “Túi Phúc” và tự chọn “Đồng ý” hoặc “Ta đồng ý mở”, không có guard theo quota server, giá trị phần thưởng hay xác nhận người dùng.</p>
+        <div class="path"><code>bot-runtime/botbehavior/golden_bag_controller.go:40-42, 200-225, 385-398</code></div>
+        <div class="evidence">
+          <div><b>Server contract</b><code>server/Gameserver/script/item/class/fudainew.lua:112-153</code> cho thấy sau ngưỡng 10/20, server vẫn xóa túi nhưng chỉ cộng 100 bạc khóa; dialog vẫn có lựa chọn xác nhận.</div>
+          <div><b>Soak evidence</b>Event stream đã gom có khoảng <b>3.144</b> <code>GOLDEN_BAG_OPENED</code> trên <b>144</b> nhân vật và <b>144</b> dialog confirmed; raw rotated logs có hơn <b>10.000</b> dòng, trong đó cần dedupe vì các file có thể chứa bản ghi cùng phiên.</div>
+        </div>
+        <p><b>Tác động:</b> mất phần thưởng phong phú/túi tồn, tăng item traffic, làm sai kỳ vọng tài phú và có thể khiến người vận hành không thể khôi phục tài sản. Đây không phải chỉ là “task chạy thành công”; nó là policy nguy hiểm khi task tự động hóa mọi confirm.</p>
+        <p><b>Cần đóng trước deploy:</b> chứng minh quota/benefit bằng snapshot authoritative; khi vượt quota phải chuyển <code>NOT_APPLICABLE</code> hoặc park, không tự confirm. Acceptance phải kiểm tra inventory delta và số túi sau quota.</p>
+      </article>
+
+      <article class="finding critical-border" id="f2">
+        <div class="finding-head"><div class="finding-title"><span class="finding-id">F-02</span><h3>Van bỏ cuộc combat bị chặn lại ngay sau khi mở</h3></div><span class="status critical">CRITICAL/HIGH</span></div>
+        <p><code>phase6CombatGatherBlockReason</code> có fail-open sau 90 giây. Tuy nhiên cùng luồng admission vẫn gọi <code>training.AdmissionBlockReason()</code> và kiểm tra lại <code>!training.CombatReady()</code>. Vì vậy điều kiện vừa được bỏ qua ở lớp gather lại được áp dụng ở lớp sau.</p>
+        <div class="path"><code>bot-runtime/botbehavior/phase6_admission.go:52-76, 81-94, 102-145</code></div>
+        <div class="evidence">
+          <div><b>Control flow</b><code>immediateTarget</code> trả <code>false</code> khi team chưa gathered; khi đó <code>combatOwner</code> không bypass được các check cuối.</div>
+          <div><b>Observed symptom</b>Event stream cũ có <code>FUTURE_COMBAT_CAST</code> bị <code>training_gathering</code> hàng loạt; <code>COMBAT_GATHER_GATE_ABANDONED</code> bằng 0.</div>
+        </div>
+        <p><b>Thêm một điểm reset:</b> <code>phase6CombatGatherBlockReason</code> xóa <code>phase6GatherBlockSince</code> và <code>phase6GatherAbandoned</code> ngay khi <code>phase6RawGatherBlockReason</code> trả rỗng ở một snapshot. Vì snapshot đội hình có thể nhấp nháy, một mẫu “đủ” thoáng qua có thể bấm lại đồng hồ 90 giây; đáy timeout vì thế vẫn có thể không bao giờ chạm.</p>
+        <p><b>Tác động:</b> fix “PT phải đánh dù một thành viên không tới” có thể không có hiệu lực trong training thường. Bot vẫn park vô hạn hoặc chỉ đánh được nhờ một fast path hiếm.</p>
+        <p><b>Cần đóng trước deploy:</b> vẽ lại admission truth table cho solo/team/training, chứng minh branch sau timeout thực sự đi tới cast, và log một event riêng khi timeout bypass thành công.</p>
+      </article>
+
+      <article class="finding" id="f3">
+        <div class="finding-head"><div class="finding-title"><span class="finding-id">F-03</span><h3>Dwell 10 giây chỉ reset watchdog, không gate readiness</h3></div><span class="status high">HIGH</span></div>
+        <p>Trong <code>configuredRosterWithinLeaderLeash</code>, mẫu đầu tiên trả về <code>true</code> ngay sau khi đặt <code>rosterGatheredSince</code>. Khoảng 10 giây chỉ được dùng để xóa <code>rosterGatherSince</code> và cờ abandonment; nó không ngăn combat trước khi đủ dwell liên tục.</p>
+        <div class="path"><code>bot-runtime/botbehavior/training_controller.go:1584-1614</code></div>
+        <div class="evidence"><div><b>Logic</b><code>if gathered { set timestamp; if elapsed &gt;= dwell { reset }; return true }</code>.</div><div><b>Failure mode</b>Snapshot true lẻ mở combat, snapshot false kế tiếp đóng lại; đây chính là dạng “đánh một tí rồi nghỉ”.</div></div>
+        <p><b>Tác động:</b> tên biến/comment quảng bá “liên tục đủ 10 giây” nhưng hành vi thực tế không đảm bảo điều đó. Nếu mục tiêu là ổn định đội hình, readiness hiện vẫn nhấp nháy theo freshness round-robin.</p>
+      </article>
+
+      <article class="finding" id="f4">
+        <div class="finding-head"><div class="finding-title"><span class="finding-id">F-04</span><h3>Scheduler mở dependency sau 4 vòng cho mọi loại prerequisite</h3></div><span class="status high">HIGH</span></div>
+        <p><code>taskDependencyDurablyIdle</code> chấp nhận chung các trạng thái <code>COOLDOWN</code>, <code>PARKED</code> và <code>WAITING_EXTERNAL</code>. Sau bốn vòng reconcile, <code>observeIdleDependency</code> trả <code>released=true</code> mà không giới hạn cặp task hay phân loại dependency.</p>
+        <div class="path"><code>bot-runtime/botbehavior/task_scheduler.go:1122-1165, 1172-1240</code></div>
+        <div class="evidence"><div><b>Scope leak</b>Comment nói ví dụ là <code>EQUIP_NEW_EQUIPMENT → ENHANCE_EQUIPMENT</code>, nhưng code dùng cho mọi dependency được khai báo trong <code>TaskDefinition</code>.</div><div><b>Soak evidence</b>Đã thấy <b>436</b> event <code>TASK_DEPENDENCY_IDLE_RELEASED</code>, gồm cả dependency equipment/forge.</div></div>
+        <p><b>Tác động:</b> có thể bypass onboarding, clan/guild, craft hoặc prerequisite nghiệp vụ chỉ vì upstream đang cooldown dài. Lease tránh một số race vật lý nhưng không đảm bảo business ordering.</p>
+      </article>
+
+      <article class="finding" id="f5">
+        <div class="finding-head"><div class="finding-title"><span class="finding-id">F-05</span><h3>Du Long chưa có admission/rebalance để chứa 500 tài khoản</h3></div><span class="status high">HIGH</span></div>
+        <p>Server giới hạn <code>MAX_MAP_PLAYERCOUNT = 30</code> và <code>FindMap()</code> chỉ chọn map mà <code>SubWorldID2Idx(nMapId) &gt;= 0</code>, tức map phải tồn tại trên chính GameServer hiện tại. Controller chỉ retry cùng town khi full; không có reservation pool, relocation sang GS có map, hay global admission.</p>
+        <div class="path"><code>server/Gameserver/script/event/youlongmibao/youlongmibao_mapmgr.lua:9, 65-74, 87-103</code><br><code>bot-runtime/botbehavior/youlong_controller.go:655-669, 1197-1216, 1238-1258</code><br><code>tools/loginprobe/controller.go:1191-1222</code></div>
+        <div class="evidence">
+          <div><b>Capacity model</b>Theo mapping/deployment note hiện có trong controller, các map Du Long được chia theo GS, không phải một pool 840 chỗ dùng chung. 4 map × 30 chỉ là khoảng 120 chỗ cho một GS có đủ map; GS dead-end không có chỗ local.</div>
+          <div><b>Observed/config</b>Soak có <b>26</b> <code>YOULONG_TOWN_FULL</code>; config diagnostic đang khóa <code>BOT_FLEET_MAX_ACTIVE_BOTS=300</code> và <code>BOT_FLEET_SHARD_COUNT=1</code>. Với selection hiện tại, khoảng <b>18/300</b> và <b>36/500</b> account có thể rơi vào GS8, nơi không host map Du Long.</div>
+        </div>
+        <p><b>Tác động:</b> không thể suy ra “500 account vào được” từ việc 111 receipt entered/107 complete của soak nhỏ. Một phần selection rơi vào GS8/GS9 hoặc town không có map sẽ retry cùng dead-end.</p>
+        <p><b>Lưu ý mapping:</b> cần kiểm tra lại semantics của <code>Gamecenter/setting/worldset.txt:544-571</code> đúng với deployment đang chạy; nếu bảng được đổi, bản sao map trong controller sẽ trở thành stale configuration. Catalog đầy đủ hiện phân bố khoảng GS1=132, GS2=132, GS3–GS7=126 và GS8=66; các GS1–GS7 chỉ có khoảng 120 chỗ local, nên không thể coi capacity là pool chung.</p>
+        <p><b>Rủi ro slot leak cần xác minh:</b> timer tại <code>youlongmibao_mapmgr.lua:411-418, 430-436</code> return ngay khi không lấy được player object mà không gọi <code>ResetRoom</code>. Nếu disconnect không luôn kích hoạt <code>OnLeave</code>, <code>nPlayerCount</code>/room có thể bị giữ tới khi có cleanup khác hoặc restart GS.</p>
+      </article>
+
+      <article class="finding" id="f6">
+        <div class="finding-head"><div class="finding-title"><span class="finding-id">F-06</span><h3>LostFps vẫn xảy ra; cấu hình combat còn lệch limiter GS</h3></div><span class="status high">HIGH</span></div>
+        <p>Server logs vẫn ghi LostFps trên nhiều GS trong cửa sổ soak. Đếm toàn bộ file GameServer cho thấy khoảng <b>1.742</b> dòng <code>LostFps</code>, trong đó khoảng <b>850</b> là delta tăng. Chưa có feedback loop nào hạ nhịp cast theo LostFps hoặc chứng minh ngưỡng an toàn sau patch.</p>
+        <div class="path"><code>bot-runtime/botbehavior/config.go:718, 725</code> đặt <code>MaxConcurrentEngaged=200</code>, <code>CombatBudgetPerSecond=300</code>; runtime GS limiter ở <code>tools/loginprobe/runtime.go:68-71</code> là <code>runtimeGSCombatCostRate=180</code>.</div>
+        <div class="evidence"><div><b>Load mismatch</b>Config bot cho phép 300 work units/s trong khi limiter combat cost weighted ở bridge là 180/s; skill cost còn biến thiên.</div><div><b>Coverage gap</b>Soak cũ có combat thực tế rất thấp (chỉ khoảng 192 packet cast trong event stream đã gom), nên không phải tải đại diện cho 300 bot PK liên tục.</div></div>
+        <p><b>Tác động:</b> tăng trần engaged có thể chuyển lỗi “đứng im” thành quá tải GS. Không có số liệu p95 LostFps, cast cost, queue depth theo GS thì chưa thể đánh giá an toàn.</p>
+      </article>
+
+      <article class="finding" id="f7">
+        <div class="finding-head"><div class="finding-title"><span class="finding-id">F-07</span><h3>Refresh ranking có thể làm tài phú tụt khi snapshot thiếu</h3></div><span class="status high">HIGH</span></div>
+        <p>Đây là rủi ro code server, không phải chỉ thiếu log bot. <code>RefreshHonorLevel</code> luôn gọi <code>ClearMaxWealth</code>; hàm đó gọi <code>UpdataEquipWealth(..., 1)</code> cho mọi slot rồi ghi lại <code>UpdataMaxWealth</code>. Nếu snapshot trang bị chưa đầy đủ tại thời điểm reconnect/ranking, max wealth bị ghi theo snapshot thiếu.</p>
+        <div class="path"><code>server/Gameserver/script/player/playerhonor.lua:1132-1138, 1488-1493</code></div>
+        <div class="evidence"><div><b>Monotonicity conflict</b><code>RefreshWealthFromEquip</code> chỉ nâng giá trị, nhưng <code>ClearMaxWealth</code> chủ động hạ mốc theo dữ liệu hiện tại.</div><div><b>Observed pattern</b>Log ranking cho thấy MộDungPhục khoảng 27,89–27,92m rồi tụt về khoảng 24,18m lúc batch refresh 16:43:42; nhiều nhân vật tụt cùng thời điểm.</div></div>
+        <p><b>Kết luận:</b> chưa đủ bằng chứng để gọi đây là duy nhất root cause của mọi sai lệch tài phú, nhưng đây là đường hạ giá trị deterministic cần chặn hoặc chứng minh bằng snapshot completeness trước khi ghi.</p>
+      </article>
+
+      <article class="finding" id="f8">
+        <div class="finding-head"><div class="finding-title"><span class="finding-id">F-08</span><h3>Party HồngTuyết và disconnect chưa được giải quyết ở lớp authoritative</h3></div><span class="status medium">MEDIUM/HIGH</span></div>
+        <p>Server ghi nhiều lần <code>PARTY_DAILY_RESOURCE ... party_member_not_on_this_gameserver</code> cho HồngTuyết. TruyềnGiáp xuất hiện trong chuỗi transfer/login lặp. Bot logs có 366 <code>SOAK_SESSION_END</code>, tất cả mang <code>reason=gs_exchange reconnect=false</code>; server lại có mass <code>Gamecenter Connection Lost!</code> lúc 16:52:51.</p>
+        <div class="path"><code>server/Gameserver/log/gameserver/gameserver2026_08_25.txt:1915, 1952, 2145, 2153, 2261, 3013-3029</code></div>
+        <p><b>Tác động:</b> leader-owned/local scan không thể thấy thành viên đang ở GS khác; training gathering và daily resource bị park. Gọi toàn bộ session end là “bot disconnect” sẽ che mất phần lỗi Gamecenter/network.</p>
+        <p><b>Cần đóng:</b> mapping party→GS phải authoritative, có admission fence khi exchange, và reconnect phải phân biệt normal handoff với connection loss.</p>
+      </article>
+
+      <article class="finding" id="f9">
+        <div class="finding-head"><div class="finding-title"><span class="finding-id">F-09</span><h3>EngagedQuota có hai lỗi fairness/lease ở nhánh lỗi mạng</h3></div><span class="status medium">MEDIUM</span></div>
+        <p>Ở nhánh <code>MarkSendUncertain</code>/<code>TakeTerminal</code> và nhánh tracking lost, cast/buff return mà không gọi <code>releasePhase6Engaged()</code>. Slot chỉ được reap khi TTL khoảng 15 giây. Ngoài ra, <code>Acquire</code> xét waiter theo <code>queuePlace &lt;= free</code>, nên waiter thứ hai có thể vào khi waiter đầu đang bị <code>eligibleAt</code> chặn.</p>
+        <div class="path"><code>bot-runtime/botbehavior/phase6_cast.go:220-232</code><br><code>bot-runtime/botbehavior/phase6_buff.go:544-556</code><br><code>bot-runtime/botbehavior/governors.go:224-257</code></div>
+        <p><b>Tác động:</b> nhiều lỗi transport đồng thời giữ slot ảo, làm combat pause; queue không còn FIFO thật ở quy mô 300–500 bot và có thể gây starvation/oscillation.</p>
+      </article>
+
+      <article class="finding" id="f10">
+        <div class="finding-head"><div class="finding-title"><span class="finding-id">F-10</span><h3>Quota combat bị giữ trong lúc approach, trái với contract “cast đang bay”</h3></div><span class="status high">HIGH</span></div>
+        <p><code>phase6CombatControllerState</code> gọi <code>phase6EngagedQuotaAllowed</code> ngay khi movement plan trả <code>READY</code>, trước khi kiểm tra mục tiêu đã trong tầm. Cả reconcile và step approach đều đi qua đường này. Owner tiếp tục renew quota; cơ chế yield chỉ nhả sau quantum 5 giây nếu có waiter.</p>
+        <div class="path"><code>bot-runtime/botbehavior/phase6_combat_controller.go:63-76, 109-114, 209-243, 282-293</code><br><code>bot-runtime/botbehavior/governors.go:206-220, 408-417</code></div>
+        <div class="evidence"><div><b>Contract mismatch</b>Comment tại <code>config.go:706-718</code> và <code>phase6_cast.go:277-290</code> nói slot đại diện cho “một gói cast đang bay”, nhưng approach chưa gửi cast vẫn giữ slot.</div><div><b>Scale effect</b>Với trần 200, nhiều bot approach đồng thời có thể làm bot sau nhận <code>STANDING_BY</code>; yield mỗi 5 giây tạo nhịp di chuyển/đánh giật cục.</div></div>
+        <p><b>Tác động:</b> việc nhả quota ở cast terminal không giải quyết bottleneck chính nếu quota đã bị chiếm từ lúc chạy tới mục tiêu. Đây là ứng viên trực tiếp cho triệu chứng “đánh một tí rồi nghỉ” khi tải lớn.</p>
+      </article>
+
+      <article class="finding medium-border" id="f11">
+        <div class="finding-head"><div class="finding-title"><span class="finding-id">F-11</span><h3>Các residual warning vẫn cho thấy hệ thống chưa hội tụ</h3></div><span class="status medium">MEDIUM</span></div>
+        <div class="grid-2">
+          <div><h4>Bot/runtime</h4><ul><li>Khoảng <b>722</b> <code>TASK_BUSINESS_STUCK</code> ở nhiều nhóm blessing, jade, follow, craft material.</li><li><b>88</b> <code>ORG_TRAVEL_MAP_TIMEOUT</code> trong tổng hợp log.</li><li><b>7</b> <code>TRAINING_WATCHDOG_RESET</code>.</li></ul></div>
+          <div><h4>Server/operation</h4><ul><li>Startup lặp <code>[ERROR] Skill{hotro_ff11} not found!</code> tại <code>Gameserver/script/fightskill/fightskill.lua:63</code>.</li><li>Fleet supervisor nhiều lần cảnh báo RAM trống dưới 2 GB, có lúc khoảng 1,5–1,9 GB.</li><li>Không có post-patch soak đủ tải để phân biệt regression mới với lỗi cũ.</li></ul></div>
+        </div>
+        <p>Những dòng này không tự động chứng minh mọi patch hiện tại sai, nhưng chúng là điều kiện vận hành chưa đóng trước khi tăng fleet.</p>
+      </article>
+    </section>
+
+    <section id="du-long">
+      <h2>Du Long: phép tính capacity không đồng nghĩa với admission</h2>
+      <p class="lead">Ngay cả khi lấy mô hình 28 map × 30 người = 840 chỗ, code hiện tại không có pool toàn cục. <code>FindMap()</code> lọc map local trên GS hiện tại; vì vậy capacity thực tế phụ thuộc phân bố bot và town/GS.</p>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>Đơn vị</th><th>Giới hạn / quan sát</th><th>Ý nghĩa review</th></tr></thead>
+          <tbody>
+            <tr><td>Mỗi map</td><td><code>MAX_MAP_PLAYERCOUNT=30</code></td><td>Không có reservation chống race giữa nhiều account cùng lúc.</td></tr>
+            <tr><td>Mỗi GS có map</td><td>Khoảng 4 map × 30 = 120 chỗ theo deployment note hiện tại</td><td>Không phải 120 chỗ dùng chung cho mọi GS.</td></tr>
+            <tr><td>GS không có map local</td><td><code>FindMap()</code> trả 0; controller retry cùng town</td><td>Dead-end nếu không relocation/admission liên GS.</td></tr>
+            <tr><td>Fleet hiện tại</td><td><code>BOT_FLEET_MAX_ACTIVE_BOTS=300</code>, một shard diagnostic</td><td>Chưa có bằng chứng 500 account đã được chạy với phân bố hợp lệ.</td></tr>
+            <tr><td>Soak đã có</td><td>1475 receipts, 146 batches, 111 entered, 107 complete, 26 full</td><td>Đây là kết quả của fleet nhỏ và flow FAST; không chứng minh combat/capacity thật.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="callout warn"><b>Điểm cần đặc biệt lưu ý:</b> <code>youlong_controller.go:13-40</code> thay flow 24 pha bằng <code>YOULONG_FAST_COMPLETE</code>, bỏ đánh NPC và trực tiếp credit reward/ledger. Vì vậy occupancy/dwell của flow này không mô phỏng chi phí PK thật; không được dùng soak Du Long FAST để suy ra LostFps hoặc khả năng 300–500 bot đánh liên tục.</div>
+    </section>
+
+    <section id="yeu-cau">
+      <h2>Đối chiếu yêu cầu ban đầu</h2>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th>Yêu cầu</th><th>Đánh giá review</th><th>Căn cứ</th></tr></thead>
+          <tbody>
+            <tr><td>1. Fix LostFps trên các GS</td><td><span class="status unverified">CHƯA ĐẠT / CHƯA CHỨNG MINH</span></td><td>1.742 LostFps, 850 delta tăng; không có feedback control và không có post-patch combat soak đại diện.</td></tr>
+            <tr><td>2. PT HồngTuyết không cast</td><td><span class="status high">CHƯA ĐẠT</span></td><td>Admission gate/dwell còn lỗi deterministic; party member khác GS bị reject.</td></tr>
+            <tr><td>3. Nhân vật disconnect</td><td><span class="status unverified">CHƯA ĐỊNH VỊ XONG</span></td><td>366 session end là GS exchange; mass Gamecenter loss xảy ra riêng, recovery chưa authoritative.</td></tr>
+            <tr><td>4. MộDungPhục không tăng tài phú</td><td><span class="status high">CHƯA ĐẠT</span></td><td>Lua có đường clear/hạ max wealth; log ranking cho thấy tụt cùng batch.</td></tr>
+            <tr><td>5. Skill không đồng nhất, đánh rồi nghỉ</td><td><span class="status critical">CHƯA ĐẠT</span></td><td>Dwell/readiness nhấp nháy, timeout bị khóa lại, quota leak/fairness; combat soak cũ cast rất thấp.</td></tr>
+            <tr><td>500 tài khoản / Du Long</td><td><span class="status critical">NO-GO</span></td><td>Local GS capacity, GS dead-end, retry cùng town, config diagnostic chỉ 300.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="acceptance">
+      <h2>Điều kiện cần có trước khi đóng issue</h2>
+      <ol>
+        <li><b>Soak sau patch cuối:</b> chạy lại sau mốc 17:16, ghi commit hash/config hash, đủ 9 GS và có combat thật; không dùng log trước patch để claim fixed.</li>
+        <li><b>Combat gate:</b> chứng minh bằng counter rằng team chưa gathered vẫn có đường timeout bypass hợp lệ; đo thời gian giữa các cast, tỷ lệ <code>training_gathering</code>, <code>cast_packet_sent</code> và receipt.</li>
+        <li><b>LostFps budget:</b> dashboard theo GS gồm p50/p95 LostFps, positive delta, combat cost units/s, packet queue và engaged queue; đặt rollback threshold trước khi tăng concurrency.</li>
+        <li><b>Du Long admission:</b> test 500 account với phân bố GS/town xấu nhất; reservation atomic, relocation khi GS không có map, không retry vô hạn cùng town, và báo rõ capacity còn lại.</li>
+        <li><b>Asset safety:</b> test Golden Bag tại quota 0/10/20 và reconnect; không tự xác nhận dialog vượt quota; kiểm tra item count, bind money và reward ledger bằng snapshot server.</li>
+        <li><b>Wealth monotonicity:</b> refresh ranking trong lúc inventory/equipment snapshot thiếu và reconnect; max wealth không được tụt nếu không có một mutation hợp lệ làm giảm theo policy.</li>
+        <li><b>Disconnect recovery:</b> tách test normal GS exchange, Gamecenter loss và socket reset; mỗi case phải có state transition, retry budget và authoritative party/GS mapping.</li>
+        <li><b>Operational headroom:</b> không mở rộng fleet khi supervisor còn báo RAM trống dưới 2 GB; cần chứng minh memory/CPU headroom cho 500 bot, không chỉ worker RAM.</li>
+      </ol>
+      <div class="callout"><b>Review verdict:</b> source hiện tại có nhiều nỗ lực sửa lỗi và static checks có thể pass, nhưng các gate trên chưa được chứng minh. Khuyến nghị giữ trạng thái <b>BLOCK</b> cho merge/deploy/scale 500 cho tới khi có evidence mới theo đúng chronology.</div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <p><b>Phạm vi trách nhiệm:</b> đây là báo cáo review, không phải patch. Không có source nào bị sửa trong lượt review này; không tạo <code>test.go</code>.</p>
+      <p class="footnote">Nguồn chính: <code>D:\Soucre\dev_kiemthe\src-bot\bot-platform</code>, <code>D:\Soucre\dev_kiemthe\server</code>, <code>D:\Soucre\dev_kiemthe\src-bot\build\bot-platform-diagnostic\logs</code>. Số đếm event trong rotated logs có thể lặp; các số tổng hợp đã được ghi rõ là event stream đã gom khi cần.</p>
+    </div>
+  </footer>
+</body>
+</html>

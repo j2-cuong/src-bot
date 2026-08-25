@@ -16,6 +16,18 @@ func phase6CanFightMounted(faction, route uint8) bool {
 	return faction == 1 && route == 1 || faction == 3 && route == 2 || faction == 5 && route == 2
 }
 
+// phase6PartyTargetGapGiveUp là ĐÁY của khoảng follower nhường quyền quét mục
+// tiêu cho đội trưởng.
+//
+// Nhường là đúng: giữa 100–200 thực thể, để cả sáu người cùng duyệt một danh
+// sách là lãng phí thật. Nhưng điều kiện nhường (hasOwner) chỉ chứng minh đội
+// trưởng còn online, KHÔNG chứng minh nó đang quét. Quá mốc này mà vẫn chưa có
+// mục tiêu chung thì tự quét — chậm một nhịp còn hơn cả PT đứng nhìn.
+//
+// Ba giây ≈ nửa vòng đồng bộ round-robin của một region đông, đủ để đội trưởng
+// công bố trong trường hợp bình thường.
+const phase6PartyTargetGapGiveUp = 3 * time.Second
+
 const (
 	phase6EmeiFaction       uint8  = 5
 	phase6EmeiSupportRoute  uint8  = 2
@@ -128,7 +140,11 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, allowOu
 	}
 
 	data := gsfightplan.Canonical()
-	if supportPlan, supportStatus, supportReason := b.phase6EmeiSupportPlan(snapshot, now); supportStatus != TaskStatusNotApplicable {
+	// Incomplete ally telemetry disables this support pass, not the whole Nga My
+	// rotation. Crowded regions cannot refresh every party member within 2s.
+	if supportPlan, supportStatus, supportReason := b.phase6EmeiSupportPlan(snapshot, now); supportStatus == TaskStatusReady ||
+		supportStatus == TaskStatusFailedSafe {
+
 		return supportPlan, supportStatus, supportReason
 	}
 	weaponCategory, weaponKnown := phase6WeaponCategory(snapshot)
@@ -196,7 +212,8 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, allowOu
 		b.phase6RotationRecordCastLevel(int32(rule.SkillID), skillLevel)
 		return Phase6CastPlan{
 			Driver: "rotation", SkillID: uint32(rule.SkillID), SkillLevel: skillLevel,
-			RangeMPS: rangeMPS, Target: target, Packet: packet,
+			RangeMPS: rangeMPS, IgnoreDistance: rule.IgnoreDistance,
+			Target: target, Packet: packet,
 		}, TaskStatusReady, ""
 	}
 	return Phase6CastPlan{}, blockedStatus, blockedReason
@@ -251,7 +268,8 @@ func (b *Bot) phase6EmeiSupportPlan(snapshot ServerSnapshot, now time.Time) (Pha
 		b.phase6RotationRecordCastLevel(skillID, level)
 		return Phase6CastPlan{
 			Driver: "rotation_support", SkillID: uint32(skillID), SkillLevel: level,
-			RangeMPS: phase6SupportRange(profile.AttackRadiusMPS), Target: target.entity, Packet: packet,
+			RangeMPS: phase6SupportRange(profile.AttackRadiusMPS), IgnoreDistance: profile.IgnoreDistance,
+			Target: target.entity, Packet: packet,
 		}, TaskStatusReady, "emei_support_ready"
 	}
 	return Phase6CastPlan{}, TaskStatusNotApplicable, "emei_support_not_needed"
@@ -269,20 +287,23 @@ func (b *Bot) phase6EmeiPartyAllies(snapshot ServerSnapshot, now time.Time) ([]p
 		return nil, false
 	}
 	allies := make([]phase6EmeiAlly, 0, len(team.Members))
+	maxAge := maxDuration(phase6EmeiSupportMaxAge, b.phase6SyncWindow())
 	for _, member := range team.Members {
 		if !member.Online || member.PlayerID == 0 {
 			continue
 		}
-		if member.MapID != 0 && int32(member.MapID) != snapshot.Character.MapID {
+		if member.MapID != 0 && int32(member.MapID) != snapshot.Character.SubWorldID {
 			continue
 		}
 		entity, known := b.world.EntityByPlayerID(member.PlayerID)
 		if !known || entity.ID == 0 || entity.Generation != snapshot.Character.CombatGeneration ||
 			!entity.HasVitals || entity.MaxLife == 0 || entity.VitalsRevision == 0 || entity.VitalsObservedAt.IsZero() ||
-			now.Before(entity.VitalsObservedAt) || now.Sub(entity.VitalsObservedAt) > phase6EmeiSupportMaxAge ||
+			now.Before(entity.VitalsObservedAt) || now.Sub(entity.VitalsObservedAt) > maxAge ||
 			entity.PositionRevision == 0 || entity.PositionObservedAt.IsZero() || now.Before(entity.PositionObservedAt) ||
-			now.Sub(entity.PositionObservedAt) > phase6EmeiSupportMaxAge {
-			return nil, false
+			now.Sub(entity.PositionObservedAt) > maxAge {
+			// A remote or stale ally is not a heal target for this pass. It must not
+			// stall the damage rotation while crowded regions sync round-robin.
+			continue
 		}
 		allies = append(allies, phase6EmeiAlly{entity: entity})
 	}
@@ -501,13 +522,45 @@ func (b *Bot) phase6RotationTarget(snapshot ServerSnapshot, now time.Time) (gswo
 		cache := &b.phase6CombatPlanCache
 		return cache.target, cache.targetFound
 	}
-	registrySnapshot, _, partyKnown := b.observePhase6Party(snapshot, now)
+	registrySnapshot, member, partyKnown := b.observePhase6Party(snapshot, now)
 	if partyKnown && registrySnapshot.HasTarget && registrySnapshot.Target.ValidAt(now) &&
 		b.phase6TargetLeaseValid(snapshot, registrySnapshot.Target, now) {
 		if entity, known := b.world.Entity(registrySnapshot.Target.TargetNpcID); known {
 			b.phase6RotationHoldTarget(entity.ID, registrySnapshot.Target.SelectedAt)
 			return b.cachePhase6RotationTarget(key, entity, true)
 		}
+	}
+	if partyKnown && registrySnapshot.HasOwner && !registrySnapshot.HasTarget &&
+		!registrySnapshot.IsScanOwner(member) {
+
+		// The leader-owned shadow task will publish the next proposal. Avoid all
+		// followers traversing the same 1-200 visible entities in this gap.
+		//
+		// Nhưng khoảng chờ này PHẢI CÓ ĐÁY. Điều kiện hasOwner chỉ đòi đội
+		// trưởng còn online và ScanReady; nó vẫn đúng khi tác vụ quét của đội
+		// trưởng bị đói lượt — TARGET_SELECT ưu tiên 2220, thấp nhất trong nhóm
+		// PK, nên giữa một trận đánh nó thường xuyên thua CAST (2240) và
+		// APPROACH (2230), lại còn bị target_shadow_budget hoãn thêm. Khi đó cả
+		// PT đứng nhìn địch mà không ai quét, và không có gì mở khoá được.
+		if b.phase6PartyTargetGapSince.IsZero() {
+			b.phase6PartyTargetGapSince = now
+		}
+		if now.Sub(b.phase6PartyTargetGapSince) < phase6PartyTargetGapGiveUp {
+			return b.cachePhase6RotationTarget(key, gsworld.Entity{}, false)
+		}
+		// Quá hạn thì tự quét. Mất phần tiết kiệm O(N) của nhịp này, nhưng đứng
+		// im giữa PK thì đắt hơn nhiều.
+		if !b.phase6PartyTargetGapLogged {
+			b.phase6PartyTargetGapLogged = true
+			b.log.Event("COMBAT_PARTY_SCAN_FALLBACK",
+				"team_number", b.config.TeamNumber,
+				"waited_ms", now.Sub(b.phase6PartyTargetGapSince).Milliseconds(),
+				"party_epoch", registrySnapshot.PartyEpoch,
+				"reason", "owner_published_no_target", "outbound", false)
+		}
+	} else {
+		b.phase6PartyTargetGapSince = time.Time{}
+		b.phase6PartyTargetGapLogged = false
 	}
 	input, ok := b.phase6TargetSelectionInputWithHold(snapshot, now, 0, nil,
 		b.phase6RotationHoldNpcID, b.phase6RotationHoldSince)

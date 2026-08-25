@@ -56,12 +56,13 @@ func (cache *phase6CombatPlanCache) matches(key phase6CombatPlanCacheKey) bool {
 // động đăng ký một phase6CastDriver; scheduler chọn plan READY duy nhất nên
 // không có hai hoạt động gửi chiêu cùng một nhịp.
 type Phase6CastPlan struct {
-	Driver     string
-	SkillID    uint32
-	SkillLevel int32
-	RangeMPS   uint32
-	Target     gsworld.Entity
-	Packet     []byte
+	Driver         string
+	SkillID        uint32
+	SkillLevel     int32
+	RangeMPS       uint32
+	IgnoreDistance bool
+	Target         gsworld.Entity
+	Packet         []byte
 }
 
 // phase6CastDriver là nguồn kế hoạch thi triển chiêu thức dùng chung.

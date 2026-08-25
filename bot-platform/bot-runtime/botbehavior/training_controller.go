@@ -368,6 +368,26 @@ func (c *TrainingController) CombatReady() bool {
 	return c != nil && c.Enabled() && c.ready && c.phase == trainingPhaseActive
 }
 
+// OwnsCombatAdmission cho biết tuyến luyện cấp có đang CẦM LÁI nhân vật không.
+//
+// Enabled() chỉ nói cấu hình có bật luyện cấp; nó đúng cả khi nhân vật đang
+// đứng giữa Tống Kim. Dùng Enabled() làm điều kiện chặn chiến đấu thì mọi hoạt
+// động đều thừa hưởng luật đội hình của bãi luyện — mà đúng lúc đó
+// evaluateAdmission đã hỏng vì gate khác NORMAL, nên CombatReady() không bao
+// giờ true và chiến trường bị khoá vĩnh viễn.
+//
+// Một hoạt động đang chạy thì hoạt động đó mới là chủ; tuyến luyện cấp lui về
+// và không có quyền phát biểu về việc có được đánh hay không.
+func (c *TrainingController) OwnsCombatAdmission(snapshot ServerSnapshot) bool {
+	if c == nil || !c.Enabled() {
+		return false
+	}
+	if state := snapshot.ActivityState(); state.Known && !state.Normal() {
+		return false
+	}
+	return true
+}
+
 func (c *TrainingController) TargetingActive() bool {
 	return c != nil && c.Enabled() && c.phase == trainingPhaseActive
 }
@@ -1585,6 +1605,11 @@ func (c *TrainingController) configuredRosterWithinLeaderLeash() bool {
 	if c == nil {
 		return false
 	}
+	// Once the bounded fail-open was earned, a transient roster sample must not
+	// close combat again during the same training run.
+	if c.rosterGatherAbandoned {
+		return true
+	}
 	gathered := c.rosterGathered()
 	now := c.lastObservedAt
 	if now.IsZero() {
@@ -1593,29 +1618,23 @@ func (c *TrainingController) configuredRosterWithinLeaderLeash() bool {
 	if gathered {
 		if c.rosterGatheredSince.IsZero() {
 			c.rosterGatheredSince = now
+			return false
 		}
 		// Chỉ một quãng ĐỦ LIÊN TỤC mới được coi là đã tập hợp xong và mới
 		// được phép bấm lại đồng hồ chờ. Một mẫu true lẻ giữa hai mẫu false
 		// là nhiễu của vòng đồng bộ round-robin, không phải bằng chứng.
-		if now.Sub(c.rosterGatheredSince) >= trainingRosterGatherDwell {
-			c.rosterGatherSince = time.Time{}
-			c.rosterGatherAbandoned = false
+		if now.Sub(c.rosterGatheredSince) < trainingRosterGatherDwell {
+			return false
 		}
+		c.rosterGatherSince = time.Time{}
 		return true
 	}
 	c.rosterGatheredSince = time.Time{}
-	// Đã bỏ cuộc một lần thì giữ nguyên quyết định cho tới hết lượt luyện này.
-	// Bản cũ xoá cờ ngay khi thấy một mẫu đủ, nên chỉ cần đội hình hụt lại một
-	// nhịp là nhân vật phải chờ thêm trọn ba phút nữa mới được đánh tiếp — đúng
-	// triệu chứng "đánh một tí rồi nghỉ rất lâu". Cờ được dựng lại ở
-	// resetRosterGather khi lượt luyện thật sự bắt đầu lại (đổi pha/đổi map).
-	if c.rosterGatherAbandoned {
-		return true
-	}
 	if c.rosterGatherSince.IsZero() {
 		c.rosterGatherSince = now
 	}
-	if now.Sub(c.rosterGatherSince) < trainingRosterGatherGiveUp {
+	if now.Sub(c.rosterGatherSince) < trainingRosterGatherGiveUp ||
+		!c.selfSettledAtTrainingAnchor() {
 		return false
 	}
 	c.rosterGatherAbandoned = true
@@ -1627,6 +1646,32 @@ func (c *TrainingController) configuredRosterWithinLeaderLeash() bool {
 			"waited", now.Sub(c.rosterGatherSince).String(), "outbound", false)
 	}
 	return true
+}
+
+// selfSettledAtTrainingAnchor prevents the roster timeout from authorizing a
+// bot that is still travelling. It may release healthy members from a missing
+// teammate only after this character has reached its assigned spot and stopped.
+func (c *TrainingController) selfSettledAtTrainingAnchor() bool {
+	if c == nil || c.bot == nil || c.bot.world == nil || !c.admission.valid ||
+		c.bot.world.MapTemplateID() != c.admission.target.MapID {
+		return false
+	}
+	if c.bot.mover == nil || c.bot.mover.Busy() {
+		return false
+	}
+	if c.bot.scheduler != nil && c.bot.scheduler.Leases().MovementLease.Held() {
+		return false
+	}
+	self, known := c.bot.world.Self()
+	if !known {
+		return false
+	}
+	radius := c.bot.config.ArriveRadius
+	if radius <= 0 {
+		radius = 160
+	}
+	return mapdata.Distance(mapdata.Point{X: self.Position.X, Y: self.Position.Y},
+		c.admission.target.Anchor) <= radius
 }
 
 // resetRosterGather mở lại cổng tập hợp khi một lượt luyện mới bắt đầu.

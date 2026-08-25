@@ -659,6 +659,8 @@ func claimRateLimitedLog(last *atomic.Int64, now time.Time, interval time.Durati
 func urgentBrainPacket(packet gsprotocol.Packet) bool {
 	switch packet.Protocol {
 	case protocolPlayerLoginEnd,
+		gscombat.ProtocolNetCommandS2C,
+		gscombat.ProtocolSkillCastS2C,
 		gschar.ProtocolNpcDeath,
 		gschar.ProtocolPlayerRevive,
 		gsitem.ProtocolUIScript,

@@ -220,43 +220,53 @@ type Bot struct {
 	phase6BuffNextAt              time.Time
 	phase6BuffHoldLogAt           time.Time
 	phase6Banned                  map[uint32]time.Time
-	// Đáy của cổng tập hợp trước khi đánh, xem phase6CombatGatherBlockReason.
-	phase6GatherBlockSince      time.Time
-	phase6GatherAbandoned       bool
-	phase6GatherAbandonedLogAt  time.Time
-	phase6LeaderHitNpcID        uint32
-	phase6LeaderHitAt           time.Time
-	phase6RotationReadyAt       map[int32]time.Time
-	phase6RotationLastCastLevel map[int32]int32
-	phase6RotationRulesData     *gsfightplan.Data
-	phase6RotationRulesFaction  uint8
-	phase6RotationRulesRoute    uint8
-	phase6RotationRulesLevel    uint8
-	phase6RotationRulesCached   []gsfightplan.RotationRule
-	phase6RotationHoldNpcID     uint32
-	phase6RotationHoldSince     time.Time
-	phase6CombatPlanCache       phase6CombatPlanCache
-	phase6LeashBreakLogTarget   uint32
-	phase6LeashBreakLogAt       time.Time
-	auraDamageQuota             *AuraDamageQuota
-	phase6AuraDamageClaimed     bool
-	engagedQuota                *EngagedQuota
-	phase6EngagedClaimed        bool
-	phase6EngagedQueuedAt       time.Time
-	phase6EngagedLogAt          time.Time
-	phase6AuraSwitchAt          time.Time
-	phase6AuraRevision          uint64
-	phase6AuraUrgentRevision    uint64
-	phase6AuraPendingRequestID  string
-	phase6AuraPendingSkillID    int32
-	phase6AuraPendingPeriod     string
-	phase6AuraPendingDeadline   time.Time
-	phase6ThrottleSequence      uint64
-	phase6DefenseDedupe         phase6DefenseDedupeKey
-	phase6DefenseDedupeAt       time.Time
-	phase8CheckpointPending     Phase8Checkpoint
-	phase8CheckpointPendingSet  bool
-	phase8CheckpointRestored    bool
+	phase6LeaderHitNpcID          uint32
+	phase6LeaderHitAt             time.Time
+	phase6RotationReadyAt         map[int32]time.Time
+	phase6RotationLastCastLevel   map[int32]int32
+	phase6RotationRulesData       *gsfightplan.Data
+	phase6RotationRulesFaction    uint8
+	phase6RotationRulesRoute      uint8
+	phase6RotationRulesLevel      uint8
+	phase6RotationRulesCached     []gsfightplan.RotationRule
+	phase6RotationHoldNpcID       uint32
+	phase6RotationHoldSince       time.Time
+	phase6CombatPlanCache         phase6CombatPlanCache
+	phase6LeashBreakLogTarget     uint32
+	phase6LeashBreakLogAt         time.Time
+	auraDamageQuota               *AuraDamageQuota
+	phase6AuraDamageClaimed       bool
+	engagedQuota                  *EngagedQuota
+	phase6EngagedClaimed          bool
+	phase6EngagedQueuedAt         time.Time
+	phase6EngagedLogAt            time.Time
+	phase6AuraSwitchAt            time.Time
+	phase6AuraRevision            uint64
+	phase6AuraUrgentRevision      uint64
+	// phase6AuraConfirmedPeriod là khoá chu kỳ của lần aura được máy chủ xác
+	// nhận gần nhất. Khác chu kỳ hiện tại nghĩa là aura KHÔNG còn chắc chắn
+	// đang bật — xem notePhase6AuraNeedsRefresh.
+	phase6AuraConfirmedPeriod string
+	phase6AuraMissingSince    time.Time
+	// phase6ApproachSettleSince là mốc bắt đầu chờ chân dừng sau khi mục tiêu
+	// đã vào tầm, xem phase6CombatSettleGrace.
+	phase6ApproachSettleSince time.Time
+	// Đáy của khoảng follower nhường quyền quét cho đội trưởng, xem
+	// phase6PartyTargetGapGiveUp.
+	phase6PartyTargetGapSince  time.Time
+	phase6PartyTargetGapLogged bool
+	// Nhịp ghi chẩn đoán "thấy địch mà chưa đánh", xem phase6PKIdleLogInterval.
+	phase6PKIdleLogAt          time.Time
+	phase6AuraPendingRequestID string
+	phase6AuraPendingSkillID   int32
+	phase6AuraPendingPeriod    string
+	phase6AuraPendingDeadline  time.Time
+	phase6ThrottleSequence     uint64
+	phase6DefenseDedupe        phase6DefenseDedupeKey
+	phase6DefenseDedupeAt      time.Time
+	phase8CheckpointPending    Phase8Checkpoint
+	phase8CheckpointPendingSet bool
+	phase8CheckpointRestored   bool
 }
 
 const (

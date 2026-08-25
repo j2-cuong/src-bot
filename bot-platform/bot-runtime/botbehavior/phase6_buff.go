@@ -148,6 +148,7 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 						"outbound", false)
 					if pendingPeriod == period {
 						b.clearPhase6AuraUrgent()
+						b.notePhase6AuraConfirmed(period)
 						return taskDone(period, "aura_server_confirmed")
 					}
 					return TaskEvaluation{Status: TaskStatusReady,
@@ -175,6 +176,7 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 	}
 	if context.State.Status == TaskStatusDoneForPeriod && context.State.PeriodKey == period {
 		b.clearPhase6AuraUrgent()
+		b.notePhase6AuraConfirmed(period)
 		return taskDone(period, "aura_server_confirmed")
 	}
 	if b.operations == nil {
@@ -360,6 +362,61 @@ func phase6AuraUnavailableReason(rule gsfightplan.BuffRule, level uint8) string 
 	return fmt.Sprintf("aura_skill_outside_build_and_manual:%d", rule.SkillID)
 }
 
+func (b *Bot) notePhase6AuraConfirmed(period string) {
+	if b == nil {
+		return
+	}
+	b.phase6AuraConfirmedPeriod = period
+	b.phase6AuraMissingSince = time.Time{}
+}
+
+// notePhase6AuraNeedsRefresh phát hiện aura đã tắt rồi GIỤC tác vụ aura chạy
+// sớm. Nó KHÔNG BAO GIỜ chặn việc thi triển chiêu.
+//
+// Vì sao cần: đo trên log 25/08/2026, 70 lượt aura rơi từ DONE_FOR_PERIOD
+// xuống WAITING_DATA vì aura_lifecycle_generation_unknown — chạm 72/144 nhân
+// vật. Aura tự hồi được khi ảnh chụp nhân vật quay lại, nhưng nó nằm chờ tới
+// lượt của mình, mà giữa lúc đánh nhau thì lượt đó tới rất muộn.
+//
+// Vì sao KHÔNG chặn cast: thấy địch trong tầm là phải đánh. Một cổng "chưa có
+// aura thì chưa được đánh" sẽ biến mọi lần bàn giao GameServer thành một quãng
+// đứng im giữa chiến trường, và nó lặp lại đúng sai lầm mà
+// phase6SelfBuffBlockReason đã phải sửa: aura dùng chung cổng với combat thì bị
+// PARK vĩnh viễn.
+//
+// Khoá chu kỳ đã gồm lifecycle generation, nên hồi sinh hoặc đổi GameServer tự
+// sinh chu kỳ mới và tự bắt bật lại aura.
+func (b *Bot) notePhase6AuraNeedsRefresh(snapshot ServerSnapshot, now time.Time) {
+	if b == nil || !b.config.ProgressionAuraEnabled {
+		return
+	}
+	character := snapshot.Character
+	if !character.IdentityKnown || character.Faction == 0 || character.Route == 0 {
+		return
+	}
+	rule, exists := phase6AuraRule(character.Faction, character.Route)
+	if !exists {
+		return
+	}
+	if !snapshot.Skills.Known || phase6BuffSkillLevel(snapshot, rule.SkillID) <= 0 {
+		return
+	}
+	period := phase6AuraPeriod(snapshot, rule.SkillID, b.sessionObserverGeneration(), b.phase6AuraRevision)
+	if period == "" || b.phase6AuraConfirmedPeriod == period {
+		b.phase6AuraMissingSince = time.Time{}
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if b.phase6AuraMissingSince.IsZero() {
+		b.phase6AuraMissingSince = now
+		b.log.Event("AURA_REFRESH_NUDGED", "skill_id", rule.SkillID, "period", period,
+			"confirmed_period", b.phase6AuraConfirmedPeriod, "outbound", false)
+	}
+	b.markPhase6AuraUrgent()
+}
+
 func phase6AuraRule(faction, route uint8) (gsfightplan.BuffRule, bool) {
 	routeKey := fmt.Sprintf("%d:%d", faction, route)
 	for _, rule := range gsfightplan.Canonical().Buffs {
@@ -392,6 +449,15 @@ func (b *Bot) phase6AuraUrgent() bool {
 func (b *Bot) clearPhase6AuraUrgent() {
 	if b != nil {
 		b.phase6AuraUrgentRevision = 0
+	}
+}
+
+// markPhase6AuraUrgent nâng độ ưu tiên của lượt chọn aura kế tiếp mà KHÔNG
+// đụng tới phase6AuraRevision: tăng revision là sinh một chu kỳ mới, tức tự
+// huỷ chính lần xác nhận mình đang chờ.
+func (b *Bot) markPhase6AuraUrgent() {
+	if b != nil && b.phase6AuraRevision != 0 {
+		b.phase6AuraUrgentRevision = b.phase6AuraRevision
 	}
 }
 
@@ -542,16 +608,38 @@ func (b *Bot) stepPhase6Buff(id TaskID, context TaskStepContext) TaskStepResult 
 				PeriodKey: phase6CastPeriod(signature), Result: "not_sent_retry"}
 		}
 		failedAt := time.Now()
-		b.phase6BuffFSM.MarkSendUncertain(attempt.ID, failedAt)
-		_, _ = b.phase6BuffFSM.TakeTerminal()
-		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "buff_send_uncertain",
-			BlockReason: err.Error(), NextEligibleAt: failedAt.Add(b.castQuarantineDuration()),
-			PeriodKey: phase6CastPeriod(signature), Result: "transport_result_unknown"}
+		if !b.phase6BuffFSM.MarkSendUncertain(attempt.ID, failedAt) {
+			if terminal, exists := b.phase6BuffFSM.TakeTerminal(); exists {
+				return b.finishPhase6BuffTerminal(failedAt, terminal)
+			}
+			b.releasePhase6Engaged()
+			return TaskStepResult{Status: TaskStatusFailedSafe, TriggerReason: "buff_send_uncertain_untracked",
+				BlockReason: err.Error(), Result: "failed_safe"}
+		}
+		terminal, exists := b.phase6BuffFSM.TakeTerminal()
+		if !exists {
+			b.releasePhase6Engaged()
+			return TaskStepResult{Status: TaskStatusFailedSafe, TriggerReason: "buff_send_uncertain_terminal_lost",
+				BlockReason: err.Error(), Result: "failed_safe"}
+		}
+		result := b.finishPhase6BuffTerminal(failedAt, terminal)
+		result.Status = TaskStatusFailedRetryable
+		result.TriggerReason = "buff_send_uncertain"
+		result.BlockReason = err.Error()
+		result.Result = "transport_result_unknown"
+		return result
 	}
 	sentAt := time.Now()
 	updated, marked := b.phase6BuffFSM.MarkSent(attempt.ID, sentAt, sentAt.Add(timeout))
 	if !marked {
+		if terminal, exists := b.phase6BuffFSM.TakeTerminal(); exists {
+			return b.finishPhase6BuffTerminal(sentAt, terminal)
+		}
 		b.phase6BuffFSM.Abort(sentAt, "sent_attempt_tracking_lost")
+		if terminal, exists := b.phase6BuffFSM.TakeTerminal(); exists {
+			return b.finishPhase6BuffTerminal(sentAt, terminal)
+		}
+		b.releasePhase6Engaged()
 		return TaskStepResult{Status: TaskStatusFailedSafe, TriggerReason: "buff_tracking_lost",
 			BlockReason: "packet_sent_without_trackable_attempt", Result: "failed_safe"}
 	}
@@ -889,7 +977,7 @@ func (b *Bot) phase6PartyBuffGateOpen(snapshot ServerSnapshot, now time.Time) bo
 		if !member.Online {
 			continue
 		}
-		if member.MapID != 0 && int32(member.MapID) != character.MapID {
+		if member.MapID != 0 && int32(member.MapID) != character.SubWorldID {
 			continue
 		}
 		// World snapshot chỉ chứa thực thể đang ở cùng map với bot, nên một

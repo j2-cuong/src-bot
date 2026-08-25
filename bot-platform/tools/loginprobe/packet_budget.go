@@ -12,7 +12,10 @@ import (
 	"kiemthe/bot-platform/bot-runtime/botlog"
 )
 
-const maxTrackedGameServers = 64
+// Keep enough endpoint slots for a 500-account fleet plus handoff/rolling
+// endpoint churn. Returning nil after a small fixed cap silently disables the
+// per-GS packet and combat-cost guards for every later endpoint.
+const maxTrackedGameServers = 1024
 
 // gsPacketBudgetRegistry keeps an optional token bucket per remote GS
 // endpoint. The existing process bucket remains the aggregate safety net;

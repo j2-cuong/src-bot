@@ -2,6 +2,7 @@ package botbehavior
 
 import (
 	"fmt"
+	"hash/fnv"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/gsactivity"
@@ -11,11 +12,16 @@ import (
 const (
 	tongKimPollInterval    = 500 * time.Millisecond
 	tongKimInspectInterval = 2 * time.Second
-	tongKimSendTimeout     = 8 * time.Second
-	tongKimRetryInterval   = 2 * time.Second
-	tongKimBusyRetryBase   = 3 * time.Second
-	tongKimBusyRetryCap    = 30 * time.Second
-	tongKimWatchdog        = 2 * time.Minute
+	// Admission and reward transitions stay on the short poll cadence. Once a
+	// role owns an ACTIVE native run, INSPECT is only a heartbeat and must not
+	// make every bot invoke the Lua bridge in the same two-second wave.
+	tongKimActiveInspectMin = 10 * time.Second
+	tongKimActiveInspectMax = 15 * time.Second
+	tongKimSendTimeout      = 8 * time.Second
+	tongKimRetryInterval    = 2 * time.Second
+	tongKimBusyRetryBase    = 3 * time.Second
+	tongKimBusyRetryCap     = 30 * time.Second
+	tongKimWatchdog         = 2 * time.Minute
 )
 
 var tongKimTaskIDs = [...]TaskID{
@@ -90,6 +96,12 @@ func (controller *TongKimController) HandleScriptCallback(event gsscript.Callbac
 	controller.deadline = time.Time{}
 	if callback.Status == "MOVED" {
 		controller.nextPoll = now.Add(tongKimBusyRetryBase)
+	} else if callback.Phase == "ACTIVE" && (callback.Status == "OK" ||
+		callback.Status == "JOINED" || callback.Status == "ALREADY_JOINED") {
+		// Keep the heartbeat cadence deterministic per role and occurrence so a
+		// fleet restart does not collapse even the first ACTIVE inspect into one
+		// wave after simultaneous registration callbacks.
+		controller.nextPoll = controller.nextActiveInspectAt(callback, window, now)
 	} else {
 		controller.nextPoll = now.Add(tongKimInspectInterval)
 	}
@@ -108,6 +120,41 @@ func (controller *TongKimController) HandleScriptCallback(event gsscript.Callbac
 		controller.observeCallback(callback, now)
 	}
 	return true
+}
+
+func (controller *TongKimController) nextActiveInspectAt(callback gsscript.TongKimCallback,
+	window gsactivity.Window, now time.Time) time.Time {
+
+	next := now.Add(controller.activeInspectInterval(callback))
+	if window.EndAt.IsZero() {
+		return next
+	}
+	if !now.Before(window.EndAt) {
+		return now.Add(tongKimInspectInterval)
+	}
+	if window.EndAt.Before(next) {
+		return window.EndAt
+	}
+	return next
+}
+
+// activeInspectInterval returns a stable delay in [10s, 15s]. The role and
+// occurrence identity are local, durable inputs; no wall-clock randomness is
+// needed, and all roles still receive a different slot for a given run.
+func (controller *TongKimController) activeInspectInterval(callback gsscript.TongKimCallback) time.Duration {
+	role := ""
+	if controller != nil && controller.bot != nil {
+		role = controller.bot.role
+	}
+	hash := fnv.New32a()
+	_, _ = fmt.Fprintf(hash, "tong-kim-active-inspect-v1\x00%s\x00%s\x00%d",
+		role, callback.Occurrence, callback.ScheduleRevision)
+	span := tongKimActiveInspectMax - tongKimActiveInspectMin
+	if span <= 0 {
+		return tongKimActiveInspectMin
+	}
+	steps := uint64(span/time.Millisecond) + 1
+	return tongKimActiveInspectMin + time.Duration(uint64(hash.Sum32())%steps)*time.Millisecond
 }
 
 func (controller *TongKimController) observeCallback(callback gsscript.TongKimCallback,

@@ -15,9 +15,24 @@ const (
 	// phase6CombatApproachMargin là khoảng dừng trước tầm thi triển khi tiến
 	// vào: dừng sớm hơn tầm một chút để chuyển trạng thái mượt.
 	phase6CombatApproachMargin uint32 = 12
-	// phase6CombatCrowdMin là khoảng cách tối thiểu với mục tiêu: đứng sát
-	// quá thì lùi ra (spec 05 §3.3 crowded).
-	phase6CombatCrowdMin uint32 = 90
+	// Keep the final movement proof inside the approach margin so arrival also
+	// proves the bot entered cast range.
+	phase6CombatApproachFinalRadius = 8.0
+	// Small target movements should not rebuild a route or emit another run leg.
+	phase6CombatApproachRepathThreshold = float64(2 * mapdata.CellSize)
+	// phase6CombatSettleGrace là ĐÁY của pha "đã vào tầm, chờ chân dừng hẳn".
+	//
+	// Mục tiêu đã nằm trong tầm thì việc còn lại chỉ là đi nốt vài bước cuối.
+	// Nhưng chặng cuối đòi tới trong phase6CombatApproachFinalRadius (8 MPS)
+	// trong khi ArriveRadius thường là 96, và bot KHÔNG được đứng chồng lên
+	// nhau — giữa một đám 100–200 người thì ô đích thường có người đứng sẵn và
+	// chân không bao giờ "tới". Lối thoát duy nhất khi đó là Mover.LegTimeout,
+	// tức 25 GIÂY đứng im không đánh một đòn nào.
+	//
+	// Quá mốc này thì dừng chân tại chỗ và bắn: mục tiêu đã trong tầm rồi, đi
+	// thêm vài bước nữa không đổi được gì, mà 25 giây câm lặng giữa chiến
+	// trường thì đổi tất cả.
+	phase6CombatSettleGrace = 1500 * time.Millisecond
 )
 
 // phase6CombatState là 6 trạng thái của CombatController (spec 05 §3.2).
@@ -62,18 +77,13 @@ const (
 // reconcile/step ghi log đúng nguồn chặn.
 func (b *Bot) phase6CombatControllerState(snapshot ServerSnapshot, now time.Time) (phase6CombatState, string) {
 	state, reason := b.phase6CombatControllerStateUnbounded(snapshot, now)
-	if state != phase6CombatEngaged {
-		if b.phase6CombatAttemptPending() {
-			// Approach reconciliation still runs while cast/buff waits for its
-			// receipt. Keep accounting that in-flight GS work until terminal.
-			_ = b.phase6EngagedQuotaAllowed(now)
-		} else {
-			b.releasePhase6Engaged()
-		}
-		return state, reason
-	}
-	if !b.phase6EngagedQuotaAllowed(now) {
-		return phase6CombatIdle, phase6CombatReasonStandingBy
+	// Engaged quota accounts only for an in-flight cast or buff. Approach must
+	// never acquire or retain an already-granted slot while waiting for movement.
+	// A denied cast/buff may still be in the FIFO waiter queue. Only release an
+	// actually granted stale owner here; waiter cleanup is handled by its TTL or
+	// by the owning cast/buff path.
+	if b != nil && b.phase6EngagedClaimed && !b.phase6CombatAttemptPending() {
+		b.releasePhase6Engaged()
 	}
 	return state, reason
 }
@@ -220,13 +230,22 @@ func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation 
 	}
 	target := plan.Target
 	distance := phase6DistanceSquared(snapshot.Character.Position, target.Position)
-	if distance <= phase6DistanceSquaredLimit(plan.RangeMPS) {
+	if plan.IgnoreDistance || distance <= phase6DistanceSquaredLimit(plan.RangeMPS) {
 		if snapshot.Character.MountedKnown && snapshot.Character.Mounted &&
 			!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route) {
 			return taskReadyWithLeases("combat_dismount_due", []LeaseKind{LeaseMovement})
 		}
+		if b.mover != nil && b.mover.Busy() {
+			return taskReadyWithLeases("combat_approach_settle_due", []LeaseKind{LeaseMovement})
+		}
 		// Đã trong tầm — cast task lo phần thi triển, controller đứng yên.
 		return taskNotApplicable("combat_in_cast_range")
+	}
+	// A bot that must move is no longer an immediate cast contender. Release a
+	// stale granted slot, but leave any denied FIFO waiter for its owning cast or
+	// buff task to refresh/expire.
+	if b.phase6EngagedClaimed && !b.phase6CombatAttemptPending() {
+		b.releasePhase6Engaged()
 	}
 	withinLeash, leashKnown := b.phase6CombatTargetWithinLeaderLeash(snapshot, context.Now, target)
 	if !leashKnown {
@@ -289,8 +308,37 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "combat_horizon_closed",
 			BlockReason: planReason, NextEligibleAt: now.Add(taskPollInterval)}
 	}
+	b.claimMovementLease(TaskIDFutureCombatApproach, context)
 	distance := phase6DistanceSquared(snapshot.Character.Position, plan.Target.Position)
-	if distance <= phase6DistanceSquaredLimit(plan.RangeMPS) {
+	if plan.IgnoreDistance || distance <= phase6DistanceSquaredLimit(plan.RangeMPS) {
+		// Once pursuit has started, reaching cast range is not permission to cut
+		// the run short. Finish the admitted movement first; casting starts only
+		// on a later scheduler pass after Mover is idle and the lease is released.
+		if b.mover != nil && b.mover.Busy() {
+			b.mover.Tick(now)
+			if b.mover.Busy() {
+				if b.phase6ApproachSettleSince.IsZero() {
+					b.phase6ApproachSettleSince = now
+				}
+				// Đáy của pha chờ chân dừng, xem phase6CombatSettleGrace.
+				if now.Sub(b.phase6ApproachSettleSince) >= phase6CombatSettleGrace {
+					b.mover.Stop(now, "combat_settle_grace_expired")
+					b.phase6ApproachSettleSince = time.Time{}
+					b.log.Event("COMBAT_APPROACH_SETTLE_FORCED",
+						"target_npc_id", plan.Target.ID, "range_mps", plan.RangeMPS,
+						"waited_ms", phase6CombatSettleGrace.Milliseconds(), "outbound", false)
+					return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "combat_approach_settled",
+						NextEligibleAt: now}
+				}
+				return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "combat_approach_settling",
+					NextEligibleAt: now.Add(taskPollInterval), PendingOperation: "combat_approach",
+					RetainLeases: []LeaseKind{LeaseMovement}}
+			}
+			b.phase6ApproachSettleSince = time.Time{}
+			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "combat_approach_settled",
+				NextEligibleAt: now.Add(taskPollInterval)}
+		}
+		b.phase6ApproachSettleSince = time.Time{}
 		if b.mover != nil && b.mover.MountedKnown() && b.mover.Mounted() &&
 			!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route) {
 			// Dismount only after reaching cast range; doing it while approaching
@@ -300,10 +348,10 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 				NextEligibleAt: now.Add(taskPollInterval), PendingOperation: "combat_dismount",
 				RetainLeases: []LeaseKind{LeaseMovement}}
 		}
-		if b.mover != nil && b.mover.Busy() {
-			b.mover.Stop(now, "combat_in_cast_range")
-		}
 		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "combat_in_cast_range"}
+	}
+	if b.phase6EngagedClaimed && !b.phase6CombatAttemptPending() {
+		b.releasePhase6Engaged()
 	}
 	withinLeash, leashKnown := b.phase6CombatTargetWithinLeaderLeash(snapshot, now, plan.Target)
 	if !leashKnown {
@@ -317,21 +365,40 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 		}
 		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "combat_leash_break"}
 	}
-	if b.mover != nil && b.mover.Busy() {
-		b.mover.Tick(now)
-		return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "combat_approach_pending",
-			NextEligibleAt: now.Add(taskPollInterval), PendingOperation: "combat_approach",
-			RetainLeases: []LeaseKind{LeaseMovement}}
-	}
 	character := snapshot.Character
 	destination, ok := b.phase6CombatApproachDestination(character.Position, plan.Target.Position, plan.RangeMPS)
 	if !ok {
 		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "combat_position_unstable",
 			BlockReason: "self_or_target_position_invalid"}
 	}
-	if b.mover == nil || !b.mover.GoTo(now, destination, false) {
+	if b.mover == nil {
 		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "combat_approach_refused",
 			BlockReason: "mover_unavailable"}
+	}
+	goalTarget := destination
+	if b.world != nil {
+		goalTarget = b.mover.normalizedDestination(b.world.MapTemplateID(), destination)
+	}
+	if b.mover.Busy() {
+		goal, goalKnown := b.mover.Goal()
+		if !goalKnown || mapdata.Distance(goal, goalTarget) > phase6CombatApproachRepathThreshold {
+			if b.mover.GoToWithin(now, destination, false, phase6CombatApproachFinalRadius) {
+				b.log.Event("COMBAT_APPROACH_REPATH", "target_npc_id", plan.Target.ID,
+					"destination_x", destination.X, "destination_y", destination.Y,
+					"range_mps", plan.RangeMPS, "outbound", true)
+				return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "combat_approach_repath",
+					NextEligibleAt: now.Add(taskPollInterval), BlockReason: "movement_in_progress",
+					PendingOperation: "combat_approach", RetainLeases: []LeaseKind{LeaseMovement}}
+			}
+		}
+		b.mover.Tick(now)
+		return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "combat_approach_pending",
+			NextEligibleAt: now.Add(taskPollInterval), PendingOperation: "combat_approach",
+			RetainLeases: []LeaseKind{LeaseMovement}}
+	}
+	if !b.mover.GoToWithin(now, destination, false, phase6CombatApproachFinalRadius) {
+		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "combat_approach_refused",
+			BlockReason: "route_unavailable"}
 	}
 	b.log.Event("COMBAT_APPROACH", "target_npc_id", plan.Target.ID,
 		"destination_x", destination.X, "destination_y", destination.Y,
@@ -342,7 +409,7 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 }
 
 // phase6CombatApproachDestination tính điểm dừng: cách mục tiêu một khoảng
-// bằng tầm thi triển trừ biên an toàn, lùi ra nếu đứng quá sát (crowded).
+// bằng tầm thi triển trừ biên an toàn.
 func (b *Bot) phase6CombatApproachDestination(self, target gsworld.Position, rangeMPS uint32) (mapdata.Point, bool) {
 	dx := float64(int64(target.X) - int64(self.X))
 	dy := float64(int64(target.Y) - int64(self.Y))
@@ -355,9 +422,6 @@ func (b *Bot) phase6CombatApproachDestination(self, target gsworld.Position, ran
 		desired -= float64(phase6CombatApproachMargin)
 	} else {
 		desired = 0
-	}
-	if distance < float64(phase6CombatCrowdMin) {
-		desired = float64(phase6CombatCrowdMin)
 	}
 	scale := desired / distance
 	return mapdata.Point{

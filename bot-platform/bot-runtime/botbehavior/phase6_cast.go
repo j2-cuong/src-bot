@@ -77,9 +77,6 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 	if !ok || b.phase6CastFSM == nil {
 		return taskWaitingData("cast_state_unavailable")
 	}
-	if b.phase6SurvivalBlocksCombat(snapshot, context.Now) {
-		return taskParked("combat_survival_active")
-	}
 	if b.phase6CastFSM.TerminalPending() {
 		return taskReady("cast_terminal_pending")
 	}
@@ -91,11 +88,13 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 			PeriodKey:        phase6CastPeriod(attempt.Signature), Result: "outbound_pending",
 		}
 	}
-	if reason := b.phase6ContextBlockReason(snapshot, context.Now); reason != "" {
+	if reason := b.phase6FreshCastBlockReason(snapshot, context.Now); reason != "" {
+		b.phase6LogPKIdle(snapshot, context.Now, "fresh_fence", reason)
 		return taskParked(reason)
 	}
 	if b.onboardingProgressionBlocked() &&
 		!b.phase6PriorityCombatOwner(context.Now) && !b.phase6ImmediateCombatTarget(snapshot, context.Now) {
+		b.phase6LogPKIdle(snapshot, context.Now, "onboarding", "onboarding_active")
 		return taskParked("onboarding_active")
 	}
 	b.preparePhase6CastCadence(snapshot.Character.CombatGeneration, context.Now)
@@ -105,6 +104,7 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 	}
 	plan, status, reason := b.phase6CombatCastPlan(snapshot, context.Now)
 	if status != TaskStatusReady {
+		b.phase6LogPKIdle(snapshot, context.Now, "cast_plan", reason)
 		return TaskEvaluation{Status: status, TriggerReason: "combat_cast_guard", BlockReason: reason}
 	}
 	signature := gscombat.CastSignature{
@@ -125,10 +125,6 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	if !ok || b.phase6CastFSM == nil {
 		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "cast_state_unavailable"}
 	}
-	if b.phase6SurvivalBlocksCombat(snapshot, context.Now) {
-		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "combat_survival_active",
-			BlockReason: "combat_survival_active"}
-	}
 	if attempt, pending := b.phase6CastFSM.Pending(); pending {
 		alive := snapshot.Character.LifeStateKnown && snapshot.Character.LifeState == CharacterLifeAlive &&
 			!b.lifecycleBlocked
@@ -147,7 +143,7 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	if terminal, exists := b.phase6CastFSM.TakeTerminal(); exists {
 		return b.finishPhase6CastTerminal(context.Now, terminal)
 	}
-	if reason := b.phase6ContextBlockReason(snapshot, context.Now); reason != "" {
+	if reason := b.phase6FreshCastBlockReason(snapshot, context.Now); reason != "" {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "combat_context_blocked",
 			BlockReason: reason}
 	}
@@ -165,11 +161,11 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	if status != TaskStatusReady {
 		return TaskStepResult{Status: status, TriggerReason: "combat_cast_guard", BlockReason: reason}
 	}
-	if !b.phase6EngagedAllowed(context.Now) {
-		// EngagedQuota: một thao tác chiến đấu tại một thời điểm — buff đang
-		// treo thì không khởi động cast mới (spec 09 §3.6).
-		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "engaged_quota_buff_inflight",
-			NextEligibleAt: context.Now.Add(taskPollInterval)}
+	// Recheck at the mutation boundary. A higher-priority movement/survival task
+	// may have changed ownership after reconcile selected this cast task.
+	if reason := b.phase6FreshCastBlockReason(snapshot, context.Now); reason != "" {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "combat_pre_send_blocked",
+			BlockReason: reason}
 	}
 	signature := gscombat.CastSignature{
 		Generation: snapshot.Character.CombatGeneration, LauncherID: snapshot.Character.NpcID,
@@ -179,6 +175,14 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "cast_signature_quarantined",
 			BlockReason: "late_receipt_window", NextEligibleAt: retryAt,
 			PeriodKey: phase6CastPeriod(signature)}
+	}
+	// Claim the fleet slot only after all local signature fences pass. A late
+	// receipt quarantine must not enqueue a bot and then leave a stale waiter.
+	if !b.phase6EngagedAllowed(context.Now) {
+		// EngagedQuota: một thao tác chiến đấu tại một thời điểm — buff đang
+		// treo thì không khởi động cast mới (spec 09 §3.6).
+		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "engaged_quota_buff_inflight",
+			NextEligibleAt: context.Now.Add(taskPollInterval)}
 	}
 	timeout := b.config.CombatCastTimeout
 	if timeout <= 0 {
@@ -207,7 +211,7 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 				"budget_retry_at", throttle.RetryAt.UTC().Format(time.RFC3339Nano),
 				"bot_retry_at", retryAt.UTC().Format(time.RFC3339Nano), "outbound", false)
 			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "cast_cost_throttled",
-				BlockReason: "gs_combat_cost_budget", NextEligibleAt: context.Now.Add(taskPollInterval),
+				BlockReason: "gs_combat_cost_budget", NextEligibleAt: retryAt,
 				PeriodKey: phase6CastPeriod(signature), Result: "skill_deferred_fallback"}
 		}
 		if SendThrottled(err) {
@@ -218,16 +222,38 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 				PeriodKey: phase6CastPeriod(signature), Result: "not_sent_retry"}
 		}
 		failedAt := time.Now()
-		b.phase6CastFSM.MarkSendUncertain(attempt.ID, failedAt)
-		_, _ = b.phase6CastFSM.TakeTerminal()
-		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "cast_send_uncertain",
-			BlockReason: err.Error(), NextEligibleAt: failedAt.Add(b.castQuarantineDuration()),
-			PeriodKey: phase6CastPeriod(signature), Result: "transport_result_unknown"}
+		if !b.phase6CastFSM.MarkSendUncertain(attempt.ID, failedAt) {
+			if terminal, exists := b.phase6CastFSM.TakeTerminal(); exists {
+				return b.finishPhase6CastTerminal(failedAt, terminal)
+			}
+			b.releasePhase6Engaged()
+			return TaskStepResult{Status: TaskStatusFailedSafe, TriggerReason: "cast_send_uncertain_untracked",
+				BlockReason: err.Error(), Result: "failed_safe"}
+		}
+		terminal, exists := b.phase6CastFSM.TakeTerminal()
+		if !exists {
+			b.releasePhase6Engaged()
+			return TaskStepResult{Status: TaskStatusFailedSafe, TriggerReason: "cast_send_uncertain_terminal_lost",
+				BlockReason: err.Error(), Result: "failed_safe"}
+		}
+		result := b.finishPhase6CastTerminal(failedAt, terminal)
+		result.Status = TaskStatusFailedRetryable
+		result.TriggerReason = "cast_send_uncertain"
+		result.BlockReason = err.Error()
+		result.Result = "transport_result_unknown"
+		return result
 	}
 	sentAt := time.Now()
 	updated, marked := b.phase6CastFSM.MarkSent(attempt.ID, sentAt, sentAt.Add(timeout))
 	if !marked {
+		if terminal, exists := b.phase6CastFSM.TakeTerminal(); exists {
+			return b.finishPhase6CastTerminal(sentAt, terminal)
+		}
 		b.phase6CastFSM.Abort(sentAt, "sent_attempt_tracking_lost")
+		if terminal, exists := b.phase6CastFSM.TakeTerminal(); exists {
+			return b.finishPhase6CastTerminal(sentAt, terminal)
+		}
+		b.releasePhase6Engaged()
 		return TaskStepResult{Status: TaskStatusFailedSafe, TriggerReason: "cast_tracking_lost",
 			BlockReason: "packet_sent_without_trackable_attempt", Result: "failed_safe"}
 	}
@@ -288,7 +314,7 @@ func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerm
 	// chi phí của GameServer (packet_limiter, AsCombatCostThrottle) mới là chỗ
 	// ghìm tốc độ thật, và cả hai vẫn nguyên.
 	b.releasePhase6Engaged()
-	next := now.Add(b.castFloorDuration())
+	next := now
 	status := TaskStatusCooldown
 	trigger := "cast_receipt_confirmed"
 	result := "authoritative_receipt"
@@ -301,10 +327,12 @@ func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerm
 		// Gói 93 xác nhận cast — mốc khởi động đồng hồ hồi chiêu cục bộ
 		// (spec 05 §2.2).
 		b.phase6RotationMarkCooldown(int32(terminal.Attempt.Signature.SkillID), now)
+		next = now.Add(b.castFloorDuration())
 	case gscombat.CastTerminalFailure:
 		trigger = "cast_rejected"
 		result = "authoritative_failure"
 		level = "error"
+		skillID := int32(terminal.Attempt.Signature.SkillID)
 		if terminal.Failure == gscombat.SkillFailureNoTarget || terminal.Failure == gscombat.SkillFailureTarget {
 			// Server đã chứng minh mục tiêu không đánh được (spec 04 §2.1):
 			// loại nó 30 giây để khỏi lãng phí lần cast kế tiếp.
@@ -313,11 +341,29 @@ func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerm
 		if terminal.Failure == gscombat.SkillFailureCooldown {
 			// CDERR +1s: server báo hồi chiêu chưa xong dù đồng hồ cục bộ
 			// đã hết — nới thêm một giây (spec 05 §2.2).
-			b.phase6RotationMarkCooldownError(int32(terminal.Attempt.Signature.SkillID), now)
+			b.phase6RotationMarkCooldownError(skillID, now)
 		}
-		failureBackoff := now.Add(3 * time.Second)
-		if failureBackoff.After(next) {
-			next = failureBackoff
+		// A server rejection belongs to this skill/target, not to the whole
+		// character. Defer only the rejected rule so lower-priority filler skills
+		// remain eligible on the next scheduler pass.
+		switch terminal.Failure {
+		case gscombat.SkillFailureNoMana, gscombat.SkillFailureAnger,
+			gscombat.SkillFailureFightState, gscombat.SkillFailureDomain,
+			gscombat.SkillFailureRideState, gscombat.SkillFailureForbidden,
+			gscombat.SkillFailureNoSteal, gscombat.SkillFailurePKValue:
+			b.phase6RotationDeferSkill(skillID, now.Add(3*time.Second))
+		case gscombat.SkillFailureNoSkill, gscombat.SkillFailureNotLearned,
+			gscombat.SkillFailureFaction, gscombat.SkillFailureRoute,
+			gscombat.SkillFailureWeapon:
+			b.phase6RotationDeferSkill(skillID, now.Add(30*time.Second))
+		case gscombat.SkillFailureRadius, gscombat.SkillFailureMovementForbidden:
+			b.phase6RotationDeferSkill(skillID, now.Add(taskPollInterval))
+		case gscombat.SkillFailureNone:
+			// Transport uncertainty has a signature quarantine from CastFSM. Keep a
+			// small global delay only when no authoritative failure class exists.
+			if terminal.Reason != "send_result_uncertain" {
+				next = now.Add(3 * time.Second)
+			}
 		}
 	case gscombat.CastTerminalTimeout:
 		trigger = "cast_receipt_timeout"

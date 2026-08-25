@@ -1,0 +1,1016 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Báo cáo điều tra và sửa lỗi BOT Kiếm Thế - 25/08/2026</title>
+  <style>
+    :root {
+      --ink: #162229;
+      --muted: #5b686d;
+      --paper: #f6f1e6;
+      --paper-strong: #fffdf7;
+      --navy: #123747;
+      --navy-soft: #dce8e9;
+      --teal: #19766e;
+      --teal-soft: #d9eee8;
+      --amber: #c66b23;
+      --amber-soft: #f8e5c8;
+      --red: #a33c2e;
+      --red-soft: #f5dcd4;
+      --green: #2e704f;
+      --green-soft: #dcebdc;
+      --line: #d5cdbd;
+      --shadow: 0 18px 44px rgba(20, 43, 49, 0.12);
+      --radius: 20px;
+    }
+
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background:
+        radial-gradient(circle at 12% 4%, rgba(25, 118, 110, 0.14), transparent 26rem),
+        radial-gradient(circle at 88% 10%, rgba(198, 107, 35, 0.13), transparent 23rem),
+        linear-gradient(180deg, #efe9dc 0, var(--paper) 26rem, #f8f5ed 100%);
+      font-family: "Trebuchet MS", "Segoe UI", sans-serif;
+      line-height: 1.62;
+    }
+
+    body::before {
+      content: "";
+      position: fixed;
+      inset: 0;
+      z-index: -1;
+      pointer-events: none;
+      opacity: 0.2;
+      background-image:
+        linear-gradient(rgba(18, 55, 71, 0.09) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(18, 55, 71, 0.09) 1px, transparent 1px);
+      background-size: 32px 32px;
+      mask-image: linear-gradient(to bottom, #000, transparent 70%);
+    }
+
+    a { color: var(--teal); text-underline-offset: 3px; }
+    code, .mono {
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 0.92em;
+      overflow-wrap: anywhere;
+    }
+    code {
+      padding: 0.12rem 0.34rem;
+      border-radius: 5px;
+      background: rgba(18, 55, 71, 0.08);
+    }
+    h1, h2, h3, h4 {
+      font-family: "Palatino Linotype", "Book Antiqua", Georgia, serif;
+      line-height: 1.18;
+      color: var(--navy);
+    }
+    h1 { margin: 0; font-size: clamp(2.3rem, 6vw, 5.2rem); letter-spacing: -0.055em; }
+    h2 { margin: 0 0 1rem; font-size: clamp(1.72rem, 3vw, 2.7rem); letter-spacing: -0.025em; }
+    h3 { margin: 0 0 0.7rem; font-size: 1.35rem; }
+    h4 { margin: 0 0 0.35rem; font-size: 1.05rem; }
+    p { margin: 0 0 0.85rem; }
+    ul, ol { margin: 0.4rem 0 0.9rem; padding-left: 1.35rem; }
+    li + li { margin-top: 0.35rem; }
+
+    .wrap { width: min(1220px, calc(100% - 2rem)); margin-inline: auto; }
+    .hero { padding: 4.5rem 0 2.4rem; }
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.65fr) minmax(280px, 0.75fr);
+      gap: 2rem;
+      align-items: end;
+    }
+    .eyebrow {
+      display: inline-flex;
+      gap: 0.55rem;
+      align-items: center;
+      margin-bottom: 1.2rem;
+      color: var(--teal);
+      font-weight: 800;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      font-size: 0.78rem;
+    }
+    .eyebrow::before { content: ""; width: 2.7rem; height: 3px; background: var(--amber); }
+    .subtitle { max-width: 760px; margin: 1.2rem 0 0; color: var(--muted); font-size: 1.1rem; }
+    .hero-card {
+      position: relative;
+      padding: 1.35rem;
+      border: 1px solid rgba(255, 255, 255, 0.4);
+      border-radius: var(--radius);
+      color: #f8fbf8;
+      background: linear-gradient(145deg, var(--navy), #185b61 72%, #247a6a);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    .hero-card::after {
+      content: "修";
+      position: absolute;
+      right: -0.35rem;
+      bottom: -2.4rem;
+      color: rgba(255, 255, 255, 0.08);
+      font-family: Georgia, serif;
+      font-size: 10rem;
+      line-height: 1;
+    }
+    .hero-card strong { display: block; position: relative; z-index: 1; font-size: 1.08rem; }
+    .hero-card p { position: relative; z-index: 1; margin: 0.45rem 0 0; color: #d6e8e6; }
+    .hero-meta { display: grid; gap: 0.65rem; margin-top: 1rem; position: relative; z-index: 1; }
+    .hero-meta span { padding-top: 0.65rem; border-top: 1px solid rgba(255,255,255,0.16); font-size: 0.9rem; }
+
+    .status-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.85rem;
+      margin: 0 0 1.4rem;
+    }
+    .metric {
+      padding: 1rem 1.1rem;
+      border: 1px solid var(--line);
+      border-radius: 15px;
+      background: rgba(255, 253, 247, 0.84);
+      box-shadow: 0 8px 18px rgba(20, 43, 49, 0.06);
+    }
+    .metric b { display: block; color: var(--navy); font-family: Georgia, serif; font-size: 1.7rem; line-height: 1; }
+    .metric span { display: block; margin-top: 0.42rem; color: var(--muted); font-size: 0.84rem; }
+
+    .layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 1.5rem; align-items: start; }
+    .toc {
+      position: sticky;
+      top: 1rem;
+      padding: 1.15rem;
+      border: 1px solid var(--line);
+      border-radius: 17px;
+      background: rgba(255, 253, 247, 0.9);
+      box-shadow: 0 10px 24px rgba(20, 43, 49, 0.07);
+    }
+    .toc strong { display: block; color: var(--navy); margin-bottom: 0.55rem; }
+    .toc a {
+      display: block;
+      padding: 0.37rem 0.1rem;
+      color: var(--muted);
+      text-decoration: none;
+      border-bottom: 1px solid rgba(213, 205, 189, 0.55);
+      font-size: 0.87rem;
+    }
+    .toc a:hover { color: var(--teal); }
+    main { min-width: 0; }
+    section {
+      scroll-margin-top: 1rem;
+      margin-bottom: 1.35rem;
+      padding: clamp(1.2rem, 3vw, 2.1rem);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: rgba(255, 253, 247, 0.92);
+      box-shadow: var(--shadow);
+    }
+    .section-kicker {
+      margin-bottom: 0.45rem;
+      color: var(--amber);
+      font-size: 0.75rem;
+      font-weight: 900;
+      letter-spacing: 0.13em;
+      text-transform: uppercase;
+    }
+    .lead { color: var(--muted); font-size: 1.02rem; }
+    .rule { height: 1px; margin: 1.35rem 0; background: linear-gradient(90deg, var(--line), transparent); }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.35rem;
+      padding: 0.28rem 0.58rem;
+      border-radius: 999px;
+      font-size: 0.74rem;
+      font-weight: 900;
+      letter-spacing: 0.025em;
+      vertical-align: middle;
+    }
+    .done { color: var(--green); background: var(--green-soft); }
+    .fixed { color: var(--teal); background: var(--teal-soft); }
+    .watch { color: #925018; background: var(--amber-soft); }
+    .risk { color: var(--red); background: var(--red-soft); }
+    .neutral { color: var(--navy); background: var(--navy-soft); }
+
+    .callout {
+      margin: 1rem 0;
+      padding: 1rem 1.1rem;
+      border-left: 4px solid var(--teal);
+      border-radius: 0 12px 12px 0;
+      background: var(--teal-soft);
+    }
+    .callout.warning { border-color: var(--amber); background: var(--amber-soft); }
+    .callout.risk-note { border-color: var(--red); background: var(--red-soft); }
+    .callout p:last-child { margin-bottom: 0; }
+
+    .requirements { counter-reset: req; display: grid; gap: 0.7rem; }
+    .requirement {
+      counter-increment: req;
+      display: grid;
+      grid-template-columns: 2.4rem minmax(0, 1fr);
+      gap: 0.7rem;
+      align-items: start;
+      padding: 0.85rem;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: #fcfaf3;
+    }
+    .requirement::before {
+      content: counter(req, decimal-leading-zero);
+      display: grid;
+      place-items: center;
+      width: 2.25rem;
+      height: 2.25rem;
+      border-radius: 50%;
+      color: white;
+      background: var(--navy);
+      font-weight: 900;
+      font-size: 0.76rem;
+    }
+    .requirement p { margin: 0; }
+
+    .issue-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 1rem;
+      align-items: flex-start;
+      margin-bottom: 1rem;
+    }
+    .issue-number {
+      flex: 0 0 auto;
+      display: grid;
+      place-items: center;
+      width: 3rem;
+      height: 3rem;
+      border-radius: 14px 14px 14px 4px;
+      color: white;
+      background: var(--amber);
+      font-family: Georgia, serif;
+      font-size: 1.45rem;
+      box-shadow: 0 8px 18px rgba(198, 107, 35, 0.23);
+    }
+    .issue-title { display: flex; gap: 0.9rem; align-items: flex-start; }
+    .issue-title h2 { margin-bottom: 0.32rem; }
+    .issue-title p { margin: 0; color: var(--muted); }
+
+    .detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.85rem; }
+    .detail-card {
+      padding: 1rem;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: #fcfaf4;
+    }
+    .detail-card.wide { grid-column: 1 / -1; }
+    .detail-card h3 { display: flex; gap: 0.5rem; align-items: center; font-size: 1.05rem; }
+    .detail-card h3 span {
+      display: inline-grid;
+      place-items: center;
+      width: 1.65rem;
+      height: 1.65rem;
+      border-radius: 8px;
+      color: var(--teal);
+      background: var(--teal-soft);
+      font-family: "Trebuchet MS", sans-serif;
+      font-size: 0.72rem;
+      font-weight: 900;
+    }
+    .detail-card p:last-child, .detail-card ul:last-child { margin-bottom: 0; }
+
+    .timeline { position: relative; padding-left: 1.35rem; margin: 0.4rem 0 0; }
+    .timeline::before { content: ""; position: absolute; left: 0.29rem; top: 0.35rem; bottom: 0.35rem; width: 2px; background: var(--line); }
+    .timeline li { position: relative; list-style: none; margin: 0 0 0.72rem; }
+    .timeline li::before {
+      content: "";
+      position: absolute;
+      left: -1.36rem;
+      top: 0.47rem;
+      width: 0.55rem;
+      height: 0.55rem;
+      border-radius: 50%;
+      background: var(--amber);
+      box-shadow: 0 0 0 4px #fcfaf4;
+    }
+
+    .path-list { display: grid; gap: 0.45rem; margin-top: 0.6rem; }
+    .path-row {
+      display: grid;
+      grid-template-columns: minmax(220px, 0.8fr) minmax(0, 1.4fr);
+      gap: 0.8rem;
+      padding: 0.62rem 0;
+      border-top: 1px solid rgba(213, 205, 189, 0.75);
+    }
+    .path-row:first-child { border-top: 0; }
+    .path-row code { align-self: start; }
+    .path-row p { margin: 0; color: var(--muted); }
+
+    .evidence-table, .file-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 0.9rem;
+      font-size: 0.9rem;
+    }
+    .evidence-table th, .evidence-table td,
+    .file-table th, .file-table td {
+      padding: 0.72rem 0.68rem;
+      border-bottom: 1px solid var(--line);
+      text-align: left;
+      vertical-align: top;
+    }
+    .evidence-table th, .file-table th {
+      color: var(--navy);
+      background: var(--navy-soft);
+      font-size: 0.78rem;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    .evidence-table tbody tr:hover, .file-table tbody tr:hover { background: rgba(217, 238, 232, 0.36); }
+
+    .log-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.85rem; }
+    .log-card {
+      padding: 1rem;
+      border: 1px solid var(--line);
+      border-top: 4px solid var(--navy);
+      border-radius: 13px;
+      background: #fcfaf4;
+    }
+    .log-card h3 { font-size: 1.12rem; }
+    .log-card .status-line { margin-bottom: 0.65rem; }
+    .log-card dl { margin: 0; }
+    .log-card dt { margin-top: 0.6rem; color: var(--teal); font-weight: 900; font-size: 0.8rem; text-transform: uppercase; }
+    .log-card dd { margin: 0.18rem 0 0; color: var(--muted); }
+
+    details {
+      margin-top: 0.75rem;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      background: #fcfaf4;
+      overflow: hidden;
+    }
+    summary { cursor: pointer; padding: 0.78rem 0.9rem; color: var(--navy); font-weight: 900; }
+    details > div { padding: 0 0.9rem 0.9rem; }
+
+    .hash {
+      display: block;
+      margin-top: 0.35rem;
+      padding: 0.55rem;
+      border-radius: 8px;
+      color: #e9f2ef;
+      background: #173039;
+      font-family: Consolas, monospace;
+      font-size: 0.75rem;
+      overflow-wrap: anywhere;
+    }
+    .validation-banner {
+      display: flex;
+      gap: 1rem;
+      align-items: center;
+      padding: 1rem;
+      border: 1px dashed var(--amber);
+      border-radius: 13px;
+      background: var(--amber-soft);
+    }
+    .validation-banner b { color: #824716; }
+    .pending-marker {
+      display: inline-block;
+      margin-top: 0.35rem;
+      padding: 0.35rem 0.55rem;
+      border-radius: 7px;
+      color: #fff;
+      background: var(--red);
+      font-family: Consolas, monospace;
+      font-size: 0.82rem;
+    }
+
+    footer { padding: 1rem 0 3.5rem; color: var(--muted); text-align: center; font-size: 0.85rem; }
+
+    @media (max-width: 920px) {
+      .hero-grid, .layout { grid-template-columns: 1fr; }
+      .toc { position: static; columns: 2; }
+      .toc strong { column-span: all; }
+      .status-strip { grid-template-columns: repeat(2, 1fr); }
+    }
+    @media (max-width: 650px) {
+      .wrap { width: min(100% - 1rem, 1220px); }
+      .hero { padding-top: 2.2rem; }
+      .hero-grid { gap: 1.2rem; }
+      .status-strip, .detail-grid, .log-grid { grid-template-columns: 1fr; }
+      .detail-card.wide { grid-column: auto; }
+      .toc { columns: 1; }
+      section { border-radius: 15px; }
+      .issue-head { display: block; }
+      .issue-head > .badge { margin: 0.7rem 0 0 3.9rem; }
+      .path-row { grid-template-columns: 1fr; gap: 0.3rem; }
+      .table-scroll { overflow-x: auto; }
+      .evidence-table, .file-table { min-width: 690px; }
+      .validation-banner { display: block; }
+    }
+    @media print {
+      body { background: white; font-size: 10pt; }
+      body::before, .toc { display: none; }
+      .wrap { width: 100%; }
+      .hero { padding: 0 0 1rem; }
+      .hero-card { color: var(--ink); background: white; border: 1px solid var(--line); box-shadow: none; }
+      .hero-card p { color: var(--muted); }
+      .layout { display: block; }
+      section { break-inside: avoid; box-shadow: none; background: white; }
+      .log-card, .detail-card { break-inside: avoid; }
+      a { color: inherit; text-decoration: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="hero">
+    <div class="wrap hero-grid">
+      <div>
+        <div class="eyebrow">Bot AI Kiếm Thế · Báo cáo kỹ thuật</div>
+        <h1>Thoát điểm nghẽn,<br>khôi phục luồng hành vi.</h1>
+        <p class="subtitle">Tổng hợp điều tra log, nguyên nhân gốc, thay đổi mã nguồn và mức xác nhận cho các bot đứng im sau Du Long, vật phẩm Chúc Phúc, Ngọc Trúc Mai Hoa, tộc/bang hội và các lỗi liên đới.</p>
+      </div>
+      <aside class="hero-card" aria-label="Thông tin báo cáo">
+        <strong>Bản tổng hợp ngày 25/08/2026</strong>
+        <p>Phạm vi: bot Go, cầu nối GameServer, Lua vận hành, log bot và log server.</p>
+        <div class="hero-meta">
+          <span><b>Nguyên tắc:</b> server/world/inventory authoritative, không kết luận thành công chỉ vì đã gửi packet.</span>
+          <span><b>Bảo mật:</b> thông tin đăng nhập trong dữ liệu tài khoản đã được loại khỏi báo cáo.</span>
+          <span><b>Ràng buộc:</b> không tạo <code>test.go</code>.</span>
+        </div>
+      </aside>
+    </div>
+  </header>
+
+  <div class="wrap status-strip" aria-label="Tóm tắt số liệu">
+    <div class="metric"><b>5</b><span>nhóm lỗi người dùng quan sát</span></div>
+    <div class="metric"><b>8</b><span>lỗi/rủi ro bổ sung tìm ra từ log</span></div>
+    <div class="metric"><b>21</b><span>file nguồn Go/Lua được thay đổi hoặc thêm</span></div>
+    <div class="metric"><b>487</b><span>sự kiện <code>TASK_BUSINESS_STUCK</code> trong log trước sửa</span></div>
+  </div>
+
+  <div class="wrap layout">
+    <nav class="toc" aria-label="Mục lục">
+      <strong>Mục lục</strong>
+      <a href="#pham-vi">01 · Phạm vi & yêu cầu gốc</a>
+      <a href="#ket-luan">02 · Kết luận điều hành</a>
+      <a href="#loi-1">03 · Đứng sau Du Long</a>
+      <a href="#loi-2">04 · Túi Phúc Hoàng Kim</a>
+      <a href="#loi-3">05 · Ngọc Trúc Mai Hoa</a>
+      <a href="#loi-4">06 · Tộc / bang hội</a>
+      <a href="#loi-5">07 · Đứng sau mặc đồ</a>
+      <a href="#log-only">08 · Lỗi chỉ phát hiện qua log</a>
+      <a href="#files">09 · Ma trận file đã sửa</a>
+      <a href="#validation">10 · Kiểm tra & xác nhận</a>
+      <a href="#residual">11 · Rủi ro còn lại</a>
+    </nav>
+
+    <main>
+      <section id="pham-vi">
+        <div class="section-kicker">01 · Phạm vi</div>
+        <h2>Yêu cầu ban đầu và cách đọc bằng chứng</h2>
+        <p class="lead">Báo cáo này giữ đầy đủ ý của yêu cầu ban đầu, đồng thời tách quan sát của người dùng khỏi lỗi chỉ được tìm ra khi đối chiếu log và mã nguồn.</p>
+
+        <div class="requirements">
+          <div class="requirement"><p>Nhân vật <b>QuáchTĩnh</b> đi Du Long xong đứng im ở Vân Trung Trấn cùng nhiều nhân vật khác, không tiếp tục các mục như cường hóa.</p></div>
+          <div class="requirement"><p>Khi quay Chúc Phúc nhận được <b>Túi Phúc Hoàng Kim</b>, bot phải tự mở và tự chọn xác nhận trong dialog.</p></div>
+          <div class="requirement"><p>Đã nhận <b>Ngọc Trúc Mai Hoa</b> nhưng bot có vẻ không tự sử dụng.</p></div>
+          <div class="requirement"><p>Luồng tộc/bang hội lỗi; cần điều tra việc QuáchTĩnh không lập được tộc và nhận định nhân vật này là bang chủ.</p></div>
+          <div class="requirement"><p>Nhiều nhân vật đứng im sau Du Long hoặc sau khi mặc đồ; phải sửa cả nguyên nhân trực tiếp lẫn điểm nghẽn liên quan.</p></div>
+          <div class="requirement"><p>Đọc thêm log bot và log server để phát hiện, kiểm soát các lỗi xung quanh; không dùng lý do “test chưa chạy đến đoạn đó” thay cho phân tích.</p></div>
+          <div class="requirement"><p>Không viết <code>test.go</code>; lập báo cáo HTML chi tiết về nguyên nhân, cách sửa, file sửa, lý do sửa và các lỗi chỉ quan sát được từ log.</p></div>
+        </div>
+
+        <div class="rule"></div>
+        <div class="detail-grid">
+          <div class="detail-card">
+            <h3><span>A</span>Nguồn chính</h3>
+            <p><code>D:\Soucre\dev_kiemthe\src-bot\bot-platform</code></p>
+            <p>Logic bot đang chạy, scheduler, controller hành vi và bridge.</p>
+          </div>
+          <div class="detail-card">
+            <h3><span>B</span>Nguồn tham khảo</h3>
+            <p><code>D:\Soucre\dev_kiemthe\src-bot\old_src</code></p>
+            <p>Chỉ dùng khi cần đối chiếu; không được xem là authority nếu mâu thuẫn với server/runtime hiện tại.</p>
+          </div>
+          <div class="detail-card">
+            <h3><span>C</span>GameServer & log server</h3>
+            <p><code>D:\Soucre\dev_kiemthe\server</code></p>
+            <p>Dùng để xác minh tuple vật phẩm, thời gian tạo tộc/bang, hàng đợi Lua và biên nhận.</p>
+          </div>
+          <div class="detail-card">
+            <h3><span>D</span>Log bot</h3>
+            <p><code>D:\Soucre\dev_kiemthe\src-bot\build\bot-platform-diagnostic\logs</code></p>
+            <p>Dùng để ghép timeline task, map, phase, receipt, deadline và trạng thái đứng im.</p>
+          </div>
+        </div>
+
+        <div class="callout">
+          <p><b>Tiêu chuẩn kết luận:</b> một task chỉ được đánh dấu hoàn tất khi có bằng chứng authoritative tương ứng: đổi map/world, đổi revision inventory và giảm số lượng item, trạng thái Kin/Tong từ snapshot, hoặc terminal receipt đúng request. Việc “đã gửi lệnh” không còn được coi là thành công.</p>
+        </div>
+      </section>
+
+      <section id="ket-luan">
+        <div class="section-kicker">02 · Kết luận điều hành</div>
+        <h2>Không phải một lỗi đơn lẻ</h2>
+        <p class="lead">Hiện tượng đứng im là chuỗi lỗi giao nhau giữa FSM Du Long, scheduler, receipt không được correlate đúng, movement deadline, hàng đợi nhiều GameServer và việc đánh dấu “xong hôm nay” quá sớm.</p>
+
+        <div class="table-scroll">
+          <table class="evidence-table">
+            <thead><tr><th>Nhóm</th><th>Nguyên nhân gốc nổi bật</th><th>Thay đổi trọng tâm</th><th>Trạng thái</th></tr></thead>
+            <tbody>
+              <tr><td>Du Long</td><td>Dwell của bot dài hơn thời gian server eject; ENTER/world sync đảo thứ tự; timeout sau egress vẫn gửi LEAVE ở trấn.</td><td>FSM hội tụ theo map/world, rút dwell, parse FAST receipt, reset queue và admission fence.</td><td><span class="badge fixed">Đã sửa nguồn</span></td></tr>
+              <tr><td>Túi Phúc Hoàng Kim</td><td>Không có controller sở hữu item/dialog và không có tiêu chí inventory xác nhận.</td><td>Task chuyên dụng, dialog affirmative chính xác, correlate item ID và revision.</td><td><span class="badge fixed">Đã bổ sung</span></td></tr>
+              <tr><td>Ngọc Trúc Mai Hoa</td><td>Tuple item sai và daily flow coi timeout/không tiêu thụ là hoàn thành.</td><td>Đồng bộ tuple authoritative, request ID bền, auto-use, xác nhận item thực sự giảm.</td><td><span class="badge fixed">Đã sửa nguồn</span></td></tr>
+              <tr><td>Tộc / bang</td><td>Nhầm vai trò QuáchTĩnh; FSM/invite stale và event toàn cục bị gắn nhầm role.</td><td>Rearm theo KinState/TongID, reconcile invite, event có owner role.</td><td><span class="badge fixed">Đã sửa nguồn</span></td></tr>
+              <tr><td>Mặc đồ / forge / craft</td><td>Task chờ sai deadline, probe bị task khác nhận, queue Lua bỏ dòng cuối và owner GS không xử lý request effectless.</td><td>Stable operation fence, probe ownership, sửa vòng quét Lua và giữ lease tại vendor.</td><td><span class="badge watch">Đã sửa, cần soak sau deploy</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout warning">
+          <p><b>Điểm cần nói rõ:</b> log cũ không cho phép tuyên bố runtime dài hạn đã sạch hoàn toàn. Tuy nhiên báo cáo không dùng thời lượng test làm lý do né tránh: các lỗi deterministic trong code, queue và correlation đã được sửa; soak test sau deploy là bước xác nhận hồi quy, không phải nguyên nhân của lỗi.</p>
+        </div>
+      </section>
+
+      <section id="loi-1">
+        <div class="issue-head">
+          <div class="issue-title">
+            <div class="issue-number">1</div>
+            <div><h2>Đứng im sau Du Long tại Vân Trung Trấn</h2><p>Ảnh hưởng QuáchTĩnh và nhiều bot, kéo theo cường hóa/trở về nhà không chạy.</p></div>
+          </div>
+          <span class="badge fixed">Đã sửa FSM + scheduler</span>
+        </div>
+
+        <div class="detail-grid">
+          <div class="detail-card">
+            <h3><span>01</span>Triệu chứng</h3>
+            <p>Bot đã rời phòng Du Long và xuất hiện tại trấn nhưng controller vẫn còn phase/receipt cũ. Scheduler nhìn task Du Long như một operation chưa kết thúc hoặc tiếp tục phát lệnh LEAVE sai ngữ cảnh, làm các task sau bị park.</p>
+          </div>
+          <div class="detail-card">
+            <h3><span>02</span>Bằng chứng log</h3>
+            <ul>
+              <li><b>487</b> sự kiện <code>TASK_BUSINESS_STUCK</code> trong tập log trước patch.</li>
+              <li><b>23/23</b> lần <code>FORGE_STATION_UNAVAILABLE</code> liên quan xảy ra khi bot còn ở map Du Long.</li>
+              <li><b>112/112</b> lần <code>RETURN_TO_HOME_MAP</code> bị stuck nằm trên dải map Du Long <code>1665..1692</code>.</li>
+            </ul>
+          </div>
+          <div class="detail-card wide">
+            <h3><span>03</span>Timeline lỗi trước sửa</h3>
+            <ol class="timeline">
+              <li>Bot gửi ENTER; receipt và world/map snapshot có thể về đảo thứ tự.</li>
+              <li>Bot đặt thời gian ở phòng <b>10–14 phút</b>, trong khi server tự eject khoảng <b>6 phút</b>.</li>
+              <li>Server đưa nhân vật về trấn; world snapshot đã cho thấy egress nhưng FSM vẫn ở <code>GRANT_WAIT</code> hoặc state cũ.</li>
+              <li>Timeout tiếp tục suy diễn theo phase thay vì authority của map, nên bot gửi LEAVE khi đã ở trấn.</li>
+              <li>FAST receipt dạng <code>UNAUTHORIZED/server_day_mismatch</code> có intent rỗng bị parser bỏ; receipt trùng action/day còn nằm trong queue.</li>
+              <li>Nhánh <code>IDLE Step</code> không tôn trọng <code>nextTry</code>, làm task tự quay lại liên tục và chặn progression sau đó.</li>
+            </ol>
+          </div>
+          <div class="detail-card">
+            <h3><span>04</span>Nguyên nhân gốc</h3>
+            <p>FSM lấy phase nội bộ làm nguồn chân lý cao hơn map/world authoritative. Khi network receipt và snapshot đảo thứ tự, state không hội tụ. Dwell còn vượt giới hạn server và scheduler thiếu hàng rào admission nên forge/home-return chen vào sai map.</p>
+          </div>
+          <div class="detail-card">
+            <h3><span>05</span>Cách sửa</h3>
+            <ul>
+              <li>Rút dwell về khoảng <b>4 phút 30 giây–5 phút</b>, kết thúc trước server eject.</li>
+              <li>Dùng map/world authoritative để nhận biết đã vào/đã rời phòng và hội tụ ENTER khi receipt đến muộn.</li>
+              <li>Nếu đã thấy egress, timeout quay lại INSPECT; không phát LEAVE giả tại trấn.</li>
+              <li>Parse và correlate FAST receipt, purge receipt trùng action/day, reset queue khi context thay đổi.</li>
+              <li>Tôn trọng <code>nextTry</code> và chặn task progression không hợp lệ trong room Du Long.</li>
+            </ul>
+          </div>
+          <div class="detail-card wide">
+            <h3><span>06</span>File sửa và lý do</h3>
+            <div class="path-list">
+              <div class="path-row"><code>bot-runtime/botbehavior/youlong_controller.go</code><p>Sửa state machine, authority map/world, receipt correlation, timeout/egress, queue reset và nhịp retry.</p></div>
+              <div class="path-row"><code>bot-runtime/gsscript/youlong.go</code><p>Parse receipt FAST kể cả intent rỗng để lỗi server không biến thành “không có phản hồi”.</p></div>
+              <div class="path-row"><code>bot-runtime/botbehavior/progression_wave.go</code><p>Điều chỉnh admission/parking khi phòng Du Long còn chiếm context.</p></div>
+              <div class="path-row"><code>bot-runtime/botbehavior/task_adapters.go</code><p>Đặt fence scheduler và giữ operation/lease đúng vòng đời.</p></div>
+              <div class="path-row"><code>bot-runtime/botbehavior/task_scheduler.go</code><p>Wake task từ bằng chứng mới nhưng không phá operation fence đang có.</p></div>
+            </div>
+          </div>
+          <div class="detail-card wide">
+            <h3><span>07</span>Xác nhận</h3>
+            <p><span class="badge done">PASS</span> <code>go test ./bot-runtime/botbehavior ./bot-runtime/gsscript</code> và <code>git diff --check</code>. Xác nhận runtime sau deploy cần theo dõi chuỗi <code>YOU_LONG → egress authoritative → progression/forge</code>, không chỉ đếm packet LEAVE.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="loi-2">
+        <div class="issue-head">
+          <div class="issue-title">
+            <div class="issue-number">2</div>
+            <div><h2>Tự mở Túi Phúc Hoàng Kim và xác nhận dialog</h2><p>Thêm controller riêng thay vì để item phụ thuộc vào luồng dùng vật phẩm chung.</p></div>
+          </div>
+          <span class="badge fixed">Đã bổ sung controller</span>
+        </div>
+
+        <div class="detail-grid">
+          <div class="detail-card">
+            <h3><span>01</span>Triệu chứng</h3>
+            <p>Sau quay Chúc Phúc, item vào túi nhưng không có task chuyên trách sở hữu thao tác dùng item và dialog. Vì vậy bot có thể để nguyên túi hoặc dialog bị router khác bỏ qua.</p>
+          </div>
+          <div class="detail-card">
+            <h3><span>02</span>Bằng chứng</h3>
+            <p>Server cấp Túi Phúc Hoàng Kim theo template <code>18,1,80,1</code>; tuple này xuất hiện trong cấu hình Chúc Phúc và lệnh <code>AddItem</code> của server. Trước thay đổi không có task <code>OPEN_GOLDEN_FORTUNE_BAGS</code>.</p>
+          </div>
+          <div class="detail-card">
+            <h3><span>03</span>Nguyên nhân gốc</h3>
+            <p>Thiếu ownership xuyên suốt chuỗi <i>inventory item → use-result → dialog → inventory mutation</i>. Nếu chỉ auto-accept dialog chung sẽ có nguy cơ chọn nhầm dialog không liên quan.</p>
+          </div>
+          <div class="detail-card">
+            <h3><span>04</span>Cách sửa</h3>
+            <ul>
+              <li>Thêm task priority <code>905</code>, tìm và mở lần lượt tất cả túi template chính xác.</li>
+              <li>Giữ lease <code>ACTION</code>, <code>ITEM</code>, <code>DIALOG</code> trong toàn transaction.</li>
+              <li>Chỉ nhận dialog có câu hỏi chứa “Túi Phúc” và chỉ chọn lựa chọn affirmative “Đồng ý”.</li>
+              <li>Correlate protocol use-result theo đúng item ID.</li>
+              <li>Chỉ thành công khi revision inventory tăng và tổng số túi giảm; pacing 1,5 giây, có retry/throttle/watchdog.</li>
+            </ul>
+          </div>
+          <div class="detail-card wide">
+            <h3><span>05</span>File sửa và lý do</h3>
+            <div class="path-list">
+              <div class="path-row"><code>bot-runtime/botbehavior/golden_bag_controller.go</code><p>File mới chứa toàn bộ FSM mở túi, ownership dialog, exact item correlation và inventory proof.</p></div>
+              <div class="path-row"><code>bot-runtime/botbehavior/bot.go</code><p>Định tuyến protocol 140 và dialog đến đúng controller; wake task khi inventory thay đổi.</p></div>
+              <div class="path-row"><code>bot-runtime/botbehavior/task_adapters.go</code><p>Đăng ký task mới vào scheduler với lease/priority phù hợp.</p></div>
+            </div>
+          </div>
+          <div class="detail-card wide">
+            <h3><span>06</span>Xác nhận</h3>
+            <p>Package <code>botbehavior</code> đã qua kiểm tra Go. Tiêu chí runtime sau deploy là log use-result đúng item ID, dialog “Túi Phúc” chọn “Đồng ý”, sau đó inventory revision tăng và tổng template <code>18,1,80,1</code> giảm; không chấp nhận chỉ có log “đã gửi use”.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="loi-3">
+        <div class="issue-head">
+          <div class="issue-title">
+            <div class="issue-number">3</div>
+            <div><h2>Ngọc Trúc Mai Hoa đã nhận nhưng không tự dùng</h2><p>Sửa đồng thời định danh item, idempotency của grant và tiêu chí hoàn tất.</p></div>
+          </div>
+          <span class="badge fixed">Đã sửa tuple + proof</span>
+        </div>
+
+        <div class="detail-grid">
+          <div class="detail-card">
+            <h3><span>01</span>Triệu chứng</h3>
+            <p>Log có thể ghi <code>daily_boon_claimed_today</code> dù item chưa bị tiêu thụ. Bot vì thế bỏ task cho phần còn lại của ngày trong khi Ngọc Trúc Mai Hoa vẫn nằm trong hành trang.</p>
+          </div>
+          <div class="detail-card">
+            <h3><span>02</span>Bằng chứng authoritative</h3>
+            <ul>
+              <li><code>setting/item/001/other/skillitem.txt:34</code></li>
+              <li><code>bot-data/lifeskill/recipe.txt:1710</code></li>
+              <li><code>script/item/class/admincard.lua:5645</code></li>
+            </ul>
+            <p>Cả ba xác nhận tuple hiện hành là <code>19,3,1,7</code>. Tuple <code>17,3,2,7</code> chỉ còn ở dữ liệu medicine legacy và không phải item custom grant/recipe đang dùng.</p>
+          </div>
+          <div class="detail-card wide">
+            <h3><span>03</span>Chuỗi nguyên nhân</h3>
+            <ol class="timeline">
+              <li>Bot/Lua tìm hoặc cấp sai tuple nên controller không nhận diện đúng item thực tế.</li>
+              <li>Grant request mất identity khi reconnect có thể tạo request chồng trong cửa sổ xử lý server.</li>
+              <li>Flow cũ đánh dấu xong ngày khi grant/dialog/use timeout hoặc item không giảm.</li>
+              <li>Vì daily memory đã “done”, scheduler không thử dùng lại item còn trong túi.</li>
+            </ol>
+          </div>
+          <div class="detail-card">
+            <h3><span>04</span>Cách sửa</h3>
+            <ul>
+              <li>Đồng bộ tuple <code>19,3,1,7</code> ở Go và Lua.</li>
+              <li>Tạo request ID bền/deterministic; nhớ grant pending qua reconnect.</li>
+              <li>Chờ 6 phút và không phát request mới chồng lên cửa sổ 300 giây của server.</li>
+              <li>Gửi use đúng item ID; nhận protocol 140 và dialog đúng owner.</li>
+              <li>Chỉ đánh dấu “done” khi inventory revision tăng và tổng item giảm.</li>
+            </ul>
+          </div>
+          <div class="detail-card">
+            <h3><span>05</span>Chúc Phúc liên quan</h3>
+            <p>Đối với token Chúc Phúc, controller chỉ chọn đúng option “Ta muốn sử dụng”, sau đó tiếp tục quay/claim đến hết lượt. Dialog timeout hoặc item không tiêu thụ chuyển sang cooldown/retry, không còn bị coi là hoàn tất ngày.</p>
+          </div>
+          <div class="detail-card wide">
+            <h3><span>06</span>File sửa và lý do</h3>
+            <div class="path-list">
+              <div class="path-row"><code>bot-runtime/botbehavior/daily_boon.go</code><p>Sửa tuple, FSM grant/use/dialog/pray, exact item ID, inventory proof, retry và tiêu chí done.</p></div>
+              <div class="path-row"><code>bot-runtime/botbehavior/daily_memory.go</code><p>Lưu pending grant theo role/day/request để reconnect không phát chồng request.</p></div>
+              <div class="path-row"><code>bot-runtime/botbehavior/bot.go</code><p>Định tuyến use-result/dialog và inventory evidence về controller.</p></div>
+              <div class="path-row"><code>bot-runtime/botbehavior/task_scheduler.go</code><p>Cho bằng chứng mới đánh thức task nhưng giữ operation fence.</p></div>
+              <div class="path-row"><code>tools/loginprobe/shard_bridge.go</code><p>Thêm <code>RequestItemWithID</code> để identity của request đi xuyên cầu nối.</p></div>
+              <div class="path-row"><code>Gameserver/script/botai/bot_item_grant.lua</code><p>Đồng bộ template và siết heartbeat/role/session trước khi mutation trên nhiều GS.</p></div>
+            </div>
+          </div>
+          <div class="detail-card wide">
+            <h3><span>07</span>Xác nhận</h3>
+            <p><span class="badge done">PASS</span> kiểm tra package Go liên quan; <span class="badge done">PASS</span> <code>luac -p</code> cho Lua grant. Runtime phải thấy <code>DAILY_BOON_USED</code> cùng item ID và inventory thực sự giảm, không dùng <code>daily_boon_claimed_today</code> đơn lẻ làm bằng chứng.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="loi-4">
+        <div class="issue-head">
+          <div class="issue-title">
+            <div class="issue-number">4</div>
+            <div><h2>Luồng tộc / bang hội và vai trò QuáchTĩnh</h2><p>Server đã tạo tộc/bang; lỗi nằm ở reconcile membership/invite và cách gắn owner cho event.</p></div>
+          </div>
+          <span class="badge fixed">Đã sửa reconcile</span>
+        </div>
+
+        <div class="callout warning">
+          <p><b>Làm rõ dữ liệu:</b> QuáchTĩnh không phải bang chủ và cũng không phải tộc trưởng. <code>data_account/data.txt:33</code> khai báo QuáchTĩnh là <b>Tộc viên / Bang viên</b>. <code>data_account/data.txt:31</code> mới khai báo <b>DươngQuá</b> là Tộc trưởng ThiênKiếm và Bang chủ ThiênMinh. Báo cáo không chép username/password từ file này.</p>
+        </div>
+
+        <div class="detail-grid">
+          <div class="detail-card">
+            <h3><span>01</span>Triệu chứng</h3>
+            <p>Người dùng thấy QuáchTĩnh chưa vào đúng tổ chức và suy ra khâu lập tộc/bang thất bại. Trên bot, invite có thể bị park lâu bởi trạng thái Du Long hoặc bị xem là stale nên membership không hội tụ.</p>
+          </div>
+          <div class="detail-card">
+            <h3><span>02</span>Timeline server</h3>
+            <ol class="timeline">
+              <li><b>10:15:28</b> — <code>CreateKin</code> thành công, KinID <code>4104529911</code>.</li>
+              <li><b>10:23:15</b> — <code>CreateTong</code> thành công, TongID <code>2099230570</code>.</li>
+              <li><b>10:40:04</b> và <b>10:40:35</b> — QuáchTĩnh được mời.</li>
+              <li>Bot park xử lý invite với lý do <code>youlong_room_occupied</code>; snapshot/member plan sau đó không rearm đúng.</li>
+            </ol>
+          </div>
+          <div class="detail-card">
+            <h3><span>03</span>Nguyên nhân gốc</h3>
+            <ul>
+              <li>FSM giữ state/pending task cũ thay vì tái đối chiếu <code>KinState</code>/<code>TongID</code> authoritative.</li>
+              <li>Invite thiếu reconcile đầy đủ theo generation, TTL và cooldown.</li>
+              <li><code>kinTaskPending</code>/<code>tongTaskPending</code> có thể lệch khỏi plan.</li>
+              <li>Event queue toàn cục bị bot khác drain rồi ghi dưới role sai, gây log đánh lạc hướng.</li>
+            </ul>
+          </div>
+          <div class="detail-card">
+            <h3><span>04</span>Cách sửa</h3>
+            <ul>
+              <li>Rearm FSM theo snapshot Kin/Tong thật, không bám state mong muốn đã cũ.</li>
+              <li>Reconcile invite stale/generation/TTL/cooldown.</li>
+              <li>Đồng bộ pending flags với plan hiện tại.</li>
+              <li>Thêm <code>OwnerRole</code> và <code>DrainEventsFor(role)</code> để log/event đúng chủ thể.</li>
+            </ul>
+          </div>
+          <div class="detail-card wide">
+            <h3><span>05</span>File sửa và lý do</h3>
+            <div class="path-list">
+              <div class="path-row"><code>bot-runtime/organization/coordinator.go</code><p>Reconcile state/invite, gắn owner cho event và drain theo role.</p></div>
+              <div class="path-row"><code>bot-runtime/organization/task_pending.go</code><p>Đồng bộ pending kin/tong với plan và authoritative snapshot.</p></div>
+              <div class="path-row"><code>bot-runtime/organization/team_fsm.go</code><p>Điều chỉnh FSM để có thể rearm sau state stale hoặc context gián đoạn.</p></div>
+              <div class="path-row"><code>bot-runtime/botbehavior/organizer.go</code><p>Chỉ drain event của đúng role và áp dụng kế hoạch tổ chức đã reconcile.</p></div>
+            </div>
+          </div>
+          <div class="detail-card wide">
+            <h3><span>06</span>Xác nhận</h3>
+            <p><span class="badge done">PASS</span> package <code>organization</code>, <code>botbehavior</code> và <code>loginprobe</code>. Acceptance runtime: DươngQuá giữ vai trò chủ, QuáchTĩnh nhận/join như thành viên, event Kin/Tong trong log mang đúng <code>OwnerRole</code>.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="loi-5">
+        <div class="issue-head">
+          <div class="issue-title">
+            <div class="issue-number">5</div>
+            <div><h2>Nhiều bot đứng sau Du Long hoặc sau mặc đồ</h2><p>Khép các điểm nghẽn ở movement, forge receipt, craft queue và telemetry tiến độ.</p></div>
+          </div>
+          <span class="badge watch">Đã sửa nhiều lớp</span>
+        </div>
+
+        <div class="detail-grid">
+          <div class="detail-card">
+            <h3><span>01</span>Triệu chứng</h3>
+            <p>Bot đã đổi trang bị hoặc rời activity nhưng progression không chuyển sang bước kế. Một số task cứ ở <code>WAITING_RECEIPT</code>, một số phát lại move/probe mà không có business progress.</p>
+          </div>
+          <div class="detail-card">
+            <h3><span>02</span>Bằng chứng log</h3>
+            <ul>
+              <li><code>CLAIM_CRAFT_MATERIALS WAITING_RECEIPT</code> lặp cho request QuáchTĩnh do queue Lua không terminal.</li>
+              <li>Còn <b>45</b> request <code>CRAFT_GOODS_TARGET_BATCH</code> không có done/effect.</li>
+              <li>Forge/home-return warnings xuất hiện trong map Du Long, cho thấy task sau chạy sai admission context.</li>
+              <li>Trong <code>bots-20260825-103825.764-007.log</code>, request station probe của TRANSFER tại dòng 15458 tiếp tục bị ENHANCE nhận tại dòng 15541/15600 và CONVERT nhận tại dòng 15932.</li>
+              <li>Ba warning <code>CRAFT_CURRENT</code> trong <code>worker-stderr.log</code> đều bắt đầu plan/di chuyển trạm rồi bị map-change Du Long cắt ngang; đây là cross-workflow preemption, không phải bằng chứng trạm craft hỏng.</li>
+            </ul>
+          </div>
+          <div class="detail-card wide">
+            <h3><span>03</span>Nguyên nhân gốc theo lớp</h3>
+            <div class="table-scroll">
+              <table class="evidence-table">
+                <thead><tr><th>Lớp</th><th>Lỗi trước sửa</th><th>Hậu quả</th></tr></thead>
+                <tbody>
+                  <tr><td>Scheduler</td><td>Polling tự đẩy deadline/không giữ stable operation fence; nhánh idle bỏ qua <code>nextTry</code>.</td><td>Task chờ vô hạn hoặc retry nóng, task kế không được admission.</td></tr>
+                  <tr><td>Movement</td><td>Follower đo tới formation slot thô trong obstacle, trong khi Mover đã nắn sang điểm khác.</td><td><code>FOLLOW_MOVE</code> vô hạn dù không có route cần đi.</td></tr>
+                  <tr><td>Forge</td><td>Một station probe global không có owner task; <code>Forge.Active()</code> cũng chưa tính probe đang bay.</td><td>TRANSFER, ENHANCE, CONVERT nhận chung receipt; Du Long có thể admission khi preflight forge chưa kết thúc.</td></tr>
+                  <tr><td>Lua queue</td><td>Hai vòng quét dùng chỉ số <code>nStart+nOffset-2</code>, quét dòng 0..45 với batch 46.</td><td>Bỏ dòng 46; request cuối không bao giờ được xử lý.</td></tr>
+                  <tr><td>Multi-GS</td><td>Hash-owner bỏ qua expired effectless request nếu player không local; hoặc mutation không được chặn sớm khi <code>pPlayer</code> nil.</td><td>Request mắc vĩnh viễn hoặc có nguy cơ xử lý sai GS.</td></tr>
+                  <tr><td>Telemetry</td><td>Mỗi NPC snapshot khác ID vẫn bị xem là cùng một kết quả không tiến độ.</td><td>Watchdog báo stuck giả và có thể kích recovery không cần thiết.</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div class="detail-card">
+            <h3><span>04</span>Cách sửa phía Go</h3>
+            <ul>
+              <li>Dùng stable movement polling với lease/fence thống nhất.</li>
+              <li>Normalize destination trước cả route lẫn phép đo arrival.</li>
+              <li>Thêm <code>stationProbeOwner TaskID</code>; chỉ owner được poll, task khác park với lý do owner rõ ràng.</li>
+              <li>Du Long chặn admission bằng <code>youlong_forge_station_probe_in_flight</code> ngay cả khi <code>Forge.Active()</code> chưa phản ánh preflight.</li>
+              <li>Giữ movement/item lease quanh vendor 12 giây để Lua có đủ nhịp poll hợp lệ.</li>
+              <li>Coi <code>npc_id</code> mới là business progress, nhưng retry cùng ID vẫn dedupe.</li>
+            </ul>
+          </div>
+          <div class="detail-card">
+            <h3><span>05</span>Cách sửa phía Lua</h3>
+            <ul>
+              <li>Hash-owner được phép terminal hóa expired effectless request đúng ownership dù player không local.</li>
+              <li>Sau terminal check, nếu không có <code>pPlayer</code> thì return ngay, không mutation.</li>
+              <li>Sửa hai off-by-one từ hậu tố <code>-2</code> thành <code>-1</code>.</li>
+              <li>Mô phỏng batch 46 xác nhận công thức mới quét đủ dòng <code>1..46</code>.</li>
+            </ul>
+          </div>
+          <div class="detail-card wide">
+            <h3><span>06</span>File sửa và lý do</h3>
+            <div class="path-list">
+              <div class="path-row"><code>bot-runtime/botbehavior/home_return.go</code><p>Không kéo trượt deadline theo mỗi vòng poll; dùng operation fence ổn định.</p></div>
+              <div class="path-row"><code>bot-runtime/botbehavior/mover.go</code><p>Cung cấp đích terrain-safe dùng chung cho route và logic quyết định.</p></div>
+              <div class="path-row"><code>bot-runtime/botbehavior/follow.go</code><p>Đo slot gap tới điểm thực sự có thể đi, chặn <code>FOLLOW_MOVE</code> vô hạn.</p></div>
+              <div class="path-row"><code>bot-runtime/botbehavior/forge_controller.go</code><p>Lưu owner của station probe và xóa owner cùng transaction.</p></div>
+              <div class="path-row"><code>bot-runtime/botbehavior/task_adapters.go</code><p>Enforce probe ownership, chỉ owner poll receipt, fence Du Long khi station preflight đang bay, stable polling và vendor lease window.</p></div>
+              <div class="path-row"><code>bot-runtime/botlog/task_progress.go</code><p>Ghi nhận tiến độ queue NPC theo từng ID, giảm stuck warning giả.</p></div>
+              <div class="path-row"><code>Gameserver/script/botai/bot_operations.lua</code><p>Sửa owner/terminal behavior nhiều GS và hai vòng quét off-by-one.</p></div>
+            </div>
+          </div>
+          <div class="detail-card wide">
+            <h3><span>07</span>Xác nhận</h3>
+            <p><span class="badge done">PASS</span> kiểm tra Go liên quan; <span class="badge done">PASS</span> <code>luac -p</code>; <span class="badge done">PASS</span> mô phỏng batch 46. Sau deploy cần đo tỷ lệ request craft có terminal receipt và chuỗi <code>equip → forge/progression kế tiếp</code>.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="log-only">
+        <div class="section-kicker">08 · Phát hiện bổ sung</div>
+        <h2>Lỗi chỉ phát hiện qua log</h2>
+        <p class="lead">Các mục dưới đây không nằm nguyên văn trong quan sát ban đầu, nhưng được phát hiện khi ghép log bot, log server và diff. Chúng giải thích những lần “đứng im” khác hoặc tạo số liệu nhiễu.</p>
+
+        <div class="log-grid">
+          <article class="log-card">
+            <h3>1. Deadline trở về nhà bị trượt</h3>
+            <div class="status-line"><span class="badge fixed">Đã sửa</span></div>
+            <dl><dt>Quan sát</dt><dd>Task home-return cứ polling nhưng terminal deadline bị cộng lại theo mỗi vòng.</dd><dt>Nguyên nhân</dt><dd>Tự dựng <code>NextEligibleAt</code> mới thay vì tái dùng operation fence.</dd><dt>Sửa</dt><dd>Dùng <code>taskMovementPollingWithLeases</code> trong <code>home_return.go</code>.</dd></dl>
+          </article>
+
+          <article class="log-card">
+            <h3>2. Follow target rơi vào vật cản</h3>
+            <div class="status-line"><span class="badge fixed">Đã sửa</span></div>
+            <dl><dt>Quan sát</dt><dd><code>FOLLOW_MOVE</code> có thể lặp dù Mover không tạo route.</dd><dt>Nguyên nhân</dt><dd>Follower đo đến slot thô, Mover lại nắn slot về ô walkable/current cell.</dd><dt>Sửa</dt><dd>Dùng cùng <code>normalizedDestination()</code> trước khi đo và route.</dd></dl>
+          </article>
+
+          <article class="log-card">
+            <h3>3. Forge receipt bị gắn nhầm task</h3>
+            <div class="status-line"><span class="badge fixed">Đã sửa</span></div>
+            <dl><dt>Quan sát</dt><dd>Cùng request station probe xuất hiện ở TRANSFER, rồi ENHANCE và CONVERT trong <code>bots-20260825-103825.764-007.log</code>.</dd><dt>Nguyên nhân</dt><dd>Probe có request ID nhưng không lưu owner TaskID; reconcile cũ áp <code>stationProbeRequest</code> global cho cả ba task.</dd><dt>Sửa</dt><dd>Thêm <code>stationProbeOwner</code>, clear cùng request, chỉ owner được poll; task khác bị park với <code>forge_station_probe_owned_by</code>.</dd></dl>
+          </article>
+
+          <article class="log-card">
+            <h3>4. Craft queue nhiều GS + off-by-one</h3>
+            <div class="status-line"><span class="badge fixed">Đã sửa nguồn</span></div>
+            <dl><dt>Quan sát</dt><dd>Request QuáchTĩnh thuộc hash-owner GS6 tồn tại trong <code>bot_ops.tsv</code> nhưng không có done/effect; thêm 45 request target batch cùng tình trạng.</dd><dt>Nguyên nhân</dt><dd>Owner không terminal hóa request effectless đúng lúc và hai vòng batch bỏ dòng cuối.</dd><dt>Sửa</dt><dd>Sửa owner handling, nil-player guard và công thức chỉ số để quét đủ 1..46.</dd></dl>
+          </article>
+
+          <article class="log-card">
+            <h3>5. NPC snapshot telemetry báo stuck giả</h3>
+            <div class="status-line"><span class="badge fixed">Đã sửa</span></div>
+            <dl><dt>Quan sát</dt><dd><code>REFRESH_NPC_SNAPSHOT</code> xử lý ID mới nhưng tracker không xem đó là business progress.</dd><dt>Nguyên nhân</dt><dd>Hàm progress chỉ hiểu một tập result chung, bỏ semantics riêng của task.</dd><dt>Sửa</dt><dd><code>npc_id=...</code> khác nhau là tiến độ thật; cùng ID vẫn dedupe.</dd></dl>
+          </article>
+
+          <article class="log-card">
+            <h3>6. Event tổ chức bị gắn sai nhân vật</h3>
+            <div class="status-line"><span class="badge fixed">Đã sửa</span></div>
+            <dl><dt>Quan sát</dt><dd>Log FSM của role A có thể xuất hiện dưới logger role B.</dd><dt>Nguyên nhân</dt><dd><code>DrainEvents()</code> toàn cục, bot nào drain trước thì nhận hết event.</dd><dt>Sửa</dt><dd>Event có <code>OwnerRole</code>, Organizer gọi <code>DrainEventsFor(role)</code>.</dd></dl>
+          </article>
+
+          <article class="log-card">
+            <h3>7. Cảnh báo craft bị Du Long cắt ngang</h3>
+            <div class="status-line"><span class="badge fixed">Đã chặn theo context</span></div>
+            <dl><dt>Quan sát</dt><dd>Ba warning <code>CRAFT_CURRENT</code> ở <code>worker-stderr.log:172</code>, <code>:255</code>, <code>:390</code> đều có plan/di chuyển trạm, sau đó map-change vào Du Long và egress đúng khoảng 6 phút. Hai role chọn lại/resume craft; role còn lại bị park bởi FSM egress cũ.</dd><dt>Nguyên nhân</dt><dd>Đây là telemetry cross-workflow preemption, không phải deadlock hay NPC trạm craft mất. Riêng 23/23 <code>FORGE_STATION_UNAVAILABLE</code> trên map Du Long cho thấy admission preflight forge còn thiếu fence.</dd><dt>Sửa</dt><dd>Giữ fence <code>crafter.Busy()</code>, reset/hội tụ Du Long và thêm <code>youlong_forge_station_probe_in_flight</code>; không sửa craft station theo một chẩn đoán sai.</dd></dl>
+          </article>
+
+          <article class="log-card">
+            <h3>8. Residual grant race nhiều GS</h3>
+            <div class="status-line"><span class="badge risk">Còn rủi ro vận hành</span></div>
+            <dl><dt>Quan sát</dt><dd><code>grants_done.tsv</code> có 877 dòng, 866 request ID duy nhất và 11 ID ghi đôi. 144/144 heartbeat có RoleID/session generation nhưng GSID đều bằng 0.</dd><dt>Giảm thiểu đã làm</dt><dd>Lua yêu cầu heartbeat hiện đại, đối chiếu RoleID/generation/<code>pPlayer.nId</code>; heartbeat legacy 2 cột không được mutation.</dd><dt>Còn lại</dt><dd>Chưa thể tạo fence GS authoritative khi Go vẫn xuất GSID=0; xem mục rủi ro cuối báo cáo.</dd></dl>
+          </article>
+        </div>
+      </section>
+
+      <section id="files">
+        <div class="section-kicker">09 · Thay đổi mã nguồn</div>
+        <h2>Ma trận file đã sửa</h2>
+        <p class="lead">Tổng cộng 18 file Go được sửa, 1 file Go mới và 2 file Lua GameServer được sửa.</p>
+
+        <div class="table-scroll">
+          <table class="file-table">
+            <thead><tr><th>#</th><th>File</th><th>Vai trò thay đổi</th><th>Yêu cầu liên quan</th></tr></thead>
+            <tbody>
+              <tr><td>01</td><td><code>bot-runtime/botbehavior/bot.go</code></td><td>Khởi tạo/định tuyến Golden Bag và Daily Boon; protocol 140, dialog, inventory wake.</td><td>2, 3</td></tr>
+              <tr><td>02</td><td><code>bot-runtime/botbehavior/daily_boon.go</code></td><td>FSM grant-use-dialog-pray, tuple đúng, item proof, retry và idempotency.</td><td>3</td></tr>
+              <tr><td>03</td><td><code>bot-runtime/botbehavior/daily_memory.go</code></td><td>Nhớ grant pending/counter qua reconnect trong cùng tiến trình.</td><td>3</td></tr>
+              <tr><td>04</td><td><code>bot-runtime/botbehavior/follow.go</code></td><td>Đo khoảng cách tới đích terrain-safe.</td><td>5, log-only</td></tr>
+              <tr><td>05</td><td><code>bot-runtime/botbehavior/forge_controller.go</code></td><td>Lưu và dọn owner của station probe.</td><td>1, 5</td></tr>
+              <tr><td>06</td><td><code>bot-runtime/botbehavior/home_return.go</code></td><td>Stable movement polling/deadline.</td><td>1, 5</td></tr>
+              <tr><td>07</td><td><code>bot-runtime/botbehavior/mover.go</code></td><td>Chuẩn hóa destination đi được để các controller dùng chung.</td><td>5</td></tr>
+              <tr><td>08</td><td><code>bot-runtime/botbehavior/organizer.go</code></td><td>Drain event theo role và dùng plan đã reconcile.</td><td>4</td></tr>
+              <tr><td>09</td><td><code>bot-runtime/botbehavior/progression_wave.go</code></td><td>Parking/admission theo trạng thái Du Long.</td><td>1, 5</td></tr>
+              <tr><td>10</td><td><code>bot-runtime/botbehavior/task_adapters.go</code></td><td>Đăng ký task Golden Bag, operation fence, probe owner, vendor lease.</td><td>1, 2, 5</td></tr>
+              <tr><td>11</td><td><code>bot-runtime/botbehavior/task_scheduler.go</code></td><td>Evidence wake không phá operation fence.</td><td>1, 3, 5</td></tr>
+              <tr><td>12</td><td><code>bot-runtime/botbehavior/youlong_controller.go</code></td><td>FSM Du Long hội tụ theo map/world và receipt.</td><td>1, 5</td></tr>
+              <tr><td>13</td><td><code>bot-runtime/botlog/task_progress.go</code></td><td>Semantics tiến độ riêng cho NPC snapshot.</td><td>log-only</td></tr>
+              <tr><td>14</td><td><code>bot-runtime/gsscript/youlong.go</code></td><td>Parse FAST receipt kể cả intent rỗng.</td><td>1</td></tr>
+              <tr><td>15</td><td><code>bot-runtime/organization/coordinator.go</code></td><td>Reconcile Kin/Tong/invite và event ownership.</td><td>4</td></tr>
+              <tr><td>16</td><td><code>bot-runtime/organization/task_pending.go</code></td><td>Đồng bộ pending flags với organization plan.</td><td>4</td></tr>
+              <tr><td>17</td><td><code>bot-runtime/organization/team_fsm.go</code></td><td>Cho FSM rearm sau state stale/context gián đoạn.</td><td>4</td></tr>
+              <tr><td>18</td><td><code>tools/loginprobe/shard_bridge.go</code></td><td>Chuyển grant request ID do controller cấp xuyên bridge.</td><td>3</td></tr>
+              <tr><td>19</td><td><code>bot-runtime/botbehavior/golden_bag_controller.go</code> <span class="badge neutral">Mới</span></td><td>Controller mở Túi Phúc Hoàng Kim có exact dialog/item proof.</td><td>2</td></tr>
+              <tr><td>20</td><td><code>Gameserver/script/botai/bot_operations.lua</code></td><td>Sửa craft queue owner/terminal, nil-player guard và off-by-one.</td><td>5, log-only</td></tr>
+              <tr><td>21</td><td><code>Gameserver/script/botai/bot_item_grant.lua</code></td><td>Tuple Ngọc Trúc, heartbeat/identity fence nhiều GS.</td><td>3, log-only</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="validation">
+        <div class="section-kicker">10 · Validation</div>
+        <h2>Những gì đã kiểm tra</h2>
+        <div class="detail-grid">
+          <div class="detail-card">
+            <h3><span>01</span>Go package checks</h3>
+            <p><span class="badge done">PASS</span> Các package <code>botbehavior</code>, <code>gsscript</code>, <code>organization</code> và <code>loginprobe</code> trong phạm vi thay đổi đã được chạy kiểm tra.</p>
+          </div>
+          <div class="detail-card">
+            <h3><span>02</span>Lua syntax</h3>
+            <p><span class="badge done">PASS</span> <code>luac -p</code> cho cả <code>bot_operations.lua</code> và <code>bot_item_grant.lua</code>.</p>
+          </div>
+          <div class="detail-card">
+            <h3><span>03</span>Diff hygiene</h3>
+            <p><span class="badge done">PASS</span> <code>git diff --check</code>. Không tạo bất kỳ file <code>test.go</code> nào.</p>
+          </div>
+          <div class="detail-card">
+            <h3><span>04</span>Queue simulation</h3>
+            <p><span class="badge done">PASS</span> Batch 46: công thức cũ quét 0..45 và bỏ dòng 46; công thức mới quét đủ 1..46.</p>
+          </div>
+        </div>
+
+        <details open>
+          <summary>SHA-256 nguồn Lua tại thời điểm lập báo cáo</summary>
+          <div>
+            <p><code>bot_operations.lua</code><span class="hash">601AB04C236F4C99D4D8DD83F8EC1BECB4F3D38BE30C9B4F0C0C21725CFBC3CD</span></p>
+            <p><code>bot_item_grant.lua</code><span class="hash">89E30EBD2F6FBFED79E4B98D3DA378505FEB41A00A1D7FAFDB06560C0E30361C</span></p>
+          </div>
+        </details>
+
+        <div class="validation-banner">
+          <div>
+            <b>Build artifact/hash cuối đang chờ agent chính xác nhận.</b>
+            <p style="margin:0.25rem 0 0">Marker dưới đây phải được thay bằng kết quả build, package checks và hash artifact cuối trước khi bàn giao/deploy.</p>
+            <span class="pending-marker">FINAL_VALIDATION_PENDING</span>
+          </div>
+        </div>
+      </section>
+
+      <section id="residual">
+        <div class="section-kicker">11 · Residual risk</div>
+        <h2>Rủi ro còn lại và cách giám sát</h2>
+        <p class="lead">Các lỗi logic xác định được đã được sửa, nhưng một race nhiều GameServer chưa thể đóng hoàn toàn chỉ bằng Lua khi heartbeat chưa mang GSID authoritative.</p>
+
+        <div class="callout risk-note">
+          <h3>Grant multi-GS chưa thể tuyên bố triệt tiêu hoàn toàn</h3>
+          <ul>
+            <li><code>grants_done.tsv</code>: 877 receipt rows, 866 request ID duy nhất, 11 ID ghi đôi với nội dung giống nhau.</li>
+            <li><code>bot_online.tsv</code>: 144/144 role có RoleID và SessionGeneration, nhưng 144/144 có <code>GSID=0</code>.</li>
+            <li>Lua mới đã từ chối heartbeat legacy và kiểm tra RoleID/generation/<code>pPlayer.nId</code>, nhưng chưa có dữ liệu để fence tuyệt đối theo GS.</li>
+            <li>Cửa sổ “<code>AddItem</code> thành công nhưng append receipt thất bại” vẫn có thể khiến request được cấp lại; log hiện chưa thấy <code>receipt_write_failed</code>, nhưng đây là rủi ro thiết kế.</li>
+          </ul>
+        </div>
+
+        <h3>Hành động vận hành đề nghị</h3>
+        <ol>
+          <li>Cho Go/bridge xuất GSID authoritative vào heartbeat, hoặc đưa role/session/GS fence trực tiếp vào row ITEM/CASH.</li>
+          <li>Sau deploy, theo dõi theo request ID duy nhất: mỗi request chỉ có tối đa một effect và một terminal receipt.</li>
+          <li>Cảnh báo riêng khi có <code>AddItem</code> thành công nhưng ghi receipt thất bại; không cho retry mù.</li>
+          <li>Soak theo chuỗi nghiệp vụ, không chỉ theo uptime: Du Long egress → forge; nhận Ngọc Trúc → inventory giảm; quay Chúc Phúc → mở hết túi; invite → membership authoritative.</li>
+        </ol>
+
+        <div class="callout">
+          <p><b>Tiêu chí đóng hoàn toàn:</b> không còn task stuck lặp cùng operation/request mà không có thay đổi world/inventory/organization; không còn duplicate grant ID; forge/craft không chạy trong Du Long; bot luôn chuyển được sang task kế tiếp sau egress hoặc equip.</p>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <footer class="wrap">
+    Báo cáo điều tra BOT AI Kiếm Thế · Dữ liệu nhạy cảm đã được loại bỏ · Lập ngày 25/08/2026
+  </footer>
+</body>
+</html>

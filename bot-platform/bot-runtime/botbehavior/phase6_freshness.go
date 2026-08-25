@@ -114,6 +114,12 @@ func (b *Bot) phase6SelfAtRest(snapshot ServerSnapshot, now time.Time) bool {
 	if b == nil {
 		return false
 	}
+	// The local mover is an immediate observation. A server snapshot may still
+	// describe the previous idle frame for several round-robin cycles, so never
+	// let that stale fast path authorize a cast while a journey is in flight.
+	if b.mover != nil && b.mover.Busy() {
+		return false
+	}
 	if snapshot.Character.MovingKnown && !snapshot.Character.Moving &&
 		snapshot.Character.DoingKnown && phase6DoingAtRest(snapshot.Character.Doing) {
 		return true
@@ -123,9 +129,107 @@ func (b *Bot) phase6SelfAtRest(snapshot ServerSnapshot, now time.Time) bool {
 		snapshot.Character.LifeState != CharacterLifeAlive || b.lifecycleBlocked {
 		return false
 	}
-	if b.mover == nil || b.mover.Busy() {
+	if b.mover == nil {
 		return false
 	}
 	// Còn đòn đang chờ biên nhận thì nhân vật thật sự đang trong một động tác.
 	return !b.phase6CombatAttemptPending()
+}
+
+// phase6FreshCastBlockReason is the final admission fence immediately before
+// a new skill packet is built. Planning and pursuit may continue while this
+// fence is closed, but a cast cannot overlap a mission journey, regroup, or
+// retreat. Pending receipts are intentionally handled by the caller before
+// entering this function so they can always drain.
+func (b *Bot) phase6FreshCastBlockReason(snapshot ServerSnapshot, now time.Time) string {
+	if b == nil {
+		return "bot_unavailable"
+	}
+	if b.phase6SurvivalBlocksCombat(snapshot, now) {
+		return "combat_survival_active"
+	}
+	if reason := b.phase6RegroupCombatBlockReason(snapshot, now); reason != "" {
+		return reason
+	}
+	if b.scheduler != nil {
+		lease := b.scheduler.Leases().MovementLease
+		if lease.Held() {
+			return "movement_lease_held_by:" + string(lease.Owner)
+		}
+	}
+	if b.mover != nil && b.mover.Busy() {
+		return "movement_in_progress"
+	}
+	if reason := b.phase6ContextBlockReason(snapshot, now); reason != "" {
+		return reason
+	}
+	if !snapshot.Character.PositionKnown {
+		return "self_position_unknown"
+	}
+	if !b.phase6SelfAtRest(snapshot, now) {
+		return "self_not_stably_stationary"
+	}
+	// Aura KHÔNG được là điều kiện để đánh.
+	//
+	// Thấy địch trong tầm là phải ra đòn. Nếu bắt chờ aura xác nhận xong mới
+	// cho thi triển thì mỗi lần bàn giao GameServer là một quãng đứng nhìn
+	// nhau — đúng thứ đang phải dẹp, và đúng bài học đã ghi ở
+	// phase6SelfBuffBlockReason: aura có cổng riêng để không thừa hưởng điều
+	// kiện của combat.
+	//
+	// Cách đúng là làm aura BẬT LẠI THẬT NHANH chứ không phải hãm đòn lại chờ
+	// nó: nudge dưới đây nâng độ ưu tiên của lượt chọn aura kế tiếp rồi trả về
+	// ngay, không chặn gì cả.
+	b.notePhase6AuraNeedsRefresh(snapshot, now)
+	return ""
+}
+
+// phase6PKIdleLogInterval giới hạn nhịp ghi PK_IDLE_WITH_TARGET. Một dòng mỗi
+// 15 giây cho mỗi nhân vật là đủ để dựng lại bức tranh, mà 400 bot cũng chỉ
+// thêm khoảng 27 dòng mỗi giây cho cả hạm đội.
+const phase6PKIdleLogInterval = 15 * time.Second
+
+// phase6LogPKIdle ghi lại đúng một câu hỏi: ĐANG CÓ mục tiêu trong tay mà vì
+// sao chưa ra đòn.
+//
+// Vì sao cần thêm: block_reason trong TASK_STATE_CHANGE chỉ nói tên cái cổng
+// đang đóng, không nói lúc đó có địch hay không. Hai tình huống "đứng im vì
+// quanh đây chẳng có ai" và "đứng im giữa vòng vây" cho ra cùng một dòng log,
+// mà chỉ tình huống thứ hai mới là lỗi. Hàm này chỉ ghi khi ĐÃ chọn được mục
+// tiêu, nên mỗi dòng nó in ra đều là một lần bot đáng lẽ phải đánh.
+//
+// phase6RotationTarget có bộ nhớ đệm theo từng nhịp nên gọi ở đây không phát
+// sinh thêm một vòng quét nào.
+func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, reason string) {
+	if b == nil || b.log == nil || reason == "" {
+		return
+	}
+	if !b.phase6PKIdleLogAt.IsZero() && now.Sub(b.phase6PKIdleLogAt) < phase6PKIdleLogInterval {
+		return
+	}
+	target, found := b.phase6RotationTarget(snapshot, now)
+	if !found {
+		// Không có địch thì đứng im là đúng; im lặng luôn cho khỏi nhiễu log.
+		return
+	}
+	b.phase6PKIdleLogAt = now
+	moverBusy := b.mover != nil && b.mover.Busy()
+	movementOwner := ""
+	if b.scheduler != nil {
+		movementOwner = string(b.scheduler.Leases().MovementLease.Owner)
+	}
+	b.log.Event("PK_IDLE_WITH_TARGET",
+		"stage", stage,
+		"block_reason", reason,
+		"target_npc_id", target.ID,
+		"distance_sq", phase6DistanceSquared(snapshot.Character.Position, target.Position),
+		"mounted", snapshot.Character.Mounted,
+		"safe_zone", snapshot.Character.SafeZone,
+		"mover_busy", moverBusy,
+		"movement_owner", movementOwner,
+		"engaged_claimed", b.phase6EngagedClaimed,
+		"cast_pending", b.phase6CombatAttemptPending(),
+		"survival_mode", b.phase6Survival.mode.String(),
+		"aura_confirmed", b.phase6AuraConfirmedPeriod != "",
+		"outbound", false)
 }
