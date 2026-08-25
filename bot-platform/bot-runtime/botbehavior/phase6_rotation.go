@@ -3,6 +3,9 @@ package botbehavior
 import (
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/gscombat"
@@ -10,10 +13,124 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsworld"
 )
 
-// Nga My, Thieu Lam Dao and Duong Mon Tu Tien can use their combat skills while mounted.
-// Every other build keeps the conservative dismount-before-cast policy.
+// phase6MaxCastRangeMPS là trần tuyệt đối của tầm thi triển đọc từ bảng kỹ
+// năng. Chiêu công kích xa nhất trong bảng là 800 MPS; 1000 là tầm của Khinh
+// công (kỹ năng 10) và không phải chiêu tấn công. Trần này chỉ để một dòng dữ
+// liệu hỏng không biến thành một cú đuổi vô tận.
+const phase6MaxCastRangeMPS = uint32(1000)
+
+// phase6RouteCombatPolicy là hai câu trả lời rút TỪ BẢNG KỸ NĂNG cho một route:
+// có đánh được trên lưng ngựa không, và tầm xa nhất của vòng chiêu là bao nhiêu.
+type phase6RouteCombatPolicy struct {
+	mounted  bool
+	rangeMPS uint32
+}
+
+var phase6RouteCombatCache struct {
+	sync.Once
+	byRoute map[uint16]phase6RouteCombatPolicy
+}
+
+func phase6RouteKey(faction, route uint8) uint16 {
+	return uint16(faction)<<8 | uint16(route)
+}
+
+func phase6ParseRouteKey(key string) (uint16, bool) {
+	parts := strings.SplitN(key, ":", 2)
+	if len(parts) != 2 {
+		return 0, false
+	}
+	faction, errFaction := strconv.ParseUint(parts[0], 10, 8)
+	route, errRoute := strconv.ParseUint(parts[1], 10, 8)
+	if errFaction != nil || errRoute != nil || faction == 0 || route == 0 {
+		return 0, false
+	}
+	return phase6RouteKey(uint8(faction), uint8(route)), true
+}
+
+// phase6RouteCombatPolicyFor dựng bảng chính sách chiến đấu theo route MỘT LẦN,
+// đọc thẳng từ gsfightplan thay vì chép tay.
+//
+// Cột HorseLimit của bảng kỹ năng gốc (kfightskilltemplate.cpp:67) được
+// KNpcSkill::CanCastOutSkill diễn giải đúng ba giá trị (knpcskill.cpp:1613):
+//
+//	0 = không hạn chế, 1 = chỉ dùng được khi KHÔNG cưỡi ngựa,
+//	2 = chỉ dùng được khi ĐANG cưỡi ngựa.
+//
+// Một route đánh được trên ngựa khi KHÔNG chiêu công kích nào của nó đòi xuống
+// ngựa: chỉ cần một chiêu HorseLimit == 1 là vòng chiêu gãy giữa chừng và nhân
+// vật đứng chịu đòn.
+func phase6RouteCombatPolicyFor(faction, route uint8) phase6RouteCombatPolicy {
+	if faction == 0 || route == 0 {
+		return phase6RouteCombatPolicy{}
+	}
+	phase6RouteCombatCache.Do(func() {
+		data := gsfightplan.Canonical()
+		byRoute := make(map[uint16]phase6RouteCombatPolicy)
+		dismount := make(map[uint16]bool)
+		for _, rule := range data.Rotations {
+			if _, combat := phase6RotationCombatActions[rule.Action]; !combat {
+				continue
+			}
+			key, ok := phase6ParseRouteKey(rule.RouteKey)
+			if !ok {
+				continue
+			}
+			policy := byRoute[key]
+			profile, known := data.Profile(rule.SkillID)
+			if !known || profile.HorseLimit != 0 {
+				dismount[key] = true
+			}
+			radius := uint32(rule.AttackRadiusMPS)
+			if radius == 0 && known && profile.AttackRadiusMPS > 0 {
+				radius = uint32(profile.AttackRadiusMPS)
+			}
+			if radius > phase6MaxCastRangeMPS {
+				radius = phase6MaxCastRangeMPS
+			}
+			if radius > policy.rangeMPS {
+				policy.rangeMPS = radius
+			}
+			byRoute[key] = policy
+		}
+		for key, policy := range byRoute {
+			policy.mounted = !dismount[key]
+			if policy.rangeMPS < phase6SafeCastMax {
+				policy.rangeMPS = phase6SafeCastMax
+			}
+			byRoute[key] = policy
+		}
+		phase6RouteCombatCache.byRoute = byRoute
+	})
+	policy, known := phase6RouteCombatCache.byRoute[phase6RouteKey(faction, route)]
+	if !known {
+		return phase6RouteCombatPolicy{rangeMPS: phase6SafeCastMax}
+	}
+	return policy
+}
+
+// phase6CanFightMounted cho biết route này có thi triển được cả vòng chiêu trên
+// lưng ngựa không.
+//
+// Bản cũ chép tay "1:1 || 3:2 || 5:2" và thiếu đúng hai route mà bảng dữ liệu
+// cho phép: 4:1 Ngũ Độc Đao và 11:1 Minh Giáo Chùy. Đo trên log 26/08/2026:
+// 241 trong 872 dòng PK_IDLE_NO_TARGET mang block_reason=combat_mounted, và
+// trong PT của ShaoKahn chỉ Nga My Phụ Trợ (5:2) vào đánh ngay — đúng hai hiện
+// tượng người vận hành mô tả ở mục 4 và mục 9.
 func phase6CanFightMounted(faction, route uint8) bool {
-	return faction == 1 && route == 1 || faction == 3 && route == 2 || faction == 5 && route == 2
+	return phase6RouteCombatPolicyFor(faction, route).mounted
+}
+
+// phase6RouteCastRangeMPS là tầm thi triển XA NHẤT của route, dùng làm bán kính
+// quét mục tiêu. Server chỉ đòi `nDistance <= GetAttackRadius()` của CHÍNH chiêu
+// đang bắn (knpcskill.cpp:559), nên ép mọi route về 520 MPS là tự thu hẹp tầm
+// đánh của những chiêu tầm 640 và 800.
+func phase6RouteCastRangeMPS(faction, route uint8) uint32 {
+	policy := phase6RouteCombatPolicyFor(faction, route)
+	if policy.rangeMPS < phase6SafeCastMax {
+		return phase6SafeCastMax
+	}
+	return policy.rangeMPS
 }
 
 // phase6PartyTargetGapGiveUp là ĐÁY của khoảng follower nhường quyền quét mục
@@ -525,10 +642,22 @@ func (b *Bot) phase6RotationTarget(snapshot ServerSnapshot, now time.Time) (gswo
 	registrySnapshot, member, partyKnown := b.observePhase6Party(snapshot, now)
 	if partyKnown && registrySnapshot.HasTarget && registrySnapshot.Target.ValidAt(now) &&
 		b.phase6TargetLeaseValid(snapshot, registrySnapshot.Target, now) {
-		if entity, known := b.world.Entity(registrySnapshot.Target.TargetNpcID); known {
+		targetNpcID := registrySnapshot.Target.TargetNpcID
+		// Mục tiêu dùng chung phải còn SỐNG và chưa bị loại trừ.
+		//
+		// Bản cũ nhận thẳng thực thể chỉ vì World còn biết id của nó. Xác quái
+		// vẫn nằm trong World một lúc sau khi chết, nên cả PT tiếp tục nhắm vào
+		// đó tới khi lease của registry hết hạn; server trả NOTARGET, mỗi người
+		// tự ban 30 giây, và không ai quét lại. Con quái hồi sinh mang id MỚI nên
+		// cũng không ai thấy. Đây đúng là "quái chết xong spon lại không tự đánh
+		// nữa" ở mục 7.
+		if entity, known := b.world.Entity(targetNpcID); known && !entity.Dead && !entity.Reviving &&
+			!(entity.HasVitals && entity.CurrentLife == 0) && !b.phase6TargetBanned(targetNpcID, now) {
 			b.phase6RotationHoldTarget(entity.ID, registrySnapshot.Target.SelectedAt)
 			return b.cachePhase6RotationTarget(key, entity, true)
 		}
+		// Xác thì bỏ ngay quyền dùng chung để nhịp này tự quét, đừng chờ hết hạn.
+		b.invalidatePhase6SharedTarget(targetNpcID, now)
 	}
 	if partyKnown && registrySnapshot.HasOwner && !registrySnapshot.HasTarget &&
 		!registrySnapshot.IsScanOwner(member) {
@@ -545,7 +674,17 @@ func (b *Bot) phase6RotationTarget(snapshot ServerSnapshot, now time.Time) (gswo
 		if b.phase6PartyTargetGapSince.IsZero() {
 			b.phase6PartyTargetGapSince = now
 		}
-		if now.Sub(b.phase6PartyTargetGapSince) < phase6PartyTargetGapGiveUp {
+		// Trên tuyến LUYỆN CẤP thì không nhường lượt quét một nhịp nào.
+		//
+		// Nhường chỉ đáng giá khi cả PT cần dồn đòn vào đúng một mục tiêu, tức
+		// là trong PK. Ở bãi luyện, mỗi người đánh con quái gần mình mới là
+		// đúng, mà cái giá của việc chờ thì đo được: mỗi lần con quái đang đánh
+		// chết là cả năm follower đứng im tới 3 giây chờ đội trưởng công bố mục
+		// tiêu mới, rồi quái hồi sinh lại vào đúng khoảng chờ đó. Đây chính là
+		// "quái chết xong spon lại không tự đánh nữa" ở mục 7 và "nhiều nhân vật
+		// trong team không thi triển chiêu thức" ở mục 8.
+		trainingScan := b.training != nil && b.training.NPCOnlyTargeting(now)
+		if !trainingScan && now.Sub(b.phase6PartyTargetGapSince) < phase6PartyTargetGapGiveUp {
 			return b.cachePhase6RotationTarget(key, gsworld.Entity{}, false)
 		}
 		// Quá hạn thì tự quét. Mất phần tiết kiệm O(N) của nhịp này, nhưng đứng
@@ -590,6 +729,23 @@ func (b *Bot) cachePhase6RotationTarget(key phase6CombatPlanCacheKey,
 	return target, found
 }
 
+// invalidatePhase6SharedTarget nhả quyền dùng chung của một mục tiêu đã chết.
+//
+// Chỉ chạm vào sổ của PT; hold cục bộ do nơi gọi tự dọn nếu cần. Registry là
+// nguồn duy nhất, nên nhả ở đây là đủ để đội trưởng công bố mục tiêu mới.
+func (b *Bot) invalidatePhase6SharedTarget(npcID uint32, now time.Time) {
+	if b == nil || npcID == 0 || b.phase6PartyMember.PlayerID == 0 {
+		return
+	}
+	gscombat.ProcessPartyCombatRegistry.InvalidateTarget(
+		b.config.TeamNumber, b.phase6PartyMember, npcID, now,
+	)
+	if b.phase6RotationHoldNpcID == npcID {
+		b.phase6RotationHoldNpcID = 0
+		b.phase6RotationHoldSince = time.Time{}
+	}
+}
+
 func (b *Bot) phase6RotationHoldTarget(npcID uint32, selectedAt time.Time) {
 	if b == nil || npcID == 0 || npcID == b.phase6RotationHoldNpcID {
 		return
@@ -598,8 +754,16 @@ func (b *Bot) phase6RotationHoldTarget(npcID uint32, selectedAt time.Time) {
 	b.phase6RotationHoldSince = selectedAt
 }
 
-// phase6RotationRangeMPS xác định tầm thi triển của một rule: ưu tiên tầm
-// của rule, sau đó tầm profile, cap bằng SafeCastMax (spec 04 §3.1).
+// phase6RotationRangeMPS xác định tầm thi triển của một rule: ưu tiên tầm của
+// rule, sau đó tầm profile.
+//
+// Trần là phase6MaxCastRangeMPS chứ KHÔNG còn là phase6SafeCastMax. Server chỉ
+// kiểm `nDistance <= spFightSkill->GetAttackRadius()` của đúng chiêu đang bắn
+// (knpcskill.cpp:559), nên ép mọi chiêu về 520 MPS là tự bỏ đi phần tầm mà bảng
+// kỹ năng đã cho: Đường Môn Tụ Tiễn, Cái Bang Đả Cẩu, Thiên Vương và Đoàn Thị
+// đều có chiêu tầm 640–800. Nhân vật phải chạy sát thêm 120–280 MPS mới chịu ra
+// đòn, và trên bãi đông thì quãng đó là vài giây đứng im mỗi lần đổi mục tiêu —
+// đúng hiện tượng "phạm vi đánh quái quá hẹp" ở mục 7.
 func (b *Bot) phase6RotationRangeMPS(rule gsfightplan.RotationRule, profile gsfightplan.SkillProfile) uint32 {
 	rangeMPS := uint32(rule.AttackRadiusMPS)
 	if rangeMPS == 0 {
@@ -609,8 +773,8 @@ func (b *Bot) phase6RotationRangeMPS(rule gsfightplan.RotationRule, profile gsfi
 			rangeMPS = phase6SafeCastMax
 		}
 	}
-	if rangeMPS > phase6SafeCastMax {
-		return phase6SafeCastMax
+	if rangeMPS > phase6MaxCastRangeMPS {
+		return phase6MaxCastRangeMPS
 	}
 	return rangeMPS
 }

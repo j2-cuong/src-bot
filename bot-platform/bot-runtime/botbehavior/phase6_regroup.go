@@ -175,36 +175,47 @@ func (b *Bot) phase6RegroupPlan(snapshot ServerSnapshot, now time.Time) phase6Re
 		return phase6RegroupPlan{kind: phase6RegroupWait, reason: "pk_regroup_self_unknown"}
 	}
 	leaderID := snapshot.Organization.Team.LeaderID
+	// ĐỘI TRƯỞNG LÀ MỐC, LUÔN LUÔN.
+	//
+	// Luật vận hành mới ở mục 3: đội trưởng chết thì cả đội chạy VỀ đội trưởng;
+	// đội trưởng sống mà thành viên chết thì cả đội chạy LÊN đội trưởng rồi mới
+	// pk. Cả hai vế đều lấy đội trưởng làm mốc, nên đội trưởng không bao giờ là
+	// bên phải đi tìm đội — nó đứng yên và đội tới.
+	//
+	// Bản cũ làm ngược: đội trưởng vừa hồi sinh thì tự chạy tới thành viên còn
+	// sống (pk_regroup_leader_to_team), còn thành viên thì "giữ nguyên vị trí"
+	// khi đội trưởng chết (pk_regroup_leader_dead_hold). Hai vế đó kéo đội ra xa
+	// nhau đúng lúc cần dồn lại.
 	if self.PlayerID == leaderID {
-		if !b.pkRegroupPending {
-			return phase6RegroupPlan{kind: phase6RegroupNone, reason: "pk_regroup_leader_not_pending"}
+		if b.pkRegroupPending {
+			b.pkRegroupPending = false
 		}
-		if anchor, ok := b.phase6LivingMemberAnchor(self.PlayerID); ok {
-			if phase6DistanceSquared(self.Position, anchor.position) <=
-				uint64(phase6RegroupRadius*phase6RegroupRadius) {
-				b.pkRegroupPending = false
-				return phase6RegroupPlan{kind: phase6RegroupNone,
-					reason: "pk_regroup_leader_already_with_team"}
-			}
-			return phase6RegroupPlan{kind: phase6RegroupMove, mapID: anchor.mapID,
-				point: anchor.point, reason: "pk_regroup_leader_to_team"}
-		}
-		if mapID, knownMap := b.pkRegroupDestinationMap(now); knownMap &&
-			b.world.MapTemplateID() != mapID {
-			return phase6RegroupPlan{kind: phase6RegroupMove, mapID: mapID,
-				reason: "pk_regroup_leader_transport_to_team_map"}
-		}
-		return phase6RegroupPlan{kind: phase6RegroupWait, reason: "pk_regroup_living_member_unknown"}
+		return phase6RegroupPlan{kind: phase6RegroupNone, reason: "pk_regroup_leader_is_anchor"}
+	}
+	leader, visible := b.world.EntityByPlayerID(leaderID)
+	leaderDown := visible &&
+		(leader.Dead || leader.Reviving || leader.HasVitals && leader.CurrentLife == 0)
+	if leaderDown && !b.pkRegroupPending {
+		// Thành viên chỉ tự gắn cờ khi CHÍNH NÓ chết. Đội trưởng ngã xuống là sự
+		// kiện của người khác, nên phải gắn cờ ở đây thì cả đội mới dồn về.
+		b.pkRegroupPending = true
 	}
 	if !b.pkRegroupPending {
 		return phase6RegroupPlan{kind: phase6RegroupNone, reason: "pk_regroup_not_pending"}
 	}
-	leader, visible := b.world.EntityByPlayerID(leaderID)
 	if visible {
-		if leader.Dead || leader.Reviving || leader.HasVitals && leader.CurrentLife == 0 {
-			// A dead leader is intentionally not an anchor: members hold their
-			// current combat position until the leader comes back.
-			return phase6RegroupPlan{kind: phase6RegroupHold, reason: "pk_regroup_leader_dead_hold"}
+		if leaderDown {
+			// Xác đội trưởng chính là điểm tập kết: hồi sinh tại chỗ thì cả đội
+			// đã đứng sẵn quanh đó, hồi sinh ở thôn thì nhánh đổi map bên dưới
+			// lo nốt.
+			point := mapdata.Point{X: leader.Position.X, Y: leader.Position.Y}
+			if phase6DistanceSquared(self.Position, leader.Position) <=
+				uint64(phase6RegroupRadius*phase6RegroupRadius) {
+				return phase6RegroupPlan{kind: phase6RegroupHold,
+					reason: "pk_regroup_member_at_downed_leader"}
+			}
+			return phase6RegroupPlan{kind: phase6RegroupMove, mapID: b.world.MapTemplateID(),
+				point: point, reason: "pk_regroup_member_to_downed_leader"}
 		}
 		forwardX, forwardY := float64(leader.DeltaX), float64(leader.DeltaY)
 		if forwardX == 0 && forwardY == 0 {
@@ -253,7 +264,7 @@ func (b *Bot) phase6RegroupSupported(now time.Time) bool {
 
 // phase6RegroupCombatBlockReason is the hard PK formation gate. A visible
 // enemy must not pull a revived/member bot away while it is returning to the
-// team. Surviving members whose leader is dead intentionally hold and fight.
+// team. Đội trưởng luôn là mốc, kể cả khi đã ngã xuống — xem phase6RegroupPlan.
 func (b *Bot) phase6RegroupCombatBlockReason(snapshot ServerSnapshot, now time.Time) string {
 	if b == nil || !b.phase6RegroupSupported(now) {
 		return ""
@@ -263,38 +274,13 @@ func (b *Bot) phase6RegroupCombatBlockReason(snapshot ServerSnapshot, now time.T
 	case phase6RegroupMove, phase6RegroupWait:
 		return "pk_regroup_pending:" + plan.reason
 	case phase6RegroupHold:
-		if plan.reason == "pk_regroup_leader_dead_hold" {
+		// Đã đứng cạnh đội trưởng đang nằm xuống thì đánh tiếp, không chặn: cả
+		// đội đã dồn lại xong, giữ chỗ đó chính là giữ điểm hồi sinh.
+		if plan.reason == "pk_regroup_member_at_downed_leader" {
 			return ""
 		}
 		return "pk_regroup_hold:" + plan.reason
 	default:
 		return ""
 	}
-}
-
-type phase6RegroupAnchor struct {
-	mapID    int32
-	position gsworld.Position
-	point    mapdata.Point
-}
-
-func (b *Bot) phase6LivingMemberAnchor(selfPlayerID uint32) (phase6RegroupAnchor, bool) {
-	if b == nil || b.team == nil || b.world == nil {
-		return phase6RegroupAnchor{}, false
-	}
-	for _, member := range b.team.Members() {
-		if member.PlayerID == 0 || member.PlayerID == selfPlayerID {
-			continue
-		}
-		entity, visible := b.world.EntityByPlayerID(member.PlayerID)
-		if !visible || entity.Dead || entity.Reviving || entity.HasVitals && entity.CurrentLife == 0 {
-			continue
-		}
-		return phase6RegroupAnchor{
-			mapID:    b.world.MapTemplateID(),
-			position: entity.Position,
-			point:    mapdata.Point{X: entity.Position.X, Y: entity.Position.Y},
-		}, true
-	}
-	return phase6RegroupAnchor{}, false
 }

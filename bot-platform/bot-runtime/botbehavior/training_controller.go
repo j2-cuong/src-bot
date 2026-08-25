@@ -499,6 +499,13 @@ func (c *TrainingController) HasTrainingAssignment() bool {
 	return c != nil && c.Enabled() && (c.admission.valid || c.latchedValid)
 }
 
+// LeadsRoute cho biết chính nhân vật này là người dẫn tuyến luyện cấp của PT.
+// Người dẫn không có ai để bám theo, nên tuyến của nó không bao giờ phải nhường
+// làn cho FOLLOW_LEADER.
+func (c *TrainingController) LeadsRoute() bool {
+	return c != nil && c.Enabled() && c.admission.valid && c.admission.selfLeader
+}
+
 func (c *TrainingController) RouteOwnsMovement() bool {
 	return c != nil && c.Enabled() && c.admission.valid &&
 		c.phase != trainingPhaseFollowing && c.phase != trainingPhaseActive
@@ -1514,7 +1521,8 @@ func (c *TrainingController) stepMoveRoute(context TaskStepContext) TaskStepResu
 			snapshot.Character.MountedKnown = true
 			snapshot.Character.Mounted = false
 		}
-		if snapshot.Character.Mounted {
+		if snapshot.Character.Mounted && !phase6CanFightMounted(
+			snapshot.Character.Faction, snapshot.Character.Route) {
 			c.bot.mover.DismountAndHold(context.Now, "training_rally_reached")
 			if err := c.bot.mover.TakeSendError(); err != nil {
 				return TaskStepResult{Status: TaskStatusFailedRetryable,
@@ -1589,7 +1597,8 @@ func (c *TrainingController) reconcileClearMonsters(context TaskContext) TaskEva
 			}
 			return taskReadyWithLeases("training_follower_mount_settle_due", []LeaseKind{LeaseMovement})
 		}
-		if snapshot.Character.Mounted {
+		if snapshot.Character.Mounted && !phase6CanFightMounted(
+			snapshot.Character.Faction, snapshot.Character.Route) {
 			return taskReadyWithLeases("training_follower_dismount_due", []LeaseKind{LeaseMovement})
 		}
 		return taskReady("training_follower_admission_due")
@@ -1656,7 +1665,10 @@ func (c *TrainingController) stepClearMonsters(context TaskStepContext) TaskStep
 		snapshot.Character.MountedKnown = true
 		snapshot.Character.Mounted = false
 	}
-	if snapshot.Character.Mounted {
+	// Xuống ngựa CHỈ khi route không thi triển được trên lưng ngựa. Bảng
+	// HorseLimit của gsfightplan là nguồn duy nhất; xem phase6CanFightMounted.
+	if snapshot.Character.Mounted && !phase6CanFightMounted(
+		snapshot.Character.Faction, snapshot.Character.Route) {
 		c.bot.claimMovementLease(TaskIDFutureTrainClearMonsters, context)
 		if c.bot.mover == nil {
 			return TaskStepResult{Status: TaskStatusParked,

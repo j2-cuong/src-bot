@@ -375,6 +375,11 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "combat_approach_refused",
 			BlockReason: "mover_unavailable"}
 	}
+	// Route thi triển được cả vòng chiêu trên lưng ngựa thì GIỮ NGỰA khi tới
+	// nơi. Mover.finishJourney tự gọi DismountAndHold khi keepMounted = false,
+	// nên tham số false cũ là nguồn xuống ngựa vô cớ thứ hai bên cạnh
+	// combat_cast_range ở trên — và nó bắn cho MỌI route.
+	keepMounted := phase6CanFightMounted(character.Faction, character.Route)
 	goalTarget := destination
 	if b.world != nil {
 		goalTarget = b.mover.normalizedDestination(b.world.MapTemplateID(), destination)
@@ -382,7 +387,7 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 	if b.mover.Busy() {
 		goal, goalKnown := b.mover.Goal()
 		if !goalKnown || mapdata.Distance(goal, goalTarget) > phase6CombatApproachRepathThreshold {
-			if b.mover.GoToWithin(now, destination, false, phase6CombatApproachFinalRadius) {
+			if b.mover.GoToWithin(now, destination, keepMounted, phase6CombatApproachFinalRadius) {
 				b.log.Event("COMBAT_APPROACH_REPATH", "target_npc_id", plan.Target.ID,
 					"destination_x", destination.X, "destination_y", destination.Y,
 					"range_mps", plan.RangeMPS, "outbound", true)
@@ -396,7 +401,7 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 			NextEligibleAt: now.Add(taskPollInterval), PendingOperation: "combat_approach",
 			RetainLeases: []LeaseKind{LeaseMovement}}
 	}
-	if !b.mover.GoToWithin(now, destination, false, phase6CombatApproachFinalRadius) {
+	if !b.mover.GoToWithin(now, destination, keepMounted, phase6CombatApproachFinalRadius) {
 		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "combat_approach_refused",
 			BlockReason: "route_unavailable"}
 	}
@@ -446,7 +451,25 @@ func (b *Bot) phase6CombatTargetWithinLeaderLeash(snapshot ServerSnapshot, now t
 		return false, false
 	}
 	return phase6DistanceSquared(leaderPosition, target.Position) <=
-		phase6DistanceSquaredLimit(phase6HardLeashRadius), true
+		phase6DistanceSquaredLimit(b.phase6LeashRadius(snapshot)), true
+}
+
+// phase6LeashRadius là dây xích cứng quanh đội trưởng, nhưng KHÔNG BAO GIỜ hẹp
+// hơn quãng mà chính bot được phép tiến vào để ra đòn.
+//
+// Hai con số này phải khớp nhau, nếu không bộ chọn mục tiêu tự mâu thuẫn: nó
+// nhận ứng viên trong `SafeCastMax + ApproachBudget` tính từ nhân vật, rồi lại
+// gạch chính ứng viên đó vì nó ở ngoài dây xích tính từ đội trưởng. Với route
+// cận chiến (ngân sách tiến 700 MPS) và chiêu tầm 640–800, mức 1200 cố định gạt
+// mất đúng lớp quái ở rìa bãi — "phạm vi đánh quái quá hẹp" ở mục 7.
+func (b *Bot) phase6LeashRadius(snapshot ServerSnapshot) uint32 {
+	reach := phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route) +
+		phase6CombatApproachBudget(snapshot.Character.Faction,
+			snapshot.Character.Route, snapshot.Character.Level)
+	if reach < phase6HardLeashRadius {
+		return phase6HardLeashRadius
+	}
+	return reach
 }
 
 func phase6DistanceSquaredLimit(radius uint32) uint64 {

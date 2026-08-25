@@ -1688,9 +1688,14 @@ func (b *Bot) Tick(now time.Time) {
 	b.settlePhase6CombatAttempts(snapshot, now)
 	b.observePhase6SurvivalEmergency(snapshot, now)
 	if b.follower != nil {
-		b.follower.SetMountedCombatAllowed(b.pkTransportRestricted(now) &&
+		// Đánh được trên ngựa hay không là THUỘC TÍNH CỦA ROUTE, không phải của
+		// hoạt động đang chạy. Điều kiện pkTransportRestricted cũ khiến ngoài
+		// chiến trường mọi nhân vật đều bị lùa xuống ngựa mỗi lần đứng cạnh đội
+		// trưởng trong lúc giao tranh, kể cả Ngũ Độc Đao và Minh Giáo Chùy.
+		b.follower.SetMountedCombatAllowed(
 			phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route))
-		b.follower.Observe(now, b.phase6FollowerCombatActive(now), phase6SafeCastMax)
+		b.follower.Observe(now, b.phase6FollowerCombatActive(now),
+			phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route))
 	}
 	// Reconcile once before the standalone planner so a newly eligible item
 	// task is visible to its lane gate. The prepared scheduler step below reuses

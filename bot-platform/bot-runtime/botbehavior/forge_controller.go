@@ -448,13 +448,25 @@ func (c *ForgeController) EnsureStation(now time.Time) (bool, error) {
 		return false, nil
 	}
 	self, known := c.world.Self()
-	if !known || !c.nearForgeStation(self) {
+	if !known {
 		c.invalidateStationProof()
 		if c.stationWaitStartedAt.IsZero() {
 			c.stationWaitStartedAt = now
 			c.stationWaitBackoffIndex = 0
 		}
 		return false, nil
+	}
+	if !c.nearForgeStation(self) {
+		// Chỉ hạ cờ khi bằng chứng "đã rời quầy" còn MỚI. Xem stationEvidenceStale:
+		// ảnh chụp cũ mà lật cờ thì quầy chớp tắt và probe bắn lại vô ích.
+		if !c.stationReady || !c.stationEvidenceStale(self, now) {
+			c.invalidateStationProof()
+			if c.stationWaitStartedAt.IsZero() {
+				c.stationWaitStartedAt = now
+				c.stationWaitBackoffIndex = 0
+			}
+			return false, nil
+		}
 	}
 	if !c.stationReady {
 		c.stationReady = true
@@ -692,7 +704,11 @@ func (c *ForgeController) validStationProof(now time.Time) bool {
 		return false
 	}
 	self, ok := c.world.Self()
-	if !ok || self.ID != c.stationProofSelfID || !c.nearForgeStation(self) {
+	if !ok || self.ID != c.stationProofSelfID {
+		c.invalidateStationProof()
+		return false
+	}
+	if !c.nearForgeStation(self) && !c.stationEvidenceStale(self, now) {
 		c.invalidateStationProof()
 		return false
 	}
@@ -841,18 +857,78 @@ func forgeStationRejection(detail string) bool {
 		strings.Contains(detail, "forge_station_probe")
 }
 
+// nearForgeStation đo bằng VÀNH DỊCH VỤ của NPC, không đòi đúng ô đã đặt chỗ.
+//
+// Bản cũ đòi `PointToCell(from) == PointToCell(stationStandPoint)`, và đó là hai
+// lỗi chồng lên nhau:
+//
+//   - Ô đã đặt chỗ không phải là ô bot dừng chân. Bot KHÔNG được đứng chồng lên
+//     nhau, nên Mover.normalizedDestination thường nắn đích sang ô bên cạnh khi
+//     ô kia đã có người; lúc đó phép so ô không bao giờ khớp.
+//   - Vị trí của chính bot đi theo vòng đồng bộ round-robin của region, tức là
+//     ảnh chụp của 5–10 giây trước. Ngay sau khi tới nơi, phép so vẫn báo "chưa
+//     tới" thêm vài giây nữa.
+//
+// Cả hai làm stationReady chớp tắt: EnsureStation gọi invalidateStationProof rồi
+// nhịp sau lại ghi FORGE_STATION_READY và bắn thêm một probe. Đo trên log
+// 26/08/2026: 614 FORGE_STATION_READY nhưng chỉ 364 probe và 470 lần đập —
+// đúng "chạy tới dã luyện đại sư rồi bỏ đi, quay lại rất nhiều lần" ở mục 1.
+//
+// Vành dịch vụ mới là thước đúng: chốt thật nằm ở server (probe proximity trả
+// range_cells = 8) và bot không hề chạm vào NPC, nó chỉ cần đứng đủ gần.
 func (c *ForgeController) nearForgeStation(self gsworld.Entity) bool {
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
 	if c.stationHasReservation && c.stationMapID == c.world.MapTemplateID() &&
 		c.stationMapIndex == c.world.MapIndex() {
-		return mapdata.PointToCell(from) == mapdata.PointToCell(c.stationStandPoint) &&
-			withinServiceStationBand(from, c.stationNPCPoint)
+		return withinServiceStationBand(from, c.stationNPCPoint)
 	}
 	target, found := c.forgeStationTarget(self)
 	if !found {
 		return false
 	}
 	return withinServiceStationBand(from, target)
+}
+
+// stationEvidenceStale cho biết ảnh chụp vị trí của chính bot đã cũ tới mức
+// không còn là bằng chứng "đã rời quầy".
+//
+// Cùng một phép đo với phase6SyncWindow: hai vòng round-robin của region cộng
+// một biên. Không biết thì GIỮ NGUYÊN kết luận cũ, đừng lật ngược nó — lật
+// ngược chính là cái làm quầy chớp tắt.
+func (c *ForgeController) stationEvidenceStale(self gsworld.Entity, now time.Time) bool {
+	if c == nil || c.world == nil || self.PositionObservedAt.IsZero() || now.IsZero() {
+		return false
+	}
+	cadence := c.world.SyncCadence()
+	if cadence <= 0 {
+		cadence = phase6AssumedSyncCadence
+	}
+	window := 2*cadence + phase6SyncWindowMargin
+	if window > phase6SyncWindowCeiling {
+		window = phase6SyncWindowCeiling
+	}
+	age := now.Sub(self.PositionObservedAt)
+	return age > 0 && age > window
+}
+
+// StandingAtStation cho biết nhân vật ĐANG ĐỨNG ở quầy Dã Luyện đã đặt chỗ và
+// còn một biên nhận đang chờ hoặc còn việc để làm ở đó.
+//
+// Dùng để giữ làn di chuyển suốt quãng chờ. Không có nó, ensureForgeStation trả
+// WAITING_RECEIPT mà KHÔNG giữ lease MOVEMENT mỗi khi chân đã dừng, và trong
+// đúng khe đó FOLLOW_LEADER / RETURN_TO_HOME_MAP / CRAFT_CURRENT_LEVEL_EQUIPMENT
+// giành lấy làn rồi kéo nhân vật đi. Đo trên log 26/08/2026: 71 lần bàn giao
+// ENHANCE_EQUIPMENT -> FOLLOW_LEADER và 106/110 lần giằng co
+// TRANSFER_ENHANCEMENT <-> CRAFT_CURRENT_LEVEL_EQUIPMENT — đúng "cường hoá được
+// 1 lần xong bỏ đi rồi quay lại" ở mục 2.
+func (c *ForgeController) StandingAtStation(now time.Time) bool {
+	if c == nil || !c.stationHasReservation || !c.stationReady || c.world == nil {
+		return false
+	}
+	if c.stationMapID != c.world.MapTemplateID() || c.stationMapIndex != c.world.MapIndex() {
+		return false
+	}
+	return c.stationProbeRequest != "" || c.WorkPending(now)
 }
 
 // QueueCrystalExchange schedules one adjacent-level exchange.

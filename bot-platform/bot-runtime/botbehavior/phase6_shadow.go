@@ -715,6 +715,9 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 		}
 	}
 	generation := snapshot.Character.CombatGeneration
+	castRange := phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route)
+	approachBudget := phase6CombatApproachBudget(snapshot.Character.Faction,
+		snapshot.Character.Route, snapshot.Character.Level)
 	input := gscombat.TargetSelectionInput{
 		Generation: generation, SnapshotRevision: worldRevision, BuiltAt: now,
 		MapID: snapshot.Character.MapID, SubWorldID: snapshot.Character.SubWorldID,
@@ -734,8 +737,8 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 		},
 		SelfPlayerRelation: phase6PlayerRelationObservation(self),
 		AnchorX:            leaderPosition.X, AnchorY: leaderPosition.Y,
-		HardLeashRadius: phase6HardLeashRadius, SafeCastMax: phase6SafeCastMax,
-		ApproachBudget:  phase6CombatApproachBudget(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level),
+		HardLeashRadius: b.phase6LeashRadius(snapshot), SafeCastMax: castRange,
+		ApproachBudget:  approachBudget,
 		LeaderLockNpcID: lockedNpcID, CandidateCap: b.config.CombatCandidateCap,
 		HPTieBand: phase6HPTieBand, MantleTieBand: phase6MantleTieBand,
 		LifeAbsTieBand: phase6LifeAbsTieBand, ApproachTieBand: phase6ApproachTieBand,

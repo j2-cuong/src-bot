@@ -86,6 +86,63 @@ type phase6SurvivalRuntime struct {
 	grantRequestID   string
 	grantRequestedAt time.Time
 	grantRetryAt     time.Time
+
+	// Hai mẫu máu liên tiếp, dùng làm BẰNG CHỨNG mất máu trước khi bỏ chạy.
+	// Xem phase6SurvivalDamageConfirmed.
+	lifeSampleRevision  uint64
+	lifeSamplePermille  uint16
+	lifeSampleValid     bool
+	lifePriorPermille   uint16
+	lifePriorValid      bool
+	unconfirmedLoggedAt time.Time
+}
+
+// noteLife ghi lại mẫu máu MỚI NHẤT và trả về mẫu ngay trước đó.
+//
+// Khoá theo VitalsRevision chứ không theo đồng hồ: cùng một gói được đọc lại
+// nhiều nhịp không được tính thành hai lần quan sát độc lập.
+func (runtime *phase6SurvivalRuntime) noteLife(self gsworld.Entity) (uint16, bool) {
+	if runtime.lifeSampleValid && runtime.lifeSampleRevision == self.VitalsRevision {
+		return runtime.lifePriorPermille, runtime.lifePriorValid
+	}
+	runtime.lifePriorPermille = runtime.lifeSamplePermille
+	runtime.lifePriorValid = runtime.lifeSampleValid
+	runtime.lifeSamplePermille = self.LifePermille
+	runtime.lifeSampleRevision = self.VitalsRevision
+	runtime.lifeSampleValid = true
+	return runtime.lifePriorPermille, runtime.lifePriorValid
+}
+
+func (runtime *phase6SurvivalRuntime) clearLifeSamples() {
+	runtime.lifeSampleRevision = 0
+	runtime.lifeSamplePermille = 0
+	runtime.lifeSampleValid = false
+	runtime.lifePriorPermille = 0
+	runtime.lifePriorValid = false
+}
+
+// phase6SurvivalDamageConfirmed trả lời đúng một câu: có bằng chứng nhân vật
+// ĐANG mất máu không.
+//
+// Vì sao cần: máu của chính bot cũng đi theo vòng đồng bộ round-robin của
+// region (xem phase6_freshness.go), nên "mới" ở đây chỉ có nghĩa là gói tới
+// trong khoảng 2 nhịp — tới 30 giây khi server tụt FPS. Một con số thấp đọc
+// được từ một gói như vậy KHÔNG chứng minh nhân vật đang bị đánh; nó có thể là
+// đáy máu của một pha giao tranh đã qua, hoặc ảnh chụp trước khi Nga My hồi máu.
+// Quyết định nhảy dựa trên nó cho ra đúng báo cáo "không mất máu mà vẫn khinh
+// công" (mục 6).
+//
+// Bằng chứng chấp nhận được có hai dạng, cả hai đều cần HAI quan sát độc lập:
+//   - máu vừa TỤT so với mẫu trước, hoặc
+//   - máu đã ở dưới ngưỡng trong CẢ HAI mẫu liên tiếp.
+//
+// Không có mẫu trước thì chờ thêm đúng một nhịp. Đây không phải khoảng trống
+// nguy hiểm: nhánh uống thuốc bắn ở mốc 900‰ và KHÔNG đi qua cổng này.
+func phase6SurvivalDamageConfirmed(hp, prior uint16, hadPrior bool) bool {
+	if !hadPrior {
+		return false
+	}
+	return prior > hp || prior <= phase6SurvivalRetreatPermille
 }
 
 func (b *Bot) registerPhase6SurvivalTask() error {
@@ -138,15 +195,30 @@ func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.T
 	runtime.generation = character.CombatGeneration
 	runtime.mapID = character.MapID
 
+	priorPermille, hadPrior := runtime.noteLife(self)
+
 	if runtime.mode != phase6SurvivalNormal && hp >= phase6SurvivalResumePermille {
 		runtime.mode = phase6SurvivalReturning
 	}
 	if hp > phase6SurvivalRetreatPermille || !b.phase6SurvivalCombatContext(now) {
 		return
 	}
-	if runtime.mode == phase6SurvivalNormal || runtime.mode == phase6SurvivalReturning {
-		b.beginPhase6SurvivalRetreat(snapshot, self, now)
+	if runtime.mode != phase6SurvivalNormal && runtime.mode != phase6SurvivalReturning {
+		return
 	}
+	if !phase6SurvivalDamageConfirmed(hp, priorPermille, hadPrior) {
+		if b.log != nil && (runtime.unconfirmedLoggedAt.IsZero() ||
+			now.Sub(runtime.unconfirmedLoggedAt) >= 15*time.Second) {
+			runtime.unconfirmedLoggedAt = now
+			b.log.Event("COMBAT_SURVIVAL_RETREAT_UNCONFIRMED",
+				"life_permille", hp, "prior_permille", priorPermille,
+				"prior_known", hadPrior,
+				"vitals_age_ms", now.Sub(self.VitalsObservedAt).Milliseconds(),
+				"sync_window", b.phase6SyncWindow().String(), "outbound", false)
+		}
+		return
+	}
+	b.beginPhase6SurvivalRetreat(snapshot, self, now)
 }
 
 func (b *Bot) beginPhase6SurvivalRetreat(snapshot ServerSnapshot, self gsworld.Entity, now time.Time) {
@@ -559,6 +631,15 @@ func (b *Bot) stepPhase6SurvivalJump(snapshot ServerSnapshot, self gsworld.Entit
 		return TaskStepResult{Status: TaskStatusWaitingData,
 			TriggerReason: "survival_jump_target_unavailable", RetainLeases: []LeaseKind{LeaseMovement}}
 	}
+	// Khinh công là hành động DƯỚI ĐẤT.
+	//
+	// Bảng kỹ năng gốc đặt HorseLimit = 1 cho "Khinh công" (kỹ năng 10), tức chỉ
+	// dùng được khi KHÔNG cưỡi ngựa (knpcskill.cpp:1613). Và trên lưng ngựa thì
+	// không cần: tốc chạy của ngựa đã hơn hẳn một cú nhảy 820 MPS mỗi 1,2 giây.
+	// Yêu cầu vận hành ở mục 5 nói đúng chỗ này — trên ngựa thì PHI ĐI.
+	if snapshot.Character.MountedKnown && snapshot.Character.Mounted {
+		return b.stepPhase6SurvivalRunAway(self, target, threatID, now)
+	}
 	if b.mover != nil {
 		b.mover.Stop(now, "survival_jump")
 	}
@@ -592,6 +673,53 @@ func (b *Bot) stepPhase6SurvivalJump(snapshot ServerSnapshot, self gsworld.Entit
 	return TaskStepResult{Status: TaskStatusWaitingSnapshot,
 		TriggerReason: "survival_jump_sent", NextEligibleAt: now.Add(phase6SurvivalJumpSettle),
 		PendingOperation: "survival_jump", RetainLeases: []LeaseKind{LeaseMovement},
+		Result: "outbound_pending"}
+}
+
+// stepPhase6SurvivalRunAway là bản trên lưng ngựa của cú lui: chạy thẳng tới
+// điểm thoát bằng Mover và GIỮ NGỰA, không gửi gói nhảy.
+//
+// Dùng lại nguyên bộ đếm jumpCount/jumpSentAt của nhánh nhảy để trần
+// phase6SurvivalMaxRetreatJump và nhịp thử lại vẫn có hiệu lực y hệt, và để
+// stepPhase6SurvivalReturn vẫn đòi được một ảnh chụp vị trí CHỤP SAU cú lui.
+func (b *Bot) stepPhase6SurvivalRunAway(self gsworld.Entity, target mapdata.Point,
+	threatID uint32, now time.Time) TaskStepResult {
+
+	if b.mover == nil {
+		return TaskStepResult{Status: TaskStatusParked,
+			TriggerReason: "survival_run_mover_unavailable", RetainLeases: []LeaseKind{LeaseMovement}}
+	}
+	runtime := &b.phase6Survival
+	if b.mover.Busy() {
+		if goal, known := b.mover.Goal(); known &&
+			mapdata.Distance(goal, target) <= float64(phase6SurvivalReturnRadius) {
+			b.mover.Tick(now)
+			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "survival_run_pending", NextEligibleAt: now.Add(taskPollInterval),
+				PendingOperation: "survival_run", RetainLeases: []LeaseKind{LeaseMovement}}
+		}
+		b.mover.Stop(now, "survival_run_retarget")
+	}
+	if !b.mover.GoToMounted(now, target, true) {
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "survival_run_refused", BlockReason: "route_unavailable",
+			NextEligibleAt: now.Add(phase6SurvivalJumpRetry), RetainLeases: []LeaseKind{LeaseMovement}}
+	}
+	runtime.mode = phase6SurvivalRecovering
+	runtime.jumpFrom = mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+	runtime.jumpTarget = target
+	runtime.jumpSentAt = now
+	runtime.jumpCount++
+	b.invalidatePhase6SurvivalCombat(now)
+	if b.log != nil {
+		b.log.Event("COMBAT_SURVIVAL_RUN", "threat_npc_id", threatID,
+			"from_x", self.Position.X, "from_y", self.Position.Y,
+			"to_x", target.X, "to_y", target.Y, "jump", runtime.jumpCount,
+			"mounted", true, "attack_blocked", true, "outbound", true)
+	}
+	return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		TriggerReason: "survival_run_sent", NextEligibleAt: now.Add(taskPollInterval),
+		PendingOperation: "survival_run", RetainLeases: []LeaseKind{LeaseMovement},
 		Result: "outbound_pending"}
 }
 
@@ -917,6 +1045,7 @@ func (runtime *phase6SurvivalRuntime) resetActive() {
 	runtime.jumpTarget = mapdata.Point{}
 	runtime.jumpSentAt = time.Time{}
 	runtime.jumpCount = 0
+	runtime.clearLifeSamples()
 	runtime.clearMedicineFlight()
 }
 

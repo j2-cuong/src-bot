@@ -929,7 +929,8 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.rallyOwnsMovement() {
 			return taskNotApplicable("rally_owns_movement")
 		}
-		if b.training != nil && b.training.RouteOwnsMovement() {
+		if b.training != nil && b.training.RouteOwnsMovement() &&
+			!b.followLeaderOutranksTrainingRoute(context.Now) {
 			return taskNotApplicable("training_route_owns_movement")
 		}
 		if !b.shouldFollowLeader() {
@@ -1669,7 +1670,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			return TaskStepResult{Status: TaskStatusNotApplicable,
 				TriggerReason: "pk_event_transport_restricted", Result: "movement_released"}
 		}
-		if b.training != nil && b.training.RouteOwnsMovement() {
+		if b.training != nil && b.training.RouteOwnsMovement() &&
+			!b.followLeaderOutranksTrainingRoute(context.Now) {
 			return TaskStepResult{Status: TaskStatusNotApplicable,
 				TriggerReason: "training_route_owns_movement", Result: "movement_released"}
 		}
@@ -1681,11 +1683,13 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			return TaskStepResult{Status: TaskStatusNotApplicable,
 				TriggerReason: "profile_not_ready:" + reason, Result: "movement_released"}
 		}
+		combatRadius := phase6SafeCastMax
 		if snapshot, ok := taskServerSnapshot(context.Snapshot); ok {
-			b.follower.SetMountedCombatAllowed(b.pkTransportRestricted(context.Now) &&
+			b.follower.SetMountedCombatAllowed(
 				phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route))
+			combatRadius = phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route)
 		}
-		b.follower.Observe(context.Now, b.phase6FollowerCombatActive(context.Now), phase6SafeCastMax)
+		b.follower.Observe(context.Now, b.phase6FollowerCombatActive(context.Now), combatRadius)
 		if b.mover.Busy() && !b.follower.followDecisionDue(context.Now) {
 			b.mover.Tick(context.Now)
 		} else {
@@ -2660,14 +2664,26 @@ func (b *Bot) ensureForgeStation(id TaskID, now time.Time) (TaskStepResult, bool
 	if b.mover.Busy() {
 		next = now.Add(taskPollInterval)
 	}
-	retained := forgeStationWaitLeases(b)
+	retained := forgeStationWaitLeases(b, now)
 	return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: reason,
 		BlockReason: blockReason, NextEligibleAt: next,
 		PendingOperation: pendingOperation, RetainLeases: retained}, true
 }
 
-func forgeStationWaitLeases(b *Bot) []LeaseKind {
-	if b != nil && b.mover != nil && b.mover.Busy() {
+// forgeStationWaitLeases quyết định có giữ làn di chuyển trong lúc chờ quầy Dã
+// Luyện hay không.
+//
+// Giữ cả khi chân đã dừng. Xem ForgeController.StandingAtStation: khe không giữ
+// lease của bản cũ chính là chỗ FOLLOW_LEADER và chuỗi chế đồ chen vào kéo nhân
+// vật ra khỏi quầy giữa lúc đang chờ biên nhận.
+func forgeStationWaitLeases(b *Bot, now time.Time) []LeaseKind {
+	if b == nil {
+		return []LeaseKind{}
+	}
+	if b.mover != nil && b.mover.Busy() {
+		return []LeaseKind{LeaseMovement}
+	}
+	if b.forge != nil && b.forge.StandingAtStation(now) {
 		return []LeaseKind{LeaseMovement}
 	}
 	return []LeaseKind{}
@@ -2891,6 +2907,33 @@ func (b *Bot) shouldFollowLeader() bool {
 	}
 	self, known := b.world.Self()
 	return !known || self.PlayerID == 0 || b.team.LeaderID() != self.PlayerID
+}
+
+// followLeaderOutranksTrainingRoute cho biết TUYẾN LUYỆN CẤP phải nhường làn di
+// chuyển cho việc bám đội trưởng.
+//
+// Luật vận hành là cả PT đi CÙNG NHAU sau lưng đội trưởng. Tuyến luyện cấp lại
+// tự lái từng nhân vật tới bãi của nó: TrainingController.RouteOwnsMovement()
+// trả true suốt pha "traveling", và FOLLOW_LEADER lẫn USE_QIANKUN_TALISMAN bị
+// gạt sang NOT_APPLICABLE trong cả quãng đó. Đo trên log 26/08/2026, PT của
+// ShaoKahn: năm thành viên tự dùng Càn Khôn Phù sang map 108 lúc 01:14:44–01:15:01
+// còn đội trưởng mãi 01:17:20 mới sang, và suốt hơn hai phút đó không thành viên
+// nào chạy sự kiện bám theo — đúng báo cáo ở mục 3.
+//
+// Chỉ nhường khi đội trưởng Ở MAP KHÁC hoặc một cú dịch chuyển đang dở. Cùng
+// map thì tuyến luyện cấp giữ nguyên quyền: lúc đó cả đội đang đi tới cùng một
+// bãi và bám theo chỉ làm cả PT dồn cục sau lưng đội trưởng.
+func (b *Bot) followLeaderOutranksTrainingRoute(now time.Time) bool {
+	if b == nil || b.rallyOwnsMovement() || !b.shouldFollowLeader() {
+		return false
+	}
+	if b.training != nil && b.training.LeadsRoute() {
+		return false
+	}
+	if b.follower != nil && b.follower.phase != phaseIdle {
+		return true
+	}
+	return b.shouldTeleportToLeader(now)
 }
 
 func (b *Bot) shouldTeleportToLeader(now time.Time) bool {
@@ -3293,12 +3336,12 @@ func reconcileForgeStationWait(b *Bot, id TaskID, context TaskContext) (TaskEval
 			!context.State.NextEligibleAt.IsZero() && !context.Now.Before(context.State.NextEligibleAt) {
 			return TaskEvaluation{Status: TaskStatusReady,
 				TriggerReason: reason + "_poll_due", PendingOperation: pendingOperation,
-				RequiredLeases: forgeStationWaitLeases(b)}, true
+				RequiredLeases: forgeStationWaitLeases(b, context.Now)}, true
 		}
 		return TaskEvaluation{Status: TaskStatusWaitingReceipt,
 			TriggerReason: reason, BlockReason: context.State.BlockReason,
 			NextEligibleAt: next, PendingOperation: pendingOperation,
-			RequiredLeases: forgeStationWaitLeases(b)}, true
+			RequiredLeases: forgeStationWaitLeases(b, context.Now)}, true
 	}
 	if context.State.Status == TaskStatusCooldown &&
 		context.State.TriggerReason == "forge_station_step_complete" &&
