@@ -145,7 +145,24 @@ func rollYoulongBatch(random *rand.Rand, runs int32) []youlongBatchEntry {
 		// TIỀN thì gộp được: cộng dồn Tiền Du Long của nhiều lượt vào một lệnh
 		// không đổi ý nghĩa gì, và đó mới là chỗ tiết kiệm cầu nối thật sự
 		// (dòng tiền chiếm 41% trọng số bảng).
-		if outcome.reward == youlongCoinItem {
+		//
+		// TRỪ dòng có thông báo thế giới. Luật "mỗi lượt may mắn một dòng
+		// thông báo" ở nhánh vật phẩm bên dưới là luật của THÔNG BÁO, không
+		// phải luật của vật phẩm — nhưng bản trước chỉ áp cho nhánh vật phẩm,
+		// nên "Ngựa Bôn Tiêu" lọt lưới: nó announce=true mà lại trả thưởng bằng
+		// Tiền Du Long (youlongHorseCoinPayout), nên rơi đúng vào nhánh gộp này.
+		//
+		// Hậu quả đo được trên log 25/08/2026, nhân vật DiệpKhai:
+		//   YOULONG_RECEIPT action=FAST runs=2 granted=200
+		//   intent=fast.20260825.36.18.horse.2
+		// tức hai lượt trúng ngựa bị gộp thành một lệnh, và youlongNotice in ra
+		// "Ngựa Bôn Tiêu x2" — đúng báo cáo "nhận bôn tiêu x2". Người chơi thật
+		// không bao giờ thấy dòng đó: server thật bắn một NewsMsg cho mỗi lần
+		// trúng. Một dòng thông báo tự tố cáo là bot thì tệ hơn là không có.
+		//
+		// Phần thưởng KHÔNG đổi: vẫn hai lượt, vẫn 200 Tiền Du Long, chỉ khác là
+		// đi bằng hai lệnh và hai dòng thông báo riêng.
+		if outcome.reward == youlongCoinItem && !outcome.announce {
 			entries = append(entries, youlongBatchEntry{
 				key: outcome.key, name: outcome.name, runs: counts[index],
 				reward: outcome.reward, count: outcome.count * counts[index],
@@ -153,7 +170,7 @@ func rollYoulongBatch(random *rand.Rand, runs int32) []youlongBatchEntry {
 			})
 			continue
 		}
-		// VẬT PHẨM thì mỗi lượt một dòng, số lượng luôn x1.
+		// VẬT PHẨM — và mọi dòng CÓ THÔNG BÁO — thì mỗi lượt một dòng.
 		//
 		// Gộp lại vẫn đúng về kinh tế — bot_youlong.lua trừ nRuns lượt cho
 		// nCount món, nên hai lượt trúng thì mất hai lượt và nhận hai viên. Cái

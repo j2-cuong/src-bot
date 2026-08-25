@@ -126,7 +126,7 @@ func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.T
 		}
 		return
 	}
-	self, hp, known := b.phase6SurvivalLife(snapshot)
+	self, hp, known := b.phase6SurvivalLife(snapshot, now)
 	if !known {
 		return
 	}
@@ -171,6 +171,11 @@ func (b *Bot) beginPhase6SurvivalRetreat(snapshot ServerSnapshot, self gsworld.E
 	if b.log != nil {
 		b.log.Event("COMBAT_SURVIVAL_RETREAT",
 			"life_permille", self.LifePermille,
+			"life_current", self.CurrentLife, "life_max", self.MaxLife,
+			"vitals_age_ms", now.Sub(self.VitalsObservedAt).Milliseconds(),
+			"position_age_ms", now.Sub(self.PositionObservedAt).Milliseconds(),
+			"retreat_threshold", phase6SurvivalRetreatPermille,
+			"sync_window", b.phase6SyncWindow().String(),
 			"return_x", runtime.returnPoint.X, "return_y", runtime.returnPoint.Y,
 			"aura_released", false, "outbound", false)
 	}
@@ -200,7 +205,7 @@ func (b *Bot) phase6SurvivalBlocksCombat(snapshot ServerSnapshot, now time.Time)
 	if b.phase6Survival.mode != phase6SurvivalNormal {
 		return true
 	}
-	_, hp, known := b.phase6SurvivalLife(snapshot)
+	_, hp, known := b.phase6SurvivalLife(snapshot, now)
 	return known && hp <= phase6SurvivalRetreatPermille && b.phase6SurvivalCombatContext(now)
 }
 
@@ -220,7 +225,20 @@ func (b *Bot) phase6SurvivalCombatContext(now time.Time) bool {
 	return false
 }
 
-func (b *Bot) phase6SurvivalLife(snapshot ServerSnapshot) (gsworld.Entity, uint16, bool) {
+// phase6SurvivalLife trả máu của CHÍNH BOT, và chỉ khi con số đó còn MỚI.
+//
+// Vì sao phải xét tuổi: máu của bot cũng đi theo vòng đồng bộ round-robin như
+// mọi npc khác (xem phase6_freshness.go), nên self.LifePermille thường là ảnh
+// chụp của 5–10 giây trước. Quyết định bỏ chạy dựa trên con số cũ cho ra đúng
+// hai lỗi đã báo:
+//
+//   - Khinh công trong khi máu chưa hề giảm: con số cũ còn giữ lại đáy máu của
+//     một pha giao tranh đã qua từ lâu.
+//   - Máu đã đầy rồi mà vẫn còn ở chế độ chạy trốn: con số cũ chưa kịp lên.
+//
+// Không biết thì nói KHÔNG BIẾT. Nơi gọi đã có nhánh survival_vitals_unknown và
+// nhánh đó chỉ chờ thêm một nhịp, rẻ hơn hẳn một cú nhảy sai.
+func (b *Bot) phase6SurvivalLife(snapshot ServerSnapshot, now time.Time) (gsworld.Entity, uint16, bool) {
 	if b == nil || b.world == nil || !snapshot.Character.LifeStateKnown ||
 		snapshot.Character.LifeState != CharacterLifeAlive {
 		return gsworld.Entity{}, 0, false
@@ -230,7 +248,23 @@ func (b *Bot) phase6SurvivalLife(snapshot ServerSnapshot) (gsworld.Entity, uint1
 		self.LifePermille > 1000 {
 		return gsworld.Entity{}, 0, false
 	}
+	if !b.phase6SurvivalVitalsFresh(self, now) {
+		return gsworld.Entity{}, 0, false
+	}
 	return self, self.LifePermille, true
+}
+
+// phase6SurvivalVitalsFresh dùng chính cửa sổ đồng bộ đã đo được cho việc chọn
+// mục tiêu, nên nó tự giãn ra khi server tụt FPS thay vì dùng một hằng số đoán.
+func (b *Bot) phase6SurvivalVitalsFresh(self gsworld.Entity, now time.Time) bool {
+	if self.VitalsObservedAt.IsZero() || now.IsZero() {
+		return false
+	}
+	age := now.Sub(self.VitalsObservedAt)
+	if age < 0 {
+		return true
+	}
+	return age <= b.phase6SyncWindow()
 }
 
 func (b *Bot) reconcilePhase6Survival(context TaskContext) TaskEvaluation {
@@ -246,7 +280,7 @@ func (b *Bot) reconcilePhase6Survival(context TaskContext) TaskEvaluation {
 	if character.LifeState != CharacterLifeAlive || b.lifecycleBlocked {
 		return taskNotApplicable("survival_not_alive")
 	}
-	_, hp, lifeKnown := b.phase6SurvivalLife(snapshot)
+	_, hp, lifeKnown := b.phase6SurvivalLife(snapshot, context.Now)
 	if !lifeKnown {
 		return taskWaitingData("survival_vitals_unknown")
 	}
@@ -339,7 +373,7 @@ func (b *Bot) stepPhase6Survival(context TaskStepContext) TaskStepResult {
 			TriggerReason: "survival_snapshot_unavailable"}
 	}
 	b.observePhase6SurvivalEmergency(snapshot, context.Now)
-	self, hp, lifeKnown := b.phase6SurvivalLife(snapshot)
+	self, hp, lifeKnown := b.phase6SurvivalLife(snapshot, context.Now)
 	if !lifeKnown {
 		return TaskStepResult{Status: TaskStatusWaitingData,
 			TriggerReason: "survival_vitals_unknown"}
@@ -573,6 +607,33 @@ func (b *Bot) stepPhase6SurvivalReturn(snapshot ServerSnapshot, self gsworld.Ent
 		runtime.mode = phase6SurvivalNormal
 		return TaskStepResult{Status: TaskStatusCooldown,
 			TriggerReason: "survival_return_anchor_unavailable", NextEligibleAt: now.Add(taskPollInterval)}
+	}
+	// CHỈ được kết luận "đã về tới nơi" bằng một ảnh chụp vị trí CHỤP SAU cú
+	// nhảy.
+	//
+	// Khinh công dịch chuyển nhân vật tức thì, nhưng vị trí trong bộ nhớ bot chỉ
+	// được làm mới theo vòng round-robin 5–10 giây một lần. Ngay sau khi nhảy,
+	// self.Position vẫn còn là CHỖ CŨ — mà chỗ cũ chính là điểm cần quay về, nên
+	// phép so khoảng cách dưới đây khớp ngay và bot tuyên bố "đã về đội hình"
+	// trong khi nó vừa nhảy đi mất.
+	//
+	// Đo trên log 25/08/2026, nhân vật ĐinhLinhLâm (char 7e1712b56767):
+	//   23:43:01.843  survival_jump_sent, next_eligible_at=23:43:02.537
+	//   23:43:02.065  snapshot_revision_wake  (sớm hơn hạn 472 ms)
+	//   23:43:02.065  survival_returned result=formation_restored
+	// Tức chỉ 222 ms sau khi nhảy đã báo về tới nơi. Đúng báo cáo "khinh công
+	// xong đầy máu rồi mà không quay lại vị trí".
+	//
+	// Hạn next_eligible_at không đủ để chặn: snapshot_revision_wake đánh thức
+	// tác vụ sớm hơn hạn. Bằng chứng phải là TUỔI CỦA DỮ LIỆU, không phải một
+	// cái đồng hồ — xem bài học "cổng đo bằng đồng hồ luôn thủng".
+	positionAfterJump := runtime.jumpSentAt.IsZero() ||
+		self.PositionObservedAt.After(runtime.jumpSentAt)
+	if !positionAfterJump {
+		return TaskStepResult{Status: TaskStatusWaitingSnapshot,
+			TriggerReason: "survival_return_position_stale", NextEligibleAt: now.Add(taskPollInterval),
+			BlockReason: "position_observed_before_jump", PendingOperation: "survival_return",
+			RetainLeases: []LeaseKind{LeaseMovement}}
 	}
 	if phase6DistanceSquared(self.Position, gsworld.Position{X: target.X, Y: target.Y}) <=
 		uint64(phase6SurvivalReturnRadius*phase6SurvivalReturnRadius) {

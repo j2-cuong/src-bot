@@ -208,6 +208,54 @@ var processTrainingRallies = struct {
 	byTeam map[uint16]trainingRallyState
 }{byTeam: make(map[uint16]trainingRallyState)}
 
+// processTrainingGateClocks giữ đồng hồ của các cổng CÓ ĐÁY theo TÊN VAI, sống
+// xuyên qua mọi lần đăng nhập lại.
+//
+// Vì sao không để trên TrainingController: controller được dựng lại trong
+// NewBot, tức mỗi phiên TCP một cái mới. Log 25/08/2026 đếm 320 lượt
+// training waiting->disabled reason=session_close trong 22 phút cho 144 nhân
+// vật — trung bình mỗi nhân vật đổi phiên hơn hai lần. Đáy Du Long là 45 phút
+// mà không phiên nào sống nổi 5 phút, nên TRAINING_YOULONG_GATE_ABANDONED bắn
+// đúng 0 lần: cái đáy tồn tại trên giấy chứ chưa bao giờ chạm được.
+//
+// Đây đúng cái bẫy đã ghi lại: một cái đồng hồ bị bấm lại thì cái đáy nó canh
+// không bao giờ tới.
+var processTrainingGateClocks = struct {
+	sync.RWMutex
+	byRole map[string]trainingGateClock
+}{byRole: make(map[string]trainingGateClock)}
+
+// trainingGateClock là phần trạng thái cổng phải sống lâu hơn một phiên.
+type trainingGateClock struct {
+	day             string
+	youlongSince    time.Time
+	youlongAbandon  bool
+	youlongSettled  bool
+	equipmentSince  time.Time
+	equipmentReason string
+	equipmentGaveUp bool
+}
+
+// loadTrainingGateClock đọc đồng hồ của vai, tự dọn khi sang ngày mới.
+func loadTrainingGateClock(role, day string) trainingGateClock {
+	processTrainingGateClocks.RLock()
+	clock, ok := processTrainingGateClocks.byRole[role]
+	processTrainingGateClocks.RUnlock()
+	if !ok || clock.day != day {
+		return trainingGateClock{day: day}
+	}
+	return clock
+}
+
+func storeTrainingGateClock(role string, clock trainingGateClock) {
+	if role == "" {
+		return
+	}
+	processTrainingGateClocks.Lock()
+	processTrainingGateClocks.byRole[role] = clock
+	processTrainingGateClocks.Unlock()
+}
+
 // TrainingController promotes the existing FUTURE_TRAIN route tasks without
 // replacing the configured authoritative party assembled by Organizer.
 type TrainingController struct {
@@ -266,6 +314,37 @@ type TrainingController struct {
 	// nháy do đồng bộ round-robin không bấm lại đáy ba phút.
 	rosterGatheredSince   time.Time
 	rosterGatherAbandoned bool
+
+	// softGatesLatched: nhân vật ĐÃ ĐỨNG trên bãi luyện của nó rồi.
+	//
+	// Vì sao phải có, và vì sao bốn phase trước không sửa được lỗi "không tự
+	// đánh": evaluateAdmission trộn ĐIỀU KIỆN VÀO với ĐIỀU KIỆN Ở LẠI. Nó chạy
+	// lại mỗi nhịp, nên bất kỳ cổng mềm nào chớp tắt một nhịp cũng kéo
+	// admission.valid xuống false; Observe thấy vậy liền setPhase(waiting), pha
+	// rời active/following, CombatReady() thành false và
+	// phase6RawGatherBlockReason trả "training_gathering". Tệ hơn: setPhase gọi
+	// resetRosterGather(), tức xoá sạch chính những cái đáy mà các phase trước
+	// đã thêm vào để chống kẹt. Cái đáy không bao giờ chạm tới được vì thứ nó
+	// canh bị đặt lại trước đó.
+	//
+	// Đo trên log 25/08/2026 (144 nhân vật, 23:26-23:48):
+	//   176 lượt waiting->following  (tới được bãi)
+	//    27 lượt vào được active     (15 đội trưởng + 12 follower)
+	//    89 lượt bị đá khỏi tuyến vì personal_progression_pending_YOULONG_FAST_COMPLETE
+	//    28 lượt vì scheduler_lease_owned_by_OPEN_GOLDEN_FORTUNE_BAGS
+	//     0 lượt TRAINING_YOULONG_GATE_ABANDONED (đáy 45 phút chưa bao giờ nổ)
+	//     0 gói COMBAT_CAST_SENT trong 22 phút, trong khi BUFF_CAST_SENT là 109.
+	// Tức cast engine chạy tốt; chỉ có cổng vào là không bao giờ mở.
+	//
+	// Chốt này biến các cổng mềm thành CỔNG VÀO: đã đứng trên bãi rồi thì việc
+	// chế đồ/mở túi/Du Long chưa xong không đá nhân vật ra nữa. Chỉ thay đổi
+	// DANH TÍNH mới được hạ pha — xem trainingHardAdmissionChanged.
+	fallbackSpotMap    int32
+	fallbackSpotLogged bool
+
+	softGatesLatched  bool
+	softGateLatchedAt time.Time
+	softGateLogged    bool
 }
 
 func NewTrainingController(bot *Bot) *TrainingController {
@@ -482,6 +561,35 @@ func (c *TrainingController) BlocksLeaderTeleport() bool {
 	return c.DestinationLatched()
 }
 
+// CombatBlockDetail nói CHÍNH XÁC vì sao tuyến luyện cấp chưa cho đánh.
+//
+// Vì sao cần: phase6RawGatherBlockReason trước đây trả đúng một chuỗi
+// "training_gathering" cho cả ba nguyên nhân khác hẳn nhau — chưa tới bãi, tới
+// rồi nhưng pha chưa active, và active nhưng đội chưa tụ. Ba cái đó cần ba cách
+// sửa khác nhau, mà log thì chỉ in ra một cái tên. Bốn phase liên tiếp đã sửa
+// nhầm sang cổng tập hợp đội trong khi số liệu 25/08/2026 cho thấy nguyên nhân
+// thật là pha không bao giờ vào nổi active (176 lượt tới bãi, 27 lượt active).
+//
+// Một dòng log nói sai tên thủ phạm thì đắt hơn hẳn không có dòng nào.
+func (c *TrainingController) CombatBlockDetail() string {
+	if c == nil {
+		return "training_controller_unavailable"
+	}
+	if !c.Enabled() {
+		return "training_disabled"
+	}
+	if !c.admission.valid {
+		return "training_admission_invalid:" + c.admission.reason
+	}
+	if c.phase != trainingPhaseActive {
+		return "training_phase_not_active:" + string(c.phase) + ":" + c.phaseReason
+	}
+	if !c.ready {
+		return "training_roster_not_within_leash"
+	}
+	return ""
+}
+
 func (c *TrainingController) AdmissionBlockReason() string {
 	if c == nil || !c.Enabled() || c.CombatReady() {
 		return ""
@@ -547,53 +655,23 @@ func (c *TrainingController) evaluateAdmission(snapshot ServerSnapshot, now time
 		admission.reason = "activity_gate_" + string(activity.Gate)
 		return admission
 	}
-	if reason := postForgeCombatProfileBlockReason(snapshot, c.bot); reason != "" {
-		admission.reason = reason
-		return admission
-	}
-	if reason := c.eventEquipmentGateBlock(snapshot); reason != "" {
-		admission.reason = reason
-		return admission
-	}
-	if reason := requiredSocialProfileBlockReason(snapshot, c.bot); reason != "" {
-		admission.reason = reason
-		return admission
-	}
-	if settled, taskID := c.profileWorkSettled(); !settled {
-		admission.reason = "profile_task_pending_" + string(taskID)
-		return admission
-	}
-	if c.bot.planner != nil && (c.bot.planner.Blocking() || c.bot.planner.MandatoryPending(now)) {
-		admission.reason = "mandatory_skill_planner_pending"
-		return admission
-	}
-	if reason := c.itemWorkflowBlock(); reason != "" {
-		admission.reason = reason
-		return admission
-	}
-	if reason := c.personalProgressionBlock(snapshot); reason != "" {
-		admission.reason = reason
-		return admission
-	}
-	if reason := c.maintenanceRetryBlock(snapshot, target); reason != "" {
-		admission.reason = reason
-		return admission
-	}
 	if c.bot.organizer == nil || !c.bot.organizer.Active() || c.bot.organizer.coordinator == nil {
 		admission.reason = "organization_coordinator_unavailable"
 		return admission
 	}
-	if !c.bot.organizer.MembershipKnown() {
-		admission.reason = "organization_membership_unknown"
-		return admission
-	}
-	if c.bot.organizer.RitualActive() {
-		admission.reason = "organization_ritual_active"
-		return admission
-	}
-	if pending, reason := c.bot.organizer.TaskPending(now); pending {
-		admission.reason = "organization_task_pending_" + reason
-		return admission
+	// CỔNG MỀM. Chỉ hỏi khi nhân vật CHƯA đứng trên bãi — xem softGatesLatched.
+	//
+	// Mọi thứ dưới đây là "việc cá nhân chưa xong": chế đồ, cường hoá, phi
+	// phong, mở túi, Du Long, việc của tổ chức. Chúng là lý do chính đáng để
+	// CHƯA cho một nhân vật đi luyện cấp, nhưng không bao giờ là lý do để lôi
+	// một nhân vật ĐANG đứng cạnh quái ra khỏi bãi. Kéo ra rồi thì nó phải đi
+	// lại từ đầu, và vòng đó lặp mãi vì cổng mềm nào cũng chớp tắt theo nhịp
+	// lease/ảnh chụp.
+	if !c.softGatesLatched {
+		if reason := softReason(snapshot, c, now, target); reason != "" {
+			admission.reason = reason
+			return admission
+		}
 	}
 
 	team, reason := c.authoritativeConfiguredTeam(snapshot)
@@ -628,6 +706,50 @@ func (c *TrainingController) evaluateAdmission(snapshot ServerSnapshot, now time
 	admission.selfLeader = snapshot.Character.RoleIDKnown &&
 		snapshot.Character.RoleID != 0 && snapshot.Character.RoleID == team.LeaderID
 	return admission
+}
+
+// softReason gom mọi CỔNG MỀM của tuyến luyện cấp vào một chỗ.
+//
+// "Mềm" nghĩa là: đủ lý do để chưa cho ĐI, không đủ lý do để bắt VỀ. Danh sách
+// này từng nằm thẳng trong evaluateAdmission và vì vậy được hỏi lại mỗi nhịp kể
+// cả khi nhân vật đã đứng trên bãi — xem softGatesLatched để biết hậu quả đo
+// được.
+func softReason(snapshot ServerSnapshot, c *TrainingController, now time.Time,
+	target trainingDestination) string {
+	if reason := postForgeCombatProfileBlockReason(snapshot, c.bot); reason != "" {
+		return reason
+	}
+	if reason := c.eventEquipmentGateBlock(snapshot); reason != "" {
+		return reason
+	}
+	if reason := requiredSocialProfileBlockReason(snapshot, c.bot); reason != "" {
+		return reason
+	}
+	if settled, taskID := c.profileWorkSettled(); !settled {
+		return "profile_task_pending_" + string(taskID)
+	}
+	if c.bot.planner != nil && (c.bot.planner.Blocking() || c.bot.planner.MandatoryPending(now)) {
+		return "mandatory_skill_planner_pending"
+	}
+	if reason := c.itemWorkflowBlock(); reason != "" {
+		return reason
+	}
+	if reason := c.personalProgressionBlock(snapshot); reason != "" {
+		return reason
+	}
+	if reason := c.maintenanceRetryBlock(snapshot, target); reason != "" {
+		return reason
+	}
+	if !c.bot.organizer.MembershipKnown() {
+		return "organization_membership_unknown"
+	}
+	if c.bot.organizer.RitualActive() {
+		return "organization_ritual_active"
+	}
+	if pending, reason := c.bot.organizer.TaskPending(now); pending {
+		return "organization_task_pending_" + reason
+	}
+	return ""
 }
 
 // profileWorkSettled keeps training behind the finite character-state work.
@@ -717,33 +839,56 @@ func (c *TrainingController) eventEquipmentGateBlock(snapshot ServerSnapshot) st
 		return ""
 	}
 	reason := requiredEventEquipmentBlockReason(snapshot)
-	if reason == "" {
-		c.equipmentGateSince = time.Time{}
-		c.equipmentGateReason = ""
-		c.equipmentGateAbandoned = false
-		return ""
-	}
 	now := c.lastObservedAt
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if c.equipmentGateReason != reason {
-		c.equipmentGateReason = reason
-		c.equipmentGateSince = now
+	// Cùng lý do với cổng Du Long: đáy 15 phút mà phiên chỉ sống vài phút thì
+	// đáy không bao giờ tới. Đồng hồ phải sống theo VAI, không theo phiên.
+	clock, durable := c.gateClock(now)
+	if reason == "" {
+		c.equipmentGateSince = time.Time{}
+		c.equipmentGateReason = ""
 		c.equipmentGateAbandoned = false
-	}
-	if now.Sub(c.equipmentGateSince) < trainingEventEquipmentGiveUp {
-		return reason
-	}
-	if !c.equipmentGateAbandoned {
-		c.equipmentGateAbandoned = true
-		if c.bot.log != nil {
-			c.bot.log.Event("TRAINING_EQUIPMENT_GATE_ABANDONED",
-				"team_number", c.bot.config.TeamNumber, "block_reason", reason,
-				"waited", now.Sub(c.equipmentGateSince).String(), "outbound", false)
+		if durable && (clock.equipmentReason != "" || clock.equipmentGaveUp) {
+			clock.equipmentSince = time.Time{}
+			clock.equipmentReason = ""
+			clock.equipmentGaveUp = false
+			storeTrainingGateClock(c.bot.role, clock)
 		}
+		return ""
 	}
-	return ""
+	since, lastReason, gaveUp := c.equipmentGateSince, c.equipmentGateReason, c.equipmentGateAbandoned
+	if durable {
+		since, lastReason, gaveUp = clock.equipmentSince, clock.equipmentReason, clock.equipmentGaveUp
+	}
+	if lastReason != reason {
+		lastReason = reason
+		since = now
+		gaveUp = false
+	}
+	if since.IsZero() {
+		since = now
+	}
+	blocked := reason
+	if gaveUp || now.Sub(since) >= trainingEventEquipmentGiveUp {
+		if !gaveUp {
+			gaveUp = true
+			if c.bot.log != nil {
+				c.bot.log.Event("TRAINING_EQUIPMENT_GATE_ABANDONED",
+					"team_number", c.bot.config.TeamNumber, "block_reason", reason,
+					"durable_clock", durable,
+					"waited", now.Sub(since).String(), "outbound", false)
+			}
+		}
+		blocked = ""
+	}
+	c.equipmentGateSince, c.equipmentGateReason, c.equipmentGateAbandoned = since, lastReason, gaveUp
+	if durable {
+		clock.equipmentSince, clock.equipmentReason, clock.equipmentGaveUp = since, lastReason, gaveUp
+		storeTrainingGateClock(c.bot.role, clock)
+	}
+	return blocked
 }
 
 // youlongGateBlock là cổng "xong Mật Thất Du Long mới được đi luyện cấp".
@@ -758,27 +903,84 @@ func (c *TrainingController) eventEquipmentGateBlock(snapshot ServerSnapshot) st
 // ngoài Du Long, và giữ cả hạm đội đứng im thêm cũng không sửa được nó — ghi một
 // dòng log rồi cho đi luyện cấp. Không có đáy này thì một lần server ngừng trả
 // biên nhận chế đồ là khoá chết cả fleet tới hết phiên.
-func (c *TrainingController) youlongGateBlock() string {
-	if c == nil || c.bot == nil {
+// trainingServerDay trả ngày theo đồng hồ SERVER, rỗng khi chưa biết.
+func (c *TrainingController) trainingServerDay(now time.Time) string {
+	if c == nil || c.bot == nil || c.bot.serverClock == nil {
 		return ""
 	}
-	if c.bot.youlongSettledForDay() {
-		c.youlongGateSince = time.Time{}
-		c.youlongGateAbandoned = false
+	snapshot := c.bot.serverClock.Snapshot(now)
+	if !snapshot.Known || snapshot.ServerTime.IsZero() || snapshot.Stale || snapshot.Unstable {
+		return ""
+	}
+	return snapshot.ServerTime.Format("20060102")
+}
+
+// gateClock đọc đồng hồ bền của vai này. Khi chưa biết ngày server hoặc chưa
+// biết tên vai thì lui về trạng thái trên controller như cũ.
+func (c *TrainingController) gateClock(now time.Time) (trainingGateClock, bool) {
+	if c == nil || c.bot == nil || c.bot.role == "" {
+		return trainingGateClock{}, false
+	}
+	day := c.trainingServerDay(now)
+	if day == "" {
+		return trainingGateClock{}, false
+	}
+	return loadTrainingGateClock(c.bot.role, day), true
+}
+
+func (c *TrainingController) youlongGateBlock() string {
+	if c == nil || c.bot == nil {
 		return ""
 	}
 	now := c.lastObservedAt
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if c.youlongGateSince.IsZero() {
-		c.youlongGateSince = now
+	clock, durable := c.gateClock(now)
+
+	// Đã XONG một lần trong ngày thì CHỐT LẠI, không hỏi lại nữa.
+	//
+	// youlongSettledForDay() đọc trạng thái HIỆN TẠI của task trong scheduler và
+	// chỉ nhận DONE_FOR_PERIOD/NOT_APPLICABLE. Trạng thái đó rơi lại xuống PARKED
+	// ngay nhịp sau khi một lease khác đi qua: log 25/08/2026 đếm 2.619 lượt
+	// YOULONG_FAST_COMPLETE vào DONE_FOR_PERIOD xen kẽ 2.293 lượt PARKED vì
+	// youlong_item_workflow_in_flight và 1.446 lượt vì OPEN_GOLDEN_FORTUNE_BAGS.
+	// Mỗi lần rơi lại là một lần cổng luyện cấp đóng sập.
+	//
+	// Xong rồi thì xong: một ngày chỉ đi Du Long một lượt.
+	if c.bot.youlongSettledForDay() {
+		if durable && !clock.youlongSettled {
+			clock.youlongSettled = true
+			clock.youlongSince = time.Time{}
+			clock.youlongAbandon = false
+			storeTrainingGateClock(c.bot.role, clock)
+		}
+		c.youlongGateSince = time.Time{}
+		c.youlongGateAbandoned = false
+		return ""
 	}
-	if now.Sub(c.youlongGateSince) < trainingYoulongGiveUp {
+	if durable && clock.youlongSettled {
+		return ""
+	}
+
+	since := c.youlongGateSince
+	abandoned := c.youlongGateAbandoned
+	if durable {
+		since, abandoned = clock.youlongSince, clock.youlongAbandon
+	}
+	if since.IsZero() {
+		since = now
+	}
+	if !abandoned && now.Sub(since) < trainingYoulongGiveUp {
+		c.youlongGateSince = since
+		if durable {
+			clock.youlongSince = since
+			storeTrainingGateClock(c.bot.role, clock)
+		}
 		return "personal_progression_pending_" + string(TaskIDYoulongVisit)
 	}
-	if !c.youlongGateAbandoned {
-		c.youlongGateAbandoned = true
+	if !abandoned {
+		abandoned = true
 		if c.bot.log != nil {
 			status := "unregistered"
 			if c.bot.scheduler != nil {
@@ -788,9 +990,16 @@ func (c *TrainingController) youlongGateBlock() string {
 			}
 			c.bot.log.Event("TRAINING_YOULONG_GATE_ABANDONED",
 				"team_number", c.bot.config.TeamNumber,
-				"waited", now.Sub(c.youlongGateSince).String(),
+				"waited", now.Sub(since).String(),
+				"durable_clock", durable,
 				"youlong_status", status, "outbound", false)
 		}
+	}
+	c.youlongGateSince = since
+	c.youlongGateAbandoned = abandoned
+	if durable {
+		clock.youlongSince, clock.youlongAbandon = since, abandoned
+		storeTrainingGateClock(c.bot.role, clock)
 	}
 	return ""
 }
@@ -1004,8 +1213,28 @@ func (c *TrainingController) resolveDestination(level uint8, now time.Time,
 		c.spots = nil
 		c.spotRevision = 0
 		c.spotCursor = 0
-		return trainingDestinationFor(level, teamNumber)
+		fallback, fallbackOK := trainingDestinationFor(level, teamNumber)
+		// Đường lui này chia bãi bằng `(teamNumber-1) % số bãi`, tức MỘT CÔNG
+		// THỨC KHÁC HẲN bảng điều phối. Nếu đội trưởng còn giữ suất bảng mà
+		// follower đã rơi sang đường lui (hoặc ngược lại), hai người ra hai bãi
+		// khác nhau — đúng triệu chứng "chạy lên điểm luyện công không đúng".
+		//
+		// Chưa dựng lại được hiện tượng trên log 25/08/2026 nên chưa đổi cách
+		// chia; ghi lại đã, vì không có dòng này thì lần sau vẫn không phân biệt
+		// được "bảng chia sai" với "hai người dùng hai cách chia".
+		if c.bot != nil && c.bot.log != nil && fallbackOK &&
+			(c.fallbackSpotMap != fallback.MapID || !c.fallbackSpotLogged) {
+			c.fallbackSpotMap = fallback.MapID
+			c.fallbackSpotLogged = true
+			c.bot.log.Event("TRAINING_SPOT_BOARD_FALLBACK",
+				"team_number", teamNumber, "level", level, "bracket", int(bracket),
+				"claim", claim, "map_id", fallback.MapID,
+				"x", fallback.Anchor.X, "y", fallback.Anchor.Y,
+				"reason", "board_has_no_allocation", "outbound", false)
+		}
+		return fallback, fallbackOK
 	}
+	c.fallbackSpotLogged = false
 	if revision != c.spotRevision || !sameTrainingSpots(c.spots, spots) {
 		c.applySpotPlan(spots, revision, now)
 	}
@@ -1817,6 +2046,23 @@ func (c *TrainingController) setPhase(next trainingPhase, now time.Time, reason 
 	previous := c.phase
 	enteredAt := c.phaseSince
 	c.followerRallied = false
+	switch next {
+	case trainingPhaseFollowing, trainingPhaseActive:
+		// Tới được hai pha này nghĩa là nhân vật đã ĐỨNG trên bãi luyện của nó.
+		// Từ đây các cổng mềm chỉ còn là cổng vào.
+		if !c.softGatesLatched {
+			c.softGatesLatched = true
+			c.softGateLatchedAt = now
+			c.softGateLogged = false
+		}
+	case trainingPhaseWaiting, trainingPhaseDisabled:
+		// Chỉ những lý do CỨNG mới đưa được pha về đây sau khi đã có chốt: đổi
+		// cấp ra ngoài khoảng luyện, đổi tổ đội, đổi map, hoặc một hoạt động
+		// khác giành quyền. Cả bốn đều là lý do chính đáng để nhả chốt.
+		c.softGatesLatched = false
+		c.softGateLatchedAt = time.Time{}
+		c.softGateLogged = false
+	}
 	// Rời pha active nghĩa là lượt luyện này đã kết thúc: cổng tập hợp được mở
 	// lại cho lượt sau. Giữ nguyên trong khi vẫn ở active, nếu không thì mỗi
 	// lần đội hình hụt nhịp lại phải chờ trọn ba phút.

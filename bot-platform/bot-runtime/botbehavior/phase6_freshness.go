@@ -160,7 +160,10 @@ func (b *Bot) phase6FreshCastBlockReason(snapshot ServerSnapshot, now time.Time)
 	if b.mover != nil && b.mover.Busy() {
 		return "movement_in_progress"
 	}
-	if reason := b.phase6ContextBlockReason(snapshot, now); reason != "" {
+	// Tới đây nhân vật CHẮC CHẮN đang đứng yên: hai chốt ngay trên đã loại
+	// movement lease và mover bận. Vì vậy dùng biến thể stationary — cổng tập
+	// hợp đội hình không được phép hoãn đòn của một người đã đứng tại chỗ.
+	if reason := b.phase6CastContextBlockReason(snapshot, now); reason != "" {
 		return reason
 	}
 	if !snapshot.Character.PositionKnown {
@@ -208,11 +211,36 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 		return
 	}
 	target, found := b.phase6RotationTarget(snapshot, now)
+	b.phase6PKIdleLogAt = now
 	if !found {
-		// Không có địch thì đứng im là đúng; im lặng luôn cho khỏi nhiễu log.
+		// KHÔNG có mục tiêu cũng phải ghi — chỉ thưa hơn.
+		//
+		// Bản cũ im lặng ở đây, và đó chính là lý do bốn phase liên tiếp không
+		// tìm ra thủ phạm: hai tình huống "đứng im vì quanh đây trống trơn" và
+		// "đứng im vì bộ chọn mục tiêu gạch hết ứng viên" cho ra CÙNG một thứ
+		// trong log, là không có gì cả. Không có gì cả thì không suy luận được.
+		//
+		// Nhịp thưa hơn bốn lần vì dòng này đông hơn hẳn: mỗi nhân vật rảnh đều
+		// sinh ra nó, còn PK_IDLE_WITH_TARGET chỉ sinh khi đã có địch.
+		if !b.phase6PKNoTargetLogAt.IsZero() &&
+			now.Sub(b.phase6PKNoTargetLogAt) < 4*phase6PKIdleLogInterval {
+			return
+		}
+		b.phase6PKNoTargetLogAt = now
+		b.log.Event("PK_IDLE_NO_TARGET",
+			"stage", stage,
+			"block_reason", reason,
+			"training_detail", b.phase6TrainingDetail(),
+			"map_id", snapshot.Character.MapID,
+			"position_known", snapshot.Character.PositionKnown,
+			"mounted", snapshot.Character.Mounted,
+			"safe_zone", snapshot.Character.SafeZone,
+			"sync_window", b.phase6SyncWindow().String(),
+			"world_entities", b.phase6WorldEntityCount(),
+			"survival_mode", b.phase6Survival.mode.String(),
+			"outbound", false)
 		return
 	}
-	b.phase6PKIdleLogAt = now
 	moverBusy := b.mover != nil && b.mover.Busy()
 	movementOwner := ""
 	if b.scheduler != nil {
@@ -221,6 +249,7 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 	b.log.Event("PK_IDLE_WITH_TARGET",
 		"stage", stage,
 		"block_reason", reason,
+		"training_detail", b.phase6TrainingDetail(),
 		"target_npc_id", target.ID,
 		"distance_sq", phase6DistanceSquared(snapshot.Character.Position, target.Position),
 		"mounted", snapshot.Character.Mounted,
@@ -232,4 +261,25 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 		"survival_mode", b.phase6Survival.mode.String(),
 		"aura_confirmed", b.phase6AuraConfirmedPeriod != "",
 		"outbound", false)
+}
+
+// phase6TrainingDetail in ra trạng thái tuyến luyện cấp kèm mỗi dòng idle.
+// block_reason nói cổng nào đóng; cái này nói tuyến đang ở đâu trong hành trình.
+func (b *Bot) phase6TrainingDetail() string {
+	if b == nil || b.training == nil {
+		return "no_training_controller"
+	}
+	if detail := b.training.CombatBlockDetail(); detail != "" {
+		return detail
+	}
+	return "training_combat_ready"
+}
+
+// phase6WorldEntityCount đếm thực thể bot đang thấy. Zero ở đây phân biệt rõ
+// "server chưa gửi gì" với "có gửi nhưng bộ chọn mục tiêu gạch hết".
+func (b *Bot) phase6WorldEntityCount() int {
+	if b == nil || b.world == nil {
+		return -1
+	}
+	return b.world.EntityCount()
 }

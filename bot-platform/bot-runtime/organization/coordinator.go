@@ -940,6 +940,17 @@ func (c *Coordinator) OnTongInvite(role string, generation uint64, inviterPlayer
 		reject("inviter_not_master")
 		return
 	}
+	// Cùng một lỗi, cùng một cách sửa như kinInviteSkipReason: TongID == 0
+	// nghĩa là "chưa vào bang nào" HOẶC "chưa nhận được gói KINSTATE". Nhánh
+	// already_in_tong chỉ bắt được nghĩa đầu, nên khi ảnh chụp chưa về thì lời
+	// mời vào bang được NHẬN dù nhân vật có thể đã ở trong bang rồi.
+	//
+	// Ảnh chụp chưa về đúng vào lúc vừa rời phòng Du Long — đúng báo cáo
+	// "tham gia du long xong thoát ra thì được mời vào bang".
+	if !state.snapshot.KinKnown {
+		reject("kin_snapshot_unknown")
+		return
+	}
 	if state.snapshot.Kin.TongID != 0 {
 		reject("already_in_tong")
 		return

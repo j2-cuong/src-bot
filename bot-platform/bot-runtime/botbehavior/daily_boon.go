@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/botlog"
@@ -52,6 +53,26 @@ const (
 	// sớm hơn — không có lỗi trả về, chỉ là không có gì xảy ra. Gửi 1,5 giây để
 	// một lần lệch đồng hồ không biến cả vòng quay thành vòng lặp rỗng.
 	prayStepInterval = 1500 * time.Millisecond
+
+	// prayFleetMinGap là khoảng cách TỐI THIỂU giữa hai lệnh chúc phúc của CẢ
+	// TIẾN TRÌNH, không phải của một nhân vật.
+	//
+	// Vì sao cần một cái van thứ hai khi mỗi bot đã tự giãn 1,5 giây: van kia đo
+	// theo từng nhân vật, mà 144 nhân vật đăng nhập thành từng đợt thì đồng hồ
+	// của họ trùng pha nhau. Kết quả là hàng chục lệnh chúc phúc rơi vào đúng
+	// một khung hình của GameServer — thứ đơn luồng chạy 18 khung/giây.
+	//
+	// GS7 chết lúc 23:30:28 ngày 25/08/2026 bằng access violation (0xc0000005,
+	// fault offset +0x2355c trong GS7.exe), và dòng cuối cùng của cả bốn log GS7
+	// đều nằm giữa một lượt PlayerPray. Bot KHÔNG gửi gì dị thường — nó dùng
+	// đúng hai lệnh PlayerPrayCmd/ApplyGetPrayAward của client thật — nên thứ
+	// khác thường duy nhất là MẬT ĐỘ. Không sửa được GS7.exe (đóng gói Enigma,
+	// không có symbol), nên chỗ duy nhất còn lại để giảm rủi ro là ở đây.
+	//
+	// 120 ms cho khoảng 8 lệnh mỗi giây trên toàn tiến trình. Vẫn thừa cho hạn
+	// mức mỗi ngày: một ngày khoảng 21 lượt × 144 nhân vật = 3.000 lệnh, tức
+	// khoảng 6 phút liên tục, trong khi một phiên soak dài hàng giờ.
+	prayFleetMinGap = 120 * time.Millisecond
 
 	// prayMaxStepsPerSession là trần số lệnh gửi trong MỘT phiên.
 	//
@@ -620,6 +641,24 @@ func (c *DailyBoonController) beginPray(now time.Time, reason string) {
 	c.setPhase(dailyBoonPray, reason)
 }
 
+// processPrayPacer giữ nhịp chúc phúc cho CẢ tiến trình. Xem prayFleetMinGap.
+var processPrayPacer = struct {
+	sync.Mutex
+	nextAt time.Time
+}{}
+
+// reservePraySlot xin một khe gửi. Trả về false kèm mốc thử lại khi chưa tới
+// lượt, để bên gọi đỗ lại chứ không bận rộn quay vòng.
+func reservePraySlot(now time.Time) (time.Time, bool) {
+	processPrayPacer.Lock()
+	defer processPrayPacer.Unlock()
+	if now.Before(processPrayPacer.nextAt) {
+		return processPrayPacer.nextAt, false
+	}
+	processPrayPacer.nextAt = now.Add(prayFleetMinGap)
+	return time.Time{}, true
+}
+
 // stepPray bấm đúng hai nút mà người chơi bấm, và đọc kết quả từ biến nhiệm vụ
 // của chính server thay vì tự đếm.
 func (c *DailyBoonController) stepPray(now time.Time, day, period string) TaskStepResult {
@@ -661,6 +700,10 @@ func (c *DailyBoonController) stepPray(now time.Time, day, period string) TaskSt
 	if c.limiter != nil && !c.limiter.Allow(now) {
 		return c.step(TaskStatusCooldown, "daily_boon_pray_limited", "operation_limiter",
 			now.Add(taskPollInterval), period)
+	}
+	if retryAt, ok := reservePraySlot(now); !ok {
+		return c.step(TaskStatusCooldown, "daily_boon_pray_fleet_paced",
+			"pray_fleet_min_gap", retryAt, period)
 	}
 	if sendErr := c.send.Send(packet); sendErr != nil {
 		if SendThrottled(sendErr) {

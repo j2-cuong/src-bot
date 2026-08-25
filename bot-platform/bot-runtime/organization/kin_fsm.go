@@ -1506,6 +1506,23 @@ func kinInviteSkipReason(state *roleState, config Config) string {
 	switch {
 	case state.snapshot.PlayerID == 0:
 		return "player_id_missing"
+	// CHƯA BIẾT thì KHÔNG mời.
+	//
+	// KinID == 0 có hai nghĩa hoàn toàn khác nhau: "chắc chắn chưa vào tộc nào"
+	// và "chưa nhận được gói KINSTATE nên chưa biết gì cả". Nhánh
+	// already_in_kin bên dưới chỉ phân biệt được nghĩa thứ nhất, nên nghĩa thứ
+	// hai lọt xuống default và một lời mời được gửi đi dựa trên KHÔNG có bằng
+	// chứng nào.
+	//
+	// Ảnh chụp rơi về "chưa biết" đúng vào lúc nhân vật vừa rời một phòng hoạt
+	// động (Mật Thất Du Long) hoặc vừa đổi GameServer — và đó chính là báo cáo
+	// "đi hết du long xong thoát ra thì được mời vào bang". Người đã ở trong
+	// tộc/bang rồi vẫn bị mời lại vì lúc đó bot không nhìn thấy gì.
+	//
+	// Cổng này có đáy tự nhiên: KinKnown được bật ở Coordinator ngay khi gói
+	// KINSTATE kế tiếp về, mà bot đẩy ảnh chụp tổ chức theo nhịp đều.
+	case !state.snapshot.KinKnown:
+		return "kin_snapshot_unknown"
 	case state.snapshot.Kin.KinID != 0:
 		return "already_in_kin"
 	case state.snapshot.Level < config.KinInviteMinLevel:

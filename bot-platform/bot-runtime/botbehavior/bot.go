@@ -257,6 +257,7 @@ type Bot struct {
 	phase6PartyTargetGapLogged bool
 	// Nhịp ghi chẩn đoán "thấy địch mà chưa đánh", xem phase6PKIdleLogInterval.
 	phase6PKIdleLogAt          time.Time
+	phase6PKNoTargetLogAt      time.Time
 	phase6AuraPendingRequestID string
 	phase6AuraPendingSkillID   int32
 	phase6AuraPendingPeriod    string
@@ -1024,7 +1025,15 @@ func (b *Bot) npcSnapshotConsumerActive(now time.Time) bool {
 	if b.npcSnapshotFollowerConsumerActive() {
 		return true
 	}
-	if b.training != nil && b.training.TargetingActive() {
+	// OnTrainingRoute chứ không phải TargetingActive.
+	//
+	// TargetingActive đòi pha ĐÚNG BẰNG active. Nhưng bot cần dòng npc mini-sync
+	// từ lúc nó ĐẶT CHÂN lên bãi, không phải từ lúc pha kịp chuyển: không có
+	// dòng đó thì thế giới trong bộ nhớ rỗng, bộ chọn mục tiêu không có ứng viên
+	// nào, và nhân vật đứng giữa bãi quái mà báo "không tìm thấy mục tiêu".
+	// Đúng cái vòng luẩn quẩn: pha không vào được active vì chưa đánh được, mà
+	// chưa đánh được vì pha chưa active.
+	if b.training != nil && b.training.OnTrainingRoute() {
 		return true
 	}
 	if b.selfDefense != nil && b.selfDefense.OwnsScheduler(now) {

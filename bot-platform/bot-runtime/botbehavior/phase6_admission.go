@@ -6,10 +6,44 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsactivity"
 )
 
-// phase6ContextBlockReason closes the gap between the generic task adapters
+// phase6ContextBlockReason là cổng dành cho việc DI CHUYỂN vào giao tranh
+// (đuổi mục tiêu). Ở đó cổng tập hợp đội hình vẫn có nghĩa: không ai được bỏ
+// đội hình chạy đi đuổi quái một mình.
+func (b *Bot) phase6ContextBlockReason(snapshot ServerSnapshot, now time.Time) string {
+	return b.phase6ContextBlockReasonAt(snapshot, now, false)
+}
+
+// phase6CastContextBlockReason là cổng dành cho việc RA ĐÒN của một nhân vật
+// ĐANG ĐỨNG YÊN.
+//
+// Đứng yên rồi thì cổng tập hợp KHÔNG được áp dụng nữa, và đây là lý do:
+//
+// Trong PK, đội trưởng đứng nhìn team địch chờ đồng đội lên mới đánh thì chết
+// trước khi đồng đội tới. Thành viên đã đứng ở điểm PK mà chờ đội trưởng thì
+// team địch dọn sạch từng người một. Tệ hơn, hai vế chờ lẫn nhau: A chờ B tới
+// đủ đội hình, B chờ A — không ai đánh, vĩnh viễn. Đó đúng là vòng lặp vô hạn
+// đã đo được trên log 25/08/2026: 176 lượt tới bãi, 27 lượt vào được active,
+// 0 gói COMBAT_CAST_SENT trong 22 phút.
+//
+// Luật đúng, và cũng là luật người chơi thật dùng: ĐỨNG TẠI VỊ TRÍ, CÓ ĐỊCH
+// TRONG TẦM THÌ ĐÁNH. Tập hợp đội hình là điều kiện của việc ĐI, không phải
+// của việc ĐÁNH.
+//
+// Chốt này an toàn vì nơi gọi nó — phase6FreshCastBlockReason — đã loại xong
+// hai khả năng "đang đi" ngay phía trên: movement lease đang bị giữ, và mover
+// còn bận. Tới được đây thì nhân vật chắc chắn đang đứng yên, nên cổng tập hợp
+// ở đây chỉ có thể chặn nhầm chứ không bao giờ chặn đúng.
+func (b *Bot) phase6CastContextBlockReason(snapshot ServerSnapshot, now time.Time) string {
+	return b.phase6ContextBlockReasonAt(snapshot, now, true)
+}
+
+// phase6ContextBlockReasonAt closes the gap between the generic task adapters
 // and the independently registered Phase 6 controllers. Lifecycle reducers
 // remain live, but no fresh combat mutation may overlap a business context.
-func (b *Bot) phase6ContextBlockReason(snapshot ServerSnapshot, now time.Time) string {
+//
+// stationary = nhân vật đã đứng tại chỗ; xem phase6CastContextBlockReason.
+func (b *Bot) phase6ContextBlockReasonAt(snapshot ServerSnapshot, now time.Time,
+	stationary bool) string {
 	if b == nil {
 		return "bot_unavailable"
 	}
@@ -36,7 +70,7 @@ func (b *Bot) phase6ContextBlockReason(snapshot ServerSnapshot, now time.Time) s
 	// thành false, và phase6RawGatherBlockReason trả "training_gathering" vĩnh
 	// viễn. Không có nhánh nào dưới đây mở lại được: 300–400 bot vào chiến
 	// trường sẽ không ai thi triển nổi một chiêu.
-	if !combatOwner {
+	if !combatOwner && !stationary {
 		if reason := b.phase6CombatGatherBlockReason(snapshot, now); reason != "" {
 			return reason
 		}
@@ -44,7 +78,7 @@ func (b *Bot) phase6ContextBlockReason(snapshot ServerSnapshot, now time.Time) s
 	// A visible target may preempt progression only for solo combat, or after
 	// the team's gather/rally gate has opened. Team PK must never pull members
 	// out of formation merely because an enemy entered view.
-	immediateTarget := b.phase6ImmediateCombatTarget(snapshot, now)
+	immediateTarget := b.phase6ImmediateCombatTargetAt(snapshot, now, stationary)
 	combatOwner = combatOwner || immediateTarget
 	if !combatOwner {
 		if reason := b.downstreamProfileBlockReason(now); reason != "" {
@@ -57,7 +91,10 @@ func (b *Bot) phase6ContextBlockReason(snapshot ServerSnapshot, now time.Time) s
 			return "runtime_context_owned_by:" + string(state.Owner)
 		}
 	}
-	if combatOwner {
+	if combatOwner || stationary {
+		// stationary: xem phase6CastContextBlockReason. Đã đứng tại chỗ thì
+		// tuyến luyện cấp không còn quyền hoãn một đòn đánh lại nữa — nó chỉ
+		// còn quyết định nhân vật đứng Ở ĐÂU.
 		return ""
 	}
 	if b.training == nil {
@@ -82,10 +119,27 @@ func (b *Bot) phase6ContextBlockReason(snapshot ServerSnapshot, now time.Time) s
 }
 
 func (b *Bot) phase6ImmediateCombatTarget(snapshot ServerSnapshot, now time.Time) bool {
+	return b.phase6ImmediateCombatTargetAt(snapshot, now, false)
+}
+
+// phase6ImmediateCombatTargetAt cho biết "có địch, và đánh được ngay".
+//
+// stationary phải đi xuyên qua tới đây, nếu không cái lỗ vẫn còn: với một nhân
+// vật đang đứng yên, cổng tập hợp đã được bỏ qua ở trên, nhưng hàm này lại hỏi
+// phase6RawGatherBlockReason một lần nữa và vẫn nhận về
+// "training_phase_not_active:...". immediateTarget thành false, combatOwner
+// thành false, và downstreamProfileBlockReason chặn tiếp bằng những lý do như
+// organization_task_pending_team_invite — tức nhân vật vẫn đứng nhìn địch, chỉ
+// là đổi tên thủ phạm.
+//
+// Đứng tại chỗ mà có mục tiêu hợp lệ thì CHÍNH NÓ là chủ sở hữu chiến đấu. Một
+// lời mời tổ đội đang chờ không phải lý do để đứng chịu chết.
+func (b *Bot) phase6ImmediateCombatTargetAt(snapshot ServerSnapshot, now time.Time,
+	stationary bool) bool {
 	if b == nil {
 		return false
 	}
-	if b.phase6RawGatherBlockReason(snapshot, now) != "" {
+	if !stationary && b.phase6RawGatherBlockReason(snapshot, now) != "" {
 		return false
 	}
 	_, status, _ := b.phase6CombatCastPlan(snapshot, now)
@@ -111,6 +165,11 @@ func (b *Bot) phase6RawGatherBlockReason(snapshot ServerSnapshot, now time.Time)
 	// chặn chiến đấu khi CHÍNH NÓ đang cầm lái nhân vật. Xem
 	// TrainingController.OwnsCombatAdmission.
 	if b.training != nil && b.training.OwnsCombatAdmission(snapshot) && !b.training.CombatReady() {
+		// Trả lý do CỤ THỂ, không phải cái tên gộp "training_gathering". Xem
+		// TrainingController.CombatBlockDetail.
+		if detail := b.training.CombatBlockDetail(); detail != "" {
+			return detail
+		}
 		return "training_gathering"
 	}
 	if !snapshot.Organization.Team.InTeam {

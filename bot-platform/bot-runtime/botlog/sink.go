@@ -778,8 +778,36 @@ func groupForEvent(event string) logGroup {
 	}
 }
 
+// alwaysSummaryEvent là danh sách sự kiện KHÔNG BAO GIỜ được hạ xuống detail.
+//
+// Vì sao phải có: groupCombat gom mọi tên bắt đầu bằng COMBAT_/CAST_/SKILL_...
+// rồi coi tất cả là detail trừ vài hậu tố. Detail thì chỉ ghi cho những bot
+// được LẤY MẪU, nên đếm trên cả hạm đội ra một con số nhỏ hơn sự thật — hoặc
+// ra 0 mà không có nghĩa là "không xảy ra".
+//
+// Đúng cái bẫy đã mắc ngày 26/08/2026: báo cáo chốt "COMBAT_CAST_SENT = 0 trong
+// khi BUFF_CAST_SENT = 109" và coi đó là bằng chứng mạnh nhất. Hai vế đó KHÔNG
+// so sánh được: BUFF_CAST_SENT không có tiền tố COMBAT_ nên rơi vào groupTask
+// và luôn được ghi, còn COMBAT_CAST_SENT thì bị lấy mẫu. Kết luận vẫn đúng nhờ
+// các sự kiện summary khác, nhưng con số dùng để chứng minh thì sai.
+//
+// Năm sự kiện dưới đây là thứ quyết định "bot có đánh không" và "vì sao bỏ
+// chạy". Chúng phải đếm được trên TOÀN hạm đội, không phải trên một mẫu.
+func alwaysSummaryEvent(upper string) bool {
+	switch upper {
+	case "COMBAT_CAST_SENT", "COMBAT_CAST_TERMINAL",
+		"COMBAT_SURVIVAL_RETREAT", "COMBAT_SURVIVAL_JUMP", "COMBAT_SURVIVAL_RETURNED":
+		return true
+	default:
+		return false
+	}
+}
+
 func detailedEvent(group logGroup, event string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(event))
+	if alwaysSummaryEvent(upper) {
+		return false
+	}
 	switch group {
 	case groupTask:
 		// Per-step outcomes and short-lived lease edges dominate fleet logs. Keep
