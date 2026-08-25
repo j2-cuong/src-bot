@@ -1,12 +1,16 @@
 package botbehavior
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/botlog"
+	"kiemthe/bot-platform/bot-runtime/grantqueue"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
+	"kiemthe/bot-platform/bot-runtime/gsprotocol"
 	"kiemthe/bot-platform/bot-runtime/gsscript"
 )
 
@@ -35,10 +39,9 @@ const (
 
 	// dailyBoonGrantWait là hạn chờ vật phẩm rơi vào túi.
 	//
-	// Cầu nối cấp đồ quét tệp yêu cầu mỗi 3 giây và có cooldown 60 giây cho mỗi
-	// nhân vật (bot_item_grant.lua: nPollSeconds, nPerRoleCd), nên hạn phải bao
-	// trọn một chu kỳ cooldown cộng vài nhịp quét.
-	dailyBoonGrantWait  = 90 * time.Second
+	// GameServer keeps one queue row alive for 300 seconds. Keep the local fence
+	// longer than that window so a slow/ambiguous request cannot overlap a new ID.
+	dailyBoonGrantWait  = 6 * time.Minute
 	dailyBoonUseWait    = 15 * time.Second
 	dailyBoonDialogWait = 12 * time.Second
 	dailyBoonRetryDelay = 2 * time.Minute
@@ -66,14 +69,8 @@ const (
 )
 
 var (
-	// jadeFlowerTemplate là Ngọc Trúc Mai Hoa (tháng), đúng dòng 79 của
-	// setting\item\001\other\medicine.txt: Genre 17, DetailType 3,
-	// ParticularType 2, Level 7 — cùng dòng vật phẩm với bản thường (Level 5) và
-	// bản tuần (Level 6).
-	//
-	// Yêu cầu vận hành ghi "19,3,1,7". Mã đó không có trong bảng vật phẩm nào
-	// của server, và cầu cấp đồ sẽ lặng lẽ không tạo được gì. Lấy theo bảng.
-	jadeFlowerTemplate = gsitem.Template{Genre: 17, Detail: 3, Particular: 2, Level: 7}
+	// jadeFlowerTemplate là Ngọc Trúc Mai Hoa (tháng) trong skillitem.txt.
+	jadeFlowerTemplate = gsitem.Template{Genre: 19, Detail: 3, Particular: 1, Level: 7}
 
 	// blessingTokenTemplate là Lệnh bài chúc phúc bậc 3. praylingpai.lua ánh xạ
 	// nLevel 3 -> {640 danh vọng, 20 lượt chúc phúc}, khớp đúng con số 20 lượt
@@ -137,6 +134,21 @@ type DailyBoonController struct {
 	nextPrayStep time.Time
 	praySteps    int
 	dialogPicked bool
+
+	useItemID         uint32
+	useRevision       uint64
+	useResultSeen     bool
+	useResultAccepted bool
+	useResultConflict bool
+
+	pendingDialog      bool
+	pendingDialogIndex int
+	pendingDialogText  string
+}
+
+type itemGranterWithID interface {
+	RequestItemWithID(requestID, role string, template grantqueue.Template, count int,
+		now time.Time) (string, error)
 }
 
 func NewDailyBoonController(bot *Bot, log *botlog.Logger, send Sender, granter ItemGranter,
@@ -183,6 +195,36 @@ func (c *DailyBoonController) Active() bool {
 	return c != nil && c.phase != dailyBoonIdle
 }
 
+// Handle correlates the native use receipt with the exact item sent by this
+// controller. The receipt proves only that the server handled the request;
+// inventory consumption remains the authoritative success condition.
+func (c *DailyBoonController) Handle(packet gsprotocol.Packet, now time.Time) bool {
+	if c == nil || packet.Protocol != gsitem.ProtocolUseResult ||
+		(c.phase != dailyBoonWaitDialog && c.phase != dailyBoonWaitUse) {
+		return false
+	}
+	if len(packet.Payload) != 6 || packet.Payload[0] != gsitem.ProtocolUseResult {
+		c.event("DAILY_BOON_USE_RESULT_REJECTED", "task", string(c.taskID),
+			"reason", "malformed", "bytes", len(packet.Payload), "outbound", false)
+		return false
+	}
+	itemID := gsprotocol.U32(packet.Payload, 1)
+	if itemID != c.useItemID {
+		return false
+	}
+	accepted := packet.Payload[5] != 0
+	if c.useResultSeen && c.useResultAccepted != accepted {
+		c.useResultConflict = true
+	}
+	c.useResultSeen = true
+	c.useResultAccepted = accepted
+	c.event("DAILY_BOON_USE_RESULT", "task", string(c.taskID), "item_id", itemID,
+		"accepted", accepted, "conflict", c.useResultConflict,
+		"observed_at", now.Format(time.RFC3339Nano), "outbound", false)
+	c.wake("daily_boon_use_result_arrived")
+	return true
+}
+
 func (c *DailyBoonController) Reconcile(context TaskContext) TaskEvaluation {
 	if c == nil || c.granter == nil || c.send == nil {
 		return dailyBoonEvaluation(c, TaskStatusNotApplicable, "daily_boon_unavailable", "",
@@ -224,8 +266,8 @@ func (c *DailyBoonController) Reconcile(context TaskContext) TaskEvaluation {
 // settledForDay trả lời "hôm nay còn gì phải làm không", và nó là chỗ phân biệt
 // XIN ĐỒ với LÀM NỐT VIỆC DỞ.
 //
-//   - Ngọc Trúc: xin xong là xong. Cờ nằm ở dailyRoleMemory nên vào lại không
-//     xin nữa.
+//   - Ngọc Trúc: chỉ xong sau khi túi xác nhận vật phẩm đã bị dùng. Cờ nằm ở
+//     dailyRoleMemory nên vào lại không xin nữa.
 //   - Chúc Phúc: "đã dùng lệnh bài hôm nay chưa" hỏi SERVER (2049:6), số lượt
 //     quay còn lại cũng hỏi server. Đã dùng lệnh bài mà vẫn còn lượt thì CHƯA
 //     xong — vào lại là quay tiếp, không xin thêm lệnh bài.
@@ -258,6 +300,10 @@ func (c *DailyBoonController) Step(context TaskStepContext) TaskStepResult {
 	}
 	c.rollDay(day)
 	period := c.periodKey(day)
+	if c.phase == dailyBoonIdle && !c.nextTry.IsZero() && now.Before(c.nextTry) {
+		return c.step(TaskStatusCooldown, "daily_boon_retry_pending", "",
+			c.nextTry, period)
+	}
 
 	switch c.phase {
 	case dailyBoonIdle:
@@ -309,54 +355,53 @@ func (c *DailyBoonController) HandleDialog(script gsitem.UIScript, now time.Time
 	if c == nil || c.phase != dailyBoonWaitDialog || c.dialogPicked {
 		return false
 	}
+	if script.UIID != gsitem.UISelectDialog || !dailyBoonDialogQuestion(script.Question) {
+		return false
+	}
 	index, ok := pickDailyBoonUseOption(script.Options)
 	if !ok {
 		c.event("DAILY_BOON_DIALOG_OPTION_MISSING", "task", string(c.taskID),
 			"options", strings.Join(script.Options, " | "), "outbound", false)
-		c.finishDay(c.day, "dialog_option_missing")
 		return true
 	}
-	if err := c.send.Send(gsitem.BuildSelectUI(int32(index), 0, 0, 0)); err != nil {
+	c.pendingDialog = true
+	c.pendingDialogIndex = index
+	c.pendingDialogText = script.Options[index]
+	if err := c.sendPendingDialog(now); err != nil {
 		if SendThrottled(err) {
+			c.wake("daily_boon_dialog_send_throttled")
 			return true
 		}
 		c.event("DAILY_BOON_DIALOG_SEND_FAILED", "task", string(c.taskID), "error", err,
 			"outbound", false)
 		c.reset("dialog_send_failed")
 		c.deferRetry(now, "dialog_send_failed")
+		c.wake("daily_boon_dialog_send_failed")
 		return true
 	}
-	c.dialogPicked = true
-	c.deadline = now.Add(dailyBoonUseWait)
-	c.setPhase(dailyBoonWaitUse, "dialog_confirmed")
-	c.event("DAILY_BOON_DIALOG_CONFIRMED", "task", string(c.taskID), "option", index,
-		"text", script.Options[index], "outbound", true)
+	c.wake("daily_boon_dialog_confirmed")
 	return true
 }
 
-// pickDailyBoonUseOption chọn dòng ĐỒNG Ý, không phải dòng đầu tiên.
-//
-// Bấm nhầm "Kết thúc" thì hộp thoại đóng, vật phẩm còn nguyên, và vòng sau lại
-// mở đúng hộp thoại đó — một vòng lặp im lặng. So theo chữ trước; chỉ khi không
-// khớp dòng nào mới lấy dòng đầu không phải dòng huỷ.
+// pickDailyBoonUseOption accepts only the exact affirmative option from
+// praylingpai.lua. A generic first-non-cancel fallback can click a delayed
+// dialog belonging to another workflow.
 func pickDailyBoonUseOption(options []string) (int, bool) {
-	cancel := func(text string) bool {
-		lowered := strings.ToLower(text)
-		return strings.Contains(lowered, "kết thúc") || strings.Contains(lowered, "ket thuc") ||
-			strings.Contains(lowered, "huỷ") || strings.Contains(lowered, "hủy")
-	}
 	for index, option := range options {
-		lowered := strings.ToLower(option)
-		if strings.Contains(lowered, "sử dụng") || strings.Contains(lowered, "su dung") {
-			return index, true
-		}
-	}
-	for index, option := range options {
-		if !cancel(option) {
+		switch normalizeDialogText(option) {
+		case "ta muốn sử dụng", "ta muon su dung":
 			return index, true
 		}
 	}
 	return 0, false
+}
+
+func dailyBoonDialogQuestion(question string) bool {
+	normalized := normalizeDialogText(question)
+	return strings.Contains(normalized, "lb chúc phúc") ||
+		strings.Contains(normalized, "lb chuc phuc") ||
+		strings.Contains(normalized, "lệnh bài chúc phúc") ||
+		strings.Contains(normalized, "lenh bai chuc phuc")
 }
 
 // ---------------------------------------------------------------------------
@@ -366,28 +411,56 @@ func pickDailyBoonUseOption(options []string) (int, bool) {
 func (c *DailyBoonController) stepRequest(now time.Time, day, period string) TaskStepResult {
 	// Đã có sẵn trong túi thì dùng luôn, đừng xin thêm.
 	if _, found := c.findItem(); found {
+		clearDailyGrant(c.bot.role, c.memoryKey, day, "")
 		c.setPhase(dailyBoonUse, "item_already_in_bag")
 		return c.step(TaskStatusReady, "daily_boon_item_in_bag", "", now, period)
+	}
+	if pending, found := recallDailyGrant(c.bot.role, c.memoryKey, day); found {
+		if deadline := pending.issuedAt.Add(dailyBoonGrantWait); now.Before(deadline) {
+			c.requestID = pending.requestID
+			c.grantBefore = pending.before
+			c.deadline = deadline
+			c.setPhase(dailyBoonWaitGrant, "grant_request_adopted")
+			return c.step(TaskStatusWaitingReceipt, "daily_boon_grant_adopted", "",
+				deadline, period)
+		}
+		clearDailyGrant(c.bot.role, c.memoryKey, day, pending.requestID)
 	}
 	if c.limiter != nil && !c.limiter.Allow(now) {
 		return c.step(TaskStatusCooldown, "daily_boon_request_limited", "operation_limiter",
 			now.Add(taskPollInterval), period)
 	}
-	// Ghi cờ NGAY khi gửi yêu cầu, không đợi vật phẩm về.
-	//
-	// Yêu cầu đã nằm trong sổ ghi bền của grantqueue nên nó vẫn được phục vụ dù
-	// phiên này chết giữa chừng. Ghi cờ sau khi vật phẩm về thì một lần rớt mạng
-	// đúng lúc đang chờ là một yêu cầu thừa cho ngày hôm đó.
-	markDailyRoleDone(c.bot.role, c.memoryKey, day)
-	c.grantBefore = c.countItem()
-	requestID, err := c.granter.RequestItem(c.bot.role, grantQueueTemplate(c.template), 1, now)
-	if err != nil {
-		c.deferRetry(now, "grant_request_error")
-		c.event("DAILY_BOON_GRANT_ERROR", "task", string(c.taskID), "item", c.itemLabel(),
-			"error", err, "outbound", false)
-		return c.step(TaskStatusCooldown, "daily_boon_grant_request_error", err.Error(),
-			c.nextTry, period)
+	if _, total, _, found := c.itemState(0); found {
+		clearDailyGrant(c.bot.role, c.memoryKey, day, "")
+		c.setPhase(dailyBoonUse, "item_arrived_before_request")
+		return c.step(TaskStatusReady, "daily_boon_item_in_bag", "", now, period)
+	} else {
+		c.grantBefore = total
 	}
+	requestID := c.newGrantRequestID(day, now)
+	rememberDailyGrant(c.bot.role, c.memoryKey, day, requestID, now, c.grantBefore)
+	returnedID := ""
+	var err error
+	if granter, ok := c.granter.(itemGranterWithID); ok {
+		returnedID, err = granter.RequestItemWithID(requestID, c.bot.role,
+			grantQueueTemplate(c.template), 1, now)
+	} else {
+		returnedID, err = c.granter.RequestItem(c.bot.role, grantQueueTemplate(c.template), 1, now)
+	}
+	if strings.TrimSpace(returnedID) != "" {
+		requestID = returnedID
+	}
+	if err != nil {
+		pending, _ := recallDailyGrant(c.bot.role, c.memoryKey, day)
+		c.requestID = pending.requestID
+		c.deadline = now.Add(dailyBoonGrantWait)
+		c.setPhase(dailyBoonWaitGrant, "grant_request_ambiguous")
+		c.event("DAILY_BOON_GRANT_AMBIGUOUS", "task", string(c.taskID), "item", c.itemLabel(),
+			"request", c.requestID, "error", err, "outbound", false)
+		return c.step(TaskStatusWaitingReceipt, "daily_boon_grant_ambiguous", err.Error(),
+			c.deadline, period)
+	}
+	rememberDailyGrant(c.bot.role, c.memoryKey, day, requestID, now, c.grantBefore)
 	c.requestID = requestID
 	c.deadline = now.Add(dailyBoonGrantWait)
 	c.setPhase(dailyBoonWaitGrant, "grant_requested")
@@ -399,22 +472,25 @@ func (c *DailyBoonController) stepRequest(now time.Time, day, period string) Tas
 
 func (c *DailyBoonController) stepWaitGrant(now time.Time, day, period string) TaskStepResult {
 	if c.countItem() > c.grantBefore {
+		clearDailyGrant(c.bot.role, c.memoryKey, day, c.requestID)
 		c.setPhase(dailyBoonUse, "grant_arrived")
 		return c.step(TaskStatusReady, "daily_boon_grant_arrived", "", now, period)
 	}
 	if now.After(c.deadline) {
-		c.finishDay(day, "grant_timeout")
 		c.event("DAILY_BOON_GRANT_TIMEOUT", "task", string(c.taskID), "item", c.itemLabel(),
 			"request", c.requestID, "outbound", false)
-		return c.step(TaskStatusDoneForPeriod, "daily_boon_grant_timeout",
-			"grant_not_received", time.Time{}, period)
+		clearDailyGrant(c.bot.role, c.memoryKey, day, c.requestID)
+		c.reset("grant_timeout")
+		c.deferRetry(now, "grant_timeout")
+		return c.step(TaskStatusCooldown, "daily_boon_grant_timeout",
+			"grant_not_received", c.nextTry, period)
 	}
 	return c.step(TaskStatusWaitingReceipt, "daily_boon_grant_pending", "",
 		c.deadline, period)
 }
 
 func (c *DailyBoonController) stepUse(now time.Time, _, period string) TaskStepResult {
-	item, found := c.findItem()
+	item, _, revision, found := c.itemState(0)
 	if !found {
 		c.setPhase(dailyBoonRequest, "item_vanished_before_use")
 		return c.step(TaskStatusReady, "daily_boon_item_missing", "", now, period)
@@ -423,13 +499,24 @@ func (c *DailyBoonController) stepUse(now time.Time, _, period string) TaskStepR
 		return c.step(TaskStatusCooldown, "daily_boon_use_limited", "operation_limiter",
 			now.Add(taskPollInterval), period)
 	}
-	c.grantBefore = c.countItem()
+	item, total, currentRevision, found := c.itemState(item.ID)
+	if !found || currentRevision != revision {
+		return c.step(TaskStatusReady, "daily_boon_inventory_changed_before_use", "",
+			now, period)
+	}
+	c.grantBefore = total
 	c.dialogPicked = false
+	c.useItemID = item.ID
+	c.useRevision = currentRevision
+	c.useResultSeen = false
+	c.useResultAccepted = false
+	c.useResultConflict = false
 	if err := c.send.Send(gsitem.BuildUseItem(item.Room, item.X, item.Y)); err != nil {
 		if SendThrottled(err) {
 			return c.step(TaskStatusCooldown, "daily_boon_use_throttled",
 				"packet_circuit_breaker", now.Add(taskPollInterval), period)
 		}
+		c.reset("use_send_error")
 		c.deferRetry(now, "use_send_error")
 		return c.step(TaskStatusCooldown, "daily_boon_use_send_error", err.Error(),
 			c.nextTry, period)
@@ -447,40 +534,84 @@ func (c *DailyBoonController) stepUse(now time.Time, _, period string) TaskStepR
 	return c.step(TaskStatusWaitingReceipt, "daily_boon_use_sent", "", c.deadline, period)
 }
 
-func (c *DailyBoonController) stepWaitDialog(now time.Time, day, period string) TaskStepResult {
+func (c *DailyBoonController) stepWaitDialog(now time.Time, _, period string) TaskStepResult {
+	if c.useResultSeen && (!c.useResultAccepted || c.useResultConflict) {
+		c.event("DAILY_BOON_USE_REJECTED", "task", string(c.taskID), "item_id", c.useItemID,
+			"accepted", c.useResultAccepted, "conflict", c.useResultConflict,
+			"outbound", false)
+		c.reset("use_receipt_rejected")
+		c.deferRetry(now, "use_receipt_rejected")
+		return c.step(TaskStatusCooldown, "daily_boon_use_rejected", "use_receipt_rejected",
+			c.nextTry, period)
+	}
+	if c.pendingDialog && now.Before(c.deadline) {
+		if err := c.sendPendingDialog(now); err != nil {
+			if SendThrottled(err) {
+				return c.step(TaskStatusWaitingReceipt, "daily_boon_dialog_send_throttled",
+					"packet_circuit_breaker", now.Add(taskPollInterval), period)
+			}
+			c.event("DAILY_BOON_DIALOG_SEND_FAILED", "task", string(c.taskID),
+				"error", err, "outbound", false)
+			c.reset("dialog_send_failed")
+			c.deferRetry(now, "dialog_send_failed")
+			return c.step(TaskStatusCooldown, "daily_boon_dialog_send_failed", err.Error(),
+				c.nextTry, period)
+		}
+		return c.step(TaskStatusWaitingReceipt, "daily_boon_use_pending", "",
+			c.deadline, period)
+	}
 	if now.After(c.deadline) {
-		// Hộp thoại không tới: server từ chối mở (hết hạn mức tích luỹ theo số
-		// ngày mở server, tài khoản bị khoá). Đó là câu trả lời hợp lệ cho hôm nay.
 		c.event("DAILY_BOON_DIALOG_TIMEOUT", "task", string(c.taskID), "outbound", false)
-		c.finishDay(day, "dialog_timeout")
-		return c.step(TaskStatusDoneForPeriod, "daily_boon_dialog_timeout",
-			"dialog_not_received", time.Time{}, period)
+		c.reset("dialog_timeout")
+		c.deferRetry(now, "dialog_timeout")
+		return c.step(TaskStatusCooldown, "daily_boon_dialog_timeout",
+			"dialog_not_received", c.nextTry, period)
 	}
 	return c.step(TaskStatusWaitingReceipt, "daily_boon_dialog_pending", "",
 		c.deadline, period)
 }
 
 func (c *DailyBoonController) stepWaitUse(now time.Time, day, period string) TaskStepResult {
-	consumed := c.countItem() < c.grantBefore
+	consumed := c.useConsumed()
+	if !consumed && c.useResultSeen && (!c.useResultAccepted || c.useResultConflict) {
+		c.event("DAILY_BOON_USE_REJECTED", "task", string(c.taskID), "item_id", c.useItemID,
+			"accepted", c.useResultAccepted, "conflict", c.useResultConflict,
+			"outbound", false)
+		c.reset("use_receipt_rejected")
+		c.deferRetry(now, "use_receipt_rejected")
+		return c.step(TaskStatusCooldown, "daily_boon_use_rejected", "use_receipt_rejected",
+			c.nextTry, period)
+	}
 	if !consumed && !now.After(c.deadline) {
 		return c.step(TaskStatusWaitingReceipt, "daily_boon_use_pending", "",
 			c.deadline, period)
 	}
-	if consumed {
-		c.event("DAILY_BOON_USED", "task", string(c.taskID), "item", c.itemLabel(),
-			"day", day, "outbound", false)
-	} else {
-		// Hết hạn mà vật phẩm còn nguyên: server từ chối dùng (đã có hiệu ứng,
-		// sai điều kiện, túi đầy...). Cũng là câu trả lời hợp lệ cho hôm nay.
+	if !consumed {
 		c.event("DAILY_BOON_USE_NOT_CONSUMED", "task", string(c.taskID),
-			"item", c.itemLabel(), "outbound", false)
+			"item", c.itemLabel(), "item_id", c.useItemID,
+			"result_seen", c.useResultSeen, "result_accepted", c.useResultAccepted,
+			"result_conflict", c.useResultConflict, "outbound", false)
+		c.reset("use_not_consumed")
+		c.deferRetry(now, "use_not_consumed")
+		return c.step(TaskStatusCooldown, "daily_boon_use_not_consumed",
+			"inventory_unchanged", c.nextTry, period)
 	}
+	c.event("DAILY_BOON_USED", "task", string(c.taskID), "item", c.itemLabel(),
+		"item_id", c.useItemID, "day", day, "result_seen", c.useResultSeen,
+		"result_accepted", c.useResultAccepted, "result_conflict", c.useResultConflict,
+		"outbound", false)
 	if !c.pray {
 		c.finishDay(day, "used")
-		return c.step(TaskStatusDoneForPeriod, "daily_boon_used", "", time.Time{}, period)
+		result := c.step(TaskStatusDoneForPeriod, "daily_boon_used", "", time.Time{}, period)
+		result.Result = "confirmed_daily_boon_used"
+		return result
 	}
+	clearDailyGrant(c.bot.role, c.memoryKey, day, c.requestID)
+	markDailyRoleDone(c.bot.role, c.memoryKey, day)
 	c.beginPray(now, "token_settled")
-	return c.step(TaskStatusReady, "daily_boon_pray_begin", "", now, period)
+	result := c.step(TaskStatusReady, "daily_boon_pray_begin", "", now, period)
+	result.Result = "confirmed_daily_boon_token_used"
+	return result
 }
 
 func (c *DailyBoonController) beginPray(now time.Time, reason string) {
@@ -522,9 +653,10 @@ func (c *DailyBoonController) stepPray(now time.Time, day, period string) TaskSt
 			time.Time{}, period)
 	}
 	if err != nil {
-		c.finishDay(day, "pray_packet_invalid")
-		return c.step(TaskStatusDoneForPeriod, "daily_boon_pray_packet_invalid",
-			err.Error(), time.Time{}, period)
+		c.reset("pray_packet_invalid")
+		c.deferRetry(now, "pray_packet_invalid")
+		return c.step(TaskStatusCooldown, "daily_boon_pray_packet_invalid",
+			err.Error(), c.nextTry, period)
 	}
 	if c.limiter != nil && !c.limiter.Allow(now) {
 		return c.step(TaskStatusCooldown, "daily_boon_pray_limited", "operation_limiter",
@@ -543,7 +675,9 @@ func (c *DailyBoonController) stepPray(now time.Time, day, period string) TaskSt
 	}
 	c.praySteps++
 	c.nextPrayStep = now.Add(prayStepInterval)
-	return c.step(TaskStatusCooldown, "daily_boon_"+reason, "", c.nextPrayStep, period)
+	result := c.step(TaskStatusCooldown, "daily_boon_"+reason, "", c.nextPrayStep, period)
+	result.Result = fmt.Sprintf("confirmed_%s_%d", reason, c.praySteps)
+	return result
 }
 
 // ---------------------------------------------------------------------------
@@ -607,15 +741,8 @@ func (c *DailyBoonController) prayTask(index uint16) int32 {
 // ---------------------------------------------------------------------------
 
 func (c *DailyBoonController) findItem() (gsitem.Item, bool) {
-	if c == nil || c.bot == nil || c.bot.inventory == nil {
-		return gsitem.Item{}, false
-	}
-	for _, item := range c.bot.inventory.Snapshot() {
-		if item.Template == c.template && isBagRoom(item.Room) {
-			return item, true
-		}
-	}
-	return gsitem.Item{}, false
+	item, _, _, found := c.itemState(0)
+	return item, found
 }
 
 func (c *DailyBoonController) countItem() int {
@@ -629,6 +756,72 @@ func (c *DailyBoonController) countItem() int {
 		}
 	}
 	return total
+}
+
+// itemState captures the selected item, total template count, and inventory
+// revision under one snapshot. When itemID is non-zero it revalidates that
+// exact identity instead of silently switching to another stack/slot.
+func (c *DailyBoonController) itemState(itemID uint32) (gsitem.Item, int, uint64, bool) {
+	if c == nil || c.bot == nil || c.bot.inventory == nil {
+		return gsitem.Item{}, 0, 0, false
+	}
+	items, revision := c.bot.inventory.SnapshotWithRevision()
+	var selected gsitem.Item
+	found := false
+	total := 0
+	for _, item := range items {
+		if item.Template != c.template || !isBagRoom(item.Room) {
+			continue
+		}
+		total += itemStackCount(item)
+		if !found && (itemID == 0 || item.ID == itemID) {
+			selected = item
+			found = true
+		}
+	}
+	return selected, total, revision, found
+}
+
+func (c *DailyBoonController) useConsumed() bool {
+	if c == nil || c.bot == nil || c.bot.inventory == nil || c.useItemID == 0 {
+		return false
+	}
+	if c.bot.inventory.Revision() <= c.useRevision {
+		return false
+	}
+	return c.countItem() < c.grantBefore
+}
+
+func (c *DailyBoonController) sendPendingDialog(now time.Time) error {
+	if c == nil || !c.pendingDialog {
+		return nil
+	}
+	index := c.pendingDialogIndex
+	text := c.pendingDialogText
+	if err := c.send.Send(gsitem.BuildSelectUI(int32(index), 0, 0, 0)); err != nil {
+		return err
+	}
+	c.pendingDialog = false
+	c.pendingDialogIndex = 0
+	c.pendingDialogText = ""
+	c.dialogPicked = true
+	c.deadline = now.Add(dailyBoonUseWait)
+	c.setPhase(dailyBoonWaitUse, "dialog_confirmed")
+	c.event("DAILY_BOON_DIALOG_CONFIRMED", "task", string(c.taskID), "option", index,
+		"text", text, "outbound", true)
+	return nil
+}
+
+func (c *DailyBoonController) wake(reason string) {
+	if c != nil && c.bot != nil && c.bot.scheduler != nil {
+		c.bot.scheduler.WakeTaskFromEvidence(c.taskID, reason)
+	}
+}
+
+func (c *DailyBoonController) newGrantRequestID(day string, now time.Time) string {
+	digest := sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%d",
+		strings.ToLower(strings.TrimSpace(c.bot.role)), c.taskID, day, now.UnixNano())))
+	return "boon-" + hex.EncodeToString(digest[:12])
 }
 
 func (c *DailyBoonController) characterLevel() (uint8, bool) {
@@ -687,6 +880,14 @@ func (c *DailyBoonController) reset(reason string) {
 	c.praySteps = 0
 	c.nextPrayStep = time.Time{}
 	c.dialogPicked = false
+	c.useItemID = 0
+	c.useRevision = 0
+	c.useResultSeen = false
+	c.useResultAccepted = false
+	c.useResultConflict = false
+	c.pendingDialog = false
+	c.pendingDialogIndex = 0
+	c.pendingDialogText = ""
 }
 
 func (c *DailyBoonController) deferRetry(now time.Time, reason string) {
@@ -700,6 +901,7 @@ func (c *DailyBoonController) deferRetry(now time.Time, reason string) {
 // được settledForDay cho đi tiếp.
 func (c *DailyBoonController) finishDay(day, reason string) {
 	if day != "" && c.bot != nil {
+		clearDailyGrant(c.bot.role, c.memoryKey, day, c.requestID)
 		markDailyRoleDone(c.bot.role, c.memoryKey, day)
 	}
 	c.reset(reason)
@@ -732,8 +934,10 @@ func (c *DailyBoonController) step(status TaskStatus, reason, block string, next
 	var retain []LeaseKind
 	if status == TaskStatusWaitingReceipt {
 		pending = reason
-		retain = []LeaseKind{LeaseAction, LeaseItem}
-		if c != nil && c.pray {
+		if c != nil && c.phase != dailyBoonWaitGrant {
+			retain = []LeaseKind{LeaseAction, LeaseItem}
+		}
+		if c != nil && c.phase != dailyBoonWaitGrant && c.pray {
 			// Giữ khoá hộp thoại suốt lúc chờ, nếu không Bot.onDialog không biết
 			// định tuyến câu trả lời về đâu. Chỉ Chúc Phúc mới xin khoá này, nên
 			// chỉ Chúc Phúc mới được giữ lại.

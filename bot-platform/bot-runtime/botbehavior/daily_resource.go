@@ -122,12 +122,18 @@ func (controller *DailyResourceController) Tick(now time.Time) {
 	if controller.pendingID != "" {
 		status, detail, tracking := inspectAdminOperation(controller.operations, controller.pendingID)
 		if tracking != adminOperationTrackingReceipt {
-			if tracking == adminOperationTrackingMissing && controller.config.AdminRequestWait > 0 &&
+			// Hạn chót áp cho MỌI trạng thái không phải biên nhận: một request
+			// đứng ở Pending, hoặc Unknown vì cầu nối thiếu
+			// AdminOperationPendingReader, thì nhánh chỉ-bắt-Missing không bao giờ
+			// hết hạn và cả chuỗi chế đồ đỗ ở daily_resource_dependency.
+			if controller.config.AdminRequestWait > 0 &&
 				now.Sub(controller.pendingSince) >= controller.config.AdminRequestWait {
 				requestID := controller.pendingID
+				waited := int(now.Sub(controller.pendingSince).Seconds())
 				controller.pendingID = ""
 				controller.pendingSince = time.Time{}
-				controller.log.Event("DAILY_RESOURCE_RECEIPT_TIMEOUT", "request_id", requestID)
+				controller.log.Event("DAILY_RESOURCE_RECEIPT_TIMEOUT", "request_id", requestID,
+					"tracking", int(tracking), "waited_seconds", waited)
 				controller.scheduleRetry(now, "receipt_timeout")
 			}
 			return

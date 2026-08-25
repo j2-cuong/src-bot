@@ -576,6 +576,8 @@ func (b *Bot) stepPhase6Buff(id TaskID, context TaskStepContext) TaskStepResult 
 }
 
 func (b *Bot) finishPhase6BuffTerminal(now time.Time, terminal gscombat.CastTerminal) TaskStepResult {
+	// Cùng lý do như finishPhase6CastTerminal: suất là "một gói đang bay".
+	b.releasePhase6Engaged()
 	next := now.Add(time.Second)
 	status := TaskStatusCooldown
 	trigger := "buff_receipt_confirmed"

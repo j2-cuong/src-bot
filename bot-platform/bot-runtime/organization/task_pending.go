@@ -22,6 +22,7 @@ func (c *Coordinator) RoleTaskPending(role string, now time.Time) (bool, string)
 	if state == nil || !state.online {
 		return false, ""
 	}
+	c.reconcilePendingInvitesLocked(state, now)
 	if !state.snapshot.KinKnown {
 		return true, "membership_snapshot_pending"
 	}
@@ -294,9 +295,42 @@ func (c *Coordinator) kinTaskPending(state *roleState, now time.Time) (bool, str
 func (c *Coordinator) kinPostCreateTaskPending(kin *kinRuntime, leader *roleState, now time.Time) bool {
 	snapshot := leader.snapshot
 	roster := snapshot.KinRoster
+	if len(kin.manualInvites) != 0 {
+		pending := kin.manualInvites[0]
+		if now.Sub(pending.QueuedAt) > manualKinInviteTTL ||
+			pending.Attempts >= manualKinInviteAttempts || pending.LastSent.IsZero() ||
+			now.Sub(pending.LastSent) >= manualKinInviteInterval {
+			return true
+		}
+		return false
+	}
 	if roster == nil || roster.KinID != snapshot.Kin.KinID ||
 		!strings.EqualFold(roster.Name, kin.spec.Name) {
-		return true
+		occupancy := 0
+		for _, name := range kin.spec.MemberNames {
+			if target := c.roleSnapshot(name); target != nil &&
+				target.snapshot.Kin.KinID == snapshot.Kin.KinID {
+				occupancy++
+			}
+		}
+		if occupancy < c.config.ServerKinCap {
+			for _, name := range kin.spec.MemberNames {
+				if strings.EqualFold(name, kin.spec.LeaderName) {
+					continue
+				}
+				target := c.roleSnapshot(name)
+				if target == nil || !target.online || kinInviteSkipReason(target, c.config) != "" {
+					continue
+				}
+				attempt := kin.invited[strings.ToLower(name)]
+				if attempt.generation == target.snapshot.Generation &&
+					!attempt.sentAt.IsZero() && now.Sub(attempt.sentAt) < c.config.SyncTimeout {
+					continue
+				}
+				return true
+			}
+		}
+		return kin.lastRefresh.IsZero() || now.Sub(kin.lastRefresh) >= c.config.RefreshInterval
 	}
 
 	if roster.Occupancy() < c.config.ServerKinCap {
@@ -308,21 +342,35 @@ func (c *Coordinator) kinPostCreateTaskPending(kin *kinRuntime, leader *roleStat
 				continue
 			}
 			target := c.roleSnapshot(name)
-			if target != nil && target.online && kinInviteSkipReason(target, c.config) == "" {
-				return true
+			if target == nil || !target.online || kinInviteSkipReason(target, c.config) != "" {
+				continue
 			}
+			attempt := kin.invited[strings.ToLower(name)]
+			if attempt.generation == target.snapshot.Generation &&
+				!attempt.sentAt.IsZero() && now.Sub(attempt.sentAt) < c.config.SyncTimeout {
+				continue
+			}
+			return true
 		}
 	}
 
+	if !kin.lastPromote.IsZero() && now.Sub(kin.lastPromote) < c.config.PromoteInterval {
+		return false
+	}
+	hasSignedMember := false
 	for _, member := range roster.Members {
 		if member.Figure != gskin.FigureSigned {
 			continue
 		}
+		hasSignedMember = true
 		if asked := kin.asked[member.MemberID]; !asked.IsZero() &&
 			now.Sub(asked) < c.config.SyncTimeout {
-			return true
+			continue
 		}
-		return kin.lastPromote.IsZero() || now.Sub(kin.lastPromote) >= c.config.PromoteInterval
+		return true
+	}
+	if hasSignedMember {
+		return false
 	}
 
 	postconditionsMet := len(c.missingKinMembers(kin, roster)) == 0 ||
@@ -346,7 +394,7 @@ func (c *Coordinator) kinPostCreateTaskPending(kin *kinRuntime, leader *roleStat
 	}
 	if kin.assistantMemberID == desired.MemberID && !kin.assistantAsked.IsZero() &&
 		now.Sub(kin.assistantAsked) < c.config.SyncTimeout {
-		return true
+		return false
 	}
 	return kin.lastAssistant.IsZero() || now.Sub(kin.lastAssistant) >= c.config.AssistantCooldown
 }
@@ -384,7 +432,7 @@ func (c *Coordinator) tongTaskPending(state *roleState, now time.Time) (bool, st
 			return true, "tong_release"
 		}
 		if tong.state < tongInviteKins || tong.state == tongBlocked ||
-			c.tongPostCreateTaskPending(tong, state) {
+			c.tongPostCreateTaskPending(tong, state, now) {
 			return true, fmt.Sprintf("tong_%s", tong.state.String())
 		}
 		return false, ""
@@ -412,12 +460,44 @@ func (c *Coordinator) tongTaskPending(state *roleState, now time.Time) (bool, st
 	}
 }
 
-func (c *Coordinator) tongPostCreateTaskPending(tong *tongRuntime, master *roleState) bool {
+func (c *Coordinator) tongPostCreateTaskPending(tong *tongRuntime, master *roleState, now time.Time) bool {
 	snapshot := master.snapshot
-	kins := snapshot.TongKins
-	if kins == nil || snapshot.TongBase != nil &&
-		!strings.EqualFold(snapshot.TongBase.Name, tong.spec.Name) {
+	if !tong.masterDispersed && snapshot.HasPosition {
 		return true
+	}
+	kins := snapshot.TongKins
+	if snapshot.TongBase != nil && !strings.EqualFold(snapshot.TongBase.Name, tong.spec.Name) {
+		return true
+	}
+	if kins == nil {
+		joined := 0
+		for _, kinName := range tong.spec.KinNames {
+			kinSpec, ok := c.catalog.Kin(kinName)
+			if !ok {
+				continue
+			}
+			if target := c.roleSnapshot(kinSpec.LeaderName); target != nil &&
+				target.snapshot.Kin.TongID == snapshot.Kin.TongID {
+				joined++
+			}
+		}
+		if joined < c.config.TongKinCap {
+			for _, kinName := range tong.spec.KinNames {
+				kinSpec, ok := c.catalog.Kin(kinName)
+				if !ok {
+					continue
+				}
+				target := c.roleSnapshot(kinSpec.LeaderName)
+				if !tongAdmitCandidate(target) {
+					continue
+				}
+				if last := tong.invited[strings.ToLower(kinName)]; !last.IsZero() && now.Sub(last) < c.config.InviteTTL {
+					continue
+				}
+				return true
+			}
+		}
+		return tong.lastRefresh.IsZero() || now.Sub(tong.lastRefresh) >= c.config.RefreshInterval
 	}
 
 	if kins.Count() < c.config.TongKinCap {
@@ -430,11 +510,13 @@ func (c *Coordinator) tongPostCreateTaskPending(tong *tongRuntime, master *roleS
 				continue
 			}
 			target := c.roleSnapshot(kinSpec.LeaderName)
-			if target != nil && target.online && target.snapshot.PlayerID != 0 &&
-				target.snapshot.Kin.KinID != 0 && target.snapshot.Kin.Figure == gskin.FigureCaptain &&
-				target.snapshot.Kin.TongID == 0 {
-				return true
+			if !tongAdmitCandidate(target) {
+				continue
 			}
+			if last := tong.invited[strings.ToLower(kinName)]; !last.IsZero() && now.Sub(last) < c.config.InviteTTL {
+				continue
+			}
+			return true
 		}
 	}
 
@@ -471,7 +553,10 @@ func (c *Coordinator) tongPostCreateTaskPending(tong *tongRuntime, master *roleS
 	}
 	_, hasCaptain := vice.Captain()
 	if !hasCaptain {
-		return false
+		return tong.lastRefresh.IsZero() || now.Sub(tong.lastRefresh) >= c.config.RefreshInterval
+	}
+	if !tong.lastAppoint.IsZero() && now.Sub(tong.lastAppoint) < c.config.SyncTimeout {
+		return tong.lastRefresh.IsZero() || now.Sub(tong.lastRefresh) >= c.config.RefreshInterval
 	}
 	return true
 }

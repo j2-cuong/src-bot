@@ -25,9 +25,9 @@ const progressionWaveStageStall = 120 * time.Second
 //
 // 120 giây là hạn của những bước đo bằng ảnh chụp — chế đồ, cường hoá, phi
 // phong — nơi "quá hạn" thật sự có nghĩa là server không trả biên nhận. Du Long
-// thì khác: một lượt là một lần vào phòng đứng đủ mười tới mười bốn phút
-// (youlongDwellMinimum + youlongDwellJitter), nên 120 giây LUÔN hết hạn trước
-// khi nhân vật kịp đi ra.
+// thì khác: một lượt gồm đọc sổ, vào phòng, phát nhiều dòng thưởng có biên nhận
+// riêng rồi chủ động rời trước timer sáu phút của server, nên 120 giây vẫn hết
+// hạn trước một lượt hợp lệ.
 //
 // Đo trên log 24/08/2026 với bản đánh NPC cũ: cả 144 nhân vật đều đi qua bước
 // này bằng PROGRESSION_STAGE stalled_from=youlong — không một ai xong Du Long,

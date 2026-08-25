@@ -3,6 +3,7 @@ package botbehavior
 import (
 	"strings"
 	"sync"
+	"time"
 )
 
 // dailyRoleMemory nhớ tiến độ NGÀY của từng nhân vật trong cả tiến trình.
@@ -22,11 +23,25 @@ import (
 var dailyRoleMemory = struct {
 	mu      sync.Mutex
 	entries map[string]dailyRoleEntry
-}{entries: make(map[string]dailyRoleEntry)}
+	grants  map[string]dailyGrantEntry
+}{
+	entries: make(map[string]dailyRoleEntry),
+	grants:  make(map[string]dailyGrantEntry),
+}
 
 type dailyRoleEntry struct {
 	day   string
 	value int32
+}
+
+// dailyGrantEntry fences a queue request across reconnects in the same bot
+// process. GameServer accepts one grant row for five minutes, so losing this
+// identity would allow a second row to overlap the first one.
+type dailyGrantEntry struct {
+	day       string
+	requestID string
+	issuedAt  time.Time
+	before    int
 }
 
 func dailyRoleKey(role, key string) string {
@@ -66,6 +81,49 @@ func addDailyRoleValue(role, key, day string, delta int32) int32 {
 	return entry.value
 }
 
+// reconcileDailyRoleCounter folds a monotonic server counter into one daily
+// total. The first observation establishes a baseline; initialDelta is used
+// only when that first observation is itself a mutation receipt. Older,
+// out-of-order observations never move the watermark backwards.
+func reconcileDailyRoleCounter(role, totalKey, watermarkKey, day string,
+	observed, initialDelta int32) (total, delta int32) {
+
+	if strings.TrimSpace(role) == "" || totalKey == "" || watermarkKey == "" ||
+		day == "" || observed < 0 {
+		return 0, 0
+	}
+	if initialDelta < 0 {
+		initialDelta = 0
+	}
+	if initialDelta > observed {
+		initialDelta = observed
+	}
+
+	totalMapKey := dailyRoleKey(role, totalKey)
+	watermarkMapKey := dailyRoleKey(role, watermarkKey)
+	dailyRoleMemory.mu.Lock()
+	defer dailyRoleMemory.mu.Unlock()
+
+	totalEntry := dailyRoleMemory.entries[totalMapKey]
+	if totalEntry.day != day {
+		totalEntry = dailyRoleEntry{day: day}
+	}
+	watermark := dailyRoleMemory.entries[watermarkMapKey]
+	if watermark.day != day {
+		watermark = dailyRoleEntry{day: day, value: observed}
+		delta = initialDelta
+	} else if observed > watermark.value {
+		delta = observed - watermark.value
+		watermark.value = observed
+	}
+	if delta > 0 {
+		totalEntry.value += delta
+	}
+	dailyRoleMemory.entries[totalMapKey] = totalEntry
+	dailyRoleMemory.entries[watermarkMapKey] = watermark
+	return totalEntry.value, delta
+}
+
 // markDailyRoleDone đặt cờ "việc này đã làm hôm nay". Chỉ tiến, không lùi.
 func markDailyRoleDone(role, key, day string) {
 	if recallDailyRoleValue(role, key, day) == 0 {
@@ -75,4 +133,42 @@ func markDailyRoleDone(role, key, day string) {
 
 func dailyRoleDone(role, key, day string) bool {
 	return recallDailyRoleValue(role, key, day) > 0
+}
+
+func recallDailyGrant(role, key, day string) (dailyGrantEntry, bool) {
+	if strings.TrimSpace(role) == "" || key == "" || day == "" {
+		return dailyGrantEntry{}, false
+	}
+	dailyRoleMemory.mu.Lock()
+	entry, found := dailyRoleMemory.grants[dailyRoleKey(role, key)]
+	dailyRoleMemory.mu.Unlock()
+	if !found || entry.day != day || entry.requestID == "" || entry.issuedAt.IsZero() {
+		return dailyGrantEntry{}, false
+	}
+	return entry, true
+}
+
+func rememberDailyGrant(role, key, day, requestID string, issuedAt time.Time, before int) {
+	if strings.TrimSpace(role) == "" || key == "" || day == "" || requestID == "" ||
+		issuedAt.IsZero() {
+		return
+	}
+	dailyRoleMemory.mu.Lock()
+	dailyRoleMemory.grants[dailyRoleKey(role, key)] = dailyGrantEntry{
+		day: day, requestID: requestID, issuedAt: issuedAt, before: before,
+	}
+	dailyRoleMemory.mu.Unlock()
+}
+
+func clearDailyGrant(role, key, day, requestID string) {
+	if strings.TrimSpace(role) == "" || key == "" || day == "" {
+		return
+	}
+	mapKey := dailyRoleKey(role, key)
+	dailyRoleMemory.mu.Lock()
+	entry, found := dailyRoleMemory.grants[mapKey]
+	if found && entry.day == day && (requestID == "" || entry.requestID == requestID) {
+		delete(dailyRoleMemory.grants, mapKey)
+	}
+	dailyRoleMemory.mu.Unlock()
 }

@@ -44,6 +44,10 @@ type Organizer struct {
 	generation uint64
 	registered bool
 
+	// selfPlayerID nhớ PlayerID của chính bot sau khi đã dò ra được bằng đường
+	// vòng. Xem resolveSelfPlayerID.
+	selfPlayerID gsscript.PlayerID
+
 	// Nhu cầu ghép PT/bang gấp do chế độ tập kết PK đang bật.
 	rallyNeedTeam   bool
 	rallyPriorityAt time.Time
@@ -363,6 +367,7 @@ func (o *Organizer) TaskPending(now time.Time) (bool, string) {
 	if !o.Active() {
 		return false, ""
 	}
+	defer o.drainEvents()
 	if o.pendingMemoValid && o.pendingMemoAt.Equal(now) {
 		return o.pendingMemoOK, o.pendingMemoReason
 	}
@@ -429,6 +434,7 @@ func (o *Organizer) Close() {
 		return
 	}
 	o.coordinator.Unregister(o.role, o.generation)
+	o.drainEvents()
 	o.registered = false
 	o.pendingPlan = nil
 	o.holding = false
@@ -441,6 +447,7 @@ func (o *Organizer) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	if o == nil || !o.registered {
 		return false
 	}
+	defer o.drainEvents()
 	o.invalidateTaskPendingMemo()
 	switch packet.Protocol {
 	case gsfriend.ProtocolApplyS2C:
@@ -731,6 +738,7 @@ func (o *Organizer) HandleScriptCallback(event gsscript.CallbackEvent, now time.
 	if o == nil || !o.registered {
 		return false
 	}
+	defer o.drainEvents()
 	o.invalidateTaskPendingMemo()
 	o.onCallback(event, "s2c_scriptcall", now)
 	return true
@@ -958,6 +966,7 @@ func (o *Organizer) TickForTask(taskID TaskID, now time.Time) bool {
 		plan.Packets = plan.Packets[1:]
 		if len(plan.Packets) == 0 {
 			o.coordinator.ConfirmPlanSent(o.role, o.generation, *plan, now)
+			o.drainEvents()
 		}
 		return true
 	}
@@ -1151,7 +1160,68 @@ func (o *Organizer) snapshot() organization.Snapshot {
 		snapshot.Y = self.Position.Y
 		snapshot.HasPosition = true
 	}
+	if snapshot.PlayerID == 0 {
+		snapshot.PlayerID = o.resolveSelfPlayerID()
+	}
 	return snapshot
+}
+
+// resolveSelfPlayerID tìm PlayerID của CHÍNH bot khi luồng đồng bộ thế giới
+// chưa cấp được nó.
+//
+// world.Self().PlayerID chỉ học được từ dwOwnerId trong gói npc sync, mà gói đó
+// server chỉ gửi theo region (SendDataToNearRegion) và mỗi khung hình chỉ một
+// npc. Một nhân vật xui khung hình có thể chạy cả phiên mà chưa từng nhận gói
+// sync CỦA CHÍNH NÓ: mọi thứ khác vẫn đúng — cấp, phe, map, tổ đội — chỉ riêng
+// PlayerID đứng ở 0.
+//
+// Hậu quả không hề nhỏ: coordinator lấy PlayerID từ ảnh chụp này, và
+// kinInviteSkipReason bỏ qua mọi mục tiêu có PlayerID = 0 với lý do
+// player_id_missing. Tộc trưởng bỏ qua người đó VĨNH VIỄN, tộc không bao giờ
+// đủ người, rồi bang đứng ở own_kin_state=wait_self cũng vĩnh viễn.
+//
+// Đo trên soak 25/08: đúng 3 nhân vật (LýTầmHoan, TiểuHồng, DiệpKhai) dính
+// player_id_missing với online=true level=80 camp hợp lệ; hai trong số đó khoá
+// chết tộc NguyệtHoa và bang VânMộng suốt phiên.
+//
+// Danh sách tổ đội và danh sách tộc đều mang CẶP (PlayerID, tên) của mọi thành
+// viên, kể cả chính mình. Đối chiếu theo tên là đường vòng không tốn gói nào.
+func (o *Organizer) resolveSelfPlayerID() gsscript.PlayerID {
+	if o == nil || o.role == "" {
+		return 0
+	}
+	if o.selfPlayerID != 0 {
+		return o.selfPlayerID
+	}
+	resolved, source := uint32(0), ""
+	if o.team != nil {
+		for _, member := range o.team.Members() {
+			if member.PlayerID != 0 && strings.EqualFold(member.Name, o.role) {
+				resolved, source = member.PlayerID, "team_roster"
+				break
+			}
+		}
+	}
+	if resolved == 0 && o.kinRoster != nil {
+		for _, member := range o.kinRoster.Members {
+			if member.PlayerID != 0 && strings.EqualFold(member.Name, o.role) {
+				resolved, source = uint32(member.PlayerID), "kin_roster"
+				break
+			}
+		}
+	}
+	if resolved == 0 {
+		return 0
+	}
+	o.selfPlayerID = gsscript.PlayerID(resolved)
+	if o.team != nil {
+		o.team.SetSelfPlayerID(resolved)
+	}
+	if o.log != nil {
+		o.log.Event("ORG_SELF_PLAYER_ID_RECOVERED", "player_id", resolved,
+			"source", source, "generation", o.generation)
+	}
+	return o.selfPlayerID
 }
 
 func (o *Organizer) refreshMembershipFromViews() {
@@ -1205,14 +1275,16 @@ func (o *Organizer) applyAuthoritativeMembership(state gskin.State, source strin
 			"kin_id", uint32(state.KinID), "member_id", uint32(state.MemberID),
 			"tong_id", uint32(state.TongID), "figure", state.Figure.Name())
 	}
+	o.drainEvents()
 }
 
-// drainEvents ghi các sự kiện coordinator sinh ra vào log của phiên này.
-//
-// Coordinator không tự ghi vì nó dùng chung cho mọi phiên; phiên nào lấy được
-// trước thì ghi, và tất cả cùng đi qua một đường ghi file duy nhất.
+// drainEvents writes only events owned by this role. The coordinator is shared
+// by every session, so a global drain would attach the wrong bot/task identity.
 func (o *Organizer) drainEvents() {
-	for _, event := range o.coordinator.DrainEvents() {
+	if o == nil || o.coordinator == nil || o.log == nil {
+		return
+	}
+	for _, event := range o.coordinator.DrainEventsFor(o.role) {
 		o.log.Event(event.Name, event.Fields...)
 	}
 }

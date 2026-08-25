@@ -59,6 +59,24 @@ type Equipper struct {
 	idleRevision uint64
 	idleKnown    bool
 
+	// profileIdleRevision/profileIdleKnown là bản sao của cặp trên cho vòng quét
+	// TickMinimumCombatProfile.
+	//
+	// Vì sao cần bản riêng: cặp idleRevision chỉ được ghi cho vòng quét ĐẦY ĐỦ,
+	// nên nhánh sửa hồ sơ chiến đấu tối thiểu — nhánh chạy khi onboard_phase =
+	// profile_repair_pending — không bao giờ có cách nào nói "đã soi hết, không
+	// mặc được gì". Kết quả là đúng cái livelock hai-thước-đo mà idleRevision
+	// sinh ra để chặn, chỉ ở một bản sao khác:
+	// reconcileMinimumCombatProfileEquip trả READY vì
+	// snapshotDirectCombatProfileUpgradeSlots thấy món tốt hơn, còn vòng quét
+	// lọc thêm bằng ma trận cường hoá +8 rồi bỏ qua chính món đó.
+	//
+	// Đo trên soak 25/08: Raiden (char_id=f9e4143a4ed5) đứng ở
+	// onboard_phase=profile_repair_pending với equipped=0 suốt phiên, kèm 11
+	// dòng EQUIP_CRAFTED_SKIPPED reason=not_f8_orange_4_percent.
+	profileIdleRevision uint64
+	profileIdleKnown    bool
+
 	// waiting covers the whole transaction, from request through authoritative
 	// inventory confirmation. A successful receipt alone must not release the
 	// item lane because a resend on stale positions can swap the equipment back.
@@ -654,6 +672,11 @@ func (e *Equipper) scan(now time.Time, state gschar.State, allowedSlots map[uint
 	if allowedSlots == nil && minimumEnhanceCapacity == 0 {
 		e.idleRevision = inventoryRevision
 		e.idleKnown = true
+		return
+	}
+	if minimumEnhanceCapacity == minimumCombatEnhanceTarget {
+		e.profileIdleRevision = inventoryRevision
+		e.profileIdleKnown = true
 	}
 }
 
@@ -663,6 +686,8 @@ func (e *Equipper) clearIdleScan() {
 	}
 	e.idleRevision = 0
 	e.idleKnown = false
+	e.profileIdleRevision = 0
+	e.profileIdleKnown = false
 }
 
 // IdleForCurrentInventory đúng khi vòng quét ĐẦY ĐỦ gần nhất đã soi hết đúng
@@ -672,6 +697,22 @@ func (e *Equipper) IdleForCurrentInventory() bool {
 		return false
 	}
 	return e.inventory.Revision() == e.idleRevision
+}
+
+// IdleForMinimumCombatProfile đúng khi vòng quét hồ sơ chiến đấu tối thiểu gần
+// nhất đã soi hết đúng ảnh túi hiện tại và không tìm được món nào mặc được.
+//
+// Một vòng quét ĐẦY ĐỦ kết luận "không có gì" cũng đủ trả lời câu hỏi hẹp hơn
+// này: tập ô của nó bao trùm mười ô bắt buộc.
+func (e *Equipper) IdleForMinimumCombatProfile() bool {
+	if e == nil || e.waiting || e.inventoryDirty || e.inventory == nil {
+		return false
+	}
+	revision := e.inventory.Revision()
+	if e.profileIdleKnown && revision == e.profileIdleRevision {
+		return true
+	}
+	return e.idleKnown && revision == e.idleRevision
 }
 
 func exactWornEquipmentSlot(item gsitem.Item) (uint8, bool) {

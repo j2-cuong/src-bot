@@ -6,6 +6,25 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsactivity"
 )
 
+// phase6GatherGiveUp là ĐÁY của cổng tập hợp trước khi đánh.
+//
+// phase6CombatGatherBlockReason phụ thuộc vào TrainingController.CombatReady()
+// và vào vị trí của những nhân vật KHÁC. Cả hai đều có thể không bao giờ đúng:
+// đo trên log 25/08/2026, chỉ 11/144 nhân vật từng vào được pha training
+// "active", nên 133 nhân vật còn lại nhận "training_gathering" vĩnh viễn và
+// FUTURE_COMBAT_CAST bị PARK cả phiên. Kết quả: 144/144 nhân vật dính
+// block_reason=training_gathering, mà chỉ 18/144 từng gửi được một đòn.
+//
+// trainingRosterGatherGiveUp đã đặt đáy cho MỘT nhánh (đội hình trong leash),
+// nhưng nhánh "chưa vào được pha active" thì không có đáy nào. Một cổng phụ
+// thuộc vai khác thì phải có đáy — nếu không, một nhân vật kẹt ở bước tạo info
+// khoá chết cả PT.
+//
+// Mở cổng KHÔNG làm PT tan hàng: bộ chọn mục tiêu vẫn quét quanh đội trưởng
+// trong phase6HardLeashRadius, nên ai đứng xa vẫn không tìm được ứng viên nào.
+// Ai đã đứng đúng chỗ thì được đánh.
+const phase6GatherGiveUp = 90 * time.Second
+
 // phase6ContextBlockReason closes the gap between the generic task adapters
 // and the independently registered Phase 6 controllers. Lifecycle reducers
 // remain live, but no fresh combat mutation may overlap a business context.
@@ -78,10 +97,46 @@ func (b *Bot) phase6ImmediateCombatTarget(snapshot ServerSnapshot, now time.Time
 // phase6CombatGatherBlockReason is the hard formation gate for team PK. Solo
 // PK remains immediate; a team first follows its leader and reaches its rally
 // point, while members may keep fighting in place when the leader is dead.
+//
+// Cổng này CÓ ĐÁY, xem phase6GatherGiveUp.
 func (b *Bot) phase6CombatGatherBlockReason(snapshot ServerSnapshot, now time.Time) string {
 	if b == nil {
 		return "bot_unavailable"
 	}
+	reason := b.phase6RawGatherBlockReason(snapshot, now)
+	if reason == "" {
+		b.phase6GatherBlockSince = time.Time{}
+		b.phase6GatherAbandoned = false
+		return ""
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if b.phase6GatherAbandoned {
+		return ""
+	}
+	// Đồng hồ chạy theo quãng BỊ CHẶN LIÊN TỤC, không theo từng lý do. Ba lý do
+	// dưới đây thay phiên nhau trả về khi đội hình nhấp nháy, nên đếm riêng
+	// từng lý do là đồng hồ không bao giờ chạy hết.
+	if b.phase6GatherBlockSince.IsZero() {
+		b.phase6GatherBlockSince = now
+	}
+	if now.Sub(b.phase6GatherBlockSince) < phase6GatherGiveUp {
+		return reason
+	}
+	b.phase6GatherAbandoned = true
+	if b.log != nil {
+		b.log.Event("COMBAT_GATHER_GATE_ABANDONED",
+			"last_reason", reason,
+			"waited", now.Sub(b.phase6GatherBlockSince).String(),
+			"in_team", snapshot.Organization.Team.InTeam,
+			"map_id", snapshot.Character.MapID, "outbound", false)
+	}
+	return ""
+}
+
+// phase6RawGatherBlockReason là cổng gốc, chưa có đáy.
+func (b *Bot) phase6RawGatherBlockReason(snapshot ServerSnapshot, now time.Time) string {
 	if b.rallyOwnsMovement() && !b.rallyCombatAdmissionOpen(now) {
 		return "rally_gathering"
 	}

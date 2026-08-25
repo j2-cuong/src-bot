@@ -170,7 +170,18 @@ type manualKinInvite struct {
 type kinInviteSkip struct {
 	generation uint64
 	reason     string
+	loggedAt   time.Time
 }
+
+// kinInviteSkipRelogInterval buộc một lý do bỏ qua DAI DẲNG phải nói lại.
+//
+// Bản cũ chỉ ghi log khi cặp (generation, reason) đổi. Generation là số lần vào
+// game, nên một nhân vật online liên tục giữ nguyên generation cả phiên: lý do
+// bỏ qua được ghi ĐÚNG MỘT LẦN rồi im lặng mãi mãi. Trên soak 25/08, hai nhân
+// vật không bao giờ vào được tộc chỉ để lại đúng một dòng ORG_KIN_INVITE_SKIP
+// mỗi người — nhìn vào log thì tưởng là sự cố thoáng qua, trong khi nó khoá
+// chết cả một tộc và một bang suốt phiên.
+const kinInviteSkipRelogInterval = 2 * time.Minute
 
 type kinInviteAttempt struct {
 	sentAt     time.Time
@@ -1294,7 +1305,7 @@ func (c *Coordinator) stepKinInvite(kin *kinRuntime, leader *roleState,
 			continue
 		}
 		if reason := kinInviteSkipReason(state, c.config); reason != "" {
-			c.noteKinInviteSkip(kin, leader, state, reason)
+			c.noteKinInviteSkip(kin, leader, state, reason, now)
 			continue
 		}
 		kin.clearInviteSkip(name)
@@ -1411,14 +1422,10 @@ func (c *Coordinator) stepKinManualInvite(kin *kinRuntime, leader *roleState,
 			kin.manualInvites = kin.manualInvites[1:]
 			continue
 		}
-		pending.Attempts++
-		pending.LastSent = now
-		c.log("ORG_INVITE_SENT", "type", "kin_manual", "kin", kin.spec.Name,
-			"leader", leader.info.RoleName, "target", pending.Name,
-			"target_player_id", uint32(pending.PlayerID),
-			"attempt", pending.Attempts, "requested_by", pending.RequestBy)
 		return Plan{Packets: [][]byte{packet}, State: kinInviteMembers.String(),
-			Reason: "manual_invite"}, false
+			Reason: "manual_invite",
+			KinMutation: KinMutation{Kind: KinMutationManualInvite,
+				PlayerID: pending.PlayerID, Target: pending.Name}}, false
 	}
 	return Plan{}, true
 }
@@ -1470,7 +1477,7 @@ func (c *Coordinator) stepKinInviteWithoutRoster(kin *kinRuntime, leader *roleSt
 			continue
 		}
 		if reason := kinInviteSkipReason(state, c.config); reason != "" {
-			c.noteKinInviteSkip(kin, leader, state, reason)
+			c.noteKinInviteSkip(kin, leader, state, reason, now)
 			continue
 		}
 		kin.clearInviteSkip(name)
@@ -1510,18 +1517,21 @@ func kinInviteSkipReason(state *roleState, config Config) string {
 	}
 }
 
-func (c *Coordinator) noteKinInviteSkip(kin *kinRuntime, leader, target *roleState, reason string) {
+func (c *Coordinator) noteKinInviteSkip(kin *kinRuntime, leader, target *roleState,
+	reason string, now time.Time) {
 	if kin.inviteSkipReasons == nil {
 		kin.inviteSkipReasons = make(map[string]kinInviteSkip)
 	}
 	key := strings.ToLower(target.info.RoleName)
 	previous := kin.inviteSkipReasons[key]
-	if previous.generation == target.snapshot.Generation && previous.reason == reason {
+	if previous.generation == target.snapshot.Generation && previous.reason == reason &&
+		!previous.loggedAt.IsZero() && now.Sub(previous.loggedAt) < kinInviteSkipRelogInterval {
 		return
 	}
 	kin.inviteSkipReasons[key] = kinInviteSkip{
 		generation: target.snapshot.Generation,
 		reason:     reason,
+		loggedAt:   now,
 	}
 	c.log("ORG_KIN_INVITE_SKIP", "kin", kin.spec.Name,
 		"leader", leader.info.RoleName, "target", target.info.RoleName,

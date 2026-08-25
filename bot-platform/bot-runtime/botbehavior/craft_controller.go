@@ -336,8 +336,11 @@ type CraftController struct {
 	blockedReason string
 	blockedAt     time.Time
 	blockStrikes  int
-	nextActionAt  time.Time
-	actionRetry   time.Duration
+	// idleSince là lúc trạng thái quan sát được của chuỗi chế đồ đứng yên lần
+	// gần nhất. Xem craftNoProgressTimeout.
+	idleSince    time.Time
+	nextActionAt time.Time
+	actionRetry  time.Duration
 
 	autoEquipmentCount    int
 	autoShellCount        int
@@ -888,7 +891,125 @@ func (c *CraftController) Handle(packet gsprotocol.Packet, now time.Time) bool {
 }
 
 // Tick advances at most one external request or one recipe packet.
+// craftNoProgressTimeout là khoảng thời gian một chuỗi chế đồ được phép KHÔNG
+// đổi bất kỳ trạng thái quan sát được nào trước khi bị coi là đứng.
+//
+// Vì sao phải có: một nửa số nhánh `return false` trong tickOnce là IM LẶNG —
+// không sự kiện, không backoff, không đổi trạng thái. Bộ điều phối thì vẫn thấy
+// crafter Busy() nên vẫn trả READY mỗi 500 ms, rồi bước chạy trả WAITING_RECEIPT
+// vì Active() đúng. Kết quả là vòng quay nóng 2 Hz GIỮ NGUYÊN làn vật phẩm.
+//
+// Đo trên soak 25/08: Raiden (char_id=f9e4143a4ed5) quay đúng cặp
+// craft_controller_step_due -> craft_current_equipment_step_pending suốt 17,5
+// phút với "wait=0 remaining=1 recipe=928 request=" không đổi một chữ, 6.032
+// TASK_STATE_CHANGE sau mốc 13:13, làn vật phẩm không bao giờ nhả nên
+// ENHANCE_EQUIPMENT và cả FORGE không bao giờ tới lượt. Nhân vật đứng chết ở
+// tạp hoá Thành Đô Phủ.
+//
+// Đo bằng THỜI GIAN chứ không bằng số lần gọi: Tick được gọi từ hai nơi có nhịp
+// khác hẳn nhau — bước của task (500 ms) và vòng giữ-yên-cho-vật-phẩm trong
+// bot.go chạy theo khung hình. Đếm số lần gọi thì cùng một ngưỡng có nghĩa là
+// hai mươi giây ở nơi này và hai giây ở nơi kia.
+//
+// Ba mươi giây rộng hơn mọi khoảng nghỉ hợp lệ của nhánh KHÔNG chờ biên nhận
+// (những nhánh có chờ đã bị loại ở craftIdleWatchApplies), và vẫn ngắn hơn
+// nhiều so với việc đứng chết cả phiên. Hết ngưỡng thì đi qua block() — tức có
+// backoff 10 giây, có sự kiện, và sau craftBlockStrikeLimit lần thì abort() nhả
+// làn vật phẩm.
+const craftNoProgressTimeout = 30 * time.Second
+
+// craftProgressFingerprint là toàn bộ trạng thái quan sát được của một lượt chế
+// đồ. Bất kỳ tiến triển thật nào cũng đổi ít nhất một trường.
+//
+// nextActionAt CỐ Ý không nằm trong này: nhánh giới hạn gói đẩy nó lên
+// now+500ms mỗi lần gọi, nên tính nó vào thì bộ dò đứng máy không bao giờ bắt
+// được đúng cái vòng lặp nó sinh ra.
+type craftProgressFingerprint struct {
+	waiting           craftWait
+	goalKind          craftGoalKind
+	goalRemaining     int
+	goalAttempts      int
+	hasSelected       bool
+	selectedRecipe    uint16
+	batchAttemptsLeft int
+	recycleIndex      int
+	recycleCount      int
+	waitRequestID     string
+	stationReady      bool
+	blockStrikes      int
+	inventoryRevision uint64
+}
+
+func (c *CraftController) progressFingerprint() craftProgressFingerprint {
+	fingerprint := craftProgressFingerprint{
+		waiting:           c.waiting,
+		hasSelected:       c.hasSelected,
+		batchAttemptsLeft: c.batchAttemptsLeft,
+		recycleIndex:      c.recycleIndex,
+		recycleCount:      len(c.recycleIDs),
+		waitRequestID:     c.waitRequestID,
+		stationReady:      c.stationReady,
+		blockStrikes:      c.blockStrikes,
+	}
+	if c.hasSelected {
+		fingerprint.selectedRecipe = c.selected.ID
+	}
+	if c.goal != nil {
+		fingerprint.goalKind = c.goal.kind
+		fingerprint.goalRemaining = c.goal.remaining
+		fingerprint.goalAttempts = c.goal.attempts
+	}
+	if c.inventory != nil {
+		fingerprint.inventoryRevision = c.inventory.Revision()
+	}
+	return fingerprint
+}
+
+// craftIdleWatchApplies cho biết bộ dò đứng máy có được phép chạy ở nhịp này
+// không.
+//
+// Chỉ canh chừng đúng cái vòng lặp IM LẶNG: crafter đang bận, KHÔNG chờ biên
+// nhận hay quầy hay nguyên liệu (mọi giá trị waiting khác craftWaitNone đều đã
+// có hạn chót riêng và sự kiện riêng), và cũng không đang đi bộ. Đi bộ tới quầy
+// đổi vị trí chứ không đổi trạng thái crafter, mà bộ điều phối đã trả
+// craft_*_station_pending cho nó rồi.
+func (c *CraftController) craftIdleWatchApplies() bool {
+	return c.busy() && c.waiting == craftWaitNone &&
+		(c.mover == nil || !c.mover.Busy())
+}
+
+// Tick chạy một nhịp của chuỗi chế đồ và canh chừng chính nó: nếu trạng thái
+// quan sát được đứng yên quá craftNoProgressTimeout thì chuyển sang backoff có
+// sự kiện thay vì quay nóng im lặng.
 func (c *CraftController) Tick(now time.Time) bool {
+	if c == nil {
+		return false
+	}
+	before := c.progressFingerprint()
+	acted := c.tickOnce(now)
+	if !c.craftIdleWatchApplies() || c.progressFingerprint() != before {
+		c.idleSince = time.Time{}
+		return acted
+	}
+	if c.idleSince.IsZero() {
+		c.idleSince = now
+		return acted
+	}
+	idleFor := now.Sub(c.idleSince)
+	if idleFor < craftNoProgressTimeout {
+		return acted
+	}
+	c.idleSince = time.Time{}
+	c.event("CRAFT_NO_PROGRESS", "goal", c.GoalKind(),
+		"recipe", before.selectedRecipe, "remaining", before.goalRemaining,
+		"batch_left", before.batchAttemptsLeft, "station_ready", before.stationReady,
+		"recycle_index", before.recycleIndex, "recycle_count", before.recycleCount,
+		"idle_seconds", int(idleFor.Seconds()))
+	c.block(now, "craft_no_progress")
+	return true
+}
+
+func (c *CraftController) tickOnce(now time.Time) bool {
 	if !c.busy() || c.send == nil || c.character == nil || c.inventory == nil {
 		return false
 	}
@@ -1893,8 +2014,14 @@ func (c *CraftController) reconcileAdminReceipt(now time.Time) bool {
 	c.waitPollAt = now.Add(craftAdminPollInterval)
 	status, detail, tracking := inspectAdminOperation(c.operations, c.waitRequestID)
 	found := tracking == adminOperationTrackingReceipt
-	if tracking == adminOperationTrackingMissing && now.Sub(c.waitSince) >= craftOperationTimeout {
-		c.event("CRAFT_ADMIN_TIMEOUT", "request", c.waitRequestID)
+	// Hạn chót áp cho MỌI trạng thái không phải biên nhận. Một request đứng ở
+	// adminOperationTrackingPending, hoặc Unknown vì cầu nối không cài
+	// AdminOperationPendingReader, thì nhánh cũ (chỉ Missing) không bao giờ chạm
+	// tới hạn chót và chuỗi chế đồ treo vĩnh viễn trong khi vẫn GIỮ làn vật phẩm.
+	if !found && now.Sub(c.waitSince) >= craftOperationTimeout {
+		c.event("CRAFT_ADMIN_TIMEOUT", "request", c.waitRequestID,
+			"tracking", int(tracking),
+			"waited_seconds", int(now.Sub(c.waitSince).Seconds()))
 		c.abort(now, "admin_result_timeout")
 		return false
 	}
@@ -2607,8 +2734,12 @@ func (c *CraftController) reconcileRecycleReceipt(now time.Time) bool {
 	c.waitPollAt = now.Add(craftAdminPollInterval)
 	status, detail, tracking := inspectAdminOperation(c.operations, c.waitRequestID)
 	found := tracking == adminOperationTrackingReceipt
-	if tracking == adminOperationTrackingMissing && now.Sub(c.waitSince) >= craftOperationTimeout {
-		c.event("CRAFT_RECYCLE_TIMEOUT", "request", c.waitRequestID)
+	// Cùng lý do như reconcileAdminWait: chỉ bắt Missing là bỏ sót đúng trạng
+	// thái hay treo nhất.
+	if !found && now.Sub(c.waitSince) >= craftOperationTimeout {
+		c.event("CRAFT_RECYCLE_TIMEOUT", "request", c.waitRequestID,
+			"tracking", int(tracking),
+			"waited_seconds", int(now.Sub(c.waitSince).Seconds()))
 		c.abort(now, "craft_recycle_receipt_timeout")
 		return false
 	}

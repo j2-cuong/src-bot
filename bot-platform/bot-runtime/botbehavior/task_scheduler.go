@@ -64,6 +64,27 @@ type TaskScheduler struct {
 	// task_stall_watchdog.go.
 	stalls            map[TaskID]*taskStallState
 	stallSessionSince time.Time
+
+	// dependencyIdle đếm số nhịp reconcile LIÊN TIẾP mà một CẶP
+	// (task, phụ thuộc) ở trạng thái phụ thuộc nằm im. Xem
+	// taskDependencyDurablyIdle.
+	//
+	// Khoá theo CẶP chứ không theo task: một task có hai phụ thuộc cùng nằm im
+	// mà chỉ có một ô đếm thì hai phụ thuộc thay nhau ghi đè ô đó, bộ đếm không
+	// bao giờ tới ngưỡng, và van thoát không bao giờ mở.
+	dependencyIdle map[taskDependencyIdleKey]taskDependencyIdleWatch
+}
+
+type taskDependencyIdleKey struct {
+	task       TaskID
+	dependency TaskID
+}
+
+// taskDependencyIdleWatch nhớ một cặp đã đứng im bao nhiêu nhịp liên tiếp, và
+// đã báo cáo lần mở van chưa.
+type taskDependencyIdleWatch struct {
+	loops    int
+	released bool
 }
 
 // Scheduler is the short public name used by runtime wiring.
@@ -538,7 +559,7 @@ func (scheduler *TaskScheduler) Reconcile(snapshot TaskSnapshotView, now time.Ti
 		// A snapshot wake drains an operation that already owns its transactional
 		// leases; dependencies only gate the start of a new operation.
 		if state.Status == TaskStatusReady && !state.SnapshotWakePending {
-			if reason, blocked := scheduler.blockedByDependencies(state); blocked {
+			if reason, blocked := scheduler.blockedByDependencies(state, now); blocked {
 				state.Status = TaskStatusParked
 				state.BlockReason = reason
 				state.TriggerReason = "scheduler_policy"
@@ -816,6 +837,46 @@ func (scheduler *TaskScheduler) RearmTask(id TaskID, reason string) bool {
 	return true
 }
 
+// WakeTaskFromEvidence schedules one bounded controller step after an external
+// receipt or authoritative world change. It preserves the operation identity
+// and fence, so waking a wait cannot manufacture a duplicate mutation.
+func (scheduler *TaskScheduler) WakeTaskFromEvidence(id TaskID, reason string) bool {
+	if scheduler == nil {
+		return false
+	}
+	state, exists := scheduler.states[id]
+	if !exists {
+		return false
+	}
+	switch state.Status {
+	case TaskStatusWaitingReceipt, TaskStatusWaitingSnapshot, TaskStatusCooldown,
+		TaskStatusParked, TaskStatusWaitingData, TaskStatusWaitingExternal,
+		TaskStatusFailedRetryable:
+	default:
+		return false
+	}
+	registration, registered := scheduler.registrations[id]
+	if !registered {
+		return false
+	}
+	state.Status = TaskStatusReady
+	state.TriggerReason = reason
+	state.BlockReason = ""
+	state.NextEligibleAt = time.Time{}
+	state.RetryFence = TaskRetryFence{}
+	state.SnapshotWakePending = true
+	// Preserve the lease contract chosen by the in-flight operation. A task that
+	// released every lease still needs its definition contract for the one
+	// evidence-driven step, but a narrower dynamic contract must not be widened.
+	wakeLeases := cloneLeaseKinds(state.RequiredLeases)
+	if len(wakeLeases) == 0 {
+		wakeLeases = cloneLeaseKinds(registration.Definition.RequiredLeases)
+	}
+	state.RequiredLeases = uniqueLeaseKinds(wakeLeases)
+	scheduler.states[id] = cloneTaskRuntimeState(state)
+	return true
+}
+
 // HasPendingLease reports whether the last reconciliation found a task that
 // needs a lease and can become active. It lets the standalone SkillPlanner
 // yield before the scheduler starts a newly eligible item workflow.
@@ -1058,17 +1119,132 @@ func (scheduler *TaskScheduler) blockedBySchedulerPolicy(oldState, state TaskRun
 	return "", "", false
 }
 
-func (scheduler *TaskScheduler) blockedByDependencies(state TaskRuntimeState) (string, bool) {
+func (scheduler *TaskScheduler) blockedByDependencies(state TaskRuntimeState,
+	now time.Time) (string, bool) {
 	for _, dependency := range state.Dependencies {
 		dependencyState, exists := scheduler.states[dependency]
 		if !exists {
+			scheduler.clearDependencyIdle(state.TaskID, dependency)
 			return "dependency_unregistered:" + string(dependency), true
 		}
-		if !taskDependencySatisfied(dependencyState.Status) {
-			return "dependency_pending:" + string(dependency), true
+		if taskDependencySatisfied(dependencyState.Status) {
+			scheduler.clearDependencyIdle(state.TaskID, dependency)
+			continue
 		}
+		// Phụ thuộc CỨNG chỉ mở khi DONE_FOR_PERIOD hoặc NOT_APPLICABLE. Một task
+		// bảo dưỡng định kỳ không bao giờ về hai trạng thái đó khi ảnh chụp cứ nói
+		// "còn việc" mà bước chạy lại không làm được: nó quay READY -> COOLDOWN
+		// theo nhịp quét của chính nó, VĨNH VIỄN. Người phụ thuộc khi ấy đỗ ở
+		// dependency_pending với next_eligible_at rỗng — không đồng hồ nào đánh
+		// thức nó nữa.
+		//
+		// Đo trên soak 25/08: ENHANCE_EQUIPMENT đỗ ở
+		// dependency_pending:EQUIP_NEW_EQUIPMENT trong khi EQUIP_NEW_EQUIPMENT
+		// lặp confirmed_equipment_upgrade -> equipment_scan_cooldown mỗi 60 giây.
+		// Nhân vật cường hoá xong một món rồi đứng chết tại quầy.
+		//
+		// Van thoát ở đây không phải một hạn chờ treo tường "chờ đủ N giây rồi
+		// kệ". Nó hỏi hai câu về CHÍNH phụ thuộc đó:
+		//
+		//  1. Nó có đang làm gì không — còn giữ làn, còn lệnh đang bay, hay còn ở
+		//     một trạng thái đang chạy? (taskDependencyDurablyIdle)
+		//  2. Mốc thức dậy mà chính nó tự hẹn có ở xa không? Nghỉ 500 ms giữa hai
+		//     bước thì không tính là nằm im; tự hẹn quét lại sau 60 giây thì có.
+		//
+		// Rồi đếm số nhịp reconcile LIÊN TIẾP mà cả hai câu vẫn đúng — đếm vòng
+		// lặp X->X, không đếm giây.
+		//
+		// An toàn vì loại trừ lẫn nhau THẬT SỰ do hệ thống làn (lease) lo:
+		// EQUIP_NEW_EQUIPMENT và ENHANCE_EQUIPMENT cùng đòi LeaseItem, và
+		// EQUIP_NEW_EQUIPMENT còn có priority cao hơn (985 > 920). Dependencies ở
+		// đây chỉ là thứ tự mong muốn, không phải khoá.
+		if released, reason := scheduler.observeIdleDependency(state, dependency,
+			dependencyState, now); released {
+			continue
+		} else if reason != "" {
+			return reason, true
+		}
+		return "dependency_pending:" + string(dependency), true
 	}
 	return "", false
+}
+
+// taskDependencyIdleReleaseLoops là số nhịp reconcile liên tiếp một phụ thuộc
+// phải nằm im trước khi người phụ thuộc được đi tiếp. Bốn nhịp đủ dài để không
+// cắt ngang khoảng nghỉ 500 ms giữa hai bước của một chuỗi đang chạy, và đủ
+// ngắn để một vòng lặp quét 60 giây không khoá được ai.
+const taskDependencyIdleReleaseLoops = 4
+
+// taskDependencyIdleHorizon phân biệt "đang nghỉ giữa hai bước" với "đã tự hẹn
+// đi ngủ".
+//
+// Một chuỗi đang chạy trả COOLDOWN với NextEligibleAt = now + taskPollInterval
+// (500 ms) giữa hai bước; đó KHÔNG phải nằm im và không được phép mở cổng cho
+// người phụ thuộc chen vào. Một task bảo dưỡng tự hẹn quét lại sau 60 giây thì
+// có. Năm giây nằm gọn giữa hai con số đó.
+const taskDependencyIdleHorizon = 5 * time.Second
+
+// taskDependencyDurablyIdle trả lời: phụ thuộc này có đang thực sự LÀM gì
+// không? Nằm im nghĩa là không ở trạng thái đang chạy/chờ biên nhận, không giữ
+// làn nào, không có lệnh nào đang bay, VÀ mốc thức dậy kế tiếp của chính nó ở
+// xa hơn taskDependencyIdleHorizon (hoặc không có mốc nào cả).
+func taskDependencyDurablyIdle(state TaskRuntimeState, now time.Time) bool {
+	switch state.Status {
+	case TaskStatusCooldown, TaskStatusParked, TaskStatusWaitingExternal:
+	default:
+		return false
+	}
+	if state.PendingOperation != "" || len(state.HeldLeases) != 0 || state.ActionLease.Held() {
+		return false
+	}
+	if state.NextEligibleAt.IsZero() {
+		// Đỗ mà không hẹn giờ: chỉ một thay đổi phụ thuộc mới đánh thức nó. Đây
+		// đúng là hình dạng của một cái đỗ vĩnh viễn.
+		return true
+	}
+	return state.NextEligibleAt.Sub(now) > taskDependencyIdleHorizon
+}
+
+// observeIdleDependency đếm vòng lặp X->X của phụ thuộc. Trả về released=true
+// khi đã đủ số nhịp để bỏ qua nó.
+func (scheduler *TaskScheduler) observeIdleDependency(state TaskRuntimeState,
+	dependency TaskID, dependencyState TaskRuntimeState, now time.Time) (bool, string) {
+
+	if !taskDependencyDurablyIdle(dependencyState, now) {
+		scheduler.clearDependencyIdle(state.TaskID, dependency)
+		return false, ""
+	}
+	if scheduler.dependencyIdle == nil {
+		scheduler.dependencyIdle = make(map[taskDependencyIdleKey]taskDependencyIdleWatch)
+	}
+	key := taskDependencyIdleKey{task: state.TaskID, dependency: dependency}
+	watch := scheduler.dependencyIdle[key]
+	watch.loops++
+	if watch.loops < taskDependencyIdleReleaseLoops {
+		scheduler.dependencyIdle[key] = watch
+		return false, "dependency_idle:" + string(dependency)
+	}
+	if !watch.released {
+		watch.released = true
+		if scheduler.log != nil {
+			scheduler.log.Event("TASK_DEPENDENCY_IDLE_RELEASED",
+				"task_id", string(state.TaskID),
+				"dependency", string(dependency),
+				"dependency_status", string(dependencyState.Status),
+				"dependency_block_reason", dependencyState.BlockReason,
+				"dependency_trigger_reason", dependencyState.TriggerReason,
+				"idle_loops", watch.loops)
+		}
+	}
+	scheduler.dependencyIdle[key] = watch
+	return true, ""
+}
+
+func (scheduler *TaskScheduler) clearDependencyIdle(id, dependency TaskID) {
+	if scheduler == nil || scheduler.dependencyIdle == nil {
+		return
+	}
+	delete(scheduler.dependencyIdle, taskDependencyIdleKey{task: id, dependency: dependency})
 }
 
 func (scheduler *TaskScheduler) readyTasks(now time.Time) []TaskID {

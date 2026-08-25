@@ -991,6 +991,15 @@ func (client *shardBridgeClient) cleanupStatuses(now time.Time) {
 func (client *shardBridgeClient) RequestItem(role string, template grantqueue.Template, count int, now time.Time) (string, error) {
 	return client.request(shardBridgeRequest{Action: "grant_item", Role: role, Template: template, Count: count}, now)
 }
+
+func (client *shardBridgeClient) RequestItemWithID(requestID, role string,
+	template grantqueue.Template, count int, now time.Time) (string, error) {
+
+	return client.requestWithID(shardBridgeRequest{
+		Action: "grant_item", Role: role, Template: template, Count: count,
+	}, now, requestID)
+}
+
 func (client *shardBridgeClient) RequestMantle(request grantqueue.MantleRequest, now time.Time) (string, string, error) {
 	requestID, err := client.request(shardBridgeRequest{Action: "grant_mantle", Role: request.RoleName, Mantle: request}, now)
 	if err != nil {

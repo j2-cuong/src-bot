@@ -231,7 +231,19 @@ func (quota *EngagedQuota) Acquire(bot *Bot, now time.Time, canYield bool) engag
 	}
 	decision.queueDepth = len(quota.waiters)
 	decision.queuePlace = quota.waiterPlaceLocked(bot)
-	if len(quota.owners) >= quota.limit || len(quota.waiters) == 0 || quota.waiters[0] != bot ||
+	// Nhận MỌI người đang đứng trong tầm số suất còn trống, không chỉ người
+	// đứng đầu.
+	//
+	// Bản cũ đòi `quota.waiters[0] == bot`, nên dù còn 59/60 suất trống thì mỗi
+	// lượt Acquire cũng chỉ nhận được đúng một người, mà người đó phải TỰ gọi
+	// Acquire mới vào được. Mỗi bot chỉ hỏi mỗi taskPollInterval (500 ms), nên
+	// hàng đợi rút tối đa 2 người/giây bất kể còn bao nhiêu suất. Với 500 bot,
+	// một vòng chờ mất hơn bốn phút — đúng cảnh "đánh một tí rồi nghỉ rất lâu".
+	//
+	// Vẫn giữ đúng thứ tự FIFO: chỉ `free` người đầu hàng được nhận, ai tới sau
+	// vẫn phải đợi lượt.
+	free := quota.limit - len(quota.owners)
+	if free <= 0 || decision.queuePlace <= 0 || decision.queuePlace > free ||
 		!waiter.eligibleAt.IsZero() && now.Before(waiter.eligibleAt) {
 		return decision
 	}
@@ -395,9 +407,13 @@ const (
 	phase6AuraSwitchInterval = 10 * time.Second
 	// Every active bot reconciles at sub-second cadence. Fifteen seconds gives
 	// ample scheduler/GC headroom while still recovering a leaked slot quickly.
-	phase6EngagedLeaseTTL      = 15 * time.Second
-	phase6EngagedWaiterTTL     = 15 * time.Second
-	phase6EngagedQuantum       = 15 * time.Second
+	phase6EngagedLeaseTTL  = 15 * time.Second
+	phase6EngagedWaiterTTL = 15 * time.Second
+	// phase6EngagedQuantum chỉ còn là lưới an toàn. Đường đi bình thường nhả
+	// suất ở finishPhase6CastTerminal, nên quãng giữ suất bằng một vòng biên
+	// nhận. Mốc này chặn trường hợp một bot xin được suất rồi không bao giờ tới
+	// trạng thái cuối; 15 giây ở đó là quá dài khi có người đang xếp hàng.
+	phase6EngagedQuantum       = 5 * time.Second
 	phase6EngagedYieldCooldown = time.Second
 	phase6EngagedLogInterval   = 30 * time.Second
 )

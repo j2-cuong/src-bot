@@ -104,6 +104,25 @@ const (
 	// trong phase6HardLeashRadius, nên ai đứng xa vẫn không tìm được ứng viên
 	// nào — họ chỉ thôi khoá người khác lại.
 	trainingRosterGatherGiveUp = 3 * time.Minute
+
+	// trainingRosterGatherDwell là thời gian đội hình phải LIÊN TỤC đủ thì mới
+	// được coi là đã tập hợp xong.
+	//
+	// Đáy ba phút ở trên chỉ chạy được nếu đồng hồ không bị ai bấm lại. Bản cũ
+	// xoá rosterGatherSince ngay khi rosterGathered() trả true MỘT mẫu, mà mẫu
+	// đó lấy từ ảnh chụp thế giới — thứ mà GameServer đồng bộ round-robin mỗi
+	// npc một khung hình (xem phase6_freshness.go), nên nó nhấp nháy true/false
+	// vài giây một lần dù không ai đi đâu cả. Mỗi nhấp nháy đặt lại đồng hồ về
+	// 0 và ba phút không bao giờ tới.
+	//
+	// Đo trên log 25/08/2026: 144/144 nhân vật bị chặn bởi block_reason=
+	// training_gathering, mà TRAINING_ROSTER_GATHER_ABANDONED chỉ bắn 13 lần —
+	// tức 131 nhân vật kẹt ở cổng này suốt cả phiên. Chỉ 18/144 nhân vật từng
+	// gửi được một đòn.
+	//
+	// Đây đúng là cái bẫy "watchdog bỏ sót task tự làm mới hạn chờ": phải đếm
+	// quãng LIÊN TỤC, không đếm số mẫu rời rạc.
+	trainingRosterGatherDwell = 10 * time.Second
 )
 
 type trainingPhase string
@@ -241,7 +260,11 @@ type TrainingController struct {
 	spotEnteredAt          time.Time
 	spotClearSince         time.Time
 	// Cổng tập hợp đội, xem trainingRosterGatherGiveUp.
-	rosterGatherSince     time.Time
+	rosterGatherSince time.Time
+	// rosterGatheredSince là mốc đội hình bắt đầu đủ LIÊN TỤC. Đồng hồ chờ chỉ
+	// được xoá sau khi mốc này đủ trainingRosterGatherDwell, để một mẫu nhấp
+	// nháy do đồng bộ round-robin không bấm lại đáy ba phút.
+	rosterGatheredSince   time.Time
 	rosterGatherAbandoned bool
 }
 
@@ -460,6 +483,7 @@ func (c *TrainingController) OnMapChanged(now time.Time) {
 		return
 	}
 	c.ready = false
+	c.resetRosterGather()
 	if c.admission.valid && c.bot != nil && c.bot.world != nil &&
 		c.bot.world.MapTemplateID() != c.admission.target.MapID &&
 		(c.phase == trainingPhaseActive || c.phase == trainingPhaseFollowing) {
@@ -1558,17 +1582,34 @@ func (c *TrainingController) followerRallyReady(now time.Time) bool {
 // khoẻ mạnh không bao giờ chạm đáy. Chỉ PT có người không bao giờ tới mới chạm,
 // và đó đúng là trường hợp phải cho những người còn lại đánh quái.
 func (c *TrainingController) configuredRosterWithinLeaderLeash() bool {
-	gathered := c.rosterGathered()
 	if c == nil {
-		return gathered
+		return false
 	}
+	gathered := c.rosterGathered()
 	now := c.lastObservedAt
 	if now.IsZero() {
 		now = time.Now()
 	}
 	if gathered {
-		c.rosterGatherSince = time.Time{}
-		c.rosterGatherAbandoned = false
+		if c.rosterGatheredSince.IsZero() {
+			c.rosterGatheredSince = now
+		}
+		// Chỉ một quãng ĐỦ LIÊN TỤC mới được coi là đã tập hợp xong và mới
+		// được phép bấm lại đồng hồ chờ. Một mẫu true lẻ giữa hai mẫu false
+		// là nhiễu của vòng đồng bộ round-robin, không phải bằng chứng.
+		if now.Sub(c.rosterGatheredSince) >= trainingRosterGatherDwell {
+			c.rosterGatherSince = time.Time{}
+			c.rosterGatherAbandoned = false
+		}
+		return true
+	}
+	c.rosterGatheredSince = time.Time{}
+	// Đã bỏ cuộc một lần thì giữ nguyên quyết định cho tới hết lượt luyện này.
+	// Bản cũ xoá cờ ngay khi thấy một mẫu đủ, nên chỉ cần đội hình hụt lại một
+	// nhịp là nhân vật phải chờ thêm trọn ba phút nữa mới được đánh tiếp — đúng
+	// triệu chứng "đánh một tí rồi nghỉ rất lâu". Cờ được dựng lại ở
+	// resetRosterGather khi lượt luyện thật sự bắt đầu lại (đổi pha/đổi map).
+	if c.rosterGatherAbandoned {
 		return true
 	}
 	if c.rosterGatherSince.IsZero() {
@@ -1577,17 +1618,28 @@ func (c *TrainingController) configuredRosterWithinLeaderLeash() bool {
 	if now.Sub(c.rosterGatherSince) < trainingRosterGatherGiveUp {
 		return false
 	}
-	if !c.rosterGatherAbandoned {
-		c.rosterGatherAbandoned = true
-		if c.bot != nil && c.bot.log != nil {
-			c.bot.log.Event("TRAINING_ROSTER_GATHER_ABANDONED",
-				"team_number", c.bot.config.TeamNumber,
-				"leader_player_id", c.admission.leaderID,
-				"configured_members", len(c.admission.memberIDs),
-				"waited", now.Sub(c.rosterGatherSince).String(), "outbound", false)
-		}
+	c.rosterGatherAbandoned = true
+	if c.bot != nil && c.bot.log != nil {
+		c.bot.log.Event("TRAINING_ROSTER_GATHER_ABANDONED",
+			"team_number", c.bot.config.TeamNumber,
+			"leader_player_id", c.admission.leaderID,
+			"configured_members", len(c.admission.memberIDs),
+			"waited", now.Sub(c.rosterGatherSince).String(), "outbound", false)
 	}
 	return true
+}
+
+// resetRosterGather mở lại cổng tập hợp khi một lượt luyện mới bắt đầu.
+//
+// Chỉ đổi pha hoặc đổi map mới là bằng chứng "lượt luyện khác": đội hình hụt
+// vài nhịp thì không phải, nếu không thì cờ bỏ cuộc lại bị xoá liên tục.
+func (c *TrainingController) resetRosterGather() {
+	if c == nil {
+		return
+	}
+	c.rosterGatherSince = time.Time{}
+	c.rosterGatheredSince = time.Time{}
+	c.rosterGatherAbandoned = false
 }
 
 func (c *TrainingController) rosterGathered() bool {
@@ -1720,6 +1772,12 @@ func (c *TrainingController) setPhase(next trainingPhase, now time.Time, reason 
 	previous := c.phase
 	enteredAt := c.phaseSince
 	c.followerRallied = false
+	// Rời pha active nghĩa là lượt luyện này đã kết thúc: cổng tập hợp được mở
+	// lại cho lượt sau. Giữ nguyên trong khi vẫn ở active, nếu không thì mỗi
+	// lần đội hình hụt nhịp lại phải chờ trọn ba phút.
+	if previous == trainingPhaseActive {
+		c.resetRosterGather()
+	}
 	c.phase = next
 	c.phaseSince = now
 	c.phaseReason = reason

@@ -11,9 +11,30 @@ import (
 )
 
 const (
-	taskPollInterval              = 500 * time.Millisecond
-	craftStationDiscoveryPoll     = 2 * time.Second
-	craftMaterialReceiptRecheck   = 30 * time.Second
+	taskPollInterval            = 500 * time.Millisecond
+	craftStationDiscoveryPoll   = 2 * time.Second
+	craftMaterialReceiptRecheck = 30 * time.Second
+
+	// craftAdminReceiptGiveUp là TRẦN TUYỆT ĐỐI cho một lần chờ biên nhận của
+	// cầu nối admin, tính từ WaitingSince của chính request đó.
+	//
+	// Vì sao phải có: khi sổ lệnh nói request vẫn còn sống (Pending) hoặc không
+	// nói được gì (Unknown, cầu nối thiếu AdminOperationPendingReader), hai
+	// nhánh reconcile bên dưới chỉ đẩy hạn chót thêm craftMaterialReceiptRecheck
+	// rồi chờ tiếp — KHÔNG có bậc nào kết thúc vòng đó. Ý định ban đầu đúng
+	// (nhiều GameServer rút chung một tệp thì hàng đợi có thể chậm hơn cửa sổ
+	// biên nhận cục bộ), nhưng thiếu trần thì "chậm hơn" thành "mãi mãi".
+	//
+	// Đo trên soak 25/08: 11 nhân vật giữ CLAIM_CRAFT_MATERIALS ở
+	// WAITING_RECEIPT, tuổi tiến độ 17-22 phút, pending_operation là một
+	// request_id bất động. Chuỗi chế đồ của họ dừng tại đó.
+	//
+	// Sáu phút rộng hơn nhiều lần thời gian rút hàng đợi thật của cầu nối
+	// (8 lệnh mỗi 3 giây), nên nó chỉ bắt đúng những request đã chết hẳn. Hết
+	// trần thì trả FAILED_RETRYABLE để bộ lập lịch quay lại từ đầu một cách sạch
+	// sẽ, thay vì đứng im giữ nguyên request cũ.
+	craftAdminReceiptGiveUp       = 6 * time.Minute
+	craftMaterialVendorHold       = 12 * time.Second
 	craftMaterialStationOperation = "craft_material_station"
 )
 
@@ -193,12 +214,28 @@ func (b *Bot) registerPhase8TaskAdapters() error {
 			first = fmt.Errorf("register %s: %w", controller.Definition().TaskID, err)
 		}
 	}
+	if b.goldenBags != nil {
+		err := b.scheduler.Register(TaskRegistration{
+			Definition: b.goldenBags.Definition(),
+			Reconcile:  b.goldenBags.Reconcile,
+			Step:       b.goldenBags.Step,
+			Recover:    b.goldenBags.Recover,
+		})
+		if err != nil && first == nil {
+			first = fmt.Errorf("register %s: %w", TaskIDOpenGoldenFortuneBags, err)
+		}
+	}
 	if b.youlong != nil {
 		err := b.scheduler.Register(TaskRegistration{
 			Definition: YoulongTaskDefinition(),
 			Reconcile: func(context TaskContext) TaskEvaluation {
-				if !b.youlong.Active() && !b.SkillPlannerCastSettled() {
-					return taskParked("phase6_combat_receipt_draining")
+				if !b.youlong.Active() {
+					if reason := b.youlongAdmissionBlock(); reason != "" {
+						return taskParked(reason)
+					}
+					if !b.SkillPlannerCastSettled() {
+						return taskParked("phase6_combat_receipt_draining")
+					}
 				}
 				return b.youlong.Reconcile(context)
 			},
@@ -210,6 +247,45 @@ func (b *Bot) registerPhase8TaskAdapters() error {
 		}
 	}
 	return first
+}
+
+// youlongAdmissionBlock fences only a fresh INSPECT/ENTER boundary. Once the
+// controller is inside, its own recovery path must keep running so it can
+// always release the room.
+func (b *Bot) youlongAdmissionBlock() string {
+	if b == nil {
+		return "youlong_bot_unavailable"
+	}
+	if b.itemWorkflowInFlight() {
+		return "youlong_item_workflow_in_flight"
+	}
+	if b.forge != nil {
+		if b.forge.stationProbeRequest != "" {
+			return "youlong_forge_station_probe_in_flight"
+		}
+		if b.forge.Active() {
+			return "youlong_forge_workflow_active"
+		}
+	}
+	if b.crafter != nil && b.crafter.Busy() {
+		return "youlong_craft_workflow_active"
+	}
+	if b.scheduler == nil {
+		return "youlong_scheduler_unavailable"
+	}
+	if state, exists := b.scheduler.State(TaskIDClaimCraftMaterials); exists &&
+		state.PendingOperation != "" {
+		return "youlong_craft_material_request_in_flight"
+	}
+	leases := b.scheduler.Leases()
+	for _, lease := range []TaskLease{
+		leases.ActionLease, leases.ItemLease, leases.DialogLease,
+	} {
+		if lease.Held() && lease.Owner != TaskIDYoulongVisit {
+			return "youlong_scheduler_transaction_owned_by:" + string(lease.Owner)
+		}
+	}
+	return ""
 }
 
 func (b *Bot) configuredPhase8TaskWatchdog(definition TaskDefinition) TaskDefinition {
@@ -602,7 +678,7 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.forge == nil {
 			return taskParked("forge_controller_unavailable")
 		}
-		if evaluation, waiting := reconcileForgeStationWait(b, context); waiting {
+		if evaluation, waiting := reconcileForgeStationWait(b, id, context); waiting {
 			return evaluation
 		}
 		if reason, parked := b.forge.Blocked(); parked && b.forge.isTransferActive() {
@@ -645,7 +721,7 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.forge == nil {
 			return taskParked("forge_controller_unavailable")
 		}
-		if evaluation, waiting := reconcileForgeStationWait(b, context); waiting {
+		if evaluation, waiting := reconcileForgeStationWait(b, id, context); waiting {
 			return evaluation
 		}
 		if retryAt := b.forge.enhancementWorkflowRetryAt(); !retryAt.IsZero() && context.Now.Before(retryAt) {
@@ -682,7 +758,7 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.forge == nil {
 			return taskParked("forge_controller_unavailable")
 		}
-		if evaluation, waiting := reconcileForgeStationWait(b, context); waiting {
+		if evaluation, waiting := reconcileForgeStationWait(b, id, context); waiting {
 			return evaluation
 		}
 		if retryAt := b.forge.enhancementWorkflowRetryAt(); !retryAt.IsZero() && context.Now.Before(retryAt) {
@@ -1228,7 +1304,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				NextEligibleAt:   context.State.NextEligibleAt,
 				PendingOperation: pendingOperation, Receipt: context.State.Receipt,
 				Result:       context.State.Result,
-				RetainLeases: []LeaseKind{}}
+				RetainLeases: craftMaterialPendingLeases(context.TaskContext)}
 		}
 		if context.Now.Before(eligibleAt) {
 			return TaskStepResult{Status: TaskStatusCooldown,
@@ -1254,9 +1330,10 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		return TaskStepResult{Status: TaskStatusWaitingReceipt,
 			TriggerReason:  "craft_material_batch_requested",
 			NextEligibleAt: context.Now.Add(b.cashReceiptWait()), PendingOperation: requestID,
-			// The server request is now immutable and is polled by request ID.
-			// Release movement/item lanes so receipt latency cannot freeze the fleet.
-			RetainLeases: []LeaseKind{}}
+			// Keep the role at the verified vendor across several three-second
+			// server polls. After this bounded window the immutable request keeps
+			// polling without freezing the rest of the fleet.
+			RetainLeases: []LeaseKind{LeaseMovement, LeaseItem}}
 	case TaskIDClaimCraftRecipe:
 		snapshot, ok := taskServerSnapshot(context.Snapshot)
 		if !ok {
@@ -1415,7 +1492,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 	case TaskIDTransferEnhancement:
 		if b.forge.ParkedReplacement() {
 			if b.forge.state == forgeSubmitTransfer && !b.forge.validStationProof(context.Now) {
-				if result, waiting := b.ensureForgeStation(context.Now); waiting {
+				if result, waiting := b.ensureForgeStation(id, context.Now); waiting {
 					return result
 				}
 			}
@@ -1427,7 +1504,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		needsStation := !b.forge.Active() ||
 			b.forge.state == forgeSubmitTransfer && !b.forge.validStationProof(context.Now)
 		if needsStation {
-			if result, waiting := b.ensureForgeStation(context.Now); waiting {
+			if result, waiting := b.ensureForgeStation(id, context.Now); waiting {
 				return result
 			}
 		}
@@ -1447,7 +1524,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 	case TaskIDEnhanceEquipment:
 		if !b.forge.Active() {
-			if result, waiting := b.ensureForgeStation(context.Now); waiting {
+			if result, waiting := b.ensureForgeStation(id, context.Now); waiting {
 				return result
 			}
 		}
@@ -1479,7 +1556,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				NextEligibleAt: retryAt}
 		}
 		if b.forge.exchangeFlight == nil && !b.forge.validStationProof(context.Now) {
-			if result, waiting := b.ensureForgeStation(context.Now); waiting {
+			if result, waiting := b.ensureForgeStation(id, context.Now); waiting {
 				return result
 			}
 		}
@@ -1925,7 +2002,8 @@ func (b *Bot) reconcileRecipeClaim(snapshot ServerSnapshot, context TaskContext)
 		status, detail, tracking := inspectAdminOperation(b.operations, requestID)
 		if tracking != adminOperationTrackingReceipt {
 			if !deadline.IsZero() && !context.Now.Before(deadline) {
-				if tracking == adminOperationTrackingMissing {
+				if tracking == adminOperationTrackingMissing ||
+					taskAdminReceiptExhausted(context.State, context.Now) {
 					return TaskEvaluation{Status: TaskStatusFailedRetryable,
 						TriggerReason: "recipe_receipt_timeout", BlockReason: "receipt_not_found",
 						Result: "timeout"}
@@ -2036,6 +2114,12 @@ func (b *Bot) reconcileMaterialClaim(snapshot ServerSnapshot, context TaskContex
 						BlockReason:   "request_absent_without_receipt", Result: "lost",
 						RequiredLeases: []LeaseKind{}}
 				}
+				if taskAdminReceiptExhausted(context.State, context.Now) {
+					return TaskEvaluation{Status: TaskStatusFailedRetryable,
+						TriggerReason: "craft_material_receipt_timeout",
+						BlockReason:   "receipt_wait_cap_reached", Result: "timeout",
+						RequiredLeases: []LeaseKind{}}
+				}
 				// A live row may legitimately wait beyond the local receipt window when
 				// several GameServers are draining one shared file. Keep its immutable
 				// request ID and recheck; never manufacture a second batch here.
@@ -2048,7 +2132,7 @@ func (b *Bot) reconcileMaterialClaim(snapshot ServerSnapshot, context TaskContex
 				TriggerReason: "craft_material_batch_receipt_pending",
 				BlockReason:   "receipt_not_found", NextEligibleAt: deadline,
 				PendingOperation: requestID,
-				RequiredLeases:   []LeaseKind{}}
+				RequiredLeases:   craftMaterialPendingLeases(context)}
 		}
 		if status != "OK" {
 			return TaskEvaluation{Status: TaskStatusFailedRetryable,
@@ -2084,6 +2168,17 @@ func (b *Bot) reconcileMaterialClaim(snapshot ServerSnapshot, context TaskContex
 		NextEligibleAt: deadline, PendingOperation: requestID,
 		Receipt: receiptID, Result: detail,
 		RequiredLeases: []LeaseKind{}}
+}
+
+func craftMaterialPendingLeases(context TaskContext) []LeaseKind {
+	startedAt := context.State.OperationFence.SentAt
+	if startedAt.IsZero() {
+		startedAt = context.State.LastAttemptAt
+	}
+	if !startedAt.IsZero() && context.Now.Before(startedAt.Add(craftMaterialVendorHold)) {
+		return []LeaseKind{LeaseMovement, LeaseItem}
+	}
+	return []LeaseKind{}
 }
 
 func validCraftMaterialReceipt(detail string, batch craftMaterialBatch) bool {
@@ -2520,13 +2615,22 @@ func craftMaterialStationWaitStep(now time.Time) TaskStepResult {
 		RetainLeases: []LeaseKind{LeaseMovement}}
 }
 
-func (b *Bot) ensureForgeStation(now time.Time) (TaskStepResult, bool) {
+func (b *Bot) ensureForgeStation(id TaskID, now time.Time) (TaskStepResult, bool) {
 	if b.currentEquipmentCraftOwnsWorkflow() && (b.forge == nil || !b.forge.Active()) {
 		return TaskStepResult{Status: TaskStatusParked,
 			TriggerReason: "current_equipment_craft_has_priority",
 			BlockReason:   "current_equipment_craft_owns_item_workflow"}, true
 	}
+	if b.forge.stationProbeRequest != "" && b.forge.stationProbeOwner != "" &&
+		b.forge.stationProbeOwner != id {
+		return TaskStepResult{Status: TaskStatusParked,
+			TriggerReason: "forge_station_probe_owned",
+			BlockReason:   "forge_station_probe_owned_by:" + string(b.forge.stationProbeOwner)}, true
+	}
 	ready, err := b.forge.EnsureStation(now)
+	if b.forge.stationProbeRequest != "" && b.forge.stationProbeOwner == "" {
+		b.forge.stationProbeOwner = id
+	}
 	if err != nil {
 		return TaskStepResult{Status: TaskStatusFailedRetryable,
 			TriggerReason: "forge_station_unavailable", BlockReason: err.Error(),
@@ -2991,6 +3095,21 @@ func (b *Bot) reconcileMinimumCombatProfileEquip(snapshot ServerSnapshot, contex
 	missing := mandatoryCombatEquipmentMissingSlots(snapshot)
 	direct := snapshotDirectCombatProfileUpgradeSlots(snapshot, primaryEquipmentSlots)
 	if len(direct) != 0 || b.equipper.Queued() {
+		// Cùng một cái bẫy hai-thước-đo như nhánh EQUIP_NEW_EQUIPMENT thường, và
+		// nhánh này trước đó KHÔNG có van thoát nào.
+		//
+		// snapshotDirectCombatProfileUpgradeSlots đọc thẳng
+		// snapshot.Equipment.Upgrades; vòng quét lại lọc thêm bằng ma trận cường
+		// hoá +8 và chất lượng F8 cam 4%. Hai bên bất đồng thì task lặp READY ->
+		// COOLDOWN 60 giây vĩnh viễn, onboard_phase đứng mãi ở
+		// profile_repair_pending, và nhân vật không bao giờ mặc được gì.
+		if b.equipper.IdleForMinimumCombatProfile() && !b.equipper.Queued() {
+			if len(missing) != 0 {
+				return taskParked("minimum_combat_equipment_pending:no_usable_bag_candidate:" +
+					equipmentSlotNames(missing))
+			}
+			return taskNotApplicable("no_actionable_minimum_combat_profile_upgrade")
+		}
 		if next, waiting := b.equipper.NextEligibleAt(context.Now); waiting {
 			return TaskEvaluation{Status: TaskStatusCooldown,
 				TriggerReason: "profile_repair_equipment_scan_cooldown", BlockReason: "next_eligible_at",
@@ -3140,10 +3259,21 @@ func taskMovementPollingWithLeases(context TaskContext, reason string, leases []
 		PendingOperation: operation, RequiredLeases: cloneLeaseKinds(leases)}
 }
 
-func reconcileForgeStationWait(b *Bot, context TaskContext) (TaskEvaluation, bool) {
-	if context.State.PendingOperation == "forge_station" ||
-		context.State.TriggerReason == "forge_station_probe_pending" ||
-		b != nil && b.forge != nil && b.forge.stationProbeRequest != "" {
+func reconcileForgeStationWait(b *Bot, id TaskID, context TaskContext) (TaskEvaluation, bool) {
+	probeRequest := ""
+	probeOwner := TaskID("")
+	if b != nil && b.forge != nil {
+		probeRequest = b.forge.stationProbeRequest
+		probeOwner = b.forge.stationProbeOwner
+	}
+	if probeRequest != "" && probeOwner != "" && probeOwner != id {
+		return TaskEvaluation{Status: TaskStatusParked,
+			TriggerReason: "forge_station_probe_owned",
+			BlockReason:   "forge_station_probe_owned_by:" + string(probeOwner)}, true
+	}
+	ownsProbe := probeRequest != "" && (probeOwner == id ||
+		probeOwner == "" && context.State.PendingOperation == probeRequest)
+	if context.State.PendingOperation == "forge_station" || ownsProbe {
 		next := context.State.NextEligibleAt
 		if next.IsZero() {
 			next = context.Now.Add(taskPollInterval)
@@ -3151,8 +3281,8 @@ func reconcileForgeStationWait(b *Bot, context TaskContext) (TaskEvaluation, boo
 		pendingOperation := context.State.PendingOperation
 		if pendingOperation == "" {
 			pendingOperation = "forge_station"
-			if b != nil && b.forge != nil && b.forge.stationProbeRequest != "" {
-				pendingOperation = b.forge.stationProbeRequest
+			if ownsProbe {
+				pendingOperation = probeRequest
 			}
 		}
 		reason := context.State.TriggerReason
@@ -3247,4 +3377,18 @@ func taskNotApplicable(reason string) TaskEvaluation {
 func taskDone(period, reason string) TaskEvaluation {
 	return TaskEvaluation{Status: TaskStatusDoneForPeriod, TriggerReason: reason,
 		PeriodKey: period, Result: "confirmed"}
+}
+
+// taskAdminReceiptExhausted cho biết một lần chờ biên nhận đã vượt trần tuyệt
+// đối craftAdminReceiptGiveUp.
+//
+// Mốc bắt đầu là WaitingSince, và mốc đó neo theo PendingOperation: bộ lập lịch
+// chỉ đặt lại nó khi request ĐỔI (updateTaskWaitingSince). Nhờ vậy đây là "đã
+// chờ request NÀY bao lâu", không phải "đã chờ bao lâu từ lần thăm dò trước" —
+// đúng thứ mà việc gia hạn hạn chót mỗi vòng đã làm hỏng.
+func taskAdminReceiptExhausted(state TaskRuntimeState, now time.Time) bool {
+	if state.WaitingSince.IsZero() {
+		return false
+	}
+	return now.Sub(state.WaitingSince) >= craftAdminReceiptGiveUp
 }

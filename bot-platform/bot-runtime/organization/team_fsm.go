@@ -93,6 +93,7 @@ func (c *Coordinator) ensureConfiguredTeamRelocation(team *teamRuntime, state *r
 // affectedTeams are the configured bot teams whose members were in that party;
 // their automatic recreation cooldown starts only after the server party is gone.
 type teamDismissRuntime struct {
+	ownerRole     string
 	affectedTeams map[uint16]struct{}
 }
 
@@ -119,7 +120,7 @@ func (c *Coordinator) finishTeamDismissals(now time.Time) {
 			c.pauseRitualsForConfiguredTeam(team, now)
 		}
 		delete(c.teamDismissals, teamID)
-		c.log("ORG_SERVER_TEAM_COOLDOWN", "team_id", teamID,
+		c.log("ORG_SERVER_TEAM_COOLDOWN", "role", dismissal.ownerRole, "team_id", teamID,
 			"until", now.Add(c.config.TeamRecreateDelay).Format(time.RFC3339))
 	}
 }

@@ -37,21 +37,24 @@ type trackedTaskProgress struct {
 	activityEpoch                 string
 	activityParticipationRevision string
 	stateSignature                string
-	businessSignature             string
-	lastOperation                 string
-	lastReceipt                   string
-	fsmRevisions                  map[string]uint64
-	lastBusinessResult            string
-	initialized                   bool
-	businessRevision              uint64
-	progressRevision              uint64
-	lastProgressAt                time.Time
-	eventsSinceProgress           uint64
-	stepsSinceProgress            uint64
-	sameSnapshotSteps             uint64
-	lastStepRevision              uint64
-	lastStepSnapshot              string
-	stuckReported                 bool
+	// cycleSignatures là tập chữ ký trạng thái đã gặp KỂ TỪ lần tiến triển
+	// nghiệp vụ gần nhất. Xem taskStateCycleWindow.
+	cycleSignatures     map[string]struct{}
+	businessSignature   string
+	lastOperation       string
+	lastReceipt         string
+	fsmRevisions        map[string]uint64
+	lastBusinessResult  string
+	initialized         bool
+	businessRevision    uint64
+	progressRevision    uint64
+	lastProgressAt      time.Time
+	eventsSinceProgress uint64
+	stepsSinceProgress  uint64
+	sameSnapshotSteps   uint64
+	lastStepRevision    uint64
+	lastStepSnapshot    string
+	stuckReported       bool
 }
 
 type trackedTaskLease struct {
@@ -159,6 +162,9 @@ func (tracker *taskProgressTracker) observeTaskStateLocked(now time.Time,
 	oldStatus := state.status
 	signature := taskStateSemanticSignature(keyValues)
 	keep := state.stateSignature == "" || state.stateSignature != signature
+	if keep {
+		keep = state.observeCycleSignature(signature)
+	}
 	if !keep {
 		tracker.semanticSuppressedWindow++
 		tracker.semanticSuppressedTotal++
@@ -189,10 +195,50 @@ func (tracker *taskProgressTracker) observeTaskStateLocked(now time.Time,
 	state.businessSignature = businessSignature
 	if progressed {
 		tracker.markBusinessProgressLocked(state, now)
+		state.cycleSignatures = nil
 	} else {
 		state.eventsSinceProgress++
 	}
 	return keep
+}
+
+// taskStateCycleWindow là số chữ ký trạng thái KHÁC NHAU một task được phép ghi
+// giữa hai lần tiến triển nghiệp vụ.
+//
+// Vì sao chốt một-chữ-ký cũ không đủ: nó chỉ chặn X -> X. Một task quay vòng
+// qua BA trạng thái khác nhau thì chữ ký đổi ở mỗi dòng, nên không dòng nào bị
+// chặn, dù cả vòng lặp không làm gì cả.
+//
+// Đo trên soak 25/08: FOLLOW_LEADER quay đúng vòng ba nhịp mỗi giây —
+// follow_step_complete -> follow_recheck_pending -> remote_team_leader — và
+// chiếm 14.000 trong 21.628 dòng TASK_STATE_CHANGE (65%), trong khi chỉ có 465
+// dòng FOLLOW_IN_RANGE, tức gần như không có chuyển động thật. Ở nhịp đó,
+// bots.log xoay một tệp 64 MB mỗi hai đến ba phút với 144 nhân vật; nhân lên
+// 960 tài khoản là hàng trăm GB một đêm.
+//
+// Tám chữ ký đủ rộng cho một chuỗi nghiệp vụ thật đi qua nhiều pha mà vẫn ghi
+// đủ, và đủ hẹp để một vòng lặp ba nhịp chỉ ghi ĐÚNG MỘT vòng rồi im. Số lần
+// chặn vẫn được đếm và báo trong TASK_PROGRESS_SUMMARY
+// (semantic_suppressed_window/total), nên vòng lặp không hề bị giấu đi.
+const taskStateCycleWindow = 8
+
+// observeCycleSignature trả về true khi chữ ký này CHƯA gặp trong vòng lặp hiện
+// tại, tức dòng log đáng giữ.
+func (state *trackedTaskProgress) observeCycleSignature(signature string) bool {
+	if state.cycleSignatures == nil {
+		state.cycleSignatures = make(map[string]struct{}, taskStateCycleWindow)
+	}
+	if _, seen := state.cycleSignatures[signature]; seen {
+		return false
+	}
+	if len(state.cycleSignatures) >= taskStateCycleWindow {
+		// Quá nhiều trạng thái khác nhau mà vẫn không tiến triển: đây không còn
+		// là một vòng lặp ngắn nữa. Mở lại cửa sổ và ghi bình thường, thà thừa
+		// log còn hơn giấu mất một chuỗi đang thực sự chạy.
+		state.cycleSignatures = make(map[string]struct{}, taskStateCycleWindow)
+	}
+	state.cycleSignatures[signature] = struct{}{}
+	return true
 }
 
 func (tracker *taskProgressTracker) observeTaskOutcomeLocked(now time.Time,
@@ -268,7 +314,7 @@ func (tracker *taskProgressTracker) observeTaskActivityLocked(now time.Time,
 }
 
 func (tracker *taskProgressTracker) newBusinessResultLocked(state *trackedTaskProgress) bool {
-	if state == nil || !taskResultCarriesProgress(state.result) {
+	if state == nil || !taskResultCarriesTaskProgress(state.taskID, state.result) {
 		return false
 	}
 	if state.lastBusinessResult == state.result {
@@ -276,6 +322,18 @@ func (tracker *taskProgressTracker) newBusinessResultLocked(state *trackedTaskPr
 	}
 	state.lastBusinessResult = state.result
 	return true
+}
+
+func taskResultCarriesTaskProgress(taskID, result string) bool {
+	result = strings.TrimSpace(result)
+	// REFRESH_NPC_SNAPSHOT drains a bounded queue one NPC at a time. A different
+	// ID is real queue progress; retrying the same ID is not, because
+	// lastBusinessResult still deduplicates it in newBusinessResultLocked.
+	if taskID == "REFRESH_NPC_SNAPSHOT" && strings.HasPrefix(result, "npc_id=") &&
+		strings.TrimSpace(strings.TrimPrefix(result, "npc_id=")) != "" {
+		return true
+	}
+	return taskResultCarriesProgress(result)
 }
 
 func (tracker *taskProgressTracker) observeLeaseLocked(now time.Time,
@@ -418,6 +476,9 @@ func (state *trackedTaskProgress) resetBusinessEvidence() {
 	state.lastOperation = ""
 	state.lastReceipt = ""
 	state.lastBusinessResult = ""
+	// Đổi thế hệ hoặc đổi chữ ký nghiệp vụ là một khởi đầu mới: vòng lặp cũ
+	// không còn nói gì về vòng sắp tới, nên cửa sổ chặn phải mở lại.
+	state.cycleSignatures = nil
 }
 
 func (tracker *taskProgressTracker) reportsLocked(now time.Time) []taskProgressReport {

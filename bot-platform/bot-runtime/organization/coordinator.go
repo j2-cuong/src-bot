@@ -59,6 +59,7 @@ const (
 type KinMutation struct {
 	Kind       KinMutationKind
 	MemberID   gsscript.KinMemberID
+	PlayerID   gsscript.PlayerID
 	Attempt    int32
 	Target     string
 	Generation uint64
@@ -72,6 +73,7 @@ const (
 	KinMutationCreate
 	KinMutationRefresh
 	KinMutationInvite
+	KinMutationManualInvite
 	KinMutationPromote
 	KinMutationSetAssistant
 	KinMutationReconcileCreate
@@ -129,8 +131,9 @@ func (plan Plan) Empty() bool {
 
 // Event là một dòng log có cấu trúc do coordinator sinh ra.
 type Event struct {
-	Name   string
-	Fields []any
+	OwnerRole string
+	Name      string
+	Fields    []any
 }
 
 // Coordinator là bộ điều phối dùng chung cho toàn tiến trình.
@@ -449,6 +452,21 @@ func (c *Coordinator) ConfirmPlanSent(role string, generation uint64, plan Plan,
 					sentAt: now, generation: plan.KinMutation.Generation,
 				}
 				c.setKinState(kin, kinInviteMembers, now, "invite_member")
+			case KinMutationManualInvite:
+				for index := range kin.manualInvites {
+					pending := &kin.manualInvites[index]
+					if pending.PlayerID != plan.KinMutation.PlayerID ||
+						!strings.EqualFold(pending.Name, plan.KinMutation.Target) {
+						continue
+					}
+					pending.Attempts++
+					pending.LastSent = now
+					c.log("ORG_INVITE_SENT", "type", "kin_manual", "kin", kin.spec.Name,
+						"leader", state.info.RoleName, "target", pending.Name,
+						"target_player_id", uint32(pending.PlayerID),
+						"attempt", pending.Attempts, "requested_by", pending.RequestBy)
+					break
+				}
 			case KinMutationPromote:
 				if plan.KinMutation.MemberID != 0 {
 					kin.asked[plan.KinMutation.MemberID] = now
@@ -730,12 +748,13 @@ func (c *Coordinator) planForRole(state *roleState, now time.Time) Plan {
 	// điều phối coi là còn việc bang thì chỗ sinh kế hoạch cũng chạy FSM bang.
 	if tong := c.tongForKey(role); tong != nil {
 		if pending, _ := c.tongTaskPending(state, now); pending {
-			if plan := c.stepTong(tong, state, now); !plan.Empty() {
-				return c.appendFriendship(plan, state, now)
-			}
+			return c.appendFriendship(c.stepTong(tong, state, now), state, now)
 		}
 	}
 	if kin := ownKin; kin != nil {
+		if pending, _ := c.kinTaskPending(state, now); pending {
+			return c.appendFriendship(c.stepKin(kin, state, now), state, now)
+		}
 		if plan := c.stepKin(kin, state, now); !plan.Empty() {
 			return c.appendFriendship(plan, state, now)
 		}
@@ -773,22 +792,40 @@ func (c *Coordinator) planForRole(state *roleState, now time.Time) Plan {
 	return c.appendFriendship(c.holdingPlan(state), state, now)
 }
 
-// replyPendingInvite trả về gói chấp nhận lời mời đang chờ, nếu có.
-func (c *Coordinator) replyPendingInvite(state *roleState, now time.Time) (Plan, bool) {
+// reconcilePendingInvitesLocked removes replies that can no longer be sent.
+// The caller must hold c.mu.
+func (c *Coordinator) reconcilePendingInvitesLocked(state *roleState, now time.Time) {
+	if state == nil {
+		return
+	}
 	if invite := state.pendingKinInvite; invite != nil {
-		if invite.Generation != state.snapshot.Generation {
+		switch {
+		case invite.Generation != state.snapshot.Generation:
 			state.pendingKinInvite = nil
-			return Plan{}, false
-		}
-		if now.Sub(invite.ReceivedAt) > c.config.InviteTTL {
+		case now.Sub(invite.ReceivedAt) > c.config.InviteTTL:
 			state.pendingKinInvite = nil
 			c.log("ORG_INVITE_EXPIRED", "type", "kin", "role", state.info.RoleName, "kin", invite.KinName)
-			return Plan{}, false
-		}
-		if state.snapshot.Kin.KinID != 0 {
+		case state.snapshot.KinKnown && state.snapshot.Kin.KinID != 0:
 			state.pendingKinInvite = nil
-			return Plan{}, false
 		}
+	}
+	if invite := state.pendingTongInvite; invite != nil {
+		switch {
+		case invite.Generation != state.snapshot.Generation:
+			state.pendingTongInvite = nil
+		case now.Sub(invite.ReceivedAt) > c.config.InviteTTL:
+			state.pendingTongInvite = nil
+			c.log("ORG_INVITE_EXPIRED", "type", "tong", "role", state.info.RoleName, "tong", invite.TongName)
+		case state.snapshot.KinKnown && state.snapshot.Kin.TongID != 0:
+			state.pendingTongInvite = nil
+		}
+	}
+}
+
+// replyPendingInvite trả về gói chấp nhận lời mời đang chờ, nếu có.
+func (c *Coordinator) replyPendingInvite(state *roleState, now time.Time) (Plan, bool) {
+	c.reconcilePendingInvitesLocked(state, now)
+	if invite := state.pendingKinInvite; invite != nil {
 		packet, err := gsscript.BuildKinInviteReply(invite.KinID, invite.InviterID, true)
 		if err != nil {
 			c.log("ORG_INVITE_BUILD_FAIL", "type", "kin", "role", state.info.RoleName, "error", err.Error())
@@ -800,19 +837,6 @@ func (c *Coordinator) replyPendingInvite(state *roleState, now time.Time) (Plan,
 		return Plan{Packets: [][]byte{packet}, State: "accept_kin_invite"}, true
 	}
 	if invite := state.pendingTongInvite; invite != nil {
-		if invite.Generation != state.snapshot.Generation {
-			state.pendingTongInvite = nil
-			return Plan{}, false
-		}
-		if now.Sub(invite.ReceivedAt) > c.config.InviteTTL {
-			state.pendingTongInvite = nil
-			c.log("ORG_INVITE_EXPIRED", "type", "tong", "role", state.info.RoleName, "tong", invite.TongName)
-			return Plan{}, false
-		}
-		if state.snapshot.Kin.TongID != 0 {
-			state.pendingTongInvite = nil
-			return Plan{}, false
-		}
 		packet, err := gsscript.BuildTongInviteReply(invite.InviterPlayerID, true)
 		if err != nil {
 			c.log("ORG_INVITE_BUILD_FAIL", "type", "tong", "role", state.info.RoleName, "error", err.Error())
@@ -1042,6 +1066,43 @@ func (c *Coordinator) ObserveKinState(role string, generation uint64, state gski
 	}
 	entry.snapshot.Kin = state
 	entry.snapshot.KinKnown = true
+	if state.KinID != 0 {
+		entry.pendingKinInvite = nil
+		if kin := c.kinForLeader(role); kin != nil && state.Figure == gskin.FigureCaptain {
+			rearmCreate := kin.state == kinCreateReconcile ||
+				kin.state == kinBlocked && kin.blockedReason == "create_result_unconfirmed"
+			awaitingCreate := kin.state == kinWaitSync || rearmCreate
+			if awaitingCreate && (!kin.createConfirmed || rearmCreate) {
+				kin.blockedReason = ""
+				kin.createConfirmed = true
+				kin.createRefreshRevision = 0
+				kin.lastRefresh = time.Time{}
+				if kin.state == kinCreateReconcile || kin.state == kinBlocked {
+					c.setKinState(kin, kinWaitSync, time.Time{}, "authoritative_kinstate_confirmed")
+				}
+				c.log("ORG_KIN_CREATE_CONFIRMED_BY_STATE", "kin", kin.spec.Name,
+					"kin_id", uint32(state.KinID), "generation", generation)
+			}
+		}
+	}
+	if state.TongID != 0 {
+		entry.pendingTongInvite = nil
+		if tong := c.tongForKey(role); tong != nil {
+			awaitingCreate := tong.state == tongWaitSync || tong.state == tongCreateReconcile ||
+				tong.state == tongBlocked && tong.blockedReason == "create_result_unconfirmed"
+			if awaitingCreate {
+				tong.createConfirmed = true
+				tong.createRefreshRevision = 0
+				tong.lastRefresh = time.Time{}
+				c.log("ORG_TONG_CREATE_CONFIRMED_BY_STATE", "tong", tong.spec.Name,
+					"tong_id", uint32(state.TongID), "generation", generation)
+			}
+			if tong.state < tongInviteKins || tong.state == tongBlocked {
+				tong.blockedReason = ""
+				c.setTongState(tong, tongInviteKins, time.Time{}, "authoritative_tong_membership")
+			}
+		}
+	}
 	if state.KinID == 0 {
 		entry.snapshot.KinRoster = nil
 		c.resetCompletedKinForRole(role, "server_kin_missing")
@@ -1174,11 +1235,8 @@ func (c *Coordinator) ObserveTongKins(role string, generation uint64, info gston
 	entry.snapshot.TongKins = &copied
 }
 
-// DrainEvents lấy và xoá các sự kiện log đã tích luỹ.
-//
-// Coordinator không tự ghi log: nó bị gọi từ nhiều phiên, mỗi phiên có logger
-// riêng gắn tên nhân vật. Trả sự kiện ra ngoài để phiên nào lấy được thì ghi,
-// và tất cả cùng đi qua một đường ghi file duy nhất.
+// DrainEvents drains every queued event. Runtime sessions should use
+// DrainEventsFor so one bot cannot attach its identity to another role's event.
 func (c *Coordinator) DrainEvents() []Event {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1190,6 +1248,32 @@ func (c *Coordinator) DrainEvents() []Event {
 	return events
 }
 
+// DrainEventsFor drains events owned by role. Events without a role are
+// process-wide diagnostics and may be written by the first available session.
+func (c *Coordinator) DrainEventsFor(role string) []Event {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.events) == 0 {
+		return nil
+	}
+	role = strings.TrimSpace(role)
+	drained := make([]Event, 0, len(c.events))
+	remaining := make([]Event, 0, len(c.events))
+	for _, event := range c.events {
+		if event.OwnerRole == "" || strings.EqualFold(event.OwnerRole, role) {
+			drained = append(drained, event)
+			continue
+		}
+		remaining = append(remaining, event)
+	}
+	if len(remaining) == 0 {
+		c.events = nil
+	} else {
+		c.events = remaining
+	}
+	return drained
+}
+
 func (c *Coordinator) log(name string, fields ...any) {
 	// Giới hạn hàng đợi: nếu vì lý do gì đó không ai lấy sự kiện ra thì bộ nhớ
 	// không được phép phình mãi.
@@ -1197,7 +1281,132 @@ func (c *Coordinator) log(name string, fields ...any) {
 	if len(c.events) >= maxEvents {
 		c.events = c.events[len(c.events)-maxEvents/2:]
 	}
-	c.events = append(c.events, Event{Name: name, Fields: fields})
+	c.events = append(c.events, Event{
+		OwnerRole: c.eventOwnerRole(name, fields),
+		Name:      name,
+		Fields:    fields,
+	})
+}
+
+func (c *Coordinator) eventOwnerRole(eventName string, fields []any) string {
+	field := func(target string) (any, bool) {
+		for index := 0; index+1 < len(fields); index += 2 {
+			if strings.EqualFold(fmt.Sprint(fields[index]), target) {
+				return fields[index+1], true
+			}
+		}
+		return nil, false
+	}
+	canonicalRole := func(value any) string {
+		name := strings.TrimSpace(fmt.Sprint(value))
+		if name == "" {
+			return ""
+		}
+		if info, ok := c.catalog.Role(name); ok {
+			return info.RoleName
+		}
+		if state := c.roleSnapshot(name); state != nil {
+			return state.info.RoleName
+		}
+		return ""
+	}
+	if c.catalog == nil {
+		return ""
+	}
+
+	// These fields identify the session that caused or received the event.
+	for _, key := range []string{"role", "captain", "leader", "master"} {
+		if value, ok := field(key); ok {
+			if role := canonicalRole(value); role != "" {
+				return role
+			}
+		}
+	}
+	if strings.HasPrefix(eventName, "ORG_FRIEND") {
+		if value, ok := field("from"); ok {
+			if role := canonicalRole(value); role != "" {
+				return role
+			}
+		}
+	}
+	if value, ok := field("tong"); ok {
+		if tong, found := c.catalog.Tong(fmt.Sprint(value)); found {
+			if kin, found := c.catalog.Kin(tong.MasterKin); found {
+				return kin.LeaderName
+			}
+		}
+	}
+	if value, ok := field("kin"); ok {
+		if kin, found := c.catalog.Kin(fmt.Sprint(value)); found {
+			return kin.LeaderName
+		}
+	}
+
+	// Some shared FSM events use scope/name instead of dedicated kin/tong keys.
+	if scopeValue, ok := field("scope"); ok {
+		if nameValue, found := field("name"); found {
+			if role := c.eventOwnerForScope(fmt.Sprint(scopeValue), nameValue); role != "" {
+				return role
+			}
+		}
+	}
+	if kindValue, ok := field("kind"); ok {
+		if nameValue, found := field("name"); found {
+			if role := c.eventOwnerForScope(fmt.Sprint(kindValue), nameValue); role != "" {
+				return role
+			}
+		}
+	}
+	if value, ok := field("team"); ok {
+		if role := c.eventOwnerForScope("team", value); role != "" {
+			return role
+		}
+	}
+	if value, ok := field("team_id"); ok {
+		teamID, err := strconv.ParseUint(strings.TrimSpace(fmt.Sprint(value)), 10, 32)
+		if err == nil && teamID != 0 {
+			fallback := ""
+			for _, state := range c.roles {
+				if uint64(state.snapshot.TeamID) != teamID {
+					continue
+				}
+				if state.snapshot.PlayerID != 0 && state.snapshot.TeamLeaderID == state.snapshot.PlayerID {
+					return state.info.RoleName
+				}
+				if fallback == "" || strings.ToLower(state.info.RoleName) < strings.ToLower(fallback) {
+					fallback = state.info.RoleName
+				}
+			}
+			return fallback
+		}
+	}
+	if value, ok := field("from"); ok {
+		return canonicalRole(value)
+	}
+	return ""
+}
+
+func (c *Coordinator) eventOwnerForScope(scope string, value any) string {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "kin", "kin_return":
+		if kin, ok := c.catalog.Kin(fmt.Sprint(value)); ok {
+			return kin.LeaderName
+		}
+	case "tong":
+		if tong, ok := c.catalog.Tong(fmt.Sprint(value)); ok {
+			if kin, ok := c.catalog.Kin(tong.MasterKin); ok {
+				return kin.LeaderName
+			}
+		}
+	case "team":
+		number, err := strconv.ParseUint(strings.TrimSpace(fmt.Sprint(value)), 10, 16)
+		if err == nil {
+			if team, ok := c.catalog.Team(uint16(number)); ok {
+				return team.LeaderName
+			}
+		}
+	}
+	return ""
 }
 
 // roleSnapshot trả về trạng thái một nhân vật theo tên. Người gọi phải giữ khoá.
@@ -1578,7 +1787,14 @@ func (c *Coordinator) RequestTeamDismiss(kind, name string) (TeamSummary, error)
 		if summary == nil {
 			return TeamSummary{}, fmt.Errorf("organization: không có PT server %d đang hoạt động", teamID)
 		}
-		dismissal := &teamDismissRuntime{affectedTeams: make(map[uint16]struct{})}
+		ownerRole := summary.Leader
+		if ownerRole == "" && len(summary.Members) != 0 {
+			ownerRole = summary.Members[0]
+		}
+		dismissal := &teamDismissRuntime{
+			ownerRole:     ownerRole,
+			affectedTeams: make(map[uint16]struct{}),
+		}
 		// The captain's roster can be newer than another bot's own snapshot. Use
 		// both views so a cross-configured-team ritual cannot rebuild one of its
 		// source teams immediately after the shared server party is dismissed.
@@ -1597,7 +1813,7 @@ func (c *Coordinator) RequestTeamDismiss(kind, name string) (TeamSummary, error)
 			}
 		}
 		c.teamDismissals[teamID] = dismissal
-		c.log("ORG_SERVER_TEAM_DISMISS_REQUESTED", "team_id", teamID,
+		c.log("ORG_SERVER_TEAM_DISMISS_REQUESTED", "role", ownerRole, "team_id", teamID,
 			"members", strings.Join(summary.Members, ","))
 		return *summary, nil
 	case "kin":

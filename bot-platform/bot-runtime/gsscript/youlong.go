@@ -165,8 +165,7 @@ func ParseYoulongReceipt(event CallbackEvent) (YoulongReceipt, bool, error) {
 	if receipt.Action, ok = callbackString(args, 0); !ok || !validYoulongReceiptAction(receipt.Action) {
 		return YoulongReceipt{}, true, fmt.Errorf("gsscript: invalid Youlong receipt action")
 	}
-	if receipt.Intent, ok = callbackString(args, 1); !ok ||
-		receipt.Action == "FAST" && !validYoulongKey(receipt.Intent) {
+	if receipt.Intent, ok = callbackString(args, 1); !ok {
 		return YoulongReceipt{}, true, fmt.Errorf("gsscript: invalid Youlong receipt intent")
 	}
 	if receipt.Status, ok = callbackString(args, 2); !ok || !validYoulongReceiptStatus(receipt.Status) {
@@ -200,6 +199,15 @@ func ParseYoulongReceipt(event CallbackEvent) (YoulongReceipt, bool, error) {
 	receipt.Inside = inside == 1
 	if receipt.Detail, ok = callbackString(args, 10); !ok {
 		return YoulongReceipt{}, true, fmt.Errorf("gsscript: invalid Youlong receipt detail")
+	}
+	if receipt.Action == "FAST" && !validYoulongKey(receipt.Intent) {
+		// Authorization and day-boundary guards run before Lua reads the FAST
+		// payload, so those replies intentionally carry no intent identity.
+		controlReply := receipt.Intent == "" && (receipt.Status == "UNAUTHORIZED" ||
+			receipt.Status == "REJECTED" && receipt.Detail == "server_day_mismatch")
+		if !controlReply {
+			return YoulongReceipt{}, true, fmt.Errorf("gsscript: invalid Youlong receipt intent")
+		}
 	}
 	// Ô cuối là dấu thời gian của server, chỉ dùng để đọc log.
 	if _, valid := callbackInt(args, 11); !valid {

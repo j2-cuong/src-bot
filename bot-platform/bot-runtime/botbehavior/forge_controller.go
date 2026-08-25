@@ -205,6 +205,7 @@ type ForgeController struct {
 	stationProofSubWorldID    int32
 	stationProofSelfID        uint32
 	stationProbeRequest       string
+	stationProbeOwner         TaskID
 	stationProbeDeadline      time.Time
 	stationProbeNextPollAt    time.Time
 	stationProbeMapGeneration uint64
@@ -663,6 +664,7 @@ func (c *ForgeController) clearStationProbe() {
 		return
 	}
 	c.stationProbeRequest = ""
+	c.stationProbeOwner = ""
 	c.stationProbeDeadline = time.Time{}
 	c.stationProbeNextPollAt = time.Time{}
 	c.stationProbeMapGeneration = 0
@@ -727,10 +729,28 @@ func (c *ForgeController) ensureServerStationProof(now time.Time) (bool, error) 
 		c.stationProbeNextPollAt = now.Add(forgeStationProbePollInterval)
 		status, detail, tracking := inspectAdminOperation(c.operations, c.stationProbeRequest)
 		if tracking != adminOperationTrackingReceipt {
-			if tracking == adminOperationTrackingMissing && !c.stationProbeDeadline.IsZero() &&
-				!now.Before(c.stationProbeDeadline) {
-				// Quá hạn thì phải tự dọn: invalidateStationProof không còn dọn
-				// probe hộ nữa, để nguyên thì hạn chót cũ bắn lại mỗi nhịp.
+			// Hạn chót áp cho MỌI trạng thái không phải biên nhận, không riêng
+			// adminOperationTrackingMissing.
+			//
+			// Bản cũ chỉ dọn khi sổ lệnh nói "không thấy request này". Một request
+			// đứng ở adminOperationTrackingPending — hoặc Unknown vì cầu nối không
+			// cài AdminOperationPendingReader — thì KHÔNG nhánh nào chạm tới hạn
+			// chót, và probe treo vĩnh viễn.
+			//
+			// Hậu quả lan xa hơn chính nó: ensureForgeStation trả WAITING_RECEIPT
+			// với pending_operation = stationProbeRequest, nên ENHANCE_EQUIPMENT
+			// đứng chờ biên nhận không bao giờ về; và youlongAdmissionBlock trả
+			// "youlong_forge_station_probe_in_flight" nên Du Long cũng đứng theo.
+			//
+			// Đo trên soak 25/08: char_id=d04b10c1a41d giữ ENHANCE_EQUIPMENT ở
+			// WAITING_RECEIPT với progress_age_ms=612211 (hơn mười phút) và
+			// pending_operation là đúng một request_id probe; toàn hạm đội có 11
+			// nhân vật đỗ cùng kiểu.
+			if !c.stationProbeDeadline.IsZero() && !now.Before(c.stationProbeDeadline) {
+				c.logEvent("FORGE_STATION_PROBE_TIMEOUT", "request_id", c.stationProbeRequest,
+					"tracking", int(tracking),
+					"waited_seconds", int(now.Sub(c.stationProbeDeadline.
+						Add(-forgeStationProbeTimeout)).Seconds()))
 				c.clearStationProbe()
 				c.rejectForgeStation(now, "forge_station_probe_timeout")
 			}

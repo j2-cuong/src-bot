@@ -2,6 +2,7 @@ package botbehavior
 
 import (
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -30,6 +31,82 @@ const (
 	homeReturnThrashWindow = 10 * time.Minute
 )
 
+// homeReturnThrashMemory đếm chuyến về nhà theo TỪNG NHÂN VẬT trong cả tiến
+// trình, không theo từng lượt vào game.
+//
+// Vì sao phải ra khỏi Bot: bộ đếm cũ nằm trên Bot, mà Bot dựng lại mỗi lần vào
+// game. Chính cái dao động mà nó phải chặn lại là thứ sinh ra lượt vào game mới
+// — mỗi lần đổi map qua biên GameServer là một SOAK_SESSION_END reason=
+// gs_exchange rồi một Bot mới — nên bộ đếm bị xoá đúng mỗi vòng dao động và
+// không bao giờ chạm được homeReturnThrashLimit.
+//
+// Đo trên log 25/08/2026: 511 lượt phiên cho 144 nhân vật (3,55 lần vào game
+// mỗi nhân vật trong 21 phút), 366/366 SOAK_SESSION_END mang reason=gs_exchange,
+// nhân vật nặng nhất 41 lần đổi map — mà HOME_RETURN_THRASH_SUPPRESSED bắn
+// ĐÚNG 0 LẦN. Một watchdog không bao giờ nổ thì bằng không có.
+//
+// Khoá theo tên nhân vật, đúng như progressionWaveMemory và ProcessMantleFleet.
+var homeReturnThrashMemory = struct {
+	mu    sync.Mutex
+	trips map[string]homeReturnThrashRecord
+}{trips: make(map[string]homeReturnThrashRecord)}
+
+type homeReturnThrashRecord struct {
+	windowStart    time.Time
+	trips          int
+	suppressedTill time.Time
+}
+
+// noteHomeReturnThrash ghi một chuyến về nhà và cho biết có phải tắt việc về
+// nhà lại không.
+func noteHomeReturnThrash(role string, now time.Time) (suppressUntil time.Time, tripped bool) {
+	role = strings.TrimSpace(role)
+	if role == "" {
+		return time.Time{}, false
+	}
+	homeReturnThrashMemory.mu.Lock()
+	defer homeReturnThrashMemory.mu.Unlock()
+	record := homeReturnThrashMemory.trips[role]
+	if !record.windowStart.IsZero() && now.Sub(record.windowStart) > homeReturnThrashWindow {
+		record.windowStart = time.Time{}
+		record.trips = 0
+	}
+	if record.windowStart.IsZero() {
+		record.windowStart = now
+	}
+	record.trips++
+	if record.trips < homeReturnThrashLimit {
+		homeReturnThrashMemory.trips[role] = record
+		return time.Time{}, false
+	}
+	record.suppressedTill = now.Add(homeReturnWatchdogBackoff)
+	record.windowStart = time.Time{}
+	record.trips = 0
+	homeReturnThrashMemory.trips[role] = record
+	return record.suppressedTill, true
+}
+
+// homeReturnSuppressedFor đọc lại lệnh tắt của nhân vật, kể cả khi lệnh đó được
+// ghi ở một lượt vào game trước.
+func homeReturnSuppressedFor(role string, now time.Time) time.Time {
+	role = strings.TrimSpace(role)
+	if role == "" {
+		return time.Time{}
+	}
+	homeReturnThrashMemory.mu.Lock()
+	defer homeReturnThrashMemory.mu.Unlock()
+	record := homeReturnThrashMemory.trips[role]
+	if record.suppressedTill.IsZero() {
+		return time.Time{}
+	}
+	if !now.Before(record.suppressedTill) {
+		record.suppressedTill = time.Time{}
+		homeReturnThrashMemory.trips[role] = record
+		return time.Time{}
+	}
+	return record.suppressedTill
+}
+
 // noteHomeMapArrival đếm một chuyến về nhà đã hoàn tất.
 //
 // Đếm ở chỗ ĐỔI MAP chứ không ở bước gửi phù: một chuyến bị cắt giữa chừng vì
@@ -38,25 +115,16 @@ func (b *Bot) noteHomeMapArrival(now time.Time) {
 	if b == nil || b.config.HomeMapID <= 0 {
 		return
 	}
-	if !b.homeReturnWindowStart.IsZero() && now.Sub(b.homeReturnWindowStart) > homeReturnThrashWindow {
-		b.homeReturnWindowStart = time.Time{}
-		b.homeReturnTrips = 0
-	}
-	if b.homeReturnWindowStart.IsZero() {
-		b.homeReturnWindowStart = now
-	}
-	b.homeReturnTrips++
-	if b.homeReturnTrips < homeReturnThrashLimit {
+	until, tripped := noteHomeReturnThrash(b.role, now)
+	if !tripped {
 		return
 	}
-	b.homeReturnSuppressedUntil = now.Add(homeReturnWatchdogBackoff)
-	b.homeReturnWindowStart = time.Time{}
-	b.homeReturnTrips = 0
+	b.homeReturnSuppressedUntil = until
 	if b.log != nil {
 		b.log.Event("HOME_RETURN_THRASH_SUPPRESSED",
 			"trips", homeReturnThrashLimit,
 			"window_seconds", int(homeReturnThrashWindow.Seconds()),
-			"until", b.homeReturnSuppressedUntil.Format(time.RFC3339),
+			"until", until.Format(time.RFC3339),
 			"outbound", false)
 	}
 }
@@ -64,6 +132,12 @@ func (b *Bot) noteHomeMapArrival(now time.Time) {
 func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	if b == nil || b.config.HomeMapID <= 0 {
 		return taskNotApplicable("home_map_not_configured")
+	}
+	// Đọc lệnh tắt từ sổ chung của nhân vật: một lượt vào game mới KHÔNG được
+	// xoá quyết định đã ghi ở lượt trước, nếu không thì dao động qua biên
+	// GameServer tự xoá cái phanh của chính nó.
+	if suppressed := homeReturnSuppressedFor(b.role, context.Now); !suppressed.IsZero() {
+		b.homeReturnSuppressedUntil = suppressed
 	}
 	if context.Now.Before(b.homeReturnSuppressedUntil) {
 		return TaskEvaluation{Status: TaskStatusCooldown,
@@ -90,10 +164,7 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 		if retained, pending := b.organizationTravelWaitLeases(TaskIDReturnHome); pending {
 			// Travel is an active bounded operation. Poll it under the same stable
 			// operation fence until the dialog/map snapshots confirm completion.
-			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
-				TriggerReason: "home_travel_transaction_pending", BlockReason: "travel_state_in_progress",
-				NextEligibleAt: context.Now.Add(homeReturnPollInterval), PendingOperation: "home_travel",
-				RequiredLeases: retained}
+			return taskMovementPollingWithLeases(context, "home_travel_transaction_pending", retained)
 		}
 	}
 	if activity, provided := activityStateFromSnapshot(context.Snapshot); provided && activity.Known && !activity.Normal() {
@@ -179,10 +250,7 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	}
 	if context.State.PendingOperation == "home_travel" && b.traveler.targetMapID == b.config.HomeMapID {
 		if retained, pending := b.organizationTravelWaitLeases(TaskIDReturnHome); pending {
-			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
-				TriggerReason: "home_travel_pending", BlockReason: "travel_state_in_progress",
-				NextEligibleAt: context.Now.Add(homeReturnPollInterval), PendingOperation: "home_travel",
-				RequiredLeases: retained}
+			return taskMovementPollingWithLeases(context, "home_travel_pending", retained)
 		}
 	}
 	if onboardingRecovery {

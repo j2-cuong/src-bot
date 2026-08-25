@@ -470,6 +470,11 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 	}
 	target := f.formationPointAtDistance(selfPoint, leaderPoint, leaderDelta,
 		mapdata.Point{}, leaderMoving, formationDistance, 0)
+	// Measure and repath against the point Mover can really reach. A formation
+	// slot inside an obstacle may be repaired onto the follower's current cell;
+	// comparing against the raw slot would then emit FOLLOW_MOVE forever while
+	// Mover correctly produces no route.
+	target = f.mover.normalizedDestination(f.world.MapTemplateID(), target)
 	slotGap := mapdata.Distance(selfPoint, target)
 	// ArriveRadius vừa là sai số vị trí thực tế, vừa tạo một vành đủ rộng để đội
 	// trưởng nhích vài bước không làm bot lên/xuống ngựa liên tục. Khoảng cách

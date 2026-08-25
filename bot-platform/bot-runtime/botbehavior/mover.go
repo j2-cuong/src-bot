@@ -574,6 +574,19 @@ func (m *Mover) GoToMounted(now time.Time, destination mapdata.Point, keepMounte
 	return m.goTo(now, destination, keepMounted, true, false)
 }
 
+// normalizedDestination returns the same terrain-safe point that goTo will
+// actually route toward. Decision makers use it when arrival must be measured
+// against the reachable goal rather than an obstructed requested coordinate.
+func (m *Mover) normalizedDestination(mapID int32, destination mapdata.Point) mapdata.Point {
+	if m == nil || m.router == nil || !m.router.Known(mapID) {
+		return destination
+	}
+	if fixed, ok := m.router.NearestWalkable(mapID, destination); ok {
+		return fixed
+	}
+	return destination
+}
+
 func (m *Mover) goToReservedAmbientCell(now time.Time, destination mapdata.Point,
 	keepMounted bool) bool {
 	if m == nil || !m.ambientReserved ||
@@ -618,10 +631,7 @@ func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requ
 	// Nắn đích về ô đi được trước: toạ độ đội trưởng do server báo có thể rơi
 	// đúng vào ô mà lưới địa hình coi là vật cản, và gửi lệnh đi vào tường thì
 	// server chỉ cho nhân vật đứng chết tại chỗ.
-	target := destination
-	if fixed, ok := m.router.NearestWalkable(mapID, destination); ok {
-		target = fixed
-	}
+	target := m.normalizedDestination(mapID, destination)
 
 	route, err := m.router.Route(mapID, current, target)
 	if err != nil {

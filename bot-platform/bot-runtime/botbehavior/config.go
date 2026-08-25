@@ -701,7 +701,21 @@ func baseConfig() Config {
 		AuraDamageQuota:                 60,
 		// Every bot may gather and enable PK, while only a fair rotating subset
 		// can create active combat work on the 32-bit GameServer at once.
-		MaxConcurrentEngaged:       60,
+		//
+		// Đây là trần SỐ GÓI CAST ĐANG BAY, không phải trần số bot được đánh.
+		// Kể từ khi finishPhase6CastTerminal nhả suất ngay lúc có biên nhận, một
+		// suất chỉ bị giữ trong đúng một vòng biên nhận (~0,3 s, trần
+		// CombatCastTimeout 2,5 s) chứ không còn giữ trọn 15 giây.
+		//
+		// Chỗ ghìm tốc độ thật là CombatBudgetPerSecond = 300 gói/giây. Để cái
+		// trần đó là chốt chặn cuối, trần đồng thời phải đủ rộng nuôi nó:
+		// 300 gói/giây × ~0,66 giây chờ biên nhận ≈ 200 gói đang bay. Đặt 60 như
+		// cũ thì trần đồng thời siết xuống dưới cả ngân sách gói — 60/0,3 ≈ 200
+		// lượt/giây — và cái siết đó không bảo vệ thêm được gì.
+		//
+		// Vẫn giữ một con số hữu hạn: một GameServer treo không được phép để
+		// 500 gói cast nằm chờ cùng lúc.
+		MaxConcurrentEngaged:       200,
 		CombatGovernorEnabled:      true,
 		ProgressionGovernorEnabled: true,
 		MovementGovernorEnabled:    true,

@@ -275,6 +275,19 @@ func (b *Bot) phase6PendingCastTargetValid(snapshot ServerSnapshot, attempt gsco
 }
 
 func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerminal) TaskStepResult {
+	// Nhả suất EngagedQuota NGAY khi đòn này có kết quả.
+	//
+	// Suất phải nghĩa là "một gói cast đang bay", không phải "bot đang ở chế độ
+	// đánh nhau". Bản cũ chỉ nhả ở các nhánh lỗi, nên một bot cast thành công
+	// giữ suất tới hết phase6EngagedQuantum (15 giây) dù đòn đã xong sau vài
+	// trăm mili giây. Với trần 60 suất, cả hạm đội chỉ xoay được ~4 lượt/giây;
+	// 500 bot thì mỗi con tới lượt hơn hai phút một lần.
+	//
+	// Nhả ở đây đưa thời gian giữ suất về đúng một vòng biên nhận, nên cùng trần
+	// 60 vẫn phục vụ được vài trăm lượt cast mỗi giây. Trần gói tin và ngân sách
+	// chi phí của GameServer (packet_limiter, AsCombatCostThrottle) mới là chỗ
+	// ghìm tốc độ thật, và cả hai vẫn nguyên.
+	b.releasePhase6Engaged()
 	next := now.Add(b.castFloorDuration())
 	status := TaskStatusCooldown
 	trigger := "cast_receipt_confirmed"

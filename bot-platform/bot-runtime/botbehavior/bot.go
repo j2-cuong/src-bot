@@ -74,6 +74,7 @@ type Bot struct {
 	youlong          *YoulongController
 	dailyJadeFlower  *DailyBoonController
 	dailyBlessing    *DailyBoonController
+	goldenBags       *GoldenBagController
 	tongKim          *TongKimController
 	baiHuTang        *BaiHuTangController
 	worldBoss        *WorldBossController
@@ -114,6 +115,7 @@ type Bot struct {
 	progressionWaveProgressStage progressionWaveStage
 	progressionWaveProgressMark  uint64
 	progressionWaveProgressKnown bool
+
 	loginSelfRepairs          int
 	loginSelfRepairAt         time.Time
 	snapshotQuietAt           time.Time
@@ -121,8 +123,6 @@ type Bot struct {
 	movementLease             TaskLease
 	normalTeamBinding         TeamBindingToken
 	homeReturnSuppressedUntil time.Time
-	homeReturnWindowStart     time.Time
-	homeReturnTrips           int
 	mapChangedAt              time.Time
 
 	lastStats                 time.Time
@@ -220,39 +220,43 @@ type Bot struct {
 	phase6BuffNextAt              time.Time
 	phase6BuffHoldLogAt           time.Time
 	phase6Banned                  map[uint32]time.Time
-	phase6LeaderHitNpcID          uint32
-	phase6LeaderHitAt             time.Time
-	phase6RotationReadyAt         map[int32]time.Time
-	phase6RotationLastCastLevel   map[int32]int32
-	phase6RotationRulesData       *gsfightplan.Data
-	phase6RotationRulesFaction    uint8
-	phase6RotationRulesRoute      uint8
-	phase6RotationRulesLevel      uint8
-	phase6RotationRulesCached     []gsfightplan.RotationRule
-	phase6RotationHoldNpcID       uint32
-	phase6RotationHoldSince       time.Time
-	phase6CombatPlanCache         phase6CombatPlanCache
-	phase6LeashBreakLogTarget     uint32
-	phase6LeashBreakLogAt         time.Time
-	auraDamageQuota               *AuraDamageQuota
-	phase6AuraDamageClaimed       bool
-	engagedQuota                  *EngagedQuota
-	phase6EngagedClaimed          bool
-	phase6EngagedQueuedAt         time.Time
-	phase6EngagedLogAt            time.Time
-	phase6AuraSwitchAt            time.Time
-	phase6AuraRevision            uint64
-	phase6AuraUrgentRevision      uint64
-	phase6AuraPendingRequestID    string
-	phase6AuraPendingSkillID      int32
-	phase6AuraPendingPeriod       string
-	phase6AuraPendingDeadline     time.Time
-	phase6ThrottleSequence        uint64
-	phase6DefenseDedupe           phase6DefenseDedupeKey
-	phase6DefenseDedupeAt         time.Time
-	phase8CheckpointPending       Phase8Checkpoint
-	phase8CheckpointPendingSet    bool
-	phase8CheckpointRestored      bool
+	// Đáy của cổng tập hợp trước khi đánh, xem phase6CombatGatherBlockReason.
+	phase6GatherBlockSince      time.Time
+	phase6GatherAbandoned       bool
+	phase6GatherAbandonedLogAt  time.Time
+	phase6LeaderHitNpcID        uint32
+	phase6LeaderHitAt           time.Time
+	phase6RotationReadyAt       map[int32]time.Time
+	phase6RotationLastCastLevel map[int32]int32
+	phase6RotationRulesData     *gsfightplan.Data
+	phase6RotationRulesFaction  uint8
+	phase6RotationRulesRoute    uint8
+	phase6RotationRulesLevel    uint8
+	phase6RotationRulesCached   []gsfightplan.RotationRule
+	phase6RotationHoldNpcID     uint32
+	phase6RotationHoldSince     time.Time
+	phase6CombatPlanCache       phase6CombatPlanCache
+	phase6LeashBreakLogTarget   uint32
+	phase6LeashBreakLogAt       time.Time
+	auraDamageQuota             *AuraDamageQuota
+	phase6AuraDamageClaimed     bool
+	engagedQuota                *EngagedQuota
+	phase6EngagedClaimed        bool
+	phase6EngagedQueuedAt       time.Time
+	phase6EngagedLogAt          time.Time
+	phase6AuraSwitchAt          time.Time
+	phase6AuraRevision          uint64
+	phase6AuraUrgentRevision    uint64
+	phase6AuraPendingRequestID  string
+	phase6AuraPendingSkillID    int32
+	phase6AuraPendingPeriod     string
+	phase6AuraPendingDeadline   time.Time
+	phase6ThrottleSequence      uint64
+	phase6DefenseDedupe         phase6DefenseDedupeKey
+	phase6DefenseDedupeAt       time.Time
+	phase8CheckpointPending     Phase8Checkpoint
+	phase8CheckpointPendingSet  bool
+	phase8CheckpointRestored    bool
 }
 
 const (
@@ -467,6 +471,7 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 		TaskIDDailyJadeFlower, jadeFlowerTemplate, false)
 	bot.dailyBlessing = NewDailyBoonController(bot, log, governedSend, granter, limiter,
 		TaskIDDailyBlessing, blessingTokenTemplate, true)
+	bot.goldenBags = NewGoldenBagController(bot, log, governedSend, limiter)
 	bot.organizer = NewOrganizer(config, log, governedSend, world, character, team, mover, traveler,
 		organization.Coordinator, organization.Cash, role, organization.Generation)
 	bot.training = NewTrainingController(bot)
@@ -716,6 +721,7 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 	}
 	if b.inventory.Apply(packet) {
 		b.equipper.OnInventoryChanged(now)
+		b.wakeItemEvidenceTasks()
 		return
 	}
 	teamIDBefore := b.team.TeamID()
@@ -770,6 +776,15 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 	if b.prestige != nil && b.prestige.Handle(packet, now) {
 		return
 	}
+	if b.dailyJadeFlower != nil && b.dailyJadeFlower.Handle(packet, now) {
+		return
+	}
+	if b.dailyBlessing != nil && b.dailyBlessing.Handle(packet, now) {
+		return
+	}
+	if b.goldenBags != nil && b.goldenBags.Handle(packet, now) {
+		return
+	}
 	itemHandled := b.handleItemPacket(packet, now)
 	// Hộp thoại phải đi qua onDialog để các workflow NPC đọc đúng nội dung menu.
 	if packet.Protocol == gsitem.ProtocolUIScript {
@@ -791,6 +806,26 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 	}
 	if packet.Protocol == gsitem.ProtocolUseResult {
 		b.log.Debug("USE_ITEM_RESULT", "bytes", len(packet.Payload))
+	}
+}
+
+func (b *Bot) wakeItemEvidenceTasks() {
+	if b == nil || b.scheduler == nil {
+		return
+	}
+	if b.dailyJadeFlower != nil && (b.dailyJadeFlower.phase == dailyBoonWaitGrant ||
+		b.dailyJadeFlower.phase == dailyBoonWaitUse) {
+		b.scheduler.WakeTaskFromEvidence(TaskIDDailyJadeFlower,
+			"daily_boon_inventory_changed")
+	}
+	if b.dailyBlessing != nil && (b.dailyBlessing.phase == dailyBoonWaitGrant ||
+		b.dailyBlessing.phase == dailyBoonWaitUse) {
+		b.scheduler.WakeTaskFromEvidence(TaskIDDailyBlessing,
+			"daily_boon_inventory_changed")
+	}
+	if b.goldenBags != nil && b.goldenBags.phase == goldenBagWaitSettle {
+		b.scheduler.WakeTaskFromEvidence(TaskIDOpenGoldenFortuneBags,
+			"golden_bag_inventory_changed")
 	}
 }
 
@@ -1229,7 +1264,12 @@ func (b *Bot) onDialog(payload []byte, now time.Time) {
 		"param", script.Param,
 		"text", dialogText(script))
 	b.log.Debug("DIALOG_RAW", "hex", hexPreview(script.Raw, 96))
-	if b.pkTransportRestricted(now) {
+	owner := TaskID("")
+	if b.scheduler != nil {
+		owner = b.scheduler.Leases().DialogLease.Owner
+	}
+	itemDialogOwner := owner == TaskIDDailyBlessing || owner == TaskIDOpenGoldenFortuneBags
+	if b.pkTransportRestricted(now) && !itemDialogOwner {
 		// Càn Khôn Phù opens a team-selection dialog. During every PK event the
 		// only permitted cross-map transport is the unlimited truyền tống phù;
 		// never let a delayed dialog continue an old recall.
@@ -1239,10 +1279,6 @@ func (b *Bot) onDialog(payload []byte, now time.Time) {
 		b.log.Event("PK_QIANKUN_DIALOG_IGNORED", "reason", "pk_event_transport_restricted",
 			"outbound", false)
 		return
-	}
-	owner := TaskID("")
-	if b.scheduler != nil {
-		owner = b.scheduler.Leases().DialogLease.Owner
 	}
 	if (owner == TaskIDUseQianKunTalisman || owner == TaskIDFollowLeader) &&
 		b.follower.HandleDialog(script, now) {
@@ -1258,6 +1294,10 @@ func (b *Bot) onDialog(payload []byte, now time.Time) {
 	// giữ khoá hộp thoại, nên không cướp hộp thoại của Càn Khôn Phù hay Xa Phu.
 	if b.dailyBlessing != nil && owner == TaskIDDailyBlessing &&
 		b.dailyBlessing.HandleDialog(script, now) {
+		return
+	}
+	if b.goldenBags != nil && owner == TaskIDOpenGoldenFortuneBags &&
+		b.goldenBags.HandleDialog(script, now) {
 		return
 	}
 	if b.onboarder != nil && owner == onboardingTaskForPhase(b.onboarder.Phase()) {
