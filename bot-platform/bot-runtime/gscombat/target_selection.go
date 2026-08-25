@@ -200,6 +200,33 @@ type TargetSelectionResult struct {
 	Eligible         int
 	Ranked           int
 	Capped           bool
+	// Reject nói VÌ SAO không chọn được ai. Không có nó thì "SelectTarget trả về
+	// không có mục tiêu" và "quanh đây trống trơn" là cùng một dòng log trống,
+	// và bốn phiên liên tiếp đã không truy ra được thủ phạm vì đúng chỗ này.
+	Reject TargetRejectTally
+	// InputReject là lý do CẢ VÒNG CHỌN bị bỏ, trước khi xét ứng viên nào. Rỗng
+	// nghĩa là đầu vào hợp lệ.
+	InputReject string
+}
+
+// TargetRejectTally đếm ứng viên bị gạch theo từng cổng, theo đúng thứ tự các
+// cổng chạy trong validTargetCandidate. Một ứng viên chỉ được tính MỘT lần, ở
+// cổng đầu tiên gạch nó.
+type TargetRejectTally struct {
+	// Identity: id rỗng, chính đội trưởng/đồng đội, sai map, bị Denied, bị ban.
+	Identity int
+	// Stale: một quan sát bắt buộc đã quá hạn tươi mới, hoặc xác/được bảo hộ/
+	// không đánh được.
+	Stale int
+	// Hostility: bảng doanh trại nói không phải địch, hoặc chưa biết.
+	Hostility int
+	// Relation: người chơi nhưng quan hệ PK không cho đánh (cùng bang/tộc/liên
+	// minh, chế độ luyện tập...).
+	Relation int
+	// Leash: ngoài dây xích quanh đội trưởng VÀ ngoài tầm chiêu của chính mình.
+	Leash int
+	// Approach: xa hơn quãng nhân vật được phép tiến vào.
+	Approach int
 }
 
 type rankedTarget struct {
@@ -237,7 +264,8 @@ func SelectTarget(input TargetSelectionInput) (TargetSelectionResult, bool) {
 		Generation: input.Generation, SnapshotRevision: input.SnapshotRevision,
 		BuiltAt: input.BuiltAt, Examined: len(input.Candidates),
 	}
-	if !validSelectionInput(input) {
+	if reject := selectionInputReject(input); reject != "" {
+		result.InputReject = reject
 		return result, false
 	}
 	policy := normalizeFreshnessPolicy(input.Freshness)
@@ -254,7 +282,8 @@ func SelectTarget(input TargetSelectionInput) (TargetSelectionResult, bool) {
 		targets:     workspace.bounded[:0:capLimit],
 	}
 	for _, candidate := range input.Candidates {
-		distanceSquared, leaderDistanceSquared, valid := validTargetCandidate(input, policy, candidate, candidate.NpcID == lockedID)
+		distanceSquared, leaderDistanceSquared, valid := validTargetCandidate(input, policy, candidate,
+			candidate.NpcID == lockedID, &result.Reject)
 		if !valid {
 			continue
 		}
@@ -355,20 +384,40 @@ func CompareTargetKeys(left, right TargetKey) int {
 	}
 }
 
-func validSelectionInput(input TargetSelectionInput) bool {
+// selectionInputReject trả về TÊN của điều kiện đầu vào bị hỏng, rỗng nếu hợp
+// lệ. Trả tên chứ không trả bool: khi cả vòng chọn bị bỏ thì đây là thông tin
+// duy nhất giải thích được vì sao nhân vật đứng nhìn địch.
+func selectionInputReject(input TargetSelectionInput) string {
 	policy := normalizeFreshnessPolicy(input.Freshness)
-	return input.Generation != 0 && input.SnapshotRevision != 0 && !input.BuiltAt.IsZero() &&
-		input.HardLeashRadius != 0 && input.ResolveHostility != nil &&
-		observationFresh(input.SelfPosition.Meta, input.Generation, input.BuiltAt, policy.PositionMaxAge) &&
-		observationFresh(input.LeaderPosition.Meta, input.Generation, input.BuiltAt, policy.LeaderPositionMaxAge) &&
-		observationFresh(input.LeaderCurrentCamp.Meta, input.Generation, input.BuiltAt, policy.CampMaxAge)
+	switch {
+	case input.Generation == 0:
+		return "generation_zero"
+	case input.SnapshotRevision == 0:
+		return "snapshot_revision_zero"
+	case input.BuiltAt.IsZero():
+		return "built_at_zero"
+	case input.HardLeashRadius == 0:
+		return "leash_radius_zero"
+	case input.ResolveHostility == nil:
+		return "hostility_resolver_missing"
+	case !observationFresh(input.SelfPosition.Meta, input.Generation, input.BuiltAt, policy.PositionMaxAge):
+		return "self_position_stale"
+	case !observationFresh(input.LeaderPosition.Meta, input.Generation, input.BuiltAt, policy.LeaderPositionMaxAge):
+		return "leader_position_stale"
+	case !observationFresh(input.LeaderCurrentCamp.Meta, input.Generation, input.BuiltAt, policy.CampMaxAge):
+		return "leader_camp_stale"
+	}
+	return ""
 }
 
-func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPolicy, candidate TargetCandidate, locked bool) (uint64, uint64, bool) {
+func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPolicy,
+	candidate TargetCandidate, locked bool, tally *TargetRejectTally) (uint64, uint64, bool) {
+
 	if candidate.NpcID == 0 || candidate.NpcID == input.LeaderNpcID || memberNpcID(input.MemberNpcIDs, candidate.NpcID) ||
 		candidate.Denied || !candidate.KindAllowed ||
 		candidate.MapID != input.MapID || candidate.SubWorldID != input.SubWorldID ||
 		excludedNpcID(input.ExcludedNpcIDs, candidate.NpcID) {
+		tally.Identity++
 		return 0, 0, false
 	}
 	positionMaxAge := policy.PositionMaxAge
@@ -384,31 +433,47 @@ func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPoli
 		!observationFresh(candidate.Attackable.Meta, input.Generation, input.BuiltAt, policy.StatusMaxAge) || !candidate.Attackable.Value ||
 		!observationFresh(candidate.Vitals.Meta, input.Generation, input.BuiltAt, lifeMaxAge) ||
 		candidate.Vitals.MaxLife == 0 || candidate.Vitals.LifePermille > 1000 {
+		tally.Stale++
 		return 0, 0, false
 	}
 	if !candidate.ForceHostile {
 		hostile, known := input.ResolveHostility(input.LeaderCurrentCamp.Value, candidate.CurrentCamp.Value)
 		if !known || !hostile {
+			tally.Hostility++
 			return 0, 0, false
 		}
 	}
 	if candidate.Kind == 1 {
 		if !playerRelationAllowsTarget(input.SelfPlayerRelation, candidate.PlayerRelation,
 			input.Generation, input.BuiltAt, policy.PlayerRelationMaxAge) {
+			tally.Relation++
 			return 0, 0, false
 		}
 	}
 	leashDistanceSquared := squaredDistance(input.AnchorX, input.AnchorY, candidate.Position.X, candidate.Position.Y)
 	hardLeashSquared := saturatingSquare(uint64(input.HardLeashRadius))
-	if leashDistanceSquared > hardLeashSquared {
-		return 0, 0, false
-	}
 	selfDistanceSquared := squaredDistance(
 		input.SelfPosition.X, input.SelfPosition.Y, candidate.Position.X, candidate.Position.Y,
 	)
+	// Dây xích quanh đội trưởng cấm ĐI, không cấm ĐÁNH.
+	//
+	// Mục đích của nó là giữ đội hình: không ai được bỏ đội chạy đi đuổi một con
+	// quái ở đầu kia bãi. Nhưng thứ đã nằm SẴN trong tầm chiêu thì không phải đuổi
+	// gì cả — gạch nó đi chỉ có nghĩa là đứng nhìn một mục tiêu đang ở trong tầm
+	// với, và đó đúng là điều người vận hành mô tả ở mục 7 và mục 8.
+	//
+	// Cùng một luật đã áp cho cổng tập hợp đội hình (xem
+	// phase6CastContextBlockReason): ĐỨNG TẠI VỊ TRÍ, CÓ ĐỊCH TRONG TẦM THÌ ĐÁNH.
+	withinOwnReach := input.SafeCastMax > 0 &&
+		selfDistanceSquared <= saturatingSquare(uint64(input.SafeCastMax))
+	if leashDistanceSquared > hardLeashSquared && !withinOwnReach {
+		tally.Leash++
+		return 0, 0, false
+	}
 	if input.ApproachBudget > 0 && input.SafeCastMax > 0 {
 		maxApproach := uint64(input.SafeCastMax) + uint64(input.ApproachBudget)
 		if selfDistanceSquared > saturatingSquare(maxApproach) {
+			tally.Approach++
 			return 0, 0, false
 		}
 	}

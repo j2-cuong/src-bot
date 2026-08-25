@@ -27,6 +27,10 @@ const (
 	forgeStationRejectBackoffBase    = 15 * time.Second
 	forgeStationRejectBackoffCap     = 5 * time.Minute
 	forgeStationResolveTimeout       = 90 * time.Second
+	// forgeStationWaitLogInterval là nhịp ghi FORGE_STATION_WAIT cho mỗi nhân
+	// vật. 15 giây: đủ dựng lại toàn bộ quá trình tới quầy, mà 500 bot cũng chỉ
+	// thêm khoảng 33 dòng mỗi giây cho cả hạm đội.
+	forgeStationWaitLogInterval = 15 * time.Second
 	forgeStationBackoffBase          = 1 * time.Second
 	// Trần bậc thang chờ chỗ đứng ở quầy. Hạ 30 -> 8 giây: đĩa dịch vụ giờ có 832
 	// ô nên "hết chỗ" gần như không còn xảy ra, và một lần trượt không đáng để bot
@@ -199,6 +203,8 @@ type ForgeController struct {
 	stationErrorAt            time.Time
 	stationWaitStartedAt      time.Time
 	stationWaitBackoffIndex   int
+	// stationWaitLogAt giới hạn nhịp ghi FORGE_STATION_WAIT.
+	stationWaitLogAt time.Time
 	stationProofAt            time.Time
 	stationProofMapGeneration uint64
 	stationProofMapTemplateID int32
@@ -419,11 +425,26 @@ func (c *ForgeController) RecoveryDetail() (ForgeSwitchRecoveryDetail, bool) {
 	}, true
 }
 
+// forgeStationResolution phân loại vì sao quầy chưa sẵn sàng. Hạn 90 giây chỉ
+// được chạy khi quầy THẬT SỰ không giải được — xem EnsureStation.
+type forgeStationResolution uint8
+
+const (
+	// forgeStationResolutionReady: đã đứng ở quầy.
+	forgeStationResolutionReady forgeStationResolution = iota
+	// forgeStationResolutionUnresolved: chưa biết mình đứng đâu, hoặc không xin
+	// được ô đứng nào quanh NPC. Đây mới là thứ đáng bỏ cuộc.
+	forgeStationResolutionUnresolved
+	// forgeStationResolutionTravelling: đã giữ được chỗ, chân đang trên đường
+	// tới. Một chuyến đi đang chạy không phải bằng chứng quầy hỏng.
+	forgeStationResolutionTravelling
+)
+
 func (c *ForgeController) EnsureStation(now time.Time) (bool, error) {
 	if c == nil {
 		return false, errors.New("forge controller is nil")
 	}
-	ready, err := c.ensureReservedStation(now)
+	resolution, err := c.ensureReservedStation(now)
 	if err != nil {
 		c.invalidateStationProof()
 		if c.stationErrorAt.IsZero() || now.Sub(c.stationErrorAt) >= 30*time.Second {
@@ -432,8 +453,29 @@ func (c *ForgeController) EnsureStation(now time.Time) (bool, error) {
 		}
 		return false, err
 	}
-	if !ready {
+	if resolution != forgeStationResolutionReady {
 		c.invalidateStationProof()
+		// Quãng CHẠY TỚI quầy không được tiêu hạn chờ.
+		//
+		// forgeStationResolveTimeout là hạn cho câu hỏi "có quầy nào để tới
+		// không", không phải cho câu hỏi "đi tới đó mất bao lâu". Bản cũ gộp cả
+		// hai vào một đồng hồ tường chạy liên tục, kể cả trong những nhịp tác vụ
+		// không cầm làn di chuyển, nên nợ thời gian của các lần trước dồn lại và
+		// cú tới quầy kế tiếp bị đánh trượt ngay ở chặng đầu tiên.
+		//
+		// Đo trên log 26/08/2026, QuáchTĩnh lúc 01:10:14.295: FORGE_STATION_RESERVED,
+		// MOVE_PLAN 7 chặng, MOVE_LEG_SENT chặng 1 — rồi FAILED_RETRYABLE
+		// forge_station_unavailable trong CÙNG một mili giây, nhả sạch lease, và
+		// FOLLOW_LEADER kéo nhân vật đi ngay nhịp sau. Toàn hạm đội 46 lần như
+		// vậy. Đây là mục 1, và là vòng "quay lại cường hoá tiếp" ở mục 2.
+		//
+		// Chỉ đóng băng khi chân THẬT SỰ đang đi. Mover rảnh mà vẫn chưa tới nơi
+		// là chuyện khác hẳn — lệnh đi bị từ chối — và cái đó thì phải tính giờ.
+		if resolution == forgeStationResolutionTravelling {
+			c.stationWaitStartedAt = time.Time{}
+			c.stationWaitBackoffIndex = 0
+			return false, nil
+		}
 		if c.stationWaitStartedAt.IsZero() {
 			c.stationWaitStartedAt = now
 			c.stationWaitBackoffIndex = 0
@@ -483,18 +525,19 @@ func (c *ForgeController) EnsureStation(now time.Time) (bool, error) {
 	return c.ensureServerStationProof(now)
 }
 
-func (c *ForgeController) ensureReservedStation(now time.Time) (bool, error) {
+func (c *ForgeController) ensureReservedStation(now time.Time) (forgeStationResolution, error) {
 	if c == nil || c.world == nil || c.mover == nil {
-		return false, errors.New("forge station is unavailable")
+		return forgeStationResolutionUnresolved, errors.New("forge station is unavailable")
 	}
 	self, known := c.world.Self()
 	if !known {
-		return false, nil
+		return forgeStationResolutionUnresolved, nil
 	}
 	target, found := c.forgeStationTarget(self)
 	if !found {
 		c.releaseStationReservation()
-		return false, fmt.Errorf("forge master is unavailable on map %d", c.world.MapTemplateID())
+		return forgeStationResolutionUnresolved,
+			fmt.Errorf("forge master is unavailable on map %d", c.world.MapTemplateID())
 	}
 	targetCell := mapdata.PointToCell(target)
 	selectionMatches := c.stationHasReservation &&
@@ -510,7 +553,7 @@ func (c *ForgeController) ensureReservedStation(now time.Time) (bool, error) {
 		standPoint, key, reserved := reserveServiceStandPoint(c.world, c.mover, c.stationToken,
 			target, forgeMasterTemplateID, c.world.Entities(), c.stationHash(), now)
 		if !reserved {
-			return false, nil
+			return forgeStationResolutionUnresolved, nil
 		}
 		c.stationMapID = c.world.MapTemplateID()
 		c.stationMapIndex = c.world.MapIndex()
@@ -527,18 +570,39 @@ func (c *ForgeController) ensureReservedStation(now time.Time) (bool, error) {
 	}
 
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if mapdata.PointToCell(from) != mapdata.PointToCell(c.stationStandPoint) {
+	arrived, evidence := serviceStationArrival(c.mover, from, c.stationStandPoint, c.stationNPCPoint)
+	if !arrived {
 		if c.mover.Busy() {
 			c.mover.Tick(now)
 		} else {
 			c.mover.GoToExactCell(now, c.stationStandPoint, true)
 		}
-		return false, nil
+		travelling := c.mover.Busy()
+		// Một dòng mỗi 15 giây cho mỗi nhân vật. Đây là chỗ duy nhất trả lời được
+		// "nó đứng cách quầy bao xa và vì sao chưa được coi là đã tới" — thiếu nó
+		// thì mọi vòng lặp ở quầy chỉ hiện ra dưới dạng station_resolution_pending
+		// lặp đi lặp lại (3.804 dòng trong 27 phút, đo ngày 26/08/2026).
+		if c.stationWaitLogAt.IsZero() || now.Sub(c.stationWaitLogAt) >= forgeStationWaitLogInterval {
+			c.stationWaitLogAt = now
+			c.logEvent("FORGE_STATION_WAIT",
+				"evidence", evidence, "travelling", travelling,
+				"self_x", from.X, "self_y", from.Y,
+				"stand_x", c.stationStandPoint.X, "stand_y", c.stationStandPoint.Y,
+				"npc_x", c.stationNPCPoint.X, "npc_y", c.stationNPCPoint.Y,
+				"npc_distance", int(mapdata.Distance(from, c.stationNPCPoint)),
+				"band_mps", int(serviceStationBandMPS),
+				"position_age_ms", now.Sub(self.PositionObservedAt).Milliseconds(),
+				"wait_started", !c.stationWaitStartedAt.IsZero())
+		}
+		if travelling {
+			return forgeStationResolutionTravelling, nil
+		}
+		return forgeStationResolutionUnresolved, nil
 	}
 	if c.mover.Busy() {
 		c.mover.Stop(now, "at_forge_master")
 	}
-	return withinServiceStationBand(from, c.stationNPCPoint), nil
+	return forgeStationResolutionReady, nil
 }
 
 func (c *ForgeController) forgeStationTarget(self gsworld.Entity) (mapdata.Point, bool) {
@@ -880,7 +944,12 @@ func (c *ForgeController) nearForgeStation(self gsworld.Entity) bool {
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
 	if c.stationHasReservation && c.stationMapID == c.world.MapTemplateID() &&
 		c.stationMapIndex == c.world.MapIndex() {
-		return withinServiceStationBand(from, c.stationNPCPoint)
+		// Cùng một thước với ensureReservedStation. Hai nơi dùng hai bằng chứng
+		// khác nhau là tự dựng lại đúng vòng lặp cũ ở một cổng muộn hơn:
+		// ensureReservedStation công nhận "đã tới" nhờ trí nhớ của Mover, rồi
+		// ngay dòng sau nearForgeStation lại chỉ nhìn ảnh chụp vị trí đã cũ 5–10
+		// giây và bác bỏ, nên FORGE_STATION_READY không bao giờ được ghi.
+		return serviceStationArrived(c.mover, from, c.stationStandPoint, c.stationNPCPoint)
 	}
 	target, found := c.forgeStationTarget(self)
 	if !found {

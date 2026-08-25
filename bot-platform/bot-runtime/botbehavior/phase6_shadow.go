@@ -720,7 +720,26 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 	leaderNpcID, leaderPosition, leaderRevision, leaderObservedAt, leaderKnown :=
 		b.phase6CombatLeaderAnchor(snapshot, now, self, worldRevision)
 	if !leaderKnown {
-		return gscombat.TargetSelectionInput{}, false
+		// Mất dấu đội trưởng thì lấy CHÍNH MÌNH làm mốc, đừng trả về "không có
+		// mục tiêu".
+		//
+		// Mốc đội trưởng chỉ dùng cho dây xích, mà dây xích là cổng của việc ĐI.
+		// Bản cũ trả !ok ở đây nên cả bộ chọn mục tiêu tắt hẳn: nhân vật đứng
+		// nhìn con quái ngay cạnh mình chỉ vì gói s2c_syncnpc mang PlayerID của
+		// đội trưởng chưa về — mà nhịp đồng bộ round-robin của một region đông
+		// thì 5–10 giây mới tới lượt một npc. Đây là một nguồn của
+		// rotation_target_unavailable (200/872 dòng PK_IDLE_NO_TARGET đo ngày
+		// 26/08/2026) và của "nhiều nhân vật trong team không thi triển chiêu
+		// thức" ở mục 8.
+		//
+		// Tự làm mốc KHÔNG mở đường cho việc chạy lung tung: nhánh tiến vào
+		// (phase6CombatTargetWithinLeaderLeash) vẫn fail-closed riêng bằng
+		// "combat_leader_anchor_unknown", nên nhân vật đánh những gì trong tầm
+		// rồi đứng yên chờ thấy lại đội trưởng.
+		leaderNpcID = self.ID
+		leaderPosition = self.Position
+		leaderRevision = self.PositionRevision
+		leaderObservedAt = self.PositionObservedAt
 	}
 	memberNpcIDs := make([]uint32, 0, len(snapshot.Organization.Team.Members)+1)
 	memberNpcIDs = append(memberNpcIDs, self.ID)
@@ -778,8 +797,29 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 		if b.training != nil && b.training.NPCOnlyTargeting(now) {
 			secondKind = 0
 		}
+		// QUÉT QUANH CHÍNH MÌNH, bán kính bằng tầm với thật của nhân vật.
+		//
+		// Bản cũ quét quanh ĐỘI TRƯỞNG với bán kính dây xích. Đó là quét sai chỗ:
+		// validTargetCandidate chặn mọi ứng viên xa quá `SafeCastMax +
+		// ApproachBudget` tính TỪ NHÂN VẬT, nên tập ứng viên hợp lệ luôn nằm gọn
+		// trong đĩa quanh chính nó. Quét quanh đội trưởng chỉ có thể LÀM MẤT ứng
+		// viên hợp lệ — đúng những con quái đứng sát bên mà đội trưởng đã đi xa —
+		// chứ không bao giờ thêm được con nào.
+		//
+		// Hai hệ quả người vận hành thấy được: "phạm vi đánh quái quá hẹp" (mục 7)
+		// và "quái chết xong spon lại không tự đánh nữa" (mục 7) — con hồi sinh
+		// mọc lên cạnh nhân vật, nhưng khi đó đội trưởng đã dạt đi và cả lớp quái
+		// ở rìa biến mất khỏi danh sách. Đo trên log 26/08/2026:
+		// 200/872 dòng PK_IDLE_NO_TARGET mang block_reason=rotation_target_unavailable.
+		//
+		// Dây xích quanh đội trưởng KHÔNG mất đi: nó vẫn là cổng trong
+		// validTargetCandidate, chỉ là không còn kiêm luôn việc giới hạn tầm nhìn.
+		scanRadius := castRange + approachBudget
+		if scanRadius < input.HardLeashRadius {
+			scanRadius = input.HardLeashRadius
+		}
 		entities = b.world.NearbyEntitiesByKindPairInto(gsworld.NearbyEntityQuery{
-			Anchor: gsworld.Position{X: input.AnchorX, Y: input.AnchorY}, Radius: input.HardLeashRadius,
+			Anchor: gsworld.Position{X: self.Position.X, Y: self.Position.Y}, Radius: scanRadius,
 			Limit: candidateLimit, Generation: generation, RequireFullSync: true,
 			ExcludeIDs: memberNpcIDs,
 		}, 0, secondKind, b.phase6EntityScratch[:0])

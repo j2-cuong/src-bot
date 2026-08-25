@@ -319,7 +319,7 @@ func (t *NPCShopTrigger) EnsureMaterialNearby(now time.Time) (bool, error) {
 		}
 	}
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if mapdata.PointToCell(from) != mapdata.PointToCell(t.station.StandPoint) {
+	if !serviceStationArrived(t.mover, from, t.station.StandPoint, t.station.NPCPoint) {
 		if t.mover.Busy() {
 			t.mover.Tick(now)
 		} else if !now.Before(t.nextMovementAt) {
@@ -387,7 +387,7 @@ func (t *NPCShopTrigger) EnsureForAction(shopID int, now time.Time) (bool, error
 	t.discoveryOverallSince = time.Time{}
 	t.vendorID = t.station.NPCID
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if mapdata.PointToCell(from) != mapdata.PointToCell(t.station.StandPoint) {
+	if !serviceStationArrived(t.mover, from, t.station.StandPoint, t.station.NPCPoint) {
 		if t.mover.Busy() {
 			t.mover.Tick(now)
 		} else if !now.Before(t.nextMovementAt) {
@@ -667,6 +667,68 @@ func withinServiceStationBand(from, npcPoint mapdata.Point) bool {
 	return mapdata.Distance(from, npcPoint) <= serviceStationBandMPS
 }
 
+// serviceStationArrived cho biết nhân vật đã đứng đủ gần quầy dịch vụ để gọi
+// lên server hay chưa. Dùng chung cho Dã Luyện Đại Sư, Tiền Trang, tạp hoá và
+// mọi quầy chế đồ.
+//
+// KHÔNG so ô đã đặt chỗ. Ô đặt chỗ chỉ là chỗ NGẮM, và phép so ô sai theo hai
+// đường cùng lúc:
+//
+//   - Ô đặt chỗ không phải ô bot dừng chân. Bot không được đứng chồng nhau, nên
+//     Mover.normalizedDestination nắn đích sang ô đi được gần nhất; đích tới nơi
+//     thường lệch một hai ô so với ô đã giữ.
+//   - Vị trí của CHÍNH bot đi theo vòng đồng bộ round-robin của region, tức ảnh
+//     chụp của 5–10 giây trước (xem phase6_freshness.go). Ngay sau khi tới nơi,
+//     phép so ô vẫn báo "chưa tới" thêm vài giây nữa.
+//
+// Hậu quả đo được trên log 26/08/2026: 46 lần
+// "forge master station unresolvable for 1m30s" — nhân vật chạy tới quầy, không
+// bao giờ được công nhận là đã tới, hết 90 giây thì FAILED_RETRYABLE nhả sạch
+// lease, FOLLOW_LEADER cướp làn di chuyển và kéo nó đi, rồi vòng lặp lặp lại.
+// Đó đúng là "chạy tới dã luyện đại sư xong bỏ đi rồi quay lại rất nhiều lần"
+// (mục 1) và nửa sau của "cường hoá được 1 lần xong bỏ đi" (mục 2).
+//
+// Thước đúng là VÀNH DỊCH VỤ 8 ô — chính chốt mà server dùng
+// (bot_item_grant.lua:ValidateMoneyBankProximity, probe trả range_cells = 8).
+// Bot không đối thoại với NPC nào cả; nó chỉ cần đứng đủ gần rồi gọi thẳng lên
+// server.
+//
+// Ba bằng chứng, xét theo thứ tự chắc chắn giảm dần:
+//
+//   - đứng đúng ô đã đặt chỗ;
+//   - ảnh chụp vị trí nằm trong vành;
+//   - hành trình vừa ĐI HẾT và đích của nó nằm trong vành — hiểu biết cục bộ của
+//     Mover, có SỚM HƠN gói đồng bộ kế tiếp. Xem Mover.LastArrival.
+func serviceStationArrived(mover *Mover, from, standPoint, npcPoint mapdata.Point) bool {
+	arrived, _ := serviceStationArrival(mover, from, standPoint, npcPoint)
+	return arrived
+}
+
+// serviceStationArrival trả thêm BẰNG CHỨNG đã dùng để kết luận, cho log.
+//
+// Cần tên của bằng chứng chứ không chỉ true/false: khi một nhân vật lại đứng
+// loanh quanh ở quầy, câu hỏi đầu tiên luôn là "nó nghĩ nó đang ở đâu, và tin
+// vào cái gì". Ba nguồn — ô đặt chỗ, ảnh chụp vị trí, trí nhớ của Mover — hỏng
+// theo ba kiểu khác nhau và cần phân biệt được trong log.
+func serviceStationArrival(mover *Mover, from, standPoint, npcPoint mapdata.Point) (bool, string) {
+	if mapdata.PointToCell(from) == mapdata.PointToCell(standPoint) {
+		return true, "reserved_cell"
+	}
+	if withinServiceStationBand(from, npcPoint) {
+		return true, "snapshot_in_band"
+	}
+	if arrival, known := mover.LastArrival(); known {
+		if withinServiceStationBand(arrival, npcPoint) {
+			return true, "journey_ended_in_band"
+		}
+		return false, "journey_ended_outside_band"
+	}
+	if mover != nil && mover.Busy() {
+		return false, "travelling"
+	}
+	return false, "snapshot_outside_band"
+}
+
 // serviceRingOffset trả về ô thứ index trên vành vuông bán kính radius quanh gốc,
 // đi theo chiều kim đồng hồ. Dùng chung cho mọi quầy dịch vụ.
 func serviceRingOffset(radius, index int) mapdata.Cell {
@@ -903,7 +965,7 @@ func (t *NPCShopTrigger) seekStationSnapshot(self gsworld.Entity, shopID int,
 	}
 	spot := t.discoveryStandPoint
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if mapdata.PointToCell(from) != mapdata.PointToCell(spot) {
+	if !serviceStationArrived(t.mover, from, spot, target.point) {
 		if t.mover.Busy() {
 			t.mover.Tick(now)
 		} else if !now.Before(t.nextMovementAt) {

@@ -2679,7 +2679,7 @@ func (c *CraftController) ensureRecycleStation(now time.Time) (bool, error) {
 	}
 
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if mapdata.PointToCell(from) != mapdata.PointToCell(c.recycleStandPoint) {
+	if !serviceStationArrived(c.mover, from, c.recycleStandPoint, c.recycleNPCPoint) {
 		if c.mover.Busy() {
 			c.mover.Tick(now)
 		} else if !now.Before(c.recycleNextMovementAt) {
@@ -2691,7 +2691,7 @@ func (c *CraftController) ensureRecycleStation(now time.Time) (bool, error) {
 	if c.mover.Busy() {
 		c.mover.Stop(now, "at_money_bank")
 	}
-	return withinServiceStationBand(from, c.recycleNPCPoint), nil
+	return true, nil
 }
 
 func (c *CraftController) recycleStationHash() uint64 {

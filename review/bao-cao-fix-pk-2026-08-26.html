@@ -1,0 +1,1069 @@
+<title>Vòng sửa PK 26/08</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Zilla+Slab:wght@500;600;700&family=Source+Sans+3:ital,wght@0,400;0,600;1,400&family=JetBrains+Mono:wght@400;600&display=swap">
+
+<style>
+  :root {
+    --paper:      #f6f7f4;
+    --surface:    #ffffff;
+    --surface-2:  #eef1ec;
+    --ink:        #161c19;
+    --ink-2:      #3f4a44;
+    --ink-3:      #6c7a72;
+    --rule:       #d6dcd6;
+    --rule-soft:  #e6eae4;
+    --jade:       #2f6b4f;
+    --jade-soft:  #e3efe7;
+    --crit:       #a3322a;
+    --crit-soft:  #f7e6e3;
+    --warn:       #8a6414;
+    --warn-soft:  #f6ecd8;
+    --ok:         #2f6b4f;
+    --ok-soft:    #e3efe7;
+
+    --f-display: "Zilla Slab", Georgia, serif;
+    --f-body:    "Source Sans 3", "Segoe UI", system-ui, sans-serif;
+    --f-mono:    "JetBrains Mono", ui-monospace, "Cascadia Mono", monospace;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --paper:      #121613;
+      --surface:    #191f1b;
+      --surface-2:  #212a24;
+      --ink:        #e8ece8;
+      --ink-2:      #b3bfb7;
+      --ink-3:      #84948b;
+      --rule:       #2c3730;
+      --rule-soft:  #232c26;
+      --jade:       #79c79b;
+      --jade-soft:  #1c2c23;
+      --crit:       #e79489;
+      --crit-soft:  #2e1e1c;
+      --warn:       #d9b169;
+      --warn-soft:  #2b2417;
+      --ok:         #79c79b;
+      --ok-soft:    #1c2c23;
+    }
+  }
+
+  :root[data-theme="dark"] {
+    --paper:      #121613;
+    --surface:    #191f1b;
+    --surface-2:  #212a24;
+    --ink:        #e8ece8;
+    --ink-2:      #b3bfb7;
+    --ink-3:      #84948b;
+    --rule:       #2c3730;
+    --rule-soft:  #232c26;
+    --jade:       #79c79b;
+    --jade-soft:  #1c2c23;
+    --crit:       #e79489;
+    --crit-soft:  #2e1e1c;
+    --warn:       #d9b169;
+    --warn-soft:  #2b2417;
+    --ok:         #79c79b;
+    --ok-soft:    #1c2c23;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: var(--f-body);
+    font-size: 17px;
+    line-height: 1.65;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .wrap {
+    max-width: 62rem;
+    margin: 0 auto;
+    padding: 0 1.5rem 6rem;
+  }
+
+  /* ---------- masthead ---------- */
+
+  .masthead {
+    border-bottom: 2px solid var(--ink);
+    padding: 3.5rem 0 1.25rem;
+    margin-bottom: 2.5rem;
+  }
+  .eyebrow {
+    font-family: var(--f-mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--jade);
+    margin: 0 0 0.9rem;
+  }
+  h1 {
+    font-family: var(--f-display);
+    font-weight: 700;
+    font-size: clamp(2.1rem, 5vw, 3.1rem);
+    line-height: 1.08;
+    letter-spacing: -0.015em;
+    margin: 0 0 0.7rem;
+    text-wrap: balance;
+  }
+  .standfirst {
+    font-size: 1.1rem;
+    color: var(--ink-2);
+    max-width: 46rem;
+    margin: 0 0 1.6rem;
+  }
+
+  .meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0 2.2rem;
+    font-family: var(--f-mono);
+    font-size: 0.78rem;
+    color: var(--ink-3);
+  }
+  .meta b { color: var(--ink-2); font-weight: 600; }
+
+  /* ---------- scoreboard ---------- */
+
+  .scoreboard {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
+    gap: 1px;
+    background: var(--rule);
+    border: 1px solid var(--rule);
+    margin-bottom: 3rem;
+  }
+  .score {
+    background: var(--surface);
+    padding: 1.1rem 1.15rem 1rem;
+  }
+  .score .n {
+    font-family: var(--f-mono);
+    font-weight: 600;
+    font-size: 1.75rem;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.1;
+    display: block;
+  }
+  .score .k {
+    font-size: 0.8rem;
+    color: var(--ink-3);
+    display: block;
+    margin-top: 0.3rem;
+  }
+  .score.j .n { color: var(--jade); }
+  .score.c .n { color: var(--crit); }
+
+  /* ---------- sections ---------- */
+
+  section { margin-bottom: 3.5rem; }
+
+  h2 {
+    font-family: var(--f-display);
+    font-weight: 600;
+    font-size: 1.6rem;
+    letter-spacing: -0.01em;
+    margin: 0 0 0.35rem;
+    padding-bottom: 0.5rem;
+    border-bottom: 1px solid var(--rule);
+    text-wrap: balance;
+  }
+  .section-note {
+    color: var(--ink-3);
+    font-size: 0.95rem;
+    margin: 0 0 1.6rem;
+    max-width: 44rem;
+  }
+
+  h3 {
+    font-family: var(--f-display);
+    font-weight: 600;
+    font-size: 1.15rem;
+    margin: 0;
+    letter-spacing: -0.005em;
+  }
+
+  p { margin: 0 0 0.9rem; max-width: 46rem; }
+  p:last-child { margin-bottom: 0; }
+
+  /* ---------- root cause map ---------- */
+
+  .causes { display: flex; flex-direction: column; gap: 1px; background: var(--rule); border: 1px solid var(--rule); }
+  .cause {
+    background: var(--surface);
+    display: grid;
+    grid-template-columns: 3.2rem 1fr;
+    gap: 0 1.1rem;
+    padding: 1.2rem 1.25rem;
+  }
+  .cause .letter {
+    font-family: var(--f-display);
+    font-weight: 700;
+    font-size: 1.9rem;
+    line-height: 1;
+    color: var(--jade);
+  }
+  .cause h3 { margin-bottom: 0.35rem; }
+  .cause p { font-size: 0.96rem; color: var(--ink-2); margin: 0; }
+  .cause .hits {
+    font-family: var(--f-mono);
+    font-size: 0.74rem;
+    letter-spacing: 0.06em;
+    color: var(--ink-3);
+    margin-top: 0.55rem;
+    display: block;
+  }
+  .cause .hits b { color: var(--jade); font-weight: 600; }
+
+  /* ---------- bug entries ---------- */
+
+  .bugs { display: flex; flex-direction: column; gap: 1.6rem; }
+
+  .bug {
+    background: var(--surface);
+    border: 1px solid var(--rule);
+    border-left: 3px solid var(--jade);
+  }
+  .bug.was-open { border-left-color: var(--crit); }
+  .bug.carried  { border-left-color: var(--warn); }
+
+  .bug-head {
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 0.5rem 0.9rem;
+    padding: 1.05rem 1.3rem 0.85rem;
+    border-bottom: 1px solid var(--rule-soft);
+  }
+  .bug-num {
+    font-family: var(--f-mono);
+    font-weight: 600;
+    font-size: 0.78rem;
+    letter-spacing: 0.08em;
+    color: var(--ink-3);
+    padding-top: 0.2rem;
+  }
+  .bug-head h3 { flex: 1 1 18rem; }
+
+  .chip {
+    font-family: var(--f-mono);
+    font-size: 0.66rem;
+    font-weight: 600;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    padding: 0.2rem 0.5rem;
+    border-radius: 2px;
+    white-space: nowrap;
+  }
+  .chip.fixed   { background: var(--ok-soft);   color: var(--ok); }
+  .chip.carried { background: var(--warn-soft); color: var(--warn); }
+  .chip.partial { background: var(--crit-soft); color: var(--crit); }
+
+  .bug-body { padding: 1.1rem 1.3rem 1.25rem; }
+
+  dl.detail { margin: 0; display: grid; grid-template-columns: max-content 1fr; gap: 0.55rem 1.1rem; }
+  dl.detail dt {
+    font-family: var(--f-mono);
+    font-size: 0.7rem;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+    padding-top: 0.28rem;
+    white-space: nowrap;
+  }
+  dl.detail dd { margin: 0; font-size: 0.97rem; color: var(--ink-2); }
+  dl.detail dd strong { color: var(--ink); font-weight: 600; }
+
+  code {
+    font-family: var(--f-mono);
+    font-size: 0.855em;
+    background: var(--surface-2);
+    padding: 0.1em 0.34em;
+    border-radius: 2px;
+    color: var(--ink);
+  }
+  dd code { word-break: break-word; }
+
+  .files { font-family: var(--f-mono); font-size: 0.79rem; color: var(--ink-3); }
+  .files span { display: inline-block; margin-right: 0.9rem; white-space: nowrap; }
+
+  /* ---------- evidence ---------- */
+
+  .evidence {
+    background: var(--surface-2);
+    border-left: 2px solid var(--jade);
+    padding: 0.8rem 1rem;
+    margin-top: 1rem;
+    font-size: 0.9rem;
+    color: var(--ink-2);
+  }
+  .evidence .lbl {
+    font-family: var(--f-mono);
+    font-size: 0.66rem;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--jade);
+    display: block;
+    margin-bottom: 0.35rem;
+  }
+  .evidence p { margin: 0; max-width: none; }
+
+  /* ---------- tables ---------- */
+
+  .table-scroll { overflow-x: auto; border: 1px solid var(--rule); background: var(--surface); }
+  table { border-collapse: collapse; width: 100%; min-width: 38rem; font-size: 0.9rem; }
+  th, td { text-align: left; padding: 0.6rem 0.9rem; border-bottom: 1px solid var(--rule-soft); vertical-align: top; }
+  thead th {
+    font-family: var(--f-mono);
+    font-size: 0.68rem;
+    letter-spacing: 0.09em;
+    text-transform: uppercase;
+    color: var(--ink-3);
+    font-weight: 600;
+    border-bottom: 1px solid var(--rule);
+    background: var(--surface-2);
+    white-space: nowrap;
+  }
+  tbody tr:last-child td { border-bottom: none; }
+  td.num { font-family: var(--f-mono); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+  td.ev  { font-family: var(--f-mono); font-size: 0.82rem; }
+  .bar { display: inline-block; height: 0.5rem; background: var(--jade); vertical-align: middle; margin-right: 0.45rem; border-radius: 1px; }
+  .bar.c { background: var(--crit); }
+  .bar.w { background: var(--warn); }
+  .bar.n { background: var(--ink-3); opacity: 0.45; }
+
+  /* ---------- log events ---------- */
+
+  .logs { display: flex; flex-direction: column; gap: 1px; background: var(--rule); border: 1px solid var(--rule); }
+  .log { background: var(--surface); padding: 1.05rem 1.25rem; }
+  .log .name {
+    font-family: var(--f-mono);
+    font-weight: 600;
+    font-size: 0.88rem;
+    color: var(--jade);
+    display: block;
+    margin-bottom: 0.3rem;
+  }
+  .log p { font-size: 0.94rem; color: var(--ink-2); margin: 0 0 0.5rem; }
+  .log .fields { font-family: var(--f-mono); font-size: 0.76rem; color: var(--ink-3); line-height: 1.7; }
+
+  .ask {
+    background: var(--jade-soft);
+    border: 1px solid var(--rule);
+    border-left: 3px solid var(--jade);
+    padding: 1rem 1.2rem;
+    margin-top: 1.2rem;
+    font-size: 0.95rem;
+    color: var(--ink-2);
+  }
+  .ask b { color: var(--ink); }
+
+  ul.plain { margin: 0; padding-left: 1.15rem; max-width: 46rem; }
+  ul.plain li { margin-bottom: 0.5rem; color: var(--ink-2); font-size: 0.97rem; }
+
+  footer {
+    border-top: 1px solid var(--rule);
+    padding-top: 1.3rem;
+    margin-top: 1rem;
+    font-family: var(--f-mono);
+    font-size: 0.76rem;
+    color: var(--ink-3);
+  }
+
+  a { color: var(--jade); }
+  :focus-visible { outline: 2px solid var(--jade); outline-offset: 2px; }
+
+  @media (max-width: 34rem) {
+    body { font-size: 16px; }
+    dl.detail { grid-template-columns: 1fr; gap: 0.15rem 0; }
+    dl.detail dt { padding-top: 0.6rem; }
+    .cause { grid-template-columns: 1fr; }
+  }
+</style>
+
+<div class="wrap">
+
+  <header class="masthead">
+    <p class="eyebrow">Kiếm Thế · hạm đội bot · vòng sửa PK</p>
+    <h1>Ba nguyên nhân gốc phía sau 10 lỗi</h1>
+    <p class="standfirst">
+      Mười mục báo cáo từ phiên soak 30 nhân vật đêm 26/08 không phải mười lỗi rời rạc.
+      Chúng quy về ba chỗ sai trong lõi: cách bot kết luận “đã tới quầy”, cách làn di chuyển
+      bị ghim, và cách bộ chọn mục tiêu neo phạm vi quét vào đội trưởng thay vì vào tầm chiêu
+      của chính nhân vật.
+    </p>
+    <div class="meta">
+      <span><b>Log đọc:</b> 166 MB · 27 phút 24 giây · 00:57:55 → 01:26:18</span>
+      <span><b>Nền:</b> 30 nhân vật · 137 lượt vào game</span>
+      <span><b>Build:</b> <code>go build ./...</code> sạch · <code>go vet</code> sạch</span>
+    </div>
+  </header>
+
+  <div class="scoreboard">
+    <div class="score j"><span class="n">10</span><span class="k">mục đã xử lý</span></div>
+    <div class="score j"><span class="n">3</span><span class="k">nguyên nhân gốc</span></div>
+    <div class="score"><span class="n">12</span><span class="k">tệp sửa</span></div>
+    <div class="score c"><span class="n">240s</span><span class="k">đội trưởng bị ghim chân</span></div>
+    <div class="score c"><span class="n">93</span><span class="k">đòn đánh trong 27 phút</span></div>
+  </div>
+
+  <section>
+    <h2>Điều quan trọng nhất phải biết trước</h2>
+    <p class="section-note">Bản chạy sinh ra log này không chứa hai commit sửa lỗi gần nhất.</p>
+    <p>
+      <code>loginprobe.exe</code> trong thư mục build được đóng lúc <b>00:45</b>, tức tại commit
+      <code>b65284d</code>. Hai commit <code>68bb0a9</code> (02:09) và <code>5fc72a8</code> (03:49)
+      ra đời <em>sau</em> khi phiên soak đã kết thúc. Vì vậy mọi con số trong log này phản ánh mã
+      <b>trước</b> hai commit đó — chúng chưa từng được chạy thật lần nào.
+    </p>
+    <p>
+      Hệ quả cho cách đọc báo cáo: các mục 4, 5, 6, 9 và phần “tầm chiêu” của mục 7 đã có mã sửa
+      nằm sẵn trong hai commit chưa test. Phần việc của vòng này là <b>kiểm chứng chúng bằng dữ
+      liệu gốc</b>, rồi sửa những chỗ còn lại — trong đó có ba lỗi lõi mà hai commit kia chưa chạm
+      tới, và đó mới là nguồn của phần lớn thời gian chết.
+    </p>
+  </section>
+
+  <section>
+    <h2>Ba nguyên nhân gốc</h2>
+    <p class="section-note">Mỗi nguyên nhân sinh ra nhiều mục trong danh sách 10 lỗi. Sửa ở gốc thì các mục đi kèm tự hết.</p>
+
+    <div class="causes">
+      <div class="cause">
+        <span class="letter">A</span>
+        <div>
+          <h3>Đo “đã tới quầy” bằng ô đặt chỗ, không bằng vành dịch vụ</h3>
+          <p>
+            Sáu quầy dịch vụ đều kiểm tra <code>PointToCell(vị trí) == PointToCell(ô đã giữ)</code>.
+            Phép so đó sai theo hai đường cùng lúc: Mover nắn đích sang ô kề khi ô đã giữ có người
+            đứng (bot không được đứng chồng nhau), và ảnh chụp vị trí của chính bot đi theo vòng
+            đồng bộ round-robin của region nên trễ 5–10 giây. Nhân vật tới nơi rồi mà không bao giờ
+            được công nhận là đã tới.
+          </p>
+          <span class="hits">Sinh ra mục <b>1</b>, <b>2</b>, <b>10</b></span>
+        </div>
+      </div>
+
+      <div class="cause">
+        <span class="letter">B</span>
+        <div>
+          <h3>Làn di chuyển bị ghim vì bước chạy không bao giờ được gọi</h3>
+          <p>
+            <code>reconcileMoveRoute</code> của tuyến luyện cấp luôn trả <code>WAITING_RECEIPT</code>,
+            không bao giờ trả <code>READY</code>. Mà <code>stepMoveRoute</code> là nơi <em>duy nhất</em>
+            gọi <code>Mover.Tick</code> cho làn này. Chân gửi xong chặng 1 rồi nằm chờ một người đẩy
+            sang chặng 2, và không có ai đẩy. Suốt quãng đó lease MOVEMENT bị giữ, nên
+            <code>phase6FreshCastBlockReason</code> chặn mọi đòn đánh.
+          </p>
+          <span class="hits">Sinh ra mục <b>3</b>, và phần lớn mục <b>8</b>, <b>9</b></span>
+        </div>
+      </div>
+
+      <div class="cause">
+        <span class="letter">C</span>
+        <div>
+          <h3>Quét mục tiêu neo vào đội trưởng, và ép mọi route về một khuôn</h3>
+          <p>
+            Bộ chọn nhận ứng viên trong <code>SafeCastMax + ApproachBudget</code> tính <em>từ nhân
+            vật</em>, nhưng lại quét thực thể trong đĩa quanh <em>đội trưởng</em> — nên chỉ có thể
+            làm mất ứng viên hợp lệ, không bao giờ thêm được con nào. Cùng lúc, tầm chiêu bị ép về
+            520 MPS cho mọi route và danh sách “route đánh được trên ngựa” bị chép tay thiếu.
+          </p>
+          <span class="hits">Sinh ra mục <b>4</b>, <b>5</b>, <b>6</b>, <b>7</b>, <b>8</b>, <b>9</b></span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Bằng chứng đo được</h2>
+    <p class="section-note">Toàn bộ số liệu lấy từ ba tệp <code>bots*.log</code> của phiên 26/08, không phải từ tài liệu.</p>
+
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr>
+            <th>Vì sao đứng im (872 dòng <code>PK_IDLE_NO_TARGET</code>)</th>
+            <th>Số dòng</th>
+            <th>Tỉ lệ</th>
+            <th>Trạng thái</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>combat_mounted</code> — đang trên ngựa nên bị cấm đánh</td>
+            <td class="num">241</td>
+            <td class="num"><span class="bar c" style="width:34px"></span>27,6%</td>
+            <td>Đã sửa — bảng <code>HorseLimit</code></td>
+          </tr>
+          <tr>
+            <td><code>rotation_target_unavailable</code> — bộ chọn gạch hết ứng viên</td>
+            <td class="num">200</td>
+            <td class="num"><span class="bar c" style="width:28px"></span>22,9%</td>
+            <td>Đã sửa — nguyên nhân C</td>
+          </tr>
+          <tr>
+            <td><code>movement_lease_held_by</code> — làn di chuyển bị task khác giữ</td>
+            <td class="num">110</td>
+            <td class="num"><span class="bar c" style="width:16px"></span>12,6%</td>
+            <td>Đã sửa — nguyên nhân B</td>
+          </tr>
+          <tr>
+            <td><code>safe_zone</code> — đang trong thành</td>
+            <td class="num">100</td>
+            <td class="num"><span class="bar n" style="width:14px"></span>11,5%</td>
+            <td>Đúng, không phải lỗi</td>
+          </tr>
+          <tr>
+            <td><code>organization_task_pending_*</code> — nghi thức tộc/bang chưa xong</td>
+            <td class="num">87</td>
+            <td class="num"><span class="bar w" style="width:12px"></span>10,0%</td>
+            <td>Ngắn lại nhờ nguyên nhân A</td>
+          </tr>
+          <tr>
+            <td><code>mandatory_skill_planner_pending</code> + <code>onboarding_active</code></td>
+            <td class="num">133</td>
+            <td class="num"><span class="bar w" style="width:19px"></span>15,3%</td>
+            <td>Ngắn lại nhờ nguyên nhân A</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="table-scroll" style="margin-top:1.4rem">
+      <table>
+        <thead>
+          <tr><th>Phép đo khác</th><th>Giá trị</th><th>Nói lên điều gì</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>COMBAT_CAST_SENT</code> trong 27 phút</td>
+            <td class="num">93</td>
+            <td>Chỉ 10 trong 30 nhân vật từng ra đòn một lần</td>
+          </tr>
+          <tr>
+            <td><code>range_mps</code> trên mọi đòn đã bắn</td>
+            <td class="num">520</td>
+            <td>Hằng số — đúng trần bị ép, dù bảng chiêu cho tới 800</td>
+          </tr>
+          <tr>
+            <td>“forge master station unresolvable for 1m30s”</td>
+            <td class="num">46</td>
+            <td>46 lần bỏ cuộc ở quầy Dã Luyện rồi bị kéo đi</td>
+          </tr>
+          <tr>
+            <td><code>station_resolution_pending</code></td>
+            <td class="num">3 804</td>
+            <td rowspan="3">Khoảng 7 200 lần đánh giá “chưa tới quầy” đổi lấy đúng 475 lần tới thật</td>
+          </tr>
+          <tr>
+            <td><code>craft_station_movement</code></td>
+            <td class="num">2 639</td>
+          </tr>
+          <tr>
+            <td><code>craft_station_position_wait</code></td>
+            <td class="num">812</td>
+          </tr>
+          <tr>
+            <td><code>MOVE_STOP reason=movement_lease_preempted</code></td>
+            <td class="num">830</td>
+            <td>Số lần một task giật làn di chuyển khỏi task đang đi</td>
+          </tr>
+          <tr>
+            <td>Tới quầy thật: forge 256 · tiền trang 172 · chế đồ 47</td>
+            <td class="num">475</td>
+            <td>Mẫu số thật của mọi tỉ lệ ở trên</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>Mười mục, từng mục một</h2>
+    <p class="section-note">
+      <span class="chip fixed">sửa vòng này</span> mã viết trong phiên hôm nay ·
+      <span class="chip carried">có sẵn, đã kiểm chứng</span> mã nằm trong hai commit chưa test, đã đối chiếu lại với dữ liệu gốc
+    </p>
+
+    <div class="bugs">
+
+      <article class="bug was-open">
+        <div class="bug-head">
+          <span class="bug-num">MỤC 1</span>
+          <h3>QuáchTĩnh chạy tới Dã Luyện Đại Sư, không làm gì, bỏ đi rồi quay lại</h3>
+          <span class="chip fixed">sửa vòng này</span>
+        </div>
+        <div class="bug-body">
+          <dl class="detail">
+            <dt>Nguyên nhân</dt>
+            <dd>
+              Hai lỗi chồng nhau. <strong>Một:</strong> <code>ensureReservedStation</code> vẫn đòi
+              đứng đúng ô đã giữ (nguyên nhân A) — commit trước đã sửa chỗ này trong
+              <code>nearForgeStation</code> nhưng bỏ sót đúng hàm quyết định.
+              <strong>Hai:</strong> hạn 90 giây <code>forgeStationResolveTimeout</code> là đồng hồ
+              tường chạy liên tục, kể cả trong những nhịp task không cầm làn di chuyển. Nợ thời gian
+              của các lần trước dồn lại và cú tới quầy kế tiếp bị đánh trượt ngay ở chặng đầu.
+            </dd>
+            <dt>Cách sửa</dt>
+            <dd>
+              Đo “đã tới” bằng <strong>vành dịch vụ 8 ô</strong> — chính chốt server dùng trong
+              <code>ValidateMoneyBankProximity</code>, và probe cũng trả <code>range_cells=8</code>.
+              Thêm <code>Mover.LastArrival()</code>: đích của hành trình vừa đi hết, là hiểu biết cục
+              bộ mà ảnh chụp server chưa có. Tách <code>forgeStationResolution</code> thành ba trạng
+              thái để hạn 90 giây <strong>đóng băng khi chân đang đi</strong> và chỉ chạy khi quầy
+              thật sự không giải được.
+            </dd>
+            <dt>Tệp</dt>
+            <dd class="files">
+              <span>forge_controller.go</span><span>craft_shop_trigger.go</span><span>mover.go</span>
+            </dd>
+          </dl>
+          <div class="evidence">
+            <span class="lbl">Dấu vết gốc</span>
+            <p>
+              QuáchTĩnh lúc <code>01:10:14.295</code>: <code>FORGE_STATION_RESERVED</code> →
+              <code>MOVE_PLAN legs=7</code> → <code>MOVE_LEG_SENT leg=1</code> →
+              <code>FAILED_RETRYABLE forge_station_unavailable</code>, tất cả trong
+              <b>cùng một mili giây</b>. Lease nhả sạch, <code>FOLLOW_LEADER</code> cướp làn ngay
+              nhịp sau và kéo nhân vật đi. Vòng lặp lặp lại: 22 lần <code>FORGE_STATION_READY</code>
+              đổi lấy 8 lần cường hoá thật.
+            </p>
+          </div>
+        </div>
+      </article>
+
+      <article class="bug was-open">
+        <div class="bug-head">
+          <span class="bug-num">MỤC 2</span>
+          <h3>DươngQuá cường hoá một lần rồi bỏ đi, thay đồ xong không cường hoá, rồi quay lại</h3>
+          <span class="chip fixed">sửa vòng này</span>
+        </div>
+        <div class="bug-body">
+          <dl class="detail">
+            <dt>Nguyên nhân</dt>
+            <dd>
+              Cùng nguyên nhân A, nhìn từ phía giằng co lease. <code>ENHANCE_EQUIPMENT</code> nhắm
+              Dã Luyện Đại Sư còn <code>CRAFT_CURRENT_LEVEL_EQUIPMENT</code> nhắm Tiền Trang — hai
+              NPC khác nhau. Vì không bên nào bao giờ được công nhận “đã tới”, cả hai cứ luân phiên
+              giành làn di chuyển và kéo nhân vật qua lại giữa hai quầy.
+            </dd>
+            <dt>Cách sửa</dt>
+            <dd>
+              Vành dịch vụ áp cho <strong>cả sáu quầy</strong>, không riêng Dã Luyện. Thêm vào đó,
+              gỡ một cổng đôi: <code>mantle_controller.go</code> và <code>nearForgeStation</code>
+              vừa qua cổng “đã tới” xong lại đo <em>lần nữa</em> bằng riêng ảnh chụp vị trí đã cũ và
+              bác bỏ kết luận vừa rồi — dựng lại đúng vòng lặp cũ ở một cổng muộn hơn.
+            </dd>
+            <dt>Tệp</dt>
+            <dd class="files">
+              <span>forge_controller.go</span><span>craft_controller.go</span><span>mantle_controller.go</span><span>craft_shop_trigger.go</span>
+            </dd>
+          </dl>
+          <div class="evidence">
+            <span class="lbl">Dấu vết gốc</span>
+            <p>
+              830 lần <code>MOVE_STOP reason=movement_lease_preempted</code> trên toàn hạm đội.
+              DươngQuá lúc <code>01:11:07–01:11:13</code>: <code>ENHANCE_EQUIPMENT</code> quay vòng
+              <code>READY ↔ WAITING_RECEIPT</code> mỗi 0,66 giây trong khi nhân vật đang đứng ở
+              Tiền Trang vì task chế đồ vừa kéo nó tới đó.
+            </p>
+          </div>
+        </div>
+      </article>
+
+      <article class="bug was-open">
+        <div class="bug-head">
+          <span class="bug-num">MỤC 3</span>
+          <h3>ShaoKahn đứng yên 3–5 phút ở Hoàng Lăng Tây Hạ, cả nhóm không kích hoạt theo sau</h3>
+          <span class="chip fixed">sửa vòng này</span>
+        </div>
+        <div class="bug-body">
+          <dl class="detail">
+            <dt>Nguyên nhân</dt>
+            <dd>
+              Không phải state theo sau hỏng. <strong>Đội trưởng bị ghim chân</strong> (nguyên nhân B):
+              <code>FUTURE_TRAIN_MOVE_ROUTE</code> nằm ở <code>WAITING_RECEIPT</code> và giữ lease
+              MOVEMENT suốt 240 giây, tới khi watchdog bắn. Thành viên không thấy đội trưởng nhúc
+              nhích nên không có gì để bám; còn chính đội trưởng thì không đánh được vì
+              <code>movement_lease_held_by:FUTURE_TRAIN_MOVE_ROUTE</code>.
+            </dd>
+            <dt>Cách sửa</dt>
+            <dd>
+              Dùng <code>taskMovementPollingWithLeases</code> — đúng khuôn mà mọi làn di chuyển khác
+              đã dùng: tới hạn poll thì trả <code>READY</code> để bước chạy được gọi và tick chân,
+              vẫn giữ nguyên lease suốt quãng chờ.
+            </dd>
+            <dt>Luật đội hình</dt>
+            <dd>
+              Đã đối chiếu với yêu cầu vận hành và <strong>đúng như mô tả</strong>: đội trưởng luôn
+              là mốc; đội trưởng ngã xuống thì cả đội dồn về xác nó
+              (<code>pk_regroup_member_to_downed_leader</code>); thành viên chết thì chạy lên ô đội
+              hình của mình rồi mới pk. Map dã ngoại dùng Càn Khôn Phù; trong hoạt động thì
+              <code>pkTransportRestricted</code> khoá phù lại và chạy bộ. Săn boss là ngoại lệ và
+              <strong>đã đúng sẵn</strong> — <code>WorldBossController</code> đi bằng
+              <code>traveler.TickTo</code>, tức vẫn dùng phù dịch chuyển, chỉ qua làn riêng của nó.
+            </dd>
+            <dt>Tệp</dt>
+            <dd class="files"><span>training_controller.go</span></dd>
+          </dl>
+          <div class="evidence">
+            <span class="lbl">Dấu vết gốc</span>
+            <p>
+              <code>01:17:21.773</code> gửi chặng 1/3 · <code>01:17:21.980</code> server ack ·
+              rồi <b>im lặng tuyệt đối 240 giây</b> · <code>01:21:22.205</code> watchdog bắn, nhả
+              lease · <code>01:21:22.652</code> thử lại và báo ngay <code>arrived / map_reached</code>
+              — vì nó đã đứng sẵn trên map 108 suốt từ đầu. Trước đó, năm thành viên tự dùng phù sang
+              map 108 lúc <code>01:14:44–01:14:56</code> còn đội trưởng mãi <code>01:17:20</code> mới sang.
+            </p>
+          </div>
+        </div>
+      </article>
+
+      <article class="bug carried">
+        <div class="bug-head">
+          <span class="bug-num">MỤC 4</span>
+          <h3>Ngũ Độc Đao và Minh Giáo Chùy không cần đánh dưới ngựa</h3>
+          <span class="chip carried">có sẵn, đã kiểm chứng</span>
+        </div>
+        <div class="bug-body">
+          <dl class="detail">
+            <dt>Nguyên nhân</dt>
+            <dd>
+              Danh sách route đánh được trên ngựa bị <strong>chép tay</strong> là “1:1, 3:2, 5:2”,
+              thiếu đúng hai route mà bảng dữ liệu cho phép.
+            </dd>
+            <dt>Cách sửa</dt>
+            <dd>
+              <code>phase6CanFightMounted</code> đọc thẳng <code>HorseLimit</code> của
+              <code>gsfightplan</code>: một route phải xuống ngựa khi và chỉ khi có ít nhất một chiêu
+              công kích mang <code>HorseLimit == 1</code>.
+            </dd>
+            <dt>Kiểm chứng</dt>
+            <dd>
+              Đã dump lại bảng gốc. Route đánh được trên ngựa: <code>1:1</code>, <code>3:2</code>,
+              <strong><code>4:1</code> Ngũ Độc Đao</strong>, <code>5:2</code>,
+              <strong><code>11:1</code> Minh Giáo Chùy</strong>. Đúng hai route người vận hành nêu tên.
+            </dd>
+          </dl>
+          <div class="evidence">
+            <span class="lbl">Dấu vết gốc</span>
+            <p>
+              241 trong 872 dòng <code>PK_IDLE_NO_TARGET</code> mang
+              <code>block_reason=combat_mounted</code>, và 92,9% số dòng idle có
+              <code>mounted=true</code>. ShaoKahn chính là <code>faction=11 route=1</code>.
+            </p>
+          </div>
+        </div>
+      </article>
+
+      <article class="bug carried">
+        <div class="bug-head">
+          <span class="bug-num">MỤC 5</span>
+          <h3>Khinh công chỉ dành cho nhân vật dưới ngựa; trên ngựa thì phi đi</h3>
+          <span class="chip carried">có sẵn, đã kiểm chứng</span>
+        </div>
+        <div class="bug-body">
+          <dl class="detail">
+            <dt>Nguyên nhân</dt>
+            <dd>
+              Nhánh lui chạy luôn gửi gói nhảy, không xét trạng thái ngựa. Bảng kỹ năng gốc đặt
+              <code>HorseLimit = 1</code> cho Khinh công (kỹ năng 10) — tức server vốn không cho
+              dùng khi đang cưỡi.
+            </dd>
+            <dt>Cách sửa</dt>
+            <dd>
+              Thêm <code>stepPhase6SurvivalRunAway</code>: đang cưỡi thì chạy tới điểm thoát bằng
+              Mover và <strong>giữ ngựa</strong>, dùng lại nguyên bộ đếm của nhánh nhảy nên trần số
+              lần lui và nhịp thử lại vẫn có hiệu lực y hệt. Trạng thái ngựa chưa biết thì chờ, không
+              đoán.
+            </dd>
+          </dl>
+        </div>
+      </article>
+
+      <article class="bug carried">
+        <div class="bug-head">
+          <span class="bug-num">MỤC 6</span>
+          <h3>OnagaDragon không mất máu mà vẫn khinh công</h3>
+          <span class="chip carried">có sẵn, đã kiểm chứng</span>
+        </div>
+        <div class="bug-body">
+          <dl class="detail">
+            <dt>Nguyên nhân</dt>
+            <dd>
+              Quyết định lui chạy dựa trên <em>một</em> mẫu máu. Nhưng máu của chính bot cũng đi theo
+              vòng đồng bộ round-robin, nên con số thấp đọc được có thể là đáy máu của một pha giao
+              tranh đã qua, hoặc ảnh chụp trước khi Nga My hồi máu.
+            </dd>
+            <dt>Cách sửa</dt>
+            <dd>
+              <code>phase6SurvivalDamageConfirmed</code> đòi <strong>hai quan sát độc lập</strong>
+              và một lần tụt thật (<code>prior &gt; hp</code>), khoá theo
+              <code>VitalsRevision</code> để cùng một gói đọc lại nhiều nhịp không bị tính thành hai
+              lần. Không có khoảng trống nguy hiểm: nhánh uống thuốc bắn ở mốc 900‰ và không đi qua
+              cổng này.
+            </dd>
+          </dl>
+        </div>
+      </article>
+
+      <article class="bug was-open">
+        <div class="bug-head">
+          <span class="bug-num">MỤC 7</span>
+          <h3>Phạm vi đánh quái quá hẹp; quái hồi sinh xong không đánh nữa</h3>
+          <span class="chip fixed">sửa vòng này</span>
+        </div>
+        <div class="bug-body">
+          <dl class="detail">
+            <dt>Nguyên nhân</dt>
+            <dd>
+              Ba lớp. <strong>Một:</strong> mọi chiêu bị ép về 520 MPS trong khi bảng chiêu cho tới
+              800 — server chỉ kiểm <code>nDistance &lt;= GetAttackRadius()</code> của <em>chính
+              chiêu đang bắn</em>. <strong>Hai:</strong> đĩa quét thực thể neo vào
+              <strong>đội trưởng</strong>, còn cổng nhận ứng viên lại đo từ <strong>nhân vật</strong>
+              — nên quét sai chỗ và chỉ có thể làm mất ứng viên. <strong>Ba:</strong> dây xích quanh
+              đội trưởng gạch cả những mục tiêu đã nằm sẵn trong tầm chiêu.
+            </dd>
+            <dt>Cách sửa</dt>
+            <dd>
+              Tầm chiêu lấy theo route, trần nâng lên <code>phase6MaxCastRangeMPS</code>
+              <em>(có sẵn)</em>. Quét <strong>quanh chính mình</strong>, bán kính bằng tầm với thật
+              <code>castRange + approachBudget</code> <em>(sửa vòng này)</em>. Và dây xích chỉ còn
+              <strong>cấm ĐI, không cấm ĐÁNH</strong>: thứ đã nằm trong tầm chiêu được miễn cổng dây
+              xích <em>(sửa vòng này)</em> — cùng một luật đã áp cho cổng tập hợp đội hình.
+            </dd>
+            <dt>Quái hồi sinh</dt>
+            <dd>
+              Con hồi sinh mang id mới và mọc lên <em>cạnh nhân vật</em>, đúng lúc đội trưởng đã dạt
+              đi — nên nó rơi ra ngoài đĩa quét cũ. Đổi neo về chính mình là sửa thẳng chỗ này. Đi
+              kèm: xác quái nhả quyền dùng chung ngay thay vì chờ hết hạn lease, và trên tuyến luyện
+              cấp không nhường lượt quét cho đội trưởng nhịp nào <em>(có sẵn)</em>.
+            </dd>
+            <dt>Tệp</dt>
+            <dd class="files"><span>phase6_shadow.go</span><span>gscombat/target_selection.go</span><span>phase6_rotation.go</span></dd>
+          </dl>
+          <div class="evidence">
+            <span class="lbl">Dấu vết gốc</span>
+            <p>
+              <code>range_mps=520</code> trên <b>toàn bộ</b> 93 đòn đã bắn, trong khi bảng chiêu cho
+              <code>1:1</code>, <code>3:2</code>, <code>4:1</code>, <code>6:1</code> tới 800 MPS.
+              200 trong 872 dòng idle mang <code>rotation_target_unavailable</code>.
+            </p>
+          </div>
+        </div>
+      </article>
+
+      <article class="bug was-open">
+        <div class="bug-head">
+          <span class="bug-num">MỤC 8</span>
+          <h3>Nhiều nhân vật trong team ShaoKahn không thi triển chiêu thức</h3>
+          <span class="chip fixed">sửa vòng này</span>
+        </div>
+        <div class="bug-body">
+          <dl class="detail">
+            <dt>Nguyên nhân</dt>
+            <dd>
+              Không có một thủ phạm duy nhất — có bốn, và cộng lại chúng giải thích 63% số dòng đứng
+              im: trên ngựa bị cấm đánh (241), bộ chọn gạch hết ứng viên (200), làn di chuyển bị ghim
+              (110), cộng phần đứng trong thành là hợp lệ (100).
+            </dd>
+            <dt>Cách sửa thêm</dt>
+            <dd>
+              Ngoài ba nguyên nhân gốc ở trên, bịt thêm một lỗ <strong>fail-closed</strong>: khi
+              không tra ra đội trưởng trong tầm nhìn, <code>phase6TargetSelectionInput</code> trả về
+              “không có mục tiêu” và tắt hẳn bộ chọn — nhân vật đứng nhìn con quái ngay cạnh mình chỉ
+              vì gói mang PlayerID của đội trưởng chưa về. Nay lấy <strong>chính mình làm mốc</strong>.
+              Việc này không mở đường cho chạy lung tung: nhánh tiến vào vẫn fail-closed riêng bằng
+              <code>combat_leader_anchor_unknown</code>, nên nhân vật đánh những gì trong tầm rồi
+              đứng yên chờ thấy lại đội trưởng.
+            </dd>
+            <dt>Tệp</dt>
+            <dd class="files"><span>phase6_shadow.go</span><span>training_controller.go</span><span>gscombat/target_selection.go</span></dd>
+          </dl>
+        </div>
+      </article>
+
+      <article class="bug carried">
+        <div class="bug-head">
+          <span class="bug-num">MỤC 9</span>
+          <h3>Chỉ Nga My lên tới nơi là đánh luôn, dù nó lên cuối cùng</h3>
+          <span class="chip carried">có sẵn, đã kiểm chứng</span>
+        </div>
+        <div class="bug-body">
+          <dl class="detail">
+            <dt>Nguyên nhân</dt>
+            <dd>
+              Đây là mục 4 nhìn từ phía tổ đội, và nó là bằng chứng sạch nhất cho danh sách chép tay
+              bị thiếu. Trong PT của ShaoKahn, <strong>Nga My Phụ Trợ là <code>5:2</code></strong> —
+              một trong ba route có trong danh sách cũ. Mọi người còn lại rơi ra ngoài danh sách, bị
+              lùa xuống ngựa, và <code>combat_mounted</code> chặn họ đứng nhìn.
+            </dd>
+            <dt>Đi kèm</dt>
+            <dd>
+              Cổng “đánh trên ngựa” cũ còn phụ thuộc <code>pkTransportRestricted</code>, tức ngoài
+              chiến trường thì <em>mọi</em> nhân vật đều bị lùa xuống ngựa mỗi lần đứng cạnh đội
+              trưởng trong lúc giao tranh. Nay nó thuần tuý là <strong>thuộc tính của route</strong>.
+            </dd>
+          </dl>
+        </div>
+      </article>
+
+      <article class="bug was-open">
+        <div class="bug-head">
+          <span class="bug-num">MỤC 10</span>
+          <h3>30 nhân vật mà mặc đồ, đổi phi phong mãi không xong</h3>
+          <span class="chip fixed">sửa vòng này</span>
+        </div>
+        <div class="bug-body">
+          <dl class="detail">
+            <dt>Nguyên nhân</dt>
+            <dd>
+              Vẫn là nguyên nhân A, nhân lên theo số quầy. Mặc đồ, chế đồ, mua nguyên liệu và nhận
+              phi phong đều phải đứng ở một quầy dịch vụ, và <em>không quầy nào</em> công nhận được
+              nhân vật đã tới. Riêng phi phong còn dính cổng đôi: qua được cổng “đã tới” rồi vẫn bị
+              đo lại lần nữa bằng ảnh chụp cũ và bị hoãn thêm một nhịp.
+            </dd>
+            <dt>Cách sửa</dt>
+            <dd>
+              Vành dịch vụ cho cả sáu quầy, cộng <code>Mover.LastArrival()</code> để nhân vật biết
+              mình vừa dừng ở đâu <strong>sớm hơn gói đồng bộ kế tiếp</strong> — đúng cách client
+              thật làm. Gỡ cổng đôi ở <code>mantle_controller.go</code>.
+            </dd>
+            <dt>Còn lại</dt>
+            <dd>
+              Một phần thời gian không thuộc về mã bot: <code>fleet-supervisor.log</code> ghi 17 cảnh
+              báo thiếu RAM trong cửa sổ <code>00:58–01:05</code> (còn 1,5–2,0 GB), đúng lúc 30 nhân
+              vật cùng vào. Đây là trần của máy chủ, không phải của FSM.
+            </dd>
+            <dt>Tệp</dt>
+            <dd class="files"><span>mantle_controller.go</span><span>craft_controller.go</span><span>craft_shop_trigger.go</span><span>mover.go</span></dd>
+          </dl>
+          <div class="evidence">
+            <span class="lbl">Dấu vết gốc</span>
+            <p>
+              7 255 lần đánh giá “chưa tới quầy”
+              (<code>station_resolution_pending</code> 3 804 · <code>craft_station_movement</code> 2 639 ·
+              <code>craft_station_position_wait</code> 812) đổi lấy <b>475</b> lần tới thật. Thời gian
+              hoàn thiện hồ sơ: trung bình 8–15 phút, cá biệt 28 phút.
+            </p>
+          </div>
+        </div>
+      </article>
+
+    </div>
+  </section>
+
+  <section>
+    <h2>Log thêm cho phiên test tới</h2>
+    <p class="section-note">
+      Bốn chỗ mù đã khiến các vòng trước phải suy luận bằng cách đối chiếu tay nhiều loại sự kiện.
+      Mỗi dòng dưới đây trả lời thẳng một câu hỏi, và đều có van giới hạn nhịp để 500 bot vẫn chịu được.
+    </p>
+
+    <div class="logs">
+
+      <div class="log">
+        <span class="name">PK_IDLE_NO_TARGET — thêm bảng gạch ứng viên</span>
+        <p>
+          Trước đây dòng này chỉ nói <code>world_entities=32</code> rồi “không có mục tiêu”. Hai thứ
+          đó đứng cạnh nhau không nói được gì — <em>32 thực thể đó bị loại ở cổng nào</em> mới là câu
+          trả lời. Nay in đủ từng cổng, cộng cấu hình route để kiểm mục 4 và mục 7 ngay trên một dòng.
+        </p>
+        <p class="fields">
+          reject_identity · reject_stale · reject_hostility · reject_relation · reject_leash · reject_approach<br>
+          scan_examined · scan_eligible · scan_age_ms · scan_input_reject<br>
+          route_fights_mounted · faction · route · cast_range_mps · leash_radius_mps
+        </p>
+      </div>
+
+      <div class="log">
+        <span class="name">MOVE_LEASE_STALLED — mới</span>
+        <p>
+          Bắt thẳng lỗi đã ghim đội trưởng 240 giây. Hiện tượng nhìn thấy được là “đứng im và không
+          đánh”, còn nguyên nhân nằm ở một task hoàn toàn khác đang ôm lease; hai thứ đó trước đây chỉ
+          nối được với nhau bằng cách đối chiếu tay <code>TASK_SCHEDULER_LEASE_CHANGE</code> với
+          <code>MOVE_LEG_ACK</code>. Bắn ở mức <code>error</code> nên không bị consolefilter lọc.
+        </p>
+        <p class="fields">
+          lease_owner · lease_held · stall_ms · mover_state · leg_index · leg_total · leg_acked · goal_x · goal_y<br>
+          ngưỡng 30 giây im lặng · một dòng mỗi 30 giây mỗi nhân vật
+        </p>
+      </div>
+
+      <div class="log">
+        <span class="name">FORGE_STATION_WAIT — mới</span>
+        <p>
+          Nói nhân vật đứng cách quầy bao xa và <em>tin vào bằng chứng nào</em>. Ba nguồn — ô đặt chỗ,
+          ảnh chụp vị trí, trí nhớ của Mover — hỏng theo ba kiểu khác nhau và cần phân biệt được.
+          Thiếu nó thì mọi vòng lặp ở quầy chỉ hiện ra dưới dạng <code>station_resolution_pending</code>
+          lặp lại vài nghìn lần.
+        </p>
+        <p class="fields">
+          evidence <span style="opacity:.7">(reserved_cell · snapshot_in_band · journey_ended_in_band · journey_ended_outside_band · travelling · snapshot_outside_band)</span><br>
+          travelling · npc_distance · band_mps · position_age_ms · wait_started<br>
+          một dòng mỗi 15 giây mỗi nhân vật
+        </p>
+      </div>
+
+      <div class="log">
+        <span class="name">scan_input_reject — lý do cả vòng chọn bị bỏ</span>
+        <p>
+          Trước đây <code>validSelectionInput</code> trả về một <code>bool</code>: khi nó nói không,
+          cả bộ chọn tắt và <strong>không có gì</strong> giải thích vì sao. Đây đúng là chỗ bốn vòng
+          liên tiếp không truy ra thủ phạm. Nay trả về tên điều kiện bị hỏng.
+        </p>
+        <p class="fields">
+          generation_zero · snapshot_revision_zero · built_at_zero · leash_radius_zero ·
+          hostility_resolver_missing · self_position_stale · leader_position_stale · leader_camp_stale
+        </p>
+      </div>
+
+    </div>
+
+    <div class="ask">
+      <b>Đọc log phiên tới theo thứ tự này.</b>
+      Một, đếm <code>MOVE_LEASE_STALLED</code> — phải bằng 0. Hai, xem
+      <code>COMBAT_CAST_SENT</code> có bao nhiêu <code>char_id</code> khác nhau; lần này phải xấp xỉ
+      30 chứ không phải 10, và <code>range_mps</code> phải khác 520 ở các route tầm xa. Ba, nếu vẫn
+      còn <code>PK_IDLE_NO_TARGET</code>, đọc thẳng cột <code>reject_*</code> nào lớn nhất — nó chỉ
+      đúng cổng đang chặn, không cần suy luận nữa.
+    </div>
+  </section>
+
+  <section>
+    <h2>Những chỗ cố ý không đụng vào</h2>
+    <ul class="plain">
+      <li>
+        <b>Săn boss dùng Càn Khôn Phù.</b> Không sửa <code>pkTransportRestricted</code> vì đã kiểm và
+        thấy luật hiện tại <em>đã đúng</em>: <code>WorldBossController</code> đi bằng
+        <code>traveler.TickTo</code>, tức vẫn dùng phù dịch chuyển, chỉ qua làn riêng của nó thay vì
+        qua <code>FOLLOW_LEADER</code>. Sửa thêm ở đây là sửa một thứ không hỏng.
+      </li>
+      <li>
+        <b><code>RequireFullSync</code> khi quét mục tiêu.</b> Một con quái vừa hồi sinh phải chờ gói
+        đồng bộ đầy đủ mới vào được danh sách — tức 5–10 giây trên region đông. Nới ra thì bot có thể
+        nhắm vào thứ chưa biết máu và doanh trại. Giữ nguyên, nhưng nay đã đo được bằng
+        <code>reject_stale</code>; nếu phiên tới thấy cột đó lớn thì đây là chỗ sửa tiếp.
+      </li>
+      <li>
+        <b>Trần RAM của máy chủ.</b> 17 cảnh báo thiếu RAM lúc 30 nhân vật cùng vào là giới hạn hạ
+        tầng, không phải lỗi mã. Cần đo <code>Processor Queue Length</code> trước khi tối ưu thêm code.
+      </li>
+      <li>
+        <b>Không viết tệp test.</b> Theo yêu cầu. Kiểm chứng bằng <code>go build</code>,
+        <code>go vet</code>, bộ test sẵn có, và bằng cách dump lại bảng <code>gsfightplan</code> gốc
+        để đối chiếu <code>HorseLimit</code> và tầm chiêu của từng route.
+      </li>
+    </ul>
+  </section>
+
+  <footer>
+    Vòng sửa 26/08/2026 · nền tảng <code>b65284d</code> + <code>68bb0a9</code> + <code>5fc72a8</code> ·
+    12 tệp · <code>go build ./...</code> và <code>go vet ./bot-runtime/...</code> sạch · bộ test sẵn có: 4/4 ok
+  </footer>
+
+</div>

@@ -134,6 +134,16 @@ type Mover struct {
 	// lại đường hay không khi đội trưởng nhích đi vài bước.
 	goal    mapdata.Point
 	hasGoal bool
+	// lastArrival là đích của hành trình vừa ĐI HẾT, và nó là hiểu biết CỤC BỘ
+	// mà ảnh chụp của server chưa có. Vị trí của chính bot đi theo vòng đồng bộ
+	// round-robin của region (xem phase6_freshness.go) nên trễ 5–10 giây: ngay
+	// sau khi dừng chân, self.Position vẫn còn là chỗ cũ. Client thật không gặp
+	// chuyện này vì nó biết mình vừa đi tới đâu; Mover có đúng thông tin đó.
+	//
+	// Chỉ có giá trị khi hành trình KẾT THÚC bình thường. Một chuyến bị Stop cắt
+	// ngang không chứng minh được gì nên xoá luôn.
+	lastArrival      mapdata.Point
+	lastArrivalKnown bool
 	// exactGoal requires the final leg to enter the destination cell instead of
 	// accepting the normal broad arrival radius used for following players.
 	exactGoal        bool
@@ -633,6 +643,7 @@ func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requ
 	// Một hành trình mới luôn thắng ý định đứng yên trước đó: lý do giữ bot
 	// dưới đất (đội trưởng ở gần) không còn đúng khi đã có đích mới.
 	m.ReleaseDismountHold("journey_started")
+	m.lastArrivalKnown = false
 	m.keepMounted = keepMounted
 	m.exactGoal = exactCell
 	m.goalArriveRadius = finalRadius
@@ -1064,6 +1075,9 @@ func (m *Mover) advance(now time.Time, self gsworld.Entity) {
 // finishJourney kết thúc hành trình khi đã đi hết mọi chặng.
 func (m *Mover) finishJourney(now time.Time) {
 	m.log.Event("MOVE_ARRIVED", "legs", len(m.path), "legs_total_sent", m.legsSent)
+	if m.hasGoal {
+		m.lastArrival, m.lastArrivalKnown = m.goal, true
+	}
 	if !m.keepMounted {
 		m.DismountAndHold(now, "arrived")
 	}
@@ -1212,6 +1226,8 @@ func (m *Mover) Stop(now time.Time, reason string) {
 	m.legAckedAt = time.Time{}
 	m.legProtocol = 0
 	m.hasGoal = false
+	// Chuyến bị cắt ngang không chứng minh bot đang ở đâu. Xem lastArrival.
+	m.lastArrivalKnown = false
 	m.exactGoal = false
 	m.goalArriveRadius = 0
 	m.requireMounted = false
@@ -1233,6 +1249,13 @@ func (m *Mover) Stop(now time.Time, reason string) {
 func (m *Mover) Reset(now time.Time, reason string) {
 	m.releaseAmbientReservation()
 	m.ResetMovement(now, reason)
+	// Đổi map thì toạ độ của chuyến đi trước không còn nghĩa lý gì.
+	//
+	// Phải xoá ở ĐÂY chứ không dựa vào Stop: Stop thoát sớm khi Mover đã rảnh và
+	// không còn chặng nào — tức đúng trạng thái ngay sau khi tới nơi — nên trí
+	// nhớ sẽ sống sót qua cú đổi map và biến thành một niềm tin sai "tôi đang
+	// đứng ở quầy". Xem lastArrival.
+	m.lastArrivalKnown = false
 	// Đổi map thì mọi lý do đứng dưới đất của map cũ đều hết hiệu lực.
 	m.ReleaseDismountHold(reason)
 	m.mounted = false
@@ -1349,6 +1372,42 @@ func (m *Mover) TakeSendError() error {
 
 // Goal trả về đích của hành trình đang chạy.
 func (m *Mover) Goal() (mapdata.Point, bool) { return m.goal, m.hasGoal }
+
+// StallAge cho biết Mover đang BẬN mà bao lâu rồi không có động tĩnh nào — không
+// gửi chặng mới, không nhận ack, không đổi trạng thái.
+//
+// Dùng để bắt đúng một lỗi: tác vụ giữ lease MOVEMENT nhưng bước chạy của nó
+// không bao giờ được gọi, nên Mover.Tick không chạy và chân nằm im giữa đường.
+// Bản thân Mover không tự phát hiện được — mọi hạn chờ của nó đều nằm TRONG
+// Tick. Đo trên log 26/08/2026, đội trưởng ShaoKahn: gửi chặng 1/3 lúc
+// 01:17:21.773, ack lúc 01:17:21.980, rồi im lặng đúng 240 giây tới khi watchdog
+// bắn; suốt quãng đó cả PT không đánh được vì lease bị ghim (mục 3 và mục 8).
+func (m *Mover) StallAge(now time.Time) (time.Duration, bool) {
+	if m == nil || !m.Busy() {
+		return 0, false
+	}
+	last := m.legSentAt
+	if m.legAckedAt.After(last) {
+		last = m.legAckedAt
+	}
+	if m.stateSince.After(last) {
+		last = m.stateSince
+	}
+	if last.IsZero() || now.Before(last) {
+		return 0, false
+	}
+	return now.Sub(last), true
+}
+
+// LastArrival trả về đích của hành trình gần nhất ĐI HẾT được, và chỉ có nghĩa
+// khi Mover đang rảnh. Dùng khi phải trả lời "đã tới nơi chưa" sớm hơn nhịp đồng
+// bộ của server — xem serviceStationArrived.
+func (m *Mover) LastArrival() (mapdata.Point, bool) {
+	if m == nil || m.lastArrivalKnown == false || m.Busy() {
+		return mapdata.Point{}, false
+	}
+	return m.lastArrival, true
+}
 
 // Stats trả về các bộ đếm để in ra định kỳ, phục vụ đo tải thật.
 func (m *Mover) Stats() (legs, stuck, paths, failures, direct, regions int) {

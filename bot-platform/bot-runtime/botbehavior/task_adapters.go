@@ -2901,6 +2901,53 @@ func (b *Bot) movementStepResult(operation string, now time.Time) TaskStepResult
 		NextEligibleAt: now.Add(taskPollInterval), Result: "reconcile_required"}
 }
 
+// movementLeaseStallAfter là mốc kết luận "chân đang bị ghim".
+//
+// Một chặng bình thường dài vài giây; LegTimeout của Mover là 25 giây và nó chỉ
+// chạy được khi Tick được gọi. 30 giây im lặng trong lúc VẪN giữ lease nghĩa là
+// bước chạy của chủ lease không còn được gọi nữa — đúng lỗi đã ghim đội trưởng
+// ShaoKahn 240 giây ở mục 3.
+const movementLeaseStallAfter = 30 * time.Second
+
+// movementLeaseStallLogInterval giữ nhịp một dòng mỗi 30 giây cho mỗi nhân vật.
+const movementLeaseStallLogInterval = 30 * time.Second
+
+// logMovementLeaseStall ghi lại đúng một câu hỏi: AI đang giữ làn di chuyển
+// trong khi chân không nhúc nhích.
+//
+// Vì sao phải có: hiện tượng nhìn thấy được là "đứng im giữa bãi và không đánh",
+// còn nguyên nhân nằm ở một tác vụ hoàn toàn khác đang ôm lease. Hai thứ đó chỉ
+// nối được với nhau bằng cách đối chiếu tay TASK_SCHEDULER_LEASE_CHANGE với
+// MOVE_LEG_ACK — mất cả một phiên làm việc. Dòng này nói thẳng.
+func (b *Bot) logMovementLeaseStall(now time.Time) {
+	if b == nil || b.log == nil || b.mover == nil || b.scheduler == nil {
+		return
+	}
+	age, busy := b.mover.StallAge(now)
+	if !busy || age < movementLeaseStallAfter {
+		b.movementStallLoggedAt = time.Time{}
+		return
+	}
+	if !b.movementStallLoggedAt.IsZero() &&
+		now.Sub(b.movementStallLoggedAt) < movementLeaseStallLogInterval {
+		return
+	}
+	b.movementStallLoggedAt = now
+	lease := b.scheduler.Leases().MovementLease
+	goal, hasGoal := b.mover.Goal()
+	b.log.Error("MOVE_LEASE_STALLED",
+		"lease_owner", string(lease.Owner),
+		"lease_held", lease.Held(),
+		"stall_ms", age.Milliseconds(),
+		"mover_state", b.mover.state.name(),
+		"leg_index", b.mover.legIndex,
+		"leg_total", len(b.mover.path),
+		"leg_acked", b.mover.legAcked,
+		"goal_known", hasGoal,
+		"goal_x", goal.X, "goal_y", goal.Y,
+		"outbound", false)
+}
+
 func (b *Bot) shouldFollowLeader() bool {
 	if b == nil || b.team == nil || b.world == nil || !b.team.InTeam() {
 		return false

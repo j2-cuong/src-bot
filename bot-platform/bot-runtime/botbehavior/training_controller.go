@@ -1472,18 +1472,31 @@ func (c *TrainingController) reconcileMoveRoute(context TaskContext) TaskEvaluat
 			return taskReadyWithLeases("training_rally_confirmation_due", []LeaseKind{LeaseMovement})
 		}
 	}
+	// Chờ di chuyển PHẢI có nhịp đánh thức, nếu không chính nó khoá chết nhân vật.
+	//
+	// Hai nhánh dưới đây trả WAITING_RECEIPT và GIỮ làn di chuyển. Bản cũ trả
+	// thẳng WAITING_RECEIPT mỗi nhịp, không bao giờ trả READY, nên stepMoveRoute —
+	// nơi DUY NHẤT gọi Mover.Tick cho làn này — không bao giờ chạy. Chân đã gửi
+	// xong chặng 1 rồi nằm đó chờ người đẩy sang chặng 2, mà không có ai đẩy.
+	//
+	// Đo trên log 26/08/2026, đội trưởng ShaoKahn: 01:17:21.773 gửi chặng 1/3,
+	// 01:17:21.980 server ack, rồi IM LẶNG tới 01:21:22.205 — đúng 240 giây, tức
+	// tới lúc watchdog bắn. Suốt quãng đó FUTURE_TRAIN_MOVE_ROUTE giữ lease
+	// MOVEMENT nên phase6FreshCastBlockReason trả
+	// "movement_lease_held_by:FUTURE_TRAIN_MOVE_ROUTE" và nhân vật không ra nổi
+	// một đòn; cả PT thì không thấy đội trưởng nhúc nhích để mà bám theo. Đây là
+	// mục 3, và là một phần lớn của mục 8 và mục 9.
+	//
+	// taskMovementPollingWithLeases là đúng khuôn đã dùng ở mọi làn di chuyển
+	// khác (xem reconcileHomeReturn): tới hạn poll thì trả READY để step chạy và
+	// tick chân, giữ nguyên lease trong suốt quãng chờ.
 	if retained, pending := c.bot.organizationTravelWaitLeases(TaskIDFutureTrainMoveRoute); pending {
-		return TaskEvaluation{Status: TaskStatusWaitingReceipt,
-			TriggerReason: "training_travel_pending", BlockReason: "travel_state_in_progress",
-			NextEligibleAt: context.Now.Add(taskPollInterval), PendingOperation: "training_travel",
-			RequiredLeases: retained}
+		return taskMovementPollingWithLeases(context, "training_travel_pending", retained)
 	}
 	if c.bot.mover != nil && c.bot.mover.Busy() &&
 		c.bot.scheduler.Leases().MovementLease.Owner == TaskIDFutureTrainMoveRoute {
-		return TaskEvaluation{Status: TaskStatusWaitingReceipt,
-			TriggerReason: "training_rally_pending", BlockReason: "movement_in_progress",
-			NextEligibleAt: context.Now.Add(taskPollInterval), PendingOperation: "training_rally",
-			RequiredLeases: []LeaseKind{LeaseMovement}}
+		return taskMovementPollingWithLeases(context, "training_rally_pending",
+			[]LeaseKind{LeaseMovement})
 	}
 	return taskReadyWithLeases("training_route_due",
 		[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem})

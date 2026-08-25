@@ -227,6 +227,14 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 			return
 		}
 		b.phase6PKNoTargetLogAt = now
+		// Vì sao phải in cả bảng gạch ứng viên: "world_entities=32" và
+		// "không có mục tiêu" đứng cạnh nhau KHÔNG nói được gì — 32 thực thể đó
+		// bị loại ở cổng nào mới là câu trả lời. Xem gscombat.TargetRejectTally.
+		selection := b.phase6LastSelection
+		selectionAge := int64(-1)
+		if !b.phase6LastSelectionAt.IsZero() {
+			selectionAge = now.Sub(b.phase6LastSelectionAt).Milliseconds()
+		}
 		b.log.Event("PK_IDLE_NO_TARGET",
 			"stage", stage,
 			"block_reason", reason,
@@ -234,9 +242,26 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 			"map_id", snapshot.Character.MapID,
 			"position_known", snapshot.Character.PositionKnown,
 			"mounted", snapshot.Character.Mounted,
+			"route_fights_mounted", phase6CanFightMounted(
+				snapshot.Character.Faction, snapshot.Character.Route),
+			"faction", snapshot.Character.Faction,
+			"route", snapshot.Character.Route,
+			"cast_range_mps", phase6RouteCastRangeMPS(
+				snapshot.Character.Faction, snapshot.Character.Route),
+			"leash_radius_mps", b.phase6LeashRadius(snapshot),
 			"safe_zone", snapshot.Character.SafeZone,
 			"sync_window", b.phase6SyncWindow().String(),
 			"world_entities", b.phase6WorldEntityCount(),
+			"scan_examined", selection.Examined,
+			"scan_eligible", selection.Eligible,
+			"scan_age_ms", selectionAge,
+			"scan_input_reject", selection.InputReject,
+			"reject_identity", selection.Reject.Identity,
+			"reject_stale", selection.Reject.Stale,
+			"reject_hostility", selection.Reject.Hostility,
+			"reject_relation", selection.Reject.Relation,
+			"reject_leash", selection.Reject.Leash,
+			"reject_approach", selection.Reject.Approach,
 			"survival_mode", b.phase6Survival.mode.String(),
 			"outbound", false)
 		return

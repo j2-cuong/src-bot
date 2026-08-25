@@ -711,6 +711,9 @@ func (b *Bot) phase6RotationTarget(snapshot ServerSnapshot, now time.Time) (gswo
 		return b.cachePhase6RotationTarget(key, gsworld.Entity{}, false)
 	}
 	selection, selected := gscombat.SelectTarget(input)
+	b.phase6LastSelection = selection
+	b.phase6LastSelectionAt = now
+	b.phase6LastSelectionOK = selected
 	if !selected {
 		b.phase6RotationHoldNpcID = 0
 		b.phase6RotationHoldSince = time.Time{}

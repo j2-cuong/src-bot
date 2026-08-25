@@ -1232,7 +1232,7 @@ func (station *mantleStation) ensure(now time.Time) (bool, error) {
 	}
 	station.capacitySince = time.Time{}
 	from := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	if mapdata.PointToCell(from) != mapdata.PointToCell(station.standPoint) {
+	if !serviceStationArrived(station.mover, from, station.standPoint, station.npcPoint) {
 		if station.mover.Busy() {
 			station.mover.Tick(now)
 		} else if !now.Before(station.nextMove) {
@@ -1244,11 +1244,12 @@ func (station *mantleStation) ensure(now time.Time) (bool, error) {
 	if station.mover.Busy() {
 		station.mover.Stop(now, "at_money_bank")
 	}
-	// Phản chiếu đúng chốt của server trong
-	// bot_item_grant.lua:ValidateMoneyBankProximity. Hai bên phải dùng chung một
-	// ngưỡng, nếu không thì bot hoặc tự chặn mình, hoặc gửi một yêu cầu chắc chắn
-	// bị từ chối.
-	return withinServiceStationBand(from, station.npcPoint), nil
+	// Đã qua serviceStationArrived là đã đứng trong vành 8 ô — CHÍNH chốt của
+	// server trong bot_item_grant.lua:ValidateMoneyBankProximity. Đo lại lần nữa
+	// ở đây bằng riêng ảnh chụp vị trí là dựng lại đúng vòng lặp cũ: bot tới nơi,
+	// gate trên cho qua, gate này bác bỏ vì ảnh chụp còn cũ 5–10 giây, và lượt
+	// nhận phi phong bị hoãn thêm một nhịp nữa (mục 10).
+	return true, nil
 }
 
 func (station *mantleStation) keep(now time.Time) bool {

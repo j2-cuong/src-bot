@@ -98,6 +98,14 @@ type Bot struct {
 	phase6EntityScratch []gsworld.Entity
 	phase6TargetScratch []gscombat.TargetCandidate
 	phase6TargetWork    gscombat.TargetSelectionWorkspace
+	// phase6LastSelection giữ kết quả của lần quét mục tiêu gần nhất, CHỈ để ghi
+	// log. Xem TargetSelectionResult.Reject: không có nó thì mọi lần "không có
+	// mục tiêu" đều in ra như nhau và không suy luận được gì.
+	phase6LastSelection    gscombat.TargetSelectionResult
+	phase6LastSelectionAt  time.Time
+	phase6LastSelectionOK  bool
+	// movementStallLoggedAt giữ nhịp ghi MOVE_LEASE_STALLED.
+	movementStallLoggedAt time.Time
 	random              *rand.Rand
 
 	role                      string
@@ -1685,6 +1693,7 @@ func (b *Bot) Tick(now time.Time) {
 		b.syncMovementLease(now)
 		return
 	}
+	b.logMovementLeaseStall(now)
 	b.settlePhase6CombatAttempts(snapshot, now)
 	b.observePhase6SurvivalEmergency(snapshot, now)
 	if b.follower != nil {
