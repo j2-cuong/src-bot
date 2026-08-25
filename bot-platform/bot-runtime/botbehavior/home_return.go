@@ -81,7 +81,7 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	if currentMapID == b.config.HomeMapID {
 		return taskNotApplicable("already_on_home_map")
 	}
-	onboardingRecovery := b.onboardingProgressionBlocked() && !b.itemWorkflowSafeMap()
+	onboardingRecovery := b.safeZoneWorkRecovery(context)
 	homeTransaction := context.State.PendingOperation == "home_travel" &&
 		b.traveler.targetMapID == b.config.HomeMapID
 	if context.State.PendingOperation == "home_travel" &&
@@ -190,6 +190,39 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 			[]LeaseKind{LeaseAction, LeaseMovement, LeaseItem})
 	}
 	return taskReady("idle_home_return_due")
+}
+
+// safeZoneWorkRecovery cho biết nhân vật ĐANG KẸT ngoài chỗ làm được việc.
+//
+// Vế nhập môn là bản cũ. Vế thứ hai là chỗ khép vòng của
+// personalItemWorkActionable: dây chuyền đồ — đổi đồ, cường hoá, chuyển cường
+// hoá, đổi huyền tinh — chỉ chạy được trên map an toàn, nên đứng ngoài bãi
+// luyện với túi đầy huyền tinh là một thế khoá chết:
+//
+//	EQUIP/ENHANCE/CRAFT  PARKED  safe_zone_required
+//	RETURN_TO_HOME_MAP   PARKED  training_route_owns_destination
+//
+// Đo trên log 25/08/2026: 40/144 nhân vật đứng ngoài vùng an toàn với cả dây
+// chuyền đồ bị park, và 56 nhân vật bị chốt training_route_owns_destination
+// chặn đường về. Không bên nào sai theo luật riêng, hợp lại thì vĩnh viễn không
+// ai làm gì.
+//
+// Cho về nhà KHÔNG sinh dao động với tuyến luyện cấp, vì hai đầu bây giờ dùng
+// CÙNG một thước đo: personalProgressionBlock cũng đọc personalItemWorkActionable
+// nên chừng nào còn việc thì tuyến luyện cấp không tuyển nữa, và khi việc xong
+// thì cả hai cùng thấy tín hiệu tắt.
+func (b *Bot) safeZoneWorkRecovery(context TaskContext) bool {
+	if b == nil || b.itemWorkflowSafeMap() {
+		return false
+	}
+	if b.onboardingProgressionBlocked() {
+		return true
+	}
+	snapshot, ok := taskServerSnapshot(context.Snapshot)
+	if !ok {
+		return false
+	}
+	return personalItemWorkActionable(snapshot) != ""
 }
 
 func organizationTeamMutationPending(organizer *Organizer, now time.Time) bool {

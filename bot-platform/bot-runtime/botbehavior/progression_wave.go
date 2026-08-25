@@ -143,14 +143,121 @@ func (b *Bot) updateProgressionWave(snapshot ServerSnapshot, now time.Time) {
 			b.setProgressionWaveStage(stage.next(), now)
 			continue
 		}
-		// Bước chưa xong nhưng đã quá hạn thì vẫn cho đi tiếp. An toàn được đúng
-		// vì cổng ở progressionWaveTaskBlock là "bước này TRỞ ĐI": đi tiếp chỉ MỞ
-		// thêm việc, không đóng việc nào đang dở — task của bước cũ vẫn chạy
-		// được ở mọi bước sau.
+		b.noteProgressionWaveProgress(stage, snapshot, now)
+		// Bước chưa xong nhưng đã đứng yên quá hạn thì vẫn cho đi tiếp. An toàn
+		// được đúng vì cổng ở progressionWaveTaskBlock là "bước này TRỞ ĐI": đi
+		// tiếp chỉ MỞ thêm việc, không đóng việc nào đang dở — task của bước cũ
+		// vẫn chạy được ở mọi bước sau.
 		if !b.progressionWaveStageStalled(stage, now) {
 			break
 		}
 		b.setProgressionWaveStageStalled(stage.next(), now, stage)
+	}
+}
+
+// noteProgressionWaveProgress đặt lại đồng hồ hết hạn mỗi khi bước NÀY thật sự
+// nhích lên được một nấc.
+//
+// Đây là chỗ sửa nghĩa của cái đáy. Bản cũ đo "đã vào bước bao lâu rồi", nên
+// một bước đang chạy tốt nhưng chậm hơn 120 giây vẫn bị bỏ dở giữa chừng — và
+// vì dây chuyền chế đồ / cường hoá gần như luôn chậm hơn thế (cầu nối lệnh chỉ
+// 8 lệnh mỗi 3 giây), "quá hạn" trở thành hành vi mặc định chứ không phải ngoại
+// lệ. Đo trên log 25/08/2026: cả 144 nhân vật đi hết bảy bước bằng đúng 120,0
+// giây một bước, Shinnok không hoàn thành nổi một bước nào.
+//
+// Bản này đo "bao lâu rồi KHÔNG nhích được nấc nào". Một bước đang cường hoá
+// từng món một vẫn được giữ cửa vô hạn định vì mỗi món xong là một lần đặt lại
+// đồng hồ; một bước thật sự treo — server không trả biên nhận, không đổi được
+// gì — vẫn hết hạn sau đúng 120 giây như cũ.
+//
+// Dấu vân tay phải là thứ mà CHÍNH BƯỚC NÀY làm đổi, không phải một số hiệu ảnh
+// chụp nào đó. Lấy số hiệu revision thì mọi thay đổi vô can — độ bền tụt, một
+// món rơi vào túi — cũng đặt lại đồng hồ, và cái đáy biến mất hoàn toàn.
+func (b *Bot) noteProgressionWaveProgress(stage progressionWaveStage,
+	snapshot ServerSnapshot, now time.Time) {
+	mark, known := b.progressionWaveStageProgress(stage, snapshot)
+	if !known {
+		return
+	}
+	if b.progressionWaveProgressKnown && b.progressionWaveProgressStage == stage &&
+		b.progressionWaveProgressMark == mark {
+		return
+	}
+	first := !b.progressionWaveProgressKnown || b.progressionWaveProgressStage != stage
+	b.progressionWaveProgressKnown = true
+	b.progressionWaveProgressStage = stage
+	b.progressionWaveProgressMark = mark
+	if first {
+		// Lần đầu ghi dấu vân tay của bước này thì chưa có gì để so; đừng đặt lại
+		// đồng hồ, nếu không mỗi lần đổi bước lại được tặng thêm một chu kỳ.
+		return
+	}
+	b.progressionWaveStageSince = now
+	if b.log != nil {
+		b.log.Event("PROGRESSION_STAGE_PROGRESS", "stage", stage.String(),
+			"generation", b.generation, "mark", mark, "outbound", false)
+	}
+}
+
+// progressionWaveStageProgress là dấu vân tay tiến độ của một bước: đổi giá trị
+// nghĩa là bước đó vừa làm xong một nấc.
+func (b *Bot) progressionWaveStageProgress(stage progressionWaveStage,
+	snapshot ServerSnapshot) (uint64, bool) {
+	switch stage {
+	case progressionWaveMantleFirst, progressionWaveMantleSecond:
+		// CHỈ nhận "đã đeo được phi phong" là một nấc.
+		//
+		// Không lấy mốc thời gian của lượt kết thúc gần nhất làm dấu vân tay, dù
+		// nó đổi liên tục và nhìn thì giống như đang có tiến triển. Một chuỗi
+		// thử-lại-rồi-hỏng lặp vô hạn cũng đổi mốc đó mỗi vòng, và đồng hồ hết
+		// hạn sẽ không bao giờ chạm đáy — đúng cái bẫy "đếm vòng lặp X→X là tiến
+		// triển".
+		equipped, known := b.mantleWorn()
+		if !known {
+			return 0, false
+		}
+		if equipped {
+			return 1, true
+		}
+		return 0, true
+	case progressionWaveBook:
+		if b.planner == nil {
+			return 0, false
+		}
+		return uint64(b.planner.bookLevel)<<8 | uint64(b.planner.bookFailedLevel), true
+	case progressionWaveFormation:
+		if b.planner == nil {
+			return 0, false
+		}
+		return uint64(b.planner.formationLevel)<<8 | uint64(b.planner.formationFailedLevel), true
+	case progressionWaveCraftEquip:
+		if !snapshot.Equipment.Meta.Known || !snapshot.Crafting.Meta.Known {
+			return 0, false
+		}
+		// Mỗi món mặc vào đổi tổng id, mỗi ô lấp đầy giảm danh sách ô thiếu.
+		mark := uint64(len(snapshot.Crafting.CurrentLevelMissingSlots))
+		for _, entry := range snapshot.Equipment.Worn {
+			mark = mark*31 + uint64(entry.Item.ID)
+		}
+		return mark, true
+	case progressionWaveForge:
+		if !snapshot.Equipment.Meta.Known || !snapshot.Inventory.Meta.Known {
+			return 0, false
+		}
+		// Mỗi bậc cường hoá thành công đổi tổng bậc; mỗi lượt đổi huyền tinh đổi
+		// tổng số viên trong túi.
+		mark := uint64(0)
+		for _, entry := range snapshot.Equipment.Worn {
+			mark += uint64(entry.Item.Enhance)
+		}
+		mark <<= 24
+		for level := range snapshot.Inventory.Crystals.Bound {
+			mark += snapshot.Inventory.Crystals.Bound[level] +
+				snapshot.Inventory.Crystals.Unbound[level]
+		}
+		return mark, true
+	default:
+		return 0, false
 	}
 }
 
@@ -345,12 +452,24 @@ func (b *Bot) SkillPlannerProgressionStage() (progressionWaveStage, bool) {
 	return b.progressionWaveStage, true
 }
 
+// progressionWaveAllowsSkillPlanner mở cửa cho SkillPlanner từ bước bí kíp TRỞ
+// ĐI, không phải ĐÚNG hai bước bí kíp và trận pháp.
+//
+// Dấu bằng cũ làm hai thước đo lệch nhau. Bước bí kíp chỉ sống 120 giây, trong
+// khi một lần mua hụt hẹn thử lại sau skillPlannerBookRetryDelay = 2 phút (và
+// skillPlannerBookGateRetry = 10 phút khi server từ chối). Nghĩa là planner
+// LUÔN mất cửa trước khi tới lượt thử lại đầu tiên, và sau đó không bao giờ
+// được vào lại. Đo trên log 25/08/2026: 83 nhân vật báo event_manual_missing,
+// kênh cấp phát server không hề có một lượt cấp mật tịch (0 dòng Detail
+// "1,14,*"), và EnyaGeil tới dòng cuối vẫn trống ô bí kíp.
+//
+// Mở "từ bước này trở đi" đúng với nguyên tắc đã ghi ở progressionWaveTaskBlock:
+// đi tiếp chỉ MỞ thêm việc, không đóng việc nào đang dở.
 func (b *Bot) progressionWaveAllowsSkillPlanner() bool {
 	if b == nil || b.progressionWaveStage == 0 {
 		return false
 	}
-	return b.progressionWaveStage == progressionWaveBook ||
-		b.progressionWaveStage == progressionWaveFormation
+	return b.progressionWaveStage >= progressionWaveBook
 }
 
 func (b *Bot) progressionWaveAllowsMantleController() bool {

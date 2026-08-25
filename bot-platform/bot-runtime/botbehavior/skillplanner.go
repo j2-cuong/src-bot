@@ -756,21 +756,29 @@ func (p *SkillPlanner) tickStandaloneProgression(now time.Time, state gschar.Sta
 		if !ready {
 			return false
 		}
-		switch stage {
-		case progressionWaveBook:
-			if p.config.ProgressionBookEnabled && p.bookLevel < state.Level && state.Level >= 20 &&
-				p.bookFailedLevel != state.Level && p.bookRetryDue(state.Level, now) {
-				p.latchStandaloneIdentity(state)
-				p.enterBookEnsure(now)
-				return true
-			}
-		case progressionWaveFormation:
-			if p.config.ProgressionFormationEnabled && p.formationLevel < state.Level && state.Level >= 50 &&
-				p.formationFailedLevel != state.Level && p.formationRetryDue(state.Level, now) {
-				p.latchStandaloneIdentity(state)
-				p.enterFormationEnsure(now)
-				return true
-			}
+		// "Từ bước này TRỞ ĐI", không phải "đúng bước này".
+		//
+		// Với dấu bằng, bí kíp và trận pháp chỉ có đúng một cửa 120 giây mỗi
+		// phiên — ngắn hơn cả lần thử lại đầu tiên (skillPlannerBookRetryDelay =
+		// 2 phút). Một lần mua hụt là mất luôn món đó tới hết phiên, rồi
+		// requiredEventEquipmentBlockReason báo event_manual_missing suốt 15 phút
+		// cho tới khi cổng luyện cấp bỏ cuộc. Đó đúng là "EnyaGeil không có mật
+		// tịch" và "Shinnok không có trận".
+		if stage < progressionWaveBook {
+			return false
+		}
+		if p.config.ProgressionBookEnabled && p.bookLevel < state.Level && state.Level >= 20 &&
+			p.bookFailedLevel != state.Level && p.bookRetryDue(state.Level, now) {
+			p.latchStandaloneIdentity(state)
+			p.enterBookEnsure(now)
+			return true
+		}
+		if stage >= progressionWaveFormation &&
+			p.config.ProgressionFormationEnabled && p.formationLevel < state.Level && state.Level >= 50 &&
+			p.formationFailedLevel != state.Level && p.formationRetryDue(state.Level, now) {
+			p.latchStandaloneIdentity(state)
+			p.enterFormationEnsure(now)
+			return true
 		}
 		return false
 	}

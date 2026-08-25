@@ -83,6 +83,27 @@ const (
 	// trainingSpotScanLimit chặn trên số thực thể lấy về mỗi lần đếm quái. Một
 	// cụm bãi khoảng 19 con; lấy dư gấp đôi là đủ để biết "còn hay hết".
 	trainingSpotScanLimit = 48
+
+	// trainingRosterGatherGiveUp là ĐÁY của cổng tập hợp đội.
+	//
+	// configuredRosterWithinLeaderLeash đòi NHÌN THẤY mọi thành viên đang online
+	// trong bán kính leash. Đòi hỏi đó không có đáy, mà nó phụ thuộc vào những
+	// nhân vật KHÁC: một người kẹt ở bước tạo info, một người rơi sang
+	// GameServer khác, một người chết chưa hồi sinh — thì cả PT đứng im vĩnh
+	// viễn trên bãi. CombatReady() false kéo theo phase6CombatGatherBlockReason
+	// trả "training_gathering", và FUTURE_COMBAT_CAST bị PARK: nhân vật chạy ra
+	// đúng toạ độ rồi không đánh một đòn nào.
+	//
+	// Đúng bài học đã ghi ở TaskPriorityBuyMantle và ở
+	// requiredSocialProfileBlockReason: một cổng phụ thuộc vai khác thì phải có
+	// đáy. Ba phút phủ được một chuyến Càn Khôn Phù cộng một lần hồi sinh; quá
+	// mốc đó thì người còn thiếu sẽ không tới trong tương lai gần, và người đã
+	// đứng trên bãi phải được đánh quái.
+	//
+	// Mở cổng KHÔNG làm PT tan hàng: bộ chọn mục tiêu vẫn quét quanh đội trưởng
+	// trong phase6HardLeashRadius, nên ai đứng xa vẫn không tìm được ứng viên
+	// nào — họ chỉ thôi khoá người khác lại.
+	trainingRosterGatherGiveUp = 3 * time.Minute
 )
 
 type trainingPhase string
@@ -219,6 +240,9 @@ type TrainingController struct {
 	spotCursor             int
 	spotEnteredAt          time.Time
 	spotClearSince         time.Time
+	// Cổng tập hợp đội, xem trainingRosterGatherGiveUp.
+	rosterGatherSince     time.Time
+	rosterGatherAbandoned bool
 }
 
 func NewTrainingController(bot *Bot) *TrainingController {
@@ -536,12 +560,23 @@ func (c *TrainingController) evaluateAdmission(snapshot ServerSnapshot, now time
 	admission.valid = true
 	admission.teamID = team.TeamID
 	admission.leaderID = team.LeaderID
-	// Chỉ đếm người ĐANG ONLINE vào vòng leash. Người offline không có thực thể
-	// trong thế giới nên configuredRosterWithinLeaderLeash sẽ không bao giờ đóng
-	// được nếu đưa họ vào danh sách.
+	// Chỉ đếm người ĐANG ONLINE và ĐANG Ở CÙNG MAP vào vòng leash.
+	//
+	// Người offline không có thực thể trong thế giới. Người online nhưng đang ở
+	// map khác cũng vậy: gsworld chỉ thấy thực thể trong tầm nhìn của map hiện
+	// tại, nên EntityByPlayerID luôn trả false cho họ và cổng leash không bao
+	// giờ đóng được. Đưa họ vào danh sách là biến "một người còn đang đi đường"
+	// thành "cả PT đứng im".
+	//
+	// MapID == 0 nghĩa là ảnh chụp tổ đội chưa biết map của người đó; giữ lại vì
+	// chưa biết thì chưa có bằng chứng loại trừ, và đáy ở
+	// configuredRosterWithinLeaderLeash lo phần còn lại.
 	admission.memberIDs = make([]uint32, 0, len(team.Members))
 	for _, member := range team.Members {
 		if !member.Online || member.PlayerID == 0 {
+			continue
+		}
+		if member.MapID != 0 && int32(member.MapID) != target.MapID {
 			continue
 		}
 		admission.memberIDs = append(admission.memberIDs, member.PlayerID)
@@ -582,6 +617,21 @@ func (c *TrainingController) onboardingSettled() (bool, TaskID) {
 func (c *TrainingController) personalProgressionBlock(snapshot ServerSnapshot) string {
 	if c == nil || c.bot == nil {
 		return "personal_progression_runtime_unavailable"
+	}
+	// Việc CÒN LÀM ĐƯỢC NGAY chặn ở MỌI bậc của làn sóng, kể cả complete.
+	//
+	// Đây là chốt duy nhất trong chuỗi này không đi qua một cái đồng hồ nào, và
+	// phải như vậy. Làn sóng tiến trình đẩy bậc đi tiếp sau 120 giây bất kể việc
+	// xong hay chưa, còn eventEquipmentGateBlock thì mở sau 15 phút — hai cái đáy
+	// đó cộng lại làm cổng luyện cấp thực tế luôn mở. Đo trên log 25/08/2026:
+	// không một dòng `personal_progression_wait:complete` nào trong 28 phút,
+	// trong khi LiuKang ra bãi với 18 viên huyền tinh và giáp cấp 70 ở cấp 80.
+	//
+	// Xem personalItemWorkActionable để biết vì sao chốt này không khoá chết
+	// được: nó tự tắt khi việc xong, và reconcileHomeReturn dùng chính nó làm
+	// bằng chứng để đưa nhân vật về chỗ làm được việc.
+	if reason := personalItemWorkActionable(snapshot); reason != "" {
+		return "personal_item_work_actionable:" + reason
 	}
 	if c.bot.progressionWaveStage != 0 {
 		// Chưa tới bước Du Long thì chặn theo bước.
@@ -1501,7 +1551,46 @@ func (c *TrainingController) followerRallyReady(now time.Time) bool {
 	return c.followerRallyAvailable(now) && c.configuredRosterWithinLeaderLeash()
 }
 
+// configuredRosterWithinLeaderLeash cho biết PT đã tụ đủ quanh đội trưởng chưa,
+// VÀ có đáy: xem trainingRosterGatherGiveUp.
+//
+// Đồng hồ chạy từ lần đầu cổng đóng và được đặt lại mỗi lần cổng mở, nên một PT
+// khoẻ mạnh không bao giờ chạm đáy. Chỉ PT có người không bao giờ tới mới chạm,
+// và đó đúng là trường hợp phải cho những người còn lại đánh quái.
 func (c *TrainingController) configuredRosterWithinLeaderLeash() bool {
+	gathered := c.rosterGathered()
+	if c == nil {
+		return gathered
+	}
+	now := c.lastObservedAt
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if gathered {
+		c.rosterGatherSince = time.Time{}
+		c.rosterGatherAbandoned = false
+		return true
+	}
+	if c.rosterGatherSince.IsZero() {
+		c.rosterGatherSince = now
+	}
+	if now.Sub(c.rosterGatherSince) < trainingRosterGatherGiveUp {
+		return false
+	}
+	if !c.rosterGatherAbandoned {
+		c.rosterGatherAbandoned = true
+		if c.bot != nil && c.bot.log != nil {
+			c.bot.log.Event("TRAINING_ROSTER_GATHER_ABANDONED",
+				"team_number", c.bot.config.TeamNumber,
+				"leader_player_id", c.admission.leaderID,
+				"configured_members", len(c.admission.memberIDs),
+				"waited", now.Sub(c.rosterGatherSince).String(), "outbound", false)
+		}
+	}
+	return true
+}
+
+func (c *TrainingController) rosterGathered() bool {
 	if c == nil || c.bot == nil || c.bot.world == nil || !c.admission.valid ||
 		c.admission.leaderID == 0 || len(c.admission.memberIDs) == 0 {
 		return false

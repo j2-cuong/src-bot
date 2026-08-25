@@ -798,3 +798,51 @@ func (b *Bot) selectedActivityWindow(activity gsactivity.ActivityID) (gsactivity
 	}
 	return gsactivity.Window{}, false
 }
+
+// personalItemWorkActionable trả về việc CÁ NHÂN còn làm được NGAY: kế hoạch đã
+// dựng xong và tài nguyên đã nằm trong túi.
+//
+// Khác hẳn mọi cổng khác trong tệp này ở một điểm: nó KHÔNG có đáy, và cố ý như
+// vậy.
+//
+// Mọi cổng đo bằng đồng hồ đều đã bị thủng đúng một kiểu: hết hạn thì mở, và vì
+// dây chuyền chế đồ thường xuyên chậm hơn hạn nên "hết hạn" trở thành hành vi
+// mặc định chứ không phải ngoại lệ. Đo trên log 25/08/2026: cả 144 nhân vật đi
+// hết bảy bước của làn sóng tiến trình bằng đúng 120,0 giây một bước, không một
+// dòng `personal_progression_wait:complete:current=*` nào trong 28 phút — tức
+// cổng làn sóng CHƯA TỪNG chặn ai đi luyện cấp. Kết quả là LiuKang ra bãi với
+// 18 viên huyền tinh trong túi và mười món giáp cấp 70 trên người trong khi đã
+// lên cấp 80.
+//
+// Cổng này thì không thủng được vì nó không đếm thời gian: nó đọc thẳng ảnh
+// chụp có thẩm quyền của server và tự tắt ngay khi việc xong. Còn huyền tinh
+// khớp một bậc cường hoá thì NextEnhancement khác nil; cường hoá xong thì nó
+// thành nil. Không có trạng thái "đã chờ đủ lâu nên thôi".
+//
+// Nó CŨNG không khoá chết được, nhưng lý do nằm ở chỗ khác: nếu việc không chạy
+// được vì nhân vật đang đứng ngoài vùng an toàn thì reconcileHomeReturn lấy
+// đúng tín hiệu này làm bằng chứng để đưa nhân vật về thôn — xem
+// itemWorkStrandedOutsideSafeZone. Hai bên khép thành một vòng kín: còn việc thì
+// về chỗ làm được, làm xong thì tín hiệu tắt và cổng mở.
+//
+// Chỉ nhận bằng chứng ĐỦ THẨM QUYỀN. Ảnh chụp chưa biết thì không chặn: chưa
+// biết không phải là bằng chứng còn việc.
+func personalItemWorkActionable(snapshot ServerSnapshot) string {
+	if !snapshot.Crafting.Meta.Known || !snapshot.Equipment.Meta.Known ||
+		!snapshot.Inventory.Meta.Known {
+		return ""
+	}
+	if snapshot.Crafting.NextEnhancement != nil {
+		return "enhancement_plan_ready"
+	}
+	if snapshot.Crafting.NextCrystalExchange != nil {
+		return "crystal_exchange_ready"
+	}
+	if snapshot.Equipment.CanTransferEnhance || snapshotNeedsEnhancementTransfer(snapshot) {
+		return "enhancement_transfer_ready"
+	}
+	if snapshotHasDirectEquipmentUpgrade(snapshot) {
+		return "equipment_upgrade_in_bag"
+	}
+	return ""
+}

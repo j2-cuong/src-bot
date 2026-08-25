@@ -734,11 +734,16 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 		LeaderLockNpcID: lockedNpcID, CandidateCap: b.config.CombatCandidateCap,
 		HPTieBand: phase6HPTieBand, MantleTieBand: phase6MantleTieBand,
 		LifeAbsTieBand: phase6LifeAbsTieBand, ApproachTieBand: phase6ApproachTieBand,
-		Freshness: gscombat.DefaultTargetFreshnessPolicy(), ResolveHostility: phase6CurrentCampHostility,
+		Freshness: b.phase6TargetFreshness(), ResolveHostility: phase6CurrentCampHostility,
 		Workspace: &b.phase6TargetWork,
 	}
 	if b.config.LeaderMemory > 0 {
-		input.Freshness.LeaderPositionMaxAge = b.config.LeaderMemory
+		// Cấu hình chỉ được NỚI thêm trí nhớ về đội trưởng, không được siết lại
+		// dưới nhịp đồng bộ đo được: vị trí đội trưởng cũng chỉ được server làm
+		// mới theo vòng round-robin của region, nên một LeaderMemory nhỏ hơn nhịp
+		// đó làm validSelectionInput gạch sạch mọi lần chọn mục tiêu.
+		input.Freshness.LeaderPositionMaxAge = maxDuration(
+			input.Freshness.LeaderPositionMaxAge, b.config.LeaderMemory)
 	}
 	fullSyncGuaranteed := entities == nil
 	if entities == nil {

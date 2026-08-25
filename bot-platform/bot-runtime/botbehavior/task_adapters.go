@@ -2852,9 +2852,29 @@ func (b *Bot) syncMovementLease(now time.Time) {
 	b.movementLease = lease
 }
 
+// movementLeaseChanged cho biết LÀN DI CHUYỂN đã đổi chủ thật hay chưa.
+//
+// KHÔNG so Epoch khi chủ và generation không đổi. Epoch là bộ đếm toàn cục của
+// scheduler, tăng mỗi lần MỘT suất được cấp lại — kể cả khi cấp lại cho đúng
+// người vừa trả. Mà đó là chuyện xảy ra sau gần như mọi bước: releaseExcept()
+// thu hồi mọi suất không nằm trong RetainLeases, rồi vòng sau chính task đó xin
+// lại và nhận một epoch mới.
+//
+// Với vế `previous.Epoch != current.Epoch`, mỗi lần xin lại như vậy bị đọc
+// thành "có kẻ cướp làn" và claimMovementLease gọi Mover.Stop, xoá sạch đường
+// đi đang chạy dở. Đo trên log 25/08/2026, chỉ trong 97 giây cuối: 885 lượt
+// MOVE_STOP reason=movement_lease_preempted trên 56 nhân vật, 95% thuộc dây
+// chuyền chế đồ / cường hoá, và trong đó cùng một chủ (old_owner ==
+// new_owner), cùng generation, chỉ epoch nhảy 1363→1366→1369→1372. Không ai
+// cướp cả — task tự cắt chân mình mỗi 0,2–0,7 giây, nên `leg_index` không bao
+// giờ rời khỏi 0 và nhân vật không bao giờ tới được quầy Dã Luyện. Đó là gốc
+// của "huyền tinh còn rất nhiều mà không cường hoá".
+//
+// Generation vẫn phải so: nó đổi theo lượt vào game, và một đường đi thuộc
+// phiên cũ thì phải bỏ.
 func movementLeaseChanged(previous, current TaskLease) bool {
 	return !previous.Held() || previous.Owner != current.Owner ||
-		previous.Generation != current.Generation || previous.Epoch != current.Epoch
+		previous.Generation != current.Generation
 }
 
 func (b *Bot) organizationTravelWaitLeases(id TaskID) ([]LeaseKind, bool) {

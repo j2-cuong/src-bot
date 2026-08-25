@@ -348,8 +348,7 @@ func (b *Bot) phase6CanaryCastPlan(snapshot ServerSnapshot, now time.Time, party
 		character.CombatGeneration == 0 {
 		return Phase6CastPlan{}, TaskStatusParked, "combat_lifecycle_blocked"
 	}
-	if !character.PositionKnown || !character.MovingKnown || character.Moving ||
-		!character.DoingKnown || !phase6DoingAtRest(character.Doing) {
+	if !character.PositionKnown || !b.phase6SelfAtRest(snapshot, now) {
 		return Phase6CastPlan{}, TaskStatusWaitingData, "self_not_stably_stationary"
 	}
 	if !character.SafeZoneKnown {

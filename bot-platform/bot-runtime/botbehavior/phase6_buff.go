@@ -653,8 +653,7 @@ func (b *Bot) phase6BuffPick(snapshot ServerSnapshot, kind gsfightplan.BuffKind,
 	if character.NpcID == 0 {
 		return empty, 0, TaskStatusWaitingData, "self_npc_id_unknown"
 	}
-	if !character.PositionKnown || !character.MovingKnown || character.Moving ||
-		!character.DoingKnown || !phase6DoingAtRest(character.Doing) {
+	if !character.PositionKnown || !b.phase6SelfAtRest(snapshot, now) {
 		return empty, 0, TaskStatusWaitingData, "self_not_stably_stationary"
 	}
 	if !snapshot.Skills.Known || snapshot.Skills.Generation != b.sessionObserverGeneration() {
@@ -866,21 +865,43 @@ func (b *Bot) phase6PartyBuffGateOpen(snapshot ServerSnapshot, now time.Time) bo
 	if !selfKnown || self.ID == 0 || self.Dead || self.ID != character.NpcID {
 		return false
 	}
-	if character.MovingKnown && character.Moving {
+	if !b.phase6SelfAtRest(snapshot, now) {
 		return false
 	}
+	// Chỉ đòi thấy những người CÓ THỂ nhận buff: đang online và đang ở cùng map.
+	//
+	// Bản cũ đòi thấy toàn bộ sáu người. Ảnh chụp thế giới chỉ chứa thực thể
+	// cùng map, nên một người còn đang đi đường — hoặc rơi sang GameServer khác
+	// — làm cổng đóng vĩnh viễn. Đo trên log 25/08/2026: 867 lượt
+	// BUFF_HELD_TEAM_INCOMPLETE ghi đúng party_size=6 expected_size=6 trên 82
+	// nhân vật, tức đủ người trong sổ mà vẫn không ai được buff. Buff cho năm
+	// người đang đứng đây hơn hẳn không buff cho ai.
+	//
+	// Vẫn phải có ít nhất một đồng đội hiện diện, nếu không thì đây là buff đơn
+	// chứ không phải buff tổ đội.
+	present := 0
 	for _, member := range team.Members {
 		if member.PlayerID == 0 || member.PlayerID == character.RoleID {
+			continue
+		}
+		if !member.Online {
+			continue
+		}
+		if member.MapID != 0 && int32(member.MapID) != character.MapID {
 			continue
 		}
 		// World snapshot chỉ chứa thực thể đang ở cùng map với bot, nên một
 		// member "visible" nghĩa là đang ở đây (spec 06 §4: cùng SubWorldID).
 		entity, visible := b.world.EntityByPlayerID(member.PlayerID)
 		if !visible || entity.Dead {
+			// Ảnh chụp tổ đội nói người này ở cùng map mà thế giới chưa thấy:
+			// hoặc chưa tới nơi, hoặc vừa chết. Chờ đúng người đó, không chờ cả
+			// những người ở map khác.
 			return false
 		}
+		present++
 	}
-	return true
+	return present > 0
 }
 
 func phase6BuffSkillLevel(snapshot ServerSnapshot, skillID int32) int32 {

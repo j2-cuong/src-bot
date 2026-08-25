@@ -100,8 +100,7 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, allowOu
 	if !character.PositionKnown {
 		return Phase6CastPlan{}, TaskStatusWaitingData, "self_position_unknown"
 	}
-	if !allowOutOfRange && (!character.MovingKnown || character.Moving ||
-		!character.DoingKnown || !phase6DoingAtRest(character.Doing)) {
+	if !allowOutOfRange && !b.phase6SelfAtRest(snapshot, now) {
 		return Phase6CastPlan{}, TaskStatusWaitingData, "self_not_stably_stationary"
 	}
 	if !allowOutOfRange {

@@ -216,6 +216,16 @@ type World struct {
 	// Combat generation changes when map or self lifecycle invalidates combat.
 	revision         uint64
 	combatGeneration uint64
+	// Nhịp làm mới quan sát được của server cho một npc. Xem sync_cadence.go:
+	// chính sách tươi mới của gscombat phải bám theo con số ĐO ĐƯỢC này, không
+	// phải một hằng số đoán trước.
+	syncCadenceRing          [syncCadenceSamples]time.Duration
+	syncCadenceScratch       []time.Duration
+	syncCadenceIndex         uint8
+	syncCadenceFilled        bool
+	syncCadenceVersion       uint64
+	syncCadenceCachedVersion uint64
+	syncCadenceCached        time.Duration
 }
 
 // SnapshotHeader returns map metadata and the self entity under one read lock.
@@ -573,6 +583,7 @@ func (w *World) applyNpcSync(payload []byte, observedAt time.Time) bool {
 	entity.CurrentCampRevision = revision
 	entity.VitalsRevision = revision
 	entity.Generation = w.combatGeneration
+	w.noteSyncCadenceLocked(entity.PositionObservedAt, observedAt)
 	entity.ObservedAt = observedAt
 	entity.PositionObservedAt = observedAt
 	entity.CurrentCampObservedAt = observedAt
@@ -710,6 +721,7 @@ func (w *World) applyNpcNormal(payload []byte, observedAt time.Time) {
 }
 
 func (w *World) applyMiniPrefixLocked(entity *Entity, id uint32, first, second uint32, payload []byte, revision uint64, observedAt time.Time, protocol uint8) {
+	w.noteSyncCadenceLocked(entity.PositionObservedAt, observedAt)
 	entity.ID = id
 	entity.PlayerID = w.owners[id]
 	w.markEntityTrackableLocked(entity)

@@ -108,6 +108,12 @@ type Bot struct {
 	loginReadyAt              time.Time
 	progressionWaveStage      progressionWaveStage
 	progressionWaveStageSince time.Time
+	// Dấu vân tay tiến độ của bước hiện tại. Xem noteProgressionWaveProgress:
+	// đồng hồ hết hạn đo "bao lâu rồi không nhích được nấc nào", không phải "đã
+	// vào bước bao lâu rồi".
+	progressionWaveProgressStage progressionWaveStage
+	progressionWaveProgressMark  uint64
+	progressionWaveProgressKnown bool
 	loginSelfRepairs          int
 	loginSelfRepairAt         time.Time
 	snapshotQuietAt           time.Time
