@@ -427,12 +427,23 @@ func (c *TrainingController) Observe(snapshot ServerSnapshot, now time.Time) {
 	}
 	if c.bot.world == nil || c.bot.world.MapTemplateID() != admission.target.MapID {
 		c.ready = false
-		if c.phase == trainingPhaseActive || c.phase == trainingPhaseFollowing {
+		if !admission.selfLeader {
+			// A follower is intentionally allowed to be on the leader's map,
+			// not on its independently allocated training map. Keep the phase in
+			// delegation so FOLLOW_LEADER/QianKun can close the gap.
+			if c.phase != trainingPhaseFollowing {
+				c.setPhase(trainingPhaseFollowing, now, "training_follower_following_leader")
+			}
+		} else if c.phase == trainingPhaseActive || c.phase == trainingPhaseFollowing {
 			c.setPhase(trainingPhaseWaiting, now, "training_map_changed")
 		}
 		return
 	}
 	if c.phase != trainingPhaseActive {
+		if !admission.selfLeader && c.phase == trainingPhaseFollowing {
+			c.ready = c.followerRallyAvailable(now) && c.configuredRosterWithinLeaderLeash()
+			return
+		}
 		c.ready = false
 		return
 	}
@@ -444,7 +455,8 @@ func (c *TrainingController) Observe(snapshot ServerSnapshot, now time.Time) {
 }
 
 func (c *TrainingController) CombatReady() bool {
-	return c != nil && c.Enabled() && c.ready && c.phase == trainingPhaseActive
+	return c != nil && c.Enabled() && c.ready &&
+		(c.phase == trainingPhaseActive || c.phase == trainingPhaseFollowing && !c.admission.selfLeader)
 }
 
 // OwnsCombatAdmission cho biết tuyến luyện cấp có đang CẦM LÁI nhân vật không.
@@ -507,7 +519,10 @@ func (c *TrainingController) LeadsRoute() bool {
 }
 
 func (c *TrainingController) RouteOwnsMovement() bool {
-	return c != nil && c.Enabled() && c.admission.valid &&
+	// A training allocation is shared by the party, but only its leader may
+	// drive the route. Followers must leave this lane to FOLLOW_LEADER or the
+	// event-specific transport controller.
+	return c != nil && c.Enabled() && c.admission.valid && c.admission.selfLeader &&
 		c.phase != trainingPhaseFollowing && c.phase != trainingPhaseActive
 }
 
@@ -554,6 +569,11 @@ func (c *TrainingController) DestinationLatched() bool {
 // training destination. Same-map follow remains available in Following/Active.
 func (c *TrainingController) BlocksLeaderTeleport() bool {
 	if c == nil || !c.Enabled() {
+		return false
+	}
+	// A follower's training destination is not authoritative movement. Blocking
+	// QianKun here strands it on the old map while the leader has already moved.
+	if c.admission.valid && !c.admission.selfLeader {
 		return false
 	}
 	if c.admission.valid {
@@ -1426,6 +1446,12 @@ func (c *TrainingController) reconcileMoveRoute(context TaskContext) TaskEvaluat
 	if !c.Enabled() {
 		return taskNotApplicable("training_disabled")
 	}
+	if c.admission.valid && !c.admission.selfLeader {
+		if c.phase != trainingPhaseFollowing {
+			c.setPhase(trainingPhaseFollowing, context.Now, "training_follower_delegated_to_follow_leader")
+		}
+		return taskNotApplicable("training_follower_delegated_to_follow_leader")
+	}
 	if !c.admission.valid {
 		if strings.Contains(c.admission.reason, "unknown") {
 			return taskWaitingData(c.admission.reason)
@@ -1474,11 +1500,23 @@ func (c *TrainingController) stepMoveRoute(context TaskStepContext) TaskStepResu
 			BlockReason: reason}
 	}
 	c.Observe(snapshot, context.Now)
-	c.bot.claimMovementLease(TaskIDFutureTrainMoveRoute, context)
-	if !c.admission.valid || c.bot.world == nil || c.bot.traveler == nil || c.bot.mover == nil {
+	if !c.admission.valid || c.bot.world == nil {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "training_admission_closed",
 			BlockReason: c.admission.reason}
 	}
+	if !c.admission.selfLeader {
+		if c.phase != trainingPhaseFollowing {
+			c.setPhase(trainingPhaseFollowing, context.Now, "training_follower_delegated_to_follow_leader")
+		}
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "training_follower_delegated_to_follow_leader",
+			Result: "movement_released"}
+	}
+	if c.bot.traveler == nil || c.bot.mover == nil {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "training_admission_closed",
+			BlockReason: "training_movement_unavailable"}
+	}
+	c.bot.claimMovementLease(TaskIDFutureTrainMoveRoute, context)
 
 	if c.bot.world.MapTemplateID() != c.admission.target.MapID {
 		c.setPhase(trainingPhaseTraveling, context.Now, "travel_to_training_map")
@@ -1573,6 +1611,9 @@ func (c *TrainingController) reconcileClearMonsters(context TaskContext) TaskEva
 	if !c.Enabled() {
 		return taskNotApplicable("training_disabled")
 	}
+	if c.admission.valid && !c.admission.selfLeader {
+		return taskNotApplicable("training_follower_delegated_to_follow_leader")
+	}
 	if !c.admission.valid || c.bot.world.MapTemplateID() != c.admission.target.MapID {
 		return taskParked("training_route_not_ready")
 	}
@@ -1623,6 +1664,11 @@ func (c *TrainingController) stepClearMonsters(context TaskStepContext) TaskStep
 			BlockReason: reason}
 	}
 	c.Observe(snapshot, context.Now)
+	if c.admission.valid && !c.admission.selfLeader {
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "training_follower_delegated_to_follow_leader",
+			Result: "movement_released"}
+	}
 	if c.phase != trainingPhaseFollowing || !c.followerRallyAvailable(context.Now) {
 		c.followerRallied = false
 		return TaskStepResult{Status: TaskStatusWaitingExternal,

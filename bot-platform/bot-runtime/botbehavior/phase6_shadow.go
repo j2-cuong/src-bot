@@ -435,11 +435,26 @@ func (b *Bot) reconcilePhase6TargetShadow(context TaskContext, snapshot ServerSn
 	if registrySnapshot.HasTarget {
 		if registrySnapshot.IsScanOwner(member) &&
 			!b.phase6TargetLeaseValid(snapshot, registrySnapshot.Target, context.Now) {
-			gscombat.ProcessPartyCombatRegistry.InvalidateTarget(
-				b.config.TeamNumber, member, registrySnapshot.Target.TargetNpcID, context.Now,
-			)
-			return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "shared_target_invalidated",
-				NextEligibleAt: context.Now}
+			targetID := registrySnapshot.Target.TargetNpcID
+			if entity, exists := b.world.Entity(targetID); exists &&
+				phase6AuthoritativeEntityDead(entity) {
+				gscombat.ProcessPartyCombatRegistry.InvalidateTarget(
+					b.config.TeamNumber, member, targetID, context.Now,
+				)
+				return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "shared_target_dead",
+					NextEligibleAt: context.Now}
+			}
+			// A missing/partial snapshot or a local ban is not authoritative
+			// evidence. Let the lease expire or be replaced by the owner rather
+			// than erasing a target for every party member.
+			next := context.Now.Add(taskPollInterval)
+			if registrySnapshot.Target.ExpiresAt.Before(next) {
+				next = registrySnapshot.Target.ExpiresAt
+			}
+			return TaskEvaluation{Status: TaskStatusCooldown,
+				TriggerReason: "shared_target_validation_deferred",
+				BlockReason: "authoritative_target_evidence_pending", NextEligibleAt: next,
+				PeriodKey: fmt.Sprintf("party:%d:target:%d", registrySnapshot.PartyEpoch, registrySnapshot.Target.Revision)}
 		}
 		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "shared_target_lease_valid",
 			BlockReason: "target_lease_active", NextEligibleAt: registrySnapshot.Target.ExpiresAt,

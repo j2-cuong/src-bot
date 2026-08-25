@@ -78,7 +78,7 @@ func phase6RouteCombatPolicyFor(faction, route uint8) phase6RouteCombatPolicy {
 			}
 			policy := byRoute[key]
 			profile, known := data.Profile(rule.SkillID)
-			if !known || profile.HorseLimit != 0 {
+			if !known || profile.HorseLimit == 1 {
 				dismount[key] = true
 			}
 			radius := uint32(rule.AttackRadiusMPS)
@@ -651,13 +651,17 @@ func (b *Bot) phase6RotationTarget(snapshot ServerSnapshot, now time.Time) (gswo
 		// tự ban 30 giây, và không ai quét lại. Con quái hồi sinh mang id MỚI nên
 		// cũng không ai thấy. Đây đúng là "quái chết xong spon lại không tự đánh
 		// nữa" ở mục 7.
-		if entity, known := b.world.Entity(targetNpcID); known && !entity.Dead && !entity.Reviving &&
-			!(entity.HasVitals && entity.CurrentLife == 0) && !b.phase6TargetBanned(targetNpcID, now) {
-			b.phase6RotationHoldTarget(entity.ID, registrySnapshot.Target.SelectedAt)
-			return b.cachePhase6RotationTarget(key, entity, true)
+		if entity, known := b.world.Entity(targetNpcID); known {
+			if phase6AuthoritativeEntityDead(entity) {
+				b.invalidatePhase6SharedTarget(targetNpcID, now)
+			} else if !b.phase6TargetBanned(targetNpcID, now) {
+				b.phase6RotationHoldTarget(entity.ID, registrySnapshot.Target.SelectedAt)
+				return b.cachePhase6RotationTarget(key, entity, true)
+			}
 		}
-		// Xác thì bỏ ngay quyền dùng chung để nhịp này tự quét, đừng chờ hết hạn.
-		b.invalidatePhase6SharedTarget(targetNpcID, now)
+		// Unknown, stale, or locally banned targets must not erase the party
+		// lease. The observer may select a local replacement while the owner
+		// keeps the authoritative lease alive.
 	}
 	if partyKnown && registrySnapshot.HasOwner && !registrySnapshot.HasTarget &&
 		!registrySnapshot.IsScanOwner(member) {
@@ -744,6 +748,12 @@ func (b *Bot) invalidatePhase6SharedTarget(npcID uint32, now time.Time) {
 		b.phase6RotationHoldNpcID = 0
 		b.phase6RotationHoldSince = time.Time{}
 	}
+}
+
+// phase6AuthoritativeEntityDead is deliberately narrow: absence from a local
+// snapshot and local target bans are not proof that the shared NPC died.
+func phase6AuthoritativeEntityDead(entity gsworld.Entity) bool {
+	return entity.Dead || entity.Reviving || entity.HasVitals && entity.CurrentLife == 0
 }
 
 func (b *Bot) phase6RotationHoldTarget(npcID uint32, selectedAt time.Time) {

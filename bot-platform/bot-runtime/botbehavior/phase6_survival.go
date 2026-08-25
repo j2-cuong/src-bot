@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/grantqueue"
-	"kiemthe/bot-platform/bot-runtime/gscombat"
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gsmove"
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
@@ -142,7 +141,10 @@ func phase6SurvivalDamageConfirmed(hp, prior uint16, hadPrior bool) bool {
 	if !hadPrior {
 		return false
 	}
-	return prior > hp || prior <= phase6SurvivalRetreatPermille
+	// A low but unchanged sample is stale-state evidence, not damage. Require a
+	// real downward transition so a bot cannot jump repeatedly at a remembered
+	// low HP value after the fight has already ended.
+	return prior > hp
 }
 
 func (b *Bot) registerPhase6SurvivalTask() error {
@@ -257,12 +259,9 @@ func (b *Bot) invalidatePhase6SurvivalCombat(now time.Time) {
 	if b == nil {
 		return
 	}
-	targetID := b.phase6RotationHoldNpcID
-	if targetID != 0 && b.phase6PartyMember.PlayerID != 0 {
-		gscombat.ProcessPartyCombatRegistry.InvalidateTarget(
-			b.config.TeamNumber, b.phase6PartyMember, targetID, now,
-		)
-	}
+	// Retreating is local evidence that this bot must stop casting, not evidence
+	// that the party target died. Keep the shared lease for the other members;
+	// the owner will replace it only after authoritative death evidence.
 	b.phase6RotationHoldNpcID = 0
 	b.phase6RotationHoldSince = time.Time{}
 	b.phase6CombatPlanCache = phase6CombatPlanCache{}
@@ -637,7 +636,12 @@ func (b *Bot) stepPhase6SurvivalJump(snapshot ServerSnapshot, self gsworld.Entit
 	// dùng được khi KHÔNG cưỡi ngựa (knpcskill.cpp:1613). Và trên lưng ngựa thì
 	// không cần: tốc chạy của ngựa đã hơn hẳn một cú nhảy 820 MPS mỗi 1,2 giây.
 	// Yêu cầu vận hành ở mục 5 nói đúng chỗ này — trên ngựa thì PHI ĐI.
-	if snapshot.Character.MountedKnown && snapshot.Character.Mounted {
+	if !snapshot.Character.MountedKnown {
+		return TaskStepResult{Status: TaskStatusWaitingData,
+			TriggerReason: "survival_mount_snapshot_unknown", BlockReason: "mounted_state_unconfirmed",
+			NextEligibleAt: now.Add(taskPollInterval), RetainLeases: []LeaseKind{LeaseMovement}}
+	}
+	if snapshot.Character.Mounted {
 		return b.stepPhase6SurvivalRunAway(self, target, threatID, now)
 	}
 	if b.mover != nil {
@@ -1058,6 +1062,7 @@ func (runtime *phase6SurvivalRuntime) finishReturn() {
 	runtime.jumpTarget = mapdata.Point{}
 	runtime.jumpSentAt = time.Time{}
 	runtime.jumpCount = 0
+	runtime.clearLifeSamples()
 }
 
 func (b *Bot) handlePhase6SurvivalPacket(packet gsprotocol.Packet, now time.Time) bool {
