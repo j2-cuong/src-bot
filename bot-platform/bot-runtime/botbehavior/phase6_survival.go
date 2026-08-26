@@ -91,8 +91,10 @@ type phase6SurvivalRuntime struct {
 	lifeSampleRevision  uint64
 	lifeSamplePermille  uint16
 	lifeSampleValid     bool
+	lifeSampleAt        time.Time
 	lifePriorPermille   uint16
 	lifePriorValid      bool
+	lifePriorAt         time.Time
 	unconfirmedLoggedAt time.Time
 }
 
@@ -100,15 +102,20 @@ type phase6SurvivalRuntime struct {
 //
 // Khoá theo VitalsRevision chứ không theo đồng hồ: cùng một gói được đọc lại
 // nhiều nhịp không được tính thành hai lần quan sát độc lập.
-func (runtime *phase6SurvivalRuntime) noteLife(self gsworld.Entity) (uint16, bool) {
+func (runtime *phase6SurvivalRuntime) noteLife(self gsworld.Entity, now time.Time) (uint16, bool) {
 	if runtime.lifeSampleValid && runtime.lifeSampleRevision == self.VitalsRevision {
 		return runtime.lifePriorPermille, runtime.lifePriorValid
 	}
 	runtime.lifePriorPermille = runtime.lifeSamplePermille
 	runtime.lifePriorValid = runtime.lifeSampleValid
+	runtime.lifePriorAt = runtime.lifeSampleAt
 	runtime.lifeSamplePermille = self.LifePermille
 	runtime.lifeSampleRevision = self.VitalsRevision
 	runtime.lifeSampleValid = true
+	runtime.lifeSampleAt = self.VitalsObservedAt
+	if runtime.lifeSampleAt.IsZero() {
+		runtime.lifeSampleAt = now
+	}
 	return runtime.lifePriorPermille, runtime.lifePriorValid
 }
 
@@ -116,8 +123,10 @@ func (runtime *phase6SurvivalRuntime) clearLifeSamples() {
 	runtime.lifeSampleRevision = 0
 	runtime.lifeSamplePermille = 0
 	runtime.lifeSampleValid = false
+	runtime.lifeSampleAt = time.Time{}
 	runtime.lifePriorPermille = 0
 	runtime.lifePriorValid = false
+	runtime.lifePriorAt = time.Time{}
 }
 
 // phase6SurvivalDamageConfirmed trả lời đúng một câu: có bằng chứng nhân vật
@@ -137,14 +146,34 @@ func (runtime *phase6SurvivalRuntime) clearLifeSamples() {
 //
 // Không có mẫu trước thì chờ thêm đúng một nhịp. Đây không phải khoảng trống
 // nguy hiểm: nhánh uống thuốc bắn ở mốc 900‰ và KHÔNG đi qua cổng này.
-func phase6SurvivalDamageConfirmed(hp, prior uint16, hadPrior bool) bool {
+//
+// HAI mẫu đó còn phải LIỀN NHAU về thời gian, và đây là chỗ bản trước còn hở.
+// Máu của chính bot chỉ về theo gói s2c_syncnpcmin2, mà gói đó CHỈ được gửi khi
+// nhân vật đang ở chế độ chiến đấu (knpc.cpp:5455 — `if (m_FightMode ||
+// kind_normal == m_Kind)`); ra khỏi chế độ chiến đấu thì server chuyển sang gói
+// 79 và bot xoá cờ HasVitals. Nghĩa là hai mẫu liên tiếp có thể cách nhau hàng
+// chục giây, ôm trọn cả một pha giao tranh đã kết thúc và một lần hồi máu. So
+// "đáy máu của trận trước" với "mẫu vừa nhận" rồi kết luận ĐANG mất máu chính
+// là báo cáo "khinh công trong khi chưa mất máu" ở mục 4.
+//
+// Cửa sổ liền nhau lấy đúng nhịp đồng bộ đo được nhân đôi — cùng thước với
+// phase6SyncWindow — nên nó tự giãn khi máy chủ tụt FPS thay vì là một hằng số
+// đoán.
+func phase6SurvivalDamageConfirmed(hp, prior uint16, hadPrior bool,
+	priorAt, sampleAt time.Time, window time.Duration) bool {
 	if !hadPrior {
 		return false
 	}
 	// A low but unchanged sample is stale-state evidence, not damage. Require a
 	// real downward transition so a bot cannot jump repeatedly at a remembered
 	// low HP value after the fight has already ended.
-	return prior > hp
+	if prior <= hp {
+		return false
+	}
+	if priorAt.IsZero() || sampleAt.IsZero() || sampleAt.Before(priorAt) {
+		return false
+	}
+	return sampleAt.Sub(priorAt) <= window
 }
 
 func (b *Bot) registerPhase6SurvivalTask() error {
@@ -197,10 +226,25 @@ func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.T
 	runtime.generation = character.CombatGeneration
 	runtime.mapID = character.MapID
 
-	priorPermille, hadPrior := runtime.noteLife(self)
+	priorPermille, hadPrior := runtime.noteLife(self, now)
 
 	if runtime.mode != phase6SurvivalNormal && hp >= phase6SurvivalResumePermille {
 		runtime.mode = phase6SurvivalReturning
+	}
+	// Hết giao tranh thì thôi lui, kể cả khi máu chưa lên tới mốc 800‰.
+	//
+	// Bản trước chỉ rời Recovering khi máu đủ cao, mà Recovering vẫn giữ
+	// LeaseMovement và vẫn chặn mọi đòn đánh (phase6SurvivalBlocksCombat). Một
+	// nhân vật đã thoát khỏi nguy hiểm nhưng chưa hồi đủ máu — thường gặp nhất
+	// là hết thuốc — vì thế đứng chôn chân vô thời hạn. Đây là điều kiện KHÔNG
+	// đo bằng đồng hồ: nó hỏi "còn ai đánh mình không", không hỏi "đã chờ đủ lâu
+	// chưa".
+	// Chuyển sang Returning chứ không về thẳng Normal: nhân vật vẫn đang đứng
+	// lệch một cú nhảy so với chỗ đứng của nó, và stepPhase6SurvivalReturn là
+	// nhánh đưa nó về đúng đội hình rồi mới kết thúc.
+	if runtime.mode == phase6SurvivalRecovering && !b.phase6SurvivalCombatContext(now) {
+		runtime.mode = phase6SurvivalReturning
+		return
 	}
 	if hp > phase6SurvivalRetreatPermille || !b.phase6SurvivalCombatContext(now) {
 		return
@@ -208,22 +252,35 @@ func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.T
 	if runtime.mode != phase6SurvivalNormal && runtime.mode != phase6SurvivalReturning {
 		return
 	}
-	if !phase6SurvivalDamageConfirmed(hp, priorPermille, hadPrior) {
+	window := b.phase6SyncWindow()
+	if !phase6SurvivalDamageConfirmed(hp, priorPermille, hadPrior,
+		runtime.lifePriorAt, runtime.lifeSampleAt, window) {
 		if b.log != nil && (runtime.unconfirmedLoggedAt.IsZero() ||
 			now.Sub(runtime.unconfirmedLoggedAt) >= 15*time.Second) {
 			runtime.unconfirmedLoggedAt = now
 			b.log.Event("COMBAT_SURVIVAL_RETREAT_UNCONFIRMED",
 				"life_permille", hp, "prior_permille", priorPermille,
 				"prior_known", hadPrior,
+				"sample_gap_ms", phase6SurvivalSampleGapMS(runtime.lifePriorAt, runtime.lifeSampleAt),
 				"vitals_age_ms", now.Sub(self.VitalsObservedAt).Milliseconds(),
-				"sync_window", b.phase6SyncWindow().String(), "outbound", false)
+				"sync_window", window.String(), "outbound", false)
 		}
 		return
 	}
-	b.beginPhase6SurvivalRetreat(snapshot, self, now)
+	b.beginPhase6SurvivalRetreat(snapshot, self, now, priorPermille)
 }
 
-func (b *Bot) beginPhase6SurvivalRetreat(snapshot ServerSnapshot, self gsworld.Entity, now time.Time) {
+// phase6SurvivalSampleGapMS trả về khoảng cách giữa hai mẫu máu, hoặc -1 khi
+// chưa đủ hai mẫu. Chỉ dùng cho log.
+func phase6SurvivalSampleGapMS(priorAt, sampleAt time.Time) int64 {
+	if priorAt.IsZero() || sampleAt.IsZero() || sampleAt.Before(priorAt) {
+		return -1
+	}
+	return sampleAt.Sub(priorAt).Milliseconds()
+}
+
+func (b *Bot) beginPhase6SurvivalRetreat(snapshot ServerSnapshot, self gsworld.Entity,
+	now time.Time, priorPermille uint16) {
 	runtime := &b.phase6Survival
 	if !runtime.returnSet {
 		runtime.returnPoint = mapdata.Point{X: self.Position.X, Y: self.Position.Y}
@@ -243,9 +300,22 @@ func (b *Bot) beginPhase6SurvivalRetreat(snapshot ServerSnapshot, self gsworld.E
 	}
 	b.invalidatePhase6SurvivalCombat(now)
 	if b.log != nil {
+		attacker := uint32(0)
+		if b.selfDefense != nil {
+			attacker, _ = b.selfDefense.AttackerNPCID(now)
+		}
 		b.log.Event("COMBAT_SURVIVAL_RETREAT",
 			"life_permille", self.LifePermille,
 			"life_current", self.CurrentLife, "life_max", self.MaxLife,
+			// Bằng chứng của quyết định, in thẳng thay vì để phiên sau suy luận:
+			// mẫu trước là bao nhiêu, hai mẫu cách nhau bao lâu, ảnh chụp thuộc
+			// thế hệ giao tranh nào, và có ai đang đánh mình không.
+			"prior_permille", priorPermille,
+			"sample_gap_ms", phase6SurvivalSampleGapMS(runtime.lifePriorAt, runtime.lifeSampleAt),
+			"entity_generation", self.Generation,
+			"snapshot_generation", snapshot.Character.CombatGeneration,
+			"attacker_npc_id", attacker,
+			"mounted", snapshot.Character.Mounted,
 			"vitals_age_ms", now.Sub(self.VitalsObservedAt).Milliseconds(),
 			"position_age_ms", now.Sub(self.PositionObservedAt).Milliseconds(),
 			"retreat_threshold", phase6SurvivalRetreatPermille,
@@ -317,6 +387,15 @@ func (b *Bot) phase6SurvivalLife(snapshot ServerSnapshot, now time.Time) (gsworl
 	self, known := b.world.Self()
 	if !known || self.Dead || self.Reviving || !self.HasVitals || self.MaxLife == 0 ||
 		self.LifePermille > 1000 {
+		return gsworld.Entity{}, 0, false
+	}
+	// Ảnh chụp phải thuộc ĐÚNG thế hệ giao tranh đang chạy.
+	//
+	// Cùng chốt mà phase6TargetSelectionInput đã áp cho chính self. Thiếu nó thì
+	// một ảnh chụp còn sót lại từ trước lần bàn giao GameServer / lần chết / lần
+	// vào lại game vẫn được coi là bằng chứng, và nhân vật vừa vào map mới với
+	// máu đầy đã bỏ chạy theo đáy máu của phiên trước.
+	if self.Generation != snapshot.Character.CombatGeneration {
 		return gsworld.Entity{}, 0, false
 	}
 	if !b.phase6SurvivalVitalsFresh(self, now) {

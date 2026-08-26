@@ -112,6 +112,32 @@ type TargetFreshnessPolicy struct {
 	LockedLifeMaxAge     time.Duration
 	CampMaxAge           time.Duration
 	StatusMaxAge         time.Duration
+	// IdentityMaxAge là hạn tươi mới của những thuộc tính CHỈ có trong gói đồng
+	// bộ ĐẦY ĐỦ (s2c_syncnpc, opcode 78) — hiện tại là cờ byProtected.
+	//
+	// Vì sao phải tách khỏi StatusMaxAge: server KHÔNG gửi gói 78 theo chu kỳ.
+	// KRegion::Activate chỉ gọi KNpc::NormalSync mỗi khung hình một con, mà
+	// NormalSync gửi opcode 79/80 — hai gói này không mang byProtected. Gói 78
+	// chỉ đi khi người chơi BƯỚC VÀO region (KRegion::SendSyncData tại
+	// kplayer.cpp:4696) hoặc khi npc đổi thuộc tính. Nghĩa là LastFullSyncAt của
+	// một con quái đứng yên KHÔNG BAO GIỜ được làm mới chừng nào bot còn đứng
+	// yên tại chỗ.
+	//
+	// Đo hạn 5 giây của StatusMaxAge lên một mốc thời gian như vậy thì mọi ứng
+	// viên đã ở trong tầm nhìn quá 5 giây đều bị gạch — và gạch ĐỒNG LOẠT, vì
+	// tất cả chúng cùng chung một mốc là lúc bot vào region. Đo trên log
+	// 26/08/2026 16:07-16:30: 14/14 dòng PK_IDLE_NO_TARGET có scan_examined > 0
+	// đều mang reject_stale ĐÚNG BẰNG scan_examined (21/21, 22/22, 20/20...)
+	// với world_entities lên tới 129. Đội trưởng ShaoKahn thi triển đúng 3 chiêu
+	// trong 7,3 giây ngay sau khi tới bãi rồi đứng im 4 phút với
+	// TRAINING_SPOT_HOLD remaining_npcs=13 — đúng cửa sổ 5 giây này.
+	//
+	// Bảo hộ là thuộc tính DANH TÍNH, không phải trạng thái chiến đấu: client
+	// gốc giữ m_bProtected cho tới khi npc rời tầm nhìn chứ không hề cho nó hết
+	// hạn. Bắn nhầm vào một con vừa được bảo hộ thì server trả NOTARGET và
+	// phase6BanTarget loại nó 30 giây — sai lầm đó tự sửa được, còn đứng im thì
+	// không.
+	IdentityMaxAge       time.Duration
 	MantleMaxAge         time.Duration
 	MatchupMaxAge        time.Duration
 	PlayerRelationMaxAge time.Duration
@@ -126,6 +152,7 @@ func DefaultTargetFreshnessPolicy() TargetFreshnessPolicy {
 		LockedLifeMaxAge:     5 * time.Second,
 		CampMaxAge:           5 * time.Second,
 		StatusMaxAge:         5 * time.Second,
+		IdentityMaxAge:       5 * time.Minute,
 		MantleMaxAge:         5 * time.Minute,
 		MatchupMaxAge:        5 * time.Minute,
 		PlayerRelationMaxAge: time.Hour,
@@ -216,8 +243,29 @@ type TargetRejectTally struct {
 	// Identity: id rỗng, chính đội trưởng/đồng đội, sai map, bị Denied, bị ban.
 	Identity int
 	// Stale: một quan sát bắt buộc đã quá hạn tươi mới, hoặc xác/được bảo hộ/
-	// không đánh được.
+	// không đánh được. Đây là TỔNG của sáu ô dưới đây.
+	//
+	// Sáu ô con là bài học của chính vòng này: "reject_stale=21/21" nói rằng cả
+	// 21 ứng viên bị gạch, nhưng KHÔNG nói bị gạch ở trường nào — mà sáu trường
+	// đó cần sáu cách sửa khác hẳn nhau. Vòng trước phải suy luận từ mã nguồn
+	// server mới ra được thủ phạm là byProtected; một dòng log nói thẳng thì
+	// không cần suy luận.
 	Stale int
+	// StalePosition: toạ độ ứng viên quá hạn (gói 79/80 chưa tới lượt).
+	StalePosition int
+	// StaleCamp: doanh trại hiện tại quá hạn.
+	StaleCamp int
+	// StaleIdentity: thuộc tính chỉ có trong gói đồng bộ đầy đủ đã quá
+	// IdentityMaxAge. Xem TargetFreshnessPolicy.IdentityMaxAge.
+	StaleIdentity int
+	// StaleVitals: máu/trạng thái sống chết quá hạn, hoặc chưa từng nhận được.
+	StaleVitals int
+	// DeadOrProtected: quan sát còn MỚI và nói rõ ứng viên đã chết hoặc đang
+	// được bảo hộ. Đây là gạch ĐÚNG, không phải thiếu dữ liệu.
+	DeadOrProtected int
+	// Unattackable: quan sát còn mới và nói rõ không đánh được (người chơi
+	// ngoài chế độ chiến đấu, npc chưa có máu).
+	Unattackable int
 	// Hostility: bảng doanh trại nói không phải địch, hoặc chưa biết.
 	Hostility int
 	// Relation: người chơi nhưng quan hệ PK không cho đánh (cùng bang/tộc/liên
@@ -426,14 +474,39 @@ func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPoli
 		positionMaxAge = policy.LockedPositionMaxAge
 		lifeMaxAge = policy.LockedLifeMaxAge
 	}
-	if !observationFresh(candidate.Position.Meta, input.Generation, input.BuiltAt, positionMaxAge) ||
-		!observationFresh(candidate.CurrentCamp.Meta, input.Generation, input.BuiltAt, policy.CampMaxAge) ||
-		!observationFresh(candidate.Dead.Meta, input.Generation, input.BuiltAt, policy.StatusMaxAge) || candidate.Dead.Value ||
-		!observationFresh(candidate.Protected.Meta, input.Generation, input.BuiltAt, policy.StatusMaxAge) || candidate.Protected.Value ||
-		!observationFresh(candidate.Attackable.Meta, input.Generation, input.BuiltAt, policy.StatusMaxAge) || !candidate.Attackable.Value ||
-		!observationFresh(candidate.Vitals.Meta, input.Generation, input.BuiltAt, lifeMaxAge) ||
-		candidate.Vitals.MaxLife == 0 || candidate.Vitals.LifePermille > 1000 {
+	// Sáu cổng tươi mới, mỗi cổng ghi vào ô riêng của nó. Thứ tự giữ nguyên như
+	// cũ nên một ứng viên vẫn chỉ bị tính đúng một lần, ở cổng đầu tiên gạch nó.
+	//
+	// Bảo hộ dùng IdentityMaxAge chứ không dùng StatusMaxAge: nó là thuộc tính
+	// chỉ có trong gói đồng bộ đầy đủ, mà gói đó không đi theo chu kỳ. Xem ghi
+	// chú dài ở TargetFreshnessPolicy.IdentityMaxAge.
+	switch {
+	case !observationFresh(candidate.Position.Meta, input.Generation, input.BuiltAt, positionMaxAge):
 		tally.Stale++
+		tally.StalePosition++
+		return 0, 0, false
+	case !observationFresh(candidate.CurrentCamp.Meta, input.Generation, input.BuiltAt, policy.CampMaxAge):
+		tally.Stale++
+		tally.StaleCamp++
+		return 0, 0, false
+	case !observationFresh(candidate.Vitals.Meta, input.Generation, input.BuiltAt, lifeMaxAge),
+		!observationFresh(candidate.Dead.Meta, input.Generation, input.BuiltAt, policy.StatusMaxAge),
+		candidate.Vitals.MaxLife == 0, candidate.Vitals.LifePermille > 1000:
+		tally.Stale++
+		tally.StaleVitals++
+		return 0, 0, false
+	case !observationFresh(candidate.Protected.Meta, input.Generation, input.BuiltAt, policy.IdentityMaxAge):
+		tally.Stale++
+		tally.StaleIdentity++
+		return 0, 0, false
+	case candidate.Dead.Value, candidate.Protected.Value:
+		tally.Stale++
+		tally.DeadOrProtected++
+		return 0, 0, false
+	case !observationFresh(candidate.Attackable.Meta, input.Generation, input.BuiltAt, policy.StatusMaxAge),
+		!candidate.Attackable.Value:
+		tally.Stale++
+		tally.Unattackable++
 		return 0, 0, false
 	}
 	if !candidate.ForceHostile {
@@ -716,6 +789,9 @@ func normalizeFreshnessPolicy(policy TargetFreshnessPolicy) TargetFreshnessPolic
 	}
 	if policy.StatusMaxAge <= 0 {
 		policy.StatusMaxAge = defaults.StatusMaxAge
+	}
+	if policy.IdentityMaxAge <= 0 {
+		policy.IdentityMaxAge = defaults.IdentityMaxAge
 	}
 	if policy.MantleMaxAge <= 0 {
 		policy.MantleMaxAge = defaults.MantleMaxAge

@@ -629,6 +629,45 @@ func (c *TrainingController) DestinationLatched() bool {
 	return c.lastObservedAt.Sub(c.admissionValid) <= trainingLatchGrace
 }
 
+// OwnsDestination trả lời câu hỏi: "tuyến luyện cấp có đang quyết định nhân vật
+// này ĐỨNG Ở ĐÂU không?"
+//
+// Đây KHÔNG phải cùng câu hỏi với BlocksLeaderTeleport, và trộn hai câu là lỗi
+// đã đo được. BlocksLeaderTeleport hỏi "có được huỷ Càn Khôn Phù gọi về đội
+// trưởng không", nên với một THÀNH VIÊN nó phải trả false — chặn ở đó sẽ bỏ rơi
+// thành viên lại map cũ khi đội trưởng đã đi. Nhưng RETURN_TO_HOME_MAP thì
+// ngược hẳn: nó kéo nhân vật RỜI đội, và với một thành viên đang bám đội trưởng
+// trên bãi luyện thì câu trả lời đúng phải là "không được".
+//
+// Bản trước dùng chung BlocksLeaderTeleport cho cả hai, nên dòng
+// `c.admission.valid && !c.admission.selfLeader -> return false` mở toang cửa
+// cho chuyến về thôn. Đo trên log 26/08/2026: 57 dòng ORG_TRAVEL_MAP_TIMEOUT,
+// TẤT CẢ mang task_id=RETURN_TO_HOME_MAP, đi từ map bãi luyện về thành
+// (107->27 ba mươi ba lần, 107->25 mười lần, 108->28 năm lần, 112->1 năm lần,
+// 110->24 bốn lần); và 31/32 dòng PK_IDLE_NO_TARGET có
+// movement_lease_held_by:RETURN_TO_HOME_MAP nằm NGOÀI vùng an toàn kèm
+// training_owns_admission=true. Vì bãi luyện và thành nằm trên hai GameServer
+// khác nhau nên mỗi vòng như vậy là một phiên TCP mới — 165 dòng
+// SOAK_SESSION_END reason=gs_exchange, 201 lượt vào game cho 36 nhân vật. Đó
+// đúng là "một đợt disconnect của các thành viên trong team trong lúc đang
+// train" ở mục 2.
+//
+// Vẫn có đáy: khi admission hỏng thì quyền chỉ còn kéo dài đúng
+// trainingLatchGrace của DestinationLatched, nên một nhân vật thật sự hết việc
+// trên bãi vẫn về được thôn.
+func (c *TrainingController) OwnsDestination() bool {
+	if c == nil || !c.Enabled() {
+		return false
+	}
+	if c.admission.valid {
+		switch c.phase {
+		case trainingPhaseWaiting, trainingPhaseTraveling, trainingPhaseFollowing, trainingPhaseActive:
+			return true
+		}
+	}
+	return c.DestinationLatched()
+}
+
 // BlocksLeaderTeleport keeps QianKun recall from overriding the authoritative
 // training destination. Same-map follow remains available in Following/Active.
 func (c *TrainingController) BlocksLeaderTeleport() bool {
@@ -1422,8 +1461,25 @@ func (c *TrainingController) applySpotPlan(spots []trainingSpotRef, revision uin
 			break
 		}
 	}
-	c.spotEnteredAt = now
-	c.spotClearSince = time.Time{}
+	// Đồng hồ ĐỨNG BÃI chỉ được đặt lại khi chỗ đứng THẬT SỰ đổi.
+	//
+	// Bản trước đặt lại vô điều kiện, mà bản chia chỗ được áp lại rất thường
+	// xuyên — mỗi lần một PT khác lên bãi là một revision mới. Đo trên log
+	// 26/08/2026: 492 dòng TRAINING_SPOT_PLAN trong 24 phút, tức trung bình một
+	// lần mỗi ba giây cho mỗi người dẫn tuyến. Cả hai hạn chờ của vòng bãi —
+	// trainingSpotMaxDwell 4 phút và trainingSpotClearDwell 6 giây — vì thế
+	// không bao giờ chạy hết: chúng bị chính cái plan làm mới trước khi kịp hết
+	// hạn. Kết quả là 0 dòng TRAINING_SPOT_ADVANCED trên 492 dòng
+	// TRAINING_SPOT_PLAN, và TRAINING_SPOT_HOLD của đội trưởng ShaoKahn ghi
+	// dwell_ms bò lên 10.230 -> 39.778 -> 69.988 -> 100.206 -> 130.668 rồi TỤT
+	// về 8.209 — đúng dấu vết của một hạn chờ tự làm mới.
+	//
+	// Giữ nguyên chỗ đứng thì giữ nguyên đồng hồ: bản chia mới không nói gì về
+	// việc cụm quái quanh chân đã hết hay chưa.
+	if previous == (trainingSpotRef{}) || spots[c.spotCursor] != previous {
+		c.spotEnteredAt = now
+		c.spotClearSince = time.Time{}
+	}
 	if c.bot != nil && c.bot.log != nil {
 		mapID, point, _ := trainingSpotPoint(spots[c.spotCursor])
 		c.bot.log.Event("TRAINING_SPOT_PLAN", "team_number", c.bot.config.TeamNumber,

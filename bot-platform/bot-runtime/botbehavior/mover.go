@@ -82,6 +82,23 @@ const (
 	selfSnapshotHardTimeout = 15 * time.Second
 )
 
+// moverMountDistanceFloor là quãng đường ngắn nhất mà việc lên ngựa còn đáng giá.
+//
+// Dưới mốc này thì đi bộ: một lượt lên ngựa tốn một gói c2s_itemride cộng một
+// vòng chờ s2c_itemride (đo được 200-240 ms trên log 26/08/2026), rồi tới nơi
+// phải xuống lại — tổng cộng nhiều hơn phần thời gian ngựa tiết kiệm được trên
+// một quãng ngắn.
+//
+// Chọn 1.200 MPS bằng cách đo đúng quãng mà nhánh tiến vào giao tranh phải đi:
+// phase6CombatApproachDestination trả về một điểm cách mục tiêu ĐÚNG một tầm
+// chiêu, nên quãng đường thật chỉ là phần vượt tầm, tức nhiều nhất bằng
+// phase6CombatApproachBudget — 400 MPS cho chiêu bắn xa, 700 MPS cho chiêu cận
+// chiến. 1.200 để lại biên cho một lần nắn đường, mà vẫn nằm dưới quãng đi
+// thường gặp giữa hai quầy dịch vụ trong thành (đo trên log 26/08/2026: các
+// chuyến MOVE_PLAN trong thành dài 1.760 và 6.100 MPS). Nhờ vậy nhánh tiến vào
+// KHÔNG bao giờ lên ngựa nữa, còn chuyến đi thật trong thành thì vẫn cưỡi.
+const moverMountDistanceFloor = 1200.0
+
 // Mover thực thi việc di chuyển: nhận một đích, tìm đường trên địa hình thật,
 // lên ngựa, rồi gửi từng chặng và theo dõi tiến độ.
 //
@@ -174,6 +191,9 @@ type Mover struct {
 	// requireMounted is reserved for explicit GoToMounted journeys. Ordinary
 	// travel may fall back to running when the server does not acknowledge riding.
 	requireMounted bool
+	// shortJourney ghi rằng chuyến hiện tại ngắn hơn moverMountDistanceFloor,
+	// nên nó đi bộ và KHÔNG nhả ý định đứng dưới đất. Xem goTo.
+	shortJourney bool
 	// dismountRequestedAt chống gửi lặp lệnh xuống ngựa mỗi nhịp follower trong
 	// lúc server chưa kịp phản hồi.
 	dismountRequestedAt time.Time
@@ -640,9 +660,33 @@ func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requ
 	}
 	current := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
 	mapID := m.world.MapTemplateID()
-	// Một hành trình mới luôn thắng ý định đứng yên trước đó: lý do giữ bot
-	// dưới đất (đội trưởng ở gần) không còn đúng khi đã có đích mới.
-	m.ReleaseDismountHold("journey_started")
+	// Chuyến NGẮN thì đi bộ, và giữ nguyên ý định đứng dưới đất.
+	//
+	// Vì sao: lên ngựa là hai gói và một vòng chờ ACK (đo được 200-240 ms trên
+	// log 26/08/2026), rồi tới nơi lại phải xuống. Với một cú tiến vào tầm chiêu
+	// — dài nhiều nhất bằng SafeCastMax + ApproachBudget, tức khoảng 1.500 MPS —
+	// cái giá đó lớn hơn toàn bộ quãng đường tiết kiệm được.
+	//
+	// Bản cũ nhả chốt đứng-dưới-đất cho MỌI hành trình, nên vòng lặp là:
+	// FUTURE_COMBAT_CAST cho xuống ngựa (combat_cast_mounted) -> 200 ms sau
+	// FUTURE_COMBAT_APPROACH mở một chuyến tiến vào -> goTo nhả chốt và lên ngựa
+	// lại (journey) -> tới tầm chiêu thì lại xuống (combat_cast_range). Đo trên
+	// log 26/08/2026: 204 lần MOUNT_REQUEST ride=true reason=journey, 127 lần
+	// ride=false reason=combat_cast_mounted, 62 lần combat_cast_range; nhân vật
+	// nặng nhất (ShangTsung) 123 lệnh ngựa trong 23 phút, và 20 cặp
+	// xuống->lên ngắn nhất đều nằm trong 203-241 ms. Đó đúng là "nhân vật lên
+	// xuống ngựa liên tục" ở mục 3.
+	//
+	// Chốt này KHÔNG khoá được nhân vật dưới đất: chuyến dài hơn ngưỡng vẫn nhả
+	// chốt và lên ngựa như cũ, và Reset khi đổi map vẫn nhả.
+	if mapdata.Distance(current, destination) >= moverMountDistanceFloor {
+		// Một hành trình DÀI luôn thắng ý định đứng yên trước đó: lý do giữ bot
+		// dưới đất (đội trưởng ở gần) không còn đúng khi đã có đích mới.
+		m.ReleaseDismountHold("journey_started")
+		m.shortJourney = false
+	} else {
+		m.shortJourney = true
+	}
 	m.lastArrivalKnown = false
 	m.keepMounted = keepMounted
 	m.exactGoal = exactCell
@@ -724,6 +768,15 @@ func (m *Mover) goDirect(now time.Time, from, destination mapdata.Point, reason 
 
 // beginJourney lên ngựa trước khi xuất phát.
 func (m *Mover) beginJourney(now time.Time) {
+	// Chuyến ngắn mà đang đứng dưới đất thì chạy thẳng, không gửi lệnh ngựa.
+	// Xem moverMountDistanceFloor. GoToMounted (requireMounted) vẫn được cưỡi:
+	// cú lui khi sắp chết cần tốc độ chứ không cần tiết kiệm gói.
+	if m.shortJourney && !m.requireMounted && !m.mounted {
+		m.mountDeadline = time.Time{}
+		m.setState(now, stateMoving, "short_journey_on_foot")
+		m.sendLeg(now)
+		return
+	}
 	if m.mounted && m.dismountRequestedAt.IsZero() {
 		m.mountDeadline = time.Time{}
 		m.setState(now, stateMoving, "already_mounted")
@@ -1129,8 +1182,10 @@ func (m *Mover) DismountHeld() (bool, string) {
 // lần và DONE_FOR_PERIOD -> READY/horse_equipped_not_mounted 8.122 lần trong 24
 // phút cho 174 nhân vật, tức trung bình một lệnh lên ngựa mỗi 5 giây mỗi con.
 //
-// Mover.goTo tự nhả chốt khi có đích mới, và Reset nhả khi đổi map, nên chốt
-// này không thể giữ nhân vật dưới đất quá một hành trình.
+// Mover.goTo tự nhả chốt khi có đích mới XA hơn moverMountDistanceFloor, và
+// Reset nhả khi đổi map, nên chốt này không thể giữ nhân vật dưới đất quá một
+// hành trình thật. Chuyến ngắn thì cố ý KHÔNG nhả: một cú tiến vào tầm chiêu
+// không đáng để lên ngựa rồi xuống ngay.
 func (m *Mover) DismountAndHold(now time.Time, reason string) {
 	if m == nil {
 		return
@@ -1278,6 +1333,7 @@ func (m *Mover) ResetMovement(now time.Time, reason string) {
 	m.lastSendError = nil
 	m.deferredLegSince = time.Time{}
 	m.selfMissingSince = time.Time{}
+	m.shortJourney = false
 	m.nextAction = now
 	m.idleUntil = time.Time{}
 }

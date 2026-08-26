@@ -2670,24 +2670,45 @@ func (b *Bot) ensureForgeStation(id TaskID, now time.Time) (TaskStepResult, bool
 		PendingOperation: pendingOperation, RetainLeases: retained}, true
 }
 
-// forgeStationWaitLeases quyết định có giữ làn di chuyển trong lúc chờ quầy Dã
-// Luyện hay không.
+// forgeStationWaitLeases quyết định giữ những làn nào trong lúc chờ quầy Dã
+// Luyện.
 //
 // Giữ cả khi chân đã dừng. Xem ForgeController.StandingAtStation: khe không giữ
 // lease của bản cũ chính là chỗ FOLLOW_LEADER và chuỗi chế đồ chen vào kéo nhân
 // vật ra khỏi quầy giữa lúc đang chờ biên nhận.
+//
+// Chuyến đi tới quầy giữ CẢ LÀN VẬT PHẨM, không chỉ làn di chuyển. Đây là chỗ
+// bản trước còn hở, và nó vô hiệu hoá đúng cái luật mà vòng trước dựng ra:
+// TaskScheduler.canPreempt chỉ từ chối giật làn chân khi tác vụ đang giữ ĐỒNG
+// THỜI cả LeaseItem lẫn LeaseMovement. Trả về một mình LeaseMovement nghĩa là
+// điều kiện đó không bao giờ đúng, nên nhánh WAITING_RECEIPT ngay dưới nó
+// (`ItemLease.Owner != holder` -> cho giật) mở cửa lại từ đầu.
+//
+// Đo trên log 26/08/2026: 244 trong 283 dòng MOVE_LEASE_PREEMPTED mang đúng một
+// cặp — holder=TRANSFER_ENHANCEMENT holder_status=WAITING_RECEIPT
+// holder_pending_operation=forge_station candidate=CRAFT_CURRENT_LEVEL_EQUIPMENT
+// — và TẤT CẢ 260 dòng của TRANSFER_ENHANCEMENT đều có item_owner= rỗng. Nghĩa
+// là chuyến đi tới Dã Luyện Đại Sư bị cắt ngang bởi chuyến đi tới Tạp Hoá, lặp
+// lại hàng trăm lần. Đó chính là "DươngQuá chạy đi chạy lại từ Dã Luyện Đại Sư
+// về Tạp Hoá Vân Trung Trấn, chả làm được gì ngoài chuyển cường hoá" ở mục 1:
+// nhân vật này chỉ đập được 5 món trong 24 phút trong khi gửi 126 lệnh chế đồ.
+//
+// Chỉ đòi làn vật phẩm khi CHUYẾN ĐI thật sự đang chạy — có đặt chỗ trên đúng
+// map và còn việc ở quầy. Mover bận vì lý do khác thì vẫn chỉ giữ làn chân như
+// cũ, nên chốt này không chiếm làn vật phẩm của ai một cách vô cớ. Đáy chống
+// ghim không đổi: watchdog làn vật phẩm vẫn gọi ForgeController.AbandonOverdue.
 func forgeStationWaitLeases(b *Bot, now time.Time) []LeaseKind {
 	if b == nil {
 		return []LeaseKind{}
-	}
-	if b.mover != nil && b.mover.Busy() {
-		return []LeaseKind{LeaseMovement}
 	}
 	// StationErrandActive chứ không phải StandingAtStation: xem ghi chú ở
 	// ForgeController.StationErrandActive. Cái khe giữa hai chặng đường — Mover
 	// đã idle mà chân chưa tới quầy — là chỗ FOLLOW_LEADER cướp làn và kéo nhân
 	// vật đi, rồi nhịp sau tác vụ này lại phải đi lại từ đầu.
 	if b.forge != nil && b.forge.StationErrandActive(now) {
+		return []LeaseKind{LeaseMovement, LeaseItem}
+	}
+	if b.mover != nil && b.mover.Busy() {
 		return []LeaseKind{LeaseMovement}
 	}
 	return []LeaseKind{}

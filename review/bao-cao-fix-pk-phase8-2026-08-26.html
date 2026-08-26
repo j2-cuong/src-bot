@@ -1,0 +1,997 @@
+<title>Cổng bảo hộ năm giây</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;600;800&family=Lora:ital,wght@0,400;0,600;1,400&family=Roboto+Mono:wght@400;500;700&display=swap">
+
+<style>
+:root {
+  --ground:    #eef1f5;
+  --panel:     #ffffff;
+  --panel-2:   #e4e9ef;
+  --panel-3:   #f5f7fa;
+  --ink:       #111a26;
+  --ink-2:     #46566b;
+  --ink-3:     #78889b;
+  --rule:      #cfd8e2;
+  --rule-soft: #e2e8ef;
+  --accent:    #0b6b73;
+  --accent-bg: #dff0f0;
+  --crit:      #9e3123;
+  --crit-bg:   #f8e6e2;
+  --ok:        #14664a;
+  --ok-bg:     #ddefe6;
+  --signal:    #855400;
+  --signal-bg: #f7eeda;
+
+  --f-display: "Be Vietnam Pro", "Segoe UI", system-ui, sans-serif;
+  --f-body:    "Lora", Georgia, "Times New Roman", serif;
+  --f-mono:    "Roboto Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ground:    #0d131b;
+    --panel:     #141c26;
+    --panel-2:   #1d2733;
+    --panel-3:   #111922;
+    --ink:       #e4eaf1;
+    --ink-2:     #a7b4c3;
+    --ink-3:     #75838f;
+    --rule:      #27333f;
+    --rule-soft: #1c2531;
+    --accent:    #4fd1c5;
+    --accent-bg: #10312f;
+    --crit:      #f0907f;
+    --crit-bg:   #2e1a16;
+    --ok:        #5ec79b;
+    --ok-bg:     #10281f;
+    --signal:    #dfa64f;
+    --signal-bg: #2a2012;
+  }
+}
+:root[data-theme="dark"] {
+  --ground:    #0d131b;
+  --panel:     #141c26;
+  --panel-2:   #1d2733;
+  --panel-3:   #111922;
+  --ink:       #e4eaf1;
+  --ink-2:     #a7b4c3;
+  --ink-3:     #75838f;
+  --rule:      #27333f;
+  --rule-soft: #1c2531;
+  --accent:    #4fd1c5;
+  --accent-bg: #10312f;
+  --crit:      #f0907f;
+  --crit-bg:   #2e1a16;
+  --ok:        #5ec79b;
+  --ok-bg:     #10281f;
+  --signal:    #dfa64f;
+  --signal-bg: #2a2012;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--f-body);
+  font-size: 17px;
+  line-height: 1.7;
+  -webkit-font-smoothing: antialiased;
+}
+
+.wrap { max-width: 72rem; margin: 0 auto; padding: 0 1.4rem 7rem; }
+
+/* ---------- masthead ---------- */
+.masthead { padding: 3.5rem 0 0; }
+.eyebrow {
+  font-family: var(--f-mono); font-size: 0.72rem; font-weight: 500;
+  letter-spacing: 0.2em; text-transform: uppercase; color: var(--accent);
+  margin: 0 0 1.1rem;
+}
+h1 {
+  font-family: var(--f-display); font-weight: 800;
+  font-size: clamp(2.3rem, 6vw, 3.9rem); line-height: 1.02;
+  letter-spacing: -0.035em; margin: 0 0 1rem; text-wrap: balance;
+}
+.standfirst {
+  font-size: 1.14rem; color: var(--ink-2); max-width: 46rem; margin: 0 0 2rem;
+}
+.standfirst strong { color: var(--ink); font-weight: 600; }
+
+.runmeta {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr));
+  gap: 1rem 1.6rem; font-family: var(--f-mono); font-size: 0.73rem;
+  color: var(--ink-3); border-top: 1px solid var(--rule);
+  border-bottom: 1px solid var(--rule); padding: 1.1rem 0; margin-bottom: 3.5rem;
+}
+.runmeta span { display: block; letter-spacing: 0.11em; text-transform: uppercase; font-size: 0.65rem; }
+.runmeta b { color: var(--ink); font-weight: 700; font-size: 0.9rem; font-variant-numeric: tabular-nums; }
+
+/* ---------- headline finding ---------- */
+.finding {
+  background: var(--panel); border: 1px solid var(--rule);
+  border-left: 4px solid var(--accent); padding: 1.6rem 1.6rem 1.4rem;
+  margin-bottom: 3.5rem;
+}
+.finding h2 {
+  font-family: var(--f-display); font-size: 1.35rem; font-weight: 700;
+  margin: 0 0 0.8rem; border: 0; padding: 0; letter-spacing: -0.02em;
+}
+.finding p { max-width: 50rem; }
+
+.strip {
+  display: flex; flex-wrap: wrap; align-items: stretch; gap: 0;
+  margin: 1.5rem 0 0.4rem; border: 1px solid var(--rule); background: var(--panel-3);
+  overflow-x: auto;
+}
+.strip .cell {
+  flex: 1 1 8rem; min-width: 8rem; padding: 0.85rem 1rem;
+  border-right: 1px solid var(--rule);
+}
+.strip .cell:last-child { border-right: 0; }
+.strip .k {
+  font-family: var(--f-mono); font-size: 0.64rem; letter-spacing: 0.1em;
+  text-transform: uppercase; color: var(--ink-3); display: block; margin-bottom: 0.3rem;
+}
+.strip .v {
+  font-family: var(--f-mono); font-size: 1.45rem; font-weight: 700;
+  font-variant-numeric: tabular-nums; letter-spacing: -0.03em; display: block; line-height: 1.15;
+}
+.strip .cell.bad .v { color: var(--crit); }
+.strip .cell.zero .v { color: var(--crit); }
+.strip .n { font-size: 0.78rem; color: var(--ink-3); font-family: var(--f-body); }
+.stripnote { font-family: var(--f-mono); font-size: 0.72rem; color: var(--ink-3); margin: 0.6rem 0 0; }
+
+/* ---------- sections ---------- */
+section { margin-bottom: 4.5rem; }
+h2 {
+  font-family: var(--f-display); font-weight: 700; font-size: 1.7rem;
+  letter-spacing: -0.028em; margin: 0 0 0.4rem; padding-bottom: 0.6rem;
+  border-bottom: 2px solid var(--ink); text-wrap: balance;
+}
+.lede { color: var(--ink-3); font-size: 0.97rem; margin: 0 0 1.9rem; max-width: 46rem; }
+h3 { font-family: var(--f-display); font-weight: 600; font-size: 1.13rem; margin: 0; letter-spacing: -0.015em; }
+p { margin: 0 0 0.9rem; max-width: 48rem; }
+p:last-child { margin-bottom: 0; }
+code {
+  font-family: var(--f-mono); font-size: 0.82em; background: var(--panel-2);
+  padding: 0.12em 0.36em; border-radius: 2px; color: var(--ink); word-break: break-word;
+}
+strong { font-weight: 600; color: var(--ink); }
+
+/* ---------- defect cards ---------- */
+.defects { display: flex; flex-direction: column; gap: 1.6rem; }
+.defect { background: var(--panel); border: 1px solid var(--rule); }
+.dhead {
+  display: grid; grid-template-columns: 3.4rem 1fr auto; gap: 0 1rem;
+  align-items: baseline; padding: 1.1rem 1.3rem 0.9rem;
+  border-bottom: 1px solid var(--rule-soft);
+}
+.dno {
+  font-family: var(--f-mono); font-weight: 700; font-size: 1.5rem;
+  color: var(--accent); letter-spacing: -0.05em; line-height: 1;
+}
+.dhead h3 { grid-column: 2; }
+.chip {
+  font-family: var(--f-mono); font-size: 0.62rem; font-weight: 700;
+  letter-spacing: 0.1em; text-transform: uppercase; padding: 0.26rem 0.55rem;
+  white-space: nowrap; background: var(--ok-bg); color: var(--ok);
+}
+.dmaps {
+  grid-column: 2 / -1; font-family: var(--f-mono); font-size: 0.7rem;
+  color: var(--ink-3); margin-top: 0.35rem;
+}
+.dmaps b { color: var(--signal); font-weight: 700; }
+.dbody { padding: 1.1rem 1.3rem 1.3rem; }
+dl.band { margin: 0; display: grid; grid-template-columns: 7.5rem 1fr; gap: 0.9rem 1.3rem; }
+@media (max-width: 44rem) {
+  dl.band { grid-template-columns: 1fr; gap: 0.2rem 0; }
+  dl.band dt { margin-top: 0.9rem; }
+  .dhead { grid-template-columns: 2.6rem 1fr; }
+  .chip { grid-column: 2; justify-self: start; margin-top: 0.4rem; }
+}
+dl.band dt {
+  font-family: var(--f-mono); font-size: 0.65rem; letter-spacing: 0.12em;
+  text-transform: uppercase; color: var(--ink-3); padding-top: 0.36rem; white-space: nowrap;
+}
+dl.band dd { margin: 0; font-size: 0.97rem; color: var(--ink-2); }
+dl.band dd p { margin-bottom: 0.6rem; font-size: 0.97rem; }
+dl.band dd.evid { font-family: var(--f-mono); font-size: 0.81rem; line-height: 1.75; }
+dl.band dd.files { font-family: var(--f-mono); font-size: 0.78rem; color: var(--ink-3); }
+
+/* ---------- tables ---------- */
+.tw { overflow-x: auto; border: 1px solid var(--rule); background: var(--panel); margin-bottom: 1.4rem; }
+table { border-collapse: collapse; width: 100%; font-size: 0.89rem; min-width: 32rem; }
+caption {
+  text-align: left; font-family: var(--f-mono); font-size: 0.67rem;
+  letter-spacing: 0.13em; text-transform: uppercase; color: var(--ink-3);
+  padding: 0.9rem 1rem 0.65rem;
+}
+th, td { padding: 0.55rem 1rem; text-align: left; border-top: 1px solid var(--rule-soft); vertical-align: top; }
+thead th {
+  font-family: var(--f-display); font-size: 0.7rem; font-weight: 600;
+  letter-spacing: 0.08em; text-transform: uppercase; color: var(--ink-3);
+  border-top: 1px solid var(--rule); background: var(--panel-2);
+}
+td.n, th.n { font-family: var(--f-mono); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+td code { background: transparent; padding: 0; font-size: 0.8rem; }
+tbody tr:hover { background: var(--panel-3); }
+td.bad { color: var(--crit); font-weight: 600; }
+td.good { color: var(--ok); font-weight: 600; }
+
+/* ---------- verification list ---------- */
+.checks { display: flex; flex-direction: column; gap: 1px; background: var(--rule); border: 1px solid var(--rule); }
+.check {
+  background: var(--panel); padding: 1rem 1.2rem;
+  display: grid; grid-template-columns: 1fr auto auto; gap: 0.4rem 1.4rem; align-items: baseline;
+}
+@media (max-width: 44rem) { .check { grid-template-columns: 1fr; } }
+.check .field { font-family: var(--f-mono); font-size: 0.86rem; font-weight: 500; }
+.check .why { grid-column: 1 / -1; font-size: 0.9rem; color: var(--ink-3); margin: 0; }
+.check .from, .check .to {
+  font-family: var(--f-mono); font-size: 0.86rem; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.check .from { color: var(--crit); }
+.check .to { color: var(--ok); font-weight: 700; }
+
+/* ---------- notes ---------- */
+.note {
+  background: var(--signal-bg); border-left: 3px solid var(--signal);
+  padding: 1.1rem 1.3rem; margin: 1.6rem 0 0;
+}
+.note p { font-size: 0.95rem; color: var(--ink-2); }
+.note h3 { font-size: 1rem; margin-bottom: 0.5rem; color: var(--signal); }
+
+footer {
+  border-top: 1px solid var(--rule); padding-top: 1.4rem; margin-top: 1rem;
+  font-family: var(--f-mono); font-size: 0.72rem; color: var(--ink-3);
+}
+</style>
+
+<div class="wrap">
+
+<header class="masthead">
+  <p class="eyebrow">Kiếm Thế · hạm đội bot · vòng sửa PK thứ tám</p>
+  <h1>Cổng bảo hộ năm giây</h1>
+  <p class="standfirst">
+    Phiên soak 36 nhân vật lúc 16:07–16:30 ngày 26/08 để lại một dấu vết không thể
+    đọc nhầm: <strong>mọi lần bộ chọn mục tiêu quét được ứng viên, nó gạch sạch 100%</strong> —
+    21/21, 22/22, 20/20, ngay cả khi quanh nhân vật có 129 thực thể. Truy ngược về mã
+    nguồn server thì ra đúng một trường: cờ <code>byProtected</code> chỉ có trong gói
+    đồng bộ đầy đủ, mà gói đó không đi theo chu kỳ — vậy mà bot đo nó bằng hạn tươi
+    mới 5 giây. Đứng yên quá 5 giây là không còn con quái nào hợp lệ nữa.
+  </p>
+
+  <div class="runmeta">
+    <div><span>Log đọc</span><b>205 MB · 23m43s</b></div>
+    <div><span>Khung giờ</span><b>16:07:13 → 16:30:56</b></div>
+    <div><span>Quy mô</span><b>36 nhân vật</b></div>
+    <div><span>Nền tảng vá</span><b>daa3088 (phase 7)</b></div>
+    <div><span>Bản vá này</span><b>7 tệp mã · 16 PT dữ liệu</b></div>
+    <div><span>Kiểm tra</span><b>go build · go vet sạch</b></div>
+  </div>
+</header>
+
+<div class="finding">
+  <h2>Bằng chứng quyết định của vòng này</h2>
+  <p>
+    Vòng trước đã thêm cột <code>reject_*</code> vào <code>PK_IDLE_NO_TARGET</code> để trả lời
+    câu hỏi “những thực thể đó bị loại ở cổng nào”. Lần này bảng đó nói thẳng. Trong 175 dòng
+    <code>rotation_target_unavailable</code>, có 14 dòng thật sự quét được ứng viên — và cả
+    14 dòng đều có <code>reject_stale</code> đúng bằng <code>scan_examined</code>.
+  </p>
+
+  <div class="strip">
+    <div class="cell"><span class="k">world_entities</span><span class="v">129</span><span class="n">thực thể quanh bot</span></div>
+    <div class="cell"><span class="k">scan_examined</span><span class="v">21</span><span class="n">lọt vào vòng xét</span></div>
+    <div class="cell bad"><span class="k">reject_stale</span><span class="v">21</span><span class="n">bị gạch vì “quá hạn”</span></div>
+    <div class="cell zero"><span class="k">scan_eligible</span><span class="v">0</span><span class="n">còn lại để đánh</span></div>
+  </div>
+  <p class="stripnote">
+    Dòng thật, char_id=c27e4f058329, 16:27:26, map 110, safe_zone=false, movement_owner rỗng —
+    nhân vật đứng rảnh giữa 126 thực thể và không có mục tiêu nào.
+  </p>
+
+  <p style="margin-top:1.4rem">
+    Đội trưởng <strong>ShaoKahn</strong> là minh hoạ sạch nhất. Cả phiên nó thi triển đúng
+    <strong>3 chiêu</strong>, và cả ba nằm gọn trong <strong>7,3 giây</strong> ngay sau khi
+    tới bãi (16:26:04 → 16:26:11). Sau đó là 4 phút <code>TRAINING_SPOT_HOLD
+    reason=cluster_not_cleared</code> với <code>remaining_npcs</code> chạy 13, 4, 7, 9, 10, 5.
+    Bảy giây đó chính là cửa sổ 5 giây cộng độ trễ: lúc bot bước vào region, server gửi một
+    loạt gói đồng bộ đầy đủ cho toàn bộ npc trong region; hết 5 giây thì tất cả cùng hết hạn
+    một lượt. Trong khi đó các thành viên đánh được 26–44 chiêu — vì họ liên tục bị kéo đi
+    chỗ khác, nên liên tục bước vào region mới và liên tục được cấp lại gói đầy đủ.
+  </p>
+</div>
+
+<section>
+  <h2>Năm mục báo cáo, ánh xạ sang sáu bản vá</h2>
+  <p class="lede">
+    Cột giữa là cơ chế thật, không phải triệu chứng. Bốn trong năm mục quy về cùng một
+    chỗ sai, nên chúng được sửa bằng cùng một bản vá.
+  </p>
+  <div class="tw">
+    <table>
+      <caption>Ánh xạ báo cáo vận hành → nguyên nhân → bản vá</caption>
+      <thead>
+        <tr><th>Mục người vận hành báo</th><th>Cơ chế thật</th><th class="n">Bản vá</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><b>1.</b> DươngQuá chạy đi chạy lại Dã Luyện Đại Sư ↔ Tạp Hoá, không đập được món nào</td>
+          <td>Chuyến đi tới quầy rèn không giữ làn vật phẩm, nên chuyến đi tới quầy chế đồ giật được làn chân của nó 244 lần</td>
+          <td class="n">V5 · V2</td>
+        </tr>
+        <tr>
+          <td><b>2.</b> Team ShaoKahn hết đợt quái là dừng; nhiều người chưa đánh; có đợt disconnect giữa lúc train</td>
+          <td>Cổng bảo hộ 5 giây (dừng đánh) + đồng hồ vòng bãi tự làm mới (không xoay chỗ) + chuyến về thôn kéo thành viên ra khỏi bãi (đổi GameServer)</td>
+          <td class="n">V1 · V6 · V3</td>
+        </tr>
+        <tr>
+          <td><b>3.</b> Lên xuống ngựa liên tục; đội trưởng đánh mấy phát xong dừng</td>
+          <td>Nhánh tiến vào mở một “hành trình” cho quãng ≤700 MPS nên lên ngựa rồi xuống ngay + cùng cổng bảo hộ 5 giây + đội trưởng ShaoKahn là Minh Giáo Chùy Minh, chiêu chính chỉ với tới 80 MPS</td>
+          <td class="n">V2 · V1 · V7</td>
+        </tr>
+        <tr>
+          <td><b>4.</b> ShangTsung khinh công trong khi chưa mất máu</td>
+          <td>Hai mẫu máu dùng làm bằng chứng “đang mất máu” có thể cách nhau hàng chục giây và có thể thuộc thế hệ giao tranh khác</td>
+          <td class="n">V4</td>
+        </tr>
+        <tr>
+          <td><b>5.</b> Đa số đứng im trên toạ độ train; chỉ Nga My hay thi triển chiêu</td>
+          <td>Cổng bảo hộ 5 giây. Nga My thi triển lên đồng đội nên không đi qua cổng này — đó là đối chứng</td>
+          <td class="n">V1 · V6</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <h2>Bảy bản vá</h2>
+  <p class="lede">
+    Sáu bản vá đầu sửa thẳng vào luật gốc; bản thứ bảy sửa dữ liệu. Không có hàm vá đè,
+    không có nhánh đặc biệt cho một tình huống, không thêm tệp mã nguồn mới.
+  </p>
+
+  <div class="defects">
+
+    <article class="defect">
+      <div class="dhead">
+        <div class="dno">V1</div>
+        <h3>Cờ bảo hộ bị đo bằng hạn tươi mới của chiến đấu</h3>
+        <span class="chip">đã sửa</span>
+        <p class="dmaps">Chữa mục <b>2</b>, <b>3</b>, <b>5</b> — và là nguồn của phần lớn thời gian chết toàn hạm đội</p>
+      </div>
+      <div class="dbody">
+        <dl class="band">
+          <dt>Cơ chế</dt>
+          <dd>
+            <p>
+              <code>validTargetCandidate</code> kiểm cờ <code>Protected</code> bằng
+              <code>StatusMaxAge</code> = 5 giây. Nhưng cờ đó chỉ nằm trong gói đồng bộ ĐẦY ĐỦ
+              <code>s2c_syncnpc</code> (opcode 78), mà server không gửi gói này theo chu kỳ:
+              <code>KRegion::Activate</code> mỗi khung hình chỉ gọi <code>KNpc::NormalSync</code>
+              cho đúng một npc, và <code>NormalSync</code> gửi opcode 79/80 — hai gói không mang
+              <code>byProtected</code>. Gói 78 chỉ đi khi người chơi BƯỚC VÀO region
+              (<code>KRegion::SendSyncData</code>, kplayer.cpp:4696) hoặc khi npc đổi thuộc tính.
+            </p>
+            <p>
+              Nghĩa là mốc <code>LastFullSyncAt</code> của một con quái đứng yên không bao giờ được
+              làm mới chừng nào bot còn đứng yên. Và vì mốc đó là chung cho cả region — lúc bot vào
+              region — nên cả đàn quái cùng hết hạn một lượt. Đó là lý do tỉ lệ gạch luôn là 100%
+              chứ không bao giờ là một phần.
+            </p>
+          </dd>
+
+          <dt>Bằng chứng</dt>
+          <dd class="evid">
+            14/14 dòng có <code>scan_examined &gt; 0</code> đều <code>reject_stale == scan_examined</code><br>
+            21/21 · 22/22 · 20/20 · 26 xét / 25 stale + 1 leash<br>
+            <code>world_entities</code> tới 129, <code>scan_eligible=0</code><br>
+            ShaoKahn: 3 đòn / 7,3 giây rồi im 4 phút với <code>remaining_npcs=13</code><br>
+            Thành viên (liên tục đổi region): 26–44 đòn
+          </dd>
+
+          <dt>Bản vá</dt>
+          <dd>
+            <p>
+              Thêm <code>IdentityMaxAge</code> (mặc định 5 phút, cùng bậc với
+              <code>MantleMaxAge</code>) và dùng nó cho riêng cờ bảo hộ. Bảo hộ là thuộc tính
+              DANH TÍNH: client gốc giữ <code>m_bProtected</code> cho tới khi npc rời tầm nhìn
+              chứ không hề cho nó hết hạn. Bắn nhầm vào một con vừa được bảo hộ thì server trả
+              NOTARGET và <code>phase6BanTarget</code> loại nó 30 giây — sai lầm đó tự sửa được,
+              còn đứng im thì không.
+            </p>
+            <p>
+              Kèm theo: tách ô đếm <code>Stale</code> thành sáu ô con
+              (<code>reject_stale_position</code>, <code>_camp</code>, <code>_identity</code>,
+              <code>_vitals</code>, <code>reject_dead_protected</code>,
+              <code>reject_unattackable</code>). Vòng này phải đọc mã nguồn server mới biết
+              “stale” thật ra là cờ bảo hộ; phiên sau sẽ đọc thẳng từ log.
+            </p>
+          </dd>
+
+          <dt>Tệp</dt>
+          <dd class="files">gscombat/target_selection.go · botbehavior/phase6_freshness.go</dd>
+        </dl>
+      </div>
+    </article>
+
+    <article class="defect">
+      <div class="dhead">
+        <div class="dno">V2</div>
+        <h3>Tiến vào tầm chiêu cũng được coi là một chuyến đi, nên phải lên ngựa</h3>
+        <span class="chip">đã sửa</span>
+        <p class="dmaps">Chữa mục <b>3</b>, phụ cho mục <b>1</b></p>
+      </div>
+      <div class="dbody">
+        <dl class="band">
+          <dt>Cơ chế</dt>
+          <dd>
+            <p>
+              Vòng lặp kín, đo được nguyên vẹn trong log: <code>FUTURE_COMBAT_CAST</code> cho
+              xuống ngựa (<code>combat_cast_mounted</code>) → 200 ms sau
+              <code>FUTURE_COMBAT_APPROACH</code> mở một chuyến tiến vào →
+              <code>Mover.goTo</code> nhả chốt đứng-dưới-đất và lên ngựa lại
+              (<code>journey</code>) → tới tầm chiêu thì lại xuống
+              (<code>combat_cast_range</code>). Mà quãng đường thật của một cú tiến vào chỉ là
+              phần vượt tầm chiêu, tức nhiều nhất bằng <code>ApproachBudget</code> — 400 MPS cho
+              chiêu bắn xa, 700 MPS cho chiêu cận chiến.
+            </p>
+          </dd>
+
+          <dt>Bằng chứng</dt>
+          <dd class="evid">
+            <code>MOUNT_REQUEST</code> 461 lần: journey 204 · combat_cast_mounted 127 ·<br>
+            combat_cast_range 62 · prepare_follow 40 · arrived 24<br>
+            ShangTsung: 123 lệnh ngựa trong 23 phút<br>
+            20 cặp xuống→lên ngắn nhất: <b>203–241 ms</b>, tất cả đều là<br>
+            <code>combat_cast_* → journey</code>
+          </dd>
+
+          <dt>Bản vá</dt>
+          <dd>
+            <p>
+              Thêm <code>moverMountDistanceFloor</code> = 1.200 MPS vào chính lõi Mover: chuyến
+              ngắn hơn ngưỡng thì đi bộ và KHÔNG nhả chốt đứng-dưới-đất, nên
+              <code>ENSURE_MOUNTED</code> cũng không lên lại. Ngưỡng đặt trên trần
+              <code>ApproachBudget</code> (700) và dưới quãng đi thật giữa hai quầy trong thành
+              (đo được 1.760 và 6.100 MPS), nên nhánh tiến vào không bao giờ lên ngựa nữa còn
+              chuyến đi thật thì vẫn cưỡi như cũ. <code>GoToMounted</code> — cú lui khi sắp chết —
+              vẫn được cưỡi vì nó cần tốc độ chứ không cần tiết kiệm gói.
+            </p>
+          </dd>
+
+          <dt>Tệp</dt>
+          <dd class="files">botbehavior/mover.go</dd>
+        </dl>
+      </div>
+    </article>
+
+    <article class="defect">
+      <div class="dhead">
+        <div class="dno">V3</div>
+        <h3>Chuyến về thôn kéo thành viên ra khỏi bãi luyện giữa lúc đang train</h3>
+        <span class="chip">đã sửa</span>
+        <p class="dmaps">Chữa vế “disconnect” của mục <b>2</b></p>
+      </div>
+      <div class="dbody">
+        <dl class="band">
+          <dt>Cơ chế</dt>
+          <dd>
+            <p>
+              Một cái cổng trả lời hai câu hỏi khác nhau.
+              <code>BlocksLeaderTeleport()</code> hỏi “có được huỷ Càn Khôn Phù gọi về đội trưởng
+              không”, nên với một THÀNH VIÊN nó phải trả <code>false</code> — chặn ở đó sẽ bỏ rơi
+              thành viên lại map cũ khi đội trưởng đã đi. Nhưng <code>RETURN_TO_HOME_MAP</code> thì
+              ngược hẳn: nó kéo nhân vật RỜI đội. Dùng chung một cổng nghĩa là chuyến về thôn đi
+              qua tự do.
+            </p>
+            <p>
+              Bãi luyện và thành nằm trên hai GameServer khác nhau, nên mỗi vòng dao động là một
+              phiên TCP mới — đúng thứ người vận hành nhìn thấy là “disconnect”.
+            </p>
+          </dd>
+
+          <dt>Bằng chứng</dt>
+          <dd class="evid">
+            <code>ORG_TRAVEL_MAP_TIMEOUT</code> 57 dòng, <b>100%</b> là <code>RETURN_TO_HOME_MAP</code><br>
+            107→27 (33) · 107→25 (10) · 108→28 (5) · 112→1 (5) · 110→24 (4)<br>
+            31/32 dòng <code>movement_lease_held_by:RETURN_TO_HOME_MAP</code> nằm NGOÀI<br>
+            vùng an toàn, kèm <code>training_owns_admission=true</code><br>
+            <code>SOAK_SESSION_END</code> 165 dòng, 100% <code>reason=gs_exchange</code>
+          </dd>
+
+          <dt>Bản vá</dt>
+          <dd>
+            <p>
+              Thêm <code>TrainingController.OwnsDestination()</code> — câu hỏi đúng của chuyến về
+              thôn: “tuyến luyện cấp có đang quyết định nhân vật này đứng ở đâu không”, đúng cho
+              cả đội trưởng lẫn thành viên. Đồng thời chỉ vế NHẬP MÔN của
+              <code>safeZoneWorkRecovery</code> mới được miễn cổng này; vế “còn việc đồ mà đang
+              ngoài vùng an toàn” thì không, vì nó không hữu hạn — mỗi lượt chế đồ lại sinh
+              nguyên liệu mới để cường hoá.
+            </p>
+            <p>
+              Đáy vẫn còn: khi admission hỏng thì quyền chỉ kéo dài đúng
+              <code>trainingLatchGrace</code>, nên nhân vật thật sự hết việc trên bãi vẫn về được thôn.
+            </p>
+          </dd>
+
+          <dt>Tệp</dt>
+          <dd class="files">botbehavior/training_controller.go · botbehavior/home_return.go</dd>
+        </dl>
+      </div>
+    </article>
+
+    <article class="defect">
+      <div class="dhead">
+        <div class="dno">V4</div>
+        <h3>Đáy máu của trận trước được dùng làm bằng chứng “đang mất máu”</h3>
+        <span class="chip">đã sửa</span>
+        <p class="dmaps">Chữa mục <b>4</b></p>
+      </div>
+      <div class="dbody">
+        <dl class="band">
+          <dt>Cơ chế</dt>
+          <dd>
+            <p>
+              Máu của chính bot chỉ về theo gói <code>s2c_syncnpcmin2</code>, mà server chỉ gửi gói
+              đó khi nhân vật đang ở chế độ chiến đấu (<code>knpc.cpp:5455</code> —
+              <code>if (m_FightMode || kind_normal == m_Kind)</code>); ra khỏi chế độ chiến đấu thì
+              server chuyển sang gói 79 và bot xoá cờ <code>HasVitals</code>. Vì vậy hai mẫu máu
+              “liên tiếp” có thể cách nhau hàng chục giây, ôm trọn cả một pha giao tranh đã kết
+              thúc lẫn một lần hồi máu. So đáy máu của trận trước với mẫu vừa nhận rồi kết luận
+              ĐANG mất máu chính là “khinh công trong khi chưa mất máu”.
+            </p>
+            <p>
+              Thêm nữa, ảnh chụp bản thân không hề bị chốt theo thế hệ giao tranh, nên một mẫu còn
+              sót từ trước lần bàn giao GameServer vẫn được tính là bằng chứng.
+            </p>
+          </dd>
+
+          <dt>Bằng chứng</dt>
+          <dd class="evid">
+            ShangTsung 16:25:56.260 — task trả <code>survival_medicine_prefetch_due</code>,<br>
+            nhánh này chỉ chạy khi <code>hp &gt; 900‰</code><br>
+            ShangTsung 16:25:56.918 — <code>COMBAT_SURVIVAL_RETREAT life_permille=51</code><br>
+            658 ms giữa hai mốc. 12 cú khinh công cho riêng nhân vật này.<br>
+            Toàn hạm đội: 95 <code>RETREAT</code> · 78 <code>JUMP</code> · 0 dòng <code>UNCONFIRMED</code>
+          </dd>
+
+          <dt>Bản vá</dt>
+          <dd>
+            <p>
+              Ba chốt. Một, <code>phase6SurvivalLife</code> đòi ảnh chụp thuộc ĐÚNG thế hệ giao
+              tranh đang chạy — cùng chốt mà bộ chọn mục tiêu đã áp cho chính self. Hai, hai mẫu
+              máu phải LIỀN NHAU trong đúng một cửa sổ đồng bộ đo được. Ba,
+              <code>COMBAT_SURVIVAL_RETREAT</code> nay in cả <code>prior_permille</code>,
+              <code>sample_gap_ms</code>, <code>entity_generation</code>,
+              <code>snapshot_generation</code>, <code>attacker_npc_id</code> — phiên sau trả lời
+              thẳng câu này thay vì phải suy luận.
+            </p>
+            <p>
+              Kèm một lối ra cho <code>Recovering</code>: hết giao tranh thì thôi lui, kể cả khi
+              máu chưa lên tới 800‰. Bản trước giữ nguyên làn di chuyển và chặn mọi đòn đánh cho
+              tới khi đủ máu, nên một nhân vật đã thoát nguy nhưng hết thuốc thì đứng chôn chân vô
+              thời hạn. Điều kiện mới không đo bằng đồng hồ: nó hỏi “còn ai đánh mình không”.
+            </p>
+          </dd>
+
+          <dt>Tệp</dt>
+          <dd class="files">botbehavior/phase6_survival.go</dd>
+        </dl>
+      </div>
+    </article>
+
+    <article class="defect">
+      <div class="dhead">
+        <div class="dno">V5</div>
+        <h3>Chuyến đi tới quầy rèn không giữ làn vật phẩm, nên bị cắt đôi 244 lần</h3>
+        <span class="chip">đã sửa</span>
+        <p class="dmaps">Chữa mục <b>1</b></p>
+      </div>
+      <div class="dbody">
+        <dl class="band">
+          <dt>Cơ chế</dt>
+          <dd>
+            <p>
+              Vòng trước dựng đúng luật ở <code>TaskScheduler.canPreempt</code>: một tác vụ giữ
+              ĐỒNG THỜI cả <code>LeaseItem</code> lẫn <code>LeaseMovement</code> thì không ai được
+              giật riêng làn chân của nó. Nhưng <code>forgeStationWaitLeases</code> trả về một mình
+              <code>LeaseMovement</code>, nên điều kiện đó không bao giờ đúng, và nhánh
+              <code>WAITING_RECEIPT</code> ngay dưới nó (<code>ItemLease.Owner != holder</code> →
+              cho giật) mở cửa lại từ đầu.
+            </p>
+            <p>
+              Kết quả: chuyến đi tới Dã Luyện Đại Sư bị chuyến đi tới Tạp Hoá cắt ngang, lặp lại
+              hàng trăm lần — đúng cảnh DươngQuá chạy đi chạy lại giữa hai quầy.
+            </p>
+          </dd>
+
+          <dt>Bằng chứng</dt>
+          <dd class="evid">
+            <code>MOVE_LEASE_PREEMPTED</code> 283 dòng, trong đó <b>244</b> là đúng một cặp:<br>
+            <code>holder=TRANSFER_ENHANCEMENT pending_operation=forge_station</code><br>
+            <code>candidate=CRAFT_CURRENT_LEVEL_EQUIPMENT</code><br>
+            260/260 dòng của <code>TRANSFER_ENHANCEMENT</code> có <code>item_owner=</code> rỗng<br>
+            DươngQuá: 994 lượt đổi chủ làn chân · 5 lần đập · 126 lệnh chế đồ
+          </dd>
+
+          <dt>Bản vá</dt>
+          <dd>
+            <p>
+              Chuyến đi tới quầy giữ CẢ làn vật phẩm khi
+              <code>ForgeController.StationErrandActive</code> đúng — tức có đặt chỗ trên đúng map
+              và còn việc phải làm ở đó. Mover bận vì lý do khác thì vẫn chỉ giữ làn chân như cũ,
+              nên chốt này không chiếm làn vật phẩm của ai một cách vô cớ. Đáy chống ghim không
+              đổi: watchdog làn vật phẩm vẫn gọi <code>AbandonOverdue</code>.
+            </p>
+          </dd>
+
+          <dt>Tệp</dt>
+          <dd class="files">botbehavior/task_adapters.go</dd>
+        </dl>
+      </div>
+    </article>
+
+    <article class="defect">
+      <div class="dhead">
+        <div class="dno">V6</div>
+        <h3>Bản chia chỗ đứng tự làm mới hạn chờ của vòng bãi</h3>
+        <span class="chip">đã sửa</span>
+        <p class="dmaps">Chữa vế “hết đợt quái là dừng” của mục <b>2</b> và <b>5</b></p>
+      </div>
+      <div class="dbody">
+        <dl class="band">
+          <dt>Cơ chế</dt>
+          <dd>
+            <p>
+              <code>applySpotPlan</code> đặt lại <code>spotEnteredAt</code> và
+              <code>spotClearSince</code> vô điều kiện mỗi lần nhận bản chia mới — kể cả khi bản
+              chia giữ nguyên đúng chỗ đứng nhân vật đang đứng. Mà bản chia được áp lại rất thường
+              xuyên: mỗi lần một PT khác lên bãi là một revision mới. Cả hai hạn chờ của vòng bãi
+              (<code>trainingSpotMaxDwell</code> 4 phút và <code>trainingSpotClearDwell</code>
+              6 giây) vì thế không bao giờ chạy hết.
+            </p>
+          </dd>
+
+          <dt>Bằng chứng</dt>
+          <dd class="evid">
+            <code>TRAINING_SPOT_PLAN</code> 492 · <code>TRAINING_SPOT_ADVANCED</code> <b>0</b><br>
+            <code>TRAINING_SPOT_HOLD</code> 27, tất cả <code>reason=cluster_not_cleared</code><br>
+            ShaoKahn <code>dwell_ms</code>: 10.230 → 39.778 → 69.988 → 100.206 →<br>
+            130.668 → <b>8.209</b> — đúng dấu vết của một hạn chờ tự làm mới
+          </dd>
+
+          <dt>Bản vá</dt>
+          <dd>
+            <p>
+              Đồng hồ đứng bãi chỉ được đặt lại khi chỗ đứng THẬT SỰ đổi. Một bản chia mới không
+              nói gì về việc cụm quái quanh chân đã hết hay chưa, nên nó không có quyền xoá đồng hồ
+              đang đếm.
+            </p>
+          </dd>
+
+          <dt>Tệp</dt>
+          <dd class="files">botbehavior/training_controller.go</dd>
+        </dl>
+      </div>
+    </article>
+
+    <article class="defect">
+      <div class="dhead">
+        <div class="dno">V7</div>
+        <h3>Mười sáu đội trưởng là phái cận chiến, tầm chiêu chính 80–140 MPS</h3>
+        <span class="chip">đã sửa · dữ liệu</span>
+        <p class="dmaps">Yêu cầu bổ sung — chữa thêm vế “đội trưởng đánh mấy phát xong dừng” của mục <b>3</b></p>
+      </div>
+      <div class="dbody">
+        <dl class="band">
+          <dt>Vì sao quan trọng</dt>
+          <dd>
+            <p>
+              Đội trưởng là mốc neo của cả PT: dây xích quét mục tiêu, điểm rally và mục tiêu
+              dùng chung đều tính từ nó. Một đội trưởng phải xáp lá cà thì cả PT bị kéo theo vào
+              giữa cụm quái, và bản thân nó thì phải chạy tới sát mới ra được đòn.
+            </p>
+            <p>
+              Đúng PT mà anh báo lỗi — <strong>PT044 ShaoKahn</strong> — có đội trưởng là
+              <strong>Minh Giáo Chùy Minh</strong>. Đọc từ <code>gsfightplan.Canonical()</code>:
+              chiêu công kích chính của hệ phái này là <em>Khai Thiên Thức</em>, tầm
+              <strong>80 MPS</strong>. Trong khi bộ quét mục tiêu lấy sàn 520 MPS, tức nó chọn
+              mục tiêu ở khoảng cách xa gấp sáu lần tầm với thật của chiêu.
+            </p>
+          </dd>
+
+          <dt>Luật mới</dt>
+          <dd>
+            <p>
+              Đội trưởng (Vị trí PT = 1) phải có chiêu công kích chính tầm <strong>≥ 520 MPS</strong>
+              và <strong>không được là Nga My</strong>. Nga My Phụ Trợ thậm chí không có một quy
+              tắc <code>ActionPrimaryAttack</code> nào trong vòng chiêu — nó chỉ trị thương và hồi
+              sinh. Đó cũng chính là lời giải cho quan sát “chỉ có Nga My là hay thi triển chiêu
+              thức”: nó thi triển lên đồng đội nên không đi qua cổng chọn mục tiêu địch của V1.
+            </p>
+            <p>
+              Ba hệ phái bị loại khỏi ghế đội trưởng: <code>Thiên Vương Thương Thiên</code> (140 MPS),
+              <code>Minh Giáo Chùy Minh</code> (80), <code>Đoàn Thị Chỉ Đoàn</code> (80) — cùng cả hai
+              hệ phái Nga My.
+            </p>
+          </dd>
+
+          <dt>Cách sửa</dt>
+          <dd>
+            <p>
+              <strong>Hoán đổi môn phái/hệ phái giữa đội trưởng và một đồng đội CÙNG GIỚI TÍNH
+              trong cùng PT</strong>, không đổi ai làm đội trưởng. Tên nhân vật, tài khoản, chức vụ
+              tộc/bang, tác phẩm, thành trú giữ nguyên hoàn toàn — chỉ hai ô Môn phái/Hệ phái đổi
+              chỗ. <strong>16/160 PT phải sửa, 0 PT không tìm được người thay.</strong>
+            </p>
+            <p>
+              Điều kiện “cùng giới tính” không phải cho gọn mà là <strong>bắt buộc</strong>, và tôi
+              phát hiện ra nó bằng cách làm hỏng build một lần. <code>generate_accounts.py</code>
+              kiểm rằng mọi bộ ba <code>(Giới tính, Môn phái, Hệ phái)</code> của 110 PT phối lại
+              phải nằm trong tập bộ ba của 50 PT gốc, cộng bốn phép kiểm khác dựng trên cùng tập
+              đó. Hoán đổi giữa hai người khác giới tính sinh ra bộ ba mới và build dừng ngay ở
+              <code>ValueError: a generated team uses a faction triple outside the seed data</code>.
+              Hoán đổi giữa hai người cùng giới tính thì <em>tập hợp</em> bộ ba của PT không đổi một
+              phần tử nào, nên mọi phép kiểm ấy không hề thấy có gì thay đổi.
+            </p>
+          </dd>
+
+          <dt>Kiểm lại</dt>
+          <dd class="evid">
+            <code>python -I -S data_account/generate_accounts.py</code> → <b>exit 0</b><br>
+            <code>go run ./tools/accountpack -check-only</code> → <b>ACCOUNTPACK_CHECK_OK records=960</b><br>
+            (đúng hai cổng mà build-loginprobe.bat chạy ở dòng 339 và 343)<br>
+            160 PT · đội trưởng sai <b>0</b> · trùng môn phái <b>0</b> · trùng hệ phái <b>0</b> · sai sĩ số <b>0</b><br>
+            Phân bố môn phái/hệ phái toàn hạm đội giữ nguyên từng con số<br>
+            PT044 ShaoKahn: Minh Giáo Chùy Minh → <b>Thiên Nhẫn Ma Nhẫn</b> (đổi với ShangTsung)<br>
+            PT091 YusukeUrameshi: Đoàn Thị Chỉ Đoàn → <b>Đường Môn Tụ Tiễn</b> (đổi với KazumaKuwabara)<br>
+            PT157 Leonardo: Minh Giáo Chùy Minh → <b>Côn Lôn Kiếm Côn</b> 800 MPS (đổi với Raphael)
+          </dd>
+
+          <dt>Tệp</dt>
+          <dd class="files">data_account/data.txt (32 dòng) · accountvault/embedded_data_generated.go (sinh lại)</dd>
+        </dl>
+      </div>
+    </article>
+
+  </div>
+
+  <div class="tw" style="margin-top:1.8rem">
+    <table>
+      <caption>Tầm chiêu công kích chính theo hệ phái — nguồn: gsfightplan.Canonical()</caption>
+      <thead><tr><th>Hệ phái</th><th class="n">Tầm chiêu chính</th><th class="n">Tầm xa nhất</th><th>Được làm đội trưởng</th></tr></thead>
+      <tbody>
+        <tr><td>Côn Lôn Kiếm Côn <code>10:2</code></td><td class="n">800</td><td class="n">800</td><td class="good">Có</td></tr>
+        <tr><td>Minh Giáo Kiếm Minh <code>11:2</code></td><td class="n">800</td><td class="n">800</td><td class="good">Có</td></tr>
+        <tr><td>Thúy Yên Kiếm Thúy <code>6:1</code></td><td class="n">640</td><td class="n">800</td><td class="good">Có</td></tr>
+        <tr><td>Thiếu Lâm Đao Thiếu · Đường Môn Tụ Tiễn · Ngũ Độc (cả hai) · Thúy Yên Đao Thúy · Cái Bang (cả hai) · Thiên Nhẫn Ma Nhẫn · Võ Đang Khí Võ · Côn Lôn Đao Côn · Đoàn Thị Khí Đoàn</td><td class="n">520</td><td class="n">520–800</td><td class="good">Có</td></tr>
+        <tr><td>Thiên Vương Thương Thiên <code>2:1</code></td><td class="n bad">140</td><td class="n">550</td><td class="bad">Không — cận chiến</td></tr>
+        <tr><td>Minh Giáo Chùy Minh <code>11:1</code></td><td class="n bad">80</td><td class="n">520</td><td class="bad">Không — cận chiến</td></tr>
+        <tr><td>Đoàn Thị Chỉ Đoàn <code>12:1</code></td><td class="n bad">80</td><td class="n">600</td><td class="bad">Không — cận chiến</td></tr>
+        <tr><td>Nga My Phụ Trợ <code>5:2</code></td><td class="n bad">—</td><td class="n">520</td><td class="bad">Không — không có chiêu công kích chính</td></tr>
+        <tr><td>Nga My Chưởng Nga <code>5:1</code></td><td class="n bad">—</td><td class="n">—</td><td class="bad">Không — chưa có vòng chiêu</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <h2>Số liệu nền của phiên 26/08</h2>
+  <p class="lede">
+    Mọi con số dưới đây lấy thẳng từ ba tệp <code>bots-*.log</code> cộng <code>bots.log</code>
+    của phiên 16:07–16:30, không lấy từ tài liệu. Cột “vòng trước” là phiên 12:51–13:15 cùng ngày.
+  </p>
+
+  <div class="tw">
+    <table>
+      <caption>Chiến đấu</caption>
+      <thead><tr><th>Chỉ số</th><th class="n">Vòng trước</th><th class="n">26/08 16:07</th><th>Nói lên điều gì</th></tr></thead>
+      <tbody>
+        <tr><td><code>COMBAT_CAST_SENT</code></td><td class="n">86</td><td class="n">590</td><td>Bản vá phase 7 có ăn — gấp 6,9 lần</td></tr>
+        <tr><td><code>opcode_93</code> (nhận)</td><td class="n">—</td><td class="n">526</td><td>89% số đòn được server nhận</td></tr>
+        <tr><td><code>opcode_89</code> (từ chối)</td><td class="n">24%</td><td class="n">45 · 7,7%</td><td>Biên 90% tầm chiêu của phase 7 có tác dụng</td></tr>
+        <tr><td>Nhân vật 0 đòn</td><td class="n">24/36</td><td class="n bad">6/36</td><td>Còn 6 con chưa ra khỏi thành cả phiên</td></tr>
+        <tr><td>Đòn / nhân vật / phút</td><td class="n">0,10</td><td class="n">0,69</td><td>Đây là mẫu số để đo vòng sau</td></tr>
+        <tr><td><code>PK_IDLE_NO_TARGET</code></td><td class="n">844</td><td class="n">875</td><td>Đứng im không giảm — vì V1 chưa được sửa</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="tw">
+    <table>
+      <caption>Vì sao đứng im — 875 dòng PK_IDLE_NO_TARGET, tách theo vùng an toàn</caption>
+      <thead><tr><th>Lý do chặn</th><th class="n">Ngoài bãi</th><th class="n">Trong thành</th><th>Diễn giải</th></tr></thead>
+      <tbody>
+        <tr><td><code>rotation_target_unavailable</code></td><td class="n bad">175</td><td class="n">0</td><td>Cổng bảo hộ 5 giây — V1</td></tr>
+        <tr><td><code>combat_mounted</code></td><td class="n">90</td><td class="n">173</td><td>Ngồi trên ngựa; 173 trong thành là hợp lệ</td></tr>
+        <tr><td><code>safe_zone</code></td><td class="n">0</td><td class="n">250</td><td>Đang làm dây chuyền đồ trong thành</td></tr>
+        <tr><td><code>onboarding_active</code></td><td class="n">67</td><td class="n">0</td><td>Nhập môn — hữu hạn, phiên bắt đầu 16:07</td></tr>
+        <tr><td><code>...held_by:RETURN_TO_HOME_MAP</code></td><td class="n bad">31</td><td class="n">1</td><td>Bị kéo về thôn giữa lúc train — V3</td></tr>
+        <tr><td><code>...held_by:</code> tác vụ vật phẩm</td><td class="n">70</td><td class="n">0</td><td>Chuỗi chế đồ / cường hoá giữ làn</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="tw">
+    <table>
+      <caption>Vòng đời phiên và vòng bãi</caption>
+      <thead><tr><th>Sự kiện</th><th class="n">Số dòng</th><th>Nói lên điều gì</th></tr></thead>
+      <tbody>
+        <tr><td><code>GAME_ENTER_OK</code></td><td class="n">201</td><td>5,6 lượt vào game / nhân vật trong 24 phút</td></tr>
+        <tr><td><code>SOAK_SESSION_END</code></td><td class="n">165</td><td>100% <code>reason=gs_exchange</code> — bàn giao GameServer, không phải lỗi mạng</td></tr>
+        <tr><td><code>ORG_TRAVEL_MAP_TIMEOUT</code></td><td class="n">57</td><td>100% của <code>RETURN_TO_HOME_MAP</code>, đều đi từ bãi luyện về thành</td></tr>
+        <tr><td><code>TRAINING_SPOT_PLAN</code></td><td class="n">492</td><td>Bản chia chỗ đứng — một lần mỗi ~3 giây mỗi người dẫn</td></tr>
+        <tr><td><code>TRAINING_SPOT_ADVANCED</code></td><td class="n bad">0</td><td>Chưa lần nào xoay sang toạ độ kế tiếp — V6</td></tr>
+        <tr><td><code>MOUNT_REQUEST</code></td><td class="n">461</td><td>189 lệnh trong đó do chu kỳ đánh sinh ra — V2</td></tr>
+        <tr><td><code>MOVE_LEASE_PREEMPTED</code></td><td class="n">283</td><td>244 là đúng một cặp tác vụ vật phẩm — V5</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section>
+  <h2>Đo bằng gì ở phiên sau</h2>
+  <p class="lede">
+    Yêu cầu là PK cải thiện ít nhất 10%. Dưới đây là những cột đọc thẳng từ log để trả lời,
+    không cần suy luận. Bốn cột đầu là bắt buộc; ba cột sau là dấu hiệu phụ.
+  </p>
+
+  <div class="checks">
+
+    <div class="check">
+      <span class="field">reject_stale_identity</span>
+      <span class="from">chưa có cột</span>
+      <span class="to">≈ 0</span>
+      <p class="why">
+        Cột mới của V1. Nếu nó vẫn lớn thì hạn 5 phút chưa đủ hoặc còn nguồn khác làm hỏng
+        <code>LastFullSyncAt</code>. Nếu về 0 mà <code>reject_stale_position</code> lại lớn thì
+        thủ phạm chuyển sang nhịp đồng bộ vị trí — đó là bước tiếp theo, không phải bước này.
+      </p>
+    </div>
+
+    <div class="check">
+      <span class="field">COMBAT_CAST_SENT / nhân vật / phút</span>
+      <span class="from">0,69</span>
+      <span class="to">≥ 2,0</span>
+      <p class="why">
+        Đây là thước đo chính. V1 gỡ bỏ một cổng đang gạch 100% ứng viên trong mọi lần đo được,
+        nên biên độ kỳ vọng lớn hơn 10% rất nhiều — nhưng đó vẫn là dự đoán cho tới khi có phiên
+        soak. Con số cần chia cho số phút thật, không so số tuyệt đối, vì phiên 16:07 chỉ dài 23m43s.
+      </p>
+    </div>
+
+    <div class="check">
+      <span class="field">Số nhân vật 0 đòn</span>
+      <span class="from">6 / 36</span>
+      <span class="to">0–1</span>
+      <p class="why">
+        Sáu nhân vật <code>529baa3302e2, 56046ae821e5, ae97a334633a, d4562cc83def,
+        d5908245ecf8, d89fc8383840</code> không ra một đòn nào. Nếu vẫn còn thì đọc
+        <code>block_reason</code> của riêng chúng — nhiều khả năng chúng kẹt ở nghi thức tộc/bang
+        chứ không phải ở cổng chiến đấu.
+      </p>
+    </div>
+
+    <div class="check">
+      <span class="field">TRAINING_SPOT_ADVANCED</span>
+      <span class="from">0</span>
+      <span class="to">&gt; 0</span>
+      <p class="why">
+        V6. Nếu vẫn bằng 0 thì đọc <code>TRAINING_SPOT_HOLD</code>: <code>reason</code> phân biệt
+        ba tình huống trước đây trông giống hệt nhau — <code>single_spot_allocation</code>,
+        <code>cluster_not_cleared</code>, <code>npc_count_unavailable</code>.
+      </p>
+    </div>
+
+    <div class="check">
+      <span class="field">MOVE_LEASE_PREEMPTED · TRANSFER_ENHANCEMENT ← CRAFT</span>
+      <span class="from">244</span>
+      <span class="to">0</span>
+      <p class="why">V5. Cặp này phải biến mất hoàn toàn; nếu còn thì làn vật phẩm chưa được giữ đúng lúc.</p>
+    </div>
+
+    <div class="check">
+      <span class="field">MOUNT_REQUEST reason=journey ngay sau combat_cast_*</span>
+      <span class="from">189</span>
+      <span class="to">≈ 0</span>
+      <p class="why">V2. Lọc các cặp cách nhau dưới 1 giây; vòng này cả 20 cặp ngắn nhất đều 203–241 ms.</p>
+    </div>
+
+    <div class="check">
+      <span class="field">ORG_TRAVEL_MAP_TIMEOUT từ map bãi luyện</span>
+      <span class="from">57</span>
+      <span class="to">≈ 0</span>
+      <p class="why">
+        V3. Kèm theo <code>SOAK_SESSION_END</code> phải giảm rõ — 165 dòng của vòng này phần lớn
+        là hệ quả của chính chuyến về thôn ấy.
+      </p>
+    </div>
+
+    <div class="check">
+      <span class="field">COMBAT_CAST_SENT của riêng đội trưởng</span>
+      <span class="from">ShaoKahn 3</span>
+      <span class="to">≥ mức thành viên</span>
+      <p class="why">
+        V7 cộng V1. Trước đây đội trưởng thi triển ít hơn thành viên một bậc lớn (3 và 8 so với
+        26–44). Sau khi mọi đội trưởng đều là phái đánh xa và cổng bảo hộ đã mở, con số của đội
+        trưởng phải ngang hoặc cao hơn thành viên — nó đứng yên tại mốc nên ít bị gián đoạn nhất.
+        Nếu vẫn thấp hơn hẳn thì thủ phạm nằm ở tác vụ quét mục tiêu dùng chung, không phải ở
+        cổng chiến đấu.
+      </p>
+    </div>
+
+  </div>
+
+  <div class="note">
+    <h3>Một cột mới cần đọc kèm ở mục 4</h3>
+    <p>
+      <code>COMBAT_SURVIVAL_RETREAT</code> nay in <code>prior_permille</code>,
+      <code>sample_gap_ms</code>, <code>entity_generation</code>,
+      <code>snapshot_generation</code> và <code>attacker_npc_id</code>. Nếu còn báo cáo “khinh
+      công khi máu đầy”, ba cột đó nói ngay là do hai mẫu cách nhau quá xa, do ảnh chụp thuộc thế
+      hệ khác, hay do nhân vật thật sự bị đánh. Đồng thời <code>COMBAT_SURVIVAL_RETREAT_UNCONFIRMED</code>
+      — vòng này 0 dòng — sẽ bắt đầu xuất hiện; đó là dấu hiệu chốt mới đang chặn đúng, không phải lỗi.
+    </p>
+  </div>
+</section>
+
+<section>
+  <h2>Những gì tôi không sửa, và vì sao</h2>
+
+  <div class="tw">
+    <table>
+      <caption>Đã cân nhắc và cố ý để nguyên</caption>
+      <thead><tr><th>Mục</th><th>Lý do để nguyên</th></tr></thead>
+      <tbody>
+        <tr>
+          <td>Bot dành phần lớn 24 phút trong thành làm dây chuyền đồ</td>
+          <td>
+            Phiên này bắt đầu lúc 16:07 với <code>role_created=true</code> — 36 nhân vật tạo mới.
+            Mười tám phút đầu là nhập môn, cộng điểm kỹ năng và nghi thức tộc/bang, đúng như thiết
+            kế. Báo cáo “16h19 mà mới chuyển được vũ khí + mũ” rơi vào đúng quãng đó. Đổi thứ tự
+            ưu tiên ở đây là một quyết định vận hành, không phải một lỗi — cần anh xác nhận trước.
+          </td>
+        </tr>
+        <tr>
+          <td>Hạn tươi mới của VỊ TRÍ ứng viên (<code>PositionMaxAge</code>)</td>
+          <td>
+            Nhịp đo được là 0,85 giây (bách phân vị 90) nên cửa sổ 2,7 giây hiện tại có vẻ đủ. Nhưng
+            phép đo ấy gộp cả gói mini-sync gửi thẳng cho đồng đội, vốn tới dày hơn hẳn, nên có thể
+            đang lạc quan. Cột <code>reject_stale_position</code> mới thêm sẽ trả lời dứt điểm ở phiên
+            sau. Nới bây giờ là đoán, và nới quá thì bắn vào chỗ trống.
+          </td>
+        </tr>
+        <tr>
+          <td><code>trainingLatchGrace</code> = 10 phút</td>
+          <td>
+            Sau V1 thì nhân vật đứng trên bãi 10 phút là đang ĐÁNH chứ không phải đang kẹt, nên chốt
+            này không còn là chi phí. Nếu phiên sau vẫn thấy nhân vật đứng im trên bãi thì mới nên
+            siết.
+          </td>
+        </tr>
+        <tr>
+          <td>Ngưỡng lui 300‰ và ngưỡng thuốc 900‰</td>
+          <td>
+            Số liệu cho thấy nhân vật thật sự bị đánh xuống 1–15‰, nhưng nguyên nhân là nó không
+            đánh trả được (V1) chứ không phải ngưỡng sai. Sửa ngưỡng bây giờ là chữa triệu chứng của
+            một lỗi vừa được chữa ở gốc.
+          </td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<footer>
+  Nền tảng: commit daa3088 · Mã: 7 tệp, +334/−29 · Dữ liệu: 16/160 PT, 32 dòng ·
+  <code>ACCOUNTPACK_OK records=960</code> · go build sạch · go vet sạch ·
+  không thêm tệp test · không có hàm vá đè
+</footer>
+
+</div>

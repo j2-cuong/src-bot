@@ -229,7 +229,21 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	// admission còn hiệu lực nên có đáy — tuyến luyện cấp mất quyền tuyển là cổng
 	// tự mở. onboardingRecovery vẫn thắng: một nhân vật chưa mặc xong đồ mà kẹt ở
 	// map không an toàn thì về nhà mới là việc đúng.
-	if b.training != nil && b.training.BlocksLeaderTeleport() && !onboardingRecovery {
+	// OwnsDestination chứ không phải BlocksLeaderTeleport, và chỉ vế NHẬP MÔN
+	// mới được miễn.
+	//
+	// BlocksLeaderTeleport trả false cho mọi THÀNH VIÊN (nó sinh ra để không
+	// chặn Càn Khôn Phù gọi về đội trưởng), nên dùng nó ở đây tương đương với
+	// việc không có cổng nào cả: chuyến về thôn kéo thẳng thành viên ra khỏi bãi
+	// luyện giữa lúc đang train. Xem TrainingController.OwnsDestination để biết
+	// số liệu.
+	//
+	// Vế "còn việc đồ mà đang ở ngoài vùng an toàn" của safeZoneWorkRecovery
+	// KHÔNG được miễn cổng này: nó không hữu hạn — mỗi lượt chế đồ lại sinh
+	// nguyên liệu mới để cường hoá — nên cho nó cầm phanh là mở đúng cái van
+	// gây dao động. Vế nhập môn thì hữu hạn, và một nhân vật chưa mặc xong đồ
+	// mà kẹt ngoài vùng an toàn thì về nhà mới là việc đúng.
+	if b.training != nil && b.training.OwnsDestination() && !b.onboardingProgressionBlocked() {
 		return taskParked("training_route_owns_destination")
 	}
 	// Vừa tới map này thì chưa được đi ngay. Xem ghi chú ở homeReturnMapSettle.

@@ -258,6 +258,15 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 			"scan_input_reject", selection.InputReject,
 			"reject_identity", selection.Reject.Identity,
 			"reject_stale", selection.Reject.Stale,
+			// Sáu ô con của reject_stale. Vòng 26/08 phải đọc mã nguồn server
+			// mới biết "stale" thật ra là cờ bảo hộ hết hạn; từ đây log nói
+			// thẳng. Xem gscombat.TargetRejectTally.
+			"reject_stale_position", selection.Reject.StalePosition,
+			"reject_stale_camp", selection.Reject.StaleCamp,
+			"reject_stale_identity", selection.Reject.StaleIdentity,
+			"reject_stale_vitals", selection.Reject.StaleVitals,
+			"reject_dead_protected", selection.Reject.DeadOrProtected,
+			"reject_unattackable", selection.Reject.Unattackable,
 			"reject_hostility", selection.Reject.Hostility,
 			"reject_relation", selection.Reject.Relation,
 			"reject_leash", selection.Reject.Leash,
