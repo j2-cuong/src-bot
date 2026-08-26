@@ -230,7 +230,12 @@ func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation 
 	}
 	target := plan.Target
 	distance := phase6DistanceSquared(snapshot.Character.Position, target.Position)
-	if plan.IgnoreDistance || distance <= phase6DistanceSquaredLimit(plan.RangeMPS) {
+	// Cùng một thước với cổng ra đòn: xem phase6ClientCastRangeMPS. Nếu nhánh
+	// tiến vào công nhận "đã trong tầm" ở 100% tầm mà nhánh ra đòn chỉ chấp nhận
+	// 90%, thì chân dừng ở vành ngoài còn tay thì không bao giờ bắn — hai thước
+	// đo lệch nhau, đúng kiểu livelock đã gặp ở các vòng trước.
+	if plan.IgnoreDistance || distance <= phase6DistanceSquaredLimit(
+		phase6ClientCastRangeMPS(plan.RangeMPS)) {
 		if snapshot.Character.MountedKnown && snapshot.Character.Mounted &&
 			!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route) {
 			return taskReadyWithLeases("combat_dismount_due", []LeaseKind{LeaseMovement})
@@ -310,7 +315,12 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 	}
 	b.claimMovementLease(TaskIDFutureCombatApproach, context)
 	distance := phase6DistanceSquared(snapshot.Character.Position, plan.Target.Position)
-	if plan.IgnoreDistance || distance <= phase6DistanceSquaredLimit(plan.RangeMPS) {
+	// Cùng một thước với cổng ra đòn: xem phase6ClientCastRangeMPS. Nếu nhánh
+	// tiến vào công nhận "đã trong tầm" ở 100% tầm mà nhánh ra đòn chỉ chấp nhận
+	// 90%, thì chân dừng ở vành ngoài còn tay thì không bao giờ bắn — hai thước
+	// đo lệch nhau, đúng kiểu livelock đã gặp ở các vòng trước.
+	if plan.IgnoreDistance || distance <= phase6DistanceSquaredLimit(
+		phase6ClientCastRangeMPS(plan.RangeMPS)) {
 		// Once pursuit has started, reaching cast range is not permission to cut
 		// the run short. Finish the admitted movement first; casting starts only
 		// on a later scheduler pass after Mover is idle and the lease is released.
@@ -366,7 +376,8 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "combat_leash_break"}
 	}
 	character := snapshot.Character
-	destination, ok := b.phase6CombatApproachDestination(character.Position, plan.Target.Position, plan.RangeMPS)
+	destination, ok := b.phase6CombatApproachDestination(character.Position, plan.Target.Position,
+		phase6ClientCastRangeMPS(plan.RangeMPS))
 	if !ok {
 		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "combat_position_unstable",
 			BlockReason: "self_or_target_position_invalid"}

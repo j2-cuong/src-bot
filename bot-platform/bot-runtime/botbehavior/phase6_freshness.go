@@ -262,6 +262,16 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 			"reject_relation", selection.Reject.Relation,
 			"reject_leash", selection.Reject.Leash,
 			"reject_approach", selection.Reject.Approach,
+			// Ai đang cầm hai làn. Vòng 26/08 phải đối chiếu tay
+			// TASK_SCHEDULER_LEASE_CHANGE với PK_IDLE_NO_TARGET mới nối được
+			// "đứng im" với "một tác vụ khác đang ôm làn".
+			"movement_owner", b.phase6MovementLeaseOwner(),
+			"item_owner", b.phase6ItemLeaseOwner(),
+			// training_detail nói tuyến luyện cấp chặn ở đâu; cột này nói tuyến
+			// đó CÓ QUYỀN chặn hay không. Từ vòng này, admission hỏng = không có
+			// quyền (xem TrainingController.OwnsCombatAdmission).
+			"training_owns_admission", b.training != nil &&
+				b.training.OwnsCombatAdmission(snapshot),
 			"survival_mode", b.phase6Survival.mode.String(),
 			"outbound", false)
 		return
@@ -271,21 +281,55 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 	if b.scheduler != nil {
 		movementOwner = string(b.scheduler.Leases().MovementLease.Owner)
 	}
+	// Ba cột mới trả lời thẳng ba câu hỏi mà vòng 26/08 phải suy luận bằng tay.
+	//
+	// in_formation: "đánh con này có phải là rời đội hình không". Nếu nó true mà
+	// dòng này vẫn xuất hiện thì cổng tập hợp KHÔNG còn là thủ phạm — đỡ được
+	// đúng cái nhầm lẫn đã kéo dài bốn vòng.
+	//
+	// cast_range_mps / client_cast_range_mps: cổng ra đòn dùng 90% tầm (xem
+	// phase6ClientCastRangeMPS). In cả hai cạnh distance_sq để đọc được ngay
+	// "đứng đủ gần chưa" mà không phải tra bảng chiêu.
+	//
+	// needs_dismount: phân biệt "ngồi trên ngựa nên không đánh" với "đã xuống
+	// ngựa rồi mà vẫn không đánh". Hai cái đó trước đây cùng ra combat_mounted.
+	castRange := phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route)
 	b.log.Event("PK_IDLE_WITH_TARGET",
 		"stage", stage,
 		"block_reason", reason,
 		"training_detail", b.phase6TrainingDetail(),
 		"target_npc_id", target.ID,
 		"distance_sq", phase6DistanceSquared(snapshot.Character.Position, target.Position),
+		"cast_range_mps", castRange,
+		"client_cast_range_mps", phase6ClientCastRangeMPS(castRange),
+		"in_formation", b.phase6InFormationCombatTarget(snapshot, now),
 		"mounted", snapshot.Character.Mounted,
+		"route_fights_mounted", phase6CanFightMounted(
+			snapshot.Character.Faction, snapshot.Character.Route),
+		"needs_dismount", b.phase6CastNeedsDismount(snapshot, now, reason),
 		"safe_zone", snapshot.Character.SafeZone,
 		"mover_busy", moverBusy,
 		"movement_owner", movementOwner,
+		"item_owner", b.phase6ItemLeaseOwner(),
 		"engaged_claimed", b.phase6EngagedClaimed,
 		"cast_pending", b.phase6CombatAttemptPending(),
 		"survival_mode", b.phase6Survival.mode.String(),
 		"aura_confirmed", b.phase6AuraConfirmedPeriod != "",
 		"outbound", false)
+}
+
+func (b *Bot) phase6MovementLeaseOwner() string {
+	if b == nil || b.scheduler == nil {
+		return ""
+	}
+	return string(b.scheduler.Leases().MovementLease.Owner)
+}
+
+func (b *Bot) phase6ItemLeaseOwner() string {
+	if b == nil || b.scheduler == nil {
+		return ""
+	}
+	return string(b.scheduler.Leases().ItemLease.Owner)
 }
 
 // phase6TrainingDetail in ra trạng thái tuyến luyện cấp kèm mỗi dòng idle.

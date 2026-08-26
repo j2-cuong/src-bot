@@ -1351,6 +1351,29 @@ func (scheduler *TaskScheduler) canPreempt(candidate, holder TaskID) bool {
 	if holderState.Status == TaskStatusRunning || holderState.Status == TaskStatusFailedSafe {
 		return false
 	}
+	// Một lượt việc vật phẩm sở hữu CẢ TAY LẪN CHÂN cho tới khi xong.
+	//
+	// Làn vật phẩm và làn di chuyển của cùng một tác vụ là hai nửa của MỘT
+	// chuyến đi: nó phải tới đúng quầy rồi mới giao dịch được. Giật riêng làn di
+	// chuyển ra là cắt đôi chuyến đi đó — tác vụ vẫn giữ giao dịch, vẫn phải tới
+	// đúng quầy ấy, nhưng nhân vật bị kéo sang một góc khác của thành và nhịp
+	// sau phải đi lại từ đầu.
+	//
+	// Bản trước chỉ bảo vệ lúc holder ở WAITING_RECEIPT, hoặc lúc nó có
+	// PendingOperation. Cái khe còn lại — holder vừa trả READY/COOLDOWN giữa hai
+	// bước mà chân vẫn đang trên đường — là chỗ rò. Đo trên log 26/08/2026:
+	// 671 dòng MOVE_STOP reason=movement_lease_preempted, trong đó 378 cắt ngang
+	// CRAFT_CURRENT_LEVEL_EQUIPMENT (ưu tiên 960) bởi những tác vụ vật phẩm ưu
+	// tiên cao hơn nhưng đi tới NPC khác: REPAIR_EQUIPMENT 1000,
+	// CLAIM_DAILY_ENERGY 990, EQUIP_NEW_EQUIPMENT 985, CLAIM_CRAFT_MATERIALS 980.
+	// Mỗi lần giật là một quầy khác, và cộng lại thành đúng cảnh người vận hành
+	// mô tả: nhân vật chạy vòng quanh Tạp Hoá Long Môn Trấn mà không xong việc gì.
+	//
+	// Đáy chống ghim không đổi: watchdog lease vật phẩm vẫn gọi
+	// ForgeController.AbandonOverdue, và TASK_WATCHDOG_TIMEOUT vẫn thu hồi lượt.
+	if scheduler.leases.ItemLease.Owner == holder && scheduler.leases.MovementLease.Owner == holder {
+		return false
+	}
 	if holderState.Status == TaskStatusWaitingReceipt {
 		// Item and dialog receipts are atomic. Pure movement/action waits are
 		// interruptible so event or organization work can take ownership.
@@ -1444,6 +1467,25 @@ func (scheduler *TaskScheduler) cancelTask(id TaskID, now time.Time, reason stri
 func (scheduler *TaskScheduler) preemptOwner(holder, candidate TaskID, now time.Time) {
 	oldState, exists := scheduler.states[holder]
 	oldState = cloneTaskRuntimeState(oldState)
+	// Bắt THẲNG lúc một chuyến đi bị cắt đôi.
+	//
+	// Hiện tượng người vận hành thấy — "chạy tới quầy xong bỏ đi rồi quay lại" —
+	// nằm rải trong ba loại dòng khác nhau: MOVE_STOP reason=movement_lease_preempted
+	// nói chân dừng, TASK_SCHEDULER_LEASE_CHANGE nói làn đổi chủ, và
+	// TASK_STATE_CHANGE nói tác vụ bị park. Nối ba thứ đó bằng tay là việc đã
+	// làm bốn vòng liền. Một dòng nói đủ cả ba, kèm ai giành và giành sau bao lâu.
+	if scheduler.leases.MovementLease.Owner == holder && scheduler.log != nil {
+		scheduler.log.Event("MOVE_LEASE_PREEMPTED",
+			"holder", string(holder),
+			"holder_priority", oldState.Priority,
+			"holder_status", string(oldState.Status),
+			"holder_pending_operation", oldState.PendingOperation,
+			"candidate", string(candidate),
+			"candidate_priority", scheduler.states[candidate].Priority,
+			"held_ms", now.Sub(scheduler.leases.MovementLease.AcquiredAt).Milliseconds(),
+			"item_owner", string(scheduler.leases.ItemLease.Owner),
+			"outbound", false)
+	}
 	scheduler.releaseOwner(holder)
 	if !exists {
 		return

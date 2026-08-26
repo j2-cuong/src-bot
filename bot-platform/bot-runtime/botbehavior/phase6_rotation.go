@@ -317,7 +317,16 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, allowOu
 		}
 		rangeMPS := b.phase6RotationRangeMPS(rule, profile)
 		if !rule.IgnoreDistance && rangeMPS > 0 &&
-			!phase6WithinRange(character.Position, target.Position, rangeMPS) && !allowOutOfRange {
+			!phase6WithinRange(character.Position, target.Position,
+				phase6ClientCastRangeMPS(rangeMPS)) && !allowOutOfRange {
+			// Đặt TÊN cho lý do này. "Có mục tiêu nhưng ngoài tầm mọi chiêu" và
+			// "vòng chiêu không có rule nào sẵn sàng" là hai tình huống khác
+			// hẳn nhau: cái đầu cần tiến vào, cái sau chỉ cần chờ hồi chiêu.
+			// Trước đây cả hai cùng ra "rotation_no_rule_ready" rồi bị
+			// phase6CombatCastPlanUncached nuốt thành "no_phase6_cast_driver_active".
+			if blockedStatus == TaskStatusNotApplicable && blockedReason == "rotation_no_rule_ready" {
+				blockedReason = "rotation_target_out_of_range"
+			}
 			continue
 		}
 		if target.ID > 0x7fffffff {
@@ -777,6 +786,32 @@ func (b *Bot) phase6RotationHoldTarget(npcID uint32, selectedAt time.Time) {
 // đều có chiêu tầm 640–800. Nhân vật phải chạy sát thêm 120–280 MPS mới chịu ra
 // đòn, và trên bãi đông thì quãng đó là vài giây đứng im mỗi lần đổi mục tiêu —
 // đúng hiện tượng "phạm vi đánh quái quá hẹp" ở mục 7.
+// phase6ClientCastRangeMPS áp đúng biên an toàn mà CLIENT GỐC dùng khi tự đánh.
+//
+// Tính năng tự đánh của client (Ctrl+F, AutoAi trong kautoai.cpp) không bắn ở
+// mép tầm. libscriptfuns_ai.cpp:69 thu tầm lại còn 90% trước khi cho phép:
+//
+//	nAttackRadius = min(spSkill->GetAttackRadius() * 9 / 10, nAttackRadius);
+//
+// Lý do nằm ở phía server: KSkillCast kiểm `nDistance <= GetAttackRadius()` tại
+// THỜI ĐIỂM XỬ LÝ gói (kskillcast.cpp:246), còn mục tiêu thì vẫn đang chạy suốt
+// quãng gói bay và suốt vòng đồng bộ round-robin mà bot dùng để đọc vị trí nó.
+// Bắn đúng ở mép tầm là bắn vào một khoảng cách đã hết hạn — server trả
+// KE_FIGHTSKILL_USEFAILED và cả nhịp đó mất trắng.
+//
+// Đo trên log 26/08/2026: 24 trong 99 dòng COMBAT_CAST_TERMINAL là
+// terminal=FAILURE reason=opcode_89, tức gần một phần tư số đòn đã gửi bị server
+// từ chối.
+//
+// Chỉ thu ở CỔNG RA ĐÒN. Điểm dừng khi tiến vào vẫn tính theo tầm đầy đủ trừ
+// phase6CombatApproachMargin, nên nhân vật không phải chạy sát thêm.
+func phase6ClientCastRangeMPS(rangeMPS uint32) uint32 {
+	if rangeMPS == 0 {
+		return 0
+	}
+	return rangeMPS * 9 / 10
+}
+
 func (b *Bot) phase6RotationRangeMPS(rule gsfightplan.RotationRule, profile gsfightplan.SkillProfile) uint32 {
 	rangeMPS := uint32(rule.AttackRadiusMPS)
 	if rangeMPS == 0 {

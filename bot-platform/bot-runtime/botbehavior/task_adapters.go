@@ -2683,7 +2683,11 @@ func forgeStationWaitLeases(b *Bot, now time.Time) []LeaseKind {
 	if b.mover != nil && b.mover.Busy() {
 		return []LeaseKind{LeaseMovement}
 	}
-	if b.forge != nil && b.forge.StandingAtStation(now) {
+	// StationErrandActive chứ không phải StandingAtStation: xem ghi chú ở
+	// ForgeController.StationErrandActive. Cái khe giữa hai chặng đường — Mover
+	// đã idle mà chân chưa tới quầy — là chỗ FOLLOW_LEADER cướp làn và kéo nhân
+	// vật đi, rồi nhịp sau tác vụ này lại phải đi lại từ đầu.
+	if b.forge != nil && b.forge.StationErrandActive(now) {
 		return []LeaseKind{LeaseMovement}
 	}
 	return []LeaseKind{}
@@ -2707,10 +2711,23 @@ func (b *Bot) craftControllerLeases() []LeaseKind {
 
 func (b *Bot) craftControllerRetainedLeases() []LeaseKind {
 	leases := []LeaseKind{LeaseItem}
-	if b.mover.Busy() {
+	if b.mover.Busy() || b.craftStationErrandActive() {
 		leases = append(leases, LeaseMovement)
 	}
 	return leases
+}
+
+// craftStationErrandActive cho biết chuyến đi tới quầy chế đồ còn dở dang.
+//
+// Cùng một luật với ForgeController.StationErrandActive, và cùng một lý do:
+// giữ làn theo CHUYẾN ĐI chứ không theo chặng đang chạy. Đo trên log
+// 26/08/2026, CRAFT_CURRENT_LEVEL_EQUIPMENT là tác vụ bị cắt ngang nhiều nhất
+// (378/671 dòng MOVE_STOP reason=movement_lease_preempted) và cũng là tác vụ
+// giành lại làn nhiều thứ hai (8.409 lần) — đúng vòng "đi rồi bị kéo về rồi đi
+// lại" mà người vận hành thấy là HoắcĐô chạy vòng quanh Tạp Hoá Long Môn Trấn.
+func (b *Bot) craftStationErrandActive() bool {
+	return b != nil && b.crafter != nil && b.crafter.Busy() &&
+		b.crafter.waiting == craftWaitNone && b.crafter.hasSelected && !b.crafter.stationReady
 }
 
 func (b *Bot) craftStationWait(now time.Time) (string, time.Time, bool) {

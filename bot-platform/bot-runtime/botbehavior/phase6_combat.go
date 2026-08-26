@@ -126,12 +126,25 @@ func (b *Bot) phase6CombatCastPlanUncached(snapshot ServerSnapshot, now time.Tim
 	blockedStatus := TaskStatusNotApplicable
 	blockedReason := ""
 	hasBlocked := false
+	// idleReason giữ lại lý do của driver trả NotApplicable ĐẦU TIÊN.
+	//
+	// Vì sao cần: NotApplicable của rotation KHÔNG phải lúc nào cũng có nghĩa
+	// "hoạt động này không cần đánh". Nó cũng là kết quả khi vòng chiêu chạy hết
+	// mà không rule nào qua cổng — ví dụ mục tiêu nằm ngoài tầm mọi chiêu. Bản
+	// trước vứt lý do đó đi và trả về "no_phase6_cast_driver_active", một cái
+	// tên không nói gì cả. Đo trên log 26/08/2026: 9 trong 35 dòng
+	// PK_IDLE_WITH_TARGET mang đúng chuỗi đó — tức đã CÓ địch trong tay mà log
+	// vẫn khai là "không có driver nào hoạt động".
+	idleReason := ""
 	for _, driver := range b.phase6CastDrivers {
 		plan, status, reason := driver.Plan(snapshot, now)
 		switch status {
 		case TaskStatusReady:
 			return plan, TaskStatusReady, ""
 		case TaskStatusNotApplicable:
+			if idleReason == "" && reason != "" {
+				idleReason = reason
+			}
 			continue
 		default:
 			// A blocked driver commonly returns a zero plan because it has not
@@ -148,6 +161,9 @@ func (b *Bot) phase6CombatCastPlanUncached(snapshot ServerSnapshot, now time.Tim
 	}
 	if hasBlocked {
 		return blocked, blockedStatus, blockedReason
+	}
+	if idleReason != "" {
+		return Phase6CastPlan{}, TaskStatusNotApplicable, idleReason
 	}
 	return Phase6CastPlan{}, TaskStatusNotApplicable, "no_phase6_cast_driver_active"
 }

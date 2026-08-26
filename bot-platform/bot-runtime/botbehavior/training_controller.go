@@ -307,6 +307,7 @@ type TrainingController struct {
 	spotCursor             int
 	spotEnteredAt          time.Time
 	spotClearSince         time.Time
+	spotHoldLogAt          time.Time
 	// Cổng tập hợp đội, xem trainingRosterGatherGiveUp.
 	rosterGatherSince time.Time
 	// rosterGatheredSince là mốc đội hình bắt đầu đủ LIÊN TỤC. Đồng hồ chờ chỉ
@@ -441,7 +442,21 @@ func (c *TrainingController) Observe(snapshot ServerSnapshot, now time.Time) {
 	}
 	if c.phase != trainingPhaseActive {
 		if !admission.selfLeader && c.phase == trainingPhaseFollowing {
-			c.ready = c.followerRallyAvailable(now) && c.configuredRosterWithinLeaderLeash()
+			// Thành viên sẵn sàng đánh khi CHÍNH NÓ đã đứng đúng chỗ: cùng map
+			// với đội trưởng và trong dây xích quanh đội trưởng.
+			//
+			// Bản trước đòi followerRallyAvailable(), tức đòi đội trưởng đã công
+			// bố rally. Đó là một phụ thuộc cứng vào việc đội trưởng đi trọn
+			// chuyến của nó, và nó hỏng đúng lúc quan trọng nhất. Đo trên log
+			// 26/08/2026: chỉ 3 dòng TRAINING_RALLY_READY trong 24 phút cho 36
+			// nhân vật, nên gần như mọi thành viên đều CombatReady()=false vĩnh
+			// viễn — đúng "PT Tây Độc các nhân vật trừ đội trưởng không đánh một
+			// chút nào cả" ở mục 7.
+			//
+			// Rally vẫn được dùng khi có: nó là bằng chứng mạnh hơn (đội trưởng
+			// đã tới đúng mốc bãi). Đứng cạnh đội trưởng là bằng chứng yếu hơn
+			// nhưng đủ, và quan trọng là nó KHÔNG phụ thuộc vào ai khác.
+			c.ready = c.followerRallyReady(now) || c.followerAtLeaderPost()
 			return
 		}
 		c.ready = false
@@ -459,6 +474,38 @@ func (c *TrainingController) CombatReady() bool {
 		(c.phase == trainingPhaseActive || c.phase == trainingPhaseFollowing && !c.admission.selfLeader)
 }
 
+// CombatAnchor trả về CHỖ ĐỨNG luyện cấp đang được giao, để dùng làm tâm của
+// vành đánh.
+//
+// Đây là cách plugin tự đánh của client làm (TuDongDanh.lua): nó neo vành vào
+// auto_fight_pos — một toạ độ CỐ ĐỊNH — rồi bỏ mọi mục tiêu nằm ngoài
+// keep_range tính từ toạ độ đó. Bot đang neo vào VỊ TRÍ ĐỘI TRƯỞNG, và đó là
+// hai khác biệt thật:
+//
+//	Một: vành neo vào đội trưởng thì TRÔI theo đội trưởng. Đội trưởng nhích dần
+//	trong lúc đánh, vành nhích theo, cả PT loang dần ra khỏi bãi.
+//
+//	Hai: vành neo vào đội trưởng cần GÓI TIN mới biết tâm ở đâu. Mất dấu đội
+//	trưởng là mất luôn vành — đúng đường sinh ra combat_leader_anchor_unknown và
+//	scan_input_reject=leader_position_stale. Một toạ độ cấu hình thì không bao
+//	giờ cũ và không bao giờ mất.
+//
+// Chỉ trả về khi nhân vật đang đứng đúng map của bãi. Ngoài bãi (PK, hoạt động)
+// thì không có chỗ đứng nào và nơi gọi tự lui về mốc đội trưởng.
+func (c *TrainingController) CombatAnchor() (mapdata.Point, bool) {
+	if c == nil || !c.Enabled() || c.bot == nil || c.bot.world == nil {
+		return mapdata.Point{}, false
+	}
+	target, ok := c.admission.target, c.admission.valid
+	if !ok && c.DestinationLatched() {
+		target, ok = c.latchedTarget, true
+	}
+	if !ok || target.MapID == 0 || c.bot.world.MapTemplateID() != target.MapID {
+		return mapdata.Point{}, false
+	}
+	return target.Anchor, true
+}
+
 // OwnsCombatAdmission cho biết tuyến luyện cấp có đang CẦM LÁI nhân vật không.
 //
 // Enabled() chỉ nói cấu hình có bật luyện cấp; nó đúng cả khi nhân vật đang
@@ -469,6 +516,23 @@ func (c *TrainingController) CombatReady() bool {
 //
 // Một hoạt động đang chạy thì hoạt động đó mới là chủ; tuyến luyện cấp lui về
 // và không có quyền phát biểu về việc có được đánh hay không.
+// Cùng một lý do, một bậc nữa: admission KHÔNG hợp lệ cũng là "không cầm lái".
+//
+// Một admission hỏng nghĩa là tuyến luyện cấp không có bãi, không có rally,
+// không có điểm đến — nó đang không điều khiển nhân vật đi đâu cả. Vẫn để nó
+// phủ quyết mọi đòn đánh là để một tác vụ đã nghỉ việc khoá chân người khác.
+//
+// Đo trên log 26/08/2026: 705 trong 844 dòng PK_IDLE_NO_TARGET mang
+// training_detail=training_admission_invalid:* — item_workflow_in_flight (127),
+// personal_item_work_actionable (169), personal_progression_pending (98),
+// kin/tong_membership_incomplete (114), event_manual_missing (43)... Không lý do
+// nào trong số đó nói nhân vật đang bận DI CHUYỂN theo tuyến; chúng chỉ nói nó
+// chưa đủ điều kiện để ĐƯỢC GIAO một bãi luyện. Hai câu hỏi khác nhau, một cái
+// cổng — đúng kiểu hai thước đo lệch nhau đã gây livelock ở các vòng trước.
+//
+// DestinationLatched giữ lại phần đúng: nhân vật đang ĐỨNG trên bãi luyện nhờ
+// một admission vừa hợp lệ gần đây thì tuyến vẫn còn quyền, kể cả khi admission
+// vừa rơi xuống false một nhịp.
 func (c *TrainingController) OwnsCombatAdmission(snapshot ServerSnapshot) bool {
 	if c == nil || !c.Enabled() {
 		return false
@@ -476,7 +540,7 @@ func (c *TrainingController) OwnsCombatAdmission(snapshot ServerSnapshot) bool {
 	if state := snapshot.ActivityState(); state.Known && !state.Normal() {
 		return false
 	}
-	return true
+	return c.admission.valid || c.DestinationLatched()
 }
 
 func (c *TrainingController) TargetingActive() bool {
@@ -1162,17 +1226,45 @@ func (c *TrainingController) authoritativeConfiguredTeam(snapshot ServerSnapshot
 // PT theo vòng tròn, mỗi PT một chỗ đứng. Dùng khi coordinator chưa dựng xong
 // catalog tổ chức, để nhân vật không phải đứng chờ cấu hình mới biết đi đâu.
 func trainingDestinationFor(level uint8, teamNumber uint16) (trainingDestination, bool) {
+	spots := trainingFallbackSpots(level, teamNumber)
+	if len(spots) == 0 {
+		return trainingDestination{}, false
+	}
+	return trainingDestinationAtSpot(spots, 0)
+}
+
+// trainingFallbackSpots trả về TOÀN BỘ chỗ đứng của bãi lui, không phải mỗi chỗ
+// đầu tiên.
+//
+// Bản cũ dựng đúng một `{Ground: g, Spot: 0}`. Mà mỗi bãi trong bảng gốc có 2–3
+// chỗ đứng, và advanceSpotIfClear thì thoát ngay ở `len(c.spots) <= 1`. Hệ quả:
+// một PT rơi sang đường lui bị ghim vĩnh viễn ở chỗ đứng số 0 — dọn sạch cụm quái
+// ở đó rồi đứng nhìn chỗ trống chờ hồi sinh, không bao giờ chạy sang toạ độ kế
+// tiếp của chính cái bãi nó đang đứng.
+//
+// Đo trên log 26/08/2026: 56 dòng TRAINING_SPOT_BOARD_FALLBACK
+// reason=board_has_no_allocation, và cả phiên chỉ có 2 dòng
+// TRAINING_SPOT_ADVANCED trên 307 dòng TRAINING_SPOT_PLAN. Vòng bãi gần như
+// không chạy lần nào.
+func trainingFallbackSpots(level uint8, teamNumber uint16) []trainingSpotRef {
 	bracket := trainingBracketFor(level)
 	if bracket == trainingBracketNone || teamNumber == 0 {
-		return trainingDestination{}, false
+		return nil
 	}
 	table := trainingGroundTables[bracket]
 	if len(table) == 0 {
-		return trainingDestination{}, false
+		return nil
 	}
-	ground := uint16(int(teamNumber-1) % len(table))
-	return trainingDestinationAtSpot(
-		[]trainingSpotRef{{Bracket: bracket, Ground: ground, Spot: 0}}, 0)
+	index := uint16(int(teamNumber-1) % len(table))
+	ground, ok := trainingGroundFor(trainingGroundRef{Bracket: bracket, Index: index})
+	if !ok {
+		return nil
+	}
+	spots := make([]trainingSpotRef, 0, len(ground.Spots))
+	for spot := range ground.Spots {
+		spots = append(spots, trainingSpotRef{Bracket: bracket, Ground: index, Spot: uint16(spot)})
+	}
+	return spots
 }
 
 // trainingDestinationAtSpot dựng điểm đến từ danh sách chỗ đứng của PT và con
@@ -1235,12 +1327,38 @@ func (c *TrainingController) resolveDestination(level uint8, now time.Time,
 	}
 	if !ok || len(spots) == 0 {
 		// Bảng chưa chia cho PT này (chưa từng đi luyện, hoặc suất đã hết hạn):
-		// bỏ luôn phần chia cũ, nếu không vòng bãi sẽ xoay trên một danh sách
-		// không còn khớp với điểm đến đang dùng.
-		c.spots = nil
-		c.spotRevision = 0
-		c.spotCursor = 0
-		fallback, fallbackOK := trainingDestinationFor(level, teamNumber)
+		// lui về bãi tính theo số PT — nhưng vẫn phải nhận ĐỦ chỗ đứng của bãi
+		// đó, nếu không vòng bãi đứng im.
+		//
+		// Bản cũ xoá trắng c.spots ở đây rồi trả về đúng một điểm. Danh sách
+		// rỗng làm advanceSpotIfClear thoát ngay ở `len(c.spots) <= 1`, nên PT
+		// dọn sạch cụm quái quanh chỗ đứng số 0 rồi đứng đó tới hết phiên. Xem
+		// trainingFallbackSpots.
+		fallbackSpots := trainingFallbackSpots(level, teamNumber)
+		if len(fallbackSpots) == 0 {
+			c.spots = nil
+			c.spotRevision = 0
+			c.spotCursor = 0
+			return trainingDestination{}, false
+		}
+		if !sameTrainingSpots(c.spots, fallbackSpots) {
+			// Revision 0 là mã của đường lui: publishedSpotCursor đòi
+			// rally.spotRevision khớp, nên follower sẽ không nhận nhầm con trỏ
+			// của một bảng chia thật.
+			c.applySpotPlan(fallbackSpots, 0, now)
+		}
+		cursor := c.spotCursor
+		if cursor < 0 || cursor >= len(fallbackSpots) {
+			cursor = 0
+			c.spotCursor = 0
+		}
+		// Thành viên bám con trỏ đội trưởng công bố, y như nhánh bảng chia —
+		// nếu không thì đội trưởng xoay bãi còn cả PT vẫn nhắm chỗ đứng cũ.
+		if index, adopted := c.publishedSpotCursor(0, now); adopted {
+			cursor = index
+			c.spotCursor = index
+		}
+		fallback, fallbackOK := trainingDestinationAtSpot(fallbackSpots, cursor)
 		// Đường lui này chia bãi bằng `(teamNumber-1) % số bãi`, tức MỘT CÔNG
 		// THỨC KHÁC HẲN bảng điều phối. Nếu đội trưởng còn giữ suất bảng mà
 		// follower đã rơi sang đường lui (hoặc ngược lại), hai người ra hai bãi
@@ -1343,6 +1461,7 @@ func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now tim
 	}
 	if len(c.spots) <= 1 {
 		// PT chỉ được một chỗ đứng: đứng yên dọn cụm đó, quái hồi thì dọn tiếp.
+		c.logSpotHold(now, "single_spot_allocation", 0, len(c.spots))
 		return false
 	}
 	if c.spotEnteredAt.IsZero() {
@@ -1351,10 +1470,12 @@ func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now tim
 	remaining, counted := c.hostileNPCsNearSpot(snapshot, now)
 	switch {
 	case !counted:
+		c.logSpotHold(now, "npc_count_unavailable", remaining, len(c.spots))
 		return false
 	case remaining > 0:
 		c.spotClearSince = time.Time{}
 		if now.Sub(c.spotEnteredAt) < trainingSpotMaxDwell {
+			c.logSpotHold(now, "cluster_not_cleared", remaining, len(c.spots))
 			return false
 		}
 	default:
@@ -1388,6 +1509,42 @@ func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now tim
 			"remaining_npcs", remaining, "outbound", false)
 	}
 	return true
+}
+
+// logSpotHold nói VÌ SAO vòng bãi chưa xoay sang toạ độ kế tiếp.
+//
+// Vì sao cần: advanceSpotIfClear trả false ở năm chỗ khác nhau và im lặng ở cả
+// năm. Hệ quả là "đánh xong không chạy sang chỗ khác" không để lại dấu vết nào
+// — cả phiên 26/08/2026 chỉ có 2 dòng TRAINING_SPOT_ADVANCED trên 307 dòng
+// TRAINING_SPOT_PLAN, và không có cách nào biết đó là do bãi hết quái chậm, do
+// đường lui chỉ cấp một chỗ đứng, hay do cổng đội hình chặn.
+//
+// Một dòng mỗi 30 giây mỗi nhân vật, và chỉ người dẫn tuyến mới sinh ra nó.
+func (c *TrainingController) logSpotHold(now time.Time, reason string, remaining, spotCount int) {
+	if c == nil || c.bot == nil || c.bot.log == nil {
+		return
+	}
+	if !c.spotHoldLogAt.IsZero() && now.Sub(c.spotHoldLogAt) < 30*time.Second {
+		return
+	}
+	c.spotHoldLogAt = now
+	dwellMS := int64(-1)
+	if !c.spotEnteredAt.IsZero() {
+		dwellMS = now.Sub(c.spotEnteredAt).Milliseconds()
+	}
+	c.bot.log.Event("TRAINING_SPOT_HOLD",
+		"team_number", c.bot.config.TeamNumber,
+		"reason", reason,
+		"remaining_npcs", remaining,
+		"spot_count", spotCount,
+		"spot_index", c.spotCursor,
+		"spot_revision", c.spotRevision,
+		"map_id", c.admission.target.MapID,
+		"anchor_x", c.admission.target.Anchor.X,
+		"anchor_y", c.admission.target.Anchor.Y,
+		"dwell_ms", dwellMS,
+		"max_dwell_ms", trainingSpotMaxDwell.Milliseconds(),
+		"outbound", false)
 }
 
 // hostileNPCsNearSpot đếm quái còn sống trong phạm vi cố định quanh chỗ đứng.
@@ -1771,10 +1928,10 @@ func (c *TrainingController) reconcileRepeat(context TaskContext) TaskEvaluation
 	if !c.admission.selfLeader {
 		return taskNotApplicable("training_follower_uses_follow_leader")
 	}
-	if !c.configuredRosterWithinLeaderLeash() {
-		return taskWaitingExternal("training_roster_gathering")
-	}
-	if !c.CombatReady() {
+	// Cùng một luật với stepRepeat: vòng bãi chỉ cần "mình là người dẫn và đang
+	// đứng trên bãi của mình". Cổng đội hình gác việc ĐÁNH, không gác việc chọn
+	// chỗ đứng trên chính cái bãi đã được giao.
+	if c.phase != trainingPhaseActive {
 		return taskParked("training_combat_not_active")
 	}
 	if c.hasCombatTarget(context.Now) || c.bot.phase6CombatAttemptPending() {
@@ -1815,11 +1972,25 @@ func (c *TrainingController) stepRepeat(context TaskStepContext) TaskStepResult 
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "training_repeat_not_leader", BlockReason: c.AdmissionBlockReason()}
 	}
-	if !c.configuredRosterWithinLeaderLeash() {
-		return TaskStepResult{Status: TaskStatusWaitingExternal,
-			TriggerReason: "training_roster_gathering", BlockReason: "configured_roster_not_within_leash"}
-	}
-	if !c.CombatReady() {
+	// Vòng bãi CHỈ cần ba điều kiện: mình là người dẫn, mình đang đứng trên bãi
+	// của mình, và cụm quái quanh chỗ đứng đã hết.
+	//
+	// Bản cũ đòi thêm configuredRosterWithinLeaderLeash() và CombatReady() —
+	// mà CombatReady() chính là roster ấy, nên đó là cùng một cổng gác hai lần.
+	// Đòi cả PT tụ đủ mới cho ĐỔI CHỖ ĐỨNG là lộn ngược nhân quả: chính việc đội
+	// trưởng dịch sang chỗ mới (kèm storeRally) mới là thứ kéo cả PT đi theo.
+	// Một thành viên rớt mạng, hoặc chỉ đơn giản là chưa tới lượt đồng bộ vị trí,
+	// đủ để đóng băng vòng bãi của cả đội tới hết phiên.
+	//
+	// Đo trên log 26/08/2026: 307 dòng TRAINING_SPOT_PLAN đổi lấy đúng 2 dòng
+	// TRAINING_SPOT_ADVANCED, và 3 dòng TRAINING_RALLY_READY. Vòng bãi gần như
+	// chưa từng chạy — nên "đánh xong rồi chạy sang toạ độ khác" không bao giờ
+	// xảy ra và nhân vật đứng nhìn chỗ trống chờ quái hồi sinh.
+	//
+	// Đội hình vẫn được giữ ở đúng chỗ của nó: cổng tập hợp vẫn gác việc ĐÁNH
+	// (phase6RawGatherBlockReason) và dây xích vẫn gác việc ĐUỔI theo mục tiêu.
+	// Ở đây chỉ còn quyết định nhân vật ĐỨNG Ở ĐÂU trên chính bãi của nó.
+	if c.phase != trainingPhaseActive {
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "training_repeat_not_ready", BlockReason: c.AdmissionBlockReason()}
 	}
@@ -1893,6 +2064,32 @@ func (c *TrainingController) followerRallyAvailable(now time.Time) bool {
 
 func (c *TrainingController) followerRallyReady(now time.Time) bool {
 	return c.followerRallyAvailable(now) && c.configuredRosterWithinLeaderLeash()
+}
+
+// followerAtLeaderPost cho biết CHÍNH nhân vật này đã đứng đúng chỗ của nó:
+// nhìn thấy đội trưởng (tức cùng map, cùng bản sao map) và nằm trong dây xích
+// quanh đội trưởng.
+//
+// Chỉ đo bản thân với đội trưởng, không đo cả đội. Đây là chủ ý: một thành viên
+// đã tới nơi không được phụ thuộc vào việc người thứ sáu có tới hay không —
+// cổng đội hình đầy đủ là configuredRosterWithinLeaderLeash và nó có đáy riêng.
+func (c *TrainingController) followerAtLeaderPost() bool {
+	if c == nil || c.bot == nil || c.bot.world == nil ||
+		!c.admission.valid || c.admission.selfLeader || c.admission.leaderID == 0 {
+		return false
+	}
+	self, selfKnown := c.bot.world.Self()
+	if !selfKnown || self.ID == 0 {
+		return false
+	}
+	leader, leaderKnown := c.bot.world.EntityByPlayerID(c.admission.leaderID)
+	if !leaderKnown || leader.ID == 0 {
+		return false
+	}
+	return mapdata.Distance(
+		mapdata.Point{X: self.Position.X, Y: self.Position.Y},
+		mapdata.Point{X: leader.Position.X, Y: leader.Position.Y},
+	) <= float64(phase6HardLeashRadius)
 }
 
 // configuredRosterWithinLeaderLeash cho biết PT đã tụ đủ quanh đội trưởng chưa,
@@ -2002,6 +2199,7 @@ func (c *TrainingController) rosterGathered() bool {
 		return false
 	}
 	leaderPoint := mapdata.Point{X: leader.Position.X, Y: leader.Position.Y}
+	observed := 0
 	for _, memberID := range c.admission.memberIDs {
 		if memberID == 0 {
 			return false
@@ -2015,15 +2213,32 @@ func (c *TrainingController) rosterGathered() bool {
 		if !memberKnown {
 			member, memberKnown = c.bot.world.EntityByPlayerID(memberID)
 		}
+		// CHƯA THẤY thì BỎ QUA, không coi là "đứng xa".
+		//
+		// Cùng một luật đã áp ở phase6TeamGathered, và cùng một lý do:
+		// GameServer đồng bộ npc theo vòng round-robin mỗi khung hình một con,
+		// nên một đồng đội thường xuyên rơi khỏi danh sách thực thể vài giây —
+		// nhất là ở region đông, đúng nơi đang đánh nhau. Coi "chưa thấy" là
+		// "chưa tụ" biến cổng này thành cổng đóng vì THIẾU GÓI TIN, mà thiếu gói
+		// tin thì không có mốc thời gian nào mở nó ra: c.ready chớp tắt theo
+		// từng nhịp đồng bộ và mỗi lần tắt là một lần cả PT ngừng đánh.
+		//
+		// Đây là "chủ PT đánh được 2 con quái rồi dừng lại đứng im" ở mục 6:
+		// đội trưởng vào active, đánh vài đòn, rồi một đồng đội tới lượt đồng bộ
+		// muộn và CombatBlockDetail đổi sang training_roster_not_within_leash.
+		//
+		// Vẫn fail-closed ở chỗ đáng fail-closed: nếu KHÔNG thấy được ai — kể cả
+		// chính mình — thì không có bằng chứng đội hình nào và cổng vẫn đóng.
 		if !memberKnown || member.ID == 0 {
-			return false
+			continue
 		}
+		observed++
 		memberPoint := mapdata.Point{X: member.Position.X, Y: member.Position.Y}
 		if mapdata.Distance(memberPoint, leaderPoint) > float64(phase6HardLeashRadius) {
 			return false
 		}
 	}
-	return true
+	return observed > 0
 }
 
 func (c *TrainingController) hasCombatTarget(now time.Time) bool {

@@ -589,11 +589,21 @@ func (e *Equipper) scan(now time.Time, state gschar.State, allowedSlots map[uint
 				}
 				if _, logged := e.qualityRejected[item.ID]; !logged {
 					e.qualityRejected[item.ID] = struct{}{}
+					// custom_type/custom_synced để đối chiếu THẲNG với
+					// FORGE_REPLACEMENT_SKIPPED của cùng item_id: hai gác cổng
+					// dùng chung classifyBagEquipmentCandidate, nên hai kết luận
+					// khác nhau trên cùng một món chỉ có thể do gói đồng bộ
+					// custom tới giữa hai lần hỏi. Không có hai cột này thì
+					// không phân biệt được "chính sách chất lượng từ chối" với
+					// "hai thước đo lệch nhau" — đúng câu hỏi bỏ ngỏ của mục 4.
 					e.log.Event("EQUIP_CRAFTED_SKIPPED", "item_id", item.ID,
 						"reason", reason, "genre", item.Template.Genre,
 						"detail", item.Template.Detail,
 						"particular", item.Template.Particular,
-						"level", item.Template.Level)
+						"level", item.Template.Level,
+						"custom_type", item.CustomType,
+						"custom_synced", item.HasSyncFields(gsitem.SyncCustom),
+						"enhance", item.Enhance)
 				}
 				continue
 			}

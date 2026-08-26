@@ -72,6 +72,58 @@ func (b *Bot) registerPhase6CastTask() error {
 	})
 }
 
+// phase6CastNeedsDismount cho biết đòn đánh CHỈ còn vướng đúng một thứ: nhân
+// vật đang ngồi trên ngựa mà route của nó không thi triển được trên ngựa.
+//
+// Vì sao chốt này phải nằm ở nhánh RA ĐÒN chứ không phải ở nhánh tiến vào:
+// xuống ngựa là một thao tác lên CHÍNH MÌNH tại đúng toạ độ đang đứng. Nó không
+// dịch chuyển nhân vật một MPS nào, không phá đội hình, và không cần làn di
+// chuyển — Mover.Dismount gửi thẳng gói s2c_itemride.
+//
+// Bản trước đặt nó trong stepPhase6CombatApproach, tức sau cổng tập hợp đội
+// hình. Hậu quả là một vòng khoá kín: nhánh thi triển trả "combat_mounted" nên
+// không đánh, nhánh tiến vào bị cổng tập hợp park nên không xuống ngựa, và
+// không có gì mở được vòng đó. Đo trên log 26/08/2026: 181/844 dòng
+// PK_IDLE_NO_TARGET mang block_reason=combat_mounted, và 34/35 dòng
+// PK_IDLE_WITH_TARGET có mounted=true kèm movement_owner rỗng — nghĩa là không
+// ai giữ làn, nhân vật rảnh hoàn toàn, và vẫn ngồi trên ngựa nhìn địch.
+//
+// Chỉ mở khi phase6FreshCastBlockReason đã đi qua — tức chắc chắn đang đứng yên,
+// không giữ lease di chuyển, không ở vùng an toàn — nên không cắt ngang được
+// hành trình nào.
+func (b *Bot) phase6CastNeedsDismount(snapshot ServerSnapshot, now time.Time, reason string) bool {
+	if b == nil || reason != "combat_mounted" || b.mover == nil {
+		return false
+	}
+	if b.mover.Busy() {
+		return false
+	}
+	if !snapshot.Character.MountedKnown || !snapshot.Character.Mounted {
+		return false
+	}
+	if phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route) {
+		return false
+	}
+	target, found := b.phase6RotationTarget(snapshot, now)
+	return found && target.ID != 0
+}
+
+// stepPhase6CastDismount gửi lệnh xuống ngựa rồi trả lượt. Đòn đánh đi ở nhịp
+// sau, khi gói s2c_itemride đã xác nhận nhân vật đứng dưới đất.
+func (b *Bot) stepPhase6CastDismount(snapshot ServerSnapshot, now time.Time) TaskStepResult {
+	b.mover.DismountAndHold(now, "combat_cast_mounted")
+	if err := b.mover.TakeSendError(); err != nil {
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "combat_dismount_failed", BlockReason: err.Error(),
+			NextEligibleAt: now.Add(taskPollInterval)}
+	}
+	b.log.Event("COMBAT_DISMOUNT_FOR_CAST",
+		"faction", snapshot.Character.Faction, "route", snapshot.Character.Route,
+		"outbound", true)
+	return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "combat_dismount_pending",
+		BlockReason: "mounted_snapshot_pending", NextEligibleAt: now.Add(taskPollInterval)}
+}
+
 func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 	snapshot, ok := taskServerSnapshot(context.Snapshot)
 	if !ok || b.phase6CastFSM == nil {
@@ -104,6 +156,9 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 	}
 	plan, status, reason := b.phase6CombatCastPlan(snapshot, context.Now)
 	if status != TaskStatusReady {
+		if b.phase6CastNeedsDismount(snapshot, context.Now, reason) {
+			return taskReady("combat_dismount_for_cast_due")
+		}
 		b.phase6LogPKIdle(snapshot, context.Now, "cast_plan", reason)
 		return TaskEvaluation{Status: status, TriggerReason: "combat_cast_guard", BlockReason: reason}
 	}
@@ -159,6 +214,9 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	}
 	plan, status, reason := b.phase6CombatCastPlan(snapshot, context.Now)
 	if status != TaskStatusReady {
+		if b.phase6CastNeedsDismount(snapshot, context.Now, reason) {
+			return b.stepPhase6CastDismount(snapshot, context.Now)
+		}
 		return TaskStepResult{Status: status, TriggerReason: "combat_cast_guard", BlockReason: reason}
 	}
 	// Recheck at the mutation boundary. A higher-priority movement/survival task

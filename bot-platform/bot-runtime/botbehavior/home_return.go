@@ -236,7 +236,26 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	//
 	// Không áp cho chuyến ĐANG BAY: một hành trình về nhà có thể đi qua map
 	// trung gian, và cắt nó giữa chừng thì nhân vật kẹt lại ở đó.
-	if !onboardingRecovery && !homeTransaction && !b.mapChangedAt.IsZero() &&
+	//
+	// Việc DÂY CHUYỀN ĐỒ không được miễn khoảng lặng này, chỉ nhập môn mới được.
+	//
+	// safeZoneWorkRecovery đúng hai vế: nhập môn dở dang (hữu hạn, có kết thúc)
+	// và "còn việc đồ mà đang đứng ngoài vùng an toàn". Vế thứ hai KHÔNG hữu
+	// hạn: mỗi lượt chế đồ lại sinh ra nguyên liệu mới để cường hoá, nên
+	// personalItemWorkActionable gần như luôn khác rỗng. Cho nó miễn khoảng
+	// lặng là mở đúng cái van gây dao động: tuyến luyện cấp kéo ra bãi, vừa tới
+	// nơi thì RETURN_TO_HOME_MAP kéo về thôn, và vì bãi luyện với thôn nhà nằm
+	// trên hai GameServer khác nhau nên mỗi vòng là hai phiên TCP mới.
+	//
+	// Đo trên log 26/08/2026: 117 LOGIN_OK cho 36 nhân vật (nặng nhất 15 lần
+	// trong 24 phút), 81/81 SOAK_SESSION_END mang reason=gs_exchange, và 26 dòng
+	// ORG_TRAVEL_MAP_TIMEOUT của RETURN_TO_HOME_MAP đi từ map 108/110 về map 2.
+	// Đó chính là "chạy lên bãi train bị disconnect" ở mục 5 — không phải lỗi
+	// mạng, mà là nhân vật tự đổi map ngược trở lại ngay khi vừa tới.
+	//
+	// Nhân vật kẹt thật vẫn thoát được: chốt này chỉ hoãn 45 giây, còn
+	// training_route_owns_destination phía trên vẫn nhường đường cho vế nhập môn.
+	if !b.onboardingProgressionBlocked() && !homeTransaction && !b.mapChangedAt.IsZero() &&
 		context.Now.Before(b.mapChangedAt.Add(homeReturnMapSettle)) {
 		return TaskEvaluation{Status: TaskStatusCooldown,
 			TriggerReason: "home_return_map_settle", BlockReason: "next_eligible_at",

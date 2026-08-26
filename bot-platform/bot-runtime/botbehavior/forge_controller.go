@@ -991,7 +991,33 @@ func (c *ForgeController) stationEvidenceStale(self gsworld.Entity, now time.Tim
 // TRANSFER_ENHANCEMENT <-> CRAFT_CURRENT_LEVEL_EQUIPMENT — đúng "cường hoá được
 // 1 lần xong bỏ đi rồi quay lại" ở mục 2.
 func (c *ForgeController) StandingAtStation(now time.Time) bool {
-	if c == nil || !c.stationHasReservation || !c.stationReady || c.world == nil {
+	return c != nil && c.stationReady && c.StationErrandActive(now)
+}
+
+// StationErrandActive cho biết CHUYẾN ĐI tới quầy còn dở dang: đã giữ được chỗ
+// đứng trên đúng map hiện tại và vẫn còn việc phải làm ở đó — bất kể lúc này
+// chân đang chạy hay đang đứng.
+//
+// Vì sao phải tách khỏi StandingAtStation: làn di chuyển trước đây chỉ được giữ
+// khi Mover.Busy() hoặc khi ĐÃ tới quầy. Nhưng một hành trình tới quầy KHÔNG
+// bận liên tục — Mover.rest() đưa state về idle giữa hai chặng, và giữa hai
+// nhịp task cũng có khe. Trong đúng những khe đó FOLLOW_LEADER giành lấy làn và
+// kéo nhân vật đi ngược lại; nhịp sau tác vụ vật phẩm lấy lại làn rồi đi lại từ
+// đầu. Đó chính là "chạy tới Dã Luyện Đại Sư xong bỏ đi rồi quay lại rất nhiều
+// lần" ở mục 1 và "cường hoá xong bỏ đi" ở mục 2, 3.
+//
+// Đo trên log 26/08/2026 (36 nhân vật, 24 phút): làn MOVEMENT đổi chủ 29.511
+// lần — 11.179 lần về FOLLOW_LEADER và 8.409 lần về CRAFT_CURRENT_LEVEL_EQUIPMENT
+// — và 671 dòng MOVE_STOP reason=movement_lease_preempted, trong đó 378 cắt
+// ngang đúng CRAFT_CURRENT_LEVEL_EQUIPMENT. FORGE_STATION_WAIT ghi
+// evidence=journey_ended_outside_band 68 lần: hành trình KẾT THÚC khi còn cách
+// quầy 3.300–6.400 MPS, tức nó bị cắt chứ không phải đi chưa tới.
+//
+// Chuyến đi sở hữu làn, không phải chặng đi. Đáy chống ghim vẫn còn nguyên:
+// WorkPending trả false khi bậc thang lùi vượt quá quãng nghỉ giữa hai bước, và
+// watchdog lease vật phẩm vẫn gọi AbandonOverdue.
+func (c *ForgeController) StationErrandActive(now time.Time) bool {
+	if c == nil || !c.stationHasReservation || c.world == nil {
 		return false
 	}
 	if c.stationMapID != c.world.MapTemplateID() || c.stationMapIndex != c.world.MapIndex() {
@@ -1560,7 +1586,18 @@ func (c *ForgeController) rejectReplacementCapacity(oldItem, newItem gsitem.Item
 		"old_enhance", oldItem.Enhance,
 		"new_enhance", newItem.Enhance,
 		"required_enhance", required,
-		"matrix_enhance_limit", limit)
+		"matrix_enhance_limit", limit,
+		// Bốn cột định danh món đồ. Thiếu chúng thì FORGE_REPLACEMENT_SKIPPED
+		// chỉ là "món 1607 bị bỏ qua" — không tra ngược được ra nó là món vừa
+		// chế hay món nhặt được, và không đối chiếu được với EQUIP_CRAFTED_SKIPPED
+		// của cùng món ở phía Equipper. Đúng chỗ mù của mục 4: "chế được vũ khí
+		// đã đeo lên nhưng không chuyển cường hoá".
+		"genre", newItem.Template.Genre,
+		"detail", newItem.Template.Detail,
+		"particular", newItem.Template.Particular,
+		"level", newItem.Template.Level,
+		"custom_type", newItem.CustomType,
+		"custom_synced", newItem.HasSyncFields(gsitem.SyncCustom))
 }
 
 func (c *ForgeController) findReplacement(now time.Time, state gschar.State) (gsitem.Item, gsitem.Item, uint8, bool) {
@@ -1603,8 +1640,18 @@ func (c *ForgeController) findReplacementAllowed(now time.Time, state gschar.Sta
 			}
 			if _, logged := c.qualityRejected[item.ID]; !logged {
 				c.qualityRejected[item.ID] = struct{}{}
+				// Cùng bộ cột định danh với rejectReplacementCapacity: hai gác
+				// cổng chất lượng — Equipper (EQUIP_CRAFTED_SKIPPED) và chỗ này —
+				// phải đối chiếu được với nhau trên CÙNG một món. Hai thước đo
+				// lệch nhau ở đúng đây là lớp lỗi đã tái diễn nhiều vòng.
 				c.logEvent("FORGE_REPLACEMENT_SKIPPED", "item_id", item.ID,
-					"reason", reason)
+					"reason", reason,
+					"genre", item.Template.Genre,
+					"detail", item.Template.Detail,
+					"particular", item.Template.Particular,
+					"level", item.Template.Level,
+					"custom_type", item.CustomType,
+					"custom_synced", item.HasSyncFields(gsitem.SyncCustom))
 			}
 			continue
 		}

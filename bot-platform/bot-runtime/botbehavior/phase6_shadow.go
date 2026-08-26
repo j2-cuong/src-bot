@@ -676,6 +676,28 @@ func (b *Bot) phase6CombatLeaderAnchor(snapshot ServerSnapshot, now time.Time, s
 			return 0, anchor, worldRevision, now, true
 		}
 	}
+	// Trên bãi luyện, TÂM CỦA VÀNH ĐÁNH là chỗ đứng được giao, không phải vị trí
+	// đội trưởng. Xem TrainingController.CombatAnchor.
+	//
+	// Đây là điểm khác biệt thật giữa bot và plugin tự đánh đang chạy trên client
+	// (TuDongDanh.lua): plugin neo vào auto_fight_pos — một toạ độ cố định — nên
+	// vành không trôi và không bao giờ "chưa biết". Neo vào đội trưởng thì vành
+	// vừa trôi theo nó, vừa biến mất mỗi khi gói đồng bộ của nó tới muộn.
+	//
+	// Đội trưởng KHÔNG mất vai trò: id của nó vẫn được trả về để bộ chọn không
+	// nhắm vào chính nó, và mọi thành viên vẫn dùng chung một toạ độ tâm vì cả
+	// PT nhận cùng một chỗ đứng qua storeRally/publishedSpotCursor.
+	if b.training != nil {
+		if anchor, ok := b.training.CombatAnchor(); ok {
+			leaderNpcID := uint32(0)
+			if team := snapshot.Organization.Team; team.Meta.Known && team.InTeam && team.LeaderID != 0 {
+				if leader, visible := b.world.EntityByPlayerID(team.LeaderID); visible {
+					leaderNpcID = leader.ID
+				}
+			}
+			return leaderNpcID, gsworld.Position{X: anchor.X, Y: anchor.Y}, worldRevision, now, true
+		}
+	}
 	team := snapshot.Organization.Team
 	if !team.Meta.Known {
 		if b.team != nil && b.team.InTeam() {
