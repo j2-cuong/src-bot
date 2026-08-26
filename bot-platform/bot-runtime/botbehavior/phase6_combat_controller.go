@@ -376,11 +376,42 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "combat_leash_break"}
 	}
 	character := snapshot.Character
+	castRange := phase6ClientCastRangeMPS(plan.RangeMPS)
 	destination, ok := b.phase6CombatApproachDestination(character.Position, plan.Target.Position,
-		phase6ClientCastRangeMPS(plan.RangeMPS))
+		castRange)
 	if !ok {
 		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "combat_position_unstable",
 			BlockReason: "self_or_target_position_invalid"}
+	}
+	// Chân chỉ được đi trong vành quanh tâm đội hình, và bán kính vành phụ thuộc
+	// NGỮ CẢNH. Xem phase6MoveLeashRadius.
+	moveLeash := b.phase6MoveLeashRadius(snapshot, now)
+	if self, selfKnown := b.world.Self(); selfKnown {
+		if _, anchor, _, _, anchorKnown := b.phase6CombatLeaderAnchor(
+			snapshot, now, self, b.world.Revision()); anchorKnown {
+
+			clamped, reachable := b.phase6ClampApproachToMoveLeash(anchor, destination,
+				plan.Target.Position, castRange, moveLeash)
+			if !reachable {
+				// Loại tạm thay vì đứng chờ: bộ chọn mục tiêu dùng dây xích RỘNG
+				// hơn nên nó sẽ đề cử lại đúng con này ở nhịp sau, và hai thước đo
+				// lệch nhau là công thức của livelock.
+				b.phase6BanTarget(plan.Target.ID, now)
+				b.phase6RotationHoldNpcID = 0
+				b.phase6RotationHoldSince = time.Time{}
+				if b.mover != nil && b.mover.Busy() {
+					b.mover.Stop(now, "combat_move_leash")
+				}
+				b.log.Event("COMBAT_MOVE_LEASH_BREAK",
+					"target_npc_id", plan.Target.ID,
+					"anchor_x", anchor.X, "anchor_y", anchor.Y,
+					"leash_mps", int(moveLeash),
+					"cast_range_mps", castRange, "outbound", false)
+				return TaskStepResult{Status: TaskStatusNotApplicable,
+					TriggerReason: "combat_move_leash_break"}
+			}
+			destination = clamped
+		}
 	}
 	if b.mover == nil {
 		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "combat_approach_refused",
@@ -444,6 +475,82 @@ func (b *Bot) phase6CombatApproachDestination(self, target gsworld.Position, ran
 		X: int32(float64(target.X) - dx*scale),
 		Y: int32(float64(target.Y) - dy*scale),
 	}, true
+}
+
+// phase6TrainingMoveLeashRadius là quãng XA NHẤT nhân vật được phép DI CHUYỂN
+// ra khỏi tâm đội hình để tiến vào một mục tiêu, KHI ĐANG LUYỆN CẤP.
+//
+// Đây là một dây xích khác với phase6LeashRadius và cố ý khác. phase6LeashRadius
+// trả lời "con này có thuộc về trận đánh của đội không" — nó rộng, tới 1.500
+// MPS, và phải rộng thì lớp quái ở rìa bãi mới không bị gạch. Dây xích ở đây trả
+// lời một câu hoàn toàn khác: "chân được đi xa tới đâu". Trộn hai câu vào một
+// con số là lý do nhân vật biến mất khỏi khung hình của đội trưởng để đuổi một
+// con quái ở rìa.
+//
+// Lấy đúng bề rộng một region của server (512 MPS, xem formationRegionSpan): đó
+// là đơn vị mà server dùng để kích hoạt npc và cũng xấp xỉ một màn hình. Cộng
+// với tầm chiêu (520–800 MPS), nhân vật vẫn với tới được mọi mục tiêu trong
+// khoảng 1.000–1.300 MPS quanh tâm đội hình mà không rời khung hình.
+//
+// Quy tắc đi kèm — và đây là phần giữ cho hai thước đo không lệch nhau: mục tiêu
+// nào đứng ở chỗ mà ĐỨNG TRÊN VÀNH cũng không với tới thì bị loại tạm, chứ
+// không để bộ chọn tiếp tục đề cử một con mà nhánh tiến vào vĩnh viễn từ chối.
+const phase6TrainingMoveLeashRadius = float64(formationRegionSpan)
+
+// phase6MoveLeashRadius chọn dây xích DI CHUYỂN theo NGỮ CẢNH đang chạy.
+//
+// Vành 512 MPS ở trên là luật của BÃI LUYỆN CẤP, nơi cả tổ đội đứng quanh một
+// chỗ đứng cố định và việc đuổi theo một con quái ở rìa là hành vi sai. Áp nó
+// cho mọi ngữ cảnh thì hỏng đúng những chỗ mà PK mới thật sự diễn ra:
+//
+//   - Tống Kim: chiến trường rộng, địch là người chơi và họ chạy. Ghim chân
+//     trong một region quanh đội trưởng nghĩa là không bao giờ bắt được ai.
+//   - Săn boss thế giới: cả bang vây một con boss, đội hình trải rộng hơn hẳn
+//     một region và đội trưởng có thể nằm ở phía đối diện con boss.
+//   - Bạch Hổ Đường: từng đợt quái sinh ra ở các điểm khác nhau trong phòng.
+//   - Tự vệ: bị đánh giữa đường thì phải đánh trả tại chỗ, bất kể đội trưởng ở
+//     đâu. (Nhánh này vốn đã an toàn vì phase6CombatLeaderAnchor trả về mốc
+//     CỦA CHÍNH MÌNH khi selfDefense đang cầm lái, nên vành quây quanh bản thân.)
+//
+// Trong những ngữ cảnh đó, trả lại đúng dây xích cũ — tức là không siết gì thêm
+// so với bản trước bản vá này.
+//
+// pkTransportRestricted là vị ngữ ĐÃ CÓ SẴN cho đúng tập ngữ cảnh này: nó gom
+// rally bang hội, Bạch Hổ Đường, Tống Kim, world boss và mọi hoạt động PK của
+// phase 7. Dùng lại nó thay vì chép tay một danh sách map là để không có ngữ
+// cảnh thứ hai nào bị bỏ quên khi thêm hoạt động mới.
+func (b *Bot) phase6MoveLeashRadius(snapshot ServerSnapshot, now time.Time) float64 {
+	if b == nil {
+		return phase6TrainingMoveLeashRadius
+	}
+	if b.pkTransportRestricted(now) || b.phase6PriorityCombatOwner(now) {
+		return float64(b.phase6LeashRadius(snapshot))
+	}
+	return phase6TrainingMoveLeashRadius
+}
+
+// phase6ClampApproachToMoveLeash kéo điểm dừng của cú tiến vào về trong vành
+// quanh tâm đội hình, và cho biết đứng ở đó có ra đòn được không.
+//
+// Trả về false nghĩa là mục tiêu nằm ngoài tầm với của cả vành — nơi gọi phải
+// bỏ nó chứ không được đứng chờ, nếu không sẽ thành vòng lặp "chọn rồi từ chối".
+func (b *Bot) phase6ClampApproachToMoveLeash(anchor gsworld.Position, destination mapdata.Point,
+	target gsworld.Position, castRangeMPS uint32, leash float64) (mapdata.Point, bool) {
+
+	dx := float64(int64(destination.X) - int64(anchor.X))
+	dy := float64(int64(destination.Y) - int64(anchor.Y))
+	distance := sqrtFloat(dx*dx + dy*dy)
+	if distance > leash && distance >= 1 {
+		scale := leash / distance
+		destination = mapdata.Point{
+			X: int32(float64(anchor.X) + dx*scale),
+			Y: int32(float64(anchor.Y) + dy*scale),
+		}
+	}
+	reach := float64(castRangeMPS)
+	tx := float64(int64(target.X) - int64(destination.X))
+	ty := float64(int64(target.Y) - int64(destination.Y))
+	return destination, tx*tx+ty*ty <= reach*reach
 }
 
 func (b *Bot) phase6CombatTargetWithinLeaderLeash(snapshot ServerSnapshot, now time.Time,

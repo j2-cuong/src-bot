@@ -225,6 +225,45 @@ var processTrainingGateClocks = struct {
 	byRole map[string]trainingGateClock
 }{byRole: make(map[string]trainingGateClock)}
 
+// processTrainingAdmissionMarks giữ lần CUỐI CÙNG tuyến luyện cấp còn quyền
+// tuyển, theo TÊN VAI, sống xuyên qua mọi lần đổi GameServer.
+//
+// Cùng một cái bẫy với processTrainingGateClocks ngay trên, nhưng hậu quả nặng
+// hơn hẳn vì nó khoá cái phanh của RETURN_TO_HOME_MAP. DestinationLatched() đòi
+// admissionValid khác rỗng để chứng minh "nhân vật tới bãi này THEO TUYẾN"; mà
+// admissionValid nằm trên controller, và controller dựng lại mỗi phiên. Chuyến
+// đi ra bãi luyện thì luôn cắt qua biên GameServer, nên phiên vừa mở ra ở bãi
+// LUÔN có admissionValid rỗng — chốt không bao giờ đóng, OwnsDestination() trả
+// false, và 45 giây sau (homeReturnMapSettle) chuyến về thôn thắng.
+//
+// Đo trên log 26/08/2026: 33 dòng ORG_TRAVEL_MAP_TIMEOUT, TẤT CẢ mang
+// task_id=RETURN_TO_HOME_MAP đi từ bãi luyện về thành (110->24, 108->2). Nhân
+// vật 3bd31184618b trụ trên map 110 đúng 50 giây rồi bị kéo về, ba lần liên
+// tiếp trong sáu phút.
+var processTrainingAdmissionMarks = struct {
+	sync.RWMutex
+	byRole map[string]time.Time
+}{byRole: make(map[string]time.Time)}
+
+func markTrainingAdmissionValid(role string, now time.Time) {
+	if role == "" || now.IsZero() {
+		return
+	}
+	processTrainingAdmissionMarks.Lock()
+	processTrainingAdmissionMarks.byRole[role] = now
+	processTrainingAdmissionMarks.Unlock()
+}
+
+func recallTrainingAdmissionValid(role string) (time.Time, bool) {
+	if role == "" {
+		return time.Time{}, false
+	}
+	processTrainingAdmissionMarks.RLock()
+	at, ok := processTrainingAdmissionMarks.byRole[role]
+	processTrainingAdmissionMarks.RUnlock()
+	return at, ok && !at.IsZero()
+}
+
 // trainingGateClock là phần trạng thái cổng phải sống lâu hơn một phiên.
 type trainingGateClock struct {
 	day             string
@@ -399,6 +438,9 @@ func (c *TrainingController) Observe(snapshot ServerSnapshot, now time.Time) {
 	c.admission = admission
 	if admission.valid {
 		c.admissionValid = now
+		if c.bot != nil {
+			markTrainingAdmissionValid(c.bot.role, now)
+		}
 	}
 	if !admission.valid {
 		c.ready = false
@@ -623,10 +665,21 @@ func (c *TrainingController) DestinationLatched() bool {
 	}
 	// Chưa từng có admission hợp lệ thì nhân vật không tới đây theo tuyến luyện
 	// cấp; đừng giữ nó lại.
-	if c.admissionValid.IsZero() || c.lastObservedAt.IsZero() {
+	//
+	// "Chưa từng" phải tính theo NHÂN VẬT chứ không theo lượt vào game: chuyến
+	// đi ra bãi luyện cắt qua biên GameServer nên phiên đang đứng trên bãi gần
+	// như luôn là một phiên MỚI, với admissionValid rỗng. Xem
+	// processTrainingAdmissionMarks.
+	validAt := c.admissionValid
+	if validAt.IsZero() && c.bot != nil {
+		if remembered, known := recallTrainingAdmissionValid(c.bot.role); known {
+			validAt = remembered
+		}
+	}
+	if validAt.IsZero() || c.lastObservedAt.IsZero() {
 		return false
 	}
-	return c.lastObservedAt.Sub(c.admissionValid) <= trainingLatchGrace
+	return c.lastObservedAt.Sub(validAt) <= trainingLatchGrace
 }
 
 // OwnsDestination trả lời câu hỏi: "tuyến luyện cấp có đang quyết định nhân vật
@@ -711,7 +764,20 @@ func (c *TrainingController) CombatBlockDetail() string {
 	if !c.admission.valid {
 		return "training_admission_invalid:" + c.admission.reason
 	}
-	if c.phase != trainingPhaseActive {
+	// Cùng một vị ngữ với CombatReady, không được hẹp hơn.
+	//
+	// CombatReady cho phép một THÀNH VIÊN đánh ngay trong pha following — nó chỉ
+	// đang giao làn di chuyển cho FOLLOW_LEADER, chứ không phải chưa tới bãi.
+	// Bản cũ ở đây chỉ so `phase != active`, nên mọi dòng chẩn đoán của một
+	// thành viên đang đánh bình thường vẫn mang
+	// training_phase_not_active:following:*. Đo trên log 26/08/2026: 392 trong
+	// 1.264 dòng PK_IDLE mang đúng chuỗi đó, và 6 trong 8 nhân vật không ra đòn
+	// nào có nó đứng đầu bảng — trong khi lý do thật của cả tám là safe_zone.
+	//
+	// Đây đúng cái bẫy ghi ở đầu hàm này: một dòng log nói sai tên thủ phạm thì
+	// đắt hơn hẳn không có dòng nào.
+	if c.phase != trainingPhaseActive &&
+		!(c.phase == trainingPhaseFollowing && !c.admission.selfLeader) {
 		return "training_phase_not_active:" + string(c.phase) + ":" + c.phaseReason
 	}
 	if !c.ready {

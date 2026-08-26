@@ -57,6 +57,54 @@ type homeReturnThrashRecord struct {
 	suppressedTill time.Time
 }
 
+// roleMapMemory nhớ map cuối cùng của TỪNG NHÂN VẬT, sống xuyên qua các lượt
+// vào game.
+//
+// Đây là mảnh còn thiếu làm cho cả cái phanh chống dao động ở trên chưa bao giờ
+// bóp được. Bot.onWorldSync chỉ đếm một chuyến về nhà khi map TRƯỚC ĐÓ khác
+// thôn nhà và khác 0, mà `previous` lấy từ Bot.lastMapID — một trường của Bot,
+// và Bot được dựng lại mỗi phiên TCP. Chuyến về nhà thì gần như luôn cắt qua
+// biên GameServer (bãi luyện và thôn nhà nằm trên hai GS khác nhau), nên gói
+// WORLD_SYNC đầu tiên của phiên mới luôn có previous = 0 và chuyến đó KHÔNG
+// được đếm.
+//
+// Đo trên log 26/08/2026: 96 trong 219 dòng WORLD_MAP_CHANGED mang
+// from_map_id=0. Nhân vật 3bd31184618b đi 24 -> 110 -> 24 -> 110 -> 24 -> 110
+// -> 24 -> 110 trong sáu phút cuối, MỌI dòng đều from_map_id=0, và
+// HOME_RETURN_THRASH_SUPPRESSED bắn đúng 1 lần trên toàn hạm đội. Mỗi vòng như
+// vậy là hai phiên TCP mới — đó chính là "disconnect trong team ở Tiến Cúc Động
+// trên GS4": không phải lỗi mạng, mà là nhân vật tự bay đi bay về.
+//
+// Khoá theo TÊN VAI, đúng như homeReturnThrashMemory ngay trên.
+var roleMapMemory = struct {
+	mu   sync.Mutex
+	maps map[string]int32
+}{maps: make(map[string]int32)}
+
+// rememberRoleMap ghi map hiện tại của một nhân vật.
+func rememberRoleMap(role string, mapID int32) {
+	role = strings.TrimSpace(role)
+	if role == "" || mapID <= 0 {
+		return
+	}
+	roleMapMemory.mu.Lock()
+	defer roleMapMemory.mu.Unlock()
+	roleMapMemory.maps[role] = mapID
+}
+
+// recallRoleMap trả về map mà nhân vật này đứng lần cuối, kể cả khi lần đó
+// thuộc một lượt vào game trước.
+func recallRoleMap(role string) (int32, bool) {
+	role = strings.TrimSpace(role)
+	if role == "" {
+		return 0, false
+	}
+	roleMapMemory.mu.Lock()
+	defer roleMapMemory.mu.Unlock()
+	mapID, known := roleMapMemory.maps[role]
+	return mapID, known && mapID > 0
+}
+
 // noteHomeReturnThrash ghi một chuyến về nhà và cho biết có phải tắt việc về
 // nhà lại không.
 func noteHomeReturnThrash(role string, now time.Time) (suppressUntil time.Time, tripped bool) {

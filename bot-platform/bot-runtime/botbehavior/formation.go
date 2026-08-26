@@ -13,6 +13,32 @@ const (
 	formationTeamSize            = 6
 	formationTankerFaction uint8 = 2
 	guildAnchorFreshness         = 3 * time.Second
+
+	// formationRegionSpan là bề rộng MỘT region của server, tính bằng MPS.
+	//
+	// REGION_WIDTH = 16 ô (kregion.h:18) và mỗi ô rộng defLOGIC_CELL_WIDTH = 32
+	// MPS (ksubworld.cpp:69). Đây là đơn vị tự nhiên của "một màn hình": server
+	// kích hoạt npc theo region, và mọi thứ người chơi thấy cùng lúc nằm trong
+	// region của họ cộng các region kề.
+	formationRegionSpan = 16 * mapdata.CellSize
+
+	// formationCombatStandoff là khoảng LÙI RA XA NHẤT của một thành viên so với
+	// đội trưởng khi đội đang giao tranh.
+	//
+	// Vì sao phải có trần: bản cũ lấy thẳng TẦM CHIÊU của route làm khoảng đứng
+	// (task_adapters.go truyền phase6RouteCastRangeMPS, tới 800 MPS), với ý
+	// "đứng ở rìa vòng chiến thay vì chồng lên đội trưởng". Nhưng 800 MPS là
+	// một region rưỡi — nhìn trên màn hình thì thành viên biến mất khỏi khung
+	// hình của đội trưởng. Đo trên log 26/08/2026, 2.527 dòng FOLLOW_MOVE:
+	// trung vị khoảng cách 345 MPS, bách phân vị 90 là 1.109, bách phân vị 99 là
+	// 3.960, lớn nhất 6.845.
+	//
+	// 248 là con số của chính server: KD_DIALOG_DISTANCE_SQUARE = 248 * 248
+	// (knpcdef.h:40) — bán kính mà server coi là "đứng đủ gần để làm việc với
+	// nhau". Nó rộng gấp gần ba lần FollowDistance (90) nên vẫn giữ đúng mục
+	// đích ban đầu là không ép sát đội trưởng đang đánh, mà cả tổ đội vẫn nằm
+	// gọn trong nửa region.
+	formationCombatStandoff = 248.0
 )
 
 // formationLateralForSlot keeps every configured party slot on a distinct line.

@@ -466,7 +466,9 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 	gap := mapdata.Distance(selfPoint, leaderPoint)
 	formationDistance := f.config.FollowDistance
 	if f.combatActive && f.combatRadius > uint32(formationDistance) {
-		formationDistance = float64(f.combatRadius)
+		// Nới ra để không chồng lên đội trưởng đang đánh, nhưng KHÔNG nới tới
+		// tầm chiêu. Xem formationCombatStandoff.
+		formationDistance = min(float64(f.combatRadius), formationCombatStandoff)
 	}
 	target := f.formationPointAtDistance(selfPoint, leaderPoint, leaderDelta,
 		mapdata.Point{}, leaderMoving, formationDistance, 0)
@@ -1038,4 +1040,58 @@ func (f *Follower) setPhase(now time.Time, phase followPhase, reason string) {
 // Stats trả về các bộ đếm để in ra định kỳ.
 func (f *Follower) Stats() (teleports, repaths, recalls int, phase string) {
 	return f.teleports, f.repaths, f.recalls, f.phase.name()
+}
+
+// followLeaderYieldsToEngagedCombat cho biết FOLLOW_LEADER phải NHƯỜNG làn di
+// chuyển vì nhân vật đang đứng đúng chỗ để ra đòn.
+//
+// Đây là chỗ sinh ra "chạy lung tung xung quanh bãi train". Hai tác vụ cùng
+// muốn đặt chân nhân vật vào hai điểm khác nhau và thay nhau giành làn:
+// FUTURE_COMBAT_APPROACH kéo tới vành tầm chiêu của con quái, FOLLOW_LEADER kéo
+// về chỗ đứng đội hình phía sau đội trưởng. Không bên nào sai theo luật riêng,
+// nhưng hợp lại thì nhân vật đi được nửa đường rồi bị cắt, quay ngược, lại bị
+// cắt. Đo trên log 26/08/2026: 2.874 trong 3.999 dòng MOVE_STOP (71,9%) là
+// movement_lease_preempted/released, chủ cũ là FOLLOW_LEADER 97,3% và người
+// giành là FUTURE_COMBAT_APPROACH 89,9%.
+//
+// Luật đúng: ĐÃ ĐỨNG TRONG TẦM ĐÁNH thì không có lý do gì phải xê dịch nữa —
+// chỗ đứng đội hình là để đi tới đâu đó, mà nhân vật đã tới nơi cần tới. Điều
+// này KHÔNG thả nổi nhân vật: chốt cuối vẫn là vành quanh tâm đội hình
+// (phase6MoveLeashRadius), nên đội trưởng đi xa quá vành là quyền nhường hết
+// hiệu lực và bám theo giành lại làn ngay. Vành đó rộng hẹp theo NGỮ CẢNH: chật
+// ở bãi luyện cấp, giữ nguyên bề rộng cũ trong Tống Kim / boss / Bạch Hổ Đường.
+//
+// Cùng một luật với cổng tập hợp đội hình, chỉ ngược chiều: đứng tại chỗ mà có
+// địch trong tầm thì ĐÁNH, và không ai được kéo chân đi.
+func (b *Bot) followLeaderYieldsToEngagedCombat(snapshot ServerSnapshot, now time.Time) bool {
+	if b == nil || b.world == nil {
+		return false
+	}
+	// Đang rút lui vì sắp chết thì chỗ đứng do phase6Survival quyết định.
+	if b.phase6SurvivalBlocksCombat(snapshot, now) {
+		return false
+	}
+	self, known := b.world.Self()
+	if !known {
+		return false
+	}
+	target, found := b.phase6RotationTarget(snapshot, now)
+	if !found || target.ID == 0 {
+		return false
+	}
+	// Cùng một thước với cổng ra đòn (90% tầm chiêu): nhường làn ở 100% tầm mà
+	// tay chỉ bắn ở 90% là nhân vật đứng chết ở vành ngoài không làm gì cả.
+	castRange := phase6ClientCastRangeMPS(
+		phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route))
+	if phase6DistanceSquared(self.Position, target.Position) >
+		phase6DistanceSquaredLimit(castRange) {
+		return false
+	}
+	_, anchor, _, _, anchorKnown := b.phase6CombatLeaderAnchor(
+		snapshot, now, self, b.world.Revision())
+	if !anchorKnown {
+		return false
+	}
+	return phase6DistanceSquared(self.Position, anchor) <=
+		phase6DistanceSquaredLimit(uint32(b.phase6MoveLeashRadius(snapshot, now)))
 }

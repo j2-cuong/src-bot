@@ -1238,17 +1238,44 @@ func (b *Bot) onWorldSync(now time.Time) {
 		return
 	}
 	previous := b.lastMapID
+	// Gói WORLD_SYNC đầu tiên của một phiên không có map trước — nhưng nhân vật
+	// thì có. Một chuyến đổi map cắt qua biên GameServer kết thúc phiên cũ và
+	// mở phiên mới, nên nếu chỉ trông vào Bot.lastMapID thì ĐÚNG những cú đổi
+	// map đắt nhất lại là những cú không đếm được. Xem roleMapMemory.
+	fromSessionStart := previous == 0
+	if fromSessionStart {
+		if remembered, known := recallRoleMap(b.role); known {
+			previous = remembered
+		}
+	}
 	b.lastMapID = mapID
 	b.lastSubWorldID = subWorldID
 	b.seenMapID = true
+	rememberRoleMap(b.role, mapID)
 
 	b.mapChangedAt = now
-	if mapID == b.config.HomeMapID && previous != b.config.HomeMapID && previous != 0 {
+	// Đếm chuyến VỀ NHÀ, không đếm cú BỊ ĐẨY VỀ NHÀ.
+	//
+	// Trong PK thì thua trận là bị server cho hồi sinh ở thôn nhà — đúng cùng
+	// một cú đổi map, đúng cùng một map đích. Nếu tính nó vào bộ đếm dao động
+	// thì bốn lần chết trong mười phút ở Tống Kim sẽ bóp phanh
+	// RETURN_TO_HOME_MAP suốt ba mươi phút, trong khi chẳng có dao động nào cả.
+	// Cái phanh đó sinh ra để chặn vòng lặp tuyến-luyện-cấp kéo ra / về-thôn kéo
+	// về, không phải để phạt nhân vật vì đã chết.
+	//
+	// Phân biệt bằng vòng đời: chết, đang hồi sinh, hay vừa hồi sinh xong đều
+	// bật lifecycleBlocked/postRevivePending trước khi gói đổi map tới (xem
+	// observeShadowLifeState). Một chuyến về thôn do bot tự quyết thì nhân vật
+	// đang sống bình thường.
+	forcedByDeath := b.lifecycleBlocked || b.postRevivePending
+	if mapID == b.config.HomeMapID && previous != b.config.HomeMapID && previous != 0 &&
+		!forcedByDeath {
 		b.noteHomeMapArrival(now)
 	}
 
 	b.log.Event("WORLD_MAP_CHANGED",
 		"from_map_id", previous,
+		"from_session_start", fromSessionStart,
 		"map_id", mapID,
 		"sub_world", subWorldID,
 		"map", b.world.MapName())

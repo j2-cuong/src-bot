@@ -697,7 +697,26 @@ func (b *Bot) phase6RotationTarget(snapshot ServerSnapshot, now time.Time) (gswo
 		// "quái chết xong spon lại không tự đánh nữa" ở mục 7 và "nhiều nhân vật
 		// trong team không thi triển chiêu thức" ở mục 8.
 		trainingScan := b.training != nil && b.training.NPCOnlyTargeting(now)
-		if !trainingScan && now.Sub(b.phase6PartyTargetGapSince) < phase6PartyTargetGapGiveUp {
+		// ĐANG BỊ ĐÁNH thì không nhường lượt quét một nhịp nào.
+		//
+		// Đây là khác biệt cốt lõi giữa bãi luyện và PK, và bản cũ bỏ sót đúng
+		// vế nguy hiểm. Trên bãi, quái không chủ động tìm mình; đứng chờ ba giây
+		// chỉ tốn thời gian. Trong PK, người chơi khác đánh mình ngay khi mình
+		// lọt vào tầm của họ — ba giây đứng im giữa trận là ba giây ăn đòn không
+		// trả lại được đòn nào, và với một tổ đội thì đó là cả PT bị dọn lần lượt.
+		//
+		// Cơ chế đánh trả tại chỗ ĐÃ CÓ (selfDefenseController.RetaliationTarget)
+		// nhưng nó nằm trong bộ lọc ứng viên ở phase6TargetSelectionInput, tức
+		// mãi phía SAU nhánh nhường lượt này. Nhánh này return trước khi vòng
+		// chọn kịp chạy, nên ngoại lệ đánh trả không bao giờ tới lượt: kẻ tấn
+		// công đứng ngay trước mặt mà bot vẫn trả "không có mục tiêu".
+		//
+		// Nhường lượt sinh ra để tiết kiệm O(N) khi cả PT cùng dồn đòn vào một
+		// mục tiêu. Một nhân vật đang bị đánh thì đã có sẵn mục tiêu của riêng
+		// nó — kẻ đang đánh nó — nên chẳng còn gì để tiết kiệm.
+		underAttack := b.selfDefense != nil && b.selfDefense.retaliationFresh(now)
+		if !trainingScan && !underAttack &&
+			now.Sub(b.phase6PartyTargetGapSince) < phase6PartyTargetGapGiveUp {
 			return b.cachePhase6RotationTarget(key, gsworld.Entity{}, false)
 		}
 		// Quá hạn thì tự quét. Mất phần tiết kiệm O(N) của nhịp này, nhưng đứng

@@ -554,6 +554,109 @@ func (o *Onboarder) InFlight() bool {
 	}
 }
 
+// Nhịp của quá trình khởi tạo nhân vật phải bám theo SỰ KIỆN, không theo đồng hồ.
+//
+// Đo trên log 26/08/2026 (36 nhân vật, 56 lượt khởi tạo trọn vẹn): tổng thời
+// gian khởi tạo có trung vị 25,1 giây, bách phân vị 90 là 27,2 và lớn nhất 28,4
+// — một cụm rất chặt, tức đây là chi phí CỐ ĐỊNH chứ không phải lỗi hay server
+// chậm. Tách nhỏ ra thì thấy ngay: server trả lời mỗi bước với trung vị 221 ms
+// (540 mẫu, bách phân vị 90 là 225 ms), nhưng khoảng cách từ lúc bước trước
+// xong (`ONBOARD_*_OK`) tới lúc gửi bước kế tiếp có trung vị 669 ms. Tức mỗi
+// bước là 221 ms việc thật cộng khoảng 450 ms CHỜ SUÔNG.
+//
+// Chỗ chờ suông đó là `onboardingStepResult`: nó trả Cooldown với
+// NextEligibleAt = now + taskPollInterval sau MỌI bước, kể cả bước mà server đã
+// xác nhận xong. Với 15 cặp gửi/nhận đo được cho mỗi nhân vật, cộng các bước mở
+// túi, chọn ngựa và cộng điểm kỹ năng, khoảng 12 giây trong 25 giây là đồng hồ
+// 500 ms. Nó cũng là thứ sinh ra vẻ "vấp": ONBOARD_GRANT_ITEMS đổi trạng thái
+// 118 lần mỗi phiên (11.325 dòng / 96 phiên) trong 25 giây, quay vòng
+// READY -> WAITING_RECEIPT -> READY -> COOLDOWN, trong khi số dòng _SENT/_ACK/_OK
+// khớp nhau tuyệt đối (432/432/432 và 108/108/108) — không lệnh nào phải gửi lại.
+//
+// Bỏ đồng hồ đó KHÔNG làm tăng một gói nào: vẫn đúng chừng ấy lệnh, chỉ bớt
+// thời gian chết giữa chúng.
+const (
+	// onboardExternalPoll là nhịp hỏi lại khi bước hiện tại chờ một điều kiện
+	// NGOÀI bot: vật phẩm rơi vào túi, ảnh chụp nhân vật về, hộp thoại tới.
+	// Giữ nguyên taskPollInterval vì ở những bước đó bot thật sự không làm gì
+	// khác được.
+	onboardExternalPoll = taskPollInterval
+
+	// onboardThrottleJitter giãn các lần thử lại sau khi bị trần gói chặn.
+	//
+	// Cần jitter vì ở quy mô vài trăm nhân vật, một mốc lùi CỐ ĐỊNH khiến mọi
+	// bot bị chặn cùng thức dậy đúng một thời điểm và lại cùng bị chặn. Suy từ
+	// tên vai nên không cần nguồn ngẫu nhiên và ổn định qua các lần chạy.
+	onboardThrottleJitter = 400 * time.Millisecond
+)
+
+// NextStepAt cho biết bước KẾ TIẾP của quá trình khởi tạo đến hạn lúc nào.
+//
+// Trả về due = true nghĩa là bot có thể hành động ngay ở nhịp sau: bước trước
+// đã có xác nhận của server và bước này chỉ chờ chính bot gửi lệnh. Trả về một
+// mốc thời gian nghĩa là đang chờ thứ gì đó không nằm trong tay bot.
+//
+// Cùng khuôn với Follower.NextDecisionAt: bộ lập lịch không được đánh thức một
+// tác vụ sớm hơn lúc nó thật sự làm được việc, mà cũng không được bắt nó ngủ
+// khi việc đã sẵn sàng.
+func (o *Onboarder) NextStepAt(now time.Time) (time.Time, bool) {
+	if o == nil || !o.state.active() {
+		return time.Time{}, true
+	}
+	// Vừa bị trần gói chặn ngay trong nhịp này. Quay lại ngay chỉ để bị chặn
+	// tiếp là cách nhanh nhất biến một lane chật thành một vòng lặp nóng.
+	if !o.throttleAt.IsZero() {
+		return now.Add(onboardExternalPoll + o.throttleJitter()), false
+	}
+	// Hai hàng đợi này được Tick xử lý ngay ở đầu, không chờ gì cả.
+	if o.retryBagTarget != onboardIdle || o.profileRecoveryNext != onboardIdle {
+		return time.Time{}, true
+	}
+	// Hộp thoại đã gửi đi thì hạn của nó là hạn của pendingUI.
+	if o.pendingUI.active() {
+		return now.Add(onboardExternalPoll), false
+	}
+	switch o.state {
+	case onboardExtBags:
+		// Chờ s2c_switchitem thì là việc của server; còn lại là gửi túi kế tiếp.
+		if o.switchWait {
+			return now.Add(onboardExternalPoll), false
+		}
+		return time.Time{}, true
+	case onboardEquip:
+		// Bước nặng nhất: 12 món mỗi nhân vật (432 dòng ONBOARD_EQUIP_SENT / 36).
+		if o.equipWait {
+			return now.Add(onboardExternalPoll), false
+		}
+		return time.Time{}, true
+	case onboardJoinOpen, onboardGearOpen, onboardHorseStart:
+		// Ba bước này chỉ gửi một gói rồi đổi trạng thái.
+		return time.Time{}, true
+	case onboardRouteVerify:
+		// Chưa gửi lần cộng điểm nào thì gửi được ngay; đã gửi rồi thì chờ
+		// nRouteId đổi trong ảnh chụp.
+		if o.routeTries == 0 {
+			return time.Time{}, true
+		}
+		return now.Add(onboardExternalPoll), false
+	default:
+		// wait_ready, gear_wait, signet, horse_wait và các bước chờ hộp thoại:
+		// tất cả đều chờ một điều kiện ngoài bot.
+		return now.Add(onboardExternalPoll), false
+	}
+}
+
+// throttleJitter là độ lệch cố định theo tên vai, trong khoảng
+// [0, onboardThrottleJitter).
+func (o *Onboarder) throttleJitter() time.Duration {
+	hash := uint64(14695981039346656037)
+	for index := 0; index < len(o.role); index++ {
+		hash ^= uint64(o.role[index])
+		hash *= 1099511628211
+	}
+	return time.Duration(hash % uint64(onboardThrottleJitter))
+}
+
 // Phase trả về tên bước hiện tại để ghi vào log định kỳ.
 func (o *Onboarder) Phase() string {
 	if o == nil {

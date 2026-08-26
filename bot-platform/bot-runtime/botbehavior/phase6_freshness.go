@@ -151,18 +151,16 @@ func (b *Bot) phase6FreshCastBlockReason(snapshot ServerSnapshot, now time.Time)
 	if reason := b.phase6RegroupCombatBlockReason(snapshot, now); reason != "" {
 		return reason
 	}
-	if b.scheduler != nil {
-		lease := b.scheduler.Leases().MovementLease
-		if lease.Held() {
-			return "movement_lease_held_by:" + string(lease.Owner)
-		}
-	}
 	if b.mover != nil && b.mover.Busy() {
 		return "movement_in_progress"
 	}
-	// Tới đây nhân vật CHẮC CHẮN đang đứng yên: hai chốt ngay trên đã loại
-	// movement lease và mover bận. Vì vậy dùng biến thể stationary — cổng tập
-	// hợp đội hình không được phép hoãn đòn của một người đã đứng tại chỗ.
+	if reason := b.movementTransactionBlockReason(); reason != "" {
+		return reason
+	}
+	// Tới đây nhân vật CHẮC CHẮN đang đứng yên: hai chốt ngay trên đã loại cả
+	// chân đang chạy lẫn giao dịch dịch chuyển đang bay. Vì vậy dùng biến thể
+	// stationary — cổng tập hợp đội hình không được phép hoãn đòn của một người
+	// đã đứng tại chỗ.
 	if reason := b.phase6CastContextBlockReason(snapshot, now); reason != "" {
 		return reason
 	}
@@ -325,6 +323,48 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 		"survival_mode", b.phase6Survival.mode.String(),
 		"aura_confirmed", b.phase6AuraConfirmedPeriod != "",
 		"outbound", false)
+}
+
+// movementTransactionBlockReason cho biết có một GIAO DỊCH DI CHUYỂN đang bay
+// hay không — không phải "có ai đang giữ làn di chuyển hay không".
+//
+// Hai câu hỏi đó khác hẳn nhau, và bản cũ hỏi nhầm câu thứ hai. Giữ làn là
+// trạng thái mặc định của FOLLOW_LEADER: nó xin làn ở nhịp reconcile rồi giữ
+// nguyên qua các nhịp COOLDOWN, kể cả khi nhân vật đã đứng đúng chỗ của mình
+// cạnh đội trưởng và Mover đã rảnh. Lấy đó làm điều kiện cấm ra đòn nghĩa là
+// nhân vật đứng yên giữa bãi, có địch trong tầm, mà không đánh.
+//
+// Đo trên log 26/08/2026 (36 nhân vật, 26 phút): trong 3.947 lượt
+// FUTURE_COMBAT_CAST rơi vào PARKED, có 3.455 lượt (88%) mang
+// block_reason=movement_lease_held_by:* — FOLLOW_LEADER 1.406,
+// FUTURE_COMBAT_APPROACH 1.391 — trong khi chốt trung thực
+// "movement_in_progress" chỉ bắn ĐÚNG 4 LẦN, vì nó nằm SAU và không bao giờ
+// tới lượt. Và 137 trong 430 dòng PK_IDLE_WITH_TARGET mang mover_busy=false:
+// một phần ba số lần "có mục tiêu mà đứng im" là nhân vật đang đứng thật.
+//
+// Đây đúng cùng một lỗi với cổng tập hợp đội hình: chân đang ở đâu mới là điều
+// kiện của việc ĐÁNH, còn ai cầm làn là chuyện của việc ĐI. Server cũng không
+// đòi gì khác — KNpcSkill::CanCastOutSkill chỉ xét mục tiêu, vũ khí, nội lực,
+// hồi chiêu và trạng thái ngựa, không xét tư thế.
+//
+// Vẫn còn một vế PHẢI chặn: dịch chuyển bằng Càn Khôn Phù và các bước có hộp
+// thoại. Script qiankunfu.lua huỷ tiến trình niệm khi nhận sự kiện DÙNG ĐỒ
+// hoặc DI CHUYỂN (Player.ProcessBreakEvent), nên ra đòn giữa chừng là tự huỷ
+// cú dịch chuyển của chính mình. Những bước đó luôn có PendingOperation khác
+// rỗng trong lúc còn đang bay, còn một FOLLOW_LEADER đã đứng yên thì không.
+func (b *Bot) movementTransactionBlockReason() string {
+	if b == nil || b.scheduler == nil {
+		return ""
+	}
+	lease := b.scheduler.Leases().MovementLease
+	if !lease.Held() {
+		return ""
+	}
+	state, known := b.scheduler.State(lease.Owner)
+	if !known || state.PendingOperation == "" {
+		return ""
+	}
+	return "movement_transaction:" + string(lease.Owner) + ":" + state.PendingOperation
 }
 
 func (b *Bot) phase6MovementLeaseOwner() string {

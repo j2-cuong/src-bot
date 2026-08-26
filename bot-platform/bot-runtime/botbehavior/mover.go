@@ -99,6 +99,46 @@ const (
 // KHÔNG bao giờ lên ngựa nữa, còn chuyến đi thật trong thành thì vẫn cưỡi.
 const moverMountDistanceFloor = 1200.0
 
+// Đường đi nhiều chặng phải nằm trong HÀNG ĐỢI DI CHUYỂN của server, không phải
+// trong vòng chờ của bot.
+//
+// Đây là chỗ sinh ra hiện tượng "đi một đoạn rồi dừng lại tính đường". Bản cũ
+// gửi chặng kế tiếp chỉ khi ảnh chụp vị trí của CHÍNH BOT cho thấy đã tới chặng
+// hiện tại — mà ảnh chụp đó đi theo vòng round-robin của region (xem
+// gsworld/sync_cadence.go) nên trễ 2–10 giây. Nhân vật chạy hết chặng, server
+// cho DoStand, rồi đứng im tới khi gói đồng bộ về. Đo trên log 26/08/2026:
+// 6.720 mẫu khoảng cách MOVE_LEG_ACK -> MOVE_LEG_SENT kế tiếp, TRUNG BÌNH
+// 2.594 ms; đúng bằng một vòng nhịp đồng bộ.
+//
+// Server đã có sẵn cơ chế đúng: KNpc::m_cMoveQueue. KProtocolMgr::NpcRunCommand
+// (kprotocolmgr.cpp:4126) chuyển sang nhánh NỐI ĐƯỜNG khi nhân vật đang do_run
+// và gói mang nOrg khác 0 — nó gọi RunTo(x, y, TRUE), tức NewPath -> PushMovePos
+// thay vì đặt lại đích. KNpc::ServeMove pop chặng kế tiếp ngay trong khung hình
+// nhân vật chạm chặng hiện tại (knpc.cpp:4356), nên nhân vật KHÔNG dừng lại
+// giữa hai chặng. Client thật dùng đúng cơ chế này trong KPlayer::ProcessAutoPath.
+const (
+	// moverQueuedLegLimit là số chặng nhiều nhất được giữ trong hàng đợi server.
+	//
+	// KD_MAX_NPC_MOVE_POS = 16 (knpcdef.h:483) và KNpcMoveQueue::IsEmpty() so hai
+	// con trỏ nên chỉ 15 ô dùng được; đẩy quá số đó thì PushMovePos ghi đè ô cuối
+	// và một chặng biến mất giữa đường. 12 để lại biên cho các chặng server chưa
+	// kịp tiêu thụ. Đo trên log 26/08/2026: đường dài nhất có 13 chặng, 74% chỉ
+	// một chặng.
+	moverQueuedLegLimit = 12
+
+	// moverRunSpeedFloor là tốc độ chạy CHẬM NHẤT còn hợp lý, MPS mỗi giây.
+	//
+	// KNpc::ServeStepMove dịch nhân vật m_CurrentRunSpeed MPS mỗi khung hình và
+	// GAME_FPS = 18 (gamedatadef.h:28). Người chơi chạy bộ có m_RunSpeed = 10
+	// (kprotocolmgr.cpp:2587) nên tốc độ danh nghĩa là 180 MPS/giây, cưỡi ngựa
+	// còn nhanh hơn. Lấy 120 làm SÀN: ước lượng chậm hơn thực tế thì hạn chờ
+	// rộng ra và mốc tới nơi lùi lại — cả hai đều là phía an toàn.
+	moverRunSpeedFloor = 120.0
+
+	// moverArrivalEstimateMargin là biên cộng thêm vào mốc tới nơi ước lượng.
+	moverArrivalEstimateMargin = 2 * time.Second
+)
+
 // Mover thực thi việc di chuyển: nhận một đích, tìm đường trên địa hình thật,
 // lên ngựa, rồi gửi từng chặng và theo dõi tiến độ.
 //
@@ -132,13 +172,29 @@ type Mover struct {
 	// 176,7 giây và 71% lần cường hoá bị nối tiếp bằng một chuyến đi lang thang.
 	//
 	// Giờ nghỉ chỉ còn dùng cho Wander. Việc có mục đích đi ngay.
-	idleUntil        time.Time
-	path             []mapdata.Point
-	legIndex         int
-	legSentAt        time.Time
-	legAcked         bool
-	legAckedAt       time.Time
-	legProtocol      uint8
+	idleUntil time.Time
+	path      []mapdata.Point
+	// legIndex là chặng KẾ TIẾP sẽ được đẩy sang server, không phải chặng nhân
+	// vật đang chạy. Chặng đã đẩy thuộc về hàng đợi của server; bot không quan
+	// sát được nó đang ở chặng nào và cũng không cần biết. Xem moverQueuedLegLimit.
+	legIndex int
+	// legTarget là đích của chặng VỪA GỬI, dùng để khớp gói s2c_npcrun trả về.
+	// Không dùng path[legIndex] được nữa vì con trỏ đó đã chạy trước.
+	legTarget      mapdata.Point
+	legTargetKnown bool
+	legSentAt      time.Time
+	legAcked       bool
+	legAckedAt     time.Time
+	legProtocol    uint8
+	// journeyDeadline là hạn chờ của CẢ hành trình, thay cho hạn của một chặng.
+	// Khi mọi chặng nằm trong hàng đợi server thì legSentAt không còn nói được
+	// nhân vật đã chạy bao lâu.
+	journeyDeadline time.Time
+	// journeyArriveBy là mốc tới nơi ước lượng, tính từ quãng đường còn lại và
+	// moverRunSpeedFloor. Đây là hiểu biết cục bộ mà ảnh chụp round-robin chưa
+	// có — chính là thứ client thật dùng để chuyển sang tư thế đứng ngay khi
+	// dừng chân. Chỉ có nghĩa khi đã đẩy hết chặng.
+	journeyArriveBy time.Time
 	deferredLeg      bool
 	deferredLegSince time.Time
 	sendRetryAt      time.Time
@@ -337,10 +393,10 @@ func (m *Mover) ObserveMoveSync(protocol uint8, payload []byte, selfNPCID uint32
 	if !ok || selfNPCID == 0 || move.NpcID != selfNPCID {
 		return false
 	}
-	if m.state != stateMoving || m.legIndex >= len(m.path) {
+	if m.state != stateMoving || !m.legTargetKnown {
 		return true
 	}
-	target := m.path[m.legIndex]
+	target := m.legTarget
 	if move.MpsX != target.X || move.MpsY != target.Y {
 		m.log.Debug("MOVE_ACK_OTHER_TARGET",
 			"protocol", protocol,
@@ -350,7 +406,7 @@ func (m *Mover) ObserveMoveSync(protocol uint8, payload []byte, selfNPCID uint32
 	}
 	if !m.legAcked {
 		m.log.Debug("MOVE_LEG_ACK",
-			"leg", m.legIndex+1, "of", len(m.path),
+			"leg", m.legIndex, "of", len(m.path),
 			"protocol", protocol,
 			"ack_ms", now.Sub(m.legSentAt).Milliseconds())
 	}
@@ -402,7 +458,20 @@ func (m *Mover) Tick(now time.Time) {
 	if m.expireDismountDeadline(now) || m.expireMountDeadline(now) {
 		return
 	}
-	if m.deferredLeg && !m.deferredLegSince.IsZero() &&
+	// Hạn chờ này chỉ áp cho chặng ĐẦU TIÊN của hành trình.
+	//
+	// Chặng đầu bị trần gói chặn nghĩa là nhân vật vẫn đứng nguyên chỗ cũ —
+	// không có gì đang chạy, và huỷ hành trình để tính lại là đúng. Nhưng từ
+	// chặng thứ hai trở đi thì các chặng trước ĐÃ nằm trong hàng đợi của server
+	// và nhân vật đang chạy thật; huỷ ở đó là cắt ngang một chuyến đang đi, rồi
+	// nhịp sau lại lập đường mới và gửi lại từ đầu — tức là bị chặn vì hết ngân
+	// sách gói thì phản ứng bằng cách TIÊU THÊM gói. Đó là một vòng phản hồi
+	// dương, và nó chỉ lộ ra khi làn di chuyển thật sự chật, tức ở quy mô vài
+	// trăm nhân vật chứ không phải ba mươi sáu.
+	//
+	// Chặng sau bị hoãn thì cứ chờ: hàng đợi của server vẫn còn việc để làm, và
+	// journeyDeadline vẫn là cái đáy cuối cùng nếu nhân vật thật sự kẹt.
+	if m.deferredLeg && m.legIndex == 0 && !m.deferredLegSince.IsZero() &&
 		now.Sub(m.deferredLegSince) >= deferredLegHardTimeout {
 		m.logHardDeadline("movement_leg_throttled", deferredLegHardTimeout)
 		m.rest(now, "movement_leg_throttle_deadline")
@@ -715,8 +784,8 @@ func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requ
 	}
 
 	m.pathsFound++
+	m.clearJourneyLegs()
 	m.path = route.Legs
-	m.legIndex = 0
 	m.goal = route.Legs[len(route.Legs)-1]
 	m.hasGoal = true
 	m.log.Event("MOVE_PLAN",
@@ -753,8 +822,8 @@ func (m *Mover) goDirect(now time.Time, from, destination mapdata.Point, reason 
 		})
 	}
 	m.directRuns++
+	m.clearJourneyLegs()
 	m.path = path
-	m.legIndex = 0
 	m.goal = destination
 	m.hasGoal = true
 	m.log.Event("MOVE_DIRECT",
@@ -1025,9 +1094,25 @@ func (m *Mover) logHardDeadline(stage string, timeout time.Duration) {
 //
 // Quy ước nOrg lấy từ client thật (KNpc::ClientGotoPos): đang đứng thì gửi 0,0;
 // đang đi dở mà nối chặng thì gửi vị trí hiện tại để server nối tiếp đường đi.
+// sendLeg đẩy MỘT chặng sang hàng đợi di chuyển của server.
+//
+// nOrg là điểm mấu chốt của giao thức và bản cũ gửi sai. KProtocolMgr::NpcRunCommand
+// dùng nOrg để gọi m_cMoveQueue.ReViseLastPos(nOrg): khi hàng đợi còn chặng thì
+// nó SỬA chặng cuối thành nOrg, khi hàng đợi rỗng thì nó đặt thẳng m_DesX/m_DesY
+// = nOrg. Client thật gửi vị trí hiện tại của mình (KNpc::ClientGotoPos gọi
+// GetMpsPos) — nó biết chính xác mình đang đứng đâu nên phép sửa đó vô hại.
+//
+// Bot thì KHÔNG biết: ảnh chụp vị trí của chính nó trễ 2–10 giây. Gửi toạ độ cũ
+// đó làm nOrg nghĩa là bảo server "đích trước của tôi là chỗ tôi đứng cách đây
+// năm giây" — server đặt m_DesX/m_DesY về đó và nhân vật CHẠY NGƯỢC lại trước
+// khi pop chặng mới. Đó là một nguồn của "chạy lung tung quanh bãi train".
+//
+// Đúng phải là ĐÍCH CỦA CHẶNG TRƯỚC: đó chính là thứ server tự dùng khi nó nối
+// đường cho npc của mình (KNpc::RunTo gọi m_cMoveQueue.GetLastPos), và khi đó
+// ReViseLastPos ghi lại đúng giá trị đang có — một phép vô hiệu — nên chặng mới
+// chỉ đơn giản được nối vào cuối hàng đợi.
 func (m *Mover) sendLeg(now time.Time) {
 	if m.legIndex >= len(m.path) {
-		m.finishJourney(now)
 		return
 	}
 	target := m.path[m.legIndex]
@@ -1040,9 +1125,8 @@ func (m *Mover) sendLeg(now time.Time) {
 	}
 	var originX, originY int32
 	if m.legIndex > 0 {
-		if self, ok := m.world.Self(); ok {
-			originX, originY = self.Position.X, self.Position.Y
-		}
+		previous := m.path[m.legIndex-1]
+		originX, originY = previous.X, previous.Y
 	}
 	if err := m.send.Send(gsmove.BuildRun(originX, originY, target.X, target.Y)); err != nil {
 		if SendThrottled(err) {
@@ -1062,6 +1146,9 @@ func (m *Mover) sendLeg(now time.Time) {
 	m.deferredLegSince = time.Time{}
 	m.sendRetryAt = time.Time{}
 	m.legsSent++
+	m.legIndex++
+	m.legTarget = target
+	m.legTargetKnown = true
 	m.legSentAt = now
 	m.legAcked = false
 	m.legAckedAt = time.Time{}
@@ -1073,30 +1160,72 @@ func (m *Mover) sendLeg(now time.Time) {
 	m.sameCount = 0
 	m.noteRegion(now, target)
 	m.log.Debug("MOVE_LEG_SENT",
-		"leg", m.legIndex+1, "of", len(m.path),
+		"leg", m.legIndex, "of", len(m.path),
 		"x", target.X, "y", target.Y,
 		"origin_x", originX, "origin_y", originY)
+	if m.legIndex >= len(m.path) {
+		m.armJourneyArrival(now)
+	}
 }
 
-// advance kiểm tra đã đi hết chặng chưa và chuyển sang chặng kế tiếp.
-func (m *Mover) advance(now time.Time, self gsworld.Entity) {
-	if m.legIndex >= len(m.path) {
-		m.finishJourney(now)
-		return
+// armJourneyArrival đặt mốc tới nơi ước lượng sau khi chặng cuối đã vào hàng đợi.
+//
+// Quãng đường còn lại đo từ ảnh chụp có thẩm quyền GẦN NHẤT — nó cũ nên quãng
+// tính ra dài hơn thực tế, và tốc độ dùng là moverRunSpeedFloor nên chậm hơn
+// thực tế. Cả hai sai số đều đẩy mốc này LÙI LẠI, tức không bao giờ tuyên bố
+// tới nơi sớm.
+func (m *Mover) armJourneyArrival(now time.Time) {
+	remaining := 0.0
+	from, known := m.authoritativePoint()
+	if known {
+		remaining = mapdata.Distance(from, m.path[0])
 	}
-	target := m.path[m.legIndex]
+	for index := 1; index < len(m.path); index++ {
+		remaining += mapdata.Distance(m.path[index-1], m.path[index])
+	}
+	travel := time.Duration(remaining / moverRunSpeedFloor * float64(time.Second))
+	m.journeyArriveBy = now.Add(travel + moverArrivalEstimateMargin)
+	// Hạn chờ của cả hành trình: quãng đường thật cộng biên của một chặng.
+	m.journeyDeadline = now.Add(travel + m.config.LegTimeout)
+}
+
+func (m *Mover) authoritativePoint() (mapdata.Point, bool) {
+	if m == nil || m.world == nil {
+		return mapdata.Point{}, false
+	}
+	self, ok := m.world.Self()
+	if !ok {
+		return mapdata.Point{}, false
+	}
+	return mapdata.Point{X: self.Position.X, Y: self.Position.Y}, true
+}
+
+// queuedAhead ước lượng số chặng server CÒN GIỮ trong hàng đợi.
+//
+// Không đọc được trực tiếp, nên đếm từ phía an toàn: một chặng chỉ được coi là
+// đã tiêu thụ khi ảnh chụp có thẩm quyền cho thấy nhân vật đã đi qua nó. Ảnh
+// chụp trễ nên phép đếm này luôn cho ra số LỚN hơn thực tế, tức bot đẩy ít
+// chặng hơn mức hàng đợi chịu được — không bao giờ tràn.
+func (m *Mover) queuedAhead(self gsworld.Entity) int {
 	current := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
-	arrivalRadius := m.config.ArriveRadius
-	if m.goalArriveRadius > 0 && m.legIndex == len(m.path)-1 {
-		arrivalRadius = m.goalArriveRadius
+	passed := 0
+	for index := 0; index < m.legIndex && index < len(m.path); index++ {
+		if mapdata.Distance(current, m.path[index]) <= m.config.ArriveRadius {
+			passed = index + 1
+		}
 	}
-	reached := mapdata.Distance(current, target) <= arrivalRadius
-	if m.exactGoal && m.legIndex == len(m.path)-1 {
-		reached = mapdata.PointToCell(current) == mapdata.PointToCell(target)
-	}
-	if reached {
-		m.legIndex++
-		m.sendLeg(now)
+	return m.legIndex - passed
+}
+
+// advance nối tiếp đường đi và quyết định khi nào hành trình kết thúc.
+//
+// Khác bản cũ ở chỗ nó KHÔNG còn chờ ảnh chụp vị trí để chuyển chặng: các chặng
+// nằm trong hàng đợi của server và server tự nối chúng lại. Ảnh chụp giờ chỉ
+// dùng cho hai việc mà nó thật sự là bằng chứng: xác nhận đã tới ĐÍCH CUỐI, và
+// phát hiện chân bị chặn.
+func (m *Mover) advance(now time.Time, self gsworld.Entity) {
+	if len(m.path) == 0 {
+		m.finishJourney(now, "empty_path")
 		return
 	}
 	// Count only authoritative position observations. Scheduler ticks are not
@@ -1111,12 +1240,57 @@ func (m *Mover) advance(now time.Time, self gsworld.Entity) {
 			m.legAcked = true
 		}
 	}
-	if m.sameCount >= m.config.StuckSamples || now.Sub(m.legSentAt) > m.config.LegTimeout {
+	// Nối chặng kế tiếp NGAY khi server xác nhận nhân vật đang do_run.
+	//
+	// Phải chờ xác nhận của chặng đầu: lúc nhân vật còn đứng, NpcRunCommand đi
+	// nhánh SendCommand(do_run, ...) — một ô lệnh DUY NHẤT — nên hai gói tới
+	// trong cùng một khung hình thì gói sau ghi đè gói trước và chặng đầu biến
+	// mất. Gói s2c_npcrun trả về chứng minh RunTo đã chạy, tức m_eDoing đã là
+	// do_run và mọi gói sau đó sẽ đi nhánh nối đường. Đo trên log 26/08/2026:
+	// trung vị ack_ms = 223, bách phân vị 90 = 668 — trả đúng một lần cho cả
+	// hành trình, thay cho 2.594 ms mỗi chặng của bản cũ.
+	if m.legIndex < len(m.path) && m.legAcked && m.queuedAhead(self) < moverQueuedLegLimit {
+		m.sendLeg(now)
+	}
+	current := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+	goal := m.path[len(m.path)-1]
+	arrivalRadius := m.config.ArriveRadius
+	if m.goalArriveRadius > 0 {
+		arrivalRadius = m.goalArriveRadius
+	}
+	reached := mapdata.Distance(current, goal) <= arrivalRadius
+	if m.exactGoal {
+		reached = mapdata.PointToCell(current) == mapdata.PointToCell(goal)
+	}
+	if reached {
+		m.finishJourney(now, "position_confirmed")
+		return
+	}
+	// Tới nơi theo hiểu biết cục bộ. Chỉ mở khi ĐÃ đẩy hết chặng và server đã
+	// xác nhận chặng cuối; ô đích chính xác thì vẫn phải chờ ảnh chụp vì không
+	// suy ra được từ thời gian.
+	if !m.exactGoal && m.legIndex >= len(m.path) && m.legAcked &&
+		!m.journeyArriveBy.IsZero() && !now.Before(m.journeyArriveBy) {
+		m.finishJourney(now, "travel_time_elapsed")
+		return
+	}
+	deadline := m.journeyDeadline
+	if deadline.IsZero() {
+		// legSentAt còn rỗng nghĩa là chặng đầu chưa ra khỏi trần gói. Đếm từ lúc
+		// vào trạng thái đang đi, nếu không `now.Sub(thời-điểm-rỗng)` luôn vượt
+		// mọi hạn và nhân vật bị kết luận là kẹt ngay ở nhịp đầu tiên.
+		from := m.legSentAt
+		if from.IsZero() {
+			from = m.stateSince
+		}
+		deadline = from.Add(m.config.LegTimeout)
+	}
+	if m.sameCount >= m.config.StuckSamples || now.After(deadline) {
 		m.stuckCount++
 		m.log.Event("MOVE_STUCK",
-			"leg", m.legIndex+1, "of", len(m.path),
+			"leg", m.legIndex, "of", len(m.path),
 			"x", current.X, "y", current.Y,
-			"target_x", target.X, "target_y", target.Y,
+			"target_x", goal.X, "target_y", goal.Y,
 			"waited_s", int(now.Sub(m.legSentAt).Seconds()),
 			"acked", m.legAcked,
 			"protocol", m.legProtocol,
@@ -1126,8 +1300,8 @@ func (m *Mover) advance(now time.Time, self gsworld.Entity) {
 }
 
 // finishJourney kết thúc hành trình khi đã đi hết mọi chặng.
-func (m *Mover) finishJourney(now time.Time) {
-	m.log.Event("MOVE_ARRIVED", "legs", len(m.path), "legs_total_sent", m.legsSent)
+func (m *Mover) finishJourney(now time.Time, by string) {
+	m.log.Event("MOVE_ARRIVED", "legs", len(m.path), "legs_total_sent", m.legsSent, "by", by)
 	if m.hasGoal {
 		m.lastArrival, m.lastArrivalKnown = m.goal, true
 	}
@@ -1232,14 +1406,10 @@ func (m *Mover) rest(now time.Time, reason string) {
 		m.releaseAmbientReservation()
 	}
 	m.setState(now, stateIdle, reason)
-	m.path = nil
-	m.legIndex = 0
+	m.clearJourneyLegs()
 	m.deferredLeg = false
 	m.deferredLegSince = time.Time{}
 	m.sendRetryAt = time.Time{}
-	m.legAcked = false
-	m.legAckedAt = time.Time{}
-	m.legProtocol = 0
 	m.hasGoal = false
 	m.exactGoal = false
 	m.goalArriveRadius = 0
@@ -1257,6 +1427,23 @@ func (m *Mover) rest(now time.Time, reason string) {
 	m.log.Debug("MOVE_REST", "reason", reason, "seconds", int(delay.Seconds()))
 }
 
+// clearJourneyLegs xoá toàn bộ hiểu biết về đường đi hiện tại.
+//
+// Gom vào một chỗ vì hai nơi huỷ hành trình (rest và Stop) phải xoá ĐÚNG cùng
+// một tập trường; bỏ sót một trường ở một nhánh là để lại một mốc tới nơi hoặc
+// một hạn chờ của chuyến trước áp lên chuyến sau.
+func (m *Mover) clearJourneyLegs() {
+	m.path = nil
+	m.legIndex = 0
+	m.legTarget = mapdata.Point{}
+	m.legTargetKnown = false
+	m.legAcked = false
+	m.legAckedAt = time.Time{}
+	m.legProtocol = 0
+	m.journeyDeadline = time.Time{}
+	m.journeyArriveBy = time.Time{}
+}
+
 func (m *Mover) movementThrottleRetryAt(now time.Time) time.Time {
 	return now.Add(randomDuration(m.random, 250*time.Millisecond, 750*time.Millisecond))
 }
@@ -1272,14 +1459,10 @@ func (m *Mover) Stop(now time.Time, reason string) {
 		return
 	}
 	m.setState(now, stateIdle, reason)
-	m.path = nil
-	m.legIndex = 0
+	m.clearJourneyLegs()
 	m.deferredLeg = false
 	m.deferredLegSince = time.Time{}
 	m.sameCount = 0
-	m.legAcked = false
-	m.legAckedAt = time.Time{}
-	m.legProtocol = 0
 	m.hasGoal = false
 	// Chuyến bị cắt ngang không chứng minh bot đang ở đâu. Xem lastArrival.
 	m.lastArrivalKnown = false

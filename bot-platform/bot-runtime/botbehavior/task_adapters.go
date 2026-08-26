@@ -1685,6 +1685,15 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		combatRadius := phase6SafeCastMax
 		if snapshot, ok := taskServerSnapshot(context.Snapshot); ok {
+			// Đã đứng trong tầm đánh thì không ai được kéo chân đi. Xem
+			// followLeaderYieldsToEngagedCombat.
+			if b.followLeaderYieldsToEngagedCombat(snapshot, context.Now) {
+				if b.mover != nil && b.mover.Busy() {
+					b.mover.Stop(context.Now, "combat_engaged_in_position")
+				}
+				return TaskStepResult{Status: TaskStatusNotApplicable,
+					TriggerReason: "combat_engaged_in_position", Result: "movement_released"}
+			}
 			b.follower.SetMountedCombatAllowed(
 				phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route))
 			combatRadius = phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route)
@@ -2915,9 +2924,18 @@ func (b *Bot) onboardingStepResult(id TaskID, now time.Time) TaskStepResult {
 		return b.controllerStepResult(true, true, false, "onboarding", now, leases, progress)
 	}
 	if b.onboarder.Active() {
+		// Bước trước đã có xác nhận của server thì bước sau đi được ngay. Xem
+		// Onboarder.NextStepAt: đây là 12 giây chờ suông trong 25 giây khởi tạo,
+		// và bỏ nó KHÔNG thêm một gói nào.
+		dueAt, due := b.onboarder.NextStepAt(now)
+		if due {
+			return TaskStepResult{Status: TaskStatusReady,
+				TriggerReason: "onboarding_step_due", BlockReason: b.onboarder.Phase(),
+				Result: progress}
+		}
 		return TaskStepResult{Status: TaskStatusCooldown,
 			TriggerReason: "onboarding_local_wait", BlockReason: b.onboarder.Phase(),
-			NextEligibleAt: now.Add(taskPollInterval), Result: progress}
+			NextEligibleAt: dueAt, Result: progress}
 	}
 	return TaskStepResult{Status: TaskStatusReady,
 		TriggerReason: "onboarding_step_complete", Result: "reconcile_required"}

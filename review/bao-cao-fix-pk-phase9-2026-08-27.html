@@ -1,0 +1,882 @@
+<title>Hàng đợi mười sáu ô</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Be+Vietnam+Pro:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+
+<style>
+:root {
+  --ground:    #F2F4F4;
+  --surface:   #FFFFFF;
+  --sunk:      #E8ECEC;
+  --ink:       #141A1B;
+  --ink-2:     #35494B;
+  --muted:     #5F7173;
+  --rule:      #CBD6D6;
+  --rule-soft: #DFE7E7;
+  --accent:    #1B5A61;
+  --accent-2:  #2E8189;
+  --cinnabar:  #B23A22;
+  --good:      #2C6A4A;
+  --warn:      #8A6612;
+  --chip-bg:   #E2EBEB;
+
+  --serif: "Source Serif 4", Georgia, "Times New Roman", serif;
+  --sans:  "Be Vietnam Pro", "Segoe UI", system-ui, sans-serif;
+  --mono:  "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+
+  --frame: 1180px;
+  --measure: 40rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ground:    #0F1516;
+    --surface:   #161F20;
+    --sunk:      #1C2728;
+    --ink:       #E4EAEA;
+    --ink-2:     #B9C8C9;
+    --muted:     #8C9FA1;
+    --rule:      #2C3B3D;
+    --rule-soft: #223032;
+    --accent:    #6FBDC4;
+    --accent-2:  #8FD3D9;
+    --cinnabar:  #E8846A;
+    --good:      #6FBF92;
+    --warn:      #D6AC4A;
+    --chip-bg:   #1F2C2E;
+  }
+}
+
+:root[data-theme="dark"] {
+  --ground:    #0F1516;
+  --surface:   #161F20;
+  --sunk:      #1C2728;
+  --ink:       #E4EAEA;
+  --ink-2:     #B9C8C9;
+  --muted:     #8C9FA1;
+  --rule:      #2C3B3D;
+  --rule-soft: #223032;
+  --accent:    #6FBDC4;
+  --accent-2:  #8FD3D9;
+  --cinnabar:  #E8846A;
+  --good:      #6FBF92;
+  --warn:      #D6AC4A;
+  --chip-bg:   #1F2C2E;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 16px;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+}
+
+.page {
+  max-width: var(--frame);
+  margin: 0 auto;
+  padding: 0 clamp(1.1rem, 4vw, 3rem) 6rem;
+}
+
+/* ---------- masthead ---------- */
+
+.masthead {
+  padding: clamp(3rem, 7vw, 5.5rem) 0 2rem;
+  border-bottom: 2px solid var(--ink);
+}
+.kicker {
+  font-family: var(--mono);
+  font-size: .72rem;
+  font-weight: 500;
+  letter-spacing: .16em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin: 0 0 1.4rem;
+}
+.masthead h1 {
+  font-family: var(--serif);
+  font-weight: 700;
+  font-size: clamp(2.6rem, 7vw, 4.4rem);
+  line-height: 1.02;
+  letter-spacing: -.02em;
+  margin: 0 0 1.1rem;
+  text-wrap: balance;
+}
+.standfirst {
+  font-family: var(--serif);
+  font-size: clamp(1.08rem, 2vw, 1.28rem);
+  line-height: 1.5;
+  color: var(--ink-2);
+  max-width: 46rem;
+  margin: 0;
+  text-wrap: pretty;
+}
+
+.runmeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 2.4rem;
+  margin: 2.6rem 0 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--mono);
+  font-size: .78rem;
+  color: var(--muted);
+}
+.runmeta li { display: flex; gap: .5rem; padding: .3rem 0; }
+.runmeta b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+/* ---------- section scaffolding ---------- */
+
+section { margin-top: clamp(3.4rem, 6vw, 5rem); }
+
+.sec-head {
+  display: flex;
+  align-items: baseline;
+  gap: 1rem;
+  border-bottom: 1px solid var(--rule);
+  padding-bottom: .7rem;
+  margin-bottom: 1.8rem;
+}
+.sec-num {
+  font-family: var(--mono);
+  font-size: .8rem;
+  font-weight: 600;
+  color: var(--accent);
+  letter-spacing: .08em;
+  flex: none;
+}
+.sec-head h2 {
+  font-family: var(--serif);
+  font-weight: 600;
+  font-size: clamp(1.5rem, 3vw, 2rem);
+  line-height: 1.15;
+  letter-spacing: -.015em;
+  margin: 0;
+  text-wrap: balance;
+}
+
+h3 {
+  font-family: var(--sans);
+  font-weight: 600;
+  font-size: .82rem;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin: 2.2rem 0 .8rem;
+}
+
+p, ul, ol { max-width: var(--measure); }
+p { margin: 0 0 1.05rem; text-wrap: pretty; }
+ul, ol { margin: 0 0 1.05rem; padding-left: 1.2rem; }
+li { margin-bottom: .45rem; }
+
+b, strong { font-weight: 600; color: var(--ink); }
+code {
+  font-family: var(--mono);
+  font-size: .855em;
+  background: var(--sunk);
+  border: 1px solid var(--rule-soft);
+  border-radius: 3px;
+  padding: .08em .34em;
+  color: var(--ink-2);
+  word-break: break-word;
+}
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 3px; }
+
+/* ---------- verdict strip ---------- */
+
+.verdict {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 1px;
+  background: var(--rule);
+  border: 1px solid var(--rule);
+  margin: 2.4rem 0 0;
+}
+.verdict div { background: var(--surface); padding: 1.05rem 1.15rem; }
+.verdict dt {
+  font-family: var(--mono);
+  font-size: .68rem;
+  letter-spacing: .11em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 0 0 .45rem;
+}
+.verdict dd {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 1.5rem;
+  font-weight: 700;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.verdict dd span {
+  display: block;
+  font-family: var(--sans);
+  font-size: .78rem;
+  font-weight: 400;
+  color: var(--muted);
+  margin-top: .25rem;
+  line-height: 1.4;
+}
+
+/* ---------- tables ---------- */
+
+.tablewrap {
+  overflow-x: auto;
+  border: 1px solid var(--rule);
+  background: var(--surface);
+  margin: 1.4rem 0 1.8rem;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  min-width: 34rem;
+  font-size: .875rem;
+}
+caption {
+  caption-side: top;
+  text-align: left;
+  font-family: var(--mono);
+  font-size: .72rem;
+  letter-spacing: .09em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding: .85rem 1rem .55rem;
+  border-bottom: 1px solid var(--rule-soft);
+}
+th, td {
+  text-align: left;
+  padding: .6rem 1rem;
+  border-bottom: 1px solid var(--rule-soft);
+  vertical-align: top;
+}
+thead th {
+  font-family: var(--mono);
+  font-size: .7rem;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: var(--sunk);
+  white-space: nowrap;
+}
+tbody tr:last-child td { border-bottom: 0; }
+td.num, th.num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.key { font-family: var(--mono); font-size: .8rem; color: var(--ink-2); }
+.hot  { color: var(--cinnabar); font-weight: 600; }
+.ok   { color: var(--good); font-weight: 600; }
+.mid  { color: var(--warn); font-weight: 600; }
+
+/* ---------- finding blocks ---------- */
+
+.finding {
+  border-top: 3px solid var(--ink);
+  padding-top: 1.4rem;
+  margin-top: 3rem;
+}
+.finding-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .8rem 1rem;
+  margin-bottom: 1.2rem;
+}
+.tag {
+  font-family: var(--mono);
+  font-size: .68rem;
+  font-weight: 600;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  padding: .24rem .55rem;
+  border: 1px solid var(--rule);
+  background: var(--chip-bg);
+  color: var(--accent);
+  white-space: nowrap;
+}
+.tag.fixed { color: var(--good); }
+.tag.risk  { color: var(--cinnabar); }
+.finding-head h3 {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 1.35rem;
+  font-weight: 600;
+  letter-spacing: -.01em;
+  text-transform: none;
+  color: var(--ink);
+  flex: 1 1 18rem;
+}
+
+.evidence {
+  border-left: 3px solid var(--accent);
+  background: var(--surface);
+  padding: 1rem 1.15rem;
+  margin: 1.2rem 0 1.4rem;
+  max-width: var(--measure);
+}
+.evidence p:last-child { margin-bottom: 0; }
+.evidence .lbl {
+  font-family: var(--mono);
+  font-size: .68rem;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--accent);
+  display: block;
+  margin-bottom: .5rem;
+}
+
+pre {
+  font-family: var(--mono);
+  font-size: .78rem;
+  line-height: 1.6;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  padding: .9rem 1rem;
+  overflow-x: auto;
+  margin: 1.1rem 0 1.4rem;
+  color: var(--ink-2);
+}
+pre b { color: var(--cinnabar); font-weight: 600; }
+pre i { color: var(--good); font-style: normal; font-weight: 600; }
+
+.filelist {
+  list-style: none;
+  padding: 0;
+  margin: 1rem 0 0;
+  max-width: var(--measure);
+}
+.filelist li {
+  font-family: var(--mono);
+  font-size: .78rem;
+  color: var(--ink-2);
+  padding: .3rem 0 .3rem .95rem;
+  border-left: 2px solid var(--rule);
+  margin-bottom: .2rem;
+  word-break: break-word;
+}
+
+.note {
+  font-size: .88rem;
+  color: var(--muted);
+  border-top: 1px solid var(--rule-soft);
+  padding-top: .8rem;
+  max-width: var(--measure);
+}
+
+footer {
+  margin-top: 5rem;
+  border-top: 2px solid var(--ink);
+  padding-top: 1.4rem;
+  font-family: var(--mono);
+  font-size: .75rem;
+  color: var(--muted);
+}
+</style>
+
+<div class="page">
+
+<header class="masthead">
+  <p class="kicker">Kiếm Thế · bot-platform · vòng sửa PK thứ chín · 27/08/2026</p>
+  <h1>Hàng đợi mười sáu ô</h1>
+  <p class="standfirst">Server đã có sẵn cơ chế nối đường đi liền mạch — <code>KNpc::m_cMoveQueue</code>, mười sáu ô, dùng từ 2005. Bot không dùng nó, mà đứng chờ ảnh chụp vị trí của chính mình quay vòng round-robin. Trung bình 2.594 mili-giây mỗi chặng. Đó là gốc của "đi giật cục", và nó kéo theo cả "không đánh".</p>
+  <ul class="runmeta">
+    <li>Nền đo <b>26/08/2026 17:38:16 → 18:04:33</b></li>
+    <li>Phủ <b>26 phút 17 giây</b></li>
+    <li><b>36</b> nhân vật · <b>97</b> lượt vào game</li>
+    <li><b>6</b> GameServer</li>
+    <li>Nền vá <b>e62b2c7</b> (phase 8)</li>
+  </ul>
+</header>
+
+<section>
+  <div class="sec-head"><span class="sec-num">§0</span><h2>Kết quả</h2></div>
+
+  <dl class="verdict">
+    <div><dt>Chặng → chặng</dt><dd>2.594 ms<span>chờ ảnh chụp cũ; nay nối trong hàng đợi server</span></dd></div>
+    <div><dt>Cast bị park sai</dt><dd>88%<span>3.455/3.947 do "ai đang giữ làn", không phải "đang đi"</span></dd></div>
+    <div><dt>Khởi tạo nhân vật</dt><dd>25,1 s<span>trong đó ~12 s là đồng hồ chờ suông</span></dd></div>
+    <div><dt>Phanh chống dao động</dt><dd>1 lần<span>trên toàn hạm đội, vì bộ đếm bị xoá mỗi lần đổi GS</span></dd></div>
+  </dl>
+
+  <h3>Bảy thay đổi</h3>
+  <div class="tablewrap">
+    <table>
+      <caption>Mục theo đúng thứ tự bạn nêu · tất cả sửa thẳng vào logic gốc, không có lớp vá đè</caption>
+      <thead>
+        <tr><th>Mục</th><th>Triệu chứng</th><th>Nguyên nhân gốc</th><th>Tệp</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="key">4</td>
+          <td>Đi một đoạn rồi dừng để tính đường</td>
+          <td>Chuyển chặng phải chờ ảnh chụp vị trí trễ 2–10 giây; <code>nOrg</code> gửi toạ độ cũ làm server kéo đích ngược lại</td>
+          <td class="key">mover.go</td>
+        </tr>
+        <tr>
+          <td class="key">2</td>
+          <td>Một số nhân vật chỉ chạy, không đánh</td>
+          <td>Cổng ra đòn đo <em>quyền sở hữu làn</em> thay vì <em>chuyển động thật</em>, và nó nằm trước chốt đúng</td>
+          <td class="key">phase6_freshness.go</td>
+        </tr>
+        <tr>
+          <td class="key">1 · 3</td>
+          <td>Chạy lung tung quanh bãi, mất nửa màn hình</td>
+          <td>Khoảng đứng đội hình lấy thẳng tầm chiêu (tới 800 MPS); nhánh tiến vào không có trần di chuyển</td>
+          <td class="key">formation.go · follow.go · phase6_combat_controller.go</td>
+        </tr>
+        <tr>
+          <td class="key">1 · 3</td>
+          <td>Hai tác vụ giật làn di chuyển của nhau</td>
+          <td>Đã đứng trong tầm đánh mà FOLLOW_LEADER vẫn kéo về chỗ đứng đội hình</td>
+          <td class="key">follow.go · task_adapters.go</td>
+        </tr>
+        <tr>
+          <td class="key">5</td>
+          <td>Disconnect ở Tiến Cúc Động, GS4</td>
+          <td>Bộ đếm chống dao động đọc map trước từ <code>Bot</code>, mà <code>Bot</code> dựng lại mỗi lần đổi GameServer</td>
+          <td class="key">bot.go · home_return.go · training_controller.go</td>
+        </tr>
+        <tr>
+          <td class="key">6</td>
+          <td>Hoàn thành info quá lâu, nhìn vấp</td>
+          <td>Mỗi bước bị hoãn cứng 500 ms kể cả khi server đã xác nhận xong</td>
+          <td class="key">onboard.go · task_adapters.go</td>
+        </tr>
+        <tr>
+          <td class="key">7</td>
+          <td>Bị đánh trong PK mà đứng im</td>
+          <td>Nhánh nhường lượt quét cho đội trưởng return trước khi ngoại lệ đánh trả kịp chạy</td>
+          <td class="key">phase6_rotation.go</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p class="note">Toàn bộ số liệu dưới đây lấy từ log phiên soak 26/08/2026 và mã nguồn server trong <code>old_src</code>. Không có con số nào suy đoán; chỗ nào không đo được thì nói rõ là không đo được.</p>
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§1</span><h2>Di chuyển giật cục</h2></div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Bot chờ ảnh chụp của chính mình để biết đã đi hết chặng</h3>
+    </div>
+
+    <div class="evidence">
+      <span class="lbl">Đo được</span>
+      <p>6.720 mẫu khoảng cách từ <code>MOVE_LEG_ACK</code> tới <code>MOVE_LEG_SENT</code> kế tiếp: <b>trung bình 2.594 ms</b>. Từ <code>MOVE_ARRIVED</code> tới <code>MOVE_PLAN</code> kế tiếp: trung bình 7.983 ms. Trong khi server xác nhận chặng rất nhanh — <code>ack_ms</code> trung vị <b>223 ms</b>, bách phân vị 90 là 668 ms.</p>
+    </div>
+
+    <p>2.594 ms không phải là độ trễ mạng. Nó đúng bằng một vòng đồng bộ round-robin của region. <code>KRegion::Activate</code> duyệt danh sách npc mỗi khung hình nhưng chỉ gọi <code>NormalSync</code> cho <b>đúng một</b> con, rồi cuộn bộ đếm ở <code>NodeCount * 2</code>. Với <code>GAME_FPS = 18</code>, mỗi npc — <b>kể cả chính bot</b> — chỉ được làm mới vị trí mỗi <code>NodeCount / 9</code> giây.</p>
+
+    <p>Bản cũ của <code>Mover.advance</code> chỉ chuyển sang chặng kế tiếp khi <code>world.Self().Position</code> lọt vào bán kính tới nơi. Nghĩa là: nhân vật chạy hết chặng, server cho <code>DoStand</code>, rồi <b>đứng im tới khi gói đồng bộ về</b> — rồi mới đi tiếp. Đúng thứ nhìn thấy trên màn hình.</p>
+
+    <h3>Server đã có sẵn lời giải</h3>
+    <p><code>KProtocolMgr::NpcRunCommand</code> có hai nhánh, và bot chỉ dùng nhánh sai:</p>
+    <pre>if (Npc[nIdx].GetDoing() == do_run && pNetCommand-&gt;nOrgX &gt; 0 && pNetCommand-&gt;nOrgY &gt; 0)
+{
+    if (!Npc[nIdx].m_cMoveQueue.ReViseLastPos(nOrgX, nOrgY))
+    {
+        <b>Npc[nIdx].m_DesX = pNetCommand-&gt;nOrgX;   // ← kéo đích về nOrg</b>
+        Npc[nIdx].m_DesY = pNetCommand-&gt;nOrgY;
+    }
+    <i>Npc[nIdx].RunTo(ParamX, ParamY, TRUE);   // ← NỐI vào hàng đợi</i>
+}
+else
+    Npc[nIdx].SendCommand(do_run, ParamX, ParamY);   // đặt lại đích, xoá đường</pre>
+
+    <p>Nhánh trên là nhánh <b>nối đường</b>: <code>RunTo(..., TRUE)</code> gọi <code>NewPath</code> → <code>PushMovePos</code>, đẩy đích mới vào <code>m_cMoveQueue</code>. Khi nhân vật chạm đích hiện tại, <code>KNpc::ServeMove</code> <code>PopMovePos</code> ngay trong cùng khung hình và chạy tiếp — <b>không có <code>DoStand</code> nào ở giữa</b>. Client thật dùng đúng cơ chế này trong <code>KPlayer::ProcessAutoPath</code>.</p>
+
+    <h3>Và <code>nOrg</code> thì bot gửi sai</h3>
+    <p>Dòng in đậm ở trên là lỗi thứ hai. Khi hàng đợi rỗng, <code>ReViseLastPos</code> trả FALSE và server đặt thẳng <code>m_DesX/m_DesY = nOrg</code>. Client thật gửi vị trí hiện tại của mình (<code>GetMpsPos</code>) nên phép đó vô hại — nó biết chính xác mình đứng đâu.</p>
+    <p>Bot thì không biết: ảnh chụp của nó trễ 2–10 giây. Bản cũ lấy đúng toạ độ cũ đó làm <code>nOrg</code>, tức bảo server <em>"đích trước của tôi là chỗ tôi đứng cách đây năm giây"</em>. Server đặt đích về đó và nhân vật <b>chạy ngược lại</b> trước khi pop chặng mới. Đây là một nguồn thật của "chạy lung tung quanh bãi train".</p>
+
+    <h3>Cách sửa</h3>
+    <ul>
+      <li><code>nOrg</code> = <b>đích của chặng trước</b>, không phải vị trí ảnh chụp. Đó chính là thứ server tự dùng khi nó nối đường cho npc của mình (<code>RunTo</code> gọi <code>GetLastPos</code>), và khi đó <code>ReViseLastPos</code> ghi lại đúng giá trị đang có — một phép vô hiệu.</li>
+      <li>Sau khi chặng đầu được xác nhận, đẩy tiếp các chặng còn lại vào hàng đợi server. Phải chờ xác nhận chặng đầu vì lúc nhân vật còn đứng, server đi nhánh <code>SendCommand</code> — <b>một ô lệnh duy nhất</b> — nên hai gói trong cùng một khung hình thì gói sau ghi đè gói trước.</li>
+      <li>Trần 12 chặng trong hàng đợi. <code>KD_MAX_NPC_MOVE_POS = 16</code> và <code>IsEmpty()</code> so hai con trỏ nên chỉ 15 ô dùng được; 12 để lại biên.</li>
+      <li>Thêm mốc tới nơi ước lượng từ quãng đường còn lại chia cho sàn tốc độ 120 MPS/giây, để không phải chờ ảnh chụp một lần nữa ở cuối chuyến. Sàn suy từ <code>m_RunSpeed = 10</code> MPS mỗi khung × 18 khung/giây = 180; lấy 120 cho an toàn, vì ước lượng chậm hơn thực tế chỉ đẩy mốc lùi lại.</li>
+    </ul>
+
+    <ul class="filelist">
+      <li>mover.go — <code>sendLeg</code>, <code>advance</code>, <code>armJourneyArrival</code>, <code>queuedAhead</code>, <code>clearJourneyLegs</code></li>
+      <li>mover.go — <code>moverQueuedLegLimit</code>, <code>moverRunSpeedFloor</code>, <code>moverArrivalEstimateMargin</code></li>
+    </ul>
+
+    <p class="note">Đi kèm một chốt cho quy mô lớn: hạn <code>deferredLegHardTimeout</code> giờ chỉ áp cho chặng <b>đầu tiên</b>. Chặng sau bị trần gói chặn nghĩa là các chặng trước đã nằm trong hàng đợi và nhân vật đang chạy thật — huỷ ở đó là phản ứng với "hết ngân sách gói" bằng cách tiêu thêm gói. Vòng phản hồi dương này chỉ lộ ra khi làn di chuyển thật sự chật, tức ở vài trăm nhân vật chứ không phải ba mươi sáu.</p>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§2</span><h2>Không thi triển chiêu thức</h2></div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Cổng ra đòn hỏi "ai đang giữ làn", không hỏi "chân có đang chạy không"</h3>
+    </div>
+
+    <div class="evidence">
+      <span class="lbl">Đo được</span>
+      <p>Trong 3.947 lượt <code>FUTURE_COMBAT_CAST</code> rơi vào <code>PARKED</code>, có <b>3.455 lượt (88%)</b> mang <code>block_reason=movement_lease_held_by:*</code> — FOLLOW_LEADER 1.406, FUTURE_COMBAT_APPROACH 1.391, RETURN_TO_HOME_MAP 108. Chốt trung thực <code>movement_in_progress</code> bắn <b>đúng 4 lần</b>.</p>
+      <p>Và trong 430 dòng <code>PK_IDLE_WITH_TARGET</code>, <b>137 dòng (31,9%)</b> mang <code>mover_busy=false</code>: nhân vật đứng yên, có mục tiêu, và không đánh.</p>
+    </div>
+
+    <p><code>phase6FreshCastBlockReason</code> có hai chốt liên tiếp — lease đang bị giữ, rồi mover đang bận. Chốt lease nằm trước, nên chốt sau <b>không bao giờ tới lượt</b>. Đó là lý do con số 4 ở trên.</p>
+
+    <p>Giữ làn là trạng thái <em>mặc định</em> của <code>FOLLOW_LEADER</code>: nó xin làn ở nhịp reconcile rồi giữ nguyên qua các nhịp COOLDOWN, kể cả khi nhân vật đã đứng đúng chỗ của mình cạnh đội trưởng và Mover đã rảnh. Lấy đó làm điều kiện cấm ra đòn nghĩa là nhân vật đứng giữa bãi, có địch trong tầm, mà không đánh.</p>
+
+    <p>Server cũng không đòi gì khác: <code>KNpcSkill::CanCastOutSkill</code> chỉ xét mục tiêu, vũ khí, nội lực, hồi chiêu và trạng thái ngựa — <b>không xét tư thế</b>. Bảng <code>KE_FIGHTSKILL_USEFAILED</code> không có mã nào cho việc đang đứng hay đang chạy.</p>
+
+    <h3>Cách sửa</h3>
+    <p>Thay chốt "có ai giữ làn" bằng chốt "có <b>giao dịch dịch chuyển</b> đang bay": chủ làn phải có <code>PendingOperation</code> khác rỗng thì mới chặn. Một <code>FOLLOW_LEADER</code> đã đứng yên thì không có; còn Càn Khôn Phù và các bước có hộp thoại thì luôn có — và những bước đó <b>phải</b> chặn, vì <code>qiankunfu.lua</code> huỷ tiến trình niệm khi nhận sự kiện dùng đồ hoặc di chuyển.</p>
+
+    <ul class="filelist">
+      <li>phase6_freshness.go — <code>movementTransactionBlockReason</code>, <code>phase6FreshCastBlockReason</code></li>
+    </ul>
+  </div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag">không phải lỗi PK</span>
+      <h3>Tám nhân vật không đánh một đòn nào</h3>
+    </div>
+
+    <div class="evidence">
+      <span class="lbl">Đo được</span>
+      <p>28/36 nhân vật có đánh (trung bình 88,3 đòn). Tám nhân vật còn lại: <b>0</b> <code>COMBAT_CAST_SENT</code>. Tra <code>block_reason</code> của chúng: <code>safe_zone</code> 16–19 lần mỗi con, kèm <code>item_workflow_in_flight</code>, <code>enhancement_plan_ready</code>, <code>scheduler_lease_owned_by_CRAFT_CURRENT_LEVEL_EQUIPMENT</code>.</p>
+    </div>
+
+    <p>Tám con này <b>chưa từng rời thành</b>. Dây chuyền chế đồ và cường hoá giữ chúng lại trong vùng an toàn, nơi server cấm thi triển. Đây là việc của luồng vật phẩm, không phải lỗi combat — và tôi không đụng vào nó trong vòng này.</p>
+
+    <p>Kèm theo là một lỗi <b>chẩn đoán</b> đã sửa: <code>CombatBlockDetail()</code> so <code>phase != active</code> trong khi <code>CombatReady()</code> cho phép thành viên đánh ở pha <code>following</code>. Hai vị ngữ lệch nhau khiến 392 trong 1.264 dòng <code>PK_IDLE</code> mang nhãn sai <code>training_phase_not_active:following:*</code>, và sáu trong tám nhân vật trên có nhãn đó đứng đầu bảng — trong khi lý do thật của cả tám là <code>safe_zone</code>. Một dòng log nói sai tên thủ phạm thì đắt hơn hẳn không có dòng nào.</p>
+
+    <ul class="filelist">
+      <li>training_controller.go — <code>CombatBlockDetail</code></li>
+    </ul>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§3</span><h2>Chạy lung tung quanh bãi</h2></div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Khoảng đứng đội hình lấy thẳng tầm chiêu — tới 800 MPS</h3>
+    </div>
+
+    <div class="evidence">
+      <span class="lbl">Đo được</span>
+      <p>2.527 dòng <code>FOLLOW_MOVE</code>. Khoảng cách tới đội trưởng: trung vị <b>345</b>, bách phân vị 90 <b>1.109</b>, bách phân vị 99 <b>3.960</b>, lớn nhất <b>6.845</b> MPS. Trong khi <code>FollowDistance</code> cấu hình là <b>90</b>.</p>
+    </div>
+
+    <p>Khi đội đang giao tranh, <code>task_adapters.go</code> truyền <code>phase6RouteCastRangeMPS</code> — tới 800 MPS — làm khoảng đứng đội hình, với ý "đứng ở rìa vòng chiến thay vì chồng lên đội trưởng". Nhưng 800 MPS là <b>một region rưỡi</b>: <code>REGION_WIDTH = 16</code> ô × 32 MPS mỗi ô = 512 MPS cho một region.</p>
+
+    <p>Nay chặn ở <b>248 MPS</b>. Con số này là của chính server: <code>KD_DIALOG_DISTANCE_SQUARE = 248 * 248</code> — bán kính mà server coi là "đứng đủ gần để làm việc với nhau". Rộng gấp gần ba lần <code>FollowDistance</code> nên vẫn giữ đúng mục đích ban đầu, mà cả tổ đội nằm gọn trong nửa region.</p>
+  </div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Dây xích chọn mục tiêu bị dùng làm dây xích di chuyển</h3>
+    </div>
+
+    <p><code>phase6LeashRadius</code> trả lời câu <em>"con này có thuộc về trận đánh của đội không"</em> — nó rộng, tới 1.500 MPS, và <b>phải rộng</b> thì lớp quái ở rìa bãi mới không bị gạch. Nhánh tiến vào lại dùng chính con số đó để quyết định chân được đi xa tới đâu. Trộn hai câu hỏi vào một con số là lý do nhân vật biến mất khỏi khung hình để đuổi một con quái ở rìa.</p>
+
+    <p>Tách ra: dây xích <b>di chuyển</b> riêng, mặc định <b>512 MPS</b> — đúng bề rộng một region, xấp xỉ một màn hình. Cộng với tầm chiêu 520–800, nhân vật vẫn với tới mọi mục tiêu trong khoảng 1.000–1.300 MPS quanh tâm đội hình mà không rời khung hình.</p>
+
+    <p>Để hai thước đo không lệch nhau và sinh livelock: mục tiêu nào mà <b>đứng trên vành cũng không với tới</b> thì bị loại tạm, chứ không để bộ chọn tiếp tục đề cử một con mà nhánh tiến vào vĩnh viễn từ chối.</p>
+
+    <div class="evidence">
+      <span class="lbl">Quan trọng — vành này theo ngữ cảnh</span>
+      <p>512 MPS là luật của <b>bãi luyện cấp</b>. Áp nó cho mọi ngữ cảnh sẽ hỏng đúng những chỗ PK thật sự diễn ra: Tống Kim là chiến trường rộng và địch là người chơi biết chạy; săn boss thế giới thì cả bang vây một con boss và đội trưởng có thể ở phía đối diện; Bạch Hổ Đường sinh quái theo đợt ở các điểm khác nhau trong phòng.</p>
+      <p>Nên <code>phase6MoveLeashRadius</code> trả về <b>vành cũ, không siết gì thêm</b> khi <code>pkTransportRestricted</code> hoặc <code>phase6PriorityCombatOwner</code> đang bật. Dùng lại đúng hai vị ngữ đã có sẵn — chúng gom rally bang hội, Bạch Hổ Đường, Tống Kim, world boss và mọi hoạt động PK của phase 7 — thay vì chép tay một danh sách map, để không có ngữ cảnh nào bị bỏ quên khi thêm hoạt động mới.</p>
+    </div>
+  </div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Hai tác vụ thay nhau giật làn di chuyển</h3>
+    </div>
+
+    <div class="evidence">
+      <span class="lbl">Đo được</span>
+      <p>3.999 dòng <code>MOVE_STOP</code>. Trong đó <b>1.806 <code>movement_lease_preempted</code> + 1.068 <code>movement_lease_released</code> = 71,9%</b>. Chủ cũ là <code>FOLLOW_LEADER</code> trong 97,3% trường hợp; người giành là <code>FUTURE_COMBAT_APPROACH</code> trong 89,9%.</p>
+    </div>
+
+    <p>Hai tác vụ muốn đặt chân nhân vật vào hai điểm khác nhau và thay nhau giành làn: một bên kéo tới vành tầm chiêu của con quái, một bên kéo về chỗ đứng đội hình. Không bên nào sai theo luật riêng, nhưng hợp lại thì nhân vật đi được nửa đường rồi bị cắt, quay ngược, lại bị cắt.</p>
+
+    <p>Luật đúng: <b>đã đứng trong tầm đánh thì không có lý do gì phải xê dịch nữa</b> — chỗ đứng đội hình là để đi tới đâu đó, mà nhân vật đã tới nơi cần tới. Chốt cuối vẫn là vành quanh tâm đội hình, nên đội trưởng đi xa quá vành là quyền nhường hết hiệu lực và bám theo giành lại làn ngay.</p>
+
+    <ul class="filelist">
+      <li>formation.go — <code>formationCombatStandoff</code>, <code>formationRegionSpan</code></li>
+      <li>follow.go — <code>followSameMap</code>, <code>followLeaderYieldsToEngagedCombat</code></li>
+      <li>phase6_combat_controller.go — <code>phase6MoveLeashRadius</code>, <code>phase6ClampApproachToMoveLeash</code></li>
+    </ul>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§4</span><h2>Bị đánh trong PK mà đứng im</h2></div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Ngoại lệ đánh trả không bao giờ tới lượt chạy</h3>
+    </div>
+
+    <p>Đây là khác biệt cốt lõi giữa bãi luyện và PK, và bản cũ bỏ sót đúng vế nguy hiểm. Trên bãi, quái không chủ động tìm mình; đứng chờ ba giây chỉ tốn thời gian. Trong PK, <b>người chơi khác đánh mình ngay khi mình lọt vào tầm của họ</b> — ba giây đứng im giữa trận là ba giây ăn đòn không trả lại được đòn nào, và với một tổ đội thì đó là cả PT bị dọn lần lượt.</p>
+
+    <p>Cơ chế đánh trả tại chỗ <b>đã có</b>: <code>selfDefenseController.RetaliationTarget</code> mở ngoại lệ cho đúng một người — kẻ vừa đánh mình. Nhưng nó nằm trong bộ lọc ứng viên ở <code>phase6TargetSelectionInput</code>, tức mãi phía <b>sau</b> nhánh nhường lượt quét cho đội trưởng:</p>
+
+    <pre>trainingScan := b.training != nil && b.training.NPCOnlyTargeting(now)
+if !trainingScan && now.Sub(b.phase6PartyTargetGapSince) &lt; phase6PartyTargetGapGiveUp {
+    <b>return b.cachePhase6RotationTarget(key, gsworld.Entity{}, false)   // ← thoát trước</b>
+}</pre>
+
+    <p>Nhánh này <code>return</code> trước khi vòng chọn kịp chạy, nên ngoại lệ đánh trả không bao giờ tới lượt: kẻ tấn công đứng ngay trước mặt mà bot vẫn trả <em>"không có mục tiêu"</em>, suốt <code>phase6PartyTargetGapGiveUp</code> = 3 giây.</p>
+
+    <p>Nhường lượt sinh ra để tiết kiệm O(N) khi cả PT cùng dồn đòn vào một mục tiêu. Một nhân vật đang bị đánh thì <b>đã có sẵn mục tiêu của riêng nó</b> — kẻ đang đánh nó — nên chẳng còn gì để tiết kiệm. Nay <code>retaliationFresh</code> bỏ qua nhánh nhường, cùng khuôn với <code>trainingScan</code>.</p>
+
+    <ul class="filelist">
+      <li>phase6_rotation.go — <code>phase6RotationTarget</code></li>
+    </ul>
+  </div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Chết trong PK bị tính là "một chuyến về nhà"</h3>
+    </div>
+
+    <p>Thua trận trong PK là bị server cho hồi sinh ở thôn nhà — đúng cùng một cú đổi map, đúng cùng một map đích như một chuyến về thôn tự nguyện. Bộ đếm chống dao động ở §5 không phân biệt được, nên bốn lần chết trong mười phút ở Tống Kim sẽ bóp phanh <code>RETURN_TO_HOME_MAP</code> suốt ba mươi phút.</p>
+
+    <p>Phân biệt bằng vòng đời: chết, đang hồi sinh, hay vừa hồi sinh xong đều bật <code>lifecycleBlocked</code>/<code>postRevivePending</code> trước khi gói đổi map tới. Một chuyến về thôn do bot tự quyết thì nhân vật đang sống bình thường.</p>
+
+    <p class="note">Đường quay lại chiến trường sau khi chết thì đã có sẵn và không phải sửa: <code>phase6_regroup.go</code> gắn cờ <code>pkRegroupPending</code>, lấy đội trưởng làm mốc, và dùng <code>traveler.TickTo(mapID)</code> để về lại map của đội khi bị đẩy đi map khác. Nó chỉ chạy khi <code>pkTransportRestricted</code> bật, tức đúng trong ngữ cảnh PK.</p>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§5</span><h2>Disconnect ở Tiến Cúc Động</h2></div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Cái phanh chống dao động tự xoá bộ đếm của chính nó</h3>
+    </div>
+
+    <div class="evidence">
+      <span class="lbl">Đo được</span>
+      <p><b>60/60</b> <code>SOAK_SESSION_END</code> mang <code>reason=gs_exchange</code> — không có lỗi mạng nào. <b>96/219</b> dòng <code>WORLD_MAP_CHANGED</code> mang <code>from_map_id=0</code>. <b>33/33</b> dòng <code>ORG_TRAVEL_MAP_TIMEOUT</code> đều là <code>RETURN_TO_HOME_MAP</code> đi từ map bãi luyện về thành (110→24, 108→2). Và <code>HOME_RETURN_THRASH_SUPPRESSED</code> bắn <b>đúng 1 lần</b> trên toàn hạm đội.</p>
+    </div>
+
+    <p>Nhân vật <code>3bd31184618b</code> trong sáu phút cuối phiên:</p>
+
+    <pre>17:58:30  from=<b>0</b>  to=110     ← Tiến Cúc Động
+17:59:20  from=<b>0</b>  to=24      ← bị kéo về thành sau đúng 50 giây
+17:59:43  from=<b>0</b>  to=110
+18:01:45  from=<b>0</b>  to=24
+18:02:19  from=<b>0</b>  to=110
+18:03:13  from=<b>0</b>  to=24
+18:03:34  from=<b>0</b>  to=110</pre>
+
+    <p>Mỗi dòng là một phiên TCP mới — bãi luyện và thôn nhà nằm trên hai GameServer khác nhau, nên mỗi lần đổi map là một <code>gs_exchange</code>. <b>Đó chính là cái mà người vận hành thấy là "disconnect".</b> Không phải lỗi mạng, mà là nhân vật tự bay đi bay về.</p>
+
+    <p>Và <code>from=0</code> ở <b>mọi</b> dòng chính là lý do cái phanh không bao giờ bóp được. <code>onWorldSync</code> chỉ đếm một chuyến về nhà khi map trước đó khác thôn nhà <b>và khác 0</b>; <code>previous</code> lấy từ <code>Bot.lastMapID</code>, mà <code>Bot</code> được dựng lại mỗi phiên TCP. Chuyến về nhà thì gần như luôn cắt qua biên GameServer, nên gói <code>WORLD_SYNC</code> đầu tiên của phiên mới luôn có <code>previous = 0</code> và chuyến đó <b>không được đếm</b>. Một watchdog không bao giờ nổ thì bằng không có.</p>
+
+    <h3>Ba chỗ sửa, cùng một bệnh</h3>
+    <ul>
+      <li><b>Map trước</b> — <code>roleMapMemory</code> nhớ map cuối của từng nhân vật theo tên vai, sống xuyên qua các lượt vào game. <code>previous = 0</code> thì lấy lại từ đó.</li>
+      <li><b>Chốt điểm đến luyện cấp</b> — <code>DestinationLatched()</code> đòi <code>admissionValid</code> khác rỗng để chứng minh nhân vật tới bãi <em>theo tuyến</em>; mà trường đó nằm trên controller, và controller cũng dựng lại mỗi phiên. Phiên vừa mở ở bãi luôn có nó rỗng ⇒ chốt không đóng ⇒ 45 giây sau (<code>homeReturnMapSettle</code>) chuyến về thôn thắng. Nay ghi vào <code>processTrainingAdmissionMarks</code> theo tên vai.</li>
+      <li><b>Chết không phải là về nhà</b> — xem §4.</li>
+    </ul>
+
+    <ul class="filelist">
+      <li>bot.go — <code>onWorldSync</code></li>
+      <li>home_return.go — <code>roleMapMemory</code>, <code>rememberRoleMap</code>, <code>recallRoleMap</code></li>
+      <li>training_controller.go — <code>processTrainingAdmissionMarks</code>, <code>DestinationLatched</code></li>
+    </ul>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§6</span><h2>Hoàn thành info</h2></div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Mỗi bước bị hoãn 500 ms kể cả khi server đã xác nhận xong</h3>
+    </div>
+
+    <div class="tablewrap">
+      <table>
+        <caption>56 lượt khởi tạo trọn vẹn · phân rã thời gian</caption>
+        <thead><tr><th>Số đo</th><th class="num">p50</th><th class="num">p90</th><th class="num">max</th><th>Mẫu</th></tr></thead>
+        <tbody>
+          <tr><td>Tổng thời gian khởi tạo</td><td class="num hot">25,1 s</td><td class="num">27,2 s</td><td class="num">28,4 s</td><td class="num">56</td></tr>
+          <tr><td>Server trả lời mỗi bước</td><td class="num ok">221 ms</td><td class="num">225 ms</td><td class="num">—</td><td class="num">540</td></tr>
+          <tr><td>Từ <code>_OK</code> tới <code>_SENT</code> kế tiếp</td><td class="num hot">669 ms</td><td class="num">908 ms</td><td class="num">—</td><td class="num">504</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Cụm 25–28 giây rất chặt ⇒ đây là <b>chi phí cố định</b>, không phải lỗi và không phải server chậm — server trả lời 221 ms đều tăm tắp. Mỗi bước là 221 ms việc thật cộng khoảng 450 ms chờ suông.</p>
+
+    <p>Nguồn: <code>onboardingStepResult</code> trả <code>Cooldown</code> với <code>NextEligibleAt = now + taskPollInterval</code> (500 ms) sau <b>mọi</b> bước, kể cả bước mà server đã xác nhận xong. Với 15 cặp gửi/nhận đo được cho mỗi nhân vật, cộng các bước mở túi, chọn ngựa và cộng điểm kỹ năng, <b>khoảng 12 giây trong 25 giây là đồng hồ đó</b>.</p>
+
+    <p>Nó cũng là thứ sinh ra vẻ "vấp": <code>ONBOARD_GRANT_ITEMS</code> đổi trạng thái <b>118 lần mỗi phiên</b> (11.325 dòng / 96 phiên) trong 25 giây, quay vòng <code>READY → WAITING_RECEIPT → READY → COOLDOWN</code>. Trong khi số dòng <code>_SENT</code>/<code>_ACK</code>/<code>_OK</code> khớp nhau tuyệt đối — 432/432/432 cho mặc đồ và 108/108/108 cho túi mở rộng — tức <b>không lệnh nào phải gửi lại</b>. Cái nhìn thấy là vòng quay trạng thái, không phải lỗi giao thức.</p>
+
+    <h3>Cách sửa</h3>
+    <p><code>Onboarder.NextStepAt</code> — cùng khuôn với <code>Follower.NextDecisionAt</code> đã có: bộ lập lịch không được đánh thức một tác vụ sớm hơn lúc nó thật sự làm được việc, mà cũng không được bắt nó ngủ khi việc đã sẵn sàng.</p>
+    <ul>
+      <li><b>Đi được ngay</b>: gắn túi mở rộng, mặc từng món, mở túi tân thủ, bắt đầu đổi ngựa, lần cộng điểm đầu tiên — những bước chỉ chờ chính bot gửi lệnh.</li>
+      <li><b>Vẫn hỏi lại 500 ms</b>: chờ vật phẩm vào túi, chờ ảnh chụp nhân vật, chờ hộp thoại — những bước chờ thứ ngoài tầm bot.</li>
+      <li><b>Bị trần gói chặn</b>: lùi 500 ms cộng jitter suy từ tên vai. Ở vài trăm nhân vật, một mốc lùi cố định khiến mọi bot bị chặn cùng thức dậy đúng một thời điểm và lại cùng bị chặn.</li>
+    </ul>
+
+    <p><b>Không thêm một gói nào</b> — vẫn đúng chừng ấy lệnh, chỉ bớt thời gian chết giữa chúng. Dự kiến 25 s → khoảng 13 s khi hạm đội rảnh; hạm đội đông thì trần gói tự làm bộ điều tốc.</p>
+
+    <ul class="filelist">
+      <li>onboard.go — <code>NextStepAt</code>, <code>throttleJitter</code>, <code>onboardExternalPoll</code>, <code>onboardThrottleJitter</code></li>
+      <li>task_adapters.go — <code>onboardingStepResult</code></li>
+    </ul>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§7</span><h2>Trần gói tin ở 400 bot</h2></div>
+
+  <p>Ba mươi sáu account không đại diện cho ba bốn trăm. Sau khi bot vào game (17:38→18:04), GameServer ghi <b>đúng một dòng</b> <code>LostFps</code> giá trị 6 — tức máy chủ gần như rảnh. Mọi con số dưới đây là ngoại suy tuyến tính từ tỉ lệ <b>mỗi phiên</b>, kèm cả mô hình suy từ mã nguồn để đối chiếu.</p>
+
+  <h3>Nền đo, mỗi phiên</h3>
+  <div class="tablewrap">
+    <table>
+      <caption>134 cửa sổ <code>SOAK_NETWORK_SUMMARY</code> · gói mỗi giây cho một phiên</caption>
+      <thead><tr><th>Chiều</th><th class="num">p50</th><th class="num">p90</th><th class="num">max</th></tr></thead>
+      <tbody>
+        <tr><td>bot → GS (tổng)</td><td class="num">0,484</td><td class="num">1,027</td><td class="num">1,507</td></tr>
+        <tr><td>— lane movement</td><td class="num">0,080</td><td class="num">0,374</td><td class="num">0,958</td></tr>
+        <tr><td>— lane other</td><td class="num">0,240</td><td class="num">0,640</td><td class="num">1,046</td></tr>
+        <tr><td>— lane combat</td><td class="num">0,000</td><td class="num">0,158</td><td class="num">0,415</td></tr>
+        <tr><td><b>GS → bot</b></td><td class="num hot">50,3</td><td class="num hot">91,2</td><td class="num hot">283,0</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p><b>GS phát xuống gấp 104–188 lần số gói bot gửi lên.</b> Trên cả 134 cửa sổ, <code>throttled_gs_*</code> = 0, <code>throttled_process_*</code> = 0, <code>send_failures</code> = 0 — phía bot chưa từng chạm ngân sách ở quy mô này.</p>
+
+  <h3>Hệ số khuếch đại, suy từ mã nguồn</h3>
+  <p><code>KNpc::SendDataToNearRegion</code> phát cho <b>9 region</b> qua <code>KRegion::BroadCast</code>, trần <code>MAX_BROADCAST_COUNT = 100</code>. Nên <b>một gói bot gửi lên sinh tối đa 100 gói GS phát xuống</b>. Dưới 100 client cùng khối thì trần không chạm và hệ số bằng đúng số client.</p>
+  <p>Vòng đồng bộ npc là khoản lớn nhất và nó không phụ thuộc bot: <code>18 sync/giây</code> mỗi region × 9 region × số client = <code>162·C</code> gói/giây.</p>
+
+  <div class="tablewrap">
+    <table>
+      <caption>GS phát xuống, mỗi GameServer · 400 account</caption>
+      <thead><tr><th>Nguồn</th><th class="num">9 GS (44 phiên)</th><th class="num">6 GS (67 phiên)</th></tr></thead>
+      <tbody>
+        <tr><td>Vòng đồng bộ npc (mô hình <code>162·C</code>)</td><td class="num">7.128</td><td class="num">10.854</td></tr>
+        <tr><td>Phát lại lệnh di chuyển</td><td class="num">~390</td><td class="num">~590</td></tr>
+        <tr><td>Phát lại lệnh thi triển</td><td class="num">~130</td><td class="num">~194</td></tr>
+        <tr><td><b>Tổng, gói/giây</b></td><td class="num hot">~7.650</td><td class="num hot">~11.640</td></tr>
+        <tr><td><b>Gói mỗi khung hình (18 FPS)</b></td><td class="num hot">~425</td><td class="num hot">~647</td></tr>
+        <tr><td>Ngoại suy từ số đo, worst-window</td><td class="num hot">698</td><td class="num hot">1.049</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>Còn <b>bot gửi lên</b> ở 400 account: p90 45–69 gói/giây, worst 67–101 gói/giây, so với ngân sách 240 gói/giây mỗi GS ⇒ <b>28–42%</b>.</p>
+
+  <div class="evidence">
+    <span class="lbl">Kết luận</span>
+    <p>Trần không nằm ở gói bot gửi lên. Nó nằm ở <b>400–1.050 gói mỗi khung hình mà GameServer 32-bit đơn luồng phải phát xuống</b>, và 94% khối lượng đó là vòng đồng bộ npc — thứ không phụ thuộc bot. Biến quyết định là <b>số client dùng chung một khối region</b>, không phải số bot.</p>
+  </div>
+
+  <h3>Bản vá này có làm GS phát thêm không</h3>
+  <ul>
+    <li>Số chặng mỗi đường đi <b>không đổi</b>. Xấu nhất +25%, vì hiện chỉ 1,28 chặng/kế hoạch được gửi trọn trên ~1,6 chặng — phần còn lại bị cắt ngang rồi lập lại.</li>
+    <li>Mỗi <code>c2s_npcrun</code> sinh đúng <b>một</b> <code>SendDataToNearRegion</code>, ở cả hai nhánh của <code>KNpc::RunTo</code> — bản cũ và bản mới bằng nhau.</li>
+    <li>Bản cũ còn thêm một chu kỳ <code>DoStand → DoRun</code> mỗi chặng; bản mới <code>PopMovePos</code> chạy thẳng, không đổi trạng thái ⇒ <b>GS làm ít việc hơn</b>.</li>
+    <li>+25% chặng = <b>+6 gói/giây</b> bot→GS mỗi GS, trên nền 7.650–11.640 gói/giây GS phát xuống ⇒ <b>+0,05%</b>.</li>
+    <li>Trần cứng mỗi bot: <code>sendLeg</code> đặt <code>legAcked = false</code>, nên <b>luôn chỉ có đúng một chặng chưa xác nhận đang bay</b> ⇒ ≤ 1/RTT ≈ 4,5 gói/giây mỗi bot, và <b>tự chậm lại khi GS xác nhận chậm</b>. Điều tốc theo phản hồi của chính server, không theo đồng hồ của bot.</li>
+  </ul>
+
+  <h3>Trần thật của PK</h3>
+  <p>Đo được <b>7,19 đơn vị chi phí mỗi đòn</b> (16.963 đơn vị / 2.360 đòn, dải 3,5–8,7 theo GS). Ba ràng buộc, và cái bóp trước không phải cái người ta hay nghĩ:</p>
+
+  <div class="tablewrap">
+    <table>
+      <caption>Trần đòn/giây mỗi GameServer</caption>
+      <thead><tr><th>Ràng buộc</th><th class="num">Trần</th><th>Ghi chú</th></tr></thead>
+      <tbody>
+        <tr><td><code>CombatCastFloor</code> 1 s × số bot</td><td class="num">44 – 67</td><td>sàn cục bộ của từng bot</td></tr>
+        <tr><td>Lane combat của packet limiter</td><td class="num">96</td><td>0,40 × 240 gói/giây</td></tr>
+        <tr><td><b><code>gsCombatCostRate</code> 180 ÷ 7,19</b></td><td class="num hot">25</td><td><b>bóp trước</b></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>Ngân sách chi phí chiến đấu <b>đã đang hoạt động ở 36 account</b>, không phải giả thuyết: GS 6041 throttle <b>966/10.473 đơn vị = 9,2%</b>, kèm 141 lượt <code>combat_cost_throttled</code>.</p>
+
+  <div class="tablewrap">
+    <table>
+      <caption>Đơn vị chi phí chiến đấu mỗi giây, mỗi GS · so với ngân sách 180</caption>
+      <thead><tr><th>Bố trí</th><th class="num">p90 hiện tại</th><th class="num">worst hiện tại</th><th class="num">p90 sau vá</th><th class="num">worst sau vá</th></tr></thead>
+      <tbody>
+        <tr><td>400 bot / <b>9 GS</b></td><td class="num ok">42,5 · 24%</td><td class="num mid">125 · 69%</td><td class="num ok">71,8 · 40%</td><td class="num hot">211 · 117%</td></tr>
+        <tr><td>400 bot / <b>6 GS</b></td><td class="num ok">63,9 · 36%</td><td class="num hot">188 · 104%</td><td class="num mid">108 · 60%</td><td class="num hot">317 · 176%</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>Bản vá §2 mở lại phần lớn số đòn đang bị chặn nhầm, nên nhu cầu tăng khoảng 69%. Bão hoà ngân sách <b>suy giảm êm, không khuếch đại</b>: <code>AsCombatCostThrottle</code> → <code>phase6RotationDeferSkill</code> hoãn đúng chiêu đó, <code>phase6CostThrottleRetryAt</code> thêm jitter theo tên vai. Không gói nào rời socket, không vòng lặp gửi lại, không huỷ hành trình.</p>
+
+  <div class="evidence">
+    <span class="lbl">Khuyến nghị vận hành — không phải code</span>
+    <p>Chạy đủ <b>9 GameServer</b> thay vì 6. Worst-window rơi từ 176% xuống 117% và p90 xuống 40%. Ép vào 6 GS thì PK sẽ tự bóp lại ở khoảng 60% mức đáng lẽ đạt — bot không hỏng, chỉ là sát thương bị trần server ghìm.</p>
+    <p>Và theo dõi <b>số client dùng chung một khối region</b>, không phải số bot: đó mới là biến điều khiển <code>162·C</code>. Rải các PT ra nhiều điểm luyện/nhiều map giữ con số đó thấp; dồn tất cả vào một bãi thì tuyến tính hoá thành 10.854 gói/giây trên một GS.</p>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§8</span><h2>Chưa đụng tới</h2></div>
+
+  <p>Nói rõ những chỗ tôi cố ý không sửa, để lần sau không phải dò lại:</p>
+
+  <ul>
+    <li><b>Tám nhân vật kẹt trong thành</b> — dây chuyền chế đồ/cường hoá giữ chúng ở vùng an toàn. Đây là luồng vật phẩm, cần một vòng riêng.</li>
+    <li><b>Nhịp ra đòn</b> — đo được <code>SENT→SENT</code> trung vị 2.009 ms, trong khi sàn lý thuyết là ~1.217 ms (217 ms xác nhận + 1 giây sàn). Rút ngắn được, nhưng nó nhân đôi lưu lượng chiến đấu và §7 cho thấy ngân sách đã chạm trần ở 400 bot. Đây là quyết định vận hành, không phải lỗi.</li>
+    <li><b>Chiến thuật di chuyển riêng cho từng map sự kiện</b> — Tống Kim hiện không có chiến thuật di chuyển của riêng nó: controller chỉ lo đăng ký, ràng buộc và vào map, còn khi đã vào thì dùng chung <code>phase6_regroup</code> + nhánh tiến vào. Bạch Hổ Đường và world boss thì có đường đi riêng (<code>GoToExactCell</code> theo tầng/cổng, và quét quanh boss). Đây là khoảng trống thiết kế, không phải hồi quy — và tôi không tự nghĩ ra chiến thuật cho một chiến trường mà phiên soak này chưa từng chạy.</li>
+    <li><b>Tỉ lệ chia lane của packet limiter</b> — combat 0,40 / movement 0,25 / other 0,20 / flex 0,15. Số đo cho thấy lane <code>other</code> chạm trần trước, nhưng nó tràn sang flex đúng như thiết kế, và tổng ngân sách per-GS còn 2,4 lần dư ở 400 bot. Không có bằng chứng để chia lại.</li>
+  </ul>
+
+  <p class="note">Phiên soak 26/08/2026 không có hoạt động Tống Kim, Bạch Hổ Đường hay world boss nào chạy. Mọi phát biểu về những map đó trong báo cáo này suy từ <b>mã nguồn</b>, không từ số đo — và được đánh dấu như vậy ở chỗ tương ứng.</p>
+</section>
+
+<footer>
+  <p>bot-platform · 11 tệp · +759 −66 dòng · <code>go build ./...</code> và <code>go vet ./bot-runtime/...</code> sạch<br>
+  Nguồn số liệu: <code>build/bot-platform-diagnostic/logs/shard-00-of-01</code> (5 tệp, ~264 MB) và <code>server/Gameserver/log/gameserver/2026_08_26</code><br>
+  Nguồn mã server: <code>old_src/gameworld/coregroup</code> — <code>knpc.cpp</code>, <code>kregion.cpp</code>, <code>kprotocolmgr.cpp</code>, <code>kplayer.cpp</code>, <code>knpcdef.h</code></p>
+</footer>
+
+</div>
