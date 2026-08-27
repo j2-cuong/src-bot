@@ -24,9 +24,14 @@ import (
 // GAME_FPS thực tế thì tụt khi máy chủ quá tải. Khoảng cách giữa hai lần cùng
 // một npc được đồng bộ chính là con số cần biết, và bot nhìn thấy nó trực tiếp.
 const (
-	// syncCadenceSamples là số mẫu giữ lại. Đủ để phủ vài vòng round-robin mà
-	// vẫn bám kịp khi bot đổi sang region đông hơn.
-	syncCadenceSamples = 48
+	// syncCadenceMinEntities là số npc TỐI THIỂU phải có mẫu riêng trước khi con
+	// số đo được coi là nói lên nhịp của region. Dưới mốc này thì trả 0 và bên
+	// gọi dùng mặc định của nó.
+	syncCadenceMinEntities = 12
+	// syncCadenceRecomputeEvery giới hạn số lần xếp lại bảng: cứ mỗi ngần này
+	// mẫu mới thì tính lại một lần. Đây là bộ nhớ đệm, không phải cổng — nó chỉ
+	// quyết định con số cũ đi bao nhiêu, không quyết định hành vi nào cả.
+	syncCadenceRecomputeEvery = 16
 	// syncCadenceSampleCeiling loại những mẫu không phải nhịp round-robin: npc
 	// vừa vào tầm nhìn, hoặc bot vừa treo một nhịp dài vì kẹt khung hình.
 	syncCadenceSampleCeiling = 30 * time.Second
@@ -34,9 +39,16 @@ const (
 	syncCadenceFloor = 250 * time.Millisecond
 )
 
-// noteSyncCadenceLocked ghi một khoảng cách giữa hai lần đồng bộ của CÙNG một
-// npc. Gọi từ mọi nhánh 78/79/80 trước khi ghi đè mốc thời gian cũ.
-func (w *World) noteSyncCadenceLocked(previous, observedAt time.Time) {
+// noteSyncCadenceLocked ghi khoảng cách giữa hai lần đồng bộ của CHÍNH thực thể
+// này. Gọi từ mọi nhánh 78/79/80 TRƯỚC khi ghi đè mốc thời gian cũ.
+//
+// Mỗi npc giữ đúng MỘT ô. Đó là điểm khác cốt lõi so với bản trước — xem
+// SyncCadence.
+func (w *World) noteSyncCadenceLocked(entity *Entity, observedAt time.Time) {
+	if entity == nil {
+		return
+	}
+	previous := entity.PositionObservedAt
 	if previous.IsZero() || observedAt.IsZero() || !observedAt.After(previous) {
 		return
 	}
@@ -44,48 +56,66 @@ func (w *World) noteSyncCadenceLocked(previous, observedAt time.Time) {
 	if interval < syncCadenceFloor || interval > syncCadenceSampleCeiling {
 		return
 	}
-	w.syncCadenceRing[w.syncCadenceIndex] = interval
-	w.syncCadenceIndex = (w.syncCadenceIndex + 1) % syncCadenceSamples
-	if w.syncCadenceIndex == 0 {
-		w.syncCadenceFilled = true
-	}
+	entity.SyncInterval = interval
 	w.syncCadenceVersion++
 }
 
-// SyncCadence trả về nhịp làm mới quan sát được, lấy bách phân vị 90 của các
-// mẫu gần đây.
+// SyncCadence trả về nhịp làm mới quan sát được: bách phân vị 90 của các npc
+// ĐANG THẤY, mỗi npc góp đúng một mẫu.
 //
-// Dùng bách phân vị chứ không dùng trung bình: cái cần biết là "chờ bao lâu thì
-// gần như chắc chắn đã có gói mới", tức là đuôi trên của phân phối. Dùng giá
-// trị lớn nhất thì một lần lag khung hình đơn lẻ sẽ kéo cả chính sách đi.
+// Vì sao phải là "mỗi npc một mẫu" chứ không phải "48 mẫu gần nhất":
 //
-// Trả về 0 khi chưa đủ mẫu; bên gọi phải tự có mặc định.
+// Câu hỏi cần trả lời là "một con quái bất kỳ trong region bao lâu mới được làm
+// mới một lần". Nhưng một vòng mẫu chung nhận mẫu theo TẦN SUẤT: con nào được
+// đồng bộ dày thì đẩy vào vòng nhiều mẫu hơn hẳn. Đội hình sáu người bám nhau,
+// vài con quái đang giao tranh, mỗi con nộp hơn một mẫu mỗi giây; một con quái
+// đứng yên ở rìa bãi nộp một mẫu mỗi mười mấy giây. Bách phân vị 90 của vòng
+// mẫu đó vì thế mô tả nhóm ồn ào nhất, không mô tả region.
+//
+// Đo trên log 27/08/2026: PK_IDLE_NO_TARGET trên map 110 ghi
+// world_entities=115..132 mà sync_window chỉ 2,3–2,8 giây, tức nhịp đo được
+// chưa tới 0,9 giây. Nhịp THẬT của một region ngần ấy npc là NodeCount/9 giây
+// (KRegion::Activate mỗi khung hình đồng bộ đúng một npc, bộ đếm cuộn ở
+// NodeCount*2, GAME_FPS = 18) — khoảng 13–15 giây. Kết quả là
+// scan_examined=20 scan_eligible=0 với reject_stale_position 15–21: bãi đầy
+// quái, bot gạch sạch vì "quá hạn" theo một cái hạn đo sai gấp năm lần.
+//
+// Bách phân vị chứ không phải giá trị lớn nhất: một npc vừa vào tầm nhìn hoặc
+// một nhịp khung hình bị mất không được kéo cả chính sách đi.
 func (w *World) SyncCadence() time.Duration {
 	if w == nil {
 		return 0
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.syncCadenceVersion == w.syncCadenceCachedVersion {
+	if w.syncCadenceCachedVersion != 0 &&
+		w.syncCadenceVersion-w.syncCadenceCachedVersion < syncCadenceRecomputeEvery {
 		return w.syncCadenceCached
 	}
-	count := int(w.syncCadenceIndex)
-	if w.syncCadenceFilled {
-		count = syncCadenceSamples
+	scratch := w.syncCadenceScratch[:0]
+	for _, entity := range w.entities {
+		if entity.SyncInterval <= 0 || entity.Generation != w.combatGeneration {
+			continue
+		}
+		scratch = append(scratch, entity.SyncInterval)
 	}
-	// Dưới một phần tư vòng mẫu thì con số chưa nói lên nhịp nào cả.
-	if count < syncCadenceSamples/4 {
+	w.syncCadenceScratch = scratch
+	count := len(scratch)
+	if count < syncCadenceMinEntities {
+		// Chưa đủ npc có mẫu riêng: không kết luận gì, và cũng KHÔNG ghim con số
+		// cũ lại — nhịp sẽ được tính lại ngay khi có đủ mẫu.
 		return 0
 	}
-	scratch := w.syncCadenceScratch[:0]
-	scratch = append(scratch, w.syncCadenceRing[:count]...)
 	sort.Slice(scratch, func(left, right int) bool { return scratch[left] < scratch[right] })
 	index := (count * 9) / 10
 	if index >= count {
 		index = count - 1
 	}
-	w.syncCadenceScratch = scratch
 	w.syncCadenceCached = scratch[index]
 	w.syncCadenceCachedVersion = w.syncCadenceVersion
+	if w.syncCadenceCachedVersion == 0 {
+		// Phiên bản 0 là mã "chưa từng tính"; đừng để bộ đếm cuộn về đó.
+		w.syncCadenceCachedVersion = 1
+	}
 	return w.syncCadenceCached
 }

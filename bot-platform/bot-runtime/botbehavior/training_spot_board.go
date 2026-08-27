@@ -13,10 +13,19 @@ import (
 
 // Điều phối chỗ đứng luyện công.
 //
-// Đơn vị chia là MỘT CHỖ ĐỨNG, không phải cả bãi. Bảng dưới cấp 90 có 7 bãi víp
-// (3 chỗ), 31 bãi trung bình (2 chỗ) và 23 bãi lẻ (1 chỗ) — tổng 106 chỗ đứng
-// cho tối đa 160 PT trong catalog. Chia theo bãi thì 61 PT có chỗ và 99 PT còn
-// lại đứng không; chia theo chỗ đứng thì mọi PT online đều có phần.
+// Hai luật, và chúng không mâu thuẫn nhau:
+//
+//  1. Đơn vị CHIA là một CHỖ ĐỨNG. Bảng dưới cấp 90 có 7 bãi víp (3 chỗ), 31
+//     bãi trung bình (2 chỗ) và 23 bãi lẻ (1 chỗ) — tổng 106 chỗ đứng cho tối
+//     đa 160 PT trong catalog. Chia trọn bãi thì 61 PT có chỗ và 99 PT còn lại
+//     đứng không; chia theo chỗ đứng thì hai PT dùng chung một bãi vẫn được.
+//  2. Phần của MỘT PT phải nằm trọn trong MỘT BÃI. Bãi là một cụm quái liền
+//     nhau; hai bãi khác nhau trên cùng map cách nhau trung vị 171–260 ô, xa
+//     nhất 606 ô, trong khi dây xích quanh đội trưởng chỉ 37,5 ô. Xé phần của
+//     một PT ra hai bãi biến vòng bãi thành một chuyến đi ngang map.
+//
+// Luật 1 nói "nhiều PT có thể dùng chung một bãi"; luật 2 nói "một PT không
+// được trải ra nhiều bãi". Xem trainingBoardGroundFor.
 
 // trainingSpotRef định danh một chỗ đứng, bền vững qua mọi lần đăng nhập lại.
 type trainingSpotRef struct {
@@ -354,6 +363,10 @@ func trainingBoardRelease(teamNumber uint16) {
 //  3. Phần dư nâng PT phó bang chủ và trưởng lão lên trước, tới trần ba chỗ.
 //  4. Còn dư nữa thì rải đều cho mọi PT, mỗi vòng thêm một chỗ, vẫn trần ba.
 //
+// Suất tính ở đây là suất MONG MUỐN. Sức chứa của bãi mà PT rơi vào mới là trần
+// thật: một PT được suất ba chỗ nhưng chỉ còn bãi hai chỗ thì nhận hai, chứ
+// không xé chỗ thứ ba sang bãi khác. Xem trainingBoardGroundFor.
+//
 // Giữ nguyên chỗ CŨ trước khi lấy chỗ mới, nên một PT vừa lên bãi chỉ lấy đi
 // phần THỪA của PT đang đứng chứ không đẩy cả hạm đội đi lại.
 func replanTrainingBoardLocked(assignment *trainingAssignment) {
@@ -449,7 +462,8 @@ func replanTrainingBoardLocked(assignment *trainingAssignment) {
 		}
 	}
 
-	// Giữ chỗ cũ trước, rồi mới lấy chỗ mới.
+	// Giữ chỗ cũ trước, rồi mới lấy chỗ mới — và MỌI chỗ đứng của một PT phải
+	// nằm trong CÙNG MỘT BÃI.
 	for _, phase := range []bool{true, false} {
 		for _, team := range rest {
 			number := team.rank.number
@@ -461,27 +475,23 @@ func replanTrainingBoardLocked(assignment *trainingAssignment) {
 			if !phase {
 				candidates = trainingSpotPreference(assignment, bracket, team.rank)
 			}
-			mapID := int32(0)
-			if len(planned[number]) > 0 {
-				mapID, _, _ = trainingSpotPoint(planned[number][0])
+			ground, chosen := trainingBoardGroundFor(planned[number], candidates, used, bracket, want)
+			if !chosen {
+				continue
 			}
 			for _, ref := range candidates {
 				if len(planned[number]) >= want {
 					break
 				}
-				id, _, ok := trainingSpotPoint(ref)
-				if !ok || ref.Bracket != bracket {
+				if ref.Bracket != bracket || ref.groundRef() != ground {
 					continue
 				}
 				if _, taken := used[ref]; taken {
 					continue
 				}
-				// Cả PT phải nằm trên MỘT map: hai chỗ đứng khác map biến vòng
-				// bãi thành vòng đi phù, không đánh được con quái nào.
-				if mapID != 0 && id != mapID {
+				if _, _, ok := trainingSpotPoint(ref); !ok {
 					continue
 				}
-				mapID = id
 				used[ref] = struct{}{}
 				planned[number] = append(planned[number], ref)
 			}
@@ -502,6 +512,79 @@ func replanTrainingBoardLocked(assignment *trainingAssignment) {
 
 	processTrainingBoard.spots = planned
 	processTrainingBoard.revision++
+}
+
+// trainingBoardGroundFor chọn ĐÚNG MỘT bãi cho một PT, và đó là đơn vị chia
+// thật sự của bảng điều phối.
+//
+// Vì sao phải khoá vào một bãi chứ không phải một map:
+//
+// Một BÃI là một cụm quái liền nhau; các chỗ đứng trong cùng bãi cách nhau
+// trung vị 62–80 ô. Hai bãi KHÁC NHAU trên cùng một map cách nhau trung vị
+// 171–260 ô và xa nhất 606 ô, trong khi dây xích quanh đội trưởng chỉ 1200 MPS
+// = 37,5 ô. Nghĩa là "chỗ đứng kế tiếp" ở một bãi khác không phải bước sang cụm
+// bên cạnh — nó là một chuyến đi ngang map, kéo theo cả PT phải tập hợp lại từ
+// đầu. Đúng cái người vận hành mô tả: "không thể đánh ở bãi này xong chạy sang
+// bãi kia đánh tiếp".
+//
+// Bản trước chỉ ràng buộc CÙNG MAP. Với bảng dưới cấp 90 thì ràng buộc đó gần
+// như không cắn: bãi trung bình chỉ có 2 chỗ đứng, mà phó bang chủ và trưởng lão
+// được nâng lên trần 3, nên chỗ thứ ba BUỘC phải lấy từ một bãi khác. Đo trên
+// log 27/08/2026: 4 trong 6 PT (43, 44, 85, 86) nhận suất 3 chỗ trong khi bãi
+// nhà chỉ có 2 — cả bốn đều bị xé sang bãi thứ hai.
+//
+// Khoá vào một bãi KHÔNG làm mất sức chứa. Hai PT vẫn chia nhau được một bãi:
+// PT này giữ chỗ 0-1, PT kia giữ chỗ 2. Trần vẫn là 106 chỗ đứng như cũ, chỉ
+// khác ở chỗ phần của mỗi PT luôn liền một khối.
+//
+// Cách chọn: ưu tiên bãi ĐẦU TIÊN trong danh sách còn đủ trống cho cả suất —
+// tức trưởng lão muốn 3 chỗ thì rơi vào một bãi víp 3 chỗ còn trống thay vì lấy
+// 2 ở bãi nhà rồi xé thêm 1 ở nơi khác. Không bãi nào đủ thì lấy bãi còn nhiều
+// chỗ trống nhất, và suất bị cắt xuống theo sức chứa của bãi đó. Hai chỗ liền
+// nhau tốt hơn ba chỗ rải rác.
+//
+// PT đã có chỗ thì KHÔNG được đổi bãi: giữ nguyên bãi của chỗ đầu tiên. Đó là
+// vế giữ ổn định — mỗi lần một PT khác lên bãi là một lần chia lại, và đổi bãi
+// ở đó nghĩa là kéo cả PT đi lại từ đầu.
+func trainingBoardGroundFor(planned, candidates []trainingSpotRef,
+	used map[trainingSpotRef]struct{}, bracket trainingLevelBracket,
+	want int) (trainingGroundRef, bool) {
+
+	if len(planned) > 0 {
+		return planned[0].groundRef(), true
+	}
+	free := make(map[trainingGroundRef]int, len(candidates))
+	order := make([]trainingGroundRef, 0, len(candidates))
+	for _, ref := range candidates {
+		if ref.Bracket != bracket {
+			continue
+		}
+		if _, _, ok := trainingSpotPoint(ref); !ok {
+			continue
+		}
+		ground := ref.groundRef()
+		if _, exists := free[ground]; !exists {
+			free[ground] = 0
+			order = append(order, ground)
+		}
+		if _, taken := used[ref]; !taken {
+			free[ground]++
+		}
+	}
+	best, bestFree := trainingGroundRef{}, 0
+	for _, ground := range order {
+		available := free[ground]
+		if available == 0 {
+			continue
+		}
+		if available >= want {
+			return ground, true
+		}
+		if available > bestFree {
+			best, bestFree = ground, available
+		}
+	}
+	return best, bestFree > 0
 }
 
 // trainingSpotPreference dựng thứ tự đi lấy chỗ đứng của một PT: bãi nhà trước,

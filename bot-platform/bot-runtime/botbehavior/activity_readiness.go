@@ -846,3 +846,21 @@ func personalItemWorkActionable(snapshot ServerSnapshot) string {
 	}
 	return ""
 }
+
+// botPersonalItemWorkActionable là personalItemWorkActionable cộng thêm vế PHI
+// PHONG, vế duy nhất cần biết trạng thái cục bộ của nhân vật chứ không đọc được
+// từ ảnh chụp.
+//
+// Tách làm hai hàm chứ không nhét tất cả vào một: bốn vế đầu là kết luận thuần
+// từ ảnh chụp có thẩm quyền và được dùng ở cả nơi không có con trỏ Bot. Vế phi
+// phong thì phải so điểm tài phú với mốc đã ghim của lượt gần nhất — xem
+// Bot.mantleUpgradeActionable.
+func (b *Bot) botPersonalItemWorkActionable(snapshot ServerSnapshot) string {
+	if reason := personalItemWorkActionable(snapshot); reason != "" {
+		return reason
+	}
+	if b.mantleUpgradeActionable(snapshot) {
+		return "mantle_upgrade_ready"
+	}
+	return ""
+}

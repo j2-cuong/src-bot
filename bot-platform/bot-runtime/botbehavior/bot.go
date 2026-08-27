@@ -79,10 +79,7 @@ type Bot struct {
 	baiHuTang        *BaiHuTangController
 	worldBoss        *WorldBossController
 	mantle           *MantleController
-	// mantleWealthSeen / mantleLastRunAt là mốc quyết định "có đáng đi đổi phi
-	// phong cấp cao hơn không" — xem mantleWealthScore trong mantle_auto.go.
-	mantleWealthSeen    uint64
-	mantleLastRunAt     time.Time
+
 	contextGate         *RuntimeContextGate
 	scriptCallbacks     []scriptCallbackSubscriber
 	serverClockLocation *time.Location

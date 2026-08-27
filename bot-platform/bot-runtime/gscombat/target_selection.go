@@ -137,6 +137,28 @@ type TargetFreshnessPolicy struct {
 	// hạn. Bắn nhầm vào một con vừa được bảo hộ thì server trả NOTARGET và
 	// phase6BanTarget loại nó 30 giây — sai lầm đó tự sửa được, còn đứng im thì
 	// không.
+	//
+	// Vì vậy giá trị mặc định là 0 = KHÔNG HẾT HẠN, và đó là kết luận cuối cùng
+	// chứ không phải một con số nới rộng thêm một lần nữa.
+	//
+	// Vì sao không phải "nới lên 5 phút là đủ": server KHÔNG im lặng về thuộc
+	// tính này. KNpc::SetProtected (knpc.cpp:11930) phát s2c_protectedstate
+	// (opcode 219) ra cả region NGAY mỗi lần cờ đổi, và KProtocolMgr::
+	// s2cSyncProtectedState ghi thẳng vào npc tương ứng. Nghĩa là bot được báo
+	// mọi lần đổi; tuổi của lần đọc gần nhất không còn là bằng chứng gì cả.
+	//
+	// Hạn 5 phút của bản trước tạo ra đúng một hạn chót đồng loạt: mọi con quái
+	// trong region cùng nhận gói 78 lúc nhân vật BƯỚC VÀO region, nên chúng cùng
+	// hết hạn trong một nhịp. Đo trên log 27/08/2026: đội trưởng ShaoKahn vào
+	// map 108 lúc 16:13:34, đánh bình thường tới 16:18 (26 đòn trong phút đó),
+	// rồi tụt còn 3 / 2 / 2 / 0 đòn ở các phút 16:19 -> 16:22 — mốc gãy rơi vào
+	// 16:18:34, đúng 5 phút 00 giây sau khi vào region. Cùng lúc đó
+	// PK_IDLE_NO_TARGET ghi scan_examined=20 scan_eligible=0 với
+	// reject_stale_identity 10–17. Bãi vẫn đầy quái; chỉ có cái đồng hồ này hết
+	// giờ.
+	//
+	// Đây cũng là lời giải của "đội TâyĐộc lên map là ShaoKahn ngừng đánh": hai
+	// đội không hề dính nhau, chúng chỉ tình cờ chạm hạn 5 phút gần nhau.
 	IdentityMaxAge       time.Duration
 	MantleMaxAge         time.Duration
 	MatchupMaxAge        time.Duration
@@ -152,7 +174,7 @@ func DefaultTargetFreshnessPolicy() TargetFreshnessPolicy {
 		LockedLifeMaxAge:     5 * time.Second,
 		CampMaxAge:           5 * time.Second,
 		StatusMaxAge:         5 * time.Second,
-		IdentityMaxAge:       5 * time.Minute,
+		IdentityMaxAge:       0,
 		MantleMaxAge:         5 * time.Minute,
 		MatchupMaxAge:        5 * time.Minute,
 		PlayerRelationMaxAge: time.Hour,
@@ -790,9 +812,10 @@ func normalizeFreshnessPolicy(policy TargetFreshnessPolicy) TargetFreshnessPolic
 	if policy.StatusMaxAge <= 0 {
 		policy.StatusMaxAge = defaults.StatusMaxAge
 	}
-	if policy.IdentityMaxAge <= 0 {
-		policy.IdentityMaxAge = defaults.IdentityMaxAge
-	}
+	// IdentityMaxAge CỐ Ý không có đường lấp mặc định: 0 ở đây có nghĩa là
+	// "không hết hạn", và đó là giá trị đúng. Lấp nó bằng một mặc định dương sẽ
+	// dựng lại đúng cái hạn chót đồng loạt đã mô tả ở
+	// TargetFreshnessPolicy.IdentityMaxAge.
 	if policy.MantleMaxAge <= 0 {
 		policy.MantleMaxAge = defaults.MantleMaxAge
 	}
@@ -805,9 +828,25 @@ func normalizeFreshnessPolicy(policy TargetFreshnessPolicy) TargetFreshnessPolic
 	return policy
 }
 
+// observationFresh nhận maxAge <= 0 là "quan sát này KHÔNG hết hạn".
+//
+// Không phải mọi thuộc tính đều được server đẩy theo chu kỳ. Thuộc tính nào chỉ
+// đổi khi server chủ động báo đổi thì tuổi của nó không nói lên điều gì: nó
+// đúng cho tới lúc có gói sau, và không có gói sau nghĩa là nó vẫn đúng. Đo một
+// thứ như thế bằng đồng hồ chỉ tạo ra một hạn chót để mọi ứng viên cùng rụng.
+// Xem TargetFreshnessPolicy.IdentityMaxAge.
+//
+// Ba chốt còn lại giữ nguyên và chúng mới là chốt thật: phải BIẾT, phải thuộc
+// đúng thế hệ giao tranh, và phải quan sát trước thời điểm dựng ảnh chụp.
 func observationFresh(meta ObservationMeta, generation uint64, builtAt time.Time, maxAge time.Duration) bool {
-	return meta.Known && meta.Generation == generation && meta.Revision != 0 && !meta.ObservedAt.IsZero() &&
-		!meta.ObservedAt.After(builtAt) && builtAt.Sub(meta.ObservedAt) <= maxAge
+	if !meta.Known || meta.Generation != generation || meta.Revision == 0 ||
+		meta.ObservedAt.IsZero() || meta.ObservedAt.After(builtAt) {
+		return false
+	}
+	if maxAge <= 0 {
+		return true
+	}
+	return builtAt.Sub(meta.ObservedAt) <= maxAge
 }
 
 func memberNpcID(memberIDs []uint32, npcID uint32) bool {

@@ -992,7 +992,7 @@ func (c *TrainingController) personalProgressionBlock(snapshot ServerSnapshot) s
 	// Xem personalItemWorkActionable để biết vì sao chốt này không khoá chết
 	// được: nó tự tắt khi việc xong, và reconcileHomeReturn dùng chính nó làm
 	// bằng chứng để đưa nhân vật về chỗ làm được việc.
-	if reason := personalItemWorkActionable(snapshot); reason != "" {
+	if reason := c.bot.botPersonalItemWorkActionable(snapshot); reason != "" {
 		return "personal_item_work_actionable:" + reason
 	}
 	if c.bot.progressionWaveStage != 0 {
@@ -1431,9 +1431,41 @@ func (c *TrainingController) resolveDestination(level uint8, now time.Time,
 		spots, revision, ok = trainingBoardPeek(catalog, bracket, teamNumber)
 	}
 	if !ok || len(spots) == 0 {
-		// Bảng chưa chia cho PT này (chưa từng đi luyện, hoặc suất đã hết hạn):
-		// lui về bãi tính theo số PT — nhưng vẫn phải nhận ĐỦ chỗ đứng của bãi
-		// đó, nếu không vòng bãi đứng im.
+		// TRƯỚC KHI lui về công thức: giữ nguyên bản chia ĐANG DÙNG, nếu có.
+		//
+		// Hai cách chia này cho ra hai MAP khác nhau. Bảng điều phối chia theo
+		// bang và chức vụ; đường lui chia bằng `(teamNumber-1) % số bãi`. Với PT
+		// 44 (đội trưởng ShaoKahn) bảng cho map 108 còn công thức cho map 107 —
+		// đó chính là "hai người dùng hai cách chia" mà ghi chú dưới đây đã ngờ
+		// tới nhưng chưa dựng lại được.
+		//
+		// Bảng trả về "chưa chia" không có nghĩa là bản chia cũ đã sai. Nó chủ
+		// yếu xảy ra ngay sau khi vào lại game: catalog tổ chức do coordinator
+		// dựng và nó tới sau ảnh chụp nhân vật vài trăm mili giây. Đo trên log
+		// 27/08/2026, PT 44: 16:13:28 nhận bản chia thật (revision 10, 3 chỗ, map
+		// 108) -> 16:13:33 rơi sang đường lui (revision 0, 1 chỗ, map 107) ->
+		// 16:13:34 lại về bản chia thật (revision 12, map 108). Mỗi lần lật là
+		// một lần đội trưởng đổi đích sang map khác, kéo cả PT đi theo, rồi quay
+		// lại. Cả phiên có 42 dòng TRAINING_SPOT_BOARD_FALLBACK.
+		//
+		// Bản chia cũ cũng an toàn hơn hẳn công thức: nó là thứ đội trưởng đã
+		// công bố qua rally, tức thứ mà follower đang bám.
+		if len(c.spots) > 0 && c.spots[0].Bracket == bracket {
+			cursor := c.spotCursor
+			if cursor < 0 || cursor >= len(c.spots) {
+				cursor = 0
+				c.spotCursor = 0
+			}
+			if index, adopted := c.publishedSpotCursor(c.spotRevision, now); adopted {
+				cursor = index
+				c.spotCursor = index
+			}
+			if kept, resolved := trainingDestinationAtSpot(c.spots, cursor); resolved {
+				return kept, true
+			}
+		}
+		// Chưa từng có bản chia nào: lui về bãi tính theo số PT — nhưng vẫn phải
+		// nhận ĐỦ chỗ đứng của bãi đó, nếu không vòng bãi đứng im.
 		//
 		// Bản cũ xoá trắng c.spots ở đây rồi trả về đúng một điểm. Danh sách
 		// rỗng làm advanceSpotIfClear thoát ngay ở `len(c.spots) <= 1`, nên PT
@@ -1802,7 +1834,7 @@ func (c *TrainingController) stepMoveRoute(context TaskStepContext) TaskStepResu
 		}
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "training_follower_delegated_to_follow_leader",
-			Result: "movement_released"}
+			Result:        "movement_released"}
 	}
 	if c.bot.traveler == nil || c.bot.mover == nil {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "training_admission_closed",
@@ -1959,7 +1991,7 @@ func (c *TrainingController) stepClearMonsters(context TaskStepContext) TaskStep
 	if c.admission.valid && !c.admission.selfLeader {
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "training_follower_delegated_to_follow_leader",
-			Result: "movement_released"}
+			Result:        "movement_released"}
 	}
 	if c.phase != trainingPhaseFollowing || !c.followerRallyAvailable(context.Now) {
 		c.followerRallied = false

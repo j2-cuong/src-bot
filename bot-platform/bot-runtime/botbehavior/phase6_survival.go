@@ -96,6 +96,12 @@ type phase6SurvivalRuntime struct {
 	lifePriorValid      bool
 	lifePriorAt         time.Time
 	unconfirmedLoggedAt time.Time
+
+	// Trạng thái ngựa GẦN NHẤT đã biết, và mẫu máu phải bỏ đi vì nó rơi đúng vào
+	// lần đổi trạng thái đó. Xem notePhase6MountRegime.
+	mounted               bool
+	mountedKnown          bool
+	lifeScaleSkipRevision uint64
 }
 
 // noteLife ghi lại mẫu máu MỚI NHẤT và trả về mẫu ngay trước đó.
@@ -203,6 +209,63 @@ func (b *Bot) registerPhase6SurvivalTask() error {
 	})
 }
 
+// notePhase6MountRegime bỏ đúng MỘT mẫu máu: mẫu đang hiện hành vào lúc cờ ngựa
+// vừa đổi.
+//
+// Vì sao phải bỏ: hai bên của một lần lên/xuống ngựa KHÔNG cùng một thước đo.
+// Server gửi tỉ lệ máu dưới dạng btCurrentLifePerCent =
+// _CalcPercent(m_CurrentLife, m_CurrentLifeMax) (knpc.cpp:5514), mà cả hai vế
+// đều bị viết lại trong lúc chuyển: KPlayerItem::UpdateRideHorse gỡ rồi áp lại
+// thuộc tính ngẫu nhiên của con ngựa và KNpc::SetRideHorse gọi
+// RefreshPassivitySkill, nên có một khung hình mà tử số thuộc chế độ này còn
+// mẫu số đã thuộc chế độ kia. Đọc tỉ lệ ở đúng khung hình đó ra một con số vô
+// nghĩa.
+//
+// Đo trên log 27/08/2026, nhân vật DươngKhang cùng đội TâyĐộc
+// (char_id=529baa3302e2):
+//
+//	16:17:02.916 MOUNT_STATE mounted=false
+//	16:17:02.917 COMBAT_SURVIVAL_RETREAT life_permille=63 life_current=575
+//	             life_max=9138 prior_permille=1000 sample_gap_ms=234
+//	16:17:02.921 COMBAT_SURVIVAL_JUMP  attack_blocked=true
+//
+// Một mili giây sau khi server xác nhận đã xuống ngựa, cây máu đọc ra 6,3%.
+// Con số life_current đó lặp lại Y HỆT ở mọi lần: 575 cho nhân vật này, 587 cho
+// TâyĐộc, 594 và 585 cho hai người khác — máu bị đánh thật không bao giờ rơi
+// đúng cùng một giá trị hàng chục lần. Đó là máu nền khi chưa tính nội công,
+// đứng cạnh cây máu tối đa ĐÃ tính nội công.
+//
+// Hậu quả dây chuyền là mục 2 của báo cáo: tụt máu giả -> COMBAT_SURVIVAL_RETREAT
+// -> khinh công (COMBAT_SURVIVAL_JUMP, attack_blocked=true) -> uống thuốc ->
+// FOLLOW_LEADER lại lên ngựa đuổi theo -> lần thi triển kế tiếp lại cho xuống
+// ngựa -> lặp. Cả phiên có 29 lượt lui và 0 dòng
+// COMBAT_SURVIVAL_RETREAT_UNCONFIRMED, tức mọi lượt lui đều đi qua cổng "đã xác
+// nhận mất máu" bằng chính cặp mẫu vắt qua ranh giới này.
+//
+// Chỉ bỏ MỘT mẫu, không mở một cửa sổ mù đo bằng đồng hồ: gói kế tiếp mang tỉ lệ
+// của chế độ mới và mọi quyết định lại chạy bình thường. Nếu nhân vật thật sự
+// đang bị đánh lúc xuống ngựa thì hai mẫu sau đó vẫn cho ra một lượt lui đúng,
+// chỉ chậm đúng một nhịp đồng bộ.
+func (b *Bot) notePhase6MountRegime(snapshot ServerSnapshot) {
+	if b == nil || b.world == nil || !snapshot.Character.MountedKnown {
+		return
+	}
+	runtime := &b.phase6Survival
+	if !runtime.mountedKnown {
+		runtime.mounted = snapshot.Character.Mounted
+		runtime.mountedKnown = true
+		return
+	}
+	if runtime.mounted == snapshot.Character.Mounted {
+		return
+	}
+	runtime.mounted = snapshot.Character.Mounted
+	runtime.clearLifeSamples()
+	if self, known := b.world.Self(); known {
+		runtime.lifeScaleSkipRevision = self.VitalsRevision
+	}
+}
+
 func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.Time) {
 	if b == nil || !b.config.CombatShadow || !b.config.CombatCast {
 		return
@@ -214,6 +277,9 @@ func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.T
 		}
 		return
 	}
+	// Trước MỌI lần đọc máu: một lần đổi trạng thái ngựa làm mẫu đang hiện hành
+	// mất giá trị. Xem notePhase6MountRegime.
+	b.notePhase6MountRegime(snapshot)
 	self, hp, known := b.phase6SurvivalLife(snapshot, now)
 	if !known {
 		return
@@ -252,7 +318,7 @@ func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.T
 	if runtime.mode != phase6SurvivalNormal && runtime.mode != phase6SurvivalReturning {
 		return
 	}
-	window := b.phase6SyncWindow()
+	window := b.phase6SurvivalSampleWindow()
 	if !phase6SurvivalDamageConfirmed(hp, priorPermille, hadPrior,
 		runtime.lifePriorAt, runtime.lifeSampleAt, window) {
 		if b.log != nil && (runtime.unconfirmedLoggedAt.IsZero() ||
@@ -268,6 +334,31 @@ func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.T
 		return
 	}
 	b.beginPhase6SurvivalRetreat(snapshot, self, now, priorPermille)
+}
+
+// phase6SurvivalSampleWindow là cửa sổ "hai mẫu máu còn LIỀN NHAU đủ để một cú
+// tụt giữa chúng có nghĩa là ĐANG bị đánh".
+//
+// Nó bám nhịp đồng bộ đo được, nhưng có TRẦN riêng và trần đó không phải nhịp
+// đồng bộ. Hai câu hỏi khác nhau:
+//
+//   - "Con số máu này còn dùng được không" — đo bằng nhịp đồng bộ, vì gói tới
+//     chậm không làm con số sai. Đó là phase6SurvivalVitalsFresh.
+//   - "Cú tụt giữa hai mẫu này có phải đang xảy ra không" — KHÔNG đo bằng nhịp
+//     đồng bộ. Một region đông npc có nhịp 13–15 giây; so máu của hai mẫu cách
+//     nhau ngần ấy thì ôm trọn cả một pha giao tranh đã kết thúc lẫn một lần hồi
+//     máu, và bot bỏ chạy vì một trận đánh đã tan từ lâu.
+//
+// Trần lấy lại selfDefenseAttackerFresh chứ không đặt thêm một hằng số mới: đó
+// đã là câu trả lời của hệ thống cho "kẻ vừa đánh mình còn được coi là đang đánh
+// mình trong bao lâu". Hai chốt trả lời cùng một câu hỏi thì phải dùng chung một
+// con số, nếu không chúng sẽ lệch nhau đúng kiểu đã sinh ra livelock ở chỗ khác.
+func (b *Bot) phase6SurvivalSampleWindow() time.Duration {
+	window := b.phase6SyncWindow()
+	if window > selfDefenseAttackerFresh {
+		return selfDefenseAttackerFresh
+	}
+	return window
 }
 
 // phase6SurvivalSampleGapMS trả về khoảng cách giữa hai mẫu máu, hoặc -1 khi
@@ -397,6 +488,14 @@ func (b *Bot) phase6SurvivalLife(snapshot ServerSnapshot, now time.Time) (gsworl
 	// máu đầy đã bỏ chạy theo đáy máu của phiên trước.
 	if self.Generation != snapshot.Character.CombatGeneration {
 		return gsworld.Entity{}, 0, false
+	}
+	// Mẫu máu rơi đúng vào lần đổi trạng thái ngựa thì không đọc được. Gói SAU
+	// nó tự gỡ chốt vì số hiệu bản ghi đã khác. Xem notePhase6MountRegime.
+	if b.phase6Survival.lifeScaleSkipRevision != 0 {
+		if b.phase6Survival.lifeScaleSkipRevision == self.VitalsRevision {
+			return gsworld.Entity{}, 0, false
+		}
+		b.phase6Survival.lifeScaleSkipRevision = 0
 	}
 	if !b.phase6SurvivalVitalsFresh(self, now) {
 		return gsworld.Entity{}, 0, false

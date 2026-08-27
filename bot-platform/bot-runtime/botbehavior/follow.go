@@ -533,7 +533,29 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 		"target_x", target.X, "target_y", target.Y,
 		"leader_moving", leaderMoving,
 		"visible", seen)
-	f.mover.GoToMounted(now, target, true)
+	// Bắt buộc cưỡi ngựa chỉ dành cho cú đuổi THẬT SỰ xa.
+	//
+	// GoToMounted không cho xuất phát trước khi server xác nhận đã lên ngựa. Đó
+	// là đúng khi đội trưởng ở đầu kia bãi. Nhưng nhánh này chạy cho MỌI khoảng
+	// cách lớn hơn vành đứng — vành đó chỉ rộng max(16, min(ArriveRadius, 32))
+	// MPS, tức đúng một ô. Nhích một ô cũng phải trả trọn một vòng bắt tay lên
+	// ngựa, rồi lần thi triển kế tiếp lại cho xuống.
+	//
+	// Đo trên log 27/08/2026: 402 lệnh MOUNT_REQUEST ride=true reason=journey do
+	// FOLLOW_LEADER phát ra, đối lại 443 lệnh xuống ngựa từ phía chiến đấu
+	// (combat_cast_mounted 201, combat_cast_range 170, arrived 72). Nhân vật nặng
+	// nhất nộp 198 lệnh ngựa trong 21 phút. Ngoài việc đốt trần gói, mỗi lần đổi
+	// trạng thái ngựa còn kéo theo một mẫu máu vô nghĩa — xem
+	// notePhase6MountRegime.
+	//
+	// moverMountDistanceFloor chính là ngưỡng mà Mover đã dùng để trả lời "lên
+	// ngựa có đáng không". Dùng lại đúng con số đó thì hai bên không thể mâu
+	// thuẫn: dưới ngưỡng, GoTo cho chạy bộ; trên ngưỡng, giữ nguyên hành vi cũ.
+	if slotGap >= moverMountDistanceFloor {
+		f.mover.GoToMounted(now, target, true)
+		return
+	}
+	f.mover.GoTo(now, target, true)
 }
 
 // formationPoint tính điểm đứng phía sau đội trưởng.

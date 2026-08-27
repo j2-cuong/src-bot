@@ -371,7 +371,7 @@ func (b *Bot) safeZoneWorkRecovery(context TaskContext) bool {
 	if !ok {
 		return false
 	}
-	return personalItemWorkActionable(snapshot) != ""
+	return b.botPersonalItemWorkActionable(snapshot) != ""
 }
 
 func organizationTeamMutationPending(organizer *Organizer, now time.Time) bool {

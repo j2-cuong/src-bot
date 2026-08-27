@@ -89,6 +89,16 @@ func NewTraveler(config Config, log *botlog.Logger, send Sender, world *gsworld.
 		inventory: inventory, mover: mover, granter: granter, role: role, slot: config.SpreadSlot}
 }
 
+// ownsJourney cho biết chuyến đi mà Mover đang chạy có phải do Traveler mở hay
+// không. Chỉ hai pha dưới đây gọi Mover.GoTo; mọi pha khác thì chân đang phục vụ
+// một controller khác.
+func (t *Traveler) ownsJourney() bool {
+	if t == nil {
+		return false
+	}
+	return t.phase == travelToDriver || t.phase == travelToEnvoy
+}
+
 // Arrived cho biết bot đã đứng đúng chỗ tập kết chưa.
 func (t *Traveler) Arrived() bool { return t.phase == travelArrived }
 
@@ -161,10 +171,33 @@ func (t *Traveler) TickTo(now time.Time, targetMapID int32) bool {
 		if t.targetMapID == t.config.OrganizationMapID {
 			return t.tickAtDestination(now, selfPoint)
 		}
-		if t.mover.Busy() {
-			t.mover.Stop(now, "organization_map_reached")
-		}
 		if t.phase != travelArrived {
+			// Cắt chân đúng MỘT lần, và chỉ khi chuyến đang chạy là chuyến do
+			// chính Traveler mở.
+			//
+			// Bản cũ gọi Stop vô điều kiện ở đây, mỗi nhịp một lần. Mà TickTo được
+			// gọi lại ở MỌI bước của tuyến luyện cấp — TrainingController.
+			// stepMoveRoute gọi nó để đồng bộ Traveler với lần đổi map, kể cả khi
+			// nhân vật đã đứng sẵn trên map bãi. Hệ quả: chuyến đi tới chỗ đứng
+			// luyện công bị chính dòng này giết ở mỗi nhịp, rồi nhịp sau
+			// stepMoveRoute thấy Mover rảnh nên lập đường mới và gửi lại lệnh lên
+			// ngựa. Đó đúng là "tới điểm giao nhau tìm tiếp tuyến đường thì đội
+			// trưởng lại xuống ngựa check state".
+			//
+			// Đo trên log 27/08/2026: FUTURE_TRAIN_MOVE_ROUTE có 178 dòng MOVE_PLAN
+			// và 80 dòng MOVE_STOP reason=organization_map_reached — gần một nửa số
+			// chuyến bị cắt trước khi tới nơi. Vết rõ nhất là đội trưởng TâyĐộc lúc
+			// 16:16: MOVE_PLAN -> MOUNT_REQUEST ride=true -> MOUNT_STATE mounted=true
+			// -> MOVE_STOP organization_map_reached, cả chu kỳ gọn trong 0,67 giây và
+			// lặp lại liên tục, kết thúc bằng MOVE_LEASE_STALLED stall_ms=210877
+			// mover_state=mounting.
+			//
+			// Traveler chỉ sở hữu chuyến đi khi CHÍNH nó vừa gọi GoTo — tức đang đi
+			// tới Xa Phu hoặc tới NPC hẹn. Ngoài hai pha đó, chân thuộc về controller
+			// khác và Traveler không có quyền cắt.
+			if t.ownsJourney() && t.mover.Busy() {
+				t.mover.Stop(now, "organization_map_reached")
+			}
 			t.setPhase(now, travelArrived, "map_reached")
 			t.log.Event("ORG_TRAVEL_ARRIVED", "map_id", t.world.MapTemplateID(),
 				"x", selfPoint.X, "y", selfPoint.Y, "mode", t.waitMode)

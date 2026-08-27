@@ -19,20 +19,31 @@ import (
 
 // Id các protocol mà tracker quan tâm.
 const (
-	ProtocolSyncWorld            uint8 = 73  // s2c_syncworld: map hiện tại
-	ProtocolSyncPlayer           uint8 = 74  // s2c_syncplayer: PK mode và quan hệ người chơi
-	ProtocolSyncNpc              uint8 = 78  // s2c_syncnpc: vị trí đầy đủ của một NPC
-	ProtocolSyncNpcMin           uint8 = 79  // s2c_syncnpcmin: đồng bộ vị trí định kỳ
-	ProtocolSyncNpcMin2          uint8 = 80  // s2c_syncnpcmin2: bản đầy đủ hơn, cùng phần đầu
-	ProtocolSyncCurPlayer        uint8 = 68  // s2c_synccurplayer: cho biết npc id của chính bot
-	ProtocolNpcRemove            uint8 = 82  // s2c_npcremove: đối tượng rời khỏi tầm nhìn
-	ProtocolNpcDeath             uint8 = 90  // s2c_npcdeath: đối tượng chết
-	ProtocolPlayerRevive         uint8 = 137 // s2c_playerrevive: người chơi bắt đầu hồi sinh
-	ProtocolNpcPos               uint8 = 193 // s2c_npcpos: dịch chuyển tại chỗ, không đi bộ
-	npcSyncFixedPrefixSize             = 54
-	MaximumNearbyEntityLimit           = 64
-	maximumInvisiblePlayerCache        = 128
-	invisiblePlayerCacheLowWater       = 96
+	ProtocolSyncWorld     uint8 = 73  // s2c_syncworld: map hiện tại
+	ProtocolSyncPlayer    uint8 = 74  // s2c_syncplayer: PK mode và quan hệ người chơi
+	ProtocolSyncNpc       uint8 = 78  // s2c_syncnpc: vị trí đầy đủ của một NPC
+	ProtocolSyncNpcMin    uint8 = 79  // s2c_syncnpcmin: đồng bộ vị trí định kỳ
+	ProtocolSyncNpcMin2   uint8 = 80  // s2c_syncnpcmin2: bản đầy đủ hơn, cùng phần đầu
+	ProtocolSyncCurPlayer uint8 = 68  // s2c_synccurplayer: cho biết npc id của chính bot
+	ProtocolNpcRemove     uint8 = 82  // s2c_npcremove: đối tượng rời khỏi tầm nhìn
+	ProtocolNpcDeath      uint8 = 90  // s2c_npcdeath: đối tượng chết
+	ProtocolPlayerRevive  uint8 = 137 // s2c_playerrevive: người chơi bắt đầu hồi sinh
+	ProtocolNpcPos        uint8 = 193 // s2c_npcpos: dịch chuyển tại chỗ, không đi bộ
+	// ProtocolProtectedState là s2c_protectedstate: server báo cờ bảo hộ của một
+	// npc vừa ĐỔI. KNpc::SetProtected phát gói này ra cả region ngay tại chỗ đổi
+	// (knpc.cpp:11930), nên đây là nguồn duy nhất giữ cho cờ bảo hộ đúng sau khi
+	// gói đồng bộ đầy đủ đầu tiên đã tới. Thiếu nó thì bot phải đoán bằng đồng
+	// hồ — xem gscombat.TargetFreshnessPolicy.IdentityMaxAge.
+	//
+	// Lấy thẳng số hiệu từ bảng sinh tự động, KHÔNG chép tay: thứ tự khai báo
+	// trong kprotocoldef.h có vài mục điều kiện biên dịch, đếm bằng mắt ra 219 —
+	// mà 219 là s2c_askgamecode. Bảng sinh nói 222, kích thước 6 byte
+	// (KNPCSTATE_PROTECTED = header 1 + DWORD dwNpcId + BYTE byProtected).
+	ProtocolProtectedState       = gsprotocol.S2CProtectedstate
+	npcSyncFixedPrefixSize       = 54
+	MaximumNearbyEntityLimit     = 64
+	maximumInvisiblePlayerCache  = 128
+	invisiblePlayerCacheLowWater = 96
 )
 
 // Position là một vị trí trong hệ toạ độ MPS.
@@ -115,6 +126,10 @@ type Entity struct {
 	LastMiniSyncAt        time.Time
 	LastMiniProtocol      uint8
 	LastMiniRevision      uint64
+	// SyncInterval là khoảng cách giữa HAI lần gần nhất mà CHÍNH thực thể này
+	// được server đồng bộ. Một ô cho mỗi npc, không phải một vòng mẫu chung —
+	// xem SyncCadence.
+	SyncInterval time.Duration
 }
 
 // NearbyEntityQuery bounds the immutable entity set returned to planners.
@@ -219,10 +234,7 @@ type World struct {
 	// Nhịp làm mới quan sát được của server cho một npc. Xem sync_cadence.go:
 	// chính sách tươi mới của gscombat phải bám theo con số ĐO ĐƯỢC này, không
 	// phải một hằng số đoán trước.
-	syncCadenceRing          [syncCadenceSamples]time.Duration
 	syncCadenceScratch       []time.Duration
-	syncCadenceIndex         uint8
-	syncCadenceFilled        bool
 	syncCadenceVersion       uint64
 	syncCadenceCachedVersion uint64
 	syncCadenceCached        time.Duration
@@ -300,6 +312,8 @@ func (w *World) ApplyAt(packet gsprotocol.Packet, observedAt time.Time) bool {
 	case ProtocolNpcPos:
 		w.applyNpcPos(packet.Payload, observedAt)
 		return true
+	case ProtocolProtectedState:
+		return w.applyProtectedState(packet.Payload, observedAt)
 	case gsmove.ProtocolWalkSync, gsmove.ProtocolRunSync:
 		return w.applyMoveSync(packet.Protocol, packet.Payload, observedAt)
 	case ProtocolNpcRemove:
@@ -469,10 +483,7 @@ func (w *World) applyWorldSync(payload []byte) bool {
 	clear(w.owners)
 	// Region density and server load can change sharply across a transfer. Do
 	// not let the previous SubWorld's percentile determine target freshness.
-	clear(w.syncCadenceRing[:])
 	w.syncCadenceScratch = w.syncCadenceScratch[:0]
-	w.syncCadenceIndex = 0
-	w.syncCadenceFilled = false
 	w.syncCadenceVersion++
 	w.syncCadenceCachedVersion = w.syncCadenceVersion
 	w.syncCadenceCached = 0
@@ -592,7 +603,7 @@ func (w *World) applyNpcSync(payload []byte, observedAt time.Time) bool {
 	entity.CurrentCampRevision = revision
 	entity.VitalsRevision = revision
 	entity.Generation = w.combatGeneration
-	w.noteSyncCadenceLocked(entity.PositionObservedAt, observedAt)
+	w.noteSyncCadenceLocked(&entity, observedAt)
 	entity.ObservedAt = observedAt
 	entity.PositionObservedAt = observedAt
 	entity.CurrentCampObservedAt = observedAt
@@ -730,7 +741,7 @@ func (w *World) applyNpcNormal(payload []byte, observedAt time.Time) {
 }
 
 func (w *World) applyMiniPrefixLocked(entity *Entity, id uint32, first, second uint32, payload []byte, revision uint64, observedAt time.Time, protocol uint8) {
-	w.noteSyncCadenceLocked(entity.PositionObservedAt, observedAt)
+	w.noteSyncCadenceLocked(entity, observedAt)
 	entity.ID = id
 	entity.PlayerID = w.owners[id]
 	w.markEntityTrackableLocked(entity)
@@ -883,6 +894,46 @@ func (w *World) nextRevisionLocked() uint64 {
 // trong cùng một map: KNpc::ChangeWorld thấy SubWorld không đổi nên chỉ SetPos
 // rồi SyncPos, KHÔNG hề gửi s2c_syncworld. Không đọc gói này thì bot không có
 // cách nào biết mình vừa được dịch chuyển.
+// applyProtectedState nhận gói s2c_protectedstate: cờ bảo hộ của một npc vừa
+// đổi.
+//
+// Chỉ ghi cho thực thể ĐÃ có gói đồng bộ đầy đủ. Gói này chỉ mang đúng một bit
+// nên nó không đủ để dựng danh tính một npc lạ; coi nó là bằng chứng "đã đồng
+// bộ đầy đủ" sẽ cho bộ chọn mục tiêu một ứng viên không biết Kind, không biết
+// máu. Với thực thể đã biết thì nó là bằng chứng MỚI NHẤT và mạnh hơn hẳn gói
+// 78 cũ, nên mốc danh tính được đẩy lên theo.
+func (w *World) applyProtectedState(payload []byte, observedAt time.Time) bool {
+	if len(payload) < 6 {
+		return false
+	}
+	id := gsprotocol.U32(payload, 1)
+	if id == 0 {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if _, full := w.fullSynced[id]; !full {
+		return false
+	}
+	entity, tracked := w.entities[id]
+	if !tracked {
+		return false
+	}
+	revision := w.nextRevisionLocked()
+	entity.Protected = payload[5] != 0
+	entity.Revision = revision
+	entity.FullSyncRevision = revision
+	entity.Generation = w.combatGeneration
+	entity.ObservedAt = observedAt
+	entity.LastFullSyncAt = observedAt
+	w.entities[id] = entity
+	if id == w.selfID {
+		w.self = entity
+		w.hasSelf = true
+	}
+	return true
+}
+
 func (w *World) applyNpcPos(payload []byte, observedAt time.Time) {
 	if len(payload) < 17 {
 		return

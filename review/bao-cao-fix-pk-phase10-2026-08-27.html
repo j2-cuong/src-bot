@@ -1,0 +1,955 @@
+<title>Hai cái đồng hồ mù</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,400;8..60,600;8..60,700&family=Be+Vietnam+Pro:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+
+<style>
+:root {
+  --ground:    #F2F4F4;
+  --surface:   #FFFFFF;
+  --sunk:      #E8ECEC;
+  --ink:       #141A1B;
+  --ink-2:     #35494B;
+  --muted:     #5F7173;
+  --rule:      #CBD6D6;
+  --rule-soft: #DFE7E7;
+  --accent:    #1B5A61;
+  --accent-2:  #2E8189;
+  --cinnabar:  #B23A22;
+  --good:      #2C6A4A;
+  --warn:      #8A6612;
+  --chip-bg:   #E2EBEB;
+
+  --serif: "Source Serif 4", Georgia, "Times New Roman", serif;
+  --sans:  "Be Vietnam Pro", "Segoe UI", system-ui, sans-serif;
+  --mono:  "IBM Plex Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+
+  --frame: 1180px;
+  --measure: 40rem;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ground:    #0F1516;
+    --surface:   #161F20;
+    --sunk:      #1C2728;
+    --ink:       #E4EAEA;
+    --ink-2:     #B9C8C9;
+    --muted:     #8C9FA1;
+    --rule:      #2C3B3D;
+    --rule-soft: #223032;
+    --accent:    #6FBDC4;
+    --accent-2:  #8FD3D9;
+    --cinnabar:  #E8846A;
+    --good:      #6FBF92;
+    --warn:      #D6AC4A;
+    --chip-bg:   #1F2C2E;
+  }
+}
+
+:root[data-theme="dark"] {
+  --ground:    #0F1516;
+  --surface:   #161F20;
+  --sunk:      #1C2728;
+  --ink:       #E4EAEA;
+  --ink-2:     #B9C8C9;
+  --muted:     #8C9FA1;
+  --rule:      #2C3B3D;
+  --rule-soft: #223032;
+  --accent:    #6FBDC4;
+  --accent-2:  #8FD3D9;
+  --cinnabar:  #E8846A;
+  --good:      #6FBF92;
+  --warn:      #D6AC4A;
+  --chip-bg:   #1F2C2E;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 16px;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+}
+
+.page {
+  max-width: var(--frame);
+  margin: 0 auto;
+  padding: 0 clamp(1.1rem, 4vw, 3rem) 6rem;
+}
+
+/* ---------- masthead ---------- */
+
+.masthead {
+  padding: clamp(3rem, 7vw, 5.5rem) 0 2rem;
+  border-bottom: 2px solid var(--ink);
+}
+.kicker {
+  font-family: var(--mono);
+  font-size: .72rem;
+  font-weight: 500;
+  letter-spacing: .16em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin: 0 0 1.4rem;
+}
+.masthead h1 {
+  font-family: var(--serif);
+  font-weight: 700;
+  font-size: clamp(2.6rem, 7vw, 4.4rem);
+  line-height: 1.02;
+  letter-spacing: -.02em;
+  margin: 0 0 1.1rem;
+  text-wrap: balance;
+}
+.standfirst {
+  font-family: var(--serif);
+  font-size: clamp(1.08rem, 2vw, 1.28rem);
+  line-height: 1.5;
+  color: var(--ink-2);
+  max-width: 46rem;
+  margin: 0;
+  text-wrap: pretty;
+}
+
+.runmeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 2.4rem;
+  margin: 2.6rem 0 0;
+  padding: 0;
+  list-style: none;
+  font-family: var(--mono);
+  font-size: .78rem;
+  color: var(--muted);
+}
+.runmeta li { display: flex; gap: .5rem; padding: .3rem 0; }
+.runmeta b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+/* ---------- section scaffolding ---------- */
+
+section { margin-top: clamp(3.4rem, 6vw, 5rem); }
+
+.sec-head {
+  display: flex;
+  align-items: baseline;
+  gap: 1rem;
+  border-bottom: 1px solid var(--rule);
+  padding-bottom: .7rem;
+  margin-bottom: 1.8rem;
+}
+.sec-num {
+  font-family: var(--mono);
+  font-size: .8rem;
+  font-weight: 600;
+  color: var(--accent);
+  letter-spacing: .08em;
+  flex: none;
+}
+.sec-head h2 {
+  font-family: var(--serif);
+  font-weight: 600;
+  font-size: clamp(1.5rem, 3vw, 2rem);
+  line-height: 1.15;
+  letter-spacing: -.015em;
+  margin: 0;
+  text-wrap: balance;
+}
+
+h3 {
+  font-family: var(--sans);
+  font-weight: 600;
+  font-size: .82rem;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--accent);
+  margin: 2.2rem 0 .8rem;
+}
+
+p, ul, ol { max-width: var(--measure); }
+p { margin: 0 0 1.05rem; text-wrap: pretty; }
+ul, ol { margin: 0 0 1.05rem; padding-left: 1.2rem; }
+li { margin-bottom: .45rem; }
+
+b, strong { font-weight: 600; color: var(--ink); }
+code {
+  font-family: var(--mono);
+  font-size: .855em;
+  background: var(--sunk);
+  border: 1px solid var(--rule-soft);
+  border-radius: 3px;
+  padding: .08em .34em;
+  color: var(--ink-2);
+  word-break: break-word;
+}
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent-2); outline-offset: 3px; }
+
+/* ---------- verdict strip ---------- */
+
+.verdict {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 1px;
+  background: var(--rule);
+  border: 1px solid var(--rule);
+  margin: 2.4rem 0 0;
+}
+.verdict div { background: var(--surface); padding: 1.05rem 1.15rem; }
+.verdict dt {
+  font-family: var(--mono);
+  font-size: .68rem;
+  letter-spacing: .11em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin: 0 0 .45rem;
+}
+.verdict dd {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 1.5rem;
+  font-weight: 700;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+}
+.verdict dd span {
+  display: block;
+  font-family: var(--sans);
+  font-size: .78rem;
+  font-weight: 400;
+  color: var(--muted);
+  margin-top: .25rem;
+  line-height: 1.4;
+}
+
+/* ---------- tables ---------- */
+
+.tablewrap {
+  overflow-x: auto;
+  border: 1px solid var(--rule);
+  background: var(--surface);
+  margin: 1.4rem 0 1.8rem;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+  min-width: 34rem;
+  font-size: .875rem;
+}
+caption {
+  caption-side: top;
+  text-align: left;
+  font-family: var(--mono);
+  font-size: .72rem;
+  letter-spacing: .09em;
+  text-transform: uppercase;
+  color: var(--muted);
+  padding: .85rem 1rem .55rem;
+  border-bottom: 1px solid var(--rule-soft);
+}
+th, td {
+  text-align: left;
+  padding: .6rem 1rem;
+  border-bottom: 1px solid var(--rule-soft);
+  vertical-align: top;
+}
+thead th {
+  font-family: var(--mono);
+  font-size: .7rem;
+  font-weight: 600;
+  letter-spacing: .08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: var(--sunk);
+  white-space: nowrap;
+}
+tbody tr:last-child td { border-bottom: 0; }
+td.num, th.num { text-align: right; font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+td.key { font-family: var(--mono); font-size: .8rem; color: var(--ink-2); }
+.hot  { color: var(--cinnabar); font-weight: 600; }
+.ok   { color: var(--good); font-weight: 600; }
+.mid  { color: var(--warn); font-weight: 600; }
+
+/* ---------- finding blocks ---------- */
+
+.finding {
+  border-top: 3px solid var(--ink);
+  padding-top: 1.4rem;
+  margin-top: 3rem;
+}
+.finding-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: .8rem 1rem;
+  margin-bottom: 1.2rem;
+}
+.tag {
+  font-family: var(--mono);
+  font-size: .68rem;
+  font-weight: 600;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  padding: .24rem .55rem;
+  border: 1px solid var(--rule);
+  background: var(--chip-bg);
+  color: var(--accent);
+  white-space: nowrap;
+}
+.tag.fixed { color: var(--good); }
+.tag.risk  { color: var(--cinnabar); }
+.finding-head h3 {
+  margin: 0;
+  font-family: var(--serif);
+  font-size: 1.35rem;
+  font-weight: 600;
+  letter-spacing: -.01em;
+  text-transform: none;
+  color: var(--ink);
+  flex: 1 1 18rem;
+}
+
+.evidence {
+  border-left: 3px solid var(--accent);
+  background: var(--surface);
+  padding: 1rem 1.15rem;
+  margin: 1.2rem 0 1.4rem;
+  max-width: var(--measure);
+}
+.evidence p:last-child { margin-bottom: 0; }
+.evidence .lbl {
+  font-family: var(--mono);
+  font-size: .68rem;
+  letter-spacing: .1em;
+  text-transform: uppercase;
+  color: var(--accent);
+  display: block;
+  margin-bottom: .5rem;
+}
+
+pre {
+  font-family: var(--mono);
+  font-size: .78rem;
+  line-height: 1.6;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  padding: .9rem 1rem;
+  overflow-x: auto;
+  margin: 1.1rem 0 1.4rem;
+  color: var(--ink-2);
+}
+pre b { color: var(--cinnabar); font-weight: 600; }
+pre i { color: var(--good); font-style: normal; font-weight: 600; }
+
+.filelist {
+  list-style: none;
+  padding: 0;
+  margin: 1rem 0 0;
+  max-width: var(--measure);
+}
+.filelist li {
+  font-family: var(--mono);
+  font-size: .78rem;
+  color: var(--ink-2);
+  padding: .3rem 0 .3rem .95rem;
+  border-left: 2px solid var(--rule);
+  margin-bottom: .2rem;
+  word-break: break-word;
+}
+
+.note {
+  font-size: .88rem;
+  color: var(--muted);
+  border-top: 1px solid var(--rule-soft);
+  padding-top: .8rem;
+  max-width: var(--measure);
+}
+
+footer {
+  margin-top: 5rem;
+  border-top: 2px solid var(--ink);
+  padding-top: 1.4rem;
+  font-family: var(--mono);
+  font-size: .75rem;
+  color: var(--muted);
+}
+</style>
+<div class="page">
+
+<header class="masthead">
+  <p class="kicker">Kiếm Thế · bot-platform · vòng sửa PK thứ mười · 27/08/2026 · bản sửa lần 2</p>
+  <h1>Hai cái đồng hồ mù</h1>
+  <p class="standfirst">Nhật ký hành trình của chính nhân vật Administrator cho phép chốt câu hỏi nhân quả bằng số: đội ShaoKahn <b>vẫn đánh mạnh nhất cả phiên</b> hai phút sau khi đội TâyĐộc lên cùng map, rồi mới sập. Và mục phi phong tôi kết luận sai ở bản trước — gốc thật là một hạn 4 phút, không phải vùng an toàn.</p>
+  <ul class="runmeta">
+    <li>Nền đo <b>27/08/2026 15:53:47 → 16:23:10</b></li>
+    <li>Phủ <b>29 phút 23 giây</b>, năm tệp nối liền, không trùng lặp</li>
+    <li><b>36</b> nhân vật · <b>6</b> đội · <b>84</b> lượt vào game</li>
+    <li>Nguồn thứ hai: <b>playercourse</b> của GameServer</li>
+    <li>Nền vá <b>e2c5860</b> (phase 9)</li>
+  </ul>
+</header>
+
+<section>
+  <div class="sec-head"><span class="sec-num">§0</span><h2>Kết quả</h2></div>
+
+  <dl class="verdict">
+    <div><dt>ShaoKahn khi TâyĐộc lên map</dt><dd>+2 phút<span>vẫn đánh, và đạt đỉnh 42 đòn/30 s — cao nhất cả phiên</span></dd></div>
+    <div><dt>Ứng viên bị gạch</dt><dd>90,8%<span>2.149/2.368 mục tiêu quét được trên bãi, toàn bộ vì "quá hạn"</span></dd></div>
+    <div><dt>Hiệp đánh của mỗi nhân vật</dt><dd>1<span>29/29 nhân vật đánh đúng một hiệp, trung vị 5,45 phút, rồi thôi hẳn</span></dd></div>
+    <div><dt>Cường hoá xong không hỏi lại phi phong</dt><dd>16/36<span>khoảng cách 32–125 s, không ai kịp mốc 4 phút</span></dd></div>
+  </dl>
+
+  <h3>Sáu mục, và nguyên nhân gốc của từng mục</h3>
+  <div class="tablewrap">
+    <table>
+      <caption>Tất cả sửa thẳng vào logic gốc · không có lớp vá đè, không có hàm override</caption>
+      <thead>
+        <tr><th>Mục</th><th>Triệu chứng bạn nêu</th><th>Nguyên nhân gốc đã đo được</th><th>Tệp</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td class="key">1 · 4 · 5</td>
+          <td>Lên bãi không đánh; ShaoKahn đang đánh thì dừng; dọn xong bãi không chạy toạ độ mới</td>
+          <td>Cờ bảo hộ <code>byProtected</code> bị gắn hạn 5 phút, mà server chỉ gửi nó khi nhân vật <em>bước vào</em> region — nên cả region cùng hết hạn một lúc</td>
+          <td class="key">gscombat/target_selection.go<br>gsworld/tracker.go</td>
+        </tr>
+        <tr>
+          <td class="key">1 · 5</td>
+          <td>Cùng trên</td>
+          <td>Nhịp đồng bộ đo bằng vòng 48 mẫu chung nên bị nhóm ồn ào kéo xuống 0,9 s; nhịp thật của region 130 npc là 13–15 s</td>
+          <td class="key">gsworld/sync_cadence.go</td>
+        </tr>
+        <tr>
+          <td class="key">6</td>
+          <td>Tới điểm giao nhau tìm tuyến tiếp thì đội trưởng lại xuống ngựa check state</td>
+          <td><code>Traveler.TickTo</code> gọi <code>Stop</code> vô điều kiện mỗi nhịp khi đã ở đúng map — giết chính chuyến đi tới chỗ đứng luyện công</td>
+          <td class="key">traveler.go</td>
+        </tr>
+        <tr>
+          <td class="key">2</td>
+          <td>DươngKhang khinh công liên tục do lên/xuống ngựa; tụt cả cây máu rồi mất kết nối</td>
+          <td>Mẫu máu lấy đúng khung hình đổi trạng thái ngựa: tử số thuộc chế độ này, mẫu số đã thuộc chế độ kia</td>
+          <td class="key">phase6_survival.go</td>
+        </tr>
+        <tr>
+          <td class="key">2</td>
+          <td>Cùng trên — nguồn sinh ra số lần đổi ngựa</td>
+          <td>FOLLOW_LEADER dùng <code>GoToMounted</code> cho <em>mọi</em> khoảng cách quá một ô, nên nhích một ô cũng phải bắt tay lên ngựa</td>
+          <td class="key">follow.go</td>
+        </tr>
+        <tr>
+          <td class="key">3</td>
+          <td>Cường hoá xong mà không làm lại phi phong</td>
+          <td><b>Đính chính.</b> Hạn 4 phút giữa hai lượt phi phong hết hạn <em>sau</em> khi nhân vật đã rời thành; và mốc tài phú nằm trên <code>Bot</code> nên mỗi lần đổi GameServer là mất trắng</td>
+          <td class="key">mantle_auto.go · bot.go</td>
+        </tr>
+        <tr>
+          <td class="key">3</td>
+          <td>Hệ quả kế tiếp của mục trên</td>
+          <td>Ra bãi rồi thì BUY_MANTLE bị <code>safe_zone_required</code> ghim vĩnh viễn — không còn đường về Tiền Trang</td>
+          <td class="key">activity_readiness.go · home_return.go</td>
+        </tr>
+        <tr>
+          <td class="key">1 · 5</td>
+          <td>Luật chia bãi: một PT bị xé ra hai bãi, và bản chia lật qua lại giữa hai map</td>
+          <td>Chốt của bảng chỉ là "cùng map" chứ không phải "cùng bãi" — bãi trung bình 2 chỗ mà suất là 3 nên chỗ thứ ba buộc phải sang bãi khác (4/6 PT). Cộng với đường lui dùng một công thức chia khác hẳn</td>
+          <td class="key">training_spot_board.go<br>training_controller.go</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p class="note">Mọi con số đếm trực tiếp trên năm tệp log của bot — đã kiểm là nối liền nhau, không trùng lặp — cộng với <code>playercourse</code> của GameServer, và đối chiếu mã nguồn server trong <code>old_src</code> cùng script Lua trong <code>server/Gameserver/script</code>.</p>
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§1</span><h2>Mục 4 · TâyĐộc lên map có làm ShaoKahn dừng không</h2></div>
+
+  <p>Câu này chốt được, vì GameServer ghi lại hành trình của chính nhân vật Administrator: <code>server/Gameserver/log/playercourse/playercourse2026_08_27_15_53.txt</code>.</p>
+
+<pre>15:56:54  Exchange 108    <i>lần đầu sang Hoàng Lăng Tây Hạ</i>
+16:00:25  NewWorld 2      <i>về Long Môn Trấn</i>
+16:03:48  NewWorld 108    <b>ở map 108 suốt 11 phút 38 giây</b>
+16:15:26  UseItem  Vô Hạn Truyền Tống Phù
+16:15:38  NewWorld 2
+16:15:52  Exchange 107    <i>"phù đi check đội khác" — Long Môn Thạch Quật</i>
+16:16:54  Exchange 108    <b>quay lại Hoàng Lăng</b>
+16:21:11  NewWorld 108    <i>dịch sang chỗ khác trong cùng map</i>
+16:23:38  Exchange 5</pre>
+
+  <p>Khớp đúng lời kể: xem ShaoKahn đánh trong cửa sổ <b>16:03:48–16:15:26</b>, phù sang map 107 xem đội khác, quay về map 108 lúc <b>16:16:54</b> để xem TâyĐộc, rồi lúc <b>16:21:11</b> dịch sang chỗ ShaoKahn và thấy nó đã ngừng.</p>
+
+  <h3>Phép thử</h3>
+  <p>Đội TâyĐộc bắt đầu ra đòn trên map 108 lúc <b>16:16:19</b>. Nếu nó là nguyên nhân thì ShaoKahn phải tụt <em>từ mốc đó</em>. Đếm theo nhịp 30 giây:</p>
+
+  <div class="tablewrap">
+    <table>
+      <caption>Số đòn mỗi 30 giây · đội ShaoKahn (3 nhân vật) và đội TâyĐộc (4 nhân vật) · cùng map 108</caption>
+      <thead><tr><th>Mốc</th><th class="num">ShaoKahn</th><th class="num">TâyĐộc</th><th>Ghi chú</th></tr></thead>
+      <tbody>
+        <tr><td class="key">16:15:00</td><td class="num">38</td><td class="num">0</td><td></td></tr>
+        <tr><td class="key">16:15:30</td><td class="num">38</td><td class="num">0</td><td></td></tr>
+        <tr><td class="key">16:16:00</td><td class="num">33</td><td class="num">8</td><td><b>TâyĐộc bắt đầu đánh trên cùng map</b></td></tr>
+        <tr><td class="key">16:16:30</td><td class="num">35</td><td class="num">5</td><td></td></tr>
+        <tr><td class="key">16:17:00</td><td class="num">36</td><td class="num">16</td><td></td></tr>
+        <tr><td class="key">16:17:30</td><td class="num">39</td><td class="num">12</td><td></td></tr>
+        <tr><td class="key">16:18:00</td><td class="num ok">42</td><td class="num">21</td><td><b>ShaoKahn đạt ĐỈNH của cả phiên</b></td></tr>
+        <tr><td class="key">16:18:30</td><td class="num mid">29</td><td class="num">43</td><td>bắt đầu tụt</td></tr>
+        <tr><td class="key">16:19:00</td><td class="num hot">3</td><td class="num">49</td><td><b>sập</b></td></tr>
+        <tr><td class="key">16:19:30</td><td class="num hot">4</td><td class="num">31</td><td></td></tr>
+        <tr><td class="key">16:20:00</td><td class="num hot">4</td><td class="num">33</td><td></td></tr>
+        <tr><td class="key">16:20:30</td><td class="num hot">0</td><td class="num">23</td><td></td></tr>
+        <tr><td class="key">16:21:00</td><td class="num hot">2</td><td class="num">43</td><td>lúc bạn dịch sang xem</td></tr>
+        <tr><td class="key">16:21:30</td><td class="num hot">0</td><td class="num">50</td><td></td></tr>
+        <tr><td class="key">16:22:00</td><td class="num hot">0</td><td class="num">52</td><td></td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p><b>Trả lời: không.</b> ShaoKahn giữ nguyên nhịp suốt 2 phút sau khi TâyĐộc lên đánh, và đạt <em>đỉnh cả phiên</em> ở 16:18:00 — tức 1 phút 41 giây sau đó. Nếu có tranh giành tài nguyên thì phần TâyĐộc lấy được phải bằng phần ShaoKahn mất; ở đây TâyĐộc vẫn tăng đều trong lúc ShaoKahn sập, rồi tiếp tục tăng thêm ba phút nữa.</p>
+
+  <p>Bạn về đúng lúc nó đã tắt, nên trình tự quan sát là <em>xem TâyĐộc trước, ShaoKahn sau</em> chứ không phải <em>TâyĐộc gây ra</em>. Cái nối hai lần xem lại là thời gian.</p>
+
+  <h3>Vậy cái gì làm nó dừng</h3>
+  <p>Cùng ba nhân vật đó, cùng khoảng thời gian, bảng đếm lý do gạch ứng viên:</p>
+
+  <div class="tablewrap">
+    <table>
+      <caption>Đội ShaoKahn · PK_IDLE_NO_TARGET trên map 108 · một dòng mỗi phút mỗi nhân vật</caption>
+      <thead><tr><th>Phút</th><th class="num">quét</th><th class="num">đánh được</th><th class="num">quá hạn vị trí</th><th class="num">quá hạn DANH TÍNH</th></tr></thead>
+      <tbody>
+        <tr><td class="key">16:16</td><td class="num">21–23</td><td class="num ok">4</td><td class="num">16–18</td><td class="num ok">0</td></tr>
+        <tr><td class="key">16:17</td><td class="num">22</td><td class="num">2</td><td class="num">19</td><td class="num ok">0</td></tr>
+        <tr><td class="key">16:18</td><td class="num">21–26</td><td class="num">0–2</td><td class="num">18–22</td><td class="num mid">0–1</td></tr>
+        <tr><td class="key">16:19</td><td class="num">21–24</td><td class="num hot">0</td><td class="num">14–19</td><td class="num hot">5–7</td></tr>
+        <tr><td class="key">16:20</td><td class="num">21–22</td><td class="num hot">0</td><td class="num">6–15</td><td class="num hot">6–15</td></tr>
+        <tr><td class="key">16:21</td><td class="num">21–22</td><td class="num hot">0</td><td class="num">3–12</td><td class="num hot">10–18</td></tr>
+        <tr><td class="key">16:22</td><td class="num">21–22</td><td class="num hot">0</td><td class="num">5–9</td><td class="num hot">13–16</td></tr>
+        <tr><td class="key">16:23</td><td class="num">21</td><td class="num hot">0</td><td class="num">2</td><td class="num hot">19</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>Cột cuối là <b>đúng 0 cho tới 16:18</b>, rồi tăng một chiều và không bao giờ giảm lại: 1 → 7 → 15 → 18 → 19. Tới 16:23 nó một mình gạch 19 trên 21 ứng viên. Đó là dấu vết của một cái đồng hồ hết giờ, không phải của tranh chấp — tranh chấp thì lên xuống, đồng hồ thì chỉ đi một chiều.</p>
+
+  <div class="evidence">
+    <span class="lbl">Đối chứng mạnh nhất</span>
+    <p>Đội TâyĐộc, cùng map, cùng phép đo: <code>reject_stale_identity = 0</code> ở 16:16 <em>và vẫn 0 ở 16:21</em>, chỉ bắt đầu xuất hiện (bằng 4) ở 16:22. Nó vào region muộn hơn ShaoKahn khoảng 3 phút, nên đồng hồ của nó hết muộn hơn đúng chừng ấy. Hai đội không tương tác; chúng chỉ chạy cùng một cái đồng hồ, lệch pha nhau.</p>
+  </div>
+
+  <h3>Và nó đúng với cả 29 nhân vật</h3>
+  <p>Cắt chuỗi đòn đánh của từng nhân vật thành "hiệp" (khoảng lặng trên 90 giây là hết hiệp):</p>
+
+  <div class="tablewrap">
+    <table>
+      <caption>Hiệp đánh · 29 nhân vật có từ 15 đòn trở lên</caption>
+      <thead><tr><th>Chỉ số</th><th class="num">Giá trị</th><th>Nghĩa</th></tr></thead>
+      <tbody>
+        <tr><td>Số hiệp mỗi nhân vật</td><td class="num hot">1</td><td>Không nhân vật nào đánh lại sau khi đã dừng</td></tr>
+        <tr><td>Trung vị độ dài hiệp</td><td class="num">5,45 phút</td><td>Sát hạn 5 phút; dài hơn chút vì quái hồi sinh mang gói 78 mới</td></tr>
+        <tr><td>Ngắn nhất / dài nhất</td><td class="num">2,09 / 7,21 phút</td><td>Ai dịch chỗ nhiều thì hiệp dài hơn</td></tr>
+        <tr><td>Ví dụ khớp sát</td><td class="num">4,99 · 5,04 · 5,00</td><td>LiuKang 16:13:07→16:18:07; hai nhân vật khác y hệt</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>Một hiệp rồi thôi hẳn, cho <em>mọi</em> nhân vật, quanh mốc 5 phút — đó là một cái chốt một chiều, không phải cooldown, không phải hết tài nguyên, và chắc chắn không phải đội khác lên map.</p>
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§2</span><h2>Hai cái đồng hồ, và cách sửa</h2></div>
+
+  <p>Gộp 143 dòng <code>PK_IDLE_NO_TARGET</code> trên bốn map bãi luyện (107 · 108 · 110 · 112):</p>
+
+  <div class="tablewrap">
+    <table>
+      <caption>Vì sao 2.368 ứng viên chỉ còn 152</caption>
+      <thead><tr><th>Cổng gạch</th><th class="num">Ứng viên</th><th class="num">Tỉ lệ</th><th>Nghĩa là gì</th></tr></thead>
+      <tbody>
+        <tr><td>quá hạn — vị trí</td><td class="num hot">1.274</td><td class="num">53,8%</td><td>Gói 79/80 chưa tới lượt round-robin của con quái đó</td></tr>
+        <tr><td>quá hạn — danh tính</td><td class="num hot">790</td><td class="num">33,4%</td><td>Cờ bảo hộ đọc từ gói 78, và gói 78 không đi theo chu kỳ</td></tr>
+        <tr><td>danh tính không hợp lệ</td><td class="num">35</td><td class="num">1,5%</td><td>Đồng đội, chính mình, khác map, đang bị cấm</td></tr>
+        <tr><td>doanh trại · máu · dây xích · tầm tiến</td><td class="num ok">0</td><td class="num">0%</td><td>Phần sửa của các vòng trước còn nguyên tác dụng</td></tr>
+        <tr><td><b>Còn lại đánh được</b></td><td class="num"><b>152</b></td><td class="num"><b>6,4%</b></td><td>—</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Đồng hồ thứ nhất · hạn 5 phút trên cờ bảo hộ</h3>
+    </div>
+
+    <p><code>byProtected</code> chỉ có trong gói đồng bộ <em>đầy đủ</em> (opcode 78). <code>KRegion::Activate</code> mỗi khung hình chỉ gọi <code>NormalSync</code> cho đúng một npc, mà <code>NormalSync</code> gửi opcode 79/80 — hai gói này không mang cờ bảo hộ. Gói 78 chỉ đi khi người chơi <em>bước vào</em> region. Mọi con quái trong region vì thế cùng một mốc, và cùng hết hạn trong một nhịp.</p>
+
+    <p>Vòng trước đã nới hạn này từ 5 giây lên 5 phút. Nới không sửa được, vì lỗi không nằm ở độ dài — nó nằm ở việc dùng đồng hồ.</p>
+
+    <h3>Cách sửa</h3>
+    <p>Bỏ hẳn đồng hồ. Server <em>không</em> im lặng về cờ này: <code>KNpc::SetProtected</code> phát <code>s2c_protectedstate</code> ra cả region ngay mỗi lần cờ đổi, nên tuổi của lần đọc gần nhất không còn là bằng chứng gì.</p>
+    <ul>
+      <li><code>observationFresh</code> nhận <code>maxAge &lt;= 0</code> là "không hết hạn". Ba chốt thật giữ nguyên: phải <em>biết</em>, phải đúng thế hệ giao tranh, phải quan sát trước thời điểm dựng ảnh chụp.</li>
+      <li><code>IdentityMaxAge</code> về <b>0</b>, và <code>normalizeFreshnessPolicy</code> cố ý không lấp mặc định cho trường đó nữa.</li>
+      <li>Bot đọc <code>s2c_protectedstate</code> (opcode <b>222</b>, 6 byte) — vế làm cho việc bỏ đồng hồ trở nên an toàn.</li>
+    </ul>
+    <p class="note">Số hiệu gói lấy từ bảng sinh tự động <code>gsprotocol.S2CProtectedstate</code>, không chép tay: đếm thứ tự khai báo trong <code>kprotocoldef.h</code> bằng mắt cho ra 219, mà 219 là <code>s2c_askgamecode</code>.</p>
+  </div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Đồng hồ thứ hai · nhịp đồng bộ đo chệch năm lần</h3>
+    </div>
+
+    <div class="evidence">
+      <span class="lbl">Bằng chứng · map 110</span>
+      <p><code>world_entities=115..132</code> mà <code>sync_window</code> chỉ <b>2,3–2,8 giây</b>, tức nhịp đo được chưa tới 0,9 s. Nhịp thật của một region ngần ấy npc là <code>NodeCount/9</code> giây — <b>13–15 giây</b>.</p>
+    </div>
+
+    <p><code>KRegion::Activate</code> tăng <code>m_nNpcSyncCounter</code> mỗi khung hình và cuộn vòng ở <code>NodeCount * 2</code>; npc thứ <em>i</em> chỉ được đồng bộ khi <code>2i == counter</code>. Với <code>GAME_FPS = 18</code> thì mỗi npc được làm mới mỗi <code>NodeCount/9</code> giây.</p>
+
+    <p>Lỗi ở cách lấy mẫu: bản cũ giữ một vòng 48 mẫu <em>chung</em> rồi lấy bách phân vị 90. Vòng chung nhận mẫu theo <b>tần suất</b> — sáu người trong đội bám nhau và vài con quái đang giao tranh, mỗi con nộp hơn một mẫu mỗi giây; con quái đứng yên ở rìa bãi nộp một mẫu mỗi mười mấy giây. Bách phân vị của vòng ấy mô tả nhóm ồn ào nhất, không mô tả region.</p>
+
+    <p><b>Cách sửa:</b> mỗi npc giữ đúng <b>một</b> ô mẫu (<code>Entity.SyncInterval</code>), bách phân vị 90 lấy trên <em>các npc phân biệt</em>. Tối thiểu 12 npc có mẫu riêng mới kết luận; xếp lại bảng mỗi 16 mẫu mới nên chi phí không đổi.</p>
+
+    <p class="note">Kèm theo bắt buộc: nhịp rộng ra thì cửa sổ "hai mẫu máu còn liền nhau" của phần sinh tồn phải tách ra và có trần riêng (<code>selfDefenseAttackerFresh</code>), nếu không bot sẽ so máu của hai mẫu cách nhau 14 giây rồi bỏ chạy vì một trận đánh đã tan.</p>
+  </div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Mục 5 · vì sao dọn xong bãi mà không chạy toạ độ mới</h3>
+    </div>
+
+    <p>Đội ShaoKahn <em>có</em> được chia 3 chỗ đứng (<code>team_number=44 spot_count=3 map_id=108</code>), nên phần chia bãi không sai. Vòng bãi xoay khi cụm quái quanh chỗ đứng đã <em>hết</em> — mà bot không giết được con nào.</p>
+
+    <p>Cả phiên có <b>466</b> dòng <code>TRAINING_SPOT_PLAN</code> đổi lấy đúng <b>4</b> lần xoay thật, và cả bốn đều mang <code>remaining_npcs</code> lớn hơn 0 — 17, 9, 16, 6. Không lần nào xoay vì "đã dọn sạch"; cả bốn đều do hạn đứng bãi 4 phút hết giờ.</p>
+
+    <div class="evidence">
+      <span class="lbl">Hai thước đo lệch nhau</span>
+      <p><code>hostileNPCsNearSpot</code> đếm 17 con quái còn sống trong vành 700 quanh chỗ đứng, trong khi bộ chọn mục tiêu ở cùng nhịp báo <code>no_eligible_shadow_target</code>. Cùng một ảnh chụp thế giới, hai kết luận ngược nhau — vì chỉ một bên đi qua hai cái đồng hồ ở trên.</p>
+    </div>
+  </div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Luật chia bãi · một PT bị xé ra hai bãi</h3>
+    </div>
+
+    <p>Bạn hỏi đúng chỗ. Dựng lại toàn bộ suất của sáu PT từ log thì thấy có <em>hai</em> chuyện khác nhau đang bị lẫn vào nhau.</p>
+
+    <h3>Chuyện thứ nhất · hai MAP là do đường lui, không phải bảng chia</h3>
+
+    <div class="tablewrap">
+      <table>
+        <caption>Map mà mỗi PT được chỉ tới · bảng điều phối so với đường lui</caption>
+        <thead><tr><th>PT</th><th>Bảng chia (revision &gt; 0)</th><th>Đường lui (revision = 0)</th><th></th></tr></thead>
+        <tbody>
+          <tr><td class="key">1</td><td class="key">map 112</td><td class="key hot">map 110</td><td class="hot">mâu thuẫn</td></tr>
+          <tr><td class="key">2</td><td class="key">map 108</td><td class="key">map 108</td><td class="ok">khớp</td></tr>
+          <tr><td class="key">43</td><td class="key">map 107</td><td class="key">map 107</td><td class="ok">khớp</td></tr>
+          <tr><td class="key">44</td><td class="key">map 108</td><td class="key hot">map 107</td><td class="hot">mâu thuẫn</td></tr>
+          <tr><td class="key">85</td><td class="key">map 110</td><td class="key">map 110</td><td class="ok">khớp</td></tr>
+          <tr><td class="key">86</td><td class="key">map 107</td><td class="key hot">map 108</td><td class="hot">mâu thuẫn</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Bảng điều phối <b>chưa bao giờ</b> chia một PT ra hai map — nó đã có sẵn chốt cùng-map. Hai map trong báo cáo là do <em>đường lui</em>: khi catalog tổ chức chưa kịp dựng sau một lần vào lại game, <code>resolveDestination</code> lui về công thức <code>(teamNumber-1) % số bãi</code> — một cách chia khác hẳn, cho ra một map khác.</p>
+
+<pre>PT 44 (ShaoKahn)
+16:13:28  spot_revision=10  spot_count=3  map_id=108   <i>bảng chia thật</i>
+16:13:33  spot_revision=0   spot_count=1  map_id=107   <b>đường lui — map khác</b>
+16:13:34  spot_revision=12  spot_count=3  map_id=108   <i>lại về bảng chia</i></pre>
+
+    <p>Cả phiên có <b>66</b> dòng <code>TRAINING_SPOT_BOARD_FALLBACK</code>. <b>Đã sửa:</b> "bảng chưa chia" không có nghĩa là bản chia cũ đã sai — giữ nguyên bản chia đang dùng nếu nó còn hợp khoảng cấp; công thức chỉ dùng khi chưa từng có bản chia nào.</p>
+
+    <h3>Chuyện thứ hai · và đây mới là lỗi luật chia</h3>
+
+    <p>Chốt của bảng điều phối chỉ là <em>cùng MAP</em>, không phải <em>cùng BÃI</em>. Với bảng bãi dưới cấp 90 thì chốt đó gần như không cắn:</p>
+
+    <div class="tablewrap">
+      <table>
+        <caption>Suất thật của sáu PT · và sức chứa của bãi nhà</caption>
+        <thead><tr><th>PT</th><th>Chức vụ</th><th class="num">Suất</th><th>Bãi nhà</th><th class="num">Sức chứa</th><th></th></tr></thead>
+        <tbody>
+          <tr><td class="key">1 · DươngQuá</td><td>Bang chủ</td><td class="num">3</td><td class="key">víp · map 112</td><td class="num">3</td><td class="ok">trọn một bãi</td></tr>
+          <tr><td class="key">2 · TâyĐộc</td><td>Bang chủ</td><td class="num">3</td><td class="key">víp · map 108</td><td class="num">3</td><td class="ok">trọn một bãi</td></tr>
+          <tr><td class="key">43 · LiuKang</td><td>Phó bang chủ</td><td class="num">3</td><td class="key">trung bình · map 107</td><td class="num hot">2</td><td class="hot">xé sang bãi khác</td></tr>
+          <tr><td class="key">44 · ShaoKahn</td><td>Phó bang chủ</td><td class="num">3</td><td class="key">trung bình · map 108</td><td class="num hot">2</td><td class="hot">xé sang bãi khác</td></tr>
+          <tr><td class="key">85 · JosephJoestar</td><td>Trưởng lão</td><td class="num">3</td><td class="key">trung bình · map 110</td><td class="num hot">2</td><td class="hot">xé sang bãi khác</td></tr>
+          <tr><td class="key">86 · DioBrando</td><td>Trưởng lão</td><td class="num">3</td><td class="key">trung bình · map 107</td><td class="num hot">2</td><td class="hot">xé sang bãi khác</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Bãi trung bình chỉ có <b>2</b> chỗ đứng, mà phó bang chủ và trưởng lão được nâng lên trần <b>3</b>. Chỗ thứ ba <em>buộc</em> phải lấy từ một bãi khác. <b>4 trên 6 PT</b> rơi vào đúng cảnh đó — và đó là điều bạn nhìn ra.</p>
+
+    <div class="evidence">
+      <span class="lbl">Cái giá của việc xé · đo trên chính bảng toạ độ</span>
+      <p>Hai chỗ đứng <b>trong cùng một bãi</b> cách nhau trung vị <b>62–80 ô</b>.<br>
+      Hai <b>bãi khác nhau</b> trên cùng map cách nhau trung vị <b>171–260 ô</b>, xa nhất <b>606 ô</b>.<br>
+      Dây xích quanh đội trưởng — <code>phase6HardLeashRadius</code> — là 1200 MPS, tức <b>37,5 ô</b>.</p>
+      <p>Nên "chỗ đứng kế tiếp" nằm ở bãi khác không phải bước sang cụm bên cạnh: nó xa gấp 3–8 lần và kéo theo cả PT phải tập hợp lại từ đầu. Đúng như bạn nói — không thể đánh xong ở đây rồi chạy sang bãi kia đánh tiếp.</p>
+    </div>
+
+    <h3>Cách sửa</h3>
+    <p>Đơn vị <em>chia</em> vẫn phải là một chỗ đứng: catalog có 160 PT mà bảng chỉ có 61 bãi / 106 chỗ đứng, chia trọn bãi thì 99 PT đứng không. Thêm vào đó một luật cứng: <b>phần của MỘT PT phải nằm trọn trong MỘT BÃI</b>.</p>
+    <ul>
+      <li>Hai PT vẫn dùng chung được một bãi — PT này giữ chỗ 0–1, PT kia giữ chỗ 2. Sức chứa vẫn nguyên 106 chỗ; chỉ khác ở chỗ phần của mỗi PT luôn liền một khối.</li>
+      <li>Chọn bãi: lấy bãi <em>đầu tiên trong danh sách ưu tiên còn đủ trống cho cả suất</em>. Trưởng lão muốn 3 chỗ thì rơi vào một bãi víp 3 chỗ còn trống, thay vì lấy 2 ở bãi nhà rồi xé thêm 1 ở nơi khác — đúng ý "dư điểm train thì set team chạy lẻ một bãi vào".</li>
+      <li>Không bãi nào đủ thì lấy bãi còn nhiều chỗ trống nhất, và suất bị <em>cắt xuống</em> theo sức chứa của bãi đó. Hai chỗ liền nhau tốt hơn ba chỗ rải rác.</li>
+      <li>PT đã có chỗ thì không đổi bãi khi bảng chia lại — giữ ổn định, không kéo cả PT đi lại từ đầu mỗi lần có PT mới lên bãi.</li>
+    </ul>
+
+    <p>Với sáu PT của phiên này, kết quả mới là cả sáu đều nhận <b>3 chỗ đứng trong đúng một bãi</b>: hai bang chủ giữ nguyên bãi víp nhà, bốn PT còn lại chuyển từ "2 chỗ bãi nhà + 1 chỗ bãi lạ" sang một bãi víp 3 chỗ còn trống — bảng còn 5 bãi víp chưa ai giữ.</p>
+  </div>
+
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§3</span><h2>Mục 6 · đội trưởng xuống ngựa ở mỗi nhịp</h2></div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Traveler cắt chính chuyến đi mà nó không sở hữu</h3>
+    </div>
+
+    <p><code>TrainingController.stepMoveRoute</code> gọi <code>traveler.TickTo</code> ở mọi bước để đồng bộ Traveler với lần đổi map — kể cả khi nhân vật đã đứng sẵn trên map bãi. Còn <code>TickTo</code>, khi thấy đã ở đúng map, gọi <code>mover.Stop</code> <em>vô điều kiện</em>.</p>
+
+<pre>16:16:04.249  MOVE_PLAN
+16:16:04.250  MOUNT_REQUEST   ride=true  reason=journey
+16:16:04.459  MOUNT_STATE     mounted=true
+16:16:04.917  MOVE_STOP       <b>reason=organization_map_reached</b>
+16:16:04.921  MOVE_PLAN
+16:16:05.573  MOVE_STOP       reason=movement_lease_released
+16:16:05.809  MOUNT_REQUEST   ride=false reason=combat_cast_mounted
+   ...
+16:20:37.347  MOVE_LEASE_STALLED  lease_owner=FUTURE_TRAIN_REPEAT
+                                  <b>stall_ms=210877  mover_state=mounting</b></pre>
+
+    <p>Cả chu kỳ gọn trong 0,67 giây và lặp liên tục. Trên toàn phiên, <code>FUTURE_TRAIN_MOVE_ROUTE</code> có <b>178</b> dòng <code>MOVE_PLAN</code> và <b>80</b> dòng <code>MOVE_STOP reason=organization_map_reached</code> — gần một nửa số chuyến bị cắt trước khi tới nơi.</p>
+
+    <p><b>Cách sửa:</b> Traveler chỉ sở hữu chuyến đi khi <em>chính nó</em> vừa gọi <code>GoTo</code> — đang đi tới Xa Phu hoặc tới NPC hẹn. Ngoài hai pha đó, chân thuộc về controller khác. Lệnh <code>Stop</code> cũng chỉ chạy đúng một lần, ở lần chuyển sang trạng thái "đã tới".</p>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§4</span><h2>Mục 2 · tụt cả cây máu khi xuống ngựa</h2></div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Mẫu máu lấy đúng khung hình đổi trạng thái ngựa</h3>
+    </div>
+
+    <p>Bạn đoán đúng, và log xác nhận tới từng mili-giây. Nhân vật DươngKhang trong đội TâyĐộc (<code>char_id=529baa3302e2</code>):</p>
+
+<pre>16:17:02.916  MOUNT_STATE  mounted=false
+16:17:02.917  COMBAT_SURVIVAL_RETREAT
+              life_permille=<b>63</b>  life_current=<b>575</b>  life_max=9138
+              prior_permille=<b>1000</b>  sample_gap_ms=234
+16:17:02.921  COMBAT_SURVIVAL_JUMP  attack_blocked=true
+16:17:09.142  MOUNT_REQUEST  ride=true reason=journey   <i>(lại lên ngựa)</i></pre>
+
+    <div class="evidence">
+      <span class="lbl">Vì sao chắc chắn đó là số giả</span>
+      <p><code>life_current</code> lặp lại <em>y hệt</em> ở mọi lần: 575 cho DươngKhang, 587 cho TâyĐộc, 594 và 585 cho hai người khác. Máu bị đánh thật không bao giờ rơi đúng cùng một giá trị hàng chục lần. Đó là máu nền khi chưa tính nội công, đứng cạnh cây máu tối đa <em>đã</em> tính nội công.</p>
+    </div>
+
+    <p>Server gửi tỉ lệ máu là <code>_CalcPercent(m_CurrentLife, m_CurrentLifeMax)</code>. Cả hai vế đều bị viết lại trong lúc chuyển: <code>KPlayerItem::UpdateRideHorse</code> gỡ rồi áp lại thuộc tính ngẫu nhiên của con ngựa, và <code>KNpc::SetRideHorse</code> gọi <code>RefreshPassivitySkill</code>. Có một khung hình mà tử số thuộc chế độ này còn mẫu số đã thuộc chế độ kia.</p>
+
+    <p>Dây chuyền: tụt máu giả → <code>COMBAT_SURVIVAL_RETREAT</code> → khinh công (<code>attack_blocked=true</code>, mất luôn lượt đánh) → uống thuốc → FOLLOW_LEADER lại lên ngựa đuổi theo → lần thi triển kế tiếp lại cho xuống ngựa → lặp. Cả phiên: <b>142</b> lượt lui, <b>137</b> cú khinh công, <b>65</b> lần uống thuốc, và <b>0</b> dòng <code>COMBAT_SURVIVAL_RETREAT_UNCONFIRMED</code>.</p>
+
+    <p><b>Cách sửa:</b> bỏ đúng <b>một</b> mẫu máu — mẫu đang hiện hành lúc cờ ngựa đổi — chứ không mở cửa sổ mù đo bằng đồng hồ. Gói kế tiếp mang tỉ lệ của chế độ mới.</p>
+  </div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag fixed">đã sửa</span>
+      <h3>Nguồn sinh ra số lần đổi ngựa</h3>
+    </div>
+
+    <div class="tablewrap">
+      <table>
+        <caption>MOUNT_REQUEST theo tác vụ và lý do · 952 lệnh · 36 nhân vật · 29 phút</caption>
+        <thead><tr><th>Tác vụ</th><th>Lý do</th><th class="num">Số lệnh</th></tr></thead>
+        <tbody>
+          <tr><td class="key">FOLLOW_LEADER</td><td>lên ngựa · journey</td><td class="num hot">402</td></tr>
+          <tr><td class="key">FUTURE_COMBAT_CAST</td><td>xuống ngựa · combat_cast_mounted</td><td class="num">201</td></tr>
+          <tr><td class="key">FUTURE_COMBAT_APPROACH</td><td>xuống ngựa · combat_cast_range</td><td class="num">170</td></tr>
+          <tr><td class="key">FUTURE_COMBAT_APPROACH</td><td>xuống ngựa · arrived</td><td class="num">72</td></tr>
+          <tr><td class="key">ENSURE_MOUNTED</td><td>lên ngựa · prepare_follow</td><td class="num">39</td></tr>
+          <tr><td class="key">FUTURE_TRAIN_MOVE_ROUTE</td><td>lên ngựa · journey</td><td class="num">38</td></tr>
+          <tr><td class="key">FOLLOW_LEADER</td><td>xuống ngựa · leader_near</td><td class="num">20</td></tr>
+          <tr><td class="key">còn lại</td><td>—</td><td class="num">10</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p>Nhánh bám đội trưởng dùng <code>GoToMounted</code> — đường không cho xuất phát trước khi server xác nhận đã lên ngựa — cho <em>mọi</em> khoảng cách lớn hơn vành đứng, mà vành đó chỉ rộng đúng một ô. <b>Cách sửa:</b> chỉ ép cưỡi ngựa khi khoảng cách vượt <code>moverMountDistanceFloor</code>, đúng con số Mover đã dùng để trả lời "lên ngựa có đáng không".</p>
+
+    <div class="evidence">
+      <span class="lbl">Về "xong nó disconnect luôn"</span>
+      <p>Log không ghi lần ngắt kết nối bất thường nào: mọi dòng <code>SOAK_SESSION_END</code> đều mang <code>reason=gs_exchange</code> — bàn giao GameServer khi đổi map — và <code>reconnect=false</code>. 84 lượt vào game cho 36 nhân vật trong 29 phút, trung bình 2,3 lượt mỗi nhân vật.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§5</span><h2>Mục 3 · phi phong — đính chính kết luận cũ</h2></div>
+
+  <div class="finding">
+    <div class="finding-head">
+      <span class="tag risk">sai ở bản trước</span>
+      <h3>Tôi đổ cho vùng an toàn. Gốc thật là một hạn 4 phút</h3>
+    </div>
+
+    <p>Bản trước tôi kết luận nguyên nhân là <code>safe_zone_required</code> — ra bãi rồi thì không còn đường về Tiền Trang. Kết luận đó <b>không sai nhưng không phải gốc</b>: nó chỉ mô tả hậu quả. Bạn nói đúng — lần hỏi lại lẽ ra phải xảy ra <em>trong thành, ngay sau khi cường hoá xong</em>. Dòng thời gian đầy đủ của nhân vật TâyĐộc:</p>
+
+<pre>16:12:19  BOT_MANTLE_AUTO_REQUESTED  reason=self_serve_wealth_upgrade
+16:12:32  BOT_MANTLE_TERMINAL        status=ALREADY_EQUIPPED
+
+16:12:56  FORGE_ENHANCE_OK           <b>&lt;- tài phú bắt đầu tăng, VẪN Ở TRONG THÀNH</b>
+16:12:59  FORGE_ENHANCE_OK
+16:13:05  FORGE_ENHANCE_OK
+16:13:20  FORGE_ENHANCE_OK
+16:13:29  FORGE_ENHANCE_OK
+16:13:38  FORGE_ENHANCE_OK
+16:13:44  FORGE_ENHANCE_OK           <i>tám mức trong 48 giây</i>
+16:14:15  ... ~100 lượt CRAFT_RESULT_OK, tới 16:15:44, vẫn trong thành
+
+16:16:19  <b>mốc sớm nhất mà hạn 4 phút cho phép hỏi lại</b>
+16:16:19  <b>cũng đúng là giây nhân vật ra đòn đầu tiên ở bãi</b>
+16:16:19  BUY_MANTLE  -&gt; PARKED  block_reason=safe_zone_required</pre>
+
+    <p>Hạn <code>mantleUpgradeInterval = 4 phút</code> tính từ lúc <em>mở lượt</em> (16:12:19), không tính từ lúc tài phú tăng. Nhân vật đứng trong thành làm đồ suốt 3 phút 25 giây và cái cổng vẫn đóng; nó mở ra đúng giây người đã đi mất.</p>
+
+    <div class="evidence">
+      <span class="lbl">Không phải chuyện riêng của TâyĐộc</span>
+      <p><b>16 trên 36</b> nhân vật còn cường hoá SAU lần hỏi phi phong cuối cùng, và <em>không nhân vật nào</em> hỏi lại. Khoảng cách từ lượt hỏi tới lần cường hoá cuối: 32–125 giây — tất cả đều nằm gọn trong hạn 4 phút. Bạn quan sát TâyĐộc nên thấy TâyĐộc; nó chỉ là con nặng thứ ba.</p>
+    </div>
+
+    <h3>Chỗ hỏng thứ hai, cùng một mục</h3>
+    <p>Mốc tài phú (<code>mantleWealthSeen</code>) và mốc thời gian nằm trên <code>Bot</code>, mà <code>Bot</code> được dựng lại mỗi phiên TCP. Nhánh "lần đầu biết điểm trong phiên này" ghi mốc mới rồi trả false — nên phần tài phú kiếm được trước lần đổi phiên bị nuốt mất vĩnh viễn:</p>
+
+    <div class="tablewrap">
+      <table>
+        <caption>Hai ví dụ mất trắng phần tài phú tăng thêm</caption>
+        <thead><tr><th>Nhân vật</th><th>Mở lượt phi phong</th><th>Cường hoá tiếp tới</th><th>Vào lại game</th></tr></thead>
+        <tbody>
+          <tr><td class="key">d3e6adc60094 (ShaoKahn)</td><td class="key">16:10:23</td><td class="key">16:11:45</td><td class="key hot">16:13:34</td></tr>
+          <tr><td class="key">04b31b115928</td><td class="key">16:09:19</td><td class="key">16:10:41</td><td class="key hot">16:11:00</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <p class="note">Đúng cái bẫy đã ghi lại ở <code>processTrainingAdmissionMarks</code>: trạng thái phải sống lâu hơn một phiên thì không được để trên <code>Bot</code>.</p>
+
+    <h3>Cách sửa</h3>
+    <ul>
+      <li><b>Bỏ hẳn hạn 4 phút.</b> Thay bằng điều kiện thật: <em>dây chuyền đồ đã lặng</em> — không còn kế hoạch cường hoá, đổi huyền tinh, chuyển cường hoá, hay món tốt hơn nằm trong túi. Đó đúng là "cường hoá xong" theo nghĩa của bạn, và nó không phải một quãng chờ mà là một trạng thái.</li>
+      <li><b>Mốc tài phú chuyển sang bảng theo TÊN VAI</b> (<code>processMantleWealthMarks</code>), sống xuyên qua mọi lần đổi GameServer.</li>
+      <li>Giữ đáy: chỉ áp dụng khi phi phong đang mặc còn dưới bậc 10 (Vô Song).</li>
+      <li>Vế <code>safe_zone_required</code> vẫn được vá như bản trước — "còn việc phi phong" nay tính vào chuỗi đưa nhân vật về vùng an toàn. Nó là lưới đỡ cho trường hợp tài phú tăng khi đã ở ngoài bãi (Du Long, hoạt động), không còn là đường chính.</li>
+    </ul>
+
+    <div class="evidence">
+      <span class="lbl">Đối chiếu phía server</span>
+      <p><code>bot_item_grant.lua</code> · <code>tbMantleWealthPoint = {600, 1000, 1500, 3000, 6000, 12000, ...}</code>. 7.323 điểm với tới bậc <b>5 — Ngự Không</b>. Đường tự phục vụ lấy cấp theo tài phú thực tế chứ không theo bảng xếp hạng, nên khi được hỏi lại thì server sẽ cấp.</p>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§6</span><h2>Kỳ vọng cải thiện, và cách bạn tự kiểm</h2></div>
+
+  <div class="tablewrap">
+    <table>
+      <caption>Nền 27/08/2026 · và cái gì đổi</caption>
+      <thead><tr><th>Chỉ số</th><th class="num">Nền</th><th>Sau bản vá</th></tr></thead>
+      <tbody>
+        <tr><td>Ứng viên bị gạch vì "quá hạn — danh tính"</td><td class="num hot">790</td><td>Về <b>0</b>: cổng không còn đo bằng đồng hồ</td></tr>
+        <tr><td>Ứng viên bị gạch vì "quá hạn — vị trí"</td><td class="num hot">1.274</td><td>Cửa sổ đi từ ~2,4 s lên đúng nhịp region (13–15 s)</td></tr>
+        <tr><td>Tỉ lệ ứng viên đánh được</td><td class="num">6,4%</td><td>Trần lý thuyết <b>97,2%</b> — chỉ còn 35 ca danh tính không hợp lệ</td></tr>
+        <tr><td>Số hiệp đánh mỗi nhân vật</td><td class="num hot">1</td><td>Không còn chốt một chiều nào cắt hiệp</td></tr>
+        <tr><td>Chuyến của đội trưởng bị cắt giữa chừng</td><td class="num hot">80/178</td><td>Về 0 — Traveler không cắt chuyến nó không sở hữu</td></tr>
+        <tr><td>Cường hoá xong không hỏi lại phi phong</td><td class="num hot">16/36</td><td>Hỏi ngay khi dây chuyền đồ lặng, còn trong thành</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <p>Yêu cầu là "PK cải thiện 60% so với bản trước". <b>90,8%</b> mục tiêu quét được đang bị hai cổng vừa sửa loại bỏ, và mỗi nhân vật hiện chỉ đánh đúng một hiệp 5 phút rồi tắt hẳn. Kỳ vọng vượt mốc 60% là có cơ sở — nhưng vẫn là <em>kỳ vọng</em>, chưa đo trên server, và tôi không ghi nó thành con số đã đạt.</p>
+
+  <h3>Bốn câu lệnh để chốt</h3>
+
+<pre># 1. Tỉ lệ ứng viên đánh được trên bãi — nền 6,4%, mục tiêu vượt 60%
+rg -N -o "PK_IDLE_NO_TARGET.*map_id=(107|108|110|112) .*scan_examined=([0-9]+) scan_eligible=([0-9]+)" \
+   -r '$2 $3' bots*.log | awk '{e+=$1; l+=$2} END{printf "%.1f%%\n", 100*l/e}'
+
+# 2. Cổng danh tính đã tắt chưa — nền 790, mục tiêu 0
+rg -N -o "reject_stale_identity=([0-9]+)" -r '$1' bots*.log | awk '{s+=$1} END{print s}'
+
+# 3. Còn nhân vật nào chỉ đánh MỘT hiệp rồi tắt không — nền 29/29
+rg -N -o "^ts=[0-9-]+T([0-9]+:[0-9]+):.*COMBAT_CAST_SENT" -r '$1' bots*.log | sort | uniq -c
+
+# 4. Vòng bãi có xoay vì DỌN SẠCH không — nền 0/4 lần
+rg -N "TRAINING_SPOT_ADVANCED" bots*.log | rg -o "remaining_npcs=[0-9]+" | sort | uniq -c</pre>
+
+  <p class="note">Chỉ số 2 là chỉ số sạch nhất: nó phải bằng 0. Nếu khác 0 thì bản vá chưa vào.</p>
+</section>
+
+<!-- ============================================================ -->
+<section>
+  <div class="sec-head"><span class="sec-num">§7</span><h2>Còn lại, và những gì tôi không đụng vào</h2></div>
+
+  <h3>Đã thấy nhưng chưa sửa</h3>
+  <ul>
+    <li><b>806/1.602</b> chuyến của <code>FUTURE_COMBAT_APPROACH</code> bị <code>movement_lease_preempted</code>, chủ cũ gần như luôn là FOLLOW_LEADER với <code>held_ms</code> 220–450. Tranh chấp làn giữa "bám đội hình" và "áp sát mục tiêu" — một vòng phân xử riêng. Trộn vào đây thì sẽ không đo được vòng này ăn bao nhiêu.</li>
+    <li><b>Hạn đứng bãi 4 phút</b> giữ nguyên: nó là đáy chống kẹt, và bây giờ hiếm khi phải chạy tới.</li>
+  </ul>
+
+  <h3>Đã kiểm và kết luận là KHÔNG phải lỗi</h3>
+  <ul>
+    <li><b>TâyĐộc lên map không làm ShaoKahn dừng.</b> Xem §1 — ShaoKahn đạt đỉnh cả phiên 1 phút 41 giây sau đó.</li>
+    <li><b>Phần chia bãi theo chức vụ.</b> Cả TâyĐộc lẫn ShaoKahn đều nhận đủ 3 chỗ đứng.</li>
+    <li><b>"Hoàng Lăng Đoàn Thị".</b> Không nhân vật nào từng ở map 105 trong phiên này. Đội TâyĐộc và đội ShaoKahn cùng ở map <b>108 — Hoàng Lăng Tây Hạ</b>.</li>
+    <li><b>Vành quét và dây xích.</b> 0 ứng viên bị gạch vì ngoài dây xích hoặc ngoài tầm tiến.</li>
+  </ul>
+
+  <h3>Tệp đã đổi</h3>
+  <ul class="filelist">
+    <li>bot-runtime/gscombat/target_selection.go — bỏ đồng hồ trên cờ bảo hộ</li>
+    <li>bot-runtime/gsworld/sync_cadence.go — đo nhịp theo npc phân biệt</li>
+    <li>bot-runtime/gsworld/tracker.go — đọc s2c_protectedstate, ô mẫu nhịp cho mỗi thực thể</li>
+    <li>bot-runtime/botbehavior/traveler.go — chỉ cắt chuyến mà Traveler sở hữu</li>
+    <li>bot-runtime/botbehavior/phase6_survival.go — bỏ mẫu máu vắt qua ranh giới ngựa</li>
+    <li>bot-runtime/botbehavior/follow.go — ép cưỡi ngựa theo ngưỡng quãng đường</li>
+    <li>bot-runtime/botbehavior/mantle_auto.go — bỏ hạn 4 phút, mốc tài phú theo tên vai, cổng "dây chuyền đồ đã lặng"</li>
+    <li>bot-runtime/botbehavior/bot.go — gỡ mốc phi phong khỏi trạng thái theo phiên</li>
+    <li>bot-runtime/botbehavior/activity_readiness.go · home_return.go — lưới đỡ đưa nhân vật về vùng an toàn</li>
+    <li>bot-runtime/botbehavior/training_spot_board.go — phần của một PT phải nằm trọn trong một bãi</li>
+    <li>bot-runtime/botbehavior/training_controller.go — giữ bản chia bãi cũ thay vì lui về công thức</li>
+  </ul>
+
+  <p class="note"><code>go build ./...</code> và <code>go vet ./...</code> sạch. Không thêm tệp test theo đúng quy ước; kiểm chứng bằng phiên chạy thật trên server.</p>
+</section>
+
+<footer>
+  Kiếm Thế · bot-platform · vòng sửa PK thứ mười (bản sửa lần 2) · nền vá e2c5860 · log bot 27/08/2026 15:53–16:23 · playercourse GameServer · 36 nhân vật
+</footer>
+
+</div>
