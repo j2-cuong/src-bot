@@ -64,7 +64,19 @@ type selfDefenseRetaliation struct {
 func (d *selfDefenseController) noteLocalAttack(attackerNpcID, attackerPlayerID uint32,
 	now time.Time) {
 
-	if d == nil || d.bot == nil || attackerNpcID == 0 || attackerPlayerID == 0 || now.IsZero() {
+	// attackerPlayerID ĐƯỢC PHÉP bằng 0.
+	//
+	// Danh tính để đánh trả là attackerNpcID — gói 93/133 luôn mang nó, và đó
+	// cũng chính là thứ bộ chọn mục tiêu cần. PlayerID chỉ là dữ liệu bổ trợ:
+	// bot học được nó từ một số gói nhất định, nên một người chơi mới bước vào
+	// vùng đồng bộ hoàn toàn có thể mang PlayerID = 0 trong ảnh chụp thế giới
+	// (xem playerid-cua-chinh-bot-co-the-bang-0). Bản cũ đòi PlayerID khác 0
+	// nên đúng những kẻ tấn công vừa xuất hiện — tức gần như mọi vụ PK bất ngờ —
+	// đều bị bỏ qua lặng lẽ.
+	//
+	// Hàng rào danh tính không hề nới: nơi gọi đã chốt Kind == 1 (người chơi) và
+	// không thuộc tổ đội mình, còn RetaliationTarget vẫn khoá đúng một npc id.
+	if d == nil || d.bot == nil || attackerNpcID == 0 || now.IsZero() {
 		return
 	}
 	if !d.bot.config.CombatShadow || !d.bot.config.CombatCast {
@@ -121,9 +133,23 @@ func (d *selfDefenseController) RetaliationTarget(now time.Time) (uint32, bool) 
 		return 0, false
 	}
 	attacker, known := d.bot.world.Entity(d.retaliation.attackerNpcID)
-	if !known || attacker.ID == 0 || attacker.Kind != 1 ||
-		attacker.PlayerID != d.retaliation.attackerPlayerID || attacker.Dead || attacker.Reviving {
+	if !known || attacker.ID == 0 || attacker.Kind != 1 || attacker.Dead || attacker.Reviving {
 		return 0, false
+	}
+	// PlayerID chỉ đối chiếu khi CẢ HAI vế đều biết.
+	//
+	// Nó là hàng rào chống một npc id bị dùng lại cho người khác giữa chừng —
+	// một nguy cơ thật, nhưng chỉ kiểm được khi có số để so. Bắt buộc phải khớp
+	// trong khi một trong hai vế thường bằng 0 thì hàng rào ấy không chặn kẻ
+	// mạo danh, nó chặn chính nạn nhân.
+	if attacker.PlayerID != 0 && d.retaliation.attackerPlayerID != 0 &&
+		attacker.PlayerID != d.retaliation.attackerPlayerID {
+		return 0, false
+	}
+	// Học lấy PlayerID ngay khi thế giới cho biết, để những nhịp sau có hàng rào
+	// đầy đủ.
+	if d.retaliation.attackerPlayerID == 0 && attacker.PlayerID != 0 {
+		d.retaliation.attackerPlayerID = attacker.PlayerID
 	}
 	return d.retaliation.attackerNpcID, true
 }

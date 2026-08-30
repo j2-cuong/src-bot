@@ -209,9 +209,14 @@ func (b *Bot) observePhase6PartyAttacker(cast gscombat.SkillCast, now time.Time)
 	if !targetKnown || target.Kind != 1 {
 		return
 	}
+	// KHÔNG đòi launcher.PlayerID khác 0.
+	//
+	// Kind == 1 đã đủ chứng minh kẻ bắn là người chơi, và cast.LauncherID là
+	// danh tính dùng để đánh trả. PlayerID là dữ liệu bot học được muộn hơn, nên
+	// đòi nó ở đây tức là bỏ qua đúng những kẻ vừa bước vào vùng đồng bộ — dạng
+	// tấn công bất ngờ phổ biến nhất. Xem noteLocalAttack.
 	launcher, known := b.world.Entity(cast.LauncherID)
-	if !known || launcher.Kind != 1 || launcher.PlayerID == 0 ||
-		b.phase6PartyMemberNpcID(cast.LauncherID) {
+	if !known || launcher.Kind != 1 || b.phase6PartyMemberNpcID(cast.LauncherID) {
 		return
 	}
 	if !phase6HostileCastEvidence(cast) {
@@ -503,7 +508,33 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 			snapshot.Event.ActivityBinding.Type == ActivityTongKim ||
 			snapshot.Event.ActivityType == ActivityBHD &&
 				snapshot.Event.ActivityBinding.Type == ActivityBHD)
-	allowRelationHostility := allowActivityHostility || b.rallyCombatAdmissionOpen(now)
+	// CHÍNH MÌNH ĐANG BẬT PK thì bảng quan hệ được quyền quyết định, không cần
+	// đợi bị đánh trước.
+	//
+	// Đây là cách client làm: AutoAi::PlayerCanAttack chỉ hỏi đúng
+	// KNpcRelation::CheckRelationSet(..., relation_enemy) — không hề có khái
+	// niệm "phải bị đánh trước". Cùng một bảng quan hệ ấy quyết định màu thanh
+	// máu, nên thứ người vận hành nhìn thấy đổi màu trên giao diện chính là thứ
+	// bot phải coi là địch.
+	//
+	// An toàn nằm ở chính bảng quan hệ chứ không ở cổng này, và nó tự khoá:
+	//
+	//	- fnEnemy loại ngay khi MỘT trong hai bên ở chế độ luyện công
+	//	  (emKPK_STATE_PRACTISE = 0) — xem playerRelationAllowsTarget. Bot để chế
+	//	  độ luyện công thì tập hợp mục tiêu người chơi luôn rỗng.
+	//	- cùng tộc / cùng bang / cùng liên minh / cùng tổ đội đều bị loại.
+	//	- phase6CurrentCampHostility loại người cùng phe, và chỉ mở khi có bên
+	//	  bật Đồ Sát hoặc hai bên khác phe.
+	//
+	// Nói cách khác: mở cổng này KHÔNG làm bot đi gây sự. Nó chỉ thôi bắt bot
+	// đứng nhìn một người mà chính server đã xếp là địch.
+	selfPKFighting := false
+	if self, known := b.world.Self(); known && self.HasPlayerSync && self.HasPKMode &&
+		self.PKMode != 0 && self.PKMode <= 4 {
+		selfPKFighting = true
+	}
+	allowRelationHostility := allowActivityHostility || b.rallyCombatAdmissionOpen(now) ||
+		selfPKFighting
 	b.phase6ApplyHostilePlayerPolicy(input.Candidates, leaderHit, leaderHitValid,
 		defenseTarget, defenseTargetValid, allowRelationHostility, now)
 	// Kẻ vừa đánh mình được bỏ qua bảng doanh trại. Xem TargetCandidate.ForceHostile.
@@ -519,13 +550,18 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 			}
 		}
 	}
-	if b.training != nil && b.training.NPCOnlyTargeting(now) {
+	if b.training != nil && b.training.NPCOnlyTargeting(now) && !selfPKFighting {
 		// Trên tuyến luyện cấp chỉ đánh quái — TRỪ đúng người vừa đánh mình.
 		//
 		// Bản cũ chặn thẳng mọi ứng viên Kind==1 ở đây, kể cả người đã được
 		// phase6ApplyHostilePlayerPolicy cho phép vì là kẻ tấn công. Đó là nút
 		// cuối cùng làm bot đứng yên chịu đòn: mục tiêu đã chọn xong rồi bị gạch
 		// lại ngay trước khi ra quyết định.
+		//
+		// Cả khối này chỉ còn hiệu lực khi CHÍNH BOT đang ở chế độ luyện công.
+		// Bot đã bật PK thì "chỉ đánh quái" là mâu thuẫn với chính lệnh vừa đặt:
+		// người vận hành bật PK nghĩa là muốn nó đánh nhau, và bảng quan hệ đã
+		// lọc sẵn đồng đội, cùng tộc, cùng bang, cùng phe.
 		for index := range input.Candidates {
 			candidate := &input.Candidates[index]
 			if candidate.Kind != 1 {

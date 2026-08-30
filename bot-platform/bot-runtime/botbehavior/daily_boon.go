@@ -74,6 +74,33 @@ const (
 	// khoảng 6 phút liên tục, trong khi một phiên soak dài hàng giờ.
 	prayFleetMinGap = 120 * time.Millisecond
 
+	// prayGSMinGap là khoảng cách tối thiểu giữa hai lệnh chúc phúc gửi tới
+	// CÙNG MỘT GameServer.
+	//
+	// Van này siết chặt hơn prayFleetMinGap chứ không thay thế nó, và hai cái
+	// đo hai đại lượng khác nhau:
+	//
+	//	prayFleetMinGap chặn TỔNG lệnh của tiến trình bot — bảo vệ chính bot và
+	//	đường mạng chung.
+	//
+	//	prayGSMinGap chặn lệnh rơi vào MỘT tiến trình GS.exe đơn luồng — và đây
+	//	mới là đại lượng làm GS chết.
+	//
+	// Vì sao không chỉ đổi prayFleetMinGap sang khoá theo GS: làm thế thì mỗi
+	// GS được hưởng trọn 8,3 lệnh/giây thay vì chia nhau, tức nặng gấp chín lần
+	// cho từng GS. Phải giữ cả hai thì trần mới siết ở cả hai chiều.
+	//
+	// 250 ms cho 4 lệnh/giây mỗi GS. Đêm 30/08/2026 chỉ có van tổng 120 ms —
+	// tức một GS xấu số có thể ăn trọn 8,3 lệnh/giây — và GS2 chết lúc 21:20:52,
+	// GS7 chết lúc 21:27:57, cùng exception 0xc0000005 tại CÙNG fault offset
+	// +0x0002355c. Đúng offset ấy đã giết GS7 ngày 25/08/2026 giữa một lượt
+	// PlayerPray. Mức mới thấp hơn một nửa mức đã chứng minh là chết.
+	//
+	// Vẫn thừa cho hạn mức: khoảng 37 nhân vật trên mỗi GS, mỗi ngày ~21 lượt và
+	// mỗi lượt 2..5 lệnh gieo cộng 1 lệnh lĩnh — chừng 3.100 lệnh mỗi GS, tức
+	// khoảng 13 phút liên tục.
+	prayGSMinGap = 250 * time.Millisecond
+
 	// prayMaxStepsPerSession là trần số lệnh gửi trong MỘT phiên.
 	//
 	// Một lượt chúc phúc tốn 2..5 lệnh gieo cộng 1 lệnh lĩnh thưởng, và một ngày
@@ -641,21 +668,66 @@ func (c *DailyBoonController) beginPray(now time.Time, reason string) {
 	c.setPhase(dailyBoonPray, reason)
 }
 
-// processPrayPacer giữ nhịp chúc phúc cho CẢ tiến trình. Xem prayFleetMinGap.
-var processPrayPacer = struct {
+// prayPacers giữ nhịp chúc phúc cho TỪNG GameServer, mỗi endpoint một làn.
+//
+// Vì sao phải tách theo GS chứ không đếm chung cả tiến trình: thứ làm GS chết
+// là mật độ PlayerPray rơi vào MỘT tiến trình GS.exe đơn luồng, không phải tổng
+// số lệnh của cả hạm đội. Một cái van chung không hề chặn được đại lượng đó —
+// tám lệnh mỗi giây của cả tiến trình vẫn có thể rơi trọn vào cùng một GS, và
+// đúng lúc đó GS ấy nhận gấp chín lần mức mà van tưởng là mình đang giới hạn.
+//
+// Bằng chứng: 30/08/2026, hạm đội 300 nhân vật khởi động lúc 21:19:24 thì GS2
+// chết lúc 21:20:52 và GS7 chết lúc 21:27:57, cả hai cùng exception 0xc0000005
+// tại CÙNG MỘT fault offset +0x0002355c — tức cùng một đường mã, trúng hai lần.
+// Đúng offset đó đã giết GS7 ngày 25/08/2026 giữa một lượt PlayerPray, khi hạm
+// đội mới có 144 nhân vật. Van chung 120 ms đặt ra sau lần đó không cứu được
+// lần này vì nó đo sai trục.
+//
+// Đây cũng đúng bài học đã ghi ở gsPacketBudget và SkillAllocationScope: trần
+// tài nguyên của server phải đếm theo GS, không đếm theo tiến trình bot.
+var prayPacers = struct {
 	sync.Mutex
-	nextAt time.Time
-}{}
+	// fleetNextAt là van TỔNG của tiến trình; nextAt là van riêng của từng GS.
+	// Một lệnh phải qua CẢ HAI mới được đi.
+	fleetNextAt time.Time
+	nextAt      map[string]time.Time
+}{nextAt: make(map[string]time.Time, 16)}
 
-// reservePraySlot xin một khe gửi. Trả về false kèm mốc thử lại khi chưa tới
-// lượt, để bên gọi đỗ lại chứ không bận rộn quay vòng.
-func reservePraySlot(now time.Time) (time.Time, bool) {
-	processPrayPacer.Lock()
-	defer processPrayPacer.Unlock()
-	if now.Before(processPrayPacer.nextAt) {
-		return processPrayPacer.nextAt, false
+// gameServerScope trả về endpoint GameServer mà nhân vật này đang nối, dùng làm
+// khoá làn cho mọi cái van phải đếm theo GS.
+func (c *DailyBoonController) gameServerScope() string {
+	if c == nil || c.bot == nil {
+		return ""
 	}
-	processPrayPacer.nextAt = now.Add(prayFleetMinGap)
+	return c.bot.config.SkillAllocationScope
+}
+
+// reservePraySlot xin một khe gửi trên ĐÚNG GameServer mà nhân vật đang nối.
+// Trả về false kèm mốc thử lại khi chưa tới lượt, để bên gọi đỗ lại chứ không
+// bận rộn quay vòng.
+func reservePraySlot(scope string, now time.Time) (time.Time, bool) {
+	scope = strings.ToLower(strings.TrimSpace(scope))
+	if scope == "" {
+		// Chưa biết endpoint thì gộp về một làn chung. Fail-closed: thà chậm
+		// hơn là để một nhân vật không rõ nguồn gốc thoát khỏi mọi cái van.
+		scope = "unknown-gs"
+	}
+	prayPacers.Lock()
+	defer prayPacers.Unlock()
+	// Trả về mốc XA NHẤT trong hai van, để bên gọi đỗ đúng một lần thay vì thức
+	// dậy rồi lại bị van còn lại chặn tiếp.
+	retryAt := time.Time{}
+	if now.Before(prayPacers.fleetNextAt) {
+		retryAt = prayPacers.fleetNextAt
+	}
+	if next, seen := prayPacers.nextAt[scope]; seen && now.Before(next) && next.After(retryAt) {
+		retryAt = next
+	}
+	if !retryAt.IsZero() {
+		return retryAt, false
+	}
+	prayPacers.fleetNextAt = now.Add(prayFleetMinGap)
+	prayPacers.nextAt[scope] = now.Add(prayGSMinGap)
 	return time.Time{}, true
 }
 
@@ -701,9 +773,9 @@ func (c *DailyBoonController) stepPray(now time.Time, day, period string) TaskSt
 		return c.step(TaskStatusCooldown, "daily_boon_pray_limited", "operation_limiter",
 			now.Add(taskPollInterval), period)
 	}
-	if retryAt, ok := reservePraySlot(now); !ok {
+	if retryAt, ok := reservePraySlot(c.gameServerScope(), now); !ok {
 		return c.step(TaskStatusCooldown, "daily_boon_pray_fleet_paced",
-			"pray_fleet_min_gap", retryAt, period)
+			"pray_gs_min_gap", retryAt, period)
 	}
 	if sendErr := c.send.Send(packet); sendErr != nil {
 		if SendThrottled(sendErr) {

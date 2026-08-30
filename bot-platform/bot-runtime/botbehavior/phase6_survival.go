@@ -359,6 +359,34 @@ func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.T
 	if hp > phase6SurvivalRetreatPermille || !b.phase6SurvivalCombatContext(now) {
 		return
 	}
+	// BỊ NGƯỜI CHƠI ĐÁNH THÌ KHÔNG BỎ CHẠY.
+	//
+	// Bỏ chạy chỉ có nghĩa trước quái: quái có dây xích, rời khỏi vành là thoát.
+	// Người chơi thì không — họ có khinh công, có chiêu tầm xa, và họ đuổi theo.
+	// Chạy trước một người chơi là vừa không thoát, vừa tự nguyện không đánh
+	// trả, nên nhân vật chỉ chết chậm hơn một chút.
+	//
+	// Quan sát của vận hành (30/08/2026): "nhân vật bị PK không thấy có phản
+	// kháng, có thấy nó khinh công bỏ chạy mà không có phản kháng". Log cùng
+	// lượt: 4 dòng COMBAT_SURVIVAL_RETREAT, cả bốn đều mang attacker_npc_id=0 —
+	// bộ sinh tồn quyết định lui mà KHÔNG hề biết ai đang đánh mình; hai trong
+	// số đó tụt từ prior_permille=1000 xuống 215 chỉ trong một nhịp 220 ms, tức
+	// đúng dạng burst của một người chơi chứ không phải quái.
+	//
+	// Thuốc vẫn dùng bình thường: nhánh đó nằm ở stepPhase6SurvivalMedicine và
+	// không đi qua chốt này. Cái bỏ đi ở đây chỉ là việc BỎ CHẠY.
+	if b.selfDefense != nil && b.selfDefense.retaliationFresh(now) {
+		if b.log != nil && (runtime.unconfirmedLoggedAt.IsZero() ||
+			now.Sub(runtime.unconfirmedLoggedAt) >= 15*time.Second) {
+			runtime.unconfirmedLoggedAt = now
+			attacker, _ := b.selfDefense.AttackerNPCID(now)
+			b.log.Event("COMBAT_SURVIVAL_RETREAT_REFUSED_PK",
+				"life_permille", hp, "prior_permille", priorPermille,
+				"attacker_npc_id", attacker,
+				"reason", "player_attacker_requires_retaliation", "outbound", false)
+		}
+		return
+	}
 	if runtime.mode != phase6SurvivalNormal && runtime.mode != phase6SurvivalReturning {
 		return
 	}
@@ -488,6 +516,18 @@ func (b *Bot) invalidatePhase6SurvivalCombat(now time.Time) {
 
 func (b *Bot) phase6SurvivalBlocksCombat(snapshot ServerSnapshot, now time.Time) bool {
 	if b == nil || !b.config.CombatShadow || !b.config.CombatCast {
+		return false
+	}
+	// Kẻ tấn công là NGƯỜI CHƠI thì sinh tồn không được khoá đòn đánh.
+	//
+	// Đây là mặt còn lại của chốt ở beginPhase6SurvivalRetreat. Chốt kia không
+	// cho BẮT ĐẦU lui; chốt này lo trường hợp đã lui từ trước rồi mới bị người
+	// chơi đánh — nếu không mở, nhân vật vẫn đứng im chịu trận cho tới khi chế
+	// độ lui tự kết thúc.
+	//
+	// Chỉ mở đúng một cửa: RetaliationTarget đã giới hạn mục tiêu về đúng kẻ vừa
+	// đánh mình, nên nhân vật không vì thế mà đi gây sự với người khác.
+	if b.selfDefense != nil && b.selfDefense.retaliationFresh(now) {
 		return false
 	}
 	if b.phase6Survival.mode != phase6SurvivalNormal {

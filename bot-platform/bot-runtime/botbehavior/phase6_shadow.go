@@ -961,9 +961,35 @@ func phase6ObservationMeta(known bool, revision, generation uint64, observedAt t
 	}
 }
 
+// phase6CurrentCampHostility chép đúng KNpcRelation::GenOneRelation của server
+// (old_src/gameworld/coregroup/logic/knpcrelation.cpp:841). Đây là hàm quyết
+// định MÀU THANH MÁU trên giao diện và quyết định Ctrl+F có đánh được hay
+// không, nên bot phải trả lời y hệt nó.
+//
+// Thứ tự các luật là một phần của câu trả lời, không được đảo:
+//
+//	1. camp_event ở một trong hai bên  -> không có quan hệ chiến đấu
+//	2. camp_begin gặp camp_animal       -> địch
+//	3. camp_begin ở một trong hai bên   -> đồng minh
+//	4. camp_free ở một trong hai bên    -> ĐỊCH
+//	5. cùng camp                        -> đồng minh
+//	6. khác camp                        -> địch
+//
+// Bản cũ thiếu hẳn luật 4, và đặt luật 5 lên trước. Hậu quả: hai người chơi CÙNG
+// bật Đồ Sát đều mang camp_free (=4), tức "cùng camp", nên bot kết luận là ĐỒNG
+// MINH và không bao giờ đánh trả. Đó đúng là hiện tượng vận hành báo:
+// "PK Admin và các nhân vật trên bãi train cùng là Đồ Sát mà không thấy nó đánh
+// lại", và "bật PK thì thấy thanh máu đối thủ đổi màu" — camp_free tô đỏ ở
+// knpc.cpp:5791.
+//
+// camp_free chỉ được gán ở đúng một chỗ trong toàn bộ server —
+// kplayerpk.cpp:439, module PK của người chơi — nên nó luôn hàm ý "người chơi
+// đang bật PK". Vì thế điều kiện "cả hai đều là người chơi" của luật 4 được
+// thoả sẵn và không cần truyền thêm Kind vào đây.
 func phase6CurrentCampHostility(leaderCurrentCamp, targetCurrentCamp uint8) (bool, bool) {
 	const (
 		campBegin   = uint8(0)
+		campFree    = uint8(4)
 		campAnimal  = uint8(5)
 		campEvent   = uint8(6)
 		campMaximum = campEvent
@@ -974,11 +1000,20 @@ func phase6CurrentCampHostility(leaderCurrentCamp, targetCurrentCamp uint8) (boo
 	if leaderCurrentCamp == campEvent || targetCurrentCamp == campEvent {
 		return false, true
 	}
-	if leaderCurrentCamp == targetCurrentCamp {
-		return false, true
+	if leaderCurrentCamp == campBegin && targetCurrentCamp == campAnimal ||
+		leaderCurrentCamp == campAnimal && targetCurrentCamp == campBegin {
+		return true, true
 	}
 	if leaderCurrentCamp == campBegin || targetCurrentCamp == campBegin {
-		return leaderCurrentCamp == campAnimal || targetCurrentCamp == campAnimal, true
+		return false, true
+	}
+	// Chỉ cần MỘT bên bật Đồ Sát là hai bên đánh nhau được — kể cả khi cùng
+	// camp. Luật này phải đứng TRƯỚC phép so cùng camp bên dưới.
+	if leaderCurrentCamp == campFree || targetCurrentCamp == campFree {
+		return true, true
+	}
+	if leaderCurrentCamp == targetCurrentCamp {
+		return false, true
 	}
 	return true, true
 }
