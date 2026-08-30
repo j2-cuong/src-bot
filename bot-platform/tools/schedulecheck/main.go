@@ -174,7 +174,7 @@ func validateGeneratedHandoffs(schedule gsactivity.ScheduleConfig) error {
 		{activity: gsactivity.ActivityTongKim, id: "evening", drain: "20:40", reserve: "20:50", admission: "21:03", end: "21:45"},
 		{activity: gsactivity.ActivityBachHoDuong, id: "night", drain: "21:47", reserve: "21:52", admission: "22:00", end: "22:30"},
 		{activity: gsactivity.ActivityWorldBoss, id: "22-30", drain: "22:31", reserve: "22:32", admission: "22:34", end: "23:00"},
-		{activity: gsactivity.ActivityTongKim, id: "late", drain: "22:50", reserve: "22:50", admission: "23:03", end: "23:45"},
+		{activity: gsactivity.ActivityTongKim, id: "late", drain: "22:50", reserve: "22:50", admission: "23:05", end: "23:45"},
 	}
 	for _, want := range expected {
 		if err := requireGeneratedWindow(windows, day, want, location); err != nil {

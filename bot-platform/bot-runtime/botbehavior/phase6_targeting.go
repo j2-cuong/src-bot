@@ -26,9 +26,16 @@ const (
 	// phase6SwitchHPBand gấp đôi LifeStep (50‰) — biên "tốt hơn hẳn" của bậc
 	// tỉ lệ máu (spec 04 §6).
 	phase6SwitchHPBand = uint16(100)
-	// phase6HostilePlayerTTL giới hạn quyền phản công người chơi vào cùng cửa
-	// sổ ý định ngắn như mục tiêu đội trưởng; hết hạn bot lại fail-closed.
-	phase6HostilePlayerTTL = 6 * time.Second
+	// phase6HostilePlayerTTL là thời hạn CẢ TỔ ĐỘI được phép đánh một người chơi
+	// đã ra tay trước.
+	//
+	// Phải bằng đúng selfDefenseRetaliationWindow. Hai con số này nói về cùng
+	// một sự việc — "kẻ vừa đánh chúng tôi còn đáng đánh trả tới bao giờ" — nên
+	// lệch nhau là hỏng: bản cũ cho nạn nhân đánh trả 45 giây nhưng sổ dùng
+	// chung của PT chỉ giữ 6 giây, tức năm người còn lại mất quyền đánh sau ba
+	// nhịp đồng bộ, đúng lúc đang dồn đòn. Kết quả là mỗi người tự đánh trả một
+	// mình rồi lần lượt chết, thay vì cả đội dồn vào một mục tiêu.
+	phase6HostilePlayerTTL = selfDefenseRetaliationWindow
 )
 
 var phase6ApproachBudgetCache struct {
@@ -207,7 +214,7 @@ func (b *Bot) observePhase6PartyAttacker(cast gscombat.SkillCast, now time.Time)
 		b.phase6PartyMemberNpcID(cast.LauncherID) {
 		return
 	}
-	if !phase6HostileCastEvidence(cast, launcher, target, now) {
+	if !phase6HostileCastEvidence(cast) {
 		return
 	}
 	// Đánh trả TẠI CHỖ trước, rồi mới xét tới việc gọi cả hạm đội.
@@ -231,7 +238,7 @@ func (b *Bot) observePhase6PartyAttacker(cast gscombat.SkillCast, now time.Time)
 		"party_target_npc_id", cast.MpsY)
 }
 
-func phase6HostileCastEvidence(cast gscombat.SkillCast, launcher, target gsworld.Entity, now time.Time) bool {
+func phase6HostileCastEvidence(cast gscombat.SkillCast) bool {
 	if profile, known := gsfightplan.Canonical().Profile(int32(cast.SkillID)); known {
 		switch profile.Relation {
 		case "enemy":
@@ -243,15 +250,26 @@ func phase6HostileCastEvidence(cast gscombat.SkillCast, launcher, target gsworld
 			return true
 		}
 	}
-	if !launcher.HasCurrentCamp || !target.HasCurrentCamp ||
-		launcher.CurrentCampObservedAt.IsZero() || target.CurrentCampObservedAt.IsZero() ||
-		launcher.CurrentCampObservedAt.After(now) || target.CurrentCampObservedAt.After(now) ||
-		now.Sub(launcher.CurrentCampObservedAt) > selfDefenseAttackerFresh ||
-		now.Sub(target.CurrentCampObservedAt) > selfDefenseAttackerFresh {
-		return false
-	}
-	hostile, known := phase6CurrentCampHostility(target.CurrentCamp, launcher.CurrentCamp)
-	return known && hostile
+	// CÙNG PHE KHÔNG PHẢI LÀ BẰNG CHỨNG VÔ HẠI.
+	//
+	// Tới được đây thì nơi gọi đã chốt ba việc: người bắn là NGƯỜI CHƠI, người
+	// bắn KHÔNG thuộc tổ đội của mình, và mục tiêu là một thành viên tổ đội.
+	// Một người lạ nhắm chiêu vào đồng đội mình thì đó là đòn đánh — server đã
+	// cho đòn đó đi, và đó mới là bằng chứng.
+	//
+	// Bản cũ hỏi thêm phe (camp) và CHỈ đánh trả khi hai bên khác phe. Trong
+	// vùng PK tự do thì hai người cùng phe vẫn đánh nhau được, nên chốt đó biến
+	// mọi cú đánh cùng phe thành "không có gì xảy ra". Đo trên log 30/08/2026,
+	// cả lượt chỉ có 7 dòng SELF_DEFENSE_RETALIATION_STARTED và 15 dòng
+	// SELF_DEFENSE_RETALIATION_PK_SENT trên 300 nhân vật — tất cả đều trên
+	// map 108 với attacker_player_id=1. Đó là "PK Admin và các nhân vật trên
+	// bãi train cùng là Đồ Sát mà không thấy nó đánh lại".
+	//
+	// Phe vẫn được dùng, nhưng chỉ theo chiều KHẲNG ĐỊNH: khác phe thì chắc
+	// chắn là địch. Cùng phe hoặc chưa biết phe thì không kết luận gì, và câu
+	// trả lời rơi về bằng chứng mạnh hơn ở trên — có người lạ nhắm chiêu vào
+	// đồng đội mình.
+	return true
 }
 
 func phase6PruneHostilePlayerRegistry(now time.Time) {

@@ -160,7 +160,7 @@ func sameWindow(left, right Window) bool {
 		left.ScheduleRevision == right.ScheduleRevision && left.Origin == right.Origin &&
 		left.DrainAt.Equal(right.DrainAt) && left.ReserveAt.Equal(right.ReserveAt) &&
 		left.AdmissionUntil.Equal(right.AdmissionUntil) && left.EndAt.Equal(right.EndAt) &&
-		left.Priority == right.Priority
+		left.Priority == right.Priority && left.Regroup == right.Regroup
 }
 
 func applyEvidence(state State, evidence Evidence, acceptUnscheduled bool) (State, bool, string) {

@@ -377,6 +377,11 @@ type TrainingController struct {
 	rosterGatheredSince   time.Time
 	rosterGatherAbandoned bool
 
+	// rosterGatheredForAdvance là kết quả mới nhất của cổng tập hợp đội, giữ
+	// riêng khỏi `ready`. `ready` trả lời "tôi đứng đúng chỗ chưa" và gác việc
+	// ĐÁNH; cờ này trả lời "đội đã tụ đủ chưa" và gác việc ĐI sang chỗ kế tiếp.
+	rosterGatheredForAdvance bool
+
 	// softGatesLatched: nhân vật ĐÃ ĐỨNG trên bãi luyện của nó rồi.
 	//
 	// Vì sao phải có, và vì sao bốn phase trước không sửa được lỗi "không tự
@@ -526,11 +531,58 @@ func (c *TrainingController) Observe(snapshot ServerSnapshot, now time.Time) {
 		c.ready = false
 		return
 	}
-	c.ready = c.configuredRosterWithinLeaderLeash()
+	// Cổng TẬP HỢP ĐỘI quyết định việc ĐI, không quyết định việc ĐÁNH.
+	//
+	// configuredRosterWithinLeaderLeash vẫn phải chạy mỗi nhịp vì nó nuôi máy
+	// trạng thái của đáy bỏ cuộc (rosterGatherSince / rosterGatheredSince /
+	// rosterGatherAbandoned) mà advanceSpotIfClear đọc. Nhưng kết quả của nó
+	// KHÔNG còn là điều kiện để ra đòn.
+	//
+	// Vì sao tách: một cờ `ready` đang gánh hai câu hỏi khác hẳn nhau — "đội đã
+	// tụ đủ chưa" (điều kiện để sang chỗ đứng kế tiếp) và "tôi đã đứng đúng chỗ
+	// của tôi chưa" (điều kiện để đánh). Gộp lại thì một người đứng đúng vị trí,
+	// có quái trong tầm, vẫn phải đứng nhìn chỉ vì đồng đội chưa lên tới.
+	//
+	// Đo trên log 30/08/2026: 1.257 dòng mang
+	// training_detail=training_roster_not_within_leash, và trong 29 nhân vật
+	// đánh tốt lượt 1 rồi tắt hẳn ở lượt 2 thì đây là lý do đứng đầu (181/380 =
+	// 48%), trong khi nhóm khoẻ mạnh cùng cửa sổ thì training_combat_ready áp
+	// đảo. Đáy cũ không cứu được: TRAINING_ROSTER_GATHER_ABANDONED chỉ bắn 53
+	// lần vì nó vừa cần 3 phút đồng hồ vừa cần selfSettledAtTrainingAnchor()
+	// — mà hàm đó đòi Mover rảnh, nên một nhân vật cứ phải đi lại thì đáy không
+	// bao giờ chạm. Cổng đo bằng đồng hồ luôn thủng; cổng đúng là một câu hỏi
+	// không có đồng hồ: "tôi đã ở chỗ của tôi chưa".
+	c.rosterGatheredForAdvance = c.configuredRosterWithinLeaderLeash()
+	c.ready = c.selfAtTrainingAnchor()
 	if admission.selfLeader {
 		c.refreshRally(now)
 		return
 	}
+}
+
+// selfAtTrainingAnchor cho biết CHÍNH nhân vật này đã đứng trong vành chỗ đứng
+// được giao chưa. Đây là điều kiện đúng để ra đòn.
+//
+// Khác selfSettledAtTrainingAnchor ở đúng một điểm và đó là điểm cốt lõi: hàm
+// kia đòi Mover rảnh và không ai giữ làn, vì nó dùng để cho phép BỎ QUA đồng
+// đội — một quyết định chỉ được ra khi đã đứng yên hẳn. Còn ra đòn thì không
+// cần đứng yên: cổng phase6FreshCastBlockReason đã lo phần "chân đang bận", và
+// một nhân vật vừa nhích trong vành vẫn bắn được.
+//
+// Vành lấy đúng trainingSpotClearRadius — cùng thước với "cụm phải dọn" và với
+// phase6TrainingMoveLeashRadius — nên chỗ được phép đứng, chỗ được phép đi tới
+// và cụm quái phải dọn là cùng một hình.
+func (c *TrainingController) selfAtTrainingAnchor() bool {
+	if c == nil || c.bot == nil || c.bot.world == nil || !c.admission.valid ||
+		c.bot.world.MapTemplateID() != c.admission.target.MapID {
+		return false
+	}
+	self, known := c.bot.world.Self()
+	if !known || self.ID == 0 {
+		return false
+	}
+	return mapdata.Distance(mapdata.Point{X: self.Position.X, Y: self.Position.Y},
+		c.admission.target.Anchor) <= float64(trainingSpotClearRadius)
 }
 
 func (c *TrainingController) CombatReady() bool {
@@ -868,7 +920,7 @@ func (c *TrainingController) CombatBlockDetail() string {
 		return "training_phase_not_active:" + string(c.phase) + ":" + c.phaseReason
 	}
 	if !c.ready {
-		return "training_roster_not_within_leash"
+		return "training_self_not_at_assigned_spot"
 	}
 	return ""
 }
@@ -881,7 +933,7 @@ func (c *TrainingController) AdmissionBlockReason() string {
 		return "training_" + c.admission.reason
 	}
 	if c.phase == trainingPhaseActive && !c.ready {
-		return "training_roster_not_within_leash"
+		return "training_self_not_at_assigned_spot"
 	}
 	return "training_route_not_active:" + string(c.phase)
 }
@@ -1727,7 +1779,9 @@ func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now tim
 	// bên không thể kết luận ngược nhau. Đáy chống kẹt có sẵn và không cần thêm
 	// đồng hồ mới: rosterGatherAbandoned chốt lại sau trainingRosterGatherGiveUp,
 	// và từ lúc đó việc đổi chỗ đứng chạy y như cũ.
-	if !c.rosterGatherAbandoned && !c.rosterGathered() {
+	// Dùng đúng kết quả đã chốt ở observe: cùng một thước đo với đáy bỏ cuộc,
+	// nên cổng tập hợp và đáy của nó không thể kết luận ngược nhau.
+	if !c.rosterGatheredForAdvance {
 		c.logSpotHold(now, "roster_not_gathered_at_spot", remaining, len(c.spots))
 		return false
 	}
@@ -1742,11 +1796,19 @@ func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now tim
 			return false
 		}
 	default:
+		// Cụm đã sạch. Quãng chờ xác nhận dưới đây PHẢI ghi log.
+		//
+		// Bản cũ trả false lặng lẽ ở cả hai nhánh, nên sáu giây đứng nhìn bãi
+		// trống không để lại một dòng nào — người vận hành thấy "clear xong hết
+		// quái mà nó không di chuyển" và trong log không có gì giải thích. Một
+		// quãng đứng im không có tên thì không truy được.
 		if c.spotClearSince.IsZero() {
 			c.spotClearSince = now
+			c.logSpotHold(now, "cluster_clear_confirming", remaining, len(c.spots))
 			return false
 		}
 		if now.Sub(c.spotClearSince) < trainingSpotClearDwell {
+			c.logSpotHold(now, "cluster_clear_confirming", remaining, len(c.spots))
 			return false
 		}
 	}
@@ -2423,12 +2485,19 @@ func (c *TrainingController) selfSettledAtTrainingAnchor() bool {
 		c.bot.world.MapTemplateID() != c.admission.target.MapID {
 		return false
 	}
-	if c.bot.mover == nil || c.bot.mover.Busy() {
-		return false
-	}
-	if c.bot.scheduler != nil && c.bot.scheduler.Leases().MovementLease.Held() {
-		return false
-	}
+	// KHÔNG đòi Mover rảnh và không đòi làn di chuyển trống.
+	//
+	// Điều cần chứng minh ở đây là "tôi đã tới chỗ của tôi", và đứng trong vành
+	// ArriveRadius quanh đúng mốc được giao đã là bằng chứng đầy đủ. Đòi thêm
+	// Mover rảnh biến một điều kiện VỊ TRÍ thành một điều kiện THỜI ĐIỂM: một
+	// đội trưởng liên tục nhích trong bãi thì không bao giờ có nhịp nào rảnh,
+	// nên đáy bỏ cuộc không bao giờ chạm và cổng tập hợp đóng vĩnh viễn.
+	//
+	// Đo trên log 30/08/2026: TRAINING_ROSTER_GATHER_ABANDONED chỉ bắn 53 lần
+	// trên 300 nhân vật trong khi có 1.257 dòng mang
+	// training_roster_not_within_leash; PT của DươngQuá được chia 3 chỗ đứng mà
+	// cả lượt chỉ TRAINING_SPOT_ADVANCED 4 lần, không bao giờ tới spot_index=2,
+	// và chỉ có 2 dòng TRAINING_RALLY_READY.
 	self, known := c.bot.world.Self()
 	if !known {
 		return false

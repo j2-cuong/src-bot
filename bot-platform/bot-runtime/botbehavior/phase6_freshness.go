@@ -136,6 +136,80 @@ func (b *Bot) phase6SelfAtRest(snapshot ServerSnapshot, now time.Time) bool {
 	return !b.phase6CombatAttemptPending()
 }
 
+// phase6ApproachOwnedMovement liệt kê những chủ làn di chuyển mà "đang đi" chỉ
+// có nghĩa là ĐANG TIẾN VÀO MỘT MỤC TIÊU TRÊN CHÍNH MAP NÀY.
+//
+// Chỉ những chủ này mới được phép dừng chân giữa chừng để ra đòn. Một chuyến
+// vượt map, một lần rút lui, hay một giao dịch vật phẩm thì không: dừng nó lại
+// giữa đường là hỏng cả việc, và đòn đánh không phải lý do chính đáng để huỷ.
+var phase6ApproachOwnedMovement = [...]TaskID{
+	TaskIDFutureCombatApproach,
+	TaskIDFollowLeader,
+	TaskIDFutureTrainRepeat,
+}
+
+// phase6StopApproachWithinCastRange trả lời đúng một câu: chân đang bận, nhưng
+// mục tiêu ĐÃ nằm trong tầm bắn thật chưa? Nếu rồi thì dừng chân ngay tại đây
+// và cho đòn đi.
+//
+// Vì sao chốt này phải nằm ở CỔNG RA ĐÒN chứ không chỉ ở nhánh tiến vào:
+// stepPhase6CombatApproach đã có đúng luật này ("VÀO TỚI TẦM LÀ DỪNG CHÂN"),
+// nhưng nó chỉ chạy khi scheduler phát lượt cho FUTURE_COMBAT_APPROACH. Giữa
+// khoảnh khắc mục tiêu lọt vào tầm và lượt kế của nhánh tiến vào, cổng ra đòn
+// vẫn trả "movement_in_progress" và không đòn nào được bắn. Hai thước đo cùng
+// một sự thật mà trả lời ngược nhau — đúng công thức livelock đã gặp nhiều lần
+// trong mã này.
+//
+// Đo trên log 30/08/2026 (300 nhân vật, 17:49–19:33): 5.334 dòng
+// PK_IDLE_WITH_TARGET mang block_reason=movement_in_progress, và trong đó
+// 2.293 dòng (42%) có distance_sq <= client_cast_range_mps^2 — tức mục tiêu ĐÃ
+// ở trong tầm bắn mà bot vẫn không bắn. Phân vị khoảng cách của cả cụm:
+// p10=263, p25=453, p50=534 MPS trên tầm chiêu 520. Đó chính là "quái ngay sát
+// chân mà nó không đánh" và "suy nghĩ rất lâu mới ra chiêu".
+//
+// An toàn vì ba lớp: chỉ mở cho ba chủ làn ở phase6ApproachOwnedMovement (đều
+// là tiến vào trong cùng một map), chỉ mở khi kế hoạch chiêu đã READY nên
+// tầm bắn là tầm THẬT của chiêu sắp bắn, và dùng đúng phase6ClientCastRangeMPS
+// như nhánh tiến vào nên hai bên không thể kết luận ngược nhau.
+func (b *Bot) phase6StopApproachWithinCastRange(snapshot ServerSnapshot, now time.Time) bool {
+	if b == nil || b.mover == nil || b.scheduler == nil || !snapshot.Character.PositionKnown {
+		return false
+	}
+	lease := b.scheduler.Leases().MovementLease
+	if lease.Held() {
+		owned := false
+		for _, id := range phase6ApproachOwnedMovement {
+			if lease.Owner == id {
+				owned = true
+				break
+			}
+		}
+		if !owned {
+			return false
+		}
+	}
+	plan, status, _ := b.phase6CombatCastPlan(snapshot, now)
+	if status != TaskStatusReady || plan.Target.ID == 0 || plan.RangeMPS == 0 {
+		return false
+	}
+	castRange := phase6ClientCastRangeMPS(plan.RangeMPS)
+	if castRange == 0 {
+		return false
+	}
+	if phase6DistanceSquared(snapshot.Character.Position, plan.Target.Position) >
+		phase6DistanceSquaredLimit(castRange) {
+		return false
+	}
+	// Dừng chân là một thao tác lên CHÍNH MÌNH tại đúng toạ độ đang đứng: nó
+	// không dịch chuyển nhân vật, không phá đội hình, và không cần xin làn.
+	b.mover.Stop(now, "combat_in_cast_range")
+	b.log.Event("COMBAT_APPROACH_HALTED_IN_RANGE",
+		"target_npc_id", plan.Target.ID, "range_mps", plan.RangeMPS,
+		"cast_range_mps", castRange, "movement_owner", string(lease.Owner),
+		"outbound", false)
+	return true
+}
+
 // phase6FreshCastBlockReason is the final admission fence immediately before
 // a new skill packet is built. Planning and pursuit may continue while this
 // fence is closed, but a cast cannot overlap a mission journey, regroup, or
@@ -155,7 +229,7 @@ func (b *Bot) phase6FreshCastBlockReason(snapshot ServerSnapshot, now time.Time)
 	if reason := b.phase6RegroupCombatBlockReason(snapshot, now); reason != "" {
 		return reason
 	}
-	if b.mover != nil && b.mover.Busy() {
+	if b.mover != nil && b.mover.Busy() && !b.phase6StopApproachWithinCastRange(snapshot, now) {
 		return "movement_in_progress"
 	}
 	if reason := b.movementTransactionBlockReason(); reason != "" {

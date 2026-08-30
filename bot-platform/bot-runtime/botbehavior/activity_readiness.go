@@ -335,10 +335,37 @@ func activityLateHandoffReadinessAllowed(window gsactivity.Window, serverNow tim
 		!serverNow.IsZero() && !serverNow.Before(window.ReserveAt) && !serverNow.After(deadline)
 }
 
+
 func (b *Bot) activityReadinessWaitsForWorldBoss(window gsactivity.Window,
 	serverNow time.Time) bool {
 
 	if b == nil || b.worldBoss == nil || window.Activity != gsactivity.ActivityTongKim {
+		return false
+	}
+	// PHẢI CÒN KỊP VỀ THÔN VÀ BẤM BÁO DANH.
+	//
+	// Cổng bàn giao này sinh ra để một nhân vật đang đánh boss dở không bị giật
+	// đi giữa chừng. Nhưng nó đo bằng ĐỒNG HỒ của cửa sổ boss, mà cửa sổ đó
+	// chạy tới tận EndAt kể cả khi boss đã chết từ lâu — nên cái giá của việc
+	// chờ hoàn toàn không bị chặn.
+	//
+	// Số của lịch tối nay: boss 22-30 giữ cửa sổ 22:32–23:00, Tống Kim báo danh
+	// 22:50. Chờ hết cửa sổ boss là bấm báo danh lúc 23:00 — muộn 10 phút, quá
+	// hạn 5 phút, mất trắng lượt Tống Kim; mà AdmissionUntil phía lịch (23:03)
+	// thì vẫn trông như còn hiệu lực nên không ai báo lỗi.
+	//
+	// Mốc phải rời boss = HẠN BÁO DANH − NGÂN SÁCH GOM QUÂN.
+	//
+	// Cả hai số đều nằm trong activity-schedule.json (`admission_window` và
+	// `regroup` của chính mốc Tống Kim), không có hằng số nào trong mã. Đổi giờ
+	// sự kiện, nới cửa nhận muộn, hay cho boss chết nhanh hơn nên chỉ cần vài
+	// phút — tất cả sửa ở JSON là xong, không phải build lại.
+	//
+	// Cấu hình hiện tại: hạn báo danh 23:05, gom quân 3 phút ⇒ mốc rời boss
+	// 23:02. Cửa sổ boss tự kết thúc lúc 23:00, nên thực tế bot đánh trọn boss
+	// tới 23:00 rồi mới về; chốt này là lưới an toàn cho trường hợp boss bị kéo
+	// dài, chứ không cắt ngang trận đang đánh.
+	if leaveBy := window.SignupLeaveBy(); !leaveBy.IsZero() && !serverNow.Before(leaveBy) {
 		return false
 	}
 	_, retained := b.worldBoss.retainedActivityWindow(serverNow)

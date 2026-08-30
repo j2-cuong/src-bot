@@ -41,6 +41,9 @@ type Router interface {
 	NearestWalkableWithin(mapID int32, point mapdata.Point, radiusCells int) (mapdata.Point, bool)
 	// RandomWalkable chọn một đích đi lang thang trong bán kính cho trước.
 	RandomWalkable(mapID int32, from mapdata.Point, radius float64, random *rand.Rand) (mapdata.Point, bool)
+	// MarkDeadCell ghi nhận một ô mà server đã chứng minh là không vào được, để
+	// những lần tìm đường sau né hẳn nó. Trả về true ở lần đánh dấu đầu tiên.
+	MarkDeadCell(mapID int32, point mapdata.Point) bool
 	// Known cho biết map có dữ liệu địa hình được cấp phép hay không.
 	Known(mapID int32) bool
 	// Describe mô tả ngắn gọn một map để ghi log.
@@ -292,6 +295,12 @@ type Mover struct {
 	// Bộ đếm để in ra định kỳ, phục vụ đo tải thật thay vì đoán.
 	legsSent      int
 	stuckCount    int
+	// stuckAt / stuckStrikes đếm số lần kẹt LIÊN TIẾP tại cùng một toạ độ. Xem
+	// noteStuckAt.
+	stuckAt       mapdata.Point
+	stuckStrikes  int
+	strandedKnown bool
+	strandedAt    time.Time
 	pathsFound    int
 	pathsFail     int
 	directRuns    int
@@ -1289,6 +1298,10 @@ func (m *Mover) advance(now time.Time, self gsworld.Entity) {
 			m.sameCount = 0
 			m.lastSeen = self.Position
 			m.legAcked = true
+			// Nhân vật ĐÃ nhích được: mọi kết luận về ô chết dựng trên chuỗi
+			// đứng yên trước đó không còn giá trị.
+			m.stuckStrikes = 0
+			m.strandedKnown = false
 		}
 	}
 	// Nối chặng kế tiếp NGAY khi server xác nhận nhân vật đang do_run.
@@ -1346,8 +1359,82 @@ func (m *Mover) advance(now time.Time, self gsworld.Entity) {
 			"acked", m.legAcked,
 			"protocol", m.legProtocol,
 			"position_revision", self.PositionRevision)
+		m.noteStuckAt(now, current, goal)
 		m.rest(now, "stuck")
 	}
+}
+
+// moverDeadCellStrikes là số lần kẹt LIÊN TIẾP tại CÙNG một toạ độ trước khi
+// kết luận ô đó server không cho vào.
+//
+// Ba là đủ: mỗi lần kẹt đã là một hạn chờ chặng trọn vẹn, và ba lần liên tiếp
+// không nhích nổi một MPS với legAcked = true thì không còn cách đọc nào khác.
+const moverDeadCellStrikes = 3
+
+// noteStuckAt biến việc kẹt lặp lại thành BẰNG CHỨNG, thay vì chỉ ghi log rồi
+// thử lại y hệt.
+//
+// Vì sao cần: bản cũ chỉ tăng m.stuckCount — một biến CHỈ dùng để thống kê ở
+// Stats() — rồi rest(). Nơi gọi nhận thấy Mover rảnh liền phát lại đúng lộ
+// trình cũ, sinh ra đúng cái chặng hỏng cũ, và vòng đó không có đáy.
+//
+// Đo trên log 30/08/2026: nhân vật TrươngTinh sinh 1.036 dòng MOVE_STUCK TRÙNG
+// KHÍT nhau — x=47600 y=101584, target_x=46832 target_y=99856, leg=4 of=4,
+// acked=true — chiếm 96% toàn bộ 1.081 dòng MOVE_STUCK của cả 300 nhân vật, kéo
+// dài trọn lượt 1 và không có một lần TELEPORT nào. Vận hành xác nhận đưa tài
+// khoản quản trị vào đúng điểm đó cũng kẹt cứng, tức địa hình server chỗ đó
+// thật sự chết trong khi lưới path.txt khai là đi được.
+//
+// Hai việc, theo đúng thứ tự:
+//
+//	Một: dạy cho bộ tìm đường biết ô đích của chặng hỏng là ô chết, để lần sau
+//	nó vòng qua thay vì đâm vào lần nữa.
+//
+//	Hai: nếu CHÍNH CHỖ ĐANG ĐỨNG là ô chết thì không có đường bộ nào ra được —
+//	né đường vô ích. Dựng cờ để nơi gọi dùng lối thoát dịch chuyển.
+func (m *Mover) noteStuckAt(now time.Time, current, goal mapdata.Point) {
+	if m == nil {
+		return
+	}
+	if current != m.stuckAt {
+		m.stuckAt = current
+		m.stuckStrikes = 1
+		return
+	}
+	m.stuckStrikes++
+	if m.stuckStrikes < moverDeadCellStrikes || m.router == nil || m.world == nil {
+		return
+	}
+	mapID := m.world.MapTemplateID()
+	if m.router.MarkDeadCell(mapID, goal) {
+		m.log.Event("MOVE_DEAD_CELL_LEARNED", "map_id", mapID,
+			"x", goal.X, "y", goal.Y, "from_x", current.X, "from_y", current.Y,
+			"strikes", m.stuckStrikes, "outbound", false)
+	}
+	// Đứng yên qua ngần này lần mà chặng nào cũng hỏng: chỗ đứng mới là chỗ
+	// hỏng, không phải cái đích.
+	if m.stuckStrikes >= moverDeadCellStrikes*2 && !m.strandedKnown {
+		m.strandedKnown = true
+		m.strandedAt = now
+		m.log.Event("MOVE_STRANDED", "map_id", mapID, "x", current.X, "y", current.Y,
+			"strikes", m.stuckStrikes, "outbound", false)
+	}
+}
+
+// Stranded cho biết nhân vật đang đứng trong một ô mà không lệnh đi bộ nào ra
+// được. Nơi gọi phải dùng lối thoát dịch chuyển (về thành / Càn Khôn Phù) chứ
+// không phải tìm đường lại.
+func (m *Mover) Stranded() bool { return m != nil && m.strandedKnown }
+
+// ClearStranded xoá cờ sau khi nhân vật đã được đưa ra khỏi ô chết.
+func (m *Mover) ClearStranded() {
+	if m == nil {
+		return
+	}
+	m.strandedKnown = false
+	m.strandedAt = time.Time{}
+	m.stuckStrikes = 0
+	m.stuckAt = mapdata.Point{}
 }
 
 // finishJourney kết thúc hành trình khi đã đi hết mọi chặng.
@@ -1603,6 +1690,9 @@ func (m *Mover) Reset(now time.Time, reason string) {
 	// nhớ sẽ sống sót qua cú đổi map và biến thành một niềm tin sai "tôi đang
 	// đứng ở quầy". Xem lastArrival.
 	m.lastArrivalKnown = false
+	// Đổi map là đã ra khỏi ô chết: kết luận "không đi đâu được" của map cũ hết
+	// hiệu lực cùng lúc với toạ độ của map cũ.
+	m.ClearStranded()
 	// Đổi map thì mọi lý do đứng dưới đất của map cũ đều hết hiệu lực.
 	m.ReleaseAllDismountHolds(reason)
 	m.mounted = false

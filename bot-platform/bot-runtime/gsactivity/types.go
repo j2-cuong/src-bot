@@ -103,6 +103,19 @@ type Window struct {
 	Priority         int
 	ScheduleRevision uint64
 	Origin           WindowOrigin
+	// Regroup là ngân sách rời việc cũ, về thôn và gom đội trước khi báo danh.
+	// Xem TransitionSpec.Regroup.
+	Regroup time.Duration
+}
+
+// SignupLeaveBy là mốc MUỘN NHẤT phải rời hoạt động đang làm dở để còn kịp gom
+// quân và bấm báo danh cho mốc này. Bằng hạn báo danh trừ ngân sách gom quân.
+func (window Window) SignupLeaveBy() time.Time {
+	deadline := window.AdmissionDeadline()
+	if deadline.IsZero() {
+		return time.Time{}
+	}
+	return deadline.Add(-window.Regroup)
 }
 
 func (window Window) Validate() error {

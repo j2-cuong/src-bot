@@ -55,6 +55,15 @@ type TransitionSpec struct {
 	Travel          string `json:"travel"`
 	MaxDelay        string `json:"max_delay"`
 	AdmissionWindow string `json:"admission_window"`
+	// Regroup là thời gian cần để RỜI hoạt động đang làm dở, về thôn/thành và
+	// gom đủ tổ đội TRƯỚC khi bấm báo danh.
+	//
+	// Chỉ có nghĩa khi mốc này nối tiếp một hoạt động khác còn đang chạy. Nó
+	// trừ ngược từ hạn báo danh: bot phải rời việc cũ chậm nhất tại
+	// AdmissionUntil − Regroup, để phần còn lại vừa đủ đi về và báo danh.
+	//
+	// Để trống hoặc "0m" nghĩa là không cần gom: báo danh ngay tại chỗ.
+	Regroup string `json:"regroup,omitempty"`
 }
 
 type compiledOccurrence struct {
@@ -69,6 +78,7 @@ type compiledOccurrence struct {
 	handoffPrepare  time.Duration
 	maxDelay        time.Duration
 	admissionWindow time.Duration
+	regroup         time.Duration
 	daily           bool
 	weekdays        map[time.Weekday]struct{}
 	dates           map[string]struct{}
@@ -218,6 +228,7 @@ func (config ScheduleConfig) BuildWindows(from, to time.Time, locationOverride *
 				}
 				if compiled.spec.Transition != nil {
 					window.AdmissionUntil = window.ReserveAt.Add(compiled.admissionWindow)
+					window.Regroup = compiled.regroup
 				}
 				plans = append(plans, plannedWindow{window: window, startAt: startAt,
 					settle: compiled.settle, handoffPrepare: compiled.handoffPrepare,
@@ -390,6 +401,18 @@ func compileOccurrence(spec OccurrenceSpec) (compiledOccurrence, error) {
 		if compiled.admissionWindow, err = parseTransitionDuration("admission_window", spec.Transition.AdmissionWindow); err != nil {
 			return compiled, err
 		}
+		if strings.TrimSpace(spec.Transition.Regroup) != "" {
+			if compiled.regroup, err = parseTransitionDuration("regroup", spec.Transition.Regroup); err != nil {
+				return compiled, err
+			}
+		}
+		// Gom quân không được ăn hết cửa nhận báo danh: rời việc cũ ở
+		// AdmissionUntil − Regroup mà mốc đó đã trôi qua ReserveAt thì mốc này
+		// không bao giờ báo danh kịp.
+		if compiled.regroup > compiled.admissionWindow {
+			return compiled, fmt.Errorf("regroup %s exceeds admission_window %s",
+				compiled.regroup, compiled.admissionWindow)
+		}
 		compiled.reserveLead = admission + travel
 		compiled.drainLead = prepare + compiled.reserveLead
 	} else {
@@ -405,7 +428,8 @@ func compileOccurrence(spec OccurrenceSpec) (compiledOccurrence, error) {
 	}
 	if compiled.drainLead < 0 || compiled.reserveLead < 0 || compiled.settle < 0 ||
 		compiled.handoffPrepare < 0 ||
-		compiled.maxDelay < 0 || compiled.admissionWindow < 0 || compiled.duration <= 0 {
+		compiled.maxDelay < 0 || compiled.admissionWindow < 0 || compiled.regroup < 0 ||
+		compiled.duration <= 0 {
 		return compiled, errors.New("leads must be non-negative and duration must be positive")
 	}
 	if compiled.drainLead > maximumScheduleLead || compiled.reserveLead > maximumScheduleLead ||

@@ -369,17 +369,25 @@ func planPrioritizedEnhancement(items, ordered []gsitem.Item, targetEnhance uint
 			continue
 		}
 		target := equipment.Enhance + 1
+		// Một món KHÔNG BAO GIỜ lập được kế hoạch thì bỏ qua món đó, không bỏ
+		// cả kế hoạch.
+		//
+		// Hai lỗi này không phải "thiếu đá": chúng nói rằng chi tiết trang bị
+		// không có dòng nào trong ma trận, hoặc dòng chuẩn của nó bị chính chốt
+		// chống phí vật liệu của server từ chối. Chờ thêm bao lâu cũng không đổi
+		// được kết quả. Bản cũ `return false` ở đây nên đúng một món hỏng là
+		// TOÀN BỘ các món phía sau không bao giờ được đập nữa.
 		row, err := gsenhance.PlanDetail(equipment.Template.Detail, target)
 		if err != nil {
-			return enhancementAction{}, false
+			continue
 		}
 		if err := gsenhance.ValidateDetailServerConstraints(equipment.Template.Detail, target, row); err != nil {
-			return enhancementAction{}, false
+			continue
 		}
 		if ids, levels, ready := selectCrystalRow(items, row); ready {
 			crystalAfter, targetsReady := crystalConsumptionTargets(items, ids)
 			if !targetsReady {
-				return enhancementAction{}, false
+				continue
 			}
 			return enhancementAction{
 				kind: enhancementActionApply,
@@ -392,13 +400,26 @@ func planPrioritizedEnhancement(items, ordered []gsitem.Item, targetEnhance uint
 		}
 
 		needed := crystalRowCounts(row)
-		if !crystalRowReady(totals, needed) &&
-			crystalExchangeValue(totals) >= crystalExchangeValue(needed) {
+		// Túi ĐỦ GIÁ TRỊ để nuôi món này: giữ nguyên chính sách dồn tài nguyên.
+		// Đổi đá tiến tới đúng cấp đang thiếu, và KHÔNG chuyển sang món rẻ hơn —
+		// tiêu huyền tinh cấp cao vào đôi giày trong lúc vũ khí đang chờ là sai.
+		if crystalExchangeValue(totals) >= crystalExchangeValue(needed) {
 			if request, ready := exchangeTowardMissingCrystal(counts, totals, needed); ready {
 				return enhancementAction{kind: enhancementActionExchange, exchange: request}, true
 			}
+			return enhancementAction{}, false
 		}
-		return enhancementAction{}, false
+		// Túi KHÔNG đủ giá trị để nuôi món này, kể cả sau khi đổi. Chờ ở đây là
+		// chờ vô hạn: huyền tinh chỉ về từ việc đi đánh, mà nhân vật thì đang
+		// đứng ở quầy Dã Luyện vì vẫn còn kế hoạch. Đi tiếp xuống món sau để số
+		// đá ĐANG CÓ được dùng, thay vì nằm chết trong túi.
+		//
+		// Đo trên log 30/08/2026: TiểuVũ chỉ đưa được 4/10 ô lên +12, Tarnak
+		// 5/10, ENHANCE_EQUIPMENT vào NOT_APPLICABLE với
+		// block_reason=no_enhancement_plan 10 lần, trong khi túi vẫn còn HT6 x7,
+		// HT7 x5, HT8 x5, HT9 x2. Đó là "còn rất nhiều huyền tinh mà không
+		// cường hoá".
+		continue
 	}
 	return enhancementAction{}, false
 }

@@ -152,6 +152,9 @@ type Bot struct {
 	teamSnapshotNextAt          time.Time
 	teamSnapshotBackoff         time.Duration
 	lastClockErrorAt            time.Time
+	// strandedEscapeAt là lần cuối đã đánh thức lối thoát khỏi ô chết. Xem
+	// escapeStrandedCell.
+	strandedEscapeAt time.Time
 	lastCombatParseLog          time.Time
 	lastSkillParseLog           time.Time
 	lastSkillUnknownLog         time.Time
@@ -1664,6 +1667,7 @@ func (b *Bot) Tick(now time.Time) {
 		return
 	}
 	b.observePhase6Lifecycle(now)
+	b.escapeStrandedCell(now)
 	b.refreshPhase7Activity(now)
 	if b.pkTransportRestricted(now) && b.follower != nil {
 		b.follower.cancelTeleport(now, "pk_event_transport_restricted")
@@ -1928,6 +1932,37 @@ func (b *Bot) Tick(now time.Time) {
 		botlog.MaybeRuntimeSummary(b.log, now)
 	}
 }
+
+// escapeStrandedCell đưa nhân vật ra khỏi một ô mà server không cho đi bộ ra.
+//
+// Đây là lối thoát DUY NHẤT đúng cho trường hợp đó. Tìm đường lại không cứu
+// được: vận hành đã xác nhận đưa tài khoản quản trị vào đúng điểm TrươngTinh
+// đứng (map 23, x=47600 y=101584) thì cũng kẹt cứng, tức không có ô kề nào đi
+// vào được. Chỉ dịch chuyển đổi map mới ra khỏi đó.
+//
+// Đo trên log 30/08/2026: TrươngTinh sinh 1.036 dòng MOVE_STUCK trùng khít —
+// 96% toàn bộ MOVE_STUCK của cả 300 nhân vật — suốt trọn lượt 1, và KHÔNG một
+// lần TELEPORT nào. Nhân vật vừa được tạo ra (role_created=true) đã rơi vào ô
+// đó và nằm lại tới hết lượt.
+//
+// Chỉ đánh thức RETURN_TO_HOME_MAP chứ không tự gửi gói: mọi gói đi ra phải qua
+// bước task để còn chịu governor và trần gói.
+func (b *Bot) escapeStrandedCell(now time.Time) {
+	if b == nil || b.mover == nil || b.scheduler == nil || !b.mover.Stranded() {
+		return
+	}
+	if b.strandedEscapeAt.IsZero() || now.Sub(b.strandedEscapeAt) >= moverStrandedEscapeRetry {
+		b.strandedEscapeAt = now
+		b.scheduler.RearmTask(TaskIDReturnHome, "mover_stranded_needs_teleport")
+		b.log.Event("MOVE_STRANDED_ESCAPE_REQUESTED", "task_id", string(TaskIDReturnHome),
+			"outbound", false)
+	}
+}
+
+// moverStrandedEscapeRetry giới hạn nhịp đánh thức lối thoát. Một lần mỗi ba
+// mươi giây là đủ: chuyến dịch chuyển tự nó dài hơn thế, và nhắc dày hơn chỉ
+// làm task bị dựng lại giữa chừng.
+const moverStrandedEscapeRetry = 30 * time.Second
 
 func (b *Bot) requestItemStateRecovery() bool {
 	if b == nil || b.sessionRecoveryReason != "" {

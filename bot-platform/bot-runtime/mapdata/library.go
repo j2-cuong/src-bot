@@ -46,6 +46,18 @@ type mapRuntime struct {
 	terrain *terrainData
 	avoid   map[int32]bool
 	traps   int
+	// dead là các ô mà LƯỚI nói đi được nhưng SERVER thì không.
+	//
+	// Lưới path.txt và region_s.dat là ảnh chụp dữ liệu, còn thứ quyết định
+	// cuối cùng là server. Có những ô server không cho ai đứng vào — kể cả tài
+	// khoản quản trị — mà hai nguồn dữ liệu trên đều khai là đi được. Khi bot
+	// gửi lệnh đi, server ACK, rồi nhân vật đứng yên không nhích một MPS nào,
+	// thì đó chính là bằng chứng thực nghiệm về một ô như vậy.
+	//
+	// Ghi lại để lần tìm đường sau né hẳn ra. Không bền hoá xuống đĩa: đây là
+	// quan sát của phiên chạy, và dữ liệu địa hình mới nạp lại phải được quyền
+	// tự chứng minh.
+	dead map[int32]bool
 }
 
 // LibraryStats là số liệu để in ra log lúc khởi động.
@@ -239,16 +251,51 @@ func buildAvoidSet(path *NativePath, traps []TrapPoint) map[int32]bool {
 // routeOptions dựng tham số tìm đường cho một map cụ thể.
 func (l *Library) routeOptions(runtime *mapRuntime) RouteOptions {
 	options := l.Options
-	if len(runtime.avoid) > 0 {
+	if len(runtime.avoid) > 0 || len(runtime.dead) > 0 {
 		path := runtime.terrain.path
 		avoid := runtime.avoid
-		options.AvoidCell = func(x, y int) bool { return avoid[path.key(x, y)] }
+		dead := runtime.dead
+		options.AvoidCell = func(x, y int) bool {
+			key := path.key(x, y)
+			return avoid[key] || dead[key]
+		}
 	}
 	if runtime.terrain.obstacles != nil {
 		obstacles := runtime.terrain.obstacles
 		options.Blocked = obstacles.Blocked
 	}
 	return options
+}
+
+// MarkDeadCell ghi nhận một ô mà server đã CHỨNG MINH là không đi vào được, để
+// mọi lần tìm đường sau trên map đó né hẳn nó.
+//
+// Nơi gọi phải chắc chắn: chỉ dùng khi đã gửi lệnh đi, server ACK, mà nhân vật
+// không dịch chuyển sau nhiều nhịp. Đánh dấu nhầm chỉ làm đường đi dài thêm
+// một ô, còn không đánh dấu thì nhân vật lặp lại đúng lệnh hỏng vô hạn.
+//
+// Trả về true khi đây là lần đầu ô này bị đánh dấu, để nơi gọi ghi log đúng một
+// lần thay vì mỗi nhịp.
+func (l *Library) MarkDeadCell(mapID int32, point Point) bool {
+	runtime, err := l.prepare(mapID)
+	if err != nil {
+		return false
+	}
+	x, y, ok := runtime.terrain.path.LocalCell(point)
+	if !ok {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if runtime.dead == nil {
+		runtime.dead = make(map[int32]bool, 8)
+	}
+	key := runtime.terrain.path.key(x, y)
+	if runtime.dead[key] {
+		return false
+	}
+	runtime.dead[key] = true
+	return true
 }
 
 // Route tìm đường trên một map. Đây là điểm vào duy nhất của phần hành vi bot.

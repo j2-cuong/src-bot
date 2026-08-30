@@ -34,17 +34,40 @@ import (
 // theo chức vụ (phó bang chủ, trưởng lão), cuối cùng mới tới PT thường. Nghi
 // thức lập tộc và lập bang đều bắt đầu từ tộc trưởng; gọi thành viên lên trước
 // tộc trưởng chỉ tạo ra một đám người không có nhà.
+// Số bang LUÔN LÀ SỐ CHẴN, và đó là cả điểm mấu chốt.
+//
+// Catalog rải PT xen kẽ hai phe (PT001 Tống, PT002 Kim, PT003 Tống, ...) nên
+// orderedTongs lấy N bang đầu là được N/2 bang mỗi phe — nhưng CHỈ KHI N chẵn.
+// Bảng cũ có mốc 3 và 5 bang, và một số lẻ thì không có cách nào chia đôi:
+// mốc 5 bang cho ra 3 Tống + 2 Kim.
+//
+// Đo trên log 30/08/2026, lô 300 nhân vật rơi đúng vào mốc 5 bang cũ:
+// ThiênMinh/TrườngVân/VânMộng (Tống) + HắcMinh/XíchDiễm (Kim) = 180 Tống so với
+// 120 Kim, lệch 60 người. Bang BắcMạc bị loại nguyên bang, kéo theo cả 4 tộc
+// của nó không lập được — statusKinServer.txt lúc 19:23:11 ghi "Toc CHUA LAP:
+// 4", "Toc CHUA VAO BANG: 4", cả bốn đều mang lý do leader_not_in_fleet và
+// "Roster server : 0 nguoi".
+//
+// Mốc mới do vận hành chốt (30/08/2026): 1–90 hai bang, 91–300 bốn bang,
+// 301–600 sáu bang. Cả ba đều chẵn, nên hai phe luôn bằng nhau về SỐ BANG, và
+// phép chia round-robin theo đơn vị PT ở selectBalancedTeamsWhere giữ chênh
+// lệch đầu người không quá một PT.
 const (
 	// balancedTongTwoMax là trần đầu người của mốc hai bang.
-	balancedTongTwoMax = 180
-	// balancedTongThreeMax là trần đầu người của mốc ba bang.
-	balancedTongThreeMax = 300
-	// balancedTongFiveMax là trần đầu người của mốc năm bang.
-	balancedTongFiveMax = 600
+	balancedTongTwoMax = 90
+	// balancedTongFourMax là trần đầu người của mốc bốn bang.
+	balancedTongFourMax = 300
+	// balancedTongSixMax là trần đầu người của mốc sáu bang.
+	balancedTongSixMax = 600
 
-	balancedTongTwo   = 2
-	balancedTongThree = 3
-	balancedTongFive  = 5
+	balancedTongTwo  = 2
+	balancedTongFour = 4
+	balancedTongSix  = 6
+
+	// minimumTongHeadcount là đầu người TỐI THIỂU để một bang thành hình: 4 tộc
+	// × 1 PT, mỗi PT 6 người, và PT đó phải chứa tộc trưởng thì tộc mới lập
+	// được. Gọi một bang mỏng hơn mức này thì nó có người mà không có tộc.
+	minimumTongHeadcount = 4 * configuredTeamSize
 
 	// maxConfiguredTeams là trần số PT một lệnh được phép gọi. Bằng đúng số PT
 	// lớn nhất catalog đang có, nên nó không cắt một yêu cầu hợp lệ nào.
@@ -62,17 +85,35 @@ func tongsForHeadcount(headcount, available int) int {
 	}
 	want := 0
 	switch {
-	case headcount < balancedTongTwoMax:
+	case headcount <= balancedTongTwoMax:
 		want = balancedTongTwo
-	case headcount < balancedTongThreeMax:
-		want = balancedTongThree
-	case headcount < balancedTongFiveMax:
-		want = balancedTongFive
+	case headcount <= balancedTongFourMax:
+		want = balancedTongFour
+	case headcount <= balancedTongSixMax:
+		want = balancedTongSix
 	default:
 		want = available
 	}
 	if want > available {
 		want = available
+	}
+	// Không mở nhiều bang hơn số bang NUÔI ĐỦ được. Chia lô cho 24 lấy phần
+	// nguyên: đó là số bang có thể dựng đủ 4 tộc. Mở thừa thì mọi bang đều
+	// mỏng và không bang nào lập xong tộc.
+	//
+	// Sàn là hai bang: dưới 48 người thì không đủ nuôi hai bang đầy, nhưng một
+	// bang duy nhất nghĩa là không có phe đối địch — mà đối kháng hai phe mới
+	// là thứ lô bot này sinh ra để thử.
+	if fundable := headcount / minimumTongHeadcount; fundable < want {
+		want = fundable
+	}
+	if want < balancedTongTwo && available >= balancedTongTwo {
+		want = balancedTongTwo
+	}
+	// Cắt xuống số CHẴN gần nhất: một bang lẻ không chia được cho hai phe, và
+	// gọi thừa nửa cặp thì phe kia không có đối thủ. Thà ít bang mà cân.
+	if want%2 == 1 && want > 1 {
+		want--
 	}
 	if want < 1 {
 		want = 1
@@ -110,6 +151,7 @@ func (selection balancedTeamSelection) summary() string {
 type teamBucket struct {
 	number  uint16
 	tong    string
+	kin     string
 	members []accountvault.Account
 	// leaderOffice là chức vụ bang của tộc trưởng đứng trong PT này; 0 nghĩa là
 	// PT thường. Dùng để xếp PT bang chủ lên đầu.
@@ -148,7 +190,7 @@ func collectTeamBuckets(metadata []accountvault.Account) ([]teamBucket, int) {
 			return members[left].TeamPosition < members[right].TeamPosition
 		})
 		bucket := teamBucket{number: number, tong: strings.TrimSpace(members[0].TongName),
-			members: members}
+			kin: strings.TrimSpace(members[0].KinName), members: members}
 		for _, member := range members {
 			if !isBotKinOrTongLeader(member) {
 				continue
@@ -193,7 +235,18 @@ func orderedTongs(buckets []teamBucket) []string {
 }
 
 // orderTeamsWithinTong xếp PT trong MỘT bang: bang chủ trước, rồi tộc trưởng
-// theo chức vụ giảm dần, cuối cùng là PT thường; cùng hạng thì theo TeamNumber.
+// theo chức vụ giảm dần, sau đó PT thường RẢI VÒNG QUA CÁC TỘC.
+//
+// Hai đoạn, hai mục đích khác nhau:
+//
+//	Đoạn đầu — các PT có tộc trưởng/bang chủ — phải đứng trước vì nghi thức lập
+//	tộc và lập bang đều bắt đầu từ tộc trưởng. Gọi tộc viên trước tộc trưởng chỉ
+//	tạo ra một đám người không có nhà.
+//
+//	Đoạn sau — phần lẻ — phải rải VÒNG QUA TỘC chứ không xếp theo số PT. Xếp
+//	theo số thì mười PT thừa của một bang có thể rơi hết vào một hai tộc, trong
+//	khi tộc còn lại chỉ có đúng PT của tộc trưởng. Rải vòng thì chênh lệch giữa
+//	hai tộc trong cùng một bang không bao giờ quá một PT.
 func orderTeamsWithinTong(buckets []teamBucket) []teamBucket {
 	ordered := append([]teamBucket(nil), buckets...)
 	sort.SliceStable(ordered, func(left, right int) bool {
@@ -205,7 +258,45 @@ func orderTeamsWithinTong(buckets []teamBucket) []teamBucket {
 		}
 		return ordered[left].number < ordered[right].number
 	})
-	return ordered
+	leaders := 0
+	for leaders < len(ordered) && ordered[leaders].isLeaderTeam {
+		leaders++
+	}
+	return append(ordered[:leaders:leaders], roundRobinByKin(ordered[leaders:])...)
+}
+
+// roundRobinByKin rải một danh sách PT vòng qua các tộc, giữ nguyên thứ tự bên
+// trong mỗi tộc. Thứ tự tộc lấy theo PT nhỏ nhất của tộc đó nên kết quả ổn định.
+func roundRobinByKin(buckets []teamBucket) []teamBucket {
+	if len(buckets) < 2 {
+		return buckets
+	}
+	order := make([]string, 0, 8)
+	byKin := make(map[string][]teamBucket, 8)
+	for _, bucket := range buckets {
+		kin := strings.TrimSpace(bucket.kin)
+		if _, seen := byKin[kin]; !seen {
+			order = append(order, kin)
+		}
+		byKin[kin] = append(byKin[kin], bucket)
+	}
+	result := make([]teamBucket, 0, len(buckets))
+	for len(result) < len(buckets) {
+		progressed := false
+		for _, kin := range order {
+			queue := byKin[kin]
+			if len(queue) == 0 {
+				continue
+			}
+			result = append(result, queue[0])
+			byKin[kin] = queue[1:]
+			progressed = true
+		}
+		if !progressed {
+			break
+		}
+	}
+	return result
 }
 
 // selectBalancedTeams chọn đúng teams PT, chia đều giữa các bang đã chọn.

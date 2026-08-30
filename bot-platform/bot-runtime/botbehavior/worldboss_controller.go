@@ -608,6 +608,13 @@ type WorldBossController struct {
 	exhaustedAt    time.Time
 	exactKnown     bool
 	missingSince   time.Time
+
+	// provisional đánh dấu rằng chỗ đứng hiện tại đến từ CATALOG chứ không từ
+	// thông báo spawn của server. Nó chỉ đủ để ĐI TRƯỚC, không đủ để kết luận
+	// đã tới nơi hay để mở nhánh đánh. Một thông báo thật luôn ghi đè nó, nên
+	// observedAt cố ý để rỗng: selectNotice không được đi vào nhánh trả lời
+	// sớm khi lựa chọn mới chỉ là tạm.
+	provisional bool
 }
 
 func NewWorldBossController(bot *Bot) *WorldBossController { return &WorldBossController{bot: bot} }
@@ -850,6 +857,89 @@ func (c *WorldBossController) register() error {
 	return nil
 }
 
+// selectCatalogTravelTarget chọn TẠM một chỗ đứng từ catalog để đi trước, khi
+// cửa sổ hoạt động đã tới mốc giữ chỗ mà thông báo spawn thì chưa có.
+//
+// Vì sao phải có: activity-schedule.json khai `travel: 5m` cho mốc 19:30, tức
+// ReserveAt = 19:25 và năm phút đó SINH RA để đi tới boss. Nhưng nhánh
+// FUTURE_BOSS_GATHER cũ đòi selectNotice() — mà thông báo spawn chỉ tới lúc
+// boss thật sự xuất hiện. Hệ quả đo được trên log 30/08/2026: đúng 19:25:00,
+// 291 nhân vật vào PARKED với block_reason=world_boss_spawn_announcement_pending,
+// trong khi cổng luyện cấp đã đóng bằng activity_gate_EVENT_RESERVED (615–772
+// dòng mỗi phút liên tục tới hết lượt). Từ 19:25 tới 19:30 không một nhân vật
+// nào di chuyển: không được luyện cấp, cũng không được đi săn boss. Ngân sách
+// travel năm phút bị vứt trắng, và tới 19:30 boss ra thì cả hạm đội mới bắt
+// đầu chạy.
+//
+// Dữ liệu để đi trước LUÔN CÓ SẴN: WORLD_BOSS_TIERS lúc 19:25:00.317 đã ghi
+// open55=true open75=true open95=true, và worldBossCatalog có toạ độ spawn của
+// từng boss theo cấp. assigned() vốn đã chia cấp boss cho từng bang, nên chỗ
+// cần đi là suy ra được mà không cần thông báo nào.
+//
+// Đây CHỈ là lựa chọn tạm: exactKnown để false, observedAt để rỗng, và
+// provisional bật lên. Thông báo thật tới thì selectNotice ghi đè bình thường.
+func (c *WorldBossController) selectCatalogTravelTarget(levels []uint8, occurrence string) bool {
+	if c == nil || c.bot == nil || occurrence == "" || len(levels) == 0 {
+		return false
+	}
+	// Đã có lựa chọn tạm cho đúng cửa sổ này thì giữ nguyên: đổi đích giữa
+	// đường chỉ làm nhân vật chạy vòng.
+	if c.provisional && c.occurrence == occurrence && c.spawn.MapID != 0 {
+		return true
+	}
+	level, ok := c.assignedLevel(levels)
+	if !ok {
+		return false
+	}
+	var candidates []worldBossSpawn
+	for _, spawn := range worldBossCatalog {
+		if spawn.Level == level {
+			candidates = append(candidates, spawn)
+		}
+	}
+	if len(candidates) == 0 {
+		return false
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].MapID != candidates[j].MapID {
+			return candidates[i].MapID < candidates[j].MapID
+		}
+		if candidates[i].X != candidates[j].X {
+			return candidates[i].X < candidates[j].X
+		}
+		return candidates[i].Y < candidates[j].Y
+	})
+	candidates = c.scoutOrder(candidates)
+	c.candidates, c.candidate, c.probe, c.foundNpcID = candidates, 0, 0, 0
+	c.spawn, c.occurrence, c.exhaustedAt = candidates[0], occurrence, time.Time{}
+	c.observedAt, c.exactKnown, c.missingSince = time.Time{}, false, time.Time{}
+	c.provisional = true
+	if c.bot.log != nil {
+		c.bot.log.Event("WORLD_BOSS_PRETRAVEL_SELECTED", "occurrence_id", occurrence,
+			"level", level, "boss", c.spawn.Name, "map", c.spawn.MapName,
+			"map_id", c.spawn.MapID, "candidates", len(candidates), "outbound", false)
+	}
+	return true
+}
+
+// assignedLevel trả về cấp boss mà BANG của nhân vật này được giao, dùng đúng
+// phép chia của assigned() nhưng không cần một thông báo cụ thể.
+func (c *WorldBossController) assignedLevel(openLevels []uint8) (uint8, bool) {
+	if c == nil || c.bot == nil || len(openLevels) == 0 {
+		return 0, false
+	}
+	tongName, _, _ := c.roleOrganization()
+	if tongName == "" {
+		return 0, false
+	}
+	for index, candidate := range worldBossTongOrder {
+		if strings.EqualFold(candidate, tongName) {
+			return openLevels[index%len(openLevels)], true
+		}
+	}
+	return 0, false
+}
+
 func (c *WorldBossController) selectNotice(now time.Time, levels []uint8, occurrence string) bool {
 	if spawn, generation, active := worldBossTestSpawn(now); active && generation != c.testDone {
 		c.candidates, c.candidate, c.probe, c.foundNpcID = []worldBossSpawn{spawn}, 0, 0, 0
@@ -955,6 +1045,8 @@ func (c *WorldBossController) selectNotice(now time.Time, levels []uint8, occurr
 	c.candidates, c.candidate, c.probe, c.foundNpcID = selectedCandidates, 0, 0, 0
 	c.spawn, c.observedAt, c.occurrence, c.exhaustedAt = selectedCandidates[0],
 		selected.ObservedAt, selected.Occurrence, time.Time{}
+	// Bằng chứng thật đã tới: lựa chọn tạm từ catalog hết vai trò.
+	c.provisional = false
 	if !sharedExhaustedAt.IsZero() {
 		c.markSelectionExhausted(now, sharedExhaustedAt, "world_boss_shared_exhausted")
 	}
@@ -1128,6 +1220,7 @@ func (c *WorldBossController) clearSelection() {
 	c.exhaustedAt = time.Time{}
 	c.exactKnown = false
 	c.missingSince = time.Time{}
+	c.provisional = false
 }
 
 func (c *WorldBossController) markSelectionExhausted(now, observedAt time.Time, reason string) {
@@ -1310,7 +1403,8 @@ func (c *WorldBossController) reconcile(id TaskID, ctx TaskContext) TaskEvaluati
 		}
 		levels, _ := processWorldBossOpenLevels(window)
 		levels = worldBossLevelsForWindow(window, levels)
-		if !c.selectNotice(ctx.Now, levels, window.OccurrenceID) {
+		if !c.selectNotice(ctx.Now, levels, window.OccurrenceID) &&
+			!c.selectCatalogTravelTarget(levels, window.OccurrenceID) {
 			return taskParked("world_boss_spawn_announcement_pending")
 		}
 		if !c.exhaustedAt.IsZero() {
@@ -1320,6 +1414,28 @@ func (c *WorldBossController) reconcile(id TaskID, ctx TaskContext) TaskEvaluati
 		}
 		if entity, visible := c.visibleBoss(); visible && c.teamGathered(snapshot, entity) {
 			return taskDone(c.observedAt.Format(time.RFC3339), "world_boss_gathered")
+		}
+		// CHUYẾN ĐI ĐANG BAY THÌ ĐỪNG ĐÒI ĐI LẠI TỪ ĐẦU.
+		//
+		// step trả WAITING_RECEIPT kèm PendingOperation "world_boss_travel" và
+		// giữ lease MOVEMENT trong suốt hành trình vượt map. Bản cũ ở đây trả
+		// READY vô điều kiện, nên mỗi nhịp reconcile lại lật task về READY —
+		// hai thước đo cùng một sự việc mà kết luận ngược nhau, đúng công thức
+		// livelock.
+		//
+		// Đo trên log 30/08/2026, sau khi boss ra lúc 19:30: FUTURE_BOSS_GATHER
+		// đổi trạng thái 10.400 lần mỗi phút (READY 10.400 / WAITING_RECEIPT
+		// 10.406 trong phút 19:30, và 16.415 / 16.721 trong phút 19:32) trên
+		// 300 nhân vật — khoảng 35 lần lật mỗi nhân vật mỗi phút — trong khi
+		// TASK_STEP_OUTCOME chỉ ghi 4.006 lượt world_boss_travel thật sự chạy.
+		// Phần còn lại là reconcile tự lật với chính mình, và mỗi lần lật là
+		// một dòng TASK_STATE_CHANGE ghi ra đĩa.
+		if c.travelling && c.bot != nil && c.bot.world != nil &&
+			c.bot.world.MapTemplateID() != c.spawn.MapID {
+			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+				TriggerReason:  "world_boss_travel_in_flight",
+				NextEligibleAt: ctx.Now.Add(worldBossPoll), PeriodKey: c.occurrence,
+				PendingOperation: "world_boss_travel", Receipt: "TRAVEL"}
 		}
 		return taskReadyWithLeases("world_boss_gather_due", []LeaseKind{LeaseMovement})
 	case TaskIDFutureBossFight:

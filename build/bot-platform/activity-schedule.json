@@ -9,7 +9,7 @@
       "occurrences": [
         {"id": "morning", "days": ["DAILY"], "start": "10:50", "duration": "55m", "transition": {"settle": "1m", "prepare": "10m", "handoff_prepare": "2m", "admission": "0m", "travel": "0m", "max_delay": "12m", "admission_window": "13m"}},
         {"id": "evening", "days": ["DAILY"], "start": "20:50", "duration": "55m", "transition": {"settle": "1m", "prepare": "10m", "handoff_prepare": "2m", "admission": "0m", "travel": "0m", "max_delay": "12m", "admission_window": "13m"}},
-        {"id": "late", "days": ["DAILY"], "start": "22:50", "duration": "55m", "transition": {"settle": "0m", "prepare": "0m", "handoff_prepare": "0m", "admission": "0m", "travel": "0m", "max_delay": "12m", "admission_window": "13m"}}
+        {"id": "late", "days": ["DAILY"], "start": "22:50", "duration": "55m", "transition": {"settle": "0m", "prepare": "0m", "handoff_prepare": "0m", "admission": "0m", "travel": "0m", "max_delay": "12m", "admission_window": "15m", "regroup": "3m"}}
       ]
     },
     {
