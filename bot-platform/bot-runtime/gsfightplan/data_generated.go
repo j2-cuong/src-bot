@@ -24420,11 +24420,11 @@ var canonicalData = Data{
 			Cooldown: []CurvePoint{
 				CurvePoint{
 					Level: 0x1,
-					Value: 15,
+					Value: 20,
 				},
 				CurvePoint{
 					Level: 0xa,
-					Value: 15,
+					Value: 20,
 				},
 			},
 			StateTime: []CurvePoint{
@@ -24774,11 +24774,11 @@ var canonicalData = Data{
 			Cooldown: []CurvePoint{
 				CurvePoint{
 					Level: 0x1,
-					Value: 30,
+					Value: 7,
 				},
 				CurvePoint{
 					Level: 0xa,
-					Value: 30,
+					Value: 7,
 				},
 			},
 			StateTime: []CurvePoint{
@@ -24843,11 +24843,11 @@ var canonicalData = Data{
 			Cooldown: []CurvePoint{
 				CurvePoint{
 					Level: 0x1,
-					Value: 60,
+					Value: 10,
 				},
 				CurvePoint{
 					Level: 0xa,
-					Value: 60,
+					Value: 10,
 				},
 			},
 			StateTime: []CurvePoint{
@@ -26432,11 +26432,11 @@ var canonicalData = Data{
 			Cooldown: []CurvePoint{
 				CurvePoint{
 					Level: 0x1,
-					Value: 15,
+					Value: 25,
 				},
 				CurvePoint{
 					Level: 0xa,
-					Value: 15,
+					Value: 25,
 				},
 			},
 			StateTime: []CurvePoint{

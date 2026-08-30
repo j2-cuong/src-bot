@@ -721,6 +721,47 @@ func (c *TrainingController) OwnsDestination() bool {
 	return c.DestinationLatched()
 }
 
+// TravellingToSpot cho biết ĐỘI TRƯỞNG đang trên đường tới chỗ đứng luyện cấp
+// chứ chưa tới nơi.
+//
+// Đây là ranh giới giữa hai luật khác hẳn nhau mà người vận hành nói rõ:
+//
+//	Đi luyện cấp: phải CHẠY LÊN TỚI TOẠ ĐỘ rồi mới bắt đầu đánh. Gặp quái dọc
+//	đường thì đi tiếp, không dừng lại.
+//
+//	Hoạt động PK (Tống Kim, world boss, tự vệ): thấy địch là đánh ngay. Luật này
+//	đúng và không được đụng tới — nơi gọi tự loại nó ra bằng
+//	phase6PriorityCombatOwner.
+//
+// Vì sao KHÔNG dùng pha của máy trạng thái: pha `traveling` chỉ phủ chuyến đi
+// sang MAP luyện cấp. Chặng chạy tới TOẠ ĐỘ nằm ở cuối stepMoveRoute và chạy
+// trong lúc pha vẫn là `active` — advanceSpotIfClear đổi chỗ đứng mà không đụng
+// tới pha. Đó chính là lỗ hổng: đội trưởng nhận chỗ đứng mới, bắt đầu đi, mà
+// cổng chiến đấu vẫn mở.
+//
+// Đo trên log 30/08/2026, TâyĐộc đi từ chỗ đứng 0 sang chỗ đứng 1: 301 chặng
+// MOVE_ARRIVED xen kẽ COMBAT_CAST_SENT trong 27 phút — đi một chặng, dừng đánh,
+// lại đi một chặng. Cổng miễn trừ `stationary` không cứu được vì giữa hai chặng
+// Mover rảnh, nên nhân vật luôn "đứng yên" đúng vào lúc bị hỏi.
+//
+// Dùng atRallyAnchor — CHÍNH thước đo mà stepMoveRoute dùng để kết luận "đã tới
+// nơi" — nên hai bên không thể lệch nhau, và không có đồng hồ nào ở đây.
+//
+// Chỉ áp cho ĐỘI TRƯỞNG. Thành viên đứng ở ô đội hình cách đội trưởng tới
+// formationCombatStandoff (248 MPS), xa hơn ArriveRadius, nên hỏi atRallyAnchor
+// cho họ là cấm đánh vĩnh viễn. Việc "thành viên đã vào đội hình chưa" vốn đã do
+// cổng tập hợp phía dưới trả lời.
+//
+// Đáy chống kẹt: stepMoveRoute vẫn đang cầm lái Mover đi tới nơi; đường hỏng thì
+// nó trả training_rally_path_failed và watchdog reset; admission hỏng thì cổng
+// tự mở.
+func (c *TrainingController) TravellingToSpot(snapshot ServerSnapshot) bool {
+	if c == nil || !c.Enabled() || !c.admission.valid || !c.admission.selfLeader {
+		return false
+	}
+	return !c.atRallyAnchor(snapshot)
+}
+
 // BlocksLeaderTeleport keeps QianKun recall from overriding the authoritative
 // training destination. Same-map follow remains available in Following/Active.
 func (c *TrainingController) BlocksLeaderTeleport() bool {
@@ -1622,6 +1663,26 @@ func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now tim
 		c.spotEnteredAt = now
 	}
 	remaining, counted := c.hostileNPCsNearSpot(snapshot, now)
+	// ĐỘI CHƯA LÊN TỚI thì đội trưởng không được đi sang chỗ đứng kế tiếp.
+	//
+	// Chỗ đứng là điểm hẹn của cả tổ đội. Đội trưởng nhảy sang chỗ kế trong lúc
+	// thành viên còn ở chỗ cũ thì cả PT bị xé làm hai: thành viên đuổi theo một
+	// mốc đang chạy, và không ai đánh được gì trên đường. Đo trên log
+	// 30/08/2026, PT của TâyĐộc: TRAINING_RALLY_READY lúc 12:46:31,4 rồi
+	// TRAINING_SPOT_ADVANCED 0→1 lúc 12:46:31,8 với remaining_npcs=13 — tức đổi
+	// chỗ vì hết hạn trainingSpotMaxDwell chứ không phải vì đã dọn xong. Sau đó
+	// TRAINING_ROSTER_GATHER_ABANDONED lúc 12:55:02 ghi rõ: chờ 4 phút 5 giây mà
+	// không đủ 6 người. Đó là "nó chạy đi tận toạ độ thứ 2 trong khi team vẫn ở
+	// toạ độ 1".
+	//
+	// Dùng đúng rosterGathered() — cùng một thước đo với cổng tập hợp — nên hai
+	// bên không thể kết luận ngược nhau. Đáy chống kẹt có sẵn và không cần thêm
+	// đồng hồ mới: rosterGatherAbandoned chốt lại sau trainingRosterGatherGiveUp,
+	// và từ lúc đó việc đổi chỗ đứng chạy y như cũ.
+	if !c.rosterGatherAbandoned && !c.rosterGathered() {
+		c.logSpotHold(now, "roster_not_gathered_at_spot", remaining, len(c.spots))
+		return false
+	}
 	switch {
 	case !counted:
 		c.logSpotHold(now, "npc_count_unavailable", remaining, len(c.spots))
@@ -1884,8 +1945,8 @@ func (c *TrainingController) stepMoveRoute(context TaskStepContext) TaskStepResu
 			snapshot.Character.Mounted = false
 		}
 		if snapshot.Character.Mounted && !phase6CanFightMounted(
-			snapshot.Character.Faction, snapshot.Character.Route) {
-			c.bot.mover.DismountAndHold(context.Now, "training_rally_reached")
+			snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) {
+			c.bot.mover.DismountAndHold(context.Now, DismountOwnerTraining, "training_rally_reached")
 			if err := c.bot.mover.TakeSendError(); err != nil {
 				return TaskStepResult{Status: TaskStatusFailedRetryable,
 					TriggerReason: "training_dismount_failed", BlockReason: err.Error()}
@@ -1963,7 +2024,7 @@ func (c *TrainingController) reconcileClearMonsters(context TaskContext) TaskEva
 			return taskReadyWithLeases("training_follower_mount_settle_due", []LeaseKind{LeaseMovement})
 		}
 		if snapshot.Character.Mounted && !phase6CanFightMounted(
-			snapshot.Character.Faction, snapshot.Character.Route) {
+			snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) {
 			return taskReadyWithLeases("training_follower_dismount_due", []LeaseKind{LeaseMovement})
 		}
 		return taskReady("training_follower_admission_due")
@@ -2038,7 +2099,7 @@ func (c *TrainingController) stepClearMonsters(context TaskStepContext) TaskStep
 	// Xuống ngựa CHỈ khi route không thi triển được trên lưng ngựa. Bảng
 	// HorseLimit của gsfightplan là nguồn duy nhất; xem phase6CanFightMounted.
 	if snapshot.Character.Mounted && !phase6CanFightMounted(
-		snapshot.Character.Faction, snapshot.Character.Route) {
+		snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) {
 		c.bot.claimMovementLease(TaskIDFutureTrainClearMonsters, context)
 		if c.bot.mover == nil {
 			return TaskStepResult{Status: TaskStatusParked,
@@ -2047,7 +2108,7 @@ func (c *TrainingController) stepClearMonsters(context TaskStepContext) TaskStep
 		if c.bot.mover.Busy() {
 			c.bot.mover.Stop(context.Now, "training_follower_rally_reached")
 		}
-		c.bot.mover.DismountAndHold(context.Now, "training_follower_rally_reached")
+		c.bot.mover.DismountAndHold(context.Now, DismountOwnerTraining, "training_follower_rally_reached")
 		if err := c.bot.mover.TakeSendError(); err != nil {
 			return TaskStepResult{Status: TaskStatusFailedRetryable,
 				TriggerReason: "training_dismount_failed", BlockReason: err.Error()}

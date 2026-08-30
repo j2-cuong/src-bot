@@ -771,7 +771,7 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 		}
 	}
 	generation := snapshot.Character.CombatGeneration
-	castRange := phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route)
+	castRange := phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level)
 	approachBudget := phase6CombatApproachBudget(snapshot.Character.Faction,
 		snapshot.Character.Route, snapshot.Character.Level)
 	input := gscombat.TargetSelectionInput{

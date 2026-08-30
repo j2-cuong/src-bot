@@ -4,6 +4,7 @@ package gscombat
 
 import (
 	"fmt"
+	"time"
 
 	"kiemthe/bot-platform/bot-runtime/gsprotocol"
 )
@@ -253,6 +254,19 @@ func ParseSkillLevelObservation(payload []byte) (SkillLevelObservation, error) {
 type MagicAttribute struct {
 	Type   int32
 	Values [3]int32
+}
+
+// StateEffectFramesPerSecond là số frame logic mỗi giây của GameServer
+// (Env.GAME_FPS trong script/common/env.lua). LeftFrames/TotalFrames của gói
+// 135 đếm theo đơn vị frame này.
+const StateEffectFramesPerSecond = 18
+
+// Duration converts a frame count reported by opcode 135 into real time.
+func (effect StateEffect) Duration(frames int32) time.Duration {
+	if frames <= 0 {
+		return 0
+	}
+	return time.Duration(frames) * time.Second / StateEffectFramesPerSecond
 }
 
 // StateEffect is STATE_EFFECT_SYNC. Removed is authoritative when Level is

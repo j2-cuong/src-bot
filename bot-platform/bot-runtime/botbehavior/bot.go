@@ -253,6 +253,30 @@ type Bot struct {
 	// đang bật — xem notePhase6AuraNeedsRefresh.
 	phase6AuraConfirmedPeriod string
 	phase6AuraMissingSince    time.Time
+	// Đo nhịp NHẤP NHÁY của trạng thái aura ngay trong lúc PK — xem
+	// observePhase6AuraState. Server re-cast aura mỗi GAME_NORMALAURA_UPDATE_TIME
+	// (2,0 giây) trong khi trạng thái chỉ sống 2,5 giây, nên chỉ có 0,5 giây dự
+	// phòng: lỡ một nhịp là aura tắt thấy được bằng mắt rồi bật lại.
+	phase6AuraStateSkillID   int32
+	phase6AuraStateSeenAt    time.Time
+	phase6AuraStatePresent   bool
+	phase6AuraStateGoneAt    time.Time
+	phase6AuraStateWindowAt  time.Time
+	phase6AuraRefreshCount   int
+	phase6AuraRefreshMaxGap  time.Duration
+	phase6AuraStateLapses    int
+	phase6AuraStateLapseTime time.Duration
+	phase6AuraStateLapseMax  time.Duration
+	// Nhấp nháy của HIỆU ỨNG nhìn thấy, đọc từ gói broadcast s2c_syncnpcstate —
+	// xem phase6_aura_visual.go. Khác hẳn ba nhóm trên: chúng đo trạng thái của
+	// riêng bot qua gói 135, còn nhóm này đo đúng thứ người đứng cạnh nhìn thấy
+	// trên cả tổ đội.
+	phase6AuraVisualWatch    map[uint32]bool
+	phase6AuraVisualState    map[uint32]*auraVisualEntry
+	phase6AuraVisualFlickers int
+	phase6AuraVisualMaxGap   time.Duration
+	phase6AuraVisualWorstID  uint16
+	phase6AuraVisualWorstNpc uint32
 	// phase6ApproachSettleSince là mốc bắt đầu chờ chân dừng sau khi mục tiêu
 	// đã vào tầm, xem phase6CombatSettleGrace.
 	phase6ApproachSettleSince time.Time
@@ -263,10 +287,16 @@ type Bot struct {
 	// Nhịp ghi chẩn đoán "thấy địch mà chưa đánh", xem phase6PKIdleLogInterval.
 	phase6PKIdleLogAt          time.Time
 	phase6PKNoTargetLogAt      time.Time
-	phase6AuraPendingRequestID string
-	phase6AuraPendingSkillID   int32
-	phase6AuraPendingPeriod    string
-	phase6AuraPendingDeadline  time.Time
+	phase6AuraPendingRequestID   string
+	phase6AuraPendingSkillID     int32
+	phase6AuraPendingPeriod      string
+	phase6AuraPendingDeadline    time.Time
+	// phase6AuraPendingLifecycle là lifecycle generation của nhân vật TẠI LÚC gửi
+	// request aura. Hồi sinh/đổi GameServer làm generation thay đổi và trạng thái
+	// aura phía server không còn chắc chắn; giữ mối liên hệ này cho phép nhận ra
+	// request cũ đã lạc ngữ cảnh và gửi lại NGAY thay vì chờ hết trần chờ biên
+	// nhận — aura phải bật lại gần như tức thì sau hồi sinh.
+	phase6AuraPendingLifecycle uint64
 	phase6ThrottleSequence     uint64
 	phase6DefenseDedupe        phase6DefenseDedupeKey
 	phase6DefenseDedupeAt      time.Time
@@ -861,6 +891,7 @@ func (b *Bot) observePhase6Packet(packet gsprotocol.Packet, now time.Time) {
 	if b.selfDefense != nil {
 		b.selfDefense.ObservePacket(packet, now)
 	}
+	b.observeAuraVisualPacket(packet, now)
 	b.observePhase6LeaderHit(packet, now)
 	if b.phase6CastFSM != nil {
 		b.phase6CastFSM.ObservePacket(packet, now)
@@ -1726,9 +1757,9 @@ func (b *Bot) Tick(now time.Time) {
 		// chiến trường mọi nhân vật đều bị lùa xuống ngựa mỗi lần đứng cạnh đội
 		// trưởng trong lúc giao tranh, kể cả Ngũ Độc Đao và Minh Giáo Chùy.
 		b.follower.SetMountedCombatAllowed(
-			phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route))
+			phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level))
 		b.follower.Observe(now, b.phase6FollowerCombatActive(now),
-			phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route))
+			phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level))
 	}
 	// Reconcile once before the standalone planner so a newly eligible item
 	// task is visible to its lane gate. The prepared scheduler step below reuses

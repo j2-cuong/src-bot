@@ -292,9 +292,25 @@ func (l *Library) Walkable(mapID int32, point Point) bool {
 // Dùng cho điểm đứng cạnh đội trưởng: điểm tính bằng lượng giác rất dễ rơi vào
 // tường, mà gửi lệnh đi vào tường thì server chỉ cho nhân vật đứng chết.
 func (l *Library) NearestWalkable(mapID int32, point Point) (Point, bool) {
+	return l.NearestWalkableWithin(mapID, point, defaultRepairRadius)
+}
+
+// NearestWalkableWithin giống NearestWalkable nhưng chặn bán kính nắn theo số ô
+// cho trước.
+//
+// Bán kính mặc định là 24 ô, tức 768 MPS. Với một ĐÍCH ĐƯỜNG DÀI thì rộng như
+// vậy là đúng: thà tới gần còn hơn không đi. Nhưng với một điểm chỉ cách mốc
+// vài chục MPS — chỗ đứng trong đội hình chẳng hạn — nó cho phép điểm nắn nhảy
+// xa gấp nhiều lần chính khoảng cách đội hình, và rơi vào bất kỳ ô trống nào
+// tìm thấy trước, kể cả ô bot đang đứng. Người gọi phải tự chọn bán kính hợp
+// với ý nghĩa của điểm mình đang nắn.
+func (l *Library) NearestWalkableWithin(mapID int32, point Point, radiusCells int) (Point, bool) {
 	runtime, err := l.prepare(mapID)
 	if err != nil {
 		return point, false
+	}
+	if radiusCells <= 0 {
+		radiusCells = defaultRepairRadius
 	}
 	path := runtime.terrain.path
 	x, y, ok := path.LocalCell(point)
@@ -302,11 +318,12 @@ func (l *Library) NearestWalkable(mapID int32, point Point) (Point, bool) {
 		return point, false
 	}
 	avoid := func(cx, cy int) bool { return runtime.avoid[path.key(cx, cy)] }
-	fixedX, fixedY, ok := path.repair(x, y, defaultRepairRadius, avoid)
+	fixedX, fixedY, ok := path.repair(x, y, radiusCells, avoid)
 	if !ok {
 		// Toàn vùng quanh đó là bẫy hoặc vật cản: thử lại mà không né bẫy còn
-		// hơn là bỏ hẳn việc bám theo.
-		fixedX, fixedY, ok = path.repair(x, y, defaultRepairRadius, nil)
+		// hơn là bỏ hẳn việc bám theo. Vẫn giữ nguyên bán kính người gọi đã
+		// chọn — nới ra ở đây là lại đưa điểm nắn đi xa đúng như trước.
+		fixedX, fixedY, ok = path.repair(x, y, radiusCells, nil)
 		if !ok {
 			return point, false
 		}

@@ -183,6 +183,16 @@ func (curve SkillCurve) At(level uint8) float64 {
 	return curveAt(curve.Cooldown, level)
 }
 
+// StateTimeAt nội suy THỜI LƯỢNG TRẠNG THÁI (giây) mà skill để lại sau khi
+// cast, đọc từ skill_statetime của script phái. Đây là con số quyết định khi
+// nào một buff cần đắp lại — khác hẳn Cooldown, vốn chỉ là khoảng cách tối
+// thiểu server cho phép giữa hai lần cast (skill_mintimepercast_v /
+// TimePerCast). Thanh Phong Phù là ví dụ rõ nhất: cooldown 15 giây nhưng trạng
+// thái kéo dài 180–305 giây tuỳ cấp.
+func (curve SkillCurve) StateTimeAt(level uint8) float64 {
+	return curveAt(curve.StateTime, level)
+}
+
 func curveAt(points []CurvePoint, level uint8) float64 {
 	if len(points) == 0 {
 		return 0

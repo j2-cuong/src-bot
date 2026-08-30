@@ -536,6 +536,30 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if held, reason := b.mover.DismountHeld(); held {
 			return taskNotApplicable("dismount_held:" + reason)
 		}
+		// ĐANG ĐÁNH NHAU thì không lên ngựa, kể cả khi chưa ai kịp đặt chốt.
+		//
+		// Chốt ở trên chỉ xuất hiện SAU khi một controller chiến đấu đã ra tay.
+		// Ngay lúc bot vừa tới bãi và mục tiêu đầu tiên vừa lọt vào tầm, chưa
+		// có chốt nào, mà ENSURE_MOUNTED thì luôn sẵn sàng — nó chộp đúng khe
+		// đó để lên ngựa, và nhánh ra đòn nhịp sau lại phải cho xuống. Đo trên
+		// log 30/08/2026: 143 lượt ENSURE_MOUNTED READY/horse_equipped_not_mounted
+		// của DươngKhang và 196 của CôngTônChỉ, đối lại 1–2 lượt của bốn người
+		// còn lại trong cùng tổ đội.
+		//
+		// Đây cũng là vế "tới nơi thì lại lên ngựa không đánh nữa" ở mục 1: cưỡi
+		// ngựa là điều kiện chặn của chính vòng chiêu (phase6CanFightMounted),
+		// nên lên ngựa giữa trận là tự tước vũ khí của mình.
+		//
+		// Route đánh được trên lưng ngựa thì KHÔNG bị chặn: với nó, cưỡi ngựa
+		// không mâu thuẫn gì với việc ra đòn.
+		if snapshot.Character.IdentityKnown && snapshot.Character.LevelKnown &&
+			!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route,
+				snapshot.Character.Level) {
+
+			if state, stateReason := b.phase6CombatControllerState(snapshot, context.Now); state == phase6CombatEngaged {
+				return taskNotApplicable("combat_engaged:" + stateReason)
+			}
+		}
 		horse := snapshotHorseAvailability(snapshot, craftCatalogFor(b))
 		switch horse.state {
 		case horseAvailabilityUnknown:
@@ -1695,8 +1719,8 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 					TriggerReason: "combat_engaged_in_position", Result: "movement_released"}
 			}
 			b.follower.SetMountedCombatAllowed(
-				phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route))
-			combatRadius = phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route)
+				phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level))
+			combatRadius = phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level)
 		}
 		b.follower.Observe(context.Now, b.phase6FollowerCombatActive(context.Now), combatRadius)
 		if b.mover.Busy() && !b.follower.followDecisionDue(context.Now) {
@@ -2014,9 +2038,15 @@ func (b *Bot) reconcileRecipeClaim(snapshot ServerSnapshot, context TaskContext)
 	if context.State.Receipt == "" {
 		status, detail, tracking := inspectAdminOperation(b.operations, requestID)
 		if tracking != adminOperationTrackingReceipt {
+			// Cùng lý do như CLAIM_CRAFT_MATERIALS: trần tuyệt đối phải đứng
+			// ngoài cổng hạn chót, vì hạn chót tự gia hạn mỗi vòng.
+			if taskAdminReceiptExhausted(context.State, context.Now) {
+				return TaskEvaluation{Status: TaskStatusFailedRetryable,
+					TriggerReason: "recipe_receipt_timeout", BlockReason: "receipt_wait_cap_reached",
+					Result: "timeout"}
+			}
 			if !deadline.IsZero() && !context.Now.Before(deadline) {
-				if tracking == adminOperationTrackingMissing ||
-					taskAdminReceiptExhausted(context.State, context.Now) {
+				if tracking == adminOperationTrackingMissing {
 					return TaskEvaluation{Status: TaskStatusFailedRetryable,
 						TriggerReason: "recipe_receipt_timeout", BlockReason: "receipt_not_found",
 						Result: "timeout"}
@@ -2120,17 +2150,24 @@ func (b *Bot) reconcileMaterialClaim(snapshot ServerSnapshot, context TaskContex
 	if receiptID == "" {
 		status, operationDetail, tracking := inspectAdminOperation(b.operations, requestID)
 		if tracking != adminOperationTrackingReceipt {
+			// Trần TUYỆT ĐỐI phải xét TRƯỚC hạn chót cuộn: hạn chót được gia hạn
+			// thêm craftMaterialReceiptRecheck ở cuối mỗi vòng, nên đặt trần bên
+			// trong cổng "đã tới hạn chót" là để nó không bao giờ nổ. Đó là lý do
+			// ChuBáThông chờ cùng một request từ 18:18:15 tới hết phiên ngày
+			// 27/08/2026 trong khi trần 6 phút vẫn nằm sẵn trong code: item
+			// workflow bị khoá theo, rồi YOULONG_FAST_COMPLETE bị PARK vĩnh viễn
+			// và nhân vật không bao giờ đi du long.
+			if taskAdminReceiptExhausted(context.State, context.Now) {
+				return TaskEvaluation{Status: TaskStatusFailedRetryable,
+					TriggerReason: "craft_material_receipt_timeout",
+					BlockReason:   "receipt_wait_cap_reached", Result: "timeout",
+					RequiredLeases: []LeaseKind{}}
+			}
 			if !deadline.IsZero() && !context.Now.Before(deadline) {
 				if tracking == adminOperationTrackingMissing {
 					return TaskEvaluation{Status: TaskStatusFailedRetryable,
 						TriggerReason: "craft_material_request_missing",
 						BlockReason:   "request_absent_without_receipt", Result: "lost",
-						RequiredLeases: []LeaseKind{}}
-				}
-				if taskAdminReceiptExhausted(context.State, context.Now) {
-					return TaskEvaluation{Status: TaskStatusFailedRetryable,
-						TriggerReason: "craft_material_receipt_timeout",
-						BlockReason:   "receipt_wait_cap_reached", Result: "timeout",
 						RequiredLeases: []LeaseKind{}}
 				}
 				// A live row may legitimately wait beyond the local receipt window when
@@ -2377,6 +2414,33 @@ func (b *Bot) reconcileCurrentEquipmentCraft(snapshot ServerSnapshot, context Ta
 	exhaustive := b.progressionWaveCraftExhaustive()
 	if len(snapshot.Crafting.CurrentLevelMissingSlots) == 0 && !exhaustive {
 		return taskNotApplicable("current_level_equipment_complete")
+	}
+	// Không còn ô đồ nào TRỐNG thì cường hoá đi trước vòng chế đồ "vét".
+	//
+	// Đây đúng luật mà CRAFT_FUTURE và CRAFT_SHELL đã áp từ trước
+	// (enhancementWorkflowHasPriority); chỗ này là lỗ hổng duy nhất còn lại, và
+	// nó là lỗ hổng đắt nhất vì CRAFT_CURRENT_LEVEL_EQUIPMENT có ưu tiên 960 —
+	// cao hơn ENHANCE_EQUIPMENT (920) — nên nó luôn giành làn item trước.
+	//
+	// Hậu quả đo được trên log 30/08/2026 (ShangTsung, 12:33 → 12:59): cường hoá
+	// chạy 4 lượt lúc 12:32–12:33, rồi nhân vật đi Du Long lúc 12:41 và KHÔNG
+	// cường hoá thêm lần nào nữa dù túi còn 26 viên huyền tinh cấp 5–9. Mỗi lần
+	// về thôn, chuỗi lặp đúng như sau trong khoảng 45 giây:
+	//
+	//	CRAFT_CURRENT_LEVEL_EQUIPMENT  READY   current_level_craft_plan
+	//	                               ...     đi tới quầy chế đồ (~15 giây)
+	//	                               PARKED  material_batch_dependency
+	//	ENHANCE_EQUIPMENT              PARKED  dependency_pending / safe_zone_required
+	//
+	// Vòng chế đồ vét ăn trọn cửa sổ ở vùng an toàn rồi park, tuyến luyện cấp
+	// kéo nhân vật ra bãi, và ENHANCE_EQUIPMENT không bao giờ tới lượt. Đó chính
+	// là "cường hoá trước rồi đi du long, đi du long xong không cường hoá lại".
+	//
+	// Vế "còn ô đồ trống" KHÔNG bị đụng tới: thiếu đồ mặc vẫn nặng hơn cường hoá,
+	// và cả hai nhánh craft kia cũng nhường bằng current_level_equipment_has_priority.
+	if len(snapshot.Crafting.CurrentLevelMissingSlots) == 0 &&
+		enhancementWorkflowHasPriority(snapshot) {
+		return taskParked("equipment_enhancement_has_priority")
 	}
 	if len(snapshot.Crafting.CurrentLevelMissingSlots) != 0 {
 		direct := snapshotDirectCombatProfileUpgradeSlots(snapshot,

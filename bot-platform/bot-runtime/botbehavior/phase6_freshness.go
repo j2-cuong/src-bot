@@ -145,6 +145,10 @@ func (b *Bot) phase6FreshCastBlockReason(snapshot ServerSnapshot, now time.Time)
 	if b == nil {
 		return "bot_unavailable"
 	}
+	// Quan sát aura chạy TRƯỚC mọi chốt: nó chỉ đo chứ không chặn, và nếu đặt
+	// sau các nhánh return sớm thì đúng lúc bot đang kẹt — lúc đáng nhìn nhất —
+	// lại không có số liệu nào.
+	b.observePhase6AuraState(snapshot, now)
 	if b.phase6SurvivalBlocksCombat(snapshot, now) {
 		return "combat_survival_active"
 	}
@@ -241,11 +245,11 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 			"position_known", snapshot.Character.PositionKnown,
 			"mounted", snapshot.Character.Mounted,
 			"route_fights_mounted", phase6CanFightMounted(
-				snapshot.Character.Faction, snapshot.Character.Route),
+				snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level),
 			"faction", snapshot.Character.Faction,
 			"route", snapshot.Character.Route,
 			"cast_range_mps", phase6RouteCastRangeMPS(
-				snapshot.Character.Faction, snapshot.Character.Route),
+				snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level),
 			"leash_radius_mps", b.phase6LeashRadius(snapshot),
 			"safe_zone", snapshot.Character.SafeZone,
 			"sync_window", b.phase6SyncWindow().String(),
@@ -300,7 +304,7 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 	//
 	// needs_dismount: phân biệt "ngồi trên ngựa nên không đánh" với "đã xuống
 	// ngựa rồi mà vẫn không đánh". Hai cái đó trước đây cùng ra combat_mounted.
-	castRange := phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route)
+	castRange := phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level)
 	b.log.Event("PK_IDLE_WITH_TARGET",
 		"stage", stage,
 		"block_reason", reason,
@@ -312,7 +316,7 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 		"in_formation", b.phase6InFormationCombatTarget(snapshot, now),
 		"mounted", snapshot.Character.Mounted,
 		"route_fights_mounted", phase6CanFightMounted(
-			snapshot.Character.Faction, snapshot.Character.Route),
+			snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level),
 		"needs_dismount", b.phase6CastNeedsDismount(snapshot, now, reason),
 		"safe_zone", snapshot.Character.SafeZone,
 		"mover_busy", moverBusy,

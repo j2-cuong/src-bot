@@ -101,7 +101,7 @@ func (b *Bot) phase6CastNeedsDismount(snapshot ServerSnapshot, now time.Time, re
 	if !snapshot.Character.MountedKnown || !snapshot.Character.Mounted {
 		return false
 	}
-	if phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route) {
+	if phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) {
 		return false
 	}
 	target, found := b.phase6RotationTarget(snapshot, now)
@@ -111,7 +111,7 @@ func (b *Bot) phase6CastNeedsDismount(snapshot ServerSnapshot, now time.Time, re
 // stepPhase6CastDismount gửi lệnh xuống ngựa rồi trả lượt. Đòn đánh đi ở nhịp
 // sau, khi gói s2c_itemride đã xác nhận nhân vật đứng dưới đất.
 func (b *Bot) stepPhase6CastDismount(snapshot ServerSnapshot, now time.Time) TaskStepResult {
-	b.mover.DismountAndHold(now, "combat_cast_mounted")
+	b.mover.DismountAndHold(now, DismountOwnerCombat, "combat_cast_mounted")
 	if err := b.mover.TakeSendError(); err != nil {
 		return TaskStepResult{Status: TaskStatusFailedRetryable,
 			TriggerReason: "combat_dismount_failed", BlockReason: err.Error(),

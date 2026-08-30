@@ -36,6 +36,11 @@ type TrackedState struct {
 	ObservationRevision uint64
 	ObservedAt          time.Time
 	Generation          uint64
+	// ExpiresAt là thời điểm trạng thái này hết hạn theo chính server: mốc quan
+	// sát + LeftFrames quy đổi qua StateEffectFramesPerSecond. Zero khi gói không
+	// mang thời lượng (Removed, hoặc cả Left/TotalFrames == 0) — khi đó người đọc
+	// phải coi trạng thái là có mặt vô thời hạn, không được tự bịa thời hạn.
+	ExpiresAt time.Time
 }
 
 type SkillCastObservation struct {
@@ -290,6 +295,7 @@ func (tracker *Tracker) applyStateEffectLocked(effect StateEffect, revision uint
 		tracker.states[key] = TrackedState{
 			Key: key, Knowledge: StatePresent, Effect: effect,
 			ObservationRevision: revision, ObservedAt: observedAt, Generation: tracker.snapshot.Generation,
+			ExpiresAt: stateEffectExpiry(effect, observedAt),
 		}
 		return changed
 	}
@@ -320,6 +326,18 @@ func (tracker *Tracker) applyStateEffectLocked(effect StateEffect, revision uint
 		ObservationRevision: revision, ObservedAt: observedAt, Generation: tracker.snapshot.Generation,
 	}
 	return true
+}
+
+// stateEffectExpiry quy LeftFrames của gói 135 thành thời điểm hết hạn tuyệt
+// đối. Mỗi gói add/update đều mang số frame CÒN LẠI tại lúc gửi, nên mốc này có
+// thể tính lại từ đầu ở mọi lần đồng bộ lại mà không cần đếm thời gian cục bộ.
+// LeftFrames == 0 với trạng thái đang bật nghĩa là trạng thái không có hạn
+// (permanent/aura) — trả về zero, không phải "đã hết hạn".
+func stateEffectExpiry(effect StateEffect, observedAt time.Time) time.Time {
+	if effect.Removed || observedAt.IsZero() || effect.LeftFrames <= 0 {
+		return time.Time{}
+	}
+	return observedAt.Add(effect.Duration(effect.LeftFrames))
 }
 
 func (tracker *Tracker) hasActorStatesLocked(actorID uint32) bool {

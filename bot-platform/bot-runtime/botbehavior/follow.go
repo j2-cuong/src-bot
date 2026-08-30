@@ -279,7 +279,7 @@ func (f *Follower) SetMountedCombatAllowed(allowed bool) {
 // giữ ý định đó, thì không còn ai gỡ nữa và bot sẽ không bao giờ lên ngựa lại.
 func (f *Follower) clearLeaderNear(reason string) {
 	f.leaderNear = false
-	f.mover.ReleaseDismountHold(reason)
+	f.mover.ReleaseDismountHold(DismountOwnerFollow, reason)
 }
 
 func (f *Follower) Tick(now time.Time) bool {
@@ -472,19 +472,37 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 	}
 	target := f.formationPointAtDistance(selfPoint, leaderPoint, leaderDelta,
 		mapdata.Point{}, leaderMoving, formationDistance, 0)
-	// Measure and repath against the point Mover can really reach. A formation
-	// slot inside an obstacle may be repaired onto the follower's current cell;
-	// comparing against the raw slot would then emit FOLLOW_MOVE forever while
-	// Mover correctly produces no route.
-	target = f.mover.normalizedDestination(f.world.MapTemplateID(), target)
-	slotGap := mapdata.Distance(selfPoint, target)
 	// ArriveRadius vừa là sai số vị trí thực tế, vừa tạo một vành đủ rộng để đội
 	// trưởng nhích vài bước không làm bot lên/xuống ngựa liên tục. Khoảng cách
 	// phải đo tới SLOT đã phân công, không đo tới đội trưởng; nếu không tanker có
 	// thể dừng ngay phía sau chỉ vì đã lọt vào bán kính chung.
 	nearSlack := max(16.0, min(f.config.ArriveRadius, float64(mapdata.CellSize)))
 	resumeRadius := nearSlack * 2
-	inNearRange := slotGap <= nearSlack || (f.leaderNear && slotGap <= resumeRadius)
+	// Measure and repath against the point Mover can really reach. A formation
+	// slot inside an obstacle may be repaired onto the follower's current cell;
+	// comparing against the raw slot would then emit FOLLOW_MOVE forever while
+	// Mover correctly produces no route.
+	//
+	// Việc nắn phải bị chặn trong đúng một vành quanh slot. Bán kính nắn mặc
+	// định là 24 ô (768 MPS) trong khi slot chỉ cách đội trưởng 90–183 MPS, nên
+	// vòng xoáy repair() được phép nhảy xa gấp bốn lần khoảng cách đội hình và
+	// rơi vào bất cứ ô trống nào gặp trước — thường là chính ô bot đang đứng.
+	// Khi đó slot_gap ≈ 0 và bot kết luận "đã vào đội hình" trong lúc đội trưởng
+	// còn cách hàng trăm MPS: 8.535/8.723 lần FOLLOW_IN_RANGE trong log
+	// 27/08/2026 (97,8%, trên 28 nhân vật) là ca này. Nắn quá vành thì coi như
+	// KHÔNG nắn được và bám thẳng theo đội trưởng; slot sẽ tính lại đúng khi bot
+	// tiến gần.
+	slotRepairRadius := max(nearSlack, formationDistance/2)
+	slotReachable := true
+	if fixed, ok := f.mover.normalizedNearbyDestination(
+		f.world.MapTemplateID(), target, slotRepairRadius); ok {
+		target = fixed
+	} else {
+		slotReachable = false
+	}
+	slotGap := mapdata.Distance(selfPoint, target)
+	inNearRange := slotReachable &&
+		(slotGap <= nearSlack || (f.leaderNear && slotGap <= resumeRadius))
 	if inNearRange {
 		f.leaderNear = true
 		if f.mover.Busy() {
@@ -493,10 +511,10 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 		// Chỉ giữ dưới đất khi đang thực sự chiến đấu và route không thi triển
 		// được trên ngựa. Đi tới điểm đứng trong thành không được đổi mount state.
 		if f.combatActive && !f.mountedCombatAllowed {
-			f.mover.HoldDismounted("leader_near")
+			f.mover.HoldDismounted(DismountOwnerFollow, "leader_near")
 			f.mover.Dismount(now, "leader_near")
 		} else {
-			f.mover.ReleaseDismountHold("formation_no_dismount")
+			f.mover.ReleaseDismountHold(DismountOwnerFollow, "formation_no_dismount")
 		}
 		f.log.Debug("FOLLOW_IN_RANGE",
 			"leader", leaderName,
@@ -510,6 +528,15 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 	// hiệu lực ngay tại đây — không đợi tới lúc goTo chạy, vì chặng mới có thể
 	// bị hoãn vì lease hoặc trần packet.
 	f.clearLeaderNear("leader_far")
+	// Không nắn được slot trong vành cho phép thì bám thẳng theo đội trưởng: bot
+	// tiến gần trước đã, slot đội hình sẽ tính lại và với tới được khi khoảng
+	// cách rút ngắn. KHÔNG đụng vào f.lastRepath ở đây — mốc đó thuộc về cổng
+	// tính lại đường ngay bên dưới, đặt sớm ở đây thì cổng luôn thấy "vừa tính
+	// lại xong" và follower không bao giờ đổi đích giữa chặng.
+	if !slotReachable {
+		target = f.mover.normalizedDestination(f.world.MapTemplateID(), leaderPoint)
+		slotGap = mapdata.Distance(selfPoint, target)
+	}
 	if goal, hasGoal := f.mover.Goal(); f.mover.Busy() && hasGoal {
 		// Ngưỡng tính lại đường nới rộng theo khoảng cách còn lại. Ở xa 4000 MPS
 		// thì đội trưởng nhích 300 MPS chẳng đổi được hướng đi, tính lại chỉ tốn
@@ -1104,7 +1131,7 @@ func (b *Bot) followLeaderYieldsToEngagedCombat(snapshot ServerSnapshot, now tim
 	// Cùng một thước với cổng ra đòn (90% tầm chiêu): nhường làn ở 100% tầm mà
 	// tay chỉ bắn ở 90% là nhân vật đứng chết ở vành ngoài không làm gì cả.
 	castRange := phase6ClientCastRangeMPS(
-		phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route))
+		phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level))
 	if phase6DistanceSquared(self.Position, target.Position) >
 		phase6DistanceSquaredLimit(castRange) {
 		return false

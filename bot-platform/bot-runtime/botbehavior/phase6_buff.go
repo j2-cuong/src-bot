@@ -2,6 +2,7 @@ package botbehavior
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -133,7 +134,7 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 	}
 	period := phase6AuraPeriod(snapshot, rule.SkillID, b.sessionObserverGeneration(), b.phase6AuraRevision)
 	if b.phase6AuraPendingRequestID != "" {
-		if b.phase6AuraPendingSkillID != rule.SkillID {
+		if b.phase6AuraPendingSkillID != rule.SkillID || b.phase6AuraRequestStale(snapshot) {
 			b.clearPhase6AuraPending()
 		} else {
 			requestID := b.phase6AuraPendingRequestID
@@ -159,19 +160,19 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 				return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "aura_server_rejected",
 					BlockReason: detail, NextEligibleAt: context.Now.Add(b.phase6AuraRetryDelay()), PeriodKey: period}
 			}
-			if tracking == adminOperationTrackingMissing &&
-				!context.Now.Before(b.phase6AuraPendingDeadline) {
-				b.log.Event("AURA_SELECT_RESULT", "status", "missing", "skill_id", rule.SkillID,
-					"request_id", requestID, "reason", "admin_request_missing",
+			if !context.Now.Before(b.phase6AuraPendingDeadline) {
+				b.log.Event("AURA_SELECT_RESULT", "status", "wait_expired", "skill_id", rule.SkillID,
+					"request_id", requestID, "reason", phase6AuraTrackingReason(tracking),
 					"period", period, "outbound", false)
 				b.clearPhase6AuraPending()
-				return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "aura_request_missing",
-					BlockReason: "admin_request_missing", NextEligibleAt: context.Now.Add(b.phase6AuraRetryDelay()),
-					PeriodKey: period}
+				return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "aura_receipt_wait_expired",
+					BlockReason: phase6AuraTrackingReason(tracking),
+					NextEligibleAt: context.Now.Add(b.phase6AuraRetryDelay()), PeriodKey: period}
 			}
-			return TaskEvaluation{Status: TaskStatusDoneForPeriod,
+			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
 				TriggerReason: "aura_receipt_pending", BlockReason: "admin_receipt_pending",
-				PeriodKey: period, Result: "server_request_pending"}
+				NextEligibleAt: b.phase6AuraPendingDeadline,
+				PeriodKey:      period, Result: "server_request_pending"}
 		}
 	}
 	if context.State.Status == TaskStatusDoneForPeriod && context.State.PeriodKey == period {
@@ -217,7 +218,7 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 	}
 	period := phase6AuraPeriod(snapshot, rule.SkillID, b.sessionObserverGeneration(), b.phase6AuraRevision)
 	if b.phase6AuraPendingRequestID != "" {
-		if b.phase6AuraPendingSkillID != rule.SkillID {
+		if b.phase6AuraPendingSkillID != rule.SkillID || b.phase6AuraRequestStale(snapshot) {
 			b.clearPhase6AuraPending()
 		} else {
 			requestID := b.phase6AuraPendingRequestID
@@ -243,19 +244,19 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 				return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "aura_server_rejected",
 					BlockReason: detail, NextEligibleAt: context.Now.Add(b.phase6AuraRetryDelay()), PeriodKey: period}
 			}
-			if tracking == adminOperationTrackingMissing &&
-				!context.Now.Before(b.phase6AuraPendingDeadline) {
-				b.log.Event("AURA_SELECT_RESULT", "status", "missing", "skill_id", rule.SkillID,
-					"request_id", requestID, "reason", "admin_request_missing",
+			if !context.Now.Before(b.phase6AuraPendingDeadline) {
+				b.log.Event("AURA_SELECT_RESULT", "status", "wait_expired", "skill_id", rule.SkillID,
+					"request_id", requestID, "reason", phase6AuraTrackingReason(tracking),
 					"period", period, "outbound", false)
 				b.clearPhase6AuraPending()
-				return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "aura_request_missing",
-					BlockReason: "admin_request_missing", NextEligibleAt: context.Now.Add(b.phase6AuraRetryDelay()),
-					PeriodKey: period}
+				return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "aura_receipt_wait_expired",
+					BlockReason: phase6AuraTrackingReason(tracking),
+					NextEligibleAt: context.Now.Add(b.phase6AuraRetryDelay()), PeriodKey: period}
 			}
-			return TaskStepResult{Status: TaskStatusDoneForPeriod,
+			return TaskStepResult{Status: TaskStatusWaitingReceipt,
 				TriggerReason: "aura_receipt_pending", BlockReason: "admin_receipt_pending",
-				PeriodKey: period, Result: "server_request_pending"}
+				NextEligibleAt: b.phase6AuraPendingDeadline,
+				PeriodKey:      period, Result: "server_request_pending"}
 		}
 	}
 	if context.State.Status == TaskStatusDoneForPeriod && context.State.PeriodKey == period {
@@ -291,6 +292,7 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 	b.phase6AuraPendingSkillID = rule.SkillID
 	b.phase6AuraPendingPeriod = period
 	b.phase6AuraPendingDeadline = context.Now.Add(b.phase6AuraRequestWait())
+	b.phase6AuraPendingLifecycle = snapshot.Character.LifecycleGeneration
 	b.log.Event("AURA_SELECT_SENT", "skill_id", rule.SkillID, "skill_name", rule.SkillName,
 		"request_id", requestID,
 		"combat_generation", snapshot.Character.CombatGeneration,
@@ -417,6 +419,174 @@ func (b *Bot) notePhase6AuraNeedsRefresh(snapshot ServerSnapshot, now time.Time)
 	b.markPhase6AuraUrgent()
 }
 
+// phase6AuraStateWindow là nhịp gộp của AURA_STATE_FLICKER. Từng lần nhấp nháy
+// kéo dài 1–2 giây nên ghi rời từng lần sẽ ra hàng chục dòng mỗi phút cho mỗi
+// nhân vật; gộp 30 giây một dòng vẫn đủ dựng lại bức tranh mà cả hạm đội chỉ
+// thêm khoảng hai dòng mỗi giây.
+const phase6AuraStateWindow = 30 * time.Second
+
+// phase6AuraEngineRefreshPeriod và phase6AuraEngineStateTime là hai hằng số của
+// ENGINE, không phải của bot:
+//
+//	knpc.cpp:99    #define GAME_NORMALAURA_UPDATE_TIME (GAME_FPS * 2)
+//	knpc.cpp:1348  else if (!(m_LoopFrames % GAME_NORMALAURA_UPDATE_TIME))
+//	                   m_SkillList.CastAuraSkill(...)
+//	kfightskill.cpp:221  if (IsAura() && nStateTime < INT(2.5 * GAME_FPS))
+//	                         nStateTime = (INT)(2.5*GAME_FPS);
+//
+// Server đắp lại aura mỗi 2,0 giây trong khi trạng thái sống 2,5 giây — dự
+// phòng vỏn vẹn 0,5 giây. Mất frame, hoặc một lần CastAuraSkill bị CanCastSkill
+// từ chối, là trạng thái hết hạn trước nhịp kế tiếp và người chơi thấy aura tắt
+// 1–2 giây rồi bật lại. Aura không tốn mana (CostValue=0 trong skill.txt) nên
+// cạn nội lực KHÔNG phải nguyên nhân.
+const (
+	phase6AuraEngineRefreshPeriod = 2 * time.Second
+	phase6AuraEngineStateTime     = 2500 * time.Millisecond
+)
+
+// observePhase6AuraState đo trạng thái aura của CHÍNH bot ngay trên đường PK.
+//
+// Mỗi lần server đắp lại aura là một gói 135 gửi riêng cho người nhận, nên
+// khoảng cách giữa hai lần ObservedAt tăng chính là nhịp đắp thật của engine.
+// Khoảng đó vượt quá thời lượng trạng thái nghĩa là aura đã tắt trong lúc chờ —
+// đúng cái nhấp nháy quan sát được bằng mắt. Hàm này chỉ ĐO, không sửa gì và
+// không chặn gì.
+func (b *Bot) observePhase6AuraState(snapshot ServerSnapshot, now time.Time) {
+	if b == nil || b.log == nil || !b.config.ProgressionAuraEnabled {
+		return
+	}
+	character := snapshot.Character
+	if !character.IdentityKnown || character.NpcID == 0 || !snapshot.Combat.Known {
+		return
+	}
+	// Theo dõi hiệu ứng nhìn thấy của CẢ TỔ ĐỘI trước, không phụ thuộc bot có
+	// aura hay không: 7 trên 18 route vốn không có aura, mà một Ma Nhẫn đứng
+	// trong PT vẫn quan sát được aura của đồng đội qua gói broadcast.
+	b.refreshAuraVisualWatch(snapshot)
+	rule, exists := phase6AuraRule(character.Faction, character.Route)
+	if !exists {
+		b.logPhase6AuraFlicker(gsfightplan.BuffRule{}, gscombat.TrackedState{}, false, character, now)
+		return
+	}
+	if rule.SkillID != b.phase6AuraStateSkillID {
+		b.resetPhase6AuraStateProbe(rule.SkillID, now)
+	}
+	state, found := phase6TrackedStateOf(snapshot.Combat.States, character.NpcID, rule)
+	present := found && state.Knowledge == gscombat.StatePresent
+	if present && state.ObservedAt.After(b.phase6AuraStateSeenAt) {
+		if !b.phase6AuraStateSeenAt.IsZero() {
+			gap := state.ObservedAt.Sub(b.phase6AuraStateSeenAt)
+			b.phase6AuraRefreshCount++
+			if gap > b.phase6AuraRefreshMaxGap {
+				b.phase6AuraRefreshMaxGap = gap
+			}
+			// Khoảng đắp dài hơn thời lượng trạng thái: aura đã tắt trong quãng
+			// giữa. Đây là bằng chứng trực tiếp nhất, không cần suy đoán.
+			if gap > phase6AuraEngineStateTime {
+				lapse := gap - phase6AuraEngineStateTime
+				b.phase6AuraStateLapses++
+				b.phase6AuraStateLapseTime += lapse
+				if lapse > b.phase6AuraStateLapseMax {
+					b.phase6AuraStateLapseMax = lapse
+				}
+			}
+		}
+		b.phase6AuraStateSeenAt = state.ObservedAt
+	}
+	// Tracker báo mất hẳn (gói gỡ, hoặc invalidate sau chết/đổi region) là một
+	// lần tắt khác hẳn với lỡ nhịp, đếm riêng qua mốc phase6AuraStateGoneAt.
+	if b.phase6AuraStatePresent && !present {
+		b.phase6AuraStateGoneAt = now
+	}
+	if !b.phase6AuraStatePresent && present && !b.phase6AuraStateGoneAt.IsZero() {
+		lapse := now.Sub(b.phase6AuraStateGoneAt)
+		b.phase6AuraStateLapses++
+		b.phase6AuraStateLapseTime += lapse
+		if lapse > b.phase6AuraStateLapseMax {
+			b.phase6AuraStateLapseMax = lapse
+		}
+		b.phase6AuraStateGoneAt = time.Time{}
+	}
+	b.phase6AuraStatePresent = present
+	b.logPhase6AuraFlicker(rule, state, present, character, now)
+}
+
+// logPhase6AuraFlicker gộp một cửa sổ quan sát thành đúng một dòng. Chạy cả khi
+// bot không có aura, vì nhóm visual_* vẫn nói về hiệu ứng của tổ đội.
+func (b *Bot) logPhase6AuraFlicker(rule gsfightplan.BuffRule, state gscombat.TrackedState,
+	present bool, character CharacterSnapshot, now time.Time) {
+
+	if b.phase6AuraStateWindowAt.IsZero() {
+		b.phase6AuraStateWindowAt = now
+		return
+	}
+	if now.Sub(b.phase6AuraStateWindowAt) < phase6AuraStateWindow {
+		return
+	}
+	leftMS := 0
+	if present && !state.ExpiresAt.IsZero() {
+		leftMS = int(state.ExpiresAt.Sub(now).Milliseconds())
+	}
+	b.log.Event("AURA_STATE_FLICKER",
+		"skill_id", rule.SkillID, "skill_name", rule.SkillName,
+		"present", present, "state_skill_id", state.Key.SkillID,
+		"refreshes", b.phase6AuraRefreshCount,
+		"expected_refresh_ms", int(phase6AuraEngineRefreshPeriod.Milliseconds()),
+		"state_time_ms", int(phase6AuraEngineStateTime.Milliseconds()),
+		"max_refresh_gap_ms", int(b.phase6AuraRefreshMaxGap.Milliseconds()),
+		"lapses", b.phase6AuraStateLapses,
+		"lapse_total_ms", int(b.phase6AuraStateLapseTime.Milliseconds()),
+		"lapse_max_ms", int(b.phase6AuraStateLapseMax.Milliseconds()),
+		"left_ms", leftMS,
+		// Nhóm visual_* đo đúng thứ người đứng cạnh NHÌN THẤY, trên cả tổ đội,
+		// đọc từ gói broadcast s2c_syncnpcstate — xem phase6_aura_visual.go.
+		"visual_watched", len(b.phase6AuraVisualWatch),
+		"visual_flickers", b.phase6AuraVisualFlickers,
+		"visual_max_gap_ms", int(b.phase6AuraVisualMaxGap.Milliseconds()),
+		"visual_worst_effect_id", b.phase6AuraVisualWorstID,
+		"visual_worst_npc_id", b.phase6AuraVisualWorstNpc,
+		"window_s", int(now.Sub(b.phase6AuraStateWindowAt).Seconds()),
+		"map_id", character.MapID, "outbound", false)
+	b.phase6AuraStateWindowAt = now
+	b.phase6AuraVisualFlickers = 0
+	b.phase6AuraVisualMaxGap = 0
+	b.phase6AuraVisualWorstID = 0
+	b.phase6AuraVisualWorstNpc = 0
+	b.phase6AuraRefreshCount = 0
+	b.phase6AuraRefreshMaxGap = 0
+	b.phase6AuraStateLapses = 0
+	b.phase6AuraStateLapseTime = 0
+	b.phase6AuraStateLapseMax = 0
+}
+
+func (b *Bot) resetPhase6AuraStateProbe(skillID int32, now time.Time) {
+	b.phase6AuraStateSkillID = skillID
+	b.phase6AuraStateSeenAt = time.Time{}
+	b.phase6AuraStatePresent = false
+	b.phase6AuraStateGoneAt = time.Time{}
+	b.phase6AuraStateWindowAt = now
+	b.phase6AuraRefreshCount = 0
+	b.phase6AuraRefreshMaxGap = 0
+	b.phase6AuraStateLapses = 0
+	b.phase6AuraStateLapseTime = 0
+	b.phase6AuraStateLapseMax = 0
+}
+
+// phase6TrackedStateOf tìm bản ghi trạng thái của affectedID cho một luật buff,
+// khớp theo cả ID skill cha lẫn các ID skill hiệu ứng.
+func phase6TrackedStateOf(states []gscombat.TrackedState, affectedID uint32,
+	rule gsfightplan.BuffRule) (gscombat.TrackedState, bool) {
+
+	skills := phase6BuffStateSkillIDs(rule)
+	for _, state := range states {
+		if state.Key.AffectedID == affectedID &&
+			phase6EffectSkillMatches(skills, state.Key.SkillID) {
+			return state, true
+		}
+	}
+	return gscombat.TrackedState{}, false
+}
+
 func phase6AuraRule(faction, route uint8) (gsfightplan.BuffRule, bool) {
 	routeKey := fmt.Sprintf("%d:%d", faction, route)
 	for _, rule := range gsfightplan.Canonical().Buffs {
@@ -439,6 +609,35 @@ func (b *Bot) clearPhase6AuraPending() {
 	b.phase6AuraPendingSkillID = 0
 	b.phase6AuraPendingPeriod = ""
 	b.phase6AuraPendingDeadline = time.Time{}
+	b.phase6AuraPendingLifecycle = 0
+}
+
+// phase6AuraTrackingReason đặt tên cho lý do một lần chờ biên nhận aura hết
+// hạn. Cả ba trạng thái theo dõi đều phải chịu chung một hạn chót: bản cũ chỉ
+// bỏ cuộc với Missing, nên một hàng lệnh đứng ở Pending/Unknown giữ aura ở
+// trạng thái "đang chờ" vĩnh viễn — đúng ca duy nhất còn kẹt trong
+// bot-control/bot_ops.tsv ngày 27/08/2026.
+func phase6AuraTrackingReason(tracking adminOperationTracking) string {
+	switch tracking {
+	case adminOperationTrackingMissing:
+		return "admin_request_missing"
+	case adminOperationTrackingReceipt:
+		return "admin_receipt_present"
+	default:
+		return "admin_receipt_never_arrived"
+	}
+}
+
+// phase6AuraRequestStale cho biết request đang chờ đã lạc ngữ cảnh vòng đời:
+// nhân vật chết rồi hồi sinh hoặc đổi GameServer sau khi request đã bay đi.
+// Trạng thái aura phía server lúc đó không còn chắc chắn như lúc gửi, nên chờ
+// biên nhận của request cũ là chờ một câu trả lời cho một nhân vật cũ.
+func (b *Bot) phase6AuraRequestStale(snapshot ServerSnapshot) bool {
+	if b == nil || b.phase6AuraPendingRequestID == "" || b.phase6AuraPendingLifecycle == 0 {
+		return false
+	}
+	lifecycle := snapshot.Character.LifecycleGeneration
+	return lifecycle != 0 && lifecycle != b.phase6AuraPendingLifecycle
 }
 
 func (b *Bot) phase6AuraUrgent() bool {
@@ -644,15 +843,21 @@ func (b *Bot) stepPhase6Buff(id TaskID, context TaskStepContext) TaskStepResult 
 			BlockReason: "packet_sent_without_trackable_attempt", Result: "failed_safe"}
 	}
 	attempt = updated
-	if cooldown := b.phase6BuffCooldown(rule.SkillID, level); cooldown > 0 {
+	refresh := b.phase6BuffRefreshInterval(rule.SkillID, level)
+	if refresh > 0 {
 		// Do not start the local cooldown until opcode 93 confirms the cast.
 		b.phase6BuffPendingSkillID = rule.SkillID
-		b.phase6BuffPendingCooldown = cooldown
+		b.phase6BuffPendingCooldown = refresh
 	}
 	b.log.Event("BUFF_CAST_SENT",
 		"attempt_id", attempt.ID, "kind", label, "skill_id", rule.SkillID,
 		"skill_name", rule.SkillName, "skill_level", level,
 		"target_npc_id", snapshot.Character.NpcID, "combat_generation", attempt.Signature.Generation,
+		// state_time_s và cooldown_s để lần chạy sau kiểm được ngay tại log rằng
+		// nhịp đắp đi theo thời lượng trạng thái chứ không theo hồi chiêu.
+		"state_time_s", int(phase6BuffStateDuration(rule.SkillID, level).Seconds()),
+		"cooldown_s", int(b.phase6BuffCooldown(rule.SkillID, level).Seconds()),
+		"refresh_s", int(refresh.Seconds()),
 		"state_source", rule.StateSource, "outbound", true)
 	return TaskStepResult{
 		Status: TaskStatusWaitingReceipt, TriggerReason: "buff_packet_sent",
@@ -761,9 +966,14 @@ func (b *Bot) phase6BuffPick(snapshot ServerSnapshot, kind gsfightplan.BuffKind,
 	if kind == gsfightplan.BuffTeam && !b.phase6PartyBuffGateOpen(snapshot, now) {
 		if b.phase6BuffHoldLogAt.IsZero() || now.Sub(b.phase6BuffHoldLogAt) >= phase6BuffHoldLogInterval {
 			b.phase6BuffHoldLogAt = now
+			// present/same_map là hai con số phân biệt "đội chưa hình thành" với
+			// "đội đủ người mà bot chưa thấy ai": nếu không ghi ra thì lần soak
+			// sau lại chỉ có party_size và vẫn phải đoán.
+			present, sameMap := b.phase6PartyBuffPresence(snapshot)
 			b.log.Event("BUFF_HELD_TEAM_INCOMPLETE",
 				"party_size", phase6AuthoritativePartySize(snapshot),
 				"expected_size", phase6BuffPartyTeamSize, "map_id", character.MapID,
+				"present", present, "same_map", sameMap,
 				"outbound", false)
 		}
 		return empty, 0, TaskStatusWaitingExternal, "party_gate_closed"
@@ -868,48 +1078,59 @@ func (b *Bot) phase6BuffPick(snapshot ServerSnapshot, kind gsfightplan.BuffKind,
 // thấy gói 135 cho skill đó nghĩa là chưa có trạng thái — đáng gửi lần đầu.
 // StateUnknown sau chết/hồi sinh phải chờ hết cửa sổ StateSyncWindow (spec
 // 06 §2.3: StateUnknown không phải StateAbsent).
+//
+// BẰNG CHỨNG CHỈ CÓ THỂ LÀ TRẠNG THÁI CỦA CHÍNH BOT. Gói 135
+// (s2c_syncstateeffect) được server gửi theo đường một-một tới đúng người nhận
+// trạng thái, không phát theo region hay theo tổ đội — xem hai nơi phát duy
+// nhất trong old_src/gameworld/coregroup/framework/knpc.cpp (dòng 7004 khi
+// thêm/cập nhật, dòng 9982 khi gỡ), cả hai đều
+// SendData(Player[m_nPlayerIdx].m_nNetConnectIdx, ...) với m_nPlayerIdx là NPC
+// ĐANG NHẬN state. Vì vậy snapshot.Combat.States không bao giờ chứa bản ghi của
+// đồng đội, và bản cũ — vốn chỉ hỏi trạng thái của đồng đội với buff tổ đội —
+// luôn kết luận "thiếu" ngay sau khi cast thành công.
+//
+// Với buff tổ đội, trạng thái quan sát được nằm trên chính người cast dưới ID
+// skill CHA: 177 / 180 / 46 đều Relation=self trong setting/fightskill/skill.txt
+// và có skill_statetime riêng trong script phái (kunlun.lua: qingfengfu và
+// qingfengfu_ally dùng chung {{1,18*180},{20,18*300}}). Skill con "…_Phe ta"
+// (780 / 245 / 239) là phần dành cho đồng đội và không bao giờ hiện ra ở đây.
 func (b *Bot) phase6BuffStateOf(snapshot ServerSnapshot, rule gsfightplan.BuffRule,
 	selfNpcID uint32, now time.Time) phase6BuffStateKind {
-	affectedIDs := []uint32{selfNpcID}
-	if rule.Kind == gsfightplan.BuffTeam {
-		affectedIDs = affectedIDs[:0]
-		for _, member := range snapshot.Organization.Team.Members {
-			if member.PlayerID == 0 || member.PlayerID == snapshot.Character.RoleID {
-				continue
-			}
-			entity, visible := b.world.EntityByPlayerID(member.PlayerID)
-			if !visible || entity.ID == 0 {
-				return buffStateMissing
-			}
-			affectedIDs = append(affectedIDs, entity.ID)
-		}
-		if len(affectedIDs) == 0 {
-			return buffStateMissing
-		}
-	}
-
-	window := false
-	for _, affectedID := range affectedIDs {
-		state := phase6EffectState(snapshot.Combat.States, affectedID, rule, now)
-		if state == buffStateMissing {
-			return buffStateMissing
-		}
-		if state == buffStateWindow {
-			window = true
-		}
-	}
-	if window {
+	if selfNpcID == 0 {
 		return buffStateWindow
 	}
-	return buffStatePresent
+	return phase6EffectState(snapshot.Combat.States, selfNpcID, rule, now)
+}
+
+// phase6BuffRefreshMargin là quãng đệm trước thời điểm hết hạn mà bot bắt đầu
+// đắp lại buff. Nhỏ vừa đủ để không có khoảng trống trạng thái giữa hai lần
+// đắp; không lớn hơn, vì buff còn hạn mà đắp lại chính là hành vi spam đang
+// phải sửa.
+const phase6BuffRefreshMargin = 2 * time.Second
+
+// phase6BuffStateSkillIDs liệt kê những ID skill có thể xuất hiện trong gói 135
+// cho buff này khi quan sát trên CHÍNH bot: skill cha trước (nguồn trạng thái
+// của người cast với buff tổ đội), rồi tới các skill hiệu ứng đã khai báo
+// (nguồn trạng thái của buff bản thân).
+func phase6BuffStateSkillIDs(rule gsfightplan.BuffRule) []int32 {
+	skills := make([]int32, 0, len(rule.EffectSkillIDs)+1)
+	if rule.SkillID != 0 {
+		skills = append(skills, rule.SkillID)
+	}
+	for _, effect := range rule.EffectSkillIDs {
+		if effect != 0 && effect != rule.SkillID {
+			skills = append(skills, effect)
+		}
+	}
+	return skills
 }
 
 func phase6EffectState(states []gscombat.TrackedState, affectedID uint32, rule gsfightplan.BuffRule,
 	now time.Time) phase6BuffStateKind {
 
-	effectSkills := rule.EffectSkillIDs
+	effectSkills := phase6BuffStateSkillIDs(rule)
 	if len(effectSkills) == 0 {
-		effectSkills = []int32{rule.SkillID}
+		return buffStateMissing
 	}
 	for _, state := range states {
 		if state.Key.AffectedID != affectedID || !phase6EffectSkillMatches(effectSkills, state.Key.SkillID) {
@@ -917,6 +1138,13 @@ func phase6EffectState(states []gscombat.TrackedState, affectedID uint32, rule g
 		}
 		switch state.Knowledge {
 		case gscombat.StatePresent:
+			// Thời lượng do server báo (gói 135 LeftFrames) là bằng chứng quyết
+			// định: buff còn hạn thì KHÔNG đắp lại, dù đồng hồ hồi chiêu cục bộ
+			// đã chạy xong. Chỉ khi trạng thái đã chạm mép hết hạn (hoặc gói không
+			// mang thời lượng) mới coi là cần đắp.
+			if !state.ExpiresAt.IsZero() && !now.Before(state.ExpiresAt.Add(-phase6BuffRefreshMargin)) {
+				return buffStateMissing
+			}
 			return buffStatePresent
 		case gscombat.StateRemoved:
 			return buffStateMissing
@@ -931,12 +1159,7 @@ func phase6EffectState(states []gscombat.TrackedState, affectedID uint32, rule g
 }
 
 func phase6EffectSkillMatches(effectSkills []int32, skillID uint16) bool {
-	for _, effectSkill := range effectSkills {
-		if effectSkill == int32(skillID) {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(effectSkills, int32(skillID))
 }
 
 // phase6PartyBuffGateOpen mở khi đội đủ 6 người cùng map, còn sống, và không
@@ -969,8 +1192,24 @@ func (b *Bot) phase6PartyBuffGateOpen(snapshot ServerSnapshot, now time.Time) bo
 	//
 	// Vẫn phải có ít nhất một đồng đội hiện diện, nếu không thì đây là buff đơn
 	// chứ không phải buff tổ đội.
-	present := 0
-	for _, member := range team.Members {
+	present, _ := b.phase6PartyBuffPresence(snapshot)
+	return present > 0
+}
+
+// phase6PartyBuffPresence đếm số đồng đội ĐANG THẤY ĐƯỢC và số đồng đội đang ở
+// cùng map theo sổ tổ đội.
+//
+// Không hiện diện trong ảnh chụp thế giới KHÔNG phải bằng chứng vắng mặt. Thực
+// thể của đồng đội chỉ tới khi họ bước vào cùng region với bot, nên một người
+// cùng map nhưng ở region khác là vô hình — bản cũ trả false ngay tại đó và
+// khoá cổng buff vĩnh viễn, trái với đúng ý định mà chú thích của chính nó nêu
+// ("buff cho năm người đang đứng đây hơn hẳn không buff cho ai"). Đo trên log
+// 27/08/2026: 1.275 lượt BUFF_HELD_TEAM_INCOMPLETE, trong đó 198 lượt ghi
+// party_size=6 expected_size=6 — đủ người trong sổ mà vẫn không ai được buff,
+// và chỉ 6 trên 36 nhân vật từng cast nổi một buff tổ đội.
+func (b *Bot) phase6PartyBuffPresence(snapshot ServerSnapshot) (present, sameMap int) {
+	character := snapshot.Character
+	for _, member := range snapshot.Organization.Team.Members {
 		if member.PlayerID == 0 || member.PlayerID == character.RoleID {
 			continue
 		}
@@ -980,18 +1219,14 @@ func (b *Bot) phase6PartyBuffGateOpen(snapshot ServerSnapshot, now time.Time) bo
 		if member.MapID != 0 && int32(member.MapID) != character.SubWorldID {
 			continue
 		}
-		// World snapshot chỉ chứa thực thể đang ở cùng map với bot, nên một
-		// member "visible" nghĩa là đang ở đây (spec 06 §4: cùng SubWorldID).
+		sameMap++
 		entity, visible := b.world.EntityByPlayerID(member.PlayerID)
 		if !visible || entity.Dead {
-			// Ảnh chụp tổ đội nói người này ở cùng map mà thế giới chưa thấy:
-			// hoặc chưa tới nơi, hoặc vừa chết. Chờ đúng người đó, không chờ cả
-			// những người ở map khác.
-			return false
+			continue
 		}
 		present++
 	}
-	return present > 0
+	return present, sameMap
 }
 
 func phase6BuffSkillLevel(snapshot ServerSnapshot, skillID int32) int32 {
@@ -1007,15 +1242,67 @@ func phase6BuffSkillLevel(snapshot ServerSnapshot, skillID int32) int32 {
 	return 0
 }
 
-// phase6BuffCooldown đọc hồi chiêu của skill từ đường cong sinh từ setting
-// server (đơn vị giây, gsfightplan.Curve).
-func (b *Bot) phase6BuffCooldown(skillID int32, level int32) time.Duration {
-	// Thanh Phong Phu's generated cooldown is empty, but its authoritative
-	// qingfengfu state lasts at least 180 seconds. Keep a local floor so a
-	// delayed/missing S2C135 state cannot make the bot recast it continuously.
-	if skillID == 177 {
-		return 180 * time.Second
+// phase6BuffRecastFloor là nhịp đắp lại khi KHÔNG tra được thời lượng trạng
+// thái lẫn hồi chiêu. Chỉ là lưới an toàn cuối cùng cho dữ liệu hỏng; mọi buff
+// có mặt trong bảng đều đi bằng thời lượng trạng thái thật.
+const phase6BuffRecastFloor = 60 * time.Second
+
+// phase6BuffRefreshInterval trả về khoảng cách giữa hai lần đắp buff.
+//
+// Con số đúng là THỜI LƯỢNG TRẠNG THÁI (skill_statetime của script phái), trừ
+// đi một quãng đệm để không hở trạng thái — không phải hồi chiêu. Hai đại lượng
+// này khác nhau tới hơn mười lần: Thanh Phong Phù (177) có cooldown 15 giây
+// (TimePerCast 270 frame) nhưng trạng thái kéo dài 180 giây ở cấp 1 và 305 giây
+// ở cấp 21. Lấy hồi chiêu làm nhịp đắp chính là lỗi "buff liên tục" đang phải
+// sửa; đây cũng là chỗ trần cứng "skill 177 → 180 giây" từng được chèn vào để
+// che, và giờ không còn cần nữa vì con số thật đã có trong bảng.
+//
+// Hồi chiêu vẫn là cận dưới: server từ chối cast sớm hơn khoảng đó.
+func (b *Bot) phase6BuffRefreshInterval(skillID int32, level int32) time.Duration {
+	cooldown := b.phase6BuffCooldown(skillID, level)
+	stateTime := phase6BuffStateDuration(skillID, level)
+	if stateTime <= 0 {
+		if cooldown > 0 {
+			return max(cooldown, phase6BuffRecastFloor)
+		}
+		return phase6BuffRecastFloor
 	}
+	refresh := max(stateTime-phase6BuffRefreshMargin, cooldown)
+	if refresh <= 0 {
+		return phase6BuffRecastFloor
+	}
+	return refresh
+}
+
+// phase6BuffStateDuration đọc thời lượng trạng thái (giây) của skill từ đường
+// cong sinh từ script phái, nội suy theo cấp chiêu.
+func phase6BuffStateDuration(skillID int32, level int32) time.Duration {
+	curve, ok := gsfightplan.Canonical().Curve(skillID)
+	if !ok || len(curve.StateTime) == 0 {
+		return 0
+	}
+	seconds := curve.StateTimeAt(phase6BuffClampLevel(curve.StateTime, level))
+	if seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds * float64(time.Second))
+}
+
+func phase6BuffClampLevel(points []gsfightplan.CurvePoint, level int32) uint8 {
+	clamped := uint8(level)
+	if level < 1 {
+		clamped = 1
+	}
+	if last := points[len(points)-1].Level; level > int32(last) {
+		clamped = last
+	}
+	return clamped
+}
+
+// phase6BuffCooldown đọc hồi chiêu của skill từ đường cong sinh từ setting
+// server (đơn vị giây, gsfightplan.Curve). Đây là cận dưới do server áp, KHÔNG
+// phải nhịp đắp lại — xem phase6BuffRefreshInterval.
+func (b *Bot) phase6BuffCooldown(skillID int32, level int32) time.Duration {
 	data := gsfightplan.Canonical()
 	curve, ok := data.Curve(skillID)
 	if !ok || len(curve.Cooldown) == 0 {

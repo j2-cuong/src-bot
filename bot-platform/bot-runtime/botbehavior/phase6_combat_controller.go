@@ -198,6 +198,30 @@ func (b *Bot) registerPhase6CombatApproachTask() error {
 	})
 }
 
+// phase6ApproachRangeMPS là khoảng cách mà nhánh TIẾN VÀO phải đi tới, tính
+// theo biên an toàn 90% của client gốc.
+//
+// Không dùng thẳng tầm của chiêu đang sẵn sàng. Chiêu sẵn sàng chỉ nói "đứng
+// đây bắn được cái này"; chỗ đứng phải trả lời "đứng đây thì chạy được CẢ vòng
+// chiêu". Hai câu đó lệch nhau nhiều nhất ở route cận chiến có một chiêu khống
+// chế tầm xa mở đầu — xem phase6RouteEngageRangeMPS để biết số liệu của
+// Thiên Vương Thương.
+//
+// Chỉ được siết VÀO, không bao giờ nới RA: dừng gần hơn tầm chiêu thì mọi cổng
+// ra đòn đều thoả, còn dừng xa hơn chính là công thức livelock "chân dừng ở
+// vành ngoài, tay không bao giờ bắn".
+func phase6ApproachRangeMPS(plan Phase6CastPlan, faction, route, level uint8) uint32 {
+	castRange := phase6ClientCastRangeMPS(plan.RangeMPS)
+	engage := phase6RouteEngageRangeMPS(faction, route, level)
+	if engage == 0 {
+		return castRange
+	}
+	if engageRange := phase6ClientCastRangeMPS(engage); engageRange < castRange {
+		return engageRange
+	}
+	return castRange
+}
+
 func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation {
 	snapshot, ok := taskServerSnapshot(context.Snapshot)
 	if !ok {
@@ -234,10 +258,11 @@ func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation 
 	// tiến vào công nhận "đã trong tầm" ở 100% tầm mà nhánh ra đòn chỉ chấp nhận
 	// 90%, thì chân dừng ở vành ngoài còn tay thì không bao giờ bắn — hai thước
 	// đo lệch nhau, đúng kiểu livelock đã gặp ở các vòng trước.
-	if plan.IgnoreDistance || distance <= phase6DistanceSquaredLimit(
-		phase6ClientCastRangeMPS(plan.RangeMPS)) {
+	approachRange := phase6ApproachRangeMPS(plan, snapshot.Character.Faction,
+		snapshot.Character.Route, snapshot.Character.Level)
+	if plan.IgnoreDistance || distance <= phase6DistanceSquaredLimit(approachRange) {
 		if snapshot.Character.MountedKnown && snapshot.Character.Mounted &&
-			!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route) {
+			!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) {
 			return taskReadyWithLeases("combat_dismount_due", []LeaseKind{LeaseMovement})
 		}
 		if b.mover != nil && b.mover.Busy() {
@@ -319,8 +344,9 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 	// tiến vào công nhận "đã trong tầm" ở 100% tầm mà nhánh ra đòn chỉ chấp nhận
 	// 90%, thì chân dừng ở vành ngoài còn tay thì không bao giờ bắn — hai thước
 	// đo lệch nhau, đúng kiểu livelock đã gặp ở các vòng trước.
-	if plan.IgnoreDistance || distance <= phase6DistanceSquaredLimit(
-		phase6ClientCastRangeMPS(plan.RangeMPS)) {
+	approachRange := phase6ApproachRangeMPS(plan, snapshot.Character.Faction,
+		snapshot.Character.Route, snapshot.Character.Level)
+	if plan.IgnoreDistance || distance <= phase6DistanceSquaredLimit(approachRange) {
 		// Once pursuit has started, reaching cast range is not permission to cut
 		// the run short. Finish the admitted movement first; casting starts only
 		// on a later scheduler pass after Mover is idle and the lease is released.
@@ -350,10 +376,10 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 		}
 		b.phase6ApproachSettleSince = time.Time{}
 		if b.mover != nil && b.mover.MountedKnown() && b.mover.Mounted() &&
-			!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route) {
+			!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) {
 			// Dismount only after reaching cast range; doing it while approaching
 			// would make the generic mover mount again before sending its run leg.
-			b.mover.DismountAndHold(now, "combat_cast_range")
+			b.mover.DismountAndHold(now, DismountOwnerCombat, "combat_cast_range")
 			return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "combat_dismount_pending",
 				NextEligibleAt: now.Add(taskPollInterval), PendingOperation: "combat_dismount",
 				RetainLeases: []LeaseKind{LeaseMovement}}
@@ -376,9 +402,8 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "combat_leash_break"}
 	}
 	character := snapshot.Character
-	castRange := phase6ClientCastRangeMPS(plan.RangeMPS)
 	destination, ok := b.phase6CombatApproachDestination(character.Position, plan.Target.Position,
-		castRange)
+		approachRange)
 	if !ok {
 		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "combat_position_unstable",
 			BlockReason: "self_or_target_position_invalid"}
@@ -390,8 +415,13 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 		if _, anchor, _, _, anchorKnown := b.phase6CombatLeaderAnchor(
 			snapshot, now, self, b.world.Revision()); anchorKnown {
 
+			// Điểm dừng tính theo approachRange (siết vào), nhưng câu hỏi "đứng
+			// trên vành có với tới không" phải hỏi bằng tầm của chính chiêu sắp
+			// bắn. Hỏi bằng approachRange thì một con quái mà chiêu tầm xa vẫn
+			// bắn tới bị loại oan, và route cận chiến có chiêu mở đầu tầm xa mất
+			// sạch lớp mục tiêu ở rìa bãi.
 			clamped, reachable := b.phase6ClampApproachToMoveLeash(anchor, destination,
-				plan.Target.Position, castRange, moveLeash)
+				plan.Target.Position, phase6ClientCastRangeMPS(plan.RangeMPS), moveLeash)
 			if !reachable {
 				// Loại tạm thay vì đứng chờ: bộ chọn mục tiêu dùng dây xích RỘNG
 				// hơn nên nó sẽ đề cử lại đúng con này ở nhịp sau, và hai thước đo
@@ -406,7 +436,8 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 					"target_npc_id", plan.Target.ID,
 					"anchor_x", anchor.X, "anchor_y", anchor.Y,
 					"leash_mps", int(moveLeash),
-					"cast_range_mps", castRange, "outbound", false)
+					"cast_range_mps", phase6ClientCastRangeMPS(plan.RangeMPS),
+					"approach_range_mps", approachRange, "outbound", false)
 				return TaskStepResult{Status: TaskStatusNotApplicable,
 					TriggerReason: "combat_move_leash_break"}
 			}
@@ -421,7 +452,7 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 	// nơi. Mover.finishJourney tự gọi DismountAndHold khi keepMounted = false,
 	// nên tham số false cũ là nguồn xuống ngựa vô cớ thứ hai bên cạnh
 	// combat_cast_range ở trên — và nó bắn cho MỌI route.
-	keepMounted := phase6CanFightMounted(character.Faction, character.Route)
+	keepMounted := phase6CanFightMounted(character.Faction, character.Route, character.Level)
 	goalTarget := destination
 	if b.world != nil {
 		goalTarget = b.mover.normalizedDestination(b.world.MapTemplateID(), destination)
@@ -581,7 +612,7 @@ func (b *Bot) phase6CombatTargetWithinLeaderLeash(snapshot ServerSnapshot, now t
 // cận chiến (ngân sách tiến 700 MPS) và chiêu tầm 640–800, mức 1200 cố định gạt
 // mất đúng lớp quái ở rìa bãi — "phạm vi đánh quái quá hẹp" ở mục 7.
 func (b *Bot) phase6LeashRadius(snapshot ServerSnapshot) uint32 {
-	reach := phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route) +
+	reach := phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) +
 		phase6CombatApproachBudget(snapshot.Character.Faction,
 			snapshot.Character.Route, snapshot.Character.Level)
 	if reach < phase6HardLeashRadius {

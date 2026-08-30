@@ -79,13 +79,29 @@ func (b *Bot) phase6ContextBlockReasonAt(snapshot ServerSnapshot, now time.Time,
 	// Dây xích vẫn là cái phanh: phase6CombatTargetWithinLeaderLeash chặn mọi
 	// mục tiêu ngoài vành quanh đội trưởng, nên "được đánh" không bao giờ biến
 	// thành "được chạy lung tung".
+	combatOwner := b.phase6PriorityCombatOwner(now)
+	// ĐỘI TRƯỞNG ĐANG TRÊN ĐƯỜNG tới toạ độ luyện cấp thì không đánh, chấm hết.
+	//
+	// Đây là luật riêng của LUYỆN CẤP: đi train là phải chạy lên tới toạ độ rồi
+	// mới bắt đầu đánh. Xem TrainingController.TravellingToSpot để biết vì sao
+	// phải hỏi bằng vị trí chứ không hỏi bằng pha, và số liệu của TâyĐộc.
+	//
+	// Phải chặn ở TRƯỚC vế `engaged`: vế đó miễn cổng cho nhân vật đứng yên, mà
+	// giữa hai chặng đường thì Mover rảnh nên nhân vật luôn "đứng yên" đúng vào
+	// lúc bị hỏi.
+	//
+	// PK thì NGƯỢC LẠI và không được đụng tới: thấy địch là đánh ngay. Tống Kim,
+	// world boss, rally và tự vệ đều nằm trong phase6PriorityCombatOwner, nên
+	// chốt này không với tới chúng.
+	if !combatOwner && b.training != nil && b.training.TravellingToSpot(snapshot) {
+		return "training_travel_to_spot"
+	}
 	engaged := stationary || b.phase6InFormationCombatTarget(snapshot, now)
 	// Tập hợp cho một hoạt động (rally bang hội) KHÔNG bao giờ được miễn: ở đó
 	// cả bang phải hành quân theo đội hình, không ai được tạt ngang đánh quái.
 	if b.rallyOwnsMovement() && !b.rallyCombatAdmissionOpen(now) {
 		return "rally_gathering"
 	}
-	combatOwner := b.phase6PriorityCombatOwner(now)
 	// Cổng tập hợp là luật của LUYỆN CẤP và PK thường. Một hoạt động đang chạy
 	// — Tống Kim, world boss, hoặc rally đã mở — CHÍNH NÓ là chủ sở hữu chiến
 	// đấu, và bắt nó chờ đội hình luyện cấp thì khoá chết cả chiến trường.

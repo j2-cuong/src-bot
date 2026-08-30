@@ -2130,6 +2130,12 @@ func effectiveTaskWatchdogTimeout(definition TaskDefinition, _ TaskRuntimeState)
 // attached to CLAIM_CRAFT_MATERIALS after a local watchdog timeout. The old
 // fence is intentionally discarded; the next reconcile creates a fresh bounded
 // fence while the request ID remains the single source of truth.
+//
+// Trần tuyệt đối craftAdminReceiptGiveUp KHÔNG nằm ở đây mà ở nhánh reconcile
+// (task_adapters.go, craft material và craft recipe): mốc chờ neo theo
+// PendingOperation nên reconcile là nơi duy nhất biết "đã chờ request NÀY bao
+// lâu". Nhân bản trần đó vào watchdog chỉ tạo ra hai nguồn sự thật cho cùng một
+// quyết định.
 func preserveCraftMaterialWatchdogCorrelation(oldState TaskRuntimeState,
 	state *TaskRuntimeState, now time.Time) bool {
 	if state == nil || oldState.PendingOperation == "" ||
@@ -2153,7 +2159,6 @@ func preserveCraftMaterialWatchdogCorrelation(oldState TaskRuntimeState,
 	state.OperationFence = TaskOperationFence{}
 	state.RetryFence = TaskRetryFence{}
 	state.SnapshotWakePending = false
-	state.WaitingSince = time.Time{}
 	return true
 }
 

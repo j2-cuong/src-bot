@@ -35,6 +35,10 @@ type Router interface {
 	// NearestWalkable nắn một điểm về ô đi được gần nhất, né cả ô bẫy dịch
 	// chuyển sang map khác.
 	NearestWalkable(mapID int32, point mapdata.Point) (mapdata.Point, bool)
+	// NearestWalkableWithin giống NearestWalkable nhưng chặn bán kính nắn theo
+	// số ô. Dùng cho những điểm mà "nắn đi quá xa" tự nó đã là câu trả lời sai,
+	// ví dụ chỗ đứng trong đội hình.
+	NearestWalkableWithin(mapID int32, point mapdata.Point, radiusCells int) (mapdata.Point, bool)
 	// RandomWalkable chọn một đích đi lang thang trong bán kính cho trước.
 	RandomWalkable(mapID int32, from mapdata.Point, radius float64, random *rand.Rand) (mapdata.Point, bool)
 	// Known cho biết map có dữ liệu địa hình được cấp phép hay không.
@@ -254,12 +258,30 @@ type Mover struct {
 	// lúc server chưa kịp phản hồi.
 	dismountRequestedAt time.Time
 	dismountDeadline    time.Time
-	// dismountHold ghi rằng một controller ĐANG CHỦ Ý cho bot đứng dưới đất
-	// (bám sát đội trưởng, đứng trước NPC tạp hoá...). Không có cờ này thì
-	// ENSURE_MOUNTED nhìn thấy "chưa cưỡi + có ngựa" là lên lại ngay, còn
-	// follower nhịp sau lại cho xuống — bot lên xuống ngựa liên tục tại chỗ.
-	dismountHold       bool
-	dismountHoldReason string
+	// dismountHolds ghi những controller ĐANG CHỦ Ý cho bot đứng dưới đất
+	// (bám sát đội trưởng, đứng trước NPC tạp hoá, đang ra đòn...). Không có nó
+	// thì ENSURE_MOUNTED nhìn thấy "chưa cưỡi + có ngựa" là lên lại ngay, còn
+	// controller kia nhịp sau lại cho xuống — bot lên xuống ngựa liên tục.
+	//
+	// Phải là TẬP HỢP THEO CHỦ SỞ HỮU chứ không phải một cờ chung. Bản cũ dùng
+	// một cờ bool: bên nào gọi ReleaseDismountHold cũng gỡ được chốt của bên
+	// kia. Vòng lặp đo được trên log 30/08/2026 (12:46:44 → 12:47:36, nhân vật
+	// DươngKhang) là:
+	//
+	//	FUTURE_COMBAT_CAST  MOUNT_HOLD reason=combat_cast_mounted -> xuống ngựa
+	//	FOLLOW_LEADER       MOUNT_HOLD_RELEASED reason=leader_far  (gỡ chốt của
+	//	                    chiến đấu, dù nó chẳng liên quan gì tới đội hình)
+	//	ENSURE_MOUNTED      MOUNT_REQUEST ride=true reason=prepare_follow
+	//	FUTURE_COMBAT_CAST  lại thấy đang cưỡi -> lại cho xuống
+	//
+	// Chu kỳ 1,1–2,7 giây, chạy suốt phiên: 286 lệnh ngựa của DươngKhang và 392
+	// của CôngTônChỉ trong 35 phút, đối lại 1–23 lệnh của bốn người còn lại
+	// trong cùng tổ đội. Đó đúng là "lên xuống ngựa liên tục" ở mục 2 và mục 5.
+	//
+	// Với tập hợp theo chủ sở hữu, mỗi bên chỉ gỡ được chốt CỦA MÌNH; chốt chỉ
+	// hết khi mọi lý do đều hết. Lối thoát vẫn còn nguyên: một hành trình DÀI
+	// (goTo) và cú đổi map (Reset) gỡ TẤT CẢ.
+	dismountHolds map[DismountOwner]string
 
 	// regionWindow đếm số region MỚI đã bước vào trong cửa sổ một phút. Đây là
 	// đại lượng đắt nhất với GameServer nên phải khống chế trực tiếp.
@@ -700,6 +722,27 @@ func (m *Mover) normalizedDestination(mapID int32, destination mapdata.Point) ma
 	return destination
 }
 
+// normalizedNearbyDestination nắn một điểm nhưng chỉ chấp nhận kết quả nằm
+// trong bán kính radiusMPS quanh điểm gốc. Dùng khi điểm cần nắn có ý nghĩa
+// hình học chặt — chỗ đứng trong đội hình — nên một điểm nắn cách đó vài trăm
+// MPS không còn là "chỗ đứng đó" nữa mà là một chỗ khác hẳn.
+func (m *Mover) normalizedNearbyDestination(mapID int32, destination mapdata.Point,
+	radiusMPS float64) (mapdata.Point, bool) {
+
+	if m == nil || m.router == nil || !m.router.Known(mapID) {
+		return destination, true
+	}
+	radiusCells := max(int(math.Ceil(radiusMPS/float64(mapdata.CellSize))), 1)
+	fixed, ok := m.router.NearestWalkableWithin(mapID, destination, radiusCells)
+	if !ok {
+		return destination, false
+	}
+	if mapdata.Distance(destination, fixed) > radiusMPS {
+		return destination, false
+	}
+	return fixed, true
+}
+
 func (m *Mover) goToReservedAmbientCell(now time.Time, destination mapdata.Point,
 	keepMounted bool) bool {
 	if m == nil || !m.ambientReserved ||
@@ -751,7 +794,7 @@ func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requ
 	if mapdata.Distance(current, destination) >= moverMountDistanceFloor {
 		// Một hành trình DÀI luôn thắng ý định đứng yên trước đó: lý do giữ bot
 		// dưới đất (đội trưởng ở gần) không còn đúng khi đã có đích mới.
-		m.ReleaseDismountHold("journey_started")
+		m.ReleaseAllDismountHolds("journey_started")
 		m.shortJourney = false
 	} else {
 		m.shortJourney = true
@@ -973,6 +1016,14 @@ func (m *Mover) EnsureMounted(now time.Time) {
 		return
 	}
 	if m.mounted || m.state != stateIdle {
+		return
+	}
+	// Chốt đứng-dưới-đất phải được tôn trọng ngay TẠI ĐÂY, không chỉ ở nhánh
+	// reconcile của ENSURE_MOUNTED: reconcile và step chạy ở hai nhịp khác
+	// nhau, nên một controller đặt chốt xen vào giữa hai nhịp đó vẫn ăn trọn
+	// một lệnh lên ngựa thừa. Đây là nơi DUY NHẤT gửi gói, nên đây mới là chỗ
+	// chốt có hiệu lực thật.
+	if held, _ := m.DismountHeld(); held {
 		return
 	}
 	if m.waitingMountAck {
@@ -1306,42 +1357,100 @@ func (m *Mover) finishJourney(now time.Time, by string) {
 		m.lastArrival, m.lastArrivalKnown = m.goal, true
 	}
 	if !m.keepMounted {
-		m.DismountAndHold(now, "arrived")
+		m.DismountAndHold(now, DismountOwnerJourney, "arrived")
 	}
 	m.rest(now, "arrived")
 }
 
-// HoldDismounted đánh dấu rằng bot PHẢI đứng dưới đất cho tới khi controller
-// gọi ReleaseDismountHold. ENSURE_MOUNTED đọc cờ này để không lên ngựa lại
-// ngay sau khi follower vừa cho xuống.
-func (m *Mover) HoldDismounted(reason string) {
-	if m == nil {
-		return
-	}
-	if !m.dismountHold {
-		m.log.Debug("MOUNT_HOLD", "reason", reason)
-	}
-	m.dismountHold = true
-	m.dismountHoldReason = reason
+// DismountOwner định danh controller đang giữ ý định đứng dưới đất.
+//
+// Mỗi chủ sở hữu ứng với MỘT lý do độc lập, và chỉ chính nó mới gỡ được chốt
+// của mình. Xem Mover.dismountHolds để biết vì sao không dùng một cờ chung.
+type DismountOwner string
+
+const (
+	// DismountOwnerFollow: follower đang đứng trong vành đội hình quanh đội
+	// trưởng và đội đang giao tranh.
+	DismountOwnerFollow DismountOwner = "follow"
+	// DismountOwnerCombat: nhân vật đang ra đòn, và route của nó không thi
+	// triển được trên lưng ngựa.
+	DismountOwnerCombat DismountOwner = "combat"
+	// DismountOwnerJourney: vừa tới đích của một chuyến đi không giữ ngựa.
+	DismountOwnerJourney DismountOwner = "journey"
+	// DismountOwnerTraining: đã tới điểm tập kết của tuyến luyện cấp.
+	DismountOwnerTraining DismountOwner = "training"
+)
+
+// dismountOwnerOrder cố định thứ tự đọc để DismountHeld luôn trả về cùng một
+// lý do với cùng một tập chốt — block_reason nhấp nháy giữa hai chủ sở hữu thì
+// không đọc log ra được gì.
+var dismountOwnerOrder = [...]DismountOwner{
+	DismountOwnerCombat, DismountOwnerFollow, DismountOwnerTraining, DismountOwnerJourney,
 }
 
-// ReleaseDismountHold gỡ ý định đứng dưới đất. Gọi khi lý do giữ đã hết —
-// đội trưởng đi xa, hành trình mới bắt đầu, hoặc bot đổi map.
-func (m *Mover) ReleaseDismountHold(reason string) {
-	if m == nil || !m.dismountHold {
+// HoldDismounted đánh dấu rằng bot PHẢI đứng dưới đất cho tới khi CHÍNH owner
+// gọi ReleaseDismountHold. ENSURE_MOUNTED đọc chốt này để không lên ngựa lại
+// ngay sau khi một controller khác vừa cho xuống.
+func (m *Mover) HoldDismounted(owner DismountOwner, reason string) {
+	if m == nil || owner == "" {
 		return
 	}
-	m.dismountHold = false
-	m.dismountHoldReason = ""
-	m.log.Debug("MOUNT_HOLD_RELEASED", "reason", reason)
+	if m.dismountHolds == nil {
+		m.dismountHolds = make(map[DismountOwner]string, len(dismountOwnerOrder))
+	}
+	if _, held := m.dismountHolds[owner]; !held {
+		m.log.Debug("MOUNT_HOLD", "owner", string(owner), "reason", reason)
+	}
+	m.dismountHolds[owner] = reason
 }
 
-// DismountHeld cho biết có controller nào đang chủ ý giữ bot dưới đất không.
+// ReleaseDismountHold gỡ ý định đứng dưới đất CỦA MỘT CHỦ SỞ HỮU. Gọi khi lý do
+// của chính nó đã hết — đội trưởng đi xa, đòn đánh xong, tới bãi mới.
+//
+// Chốt của controller khác KHÔNG bị đụng tới: đó là toàn bộ điểm khác biệt so
+// với bản cũ. Muốn gỡ sạch thì gọi ReleaseAllDismountHolds.
+func (m *Mover) ReleaseDismountHold(owner DismountOwner, reason string) {
+	if m == nil || m.dismountHolds == nil {
+		return
+	}
+	if _, held := m.dismountHolds[owner]; !held {
+		return
+	}
+	delete(m.dismountHolds, owner)
+	m.log.Debug("MOUNT_HOLD_RELEASED", "owner", string(owner), "reason", reason)
+}
+
+// ReleaseAllDismountHolds gỡ MỌI ý định đứng dưới đất. Chỉ dành cho hai sự kiện
+// thật sự làm mọi lý do cũ hết hiệu lực: một hành trình DÀI bắt đầu, và cú đổi
+// map. Đây cũng chính là đáy chống kẹt của cơ chế chốt.
+func (m *Mover) ReleaseAllDismountHolds(reason string) {
+	if m == nil || len(m.dismountHolds) == 0 {
+		return
+	}
+	for _, owner := range dismountOwnerOrder {
+		m.ReleaseDismountHold(owner, reason)
+	}
+	// Chủ sở hữu lạ (không có trong bảng thứ tự) vẫn phải sạch.
+	for owner := range m.dismountHolds {
+		m.ReleaseDismountHold(owner, reason)
+	}
+}
+
+// DismountHeld cho biết có controller nào đang chủ ý giữ bot dưới đất không,
+// kèm "owner:reason" của chốt mạnh nhất để in vào block_reason.
 func (m *Mover) DismountHeld() (bool, string) {
-	if m == nil {
+	if m == nil || len(m.dismountHolds) == 0 {
 		return false, ""
 	}
-	return m.dismountHold, m.dismountHoldReason
+	for _, owner := range dismountOwnerOrder {
+		if reason, held := m.dismountHolds[owner]; held {
+			return true, string(owner) + ":" + reason
+		}
+	}
+	for owner, reason := range m.dismountHolds {
+		return true, string(owner) + ":" + reason
+	}
+	return false, ""
 }
 
 // DismountAndHold xuống ngựa VÀ ghi ý định đứng dưới đất cho tới hành trình kế
@@ -1360,11 +1469,11 @@ func (m *Mover) DismountHeld() (bool, string) {
 // Reset nhả khi đổi map, nên chốt này không thể giữ nhân vật dưới đất quá một
 // hành trình thật. Chuyến ngắn thì cố ý KHÔNG nhả: một cú tiến vào tầm chiêu
 // không đáng để lên ngựa rồi xuống ngay.
-func (m *Mover) DismountAndHold(now time.Time, reason string) {
+func (m *Mover) DismountAndHold(now time.Time, owner DismountOwner, reason string) {
 	if m == nil {
 		return
 	}
-	m.HoldDismounted(reason)
+	m.HoldDismounted(owner, reason)
 	m.Dismount(now, reason)
 }
 
@@ -1495,7 +1604,7 @@ func (m *Mover) Reset(now time.Time, reason string) {
 	// đứng ở quầy". Xem lastArrival.
 	m.lastArrivalKnown = false
 	// Đổi map thì mọi lý do đứng dưới đất của map cũ đều hết hiệu lực.
-	m.ReleaseDismountHold(reason)
+	m.ReleaseAllDismountHolds(reason)
 	m.mounted = false
 	m.mountedKnown = false
 	m.mountSnapshotUnknownSince = now

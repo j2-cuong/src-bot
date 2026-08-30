@@ -19,20 +19,51 @@ import (
 // liệu hỏng không biến thành một cú đuổi vô tận.
 const phase6MaxCastRangeMPS = uint32(1000)
 
-// phase6RouteCombatPolicy là hai câu trả lời rút TỪ BẢNG KỸ NĂNG cho một route:
-// có đánh được trên lưng ngựa không, và tầm xa nhất của vòng chiêu là bao nhiêu.
+// phase6RouteCombatPolicy là ba câu trả lời rút TỪ BẢNG KỸ NĂNG cho một route
+// Ở MỘT CẤP ĐỘ: có đánh được trên lưng ngựa không, tầm XA NHẤT của vòng chiêu,
+// và tầm mà vòng chiêu thật sự CẦN để chạy trọn vẹn.
 type phase6RouteCombatPolicy struct {
-	mounted  bool
+	mounted bool
+	// rangeMPS là tầm XA NHẤT — bán kính quét mục tiêu.
 	rangeMPS uint32
+	// engageMPS là tầm GẦN NHẤT mà một chiêu SÁT THƯƠNG của vòng chiêu đòi hỏi:
+	// khoảng cách mà đứng ở đó thì cả vòng chiêu dùng được, không chỉ chiêu tầm
+	// xa nhất. Xem phase6RouteEngageRangeMPS. Bằng 0 nghĩa là route không có
+	// chiêu sát thương nào bị ràng buộc khoảng cách ở cấp này.
+	engageMPS uint32
 }
 
 var phase6RouteCombatCache struct {
 	sync.Once
-	byRoute map[uint16]phase6RouteCombatPolicy
+	// byRouteLevel khoá theo (faction, route, level). Cấp độ là một phần của
+	// khoá vì bảng vòng chiêu gắn MinLevel/MaxLevel cho từng dòng, và một chiêu
+	// chưa tới cấp thì KHÔNG được góp mặt vào bất kỳ câu trả lời nào.
+	//
+	// Vì sao chuyện này quan trọng: route 3:2 (Đường Môn) có Tang Hồn Đinh tầm
+	// 800 nhưng đòi cấp 120, còn chiêu dùng được ở cấp 80 chỉ tầm 520. Bản cũ
+	// lấy MAX trên MỌI dòng nên trả về 800, tức bán kính quét mục tiêu rộng hơn
+	// tầm đánh thật 280 MPS. Hậu quả đo được trên log 30/08/2026: HoắcĐô chọn
+	// mục tiêu ở 474–734 MPS rồi tự trả block_reason=rotation_target_out_of_range
+	// 28 lần, ThiênNhận 23 lần — đúng "trong phạm vi của nó có npc mà nó không
+	// đánh" ở mục 3.
+	byRouteLevel map[uint32]phase6RouteCombatPolicy
 }
 
 func phase6RouteKey(faction, route uint8) uint16 {
 	return uint16(faction)<<8 | uint16(route)
+}
+
+func phase6RouteLevelKey(faction, route, level uint8) uint32 {
+	return uint32(faction)<<16 | uint32(route)<<8 | uint32(level)
+}
+
+// phase6RuleAppliesAtLevel áp đúng cửa sổ cấp độ của một dòng vòng chiêu.
+// MaxLevel = 0 nghĩa là không có trần, theo quy ước của bảng sinh tự động.
+func phase6RuleAppliesAtLevel(rule gsfightplan.RotationRule, level uint8) bool {
+	if level < rule.MinLevel {
+		return false
+	}
+	return rule.MaxLevel == 0 || level <= rule.MaxLevel
 }
 
 func phase6ParseRouteKey(key string) (uint16, bool) {
@@ -60,27 +91,24 @@ func phase6ParseRouteKey(key string) (uint16, bool) {
 // Một route đánh được trên ngựa khi KHÔNG chiêu công kích nào của nó đòi xuống
 // ngựa: chỉ cần một chiêu HorseLimit == 1 là vòng chiêu gãy giữa chừng và nhân
 // vật đứng chịu đòn.
-func phase6RouteCombatPolicyFor(faction, route uint8) phase6RouteCombatPolicy {
+func phase6RouteCombatPolicyFor(faction, route, level uint8) phase6RouteCombatPolicy {
 	if faction == 0 || route == 0 {
 		return phase6RouteCombatPolicy{}
 	}
 	phase6RouteCombatCache.Do(func() {
 		data := gsfightplan.Canonical()
-		byRoute := make(map[uint16]phase6RouteCombatPolicy)
-		dismount := make(map[uint16]bool)
+		byRouteLevel := make(map[uint32]phase6RouteCombatPolicy)
+		dismount := make(map[uint32]bool)
+		engage := make(map[uint32]uint32)
 		for _, rule := range data.Rotations {
 			if _, combat := phase6RotationCombatActions[rule.Action]; !combat {
 				continue
 			}
-			key, ok := phase6ParseRouteKey(rule.RouteKey)
+			routeKey, ok := phase6ParseRouteKey(rule.RouteKey)
 			if !ok {
 				continue
 			}
-			policy := byRoute[key]
 			profile, known := data.Profile(rule.SkillID)
-			if !known || profile.HorseLimit == 1 {
-				dismount[key] = true
-			}
 			radius := uint32(rule.AttackRadiusMPS)
 			if radius == 0 && known && profile.AttackRadiusMPS > 0 {
 				radius = uint32(profile.AttackRadiusMPS)
@@ -88,25 +116,85 @@ func phase6RouteCombatPolicyFor(faction, route uint8) phase6RouteCombatPolicy {
 			if radius > phase6MaxCastRangeMPS {
 				radius = phase6MaxCastRangeMPS
 			}
-			if radius > policy.rangeMPS {
-				policy.rangeMPS = radius
+			// Chỉ chiêu SÁT THƯƠNG mới đặt ra yêu cầu về chỗ đứng. Debuff và
+			// khống chế tầm xa là thứ bắn thêm khi tiện, không phải lý do để
+			// dừng chân ở vành ngoài.
+			//
+			// IgnoreDistance cũng bị loại: chiêu bỏ qua khoảng cách thì đứng đâu
+			// cũng bắn được, nên nó không ràng buộc chỗ đứng.
+			damage := rule.Action == gsfightplan.ActionPrimaryAttack ||
+				rule.Action == gsfightplan.ActionAttack ||
+				rule.Action == gsfightplan.ActionAlternateAttack ||
+				rule.Action == gsfightplan.ActionFillerAttack
+			needsRange := damage && !rule.IgnoreDistance && radius > 0
+			// Cửa sổ cấp độ của MỘT dòng có thể hở ở phía trên (MaxLevel = 0).
+			// Duyệt tới trần của kiểu uint8 là đủ và vẫn hữu hạn.
+			maxLevel := rule.MaxLevel
+			if maxLevel == 0 {
+				maxLevel = ^uint8(0)
 			}
-			byRoute[key] = policy
+			for candidate := rule.MinLevel; ; candidate++ {
+				key := uint32(routeKey)<<8 | uint32(candidate)
+				if !known || profile.HorseLimit == 1 {
+					dismount[key] = true
+				}
+				policy := byRouteLevel[key]
+				if radius > policy.rangeMPS {
+					policy.rangeMPS = radius
+				}
+				byRouteLevel[key] = policy
+				if needsRange {
+					if current, seen := engage[key]; !seen || radius < current {
+						engage[key] = radius
+					}
+				}
+				if candidate == maxLevel {
+					break
+				}
+			}
 		}
-		for key, policy := range byRoute {
+		for key, policy := range byRouteLevel {
 			policy.mounted = !dismount[key]
 			if policy.rangeMPS < phase6SafeCastMax {
 				policy.rangeMPS = phase6SafeCastMax
 			}
-			byRoute[key] = policy
+			policy.engageMPS = engage[key]
+			byRouteLevel[key] = policy
 		}
-		phase6RouteCombatCache.byRoute = byRoute
+		phase6RouteCombatCache.byRouteLevel = byRouteLevel
 	})
-	policy, known := phase6RouteCombatCache.byRoute[phase6RouteKey(faction, route)]
+	policy, known := phase6RouteCombatCache.byRouteLevel[phase6RouteLevelKey(faction, route, level)]
 	if !known {
 		return phase6RouteCombatPolicy{rangeMPS: phase6SafeCastMax}
 	}
 	return policy
+}
+
+// phase6RouteEngageRangeMPS là khoảng cách mà nhân vật PHẢI tiến vào thì cả
+// vòng chiêu của nó mới chạy được, chứ không phải khoảng cách của riêng chiêu
+// đang sẵn sàng.
+//
+// Vì sao phải tách khỏi phase6RouteCastRangeMPS: nhánh tiến vào lấy tầm của
+// chiêu ĐẦU TIÊN sẵn sàng theo thứ tự ưu tiên, và với Thiên Vương Thương (2:1)
+// dòng ưu tiên cao nhất ở cấp 80 là Đoạn Hồn Thích — tầm 550, hồi 3 giây. Chiêu
+// đánh CHÍNH của nó, Dương Quan Tam Điệp, chỉ với tới 140.
+//
+// Hệ quả đo được trên log 30/08/2026 (DươngKhang, 35 phút): chân dừng ở
+// 0,9 × 550 = 495 MPS, rồi đứng đó bắn đúng một chiêu — 164 lần Đoạn Hồn Thích
+// đối lại 91 lần Dương Quan Tam Điệp, và giữa hai lần đó là
+// block_reason=rotation_target_out_of_range. Đúng "đánh thì không đánh, dùng
+// mỗi Đoạn Hồn Thích lao tới npc" ở mục 2.
+//
+// Lấy tầm NHỎ NHẤT trong các chiêu sát thương dùng được ở cấp hiện tại thì chỗ
+// đứng thoả mãn TẤT CẢ: tanker cận chiến áp sát thật, còn route tầm xa
+// (Đường Môn 520, Ngũ Độc 520–640) giữ nguyên chỗ đứng cũ vì chiêu sát thương
+// của nó vốn đã cùng một tầm.
+//
+// Trả về 0 khi route không có chiêu sát thương nào bị ràng buộc khoảng cách ở
+// cấp này (Côn Lôn 6:2 cấp 80 chỉ có chiêu IgnoreDistance); nơi gọi phải tự
+// lùi về tầm của chính chiêu sắp bắn.
+func phase6RouteEngageRangeMPS(faction, route, level uint8) uint32 {
+	return phase6RouteCombatPolicyFor(faction, route, level).engageMPS
 }
 
 // phase6CanFightMounted cho biết route này có thi triển được cả vòng chiêu trên
@@ -117,16 +205,16 @@ func phase6RouteCombatPolicyFor(faction, route uint8) phase6RouteCombatPolicy {
 // 241 trong 872 dòng PK_IDLE_NO_TARGET mang block_reason=combat_mounted, và
 // trong PT của ShaoKahn chỉ Nga My Phụ Trợ (5:2) vào đánh ngay — đúng hai hiện
 // tượng người vận hành mô tả ở mục 4 và mục 9.
-func phase6CanFightMounted(faction, route uint8) bool {
-	return phase6RouteCombatPolicyFor(faction, route).mounted
+func phase6CanFightMounted(faction, route, level uint8) bool {
+	return phase6RouteCombatPolicyFor(faction, route, level).mounted
 }
 
 // phase6RouteCastRangeMPS là tầm thi triển XA NHẤT của route, dùng làm bán kính
 // quét mục tiêu. Server chỉ đòi `nDistance <= GetAttackRadius()` của CHÍNH chiêu
 // đang bắn (knpcskill.cpp:559), nên ép mọi route về 520 MPS là tự thu hẹp tầm
 // đánh của những chiêu tầm 640 và 800.
-func phase6RouteCastRangeMPS(faction, route uint8) uint32 {
-	policy := phase6RouteCombatPolicyFor(faction, route)
+func phase6RouteCastRangeMPS(faction, route, level uint8) uint32 {
+	policy := phase6RouteCombatPolicyFor(faction, route, level)
 	if policy.rangeMPS < phase6SafeCastMax {
 		return phase6SafeCastMax
 	}
@@ -236,7 +324,7 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, allowOu
 		if !character.MountedKnown {
 			return Phase6CastPlan{}, TaskStatusWaitingData, "mount_state_unknown"
 		}
-		if character.Mounted && !phase6CanFightMounted(character.Faction, character.Route) {
+		if character.Mounted && !phase6CanFightMounted(character.Faction, character.Route, character.Level) {
 			return Phase6CastPlan{}, TaskStatusParked, "combat_mounted"
 		}
 	}
@@ -324,6 +412,14 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, allowOu
 			// hẳn nhau: cái đầu cần tiến vào, cái sau chỉ cần chờ hồi chiêu.
 			// Trước đây cả hai cùng ra "rotation_no_rule_ready" rồi bị
 			// phase6CombatCastPlanUncached nuốt thành "no_phase6_cast_driver_active".
+			//
+			// Lý do chỉ được ghi đè khi CHƯA có blocker nào khác, để status và
+			// reason luôn khớp nhau: ghi đè vô điều kiện sinh ra cặp lệch kiểu
+			// status=Cooldown đi với reason=rotation_target_out_of_range, và nuốt
+			// mất các chẩn đoán rotation_target_unavailable / skill_forbid_unknown.
+			// Việc chủ động tiến vào tầm không phụ thuộc chuỗi này — nó do
+			// phase6RotationApproachPlan lo, chạy độc lập trong
+			// phase6CombatMovementPlan.
 			if blockedStatus == TaskStatusNotApplicable && blockedReason == "rotation_no_rule_ready" {
 				blockedReason = "rotation_target_out_of_range"
 			}
