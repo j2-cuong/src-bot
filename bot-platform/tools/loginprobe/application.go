@@ -131,6 +131,22 @@ func runApplication() error {
 	if err != nil {
 		return err
 	}
+	// Một lần khởi động loginprobe.exe là một PHIÊN VẬN HÀNH MỚI: số lượng bot
+	// phải được gọi lại bằng lệnh GM, không được thừa kế từ lần chạy trước.
+	//
+	// Vì sao phải xoá ở đây: desired-active là sổ ĐANG MUỐN CHẠY, và nó chỉ có
+	// Mark chứ không có Unmark. Tắt tiến trình rồi bật lại thì RestoreDesired ở
+	// dưới và runDesiredReconciler mỗi 15 giây cùng đọc lại sổ cũ và tự đăng
+	// nhập đúng lô bot của lần trước — đó là "tắt bật lại vẫn nhận lệnh mở 6 PT
+	// như ban đầu". BOT_START_MODE đã in ra mode=gm_command_only, nên hành vi
+	// tự khôi phục lúc khởi động mâu thuẫn với chính hợp đồng đó.
+	//
+	// Sổ vẫn giữ nguyên tác dụng TRONG một phiên: mọi tài khoản được lệnh GM
+	// mở sẽ được Mark lại ngay lúc start, nên reconciler vẫn dựng lại được một
+	// phiên bị rớt giữa chừng.
+	if err := desired.Reset(); err != nil {
+		return fmt.Errorf("reset desired-active state for a new process run: %w", err)
+	}
 	adminBasePort, err := configuredInt("BOT_ADMIN_BASE_PORT", 18080, 1024, 65472)
 	if err != nil {
 		return err

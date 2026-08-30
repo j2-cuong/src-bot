@@ -690,10 +690,40 @@ func (b *Bot) phase6CombatLeaderAnchor(snapshot ServerSnapshot, now time.Time, s
 	if b.training != nil {
 		if anchor, ok := b.training.CombatAnchor(); ok {
 			leaderNpcID := uint32(0)
+			leader := gsworld.Entity{}
+			leaderKnown := false
 			if team := snapshot.Organization.Team; team.Meta.Known && team.InTeam && team.LeaderID != 0 {
-				if leader, visible := b.world.EntityByPlayerID(team.LeaderID); visible {
-					leaderNpcID = leader.ID
+				if visibleLeader, visible := b.world.EntityByPlayerID(team.LeaderID); visible {
+					leaderNpcID = visibleLeader.ID
+					if visibleLeader.PositionRevision != 0 && !visibleLeader.PositionObservedAt.IsZero() &&
+						self.PlayerID != team.LeaderID {
+						leader, leaderKnown = visibleLeader, true
+					}
 				}
+			}
+			// Bản sao chỗ đứng của THÀNH VIÊN chỉ đúng khi đội trưởng cũng đang
+			// ở đúng chỗ đó.
+			//
+			// Vì sao: chỗ đứng được đội trưởng công bố qua processTrainingRallies
+			// và thành viên đọc lại bằng publishedSpotCursor, nhưng bản công bố
+			// có hạn (trainingRallyTTL) và có số hiệu bản sửa đổi. Lệch một nhịp
+			// — đội trưởng lùi lại chỗ cũ, hoặc bản công bố hết hạn trong lúc
+			// thành viên đã nhận chỉ số mới — là hai bên neo vào HAI bãi khác
+			// nhau, và thành viên đứng đó đánh tiếp một cách hoàn toàn hợp lệ
+			// theo mọi cổng, chỉ là ở sai chỗ.
+			//
+			// Đo được: nhân vật DươngKhang đứng ở <108,1986,3258> trong khi đội
+			// trưởng TâyĐộc ở <108,1961,3217> — lệch 48 ô, tức khoảng 1.540 MPS,
+			// gấp ba dây xích di chuyển 512 MPS của bãi luyện.
+			//
+			// Khi phát hiện lệch, neo về ĐỘI TRƯỞNG: đó là mốc duy nhất cả PT
+			// nhìn thấy giống nhau, và nó kéo thành viên quay lại trong đúng một
+			// vòng leash thay vì chờ bản công bố kế tiếp.
+			if leaderKnown && phase6DistanceSquared(leader.Position,
+				gsworld.Position{X: anchor.X, Y: anchor.Y}) >
+				phase6DistanceSquaredLimit(uint32(phase6TrainingMoveLeashRadius)) {
+				return leaderNpcID, leader.Position, leader.PositionRevision,
+					leader.PositionObservedAt, true
 			}
 			return leaderNpcID, gsworld.Position{X: anchor.X, Y: anchor.Y}, worldRevision, now, true
 		}

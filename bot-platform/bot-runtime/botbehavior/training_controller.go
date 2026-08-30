@@ -759,6 +759,30 @@ func (c *TrainingController) TravellingToSpot(snapshot ServerSnapshot) bool {
 	if c == nil || !c.Enabled() || !c.admission.valid || !c.admission.selfLeader {
 		return false
 	}
+	// CHUYẾN ĐI TỚI BÃI đã kết thúc thì chốt này hết việc.
+	//
+	// Vì sao phải chốt theo PHA chứ không chỉ theo vị trí: atRallyAnchor hỏi
+	// "có đang đứng trong bán kính 160 MPS quanh mốc bãi không". Sau khi đội
+	// trưởng đã tới nơi, chính chiến đấu kéo nó ra khỏi bán kính đó —
+	// FUTURE_COMBAT_APPROACH tiến vào mục tiêu, rồi advanceSpotIfClear dời mốc
+	// sang chỗ đứng kế tiếp. Mỗi lần như vậy vị ngữ này bật lại và cấm đánh,
+	// nên đội trưởng vĩnh viễn không ra đòn.
+	//
+	// Số đo trên log 30/08/2026 (6 PT, 36 nhân vật, 35 phút): mỗi đội trưởng
+	// bắn 14–100 gói COMBAT_CAST_SENT trong khi thành viên bắn 155–520; và
+	// 230/288 dòng PK_IDLE_WITH_TARGET của các đội trưởng mang đúng
+	// block_reason=training_travel_to_spot, tất cả ở stage=fresh_fence với
+	// mover_busy=false và movement_owner rỗng — tức đứng yên, có mục tiêu, không
+	// ai giữ làn di chuyển, và vẫn bị cấm đánh.
+	//
+	// Pha active/following là bằng chứng ĐÃ TỚI: setPhase chỉ đưa vào hai pha
+	// này khi nhân vật đứng trên bãi của nó (xem softGatesLatched). Trong hai
+	// pha đó, việc đứng lệch mốc do đánh nhau là hành vi ĐÚNG, và dây xích di
+	// chuyển (phase6TrainingMoveLeashRadius) mới là thứ giới hạn nó — không phải
+	// một lệnh cấm đánh.
+	if c.phase == trainingPhaseActive || c.phase == trainingPhaseFollowing {
+		return false
+	}
 	return !c.atRallyAnchor(snapshot)
 }
 
@@ -983,7 +1007,9 @@ func softReason(snapshot ServerSnapshot, c *TrainingController, now time.Time,
 	if c.bot.organizer.RitualActive() {
 		return "organization_ritual_active"
 	}
-	if pending, reason := c.bot.organizer.TaskPending(now); pending {
+	// Hảo hữu không nằm trên đường chặn. Xem organizationTaskBlocksProgress.
+	if pending, reason := c.bot.organizer.TaskPending(now); pending &&
+		organizationTaskBlocksProgress(reason) {
 		return "organization_task_pending_" + reason
 	}
 	return ""
@@ -2548,9 +2574,23 @@ func (c *TrainingController) setPhase(next trainingPhase, now time.Time, reason 
 	enteredAt := c.phaseSince
 	c.followerRallied = false
 	switch next {
-	case trainingPhaseFollowing, trainingPhaseActive:
-		// Tới được hai pha này nghĩa là nhân vật đã ĐỨNG trên bãi luyện của nó.
-		// Từ đây các cổng mềm chỉ còn là cổng vào.
+	case trainingPhaseTraveling, trainingPhaseFollowing, trainingPhaseActive:
+		// Tới được các pha này nghĩa là các cổng mềm ĐÃ MỞ một lần: pha
+		// following/active là nhân vật đã đứng trên bãi, pha traveling là chuyến
+		// đi đã được nhận và gói dịch chuyển đã bay.
+		//
+		// Vì sao traveling cũng phải chốt: cổng mềm chớp tắt theo nhịp lease và
+		// theo giãn cách mời tổ đội, nên trong lúc đang đi, admission rơi xuống
+		// false một nhịp là pha bị kéo về waiting, rồi nhịp sau lại vào
+		// traveling — và mỗi vòng như vậy gửi lại một lá Càn Khôn Phù. Đo trên
+		// log 30/08/2026, đội trưởng ShaoKahn (char_id=d3e6adc60094): 28 lượt
+		// waiting->traveling và 26 lượt traveling->waiting trong một phiên, tất
+		// cả mang reason=organization_task_pending_team_invite:OnagaDragon, kèm
+		// ORG_TRAVEL_MAP_TIMEOUT tới attempts=6 cho cùng một đích map 110. Đó là
+		// "team ShaoKahn đang ở Hoàng Lăng Tây Hạ rồi lại sang Tiến Cúc Động".
+		//
+		// Chuyến đi là một cam kết HỮU HẠN và có hạn chờ riêng; huỷ nó giữa
+		// đường không sửa được cổng mềm nào, chỉ tốn gói tin.
 		if !c.softGatesLatched {
 			c.softGatesLatched = true
 			c.softGateLatchedAt = now

@@ -97,6 +97,10 @@ type phase6SurvivalRuntime struct {
 	lifePriorAt         time.Time
 	unconfirmedLoggedAt time.Time
 
+	// collapseRevision: số hiệu bản ghi máu của cú SỤT ĐỘT NGỘT đang chờ được
+	// một mẫu ĐỘC LẬP xác nhận. Xem phase6SurvivalCollapsePending.
+	collapseRevision uint64
+
 	// Trạng thái ngựa GẦN NHẤT đã biết, và mẫu máu phải bỏ đi vì nó rơi đúng vào
 	// lần đổi trạng thái đó. Xem notePhase6MountRegime.
 	mounted               bool
@@ -125,7 +129,47 @@ func (runtime *phase6SurvivalRuntime) noteLife(self gsworld.Entity, now time.Tim
 	return runtime.lifePriorPermille, runtime.lifePriorValid
 }
 
+// phase6SurvivalCollapsePending chặn đúng MỘT dạng bằng chứng giả: máu đầy rơi
+// thẳng xuống dưới ngưỡng lui trong MỘT bản ghi.
+//
+// Vì sao dạng này không phải mất máu: server đọc tỉ lệ máu bằng
+// m_CurrentLife/m_CurrentLifeMax, mà hai vế đó không phải lúc nào cũng cùng một
+// thước. Khi thuộc tính nhân vật được dựng lại (KNpc::RestoreNpcBaseInfo đặt
+// m_CurrentLife = m_LifeMax rồi mới đắp lại trang bị và nội công lên
+// m_CurrentLifeMax), có đúng một gói mang TỬ SỐ là máu nền còn MẪU SỐ đã là máu
+// đầy đủ. Đây là bản sao của cái bẫy mà notePhase6MountRegime đã dựng chốt cho
+// ranh giới lên/xuống ngựa, chỉ khác nguồn kích hoạt.
+//
+// Dấu nhận biết trên log 30/08/2026 — 23 dòng COMBAT_SURVIVAL_RETREAT của cả
+// hai phiên đều có prior_permille=1000 và rơi vào khoảng 126–238‰, với
+// life_current LẶP LẠI Y HỆT: 1171 (4 lần)/9297, 1546 (3 lần)/7295,
+// 1006 (2 lần)/6757, 959 (2 lần)/6757. Máu bị đánh thật không bao giờ dừng lại
+// đúng cùng một con số hàng loạt lần. Nhân vật DioBrando trong ba lần đó không
+// hề có ai đánh (attacker_npc_id=0) và trở lại đánh tiếp sau 240 ms.
+//
+// Cái giá của chốt: một cú bạo phát THẬT bị hoãn đúng một gói máu. Đo trên
+// chính log đó, hai mẫu máu của bản thân cách nhau 211–448 ms
+// (sample_gap_ms), nên cái giá là dưới nửa giây — rẻ hơn hẳn một lượt khinh
+// công sai, vốn kéo theo bỏ mục tiêu, uống thuốc, rồi lên ngựa đuổi lại.
+//
+// Trả về true nghĩa là "chưa đủ bằng chứng, chờ bản ghi kế tiếp".
+func (runtime *phase6SurvivalRuntime) phase6SurvivalCollapsePending(hp, prior uint16,
+	revision uint64) bool {
+
+	if revision == 0 || prior < phase6SurvivalResumePermille || hp > phase6SurvivalRetreatPermille {
+		runtime.collapseRevision = 0
+		return false
+	}
+	if runtime.collapseRevision == 0 || runtime.collapseRevision == revision {
+		runtime.collapseRevision = revision
+		return true
+	}
+	runtime.collapseRevision = 0
+	return false
+}
+
 func (runtime *phase6SurvivalRuntime) clearLifeSamples() {
+	runtime.collapseRevision = 0
 	runtime.lifeSampleRevision = 0
 	runtime.lifeSamplePermille = 0
 	runtime.lifeSampleValid = false
@@ -330,6 +374,18 @@ func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.T
 				"sample_gap_ms", phase6SurvivalSampleGapMS(runtime.lifePriorAt, runtime.lifeSampleAt),
 				"vitals_age_ms", now.Sub(self.VitalsObservedAt).Milliseconds(),
 				"sync_window", window.String(), "outbound", false)
+		}
+		return
+	}
+	// Cú sụt đột ngột phải được một bản ghi máu ĐỘC LẬP xác nhận.
+	if runtime.phase6SurvivalCollapsePending(hp, priorPermille, self.VitalsRevision) {
+		if b.log != nil {
+			b.log.Event("COMBAT_SURVIVAL_RETREAT_UNCONFIRMED",
+				"life_permille", hp, "prior_permille", priorPermille,
+				"prior_known", hadPrior, "life_current", self.CurrentLife,
+				"life_max", self.MaxLife, "vitals_revision", self.VitalsRevision,
+				"sample_gap_ms", phase6SurvivalSampleGapMS(runtime.lifePriorAt, runtime.lifeSampleAt),
+				"reason", "collapse_needs_independent_sample", "outbound", false)
 		}
 		return
 	}

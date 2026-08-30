@@ -497,6 +497,7 @@ func (c *Coordinator) ConfirmPlanSent(role string, generation uint64, plan Plan,
 			if c.friendRetries[roleKey] == nil {
 				c.friendRetries[roleKey] = make(map[string]friendRetry)
 			}
+			previous := c.friendRetries[roleKey][targetKey]
 			c.friendRetries[roleKey][targetKey] = friendRetry{
 				attempts:      plan.FriendMutation.Attempt,
 				sequence:      plan.FriendMutation.Sequence,
@@ -505,6 +506,9 @@ func (c *Coordinator) ConfirmPlanSent(role string, generation uint64, plan Plan,
 				generation:    plan.FriendMutation.Generation,
 				ackDeadline:   plan.FriendMutation.NextAt,
 				awaitingReply: true,
+				// Kết luận đã có về cặp này không bị một lần gửi mới xoá đi.
+				confirmed: previous.confirmed,
+				settled:   previous.settled,
 			}
 			c.lastFriendAction[roleKey] = now
 			c.log("ORG_FRIEND_ADD_SENT",

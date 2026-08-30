@@ -13,6 +13,28 @@ const (
 	friendResultSucceeded int32 = 1
 	friendResultExists    int32 = 2
 	friendResultOffline   int32 = 3
+
+	// friendshipMaxAttempts là số lần thử tối đa cho MỘT cặp trong một phiên,
+	// sau đó cặp đó được coi là ĐÃ NGÃ NGŨ chứ không phải còn việc phải làm.
+	//
+	// Vì sao phải có trần, và vì sao trần đúng bằng bậc thang giãn cách:
+	// emKEADDRELATION_FAIL = 0 KHÔNG chỉ có nghĩa "thất bại tạm thời". Ở
+	// GameCenter, Relation:AddRelation_GC -> CheckCanAddRelation ->
+	// KRelation.CanCreateRelation, và bản dựng cho TMPFRIEND trả FALSE ngay khi
+	// quan hệ ĐÃ TỒN TẠI theo bất kỳ chiều nào
+	// (kbidunequalrelationfactory_t.h: FindRelation(A,B) || FindRelation(B,A));
+	// krelationrulemanager.cpp còn cấm tạo TMPFRIEND khi hai người đã là
+	// BINDFRIEND. Nghĩa là ở MỌI lần đăng nhập sau lần đầu, câu trả lời đúng của
+	// server cho một cặp đã kết bạn chính là 0.
+	//
+	// Không có trần thì cặp đó nằm mãi trong friendshipTaskPending. Đo trên log
+	// phiên đăng nhập lại 30/08/2026: 810 dòng ORG_FRIEND_ADD_REJECTED, tất cả
+	// result=0, thử tới attempt=17, và 0 dòng ORG_FRIEND_ADD_CONFIRMED — trong
+	// khi phiên chạy từ đầu cùng ngày có 60 gửi / 60 xác nhận.
+	//
+	// friendshipRetryDelay đã bão hoà ở bậc 6 (base * 32), nên quá bậc đó việc
+	// thử lại không còn thêm thông tin gì.
+	friendshipMaxAttempts = 6
 )
 
 type friendRetry struct {
@@ -24,6 +46,10 @@ type friendRetry struct {
 	ackDeadline   time.Time
 	awaitingReply bool
 	confirmed     bool
+	// settled: server đã từ chối đủ số lần để kết luận cặp này KHÔNG lập được
+	// trong phiên này. Khác confirmed ở chỗ nó không khẳng định quan hệ đã có;
+	// nó chỉ nói "không còn việc gì để làm ở đây". Xem friendshipMaxAttempts.
+	settled bool
 }
 
 type friendshipScope struct {
@@ -114,6 +140,17 @@ func (c *Coordinator) OnFriendshipResult(role string, generation uint64, friend 
 			"request_id", requestID, "result", result)
 	case friendResultFailed, friendResultOffline:
 		retry.nextAt = now.Add(c.friendshipRetryDelay(retry.attempts))
+		// Hết bậc thang thì thôi, không thử tiếp tới hết phiên. Xem
+		// friendshipMaxAttempts.
+		if result == friendResultFailed && retry.attempts >= friendshipMaxAttempts {
+			retry.settled = true
+			retry.nextAt = time.Time{}
+			retries[friendKey] = retry
+			c.log("ORG_FRIEND_ADD_SETTLED", "role", role, "friend", friend,
+				"request_id", requestID, "result", result, "attempt", retry.attempts,
+				"reason", "server_rejects_relation_already_present")
+			return
+		}
 		retries[friendKey] = retry
 		c.log("ORG_FRIEND_ADD_REJECTED", "role", role, "friend", friend,
 			"request_id", requestID, "result", result, "attempt", retry.attempts,
@@ -281,7 +318,7 @@ func (c *Coordinator) stepFriendship(scope, scopeName string, targets []string,
 	for _, name := range targets {
 		targetKey := friendshipKey(name)
 		retry := retries[targetKey]
-		if retry.confirmed {
+		if retry.confirmed || retry.settled {
 			continue
 		}
 		allComplete = false
@@ -410,7 +447,10 @@ func (c *Coordinator) resetFriendshipGeneration(roleKey string) {
 	delete(c.lastFriendAction, roleKey)
 	if retries := c.friendRetries[roleKey]; retries != nil {
 		for target, retry := range retries {
-			if !retry.confirmed {
+			// Cặp đã ngã ngũ được giữ lại y như cặp đã xác nhận: lý do khiến
+			// server từ chối nằm ở phía server và không đổi theo lần kết nối,
+			// nên xoá nó ở đây chỉ dựng lại đúng cơn bão gói tin vừa dập.
+			if !retry.confirmed && !retry.settled {
 				delete(retries, target)
 			}
 		}
@@ -422,7 +462,7 @@ func (c *Coordinator) resetFriendshipGeneration(roleKey string) {
 	// folded into the request id, while the monotonic sequence keeps old
 	// callbacks from matching later flights after retries resume.
 	for sender, retries := range c.friendRetries {
-		if retry, exists := retries[roleKey]; exists && !retry.confirmed {
+		if retry, exists := retries[roleKey]; exists && !retry.confirmed && !retry.settled {
 			delete(retries, roleKey)
 		}
 		if len(retries) == 0 {

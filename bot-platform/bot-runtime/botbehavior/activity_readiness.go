@@ -369,7 +369,9 @@ func activityReadinessBlockReasonForTask(snapshot ServerSnapshot, bot *Bot, now 
 		return reason
 	}
 	if bot != nil && bot.organizer != nil {
-		if pending, reason := bot.organizer.TaskPending(now); pending {
+		// Hảo hữu không nằm trên đường chặn. Xem organizationTaskBlocksProgress.
+		if pending, reason := bot.organizer.TaskPending(now); pending &&
+			organizationTaskBlocksProgress(reason) {
 			return "organization_profile_pending:" + reason
 		}
 	}

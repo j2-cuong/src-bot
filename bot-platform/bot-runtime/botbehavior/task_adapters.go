@@ -1924,6 +1924,47 @@ func (b *Bot) reconcileOrganizationTask(id TaskID, snapshot ServerSnapshot,
 	return taskNotApplicable("different_organization_task:" + reason)
 }
 
+// organizationFriendshipReason cho biết lý do "còn việc tổ chức" này CHỈ là
+// một quan hệ hảo hữu chưa lập được.
+//
+// Vì sao phải tách riêng: hảo hữu là quan hệ XÃ GIAO. Nó không mở cửa cho bất
+// kỳ hành vi nào khác của bot — không phải điều kiện để đi theo đội trưởng,
+// không phải điều kiện để ra đòn, không phải điều kiện để nhận bãi luyện. Nó có
+// làn riêng (TaskIDFriendship / TaskIDClanFriendship) và làn đó chỉ giữ
+// LeaseAction.
+//
+// Và nó KHÔNG BAO GIỜ hoàn tất được ở lần đăng nhập thứ hai. Bằng chứng từ
+// GameCenter: Relation:AddRelation_GC gọi CheckCanAddRelation ->
+// KRelation.CanCreateRelation, mà bản dựng cho TMPFRIEND
+// (kbidunequalrelationfactory_t.h) trả FALSE ngay khi quan hệ ĐÃ TỒN TẠI theo
+// một trong hai chiều; krelationrulemanager.cpp còn cấm tạo TMPFRIEND khi đã có
+// BINDFRIEND. Cả hai đường đều về emKEADDRELATION_FAIL = 0 — đúng con số đo
+// được: 810/810 dòng ORG_FRIEND_ADD_REJECTED mang result=0 và 0 dòng
+// ORG_FRIEND_ADD_CONFIRMED trong phiên đăng nhập lại 30/08/2026, trong khi
+// phiên chạy từ đầu có 60/60 xác nhận.
+//
+// Hậu quả khi để nó nằm trên đường chặn: organizer.TaskPending() trả
+// "team_friendship" vĩnh viễn -> requiredCombatProfileBlockReason trả
+// "organization_profile_pending:team_friendship" -> FOLLOW_LEADER trả
+// NOT_APPLICABLE với profile_not_ready. Đo trên chính phiên đó, nhân vật Raiden:
+// 4.792 lượt FOLLOW_LEADER READY->NOT_APPLICABLE trong 17 phút, đứng nguyên tại
+// Thành Đô Phủ trong khi đội trưởng ở Hoàng Hạc Lâu. Đó là "team bị xé lẻ" và
+// "nhóm đầy mà thành viên không đi theo".
+func organizationFriendshipReason(reason string) bool {
+	return reason == "team_friendship" || reason == "kin_friendship" ||
+		reason == "tong_ritual_friendship" || strings.HasSuffix(reason, "_friendship")
+}
+
+// organizationTaskBlocksProgress là câu hỏi "việc tổ chức này có quyền hoãn
+// việc khác của bot không".
+//
+// Chỉ có một câu trả lời "không": hảo hữu. Mọi lý do khác — lập tộc, lập bang,
+// mời vào tổ đội, bàn giao chức vụ — đều thật sự cần nhân vật đứng yên hoặc di
+// chuyển theo nghi thức, nên chúng giữ nguyên quyền hoãn.
+func organizationTaskBlocksProgress(reason string) bool {
+	return reason != "" && !organizationFriendshipReason(reason)
+}
+
 func organizationTaskForReason(reason string, snapshot ServerSnapshot) TaskID {
 	switch {
 	case reason == "membership_snapshot_pending":

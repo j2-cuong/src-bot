@@ -595,7 +595,8 @@ func (c *Coordinator) friendshipTaskPending(targets []string, done map[string]bo
 			continue
 		}
 		retry := c.friendRetries[roleKey][friendshipKey(name)]
-		if retry.confirmed {
+		// Cặp đã ngã ngũ không còn là việc phải làm. Xem friendshipMaxAttempts.
+		if retry.confirmed || retry.settled {
 			continue
 		}
 		// Đang chờ trả lời, hoặc đang trong bậc thang thử lại: chưa có gì để gửi.

@@ -745,7 +745,27 @@ func (b *Bot) phase6RotationTarget(snapshot ServerSnapshot, now time.Time) (gswo
 		return cache.target, cache.targetFound
 	}
 	registrySnapshot, member, partyKnown := b.observePhase6Party(snapshot, now)
-	if partyKnown && registrySnapshot.HasTarget && registrySnapshot.Target.ValidAt(now) &&
+	// LUYỆN CẤP: mỗi người tự chọn mục tiêu. PK: cả đội dồn vào mục tiêu của
+	// đội trưởng.
+	//
+	// Mục tiêu dùng chung sinh ra cho PK, nơi dồn đòn vào đúng một người là
+	// cách thắng. Trên bãi luyện nó làm ngược lại: sáu nhân vật xếp hàng đánh
+	// lần lượt MỘT con quái, năm người còn lại chỉ chờ, nên cụm quái quanh chỗ
+	// đứng không bao giờ sạch và advanceSpotIfClear không bao giờ đủ điều kiện
+	// sang bãi kế tiếp.
+	//
+	// Số đo trên log 30/08/2026: 437/443 dòng TRAINING_SPOT_PLAN còn ở
+	// spot_index=0 sau 35 phút (chỉ 13 dòng tới được spot_index=1), và
+	// FUTURE_COMBAT_TARGET_SELECT của các thành viên chỉ có hai kết cục —
+	// 214 lượt NOT_APPLICABLE party_scan_owned_by_leader và 212 lượt COOLDOWN
+	// shared_target_lease_valid — tức không một thành viên nào từng tự chọn
+	// mục tiêu.
+	//
+	// Đội trưởng vẫn công bố mục tiêu như cũ (stepPhase6TargetShadow không đổi):
+	// khi rời tuyến luyện cấp sang PK, cùng bản ghi đó lập tức có hiệu lực trở
+	// lại. Đây chỉ là chỗ ĐỌC bản ghi, và nó không đọc trên bãi luyện.
+	trainingScan := b.training != nil && b.training.NPCOnlyTargeting(now)
+	if !trainingScan && partyKnown && registrySnapshot.HasTarget && registrySnapshot.Target.ValidAt(now) &&
 		b.phase6TargetLeaseValid(snapshot, registrySnapshot.Target, now) {
 		targetNpcID := registrySnapshot.Target.TargetNpcID
 		// Mục tiêu dùng chung phải còn SỐNG và chưa bị loại trừ.
@@ -792,7 +812,6 @@ func (b *Bot) phase6RotationTarget(snapshot ServerSnapshot, now time.Time) (gswo
 		// tiêu mới, rồi quái hồi sinh lại vào đúng khoảng chờ đó. Đây chính là
 		// "quái chết xong spon lại không tự đánh nữa" ở mục 7 và "nhiều nhân vật
 		// trong team không thi triển chiêu thức" ở mục 8.
-		trainingScan := b.training != nil && b.training.NPCOnlyTargeting(now)
 		// ĐANG BỊ ĐÁNH thì không nhường lượt quét một nhịp nào.
 		//
 		// Đây là khác biệt cốt lõi giữa bãi luyện và PK, và bản cũ bỏ sót đúng

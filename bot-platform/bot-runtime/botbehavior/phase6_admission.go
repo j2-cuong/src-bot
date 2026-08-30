@@ -384,7 +384,9 @@ func (b *Bot) downstreamProfileBlockReason(now time.Time) string {
 		if !b.organizer.MembershipKnown() {
 			return "organization_membership_unknown"
 		}
-		if pending, reason := b.organizer.TaskPending(now); pending {
+		// Hảo hữu không nằm trên đường chặn. Xem organizationTaskBlocksProgress.
+		if pending, reason := b.organizer.TaskPending(now); pending &&
+			organizationTaskBlocksProgress(reason) {
 			return "organization_task_pending_" + reason
 		}
 	}

@@ -382,7 +382,7 @@ func organizationTeamMutationPending(organizer *Organizer, now time.Time) bool {
 		return true
 	}
 	pending, reason := organizer.TaskPending(now)
-	if !pending {
+	if !pending || !organizationTaskBlocksProgress(reason) {
 		return false
 	}
 	return strings.HasPrefix(reason, "team_") || strings.Contains(reason, "founding_ritual") ||
@@ -416,6 +416,10 @@ var organizationOpenEndedStates = []string{
 
 func organizationMutationBlocksHomeReturn(reason string) bool {
 	switch {
+	// Hảo hữu không phải giao dịch: nó không mở hộp thoại, không giữ làn di
+	// chuyển. Xem organizationTaskBlocksProgress.
+	case organizationFriendshipReason(reason):
+		return false
 	case reason == "pending_reply", reason == "friend_reply":
 		return true
 	case strings.HasPrefix(reason, "kin_"), strings.HasPrefix(reason, "tong_"):

@@ -225,6 +225,29 @@ func (store *desiredStateStore) MarkMany(usernames []string) error {
 	return nil
 }
 
+// Reset xoá toàn bộ sổ desired-active và ghi xuống đĩa ngay.
+//
+// Dùng đúng một chỗ: lúc tiến trình khởi động. Xem ghi chú tại nơi gọi trong
+// application.go — mỗi lần chạy loginprobe.exe là một phiên vận hành mới và
+// số lượng bot phải được gọi lại bằng lệnh GM.
+func (store *desiredStateStore) Reset() error {
+	if store == nil {
+		return errors.New("desired-active store is unavailable")
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if len(store.usernames) == 0 {
+		return nil
+	}
+	previous := store.usernames
+	store.usernames = make(map[string]struct{})
+	if err := store.saveLocked(); err != nil {
+		store.usernames = previous
+		return err
+	}
+	return nil
+}
+
 func (store *desiredStateStore) List() []string {
 	if store == nil {
 		return nil
