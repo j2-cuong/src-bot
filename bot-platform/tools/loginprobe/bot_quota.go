@@ -2,7 +2,9 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strconv"
+	"sync"
 
 	"kiemthe/bot-platform/bot-runtime/licenseguard"
 )
@@ -19,19 +21,69 @@ func effectiveRuntimeBotQuota() (string, uint32, error) {
 		return "", 0, err
 	}
 	configuredMaxBots := runtimeFleetMaxActiveBots
-	if configuredMaxBots < 0 || configuredMaxBots > int(licensedMaxBots) {
-		return "", 0, fmt.Errorf("--fleet-max-active-bots must be between 0 and %d", licensedMaxBots)
+	if configuredMaxBots < 0 {
+		return "", 0, fmt.Errorf("--fleet-max-active-bots must not be negative")
 	}
 	// The machine marker stores the configured policy. Zero must stay zero so a
 	// live license ceiling change does not look like a conflicting fleet config.
 	if err := ensureMachineBotCap(quotaScope, uint32(configuredMaxBots)); err != nil {
 		return "", 0, err
 	}
+	// XIN NHIỀU HƠN KEY THÌ HẠ XUỐNG ĐÚNG TRẦN CỦA KEY, KHÔNG TỪ CHỐI CHẠY.
+	//
+	// Người khởi động (AutoStart, supervisor, hay gõ tay) chỉ nói NGUYỆN VỌNG.
+	// Quyết định là của chỗ này, vì chỉ chỗ này đọc được license. Bản trước trả
+	// lỗi và tiến trình thoát với exit code 2, nên một con số gõ nhầm trong
+	// loginprobe.env giết cả hạm đội thay vì cho nó chạy ở mức hợp lệ.
+	//
+	// Hạ xuống KHÔNG phải là nới lỏng: trần trả về ở đây luôn <= trần của key,
+	// và mỗi suất bot còn phải qua runtimeLicenseAllowsBotSlot — chốt đó đối
+	// chiếu chỉ số suất với trần ĐỌC TỪ LICENSE chứ không phải với con số cấu
+	// hình, nên không đường nào vượt được key.
 	maxBots := configuredMaxBots
-	if maxBots == 0 {
+	if maxBots == 0 || maxBots > int(licensedMaxBots) {
+		if maxBots > int(licensedMaxBots) {
+			announceFleetClamp(uint32(configuredMaxBots), licensedMaxBots)
+		}
 		maxBots = int(licensedMaxBots)
 	}
 	return quotaScope, uint32(maxBots), nil
+}
+
+// fleetClampNotice giữ nhịp cho cảnh báo hạ trần.
+//
+// effectiveRuntimeBotQuota chạy trên mỗi lần xin suất bot, nên in thẳng ra là
+// ngập log. Chỉ in lại khi cặp (xin, được cấp) thay đổi — tức khi người vận
+// hành sửa cấu hình hoặc khi key đổi hạng.
+var fleetClampNotice struct {
+	sync.Mutex
+	requested uint32
+	licensed  uint32
+	announced bool
+}
+
+// announceFleetClamp báo cho lớp gọi biết số bot đã bị hạ xuống trần của key.
+//
+// Ghi ra STDERR có chủ ý. installConsoleFilter lọc stdout, nên một cảnh báo đặt
+// ở stdout có thể bị nuốt mất; stderr không đi qua bộ lọc đó. Đây cũng là kênh
+// mà ScriptRunner của AutoStart đang đọc (RedirectStandardError = true), nên
+// dòng này hiện thẳng trong nhật ký của AutoStart.
+//
+// Định dạng key=value một dòng để lớp trên grep được mà không phải đọc văn xuôi.
+func announceFleetClamp(requested, licensed uint32) {
+	fleetClampNotice.Lock()
+	defer fleetClampNotice.Unlock()
+	if fleetClampNotice.announced &&
+		fleetClampNotice.requested == requested && fleetClampNotice.licensed == licensed {
+		return
+	}
+	fleetClampNotice.requested = requested
+	fleetClampNotice.licensed = licensed
+	fleetClampNotice.announced = true
+	fmt.Fprintf(os.Stderr,
+		"LICENSE_FLEET_CLAMPED requested=%d licensed=%d effective=%d source=%s reason=%q\n",
+		requested, licensed, licensed, "BOT_FLEET_MAX_ACTIVE_BOTS",
+		"so bot yeu cau vuot tran cua key; ha xuong dung tran cua key")
 }
 
 func acquireBotQuotaLease() (*botQuotaLease, error) {

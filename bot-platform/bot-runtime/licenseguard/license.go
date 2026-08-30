@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -84,7 +85,7 @@ func validateLicensePayload(payload LicensePayload, installationPublicKey ed2551
 		return fmt.Errorf("%w: generation must be positive", ErrInvalidEnvelope)
 	}
 	if !validBotLimit(payload.MaxBots) {
-		return fmt.Errorf("%w: max_bots must be one of 60, 120, 240, 300, 480, or 960", ErrInvalidEnvelope)
+		return fmt.Errorf("%w: max_bots must be one of %s", ErrInvalidEnvelope, LicensedBotLimitsText())
 	}
 	if payload.QuotaGeneration == 0 {
 		return fmt.Errorf("%w: quota_generation must be positive", ErrInvalidEnvelope)
@@ -145,13 +146,56 @@ func validateLicenseTime(payload LicensePayload, now time.Time, futureTolerance 
 	return nil
 }
 
-func validBotLimit(maxBots uint32) bool {
-	switch maxBots {
-	case 60, 120, 240, 300, 480, 960:
-		return true
-	default:
-		return false
+// LicensedBotLimits là các bậc trần bot mà hệ thống cấp key phát hành.
+//
+// NGUỒN SỰ THẬT là web cấp key, KHÔNG phải tệp này. Web khai bộ này ở hai chỗ
+// và cả hai phải khớp với hằng số dưới đây:
+//
+//	key-activation/web/src/lib/env.ts      BOT_LIMITS = {free: 90, plus: 180, pro: 960}
+//	key-activation/web/src/lib/license.ts  ISSUED_BOT_LIMITS = [90, 180, 960]
+//
+// Go chỉ được PHẢN ÁNH bộ đó. Lệch một giá trị nghĩa là license web ký ra hợp
+// lệ về chữ ký nhưng bị validateLicensePayload trả ErrInvalidEnvelope, và bot
+// không khởi động được — hỏng theo kiểu khó truy nhất, vì chữ ký thì đúng.
+//
+// Vì sao phải ghi rõ đến vậy: bản trước Go giữ một bộ RIÊNG
+// {60, 120, 240, 300, 480, 960} trong khi web phát hành {90, 180, 960}. Giao của
+// hai bộ chỉ có đúng một giá trị 960, nên mọi key hạng free (90) và plus (180)
+// đều bị từ chối — kể cả key mặc định của cơ sở dữ liệu, vì schema.sql khai
+// `max_bots INTEGER NOT NULL DEFAULT 90`. Chính script đối chiếu hợp đồng của
+// web (scripts/audit-license-contract.ts) cũng dựng fixture max_bots = 180 rồi
+// khẳng định Go phải xác minh được, nên script đó không thể xanh với bộ cũ.
+//
+// Đổi bậc giá thì sửa web TRƯỚC, rồi sửa hằng số này cho khớp, rồi chạy
+// `npx tsx scripts/audit-license-contract.ts` để hai bên tự đối chiếu.
+var LicensedBotLimits = [...]uint32{90, 180, 960}
+
+// ValidBotLimit cho biết một trần bot có thuộc bậc phát hành hay không.
+//
+// Xuất ra ngoài gói để loginprobe dùng CHUNG đúng một bộ. Trước đây loginprobe
+// giữ bản sao riêng của danh sách này (validRuntimeBotLimit), và hai bản sao
+// trong cùng một kho mã là đủ để sinh ra chính cái lệch đã mô tả ở trên.
+func ValidBotLimit(maxBots uint32) bool {
+	for _, limit := range LicensedBotLimits {
+		if maxBots == limit {
+			return true
+		}
 	}
+	return false
+}
+
+// LicensedBotLimitsText liệt kê các bậc để đưa vào thông báo lỗi, sinh từ chính
+// LicensedBotLimits nên không bao giờ lệch với danh sách thật.
+func LicensedBotLimitsText() string {
+	parts := make([]string, 0, len(LicensedBotLimits))
+	for _, limit := range LicensedBotLimits {
+		parts = append(parts, strconv.FormatUint(uint64(limit), 10))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func validBotLimit(maxBots uint32) bool {
+	return ValidBotLimit(maxBots)
 }
 
 func validateFeatures(features []string) error {

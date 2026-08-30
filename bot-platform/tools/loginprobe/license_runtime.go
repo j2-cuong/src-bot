@@ -235,13 +235,14 @@ func runtimeLicenseVerdictFromSnapshot(snapshot licenseguard.Snapshot, now time.
 	}, nil
 }
 
+// validRuntimeBotLimit dùng CHUNG danh sách bậc với licenseguard.
+//
+// Bản trước là một bản sao chép tay của cùng danh sách. Hai bản sao trong cùng
+// một kho mã là đủ để sinh lệch, và lần này lệch thật: cả hai cùng giữ
+// {60, 120, 240, 300, 480, 960} trong khi web chỉ phát hành {90, 180, 960}.
+// Xem licenseguard.LicensedBotLimits để biết nguồn sự thật.
 func validRuntimeBotLimit(maxBots uint32) bool {
-	switch maxBots {
-	case 60, 120, 240, 300, 480, 960:
-		return true
-	default:
-		return false
-	}
+	return licenseguard.ValidBotLimit(maxBots)
 }
 
 func runtimeLicenseVerdictFromGuard(guard *licenseguard.Guard, now time.Time) (*runtimeLicenseVerdict, error) {

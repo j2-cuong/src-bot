@@ -24,7 +24,7 @@ func TestValidateLicensePayloadLimitsValidityToThirtyDays(t *testing.T) {
 		Generation:            1,
 		IssuedAt:              issuedAt,
 		ExpiresAt:             issuedAt + int64(maximumLicenseValidity.Seconds()),
-		MaxBots:               300,
+		MaxBots:               180,
 		QuotaScope:            machineQuotaScope(signals),
 		QuotaGeneration:       1,
 		Features:              []string{"FULL"},
