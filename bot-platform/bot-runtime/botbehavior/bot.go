@@ -277,9 +277,6 @@ type Bot struct {
 	phase6AuraVisualMaxGap   time.Duration
 	phase6AuraVisualWorstID  uint16
 	phase6AuraVisualWorstNpc uint32
-	// phase6ApproachSettleSince là mốc bắt đầu chờ chân dừng sau khi mục tiêu
-	// đã vào tầm, xem phase6CombatSettleGrace.
-	phase6ApproachSettleSince time.Time
 	// Đáy của khoảng follower nhường quyền quét cho đội trưởng, xem
 	// phase6PartyTargetGapGiveUp.
 	phase6PartyTargetGapSince  time.Time

@@ -385,7 +385,11 @@ func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerm
 		// Gói 93 xác nhận cast — mốc khởi động đồng hồ hồi chiêu cục bộ
 		// (spec 05 §2.2).
 		b.phase6RotationMarkCooldown(int32(terminal.Attempt.Signature.SkillID), now)
-		next = now.Add(b.castFloorDuration())
+		// Không bao giờ RÚT NGẮN mốc đã có: cách ly chữ ký (RetryAt ở trên) là
+		// chốt của lớp vận chuyển và nó phải thắng.
+		if floorAt := b.phase6CastFloorFrom(terminal.Attempt.SentAt, now); floorAt.After(next) {
+			next = floorAt
+		}
 	case gscombat.CastTerminalFailure:
 		trigger = "cast_rejected"
 		result = "authoritative_failure"
@@ -633,11 +637,56 @@ func phase6CastPeriod(signature gscombat.CastSignature) string {
 	return fmt.Sprintf("combat:%d:skill:%d:target:%d", signature.Generation, signature.SkillID, signature.TargetNpcID)
 }
 
+// phase6CastFloorMin là sàn VẬT LÝ của nhịp thi triển: một vòng biên nhận.
+//
+// Tác vụ thi triển không gửi đòn kế tiếp khi đòn trước còn chờ gói 93
+// (cast_receipt_pending), nên một sàn nhỏ hơn quãng đi-về không thể có tác dụng.
+// Đo trên log 30/08/2026, 14.487 cặp COMBAT_CAST_SENT → COMBAT_CAST_TERMINAL:
+// trung vị 218 ms, bách phân vị 90 là 223 ms.
+const phase6CastFloorMin = 200 * time.Millisecond
+
+// castFloorDuration là khoảng cách TỐI THIỂU giữa hai lần thi triển của cùng
+// một nhân vật, do bot tự đặt.
+//
+// Bản cũ kẹp cứng ở một giây và bỏ qua cấu hình khi cấu hình nhỏ hơn — nên
+// CombatCastFloor không thể hạ xuống dưới 1 s bằng bất kỳ cách nào. Cộng với
+// việc sàn được tính từ lúc NHẬN biên nhận (xem phase6CastFloorFrom), nhịp thật
+// đo được là 1,33 s: đúng 1,00 s sàn + 0,22 s đi-về + nhịp lịch.
+//
+// Số đo trên log 30/08/2026, bách phân vị 25 của khoảng cách giữa hai đòn:
+// 1,33 s ở 11 trong 14 tuyến môn phái, và chỉ 1–3% số đòn nhanh hơn 1,2 s. Tức
+// sàn của bot — chứ không phải hồi chiêu của kỹ năng — là thứ đang ghìm tốc độ.
+// Hồi chiêu thật lấy từ server: Đạn Chỉ Liệt Diệm 2 s, Thôi Sơn Điền Hải 3,5 s,
+// Thánh Hỏa Phần Tâm 2 s, còn Càn Khôn Đại Na Di / Khai Thiên Thức /
+// Kim Ngọc Mãn Đường có TimePerCast = 0.
+//
+// Trần thật của hạm đội vẫn nguyên và vẫn là thứ đúng để ghìm: ngân sách chi
+// phí chiến đấu của GameServer (combat_cost_throttled) và trần gói mỗi làn.
 func (b *Bot) castFloorDuration() time.Duration {
-	if b.config.CombatCastFloor >= time.Second {
-		return b.config.CombatCastFloor
+	if b == nil || b.config.CombatCastFloor < phase6CastFloorMin {
+		return phase6CastFloorMin
 	}
-	return time.Second
+	return b.config.CombatCastFloor
+}
+
+// phase6CastFloorFrom tính mốc đủ điều kiện cho đòn KẾ TIẾP, đo từ lúc GỬI đòn
+// vừa rồi chứ không phải lúc nhận biên nhận.
+//
+// Sàn nhịp là "khoảng cách giữa hai lần thi triển". Đo nó từ biên nhận là cộng
+// thêm nguyên một vòng đi-về vào mỗi đòn — 218 ms mỗi lần, tức hơn 15% nhịp bị
+// mất mà không đổi lấy gì. Server cũng đo từ lúc thi triển:
+// KNpcSkill::SetNextCastTime(nSkillId, dwNowTime, dwDelayTime) đặt
+// dwNextCastTime = dwNowTime + dwDelayTime tại chính lúc chiêu được phóng.
+func (b *Bot) phase6CastFloorFrom(sentAt, now time.Time) time.Time {
+	floor := b.castFloorDuration()
+	if sentAt.IsZero() {
+		return now.Add(floor)
+	}
+	next := sentAt.Add(floor)
+	if next.Before(now) {
+		return now
+	}
+	return next
 }
 
 func (b *Bot) preparePhase6CastCadence(generation uint64, now time.Time) {

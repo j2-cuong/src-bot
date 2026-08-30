@@ -20,19 +20,6 @@ const (
 	phase6CombatApproachFinalRadius = 8.0
 	// Small target movements should not rebuild a route or emit another run leg.
 	phase6CombatApproachRepathThreshold = float64(2 * mapdata.CellSize)
-	// phase6CombatSettleGrace là ĐÁY của pha "đã vào tầm, chờ chân dừng hẳn".
-	//
-	// Mục tiêu đã nằm trong tầm thì việc còn lại chỉ là đi nốt vài bước cuối.
-	// Nhưng chặng cuối đòi tới trong phase6CombatApproachFinalRadius (8 MPS)
-	// trong khi ArriveRadius thường là 96, và bot KHÔNG được đứng chồng lên
-	// nhau — giữa một đám 100–200 người thì ô đích thường có người đứng sẵn và
-	// chân không bao giờ "tới". Lối thoát duy nhất khi đó là Mover.LegTimeout,
-	// tức 25 GIÂY đứng im không đánh một đòn nào.
-	//
-	// Quá mốc này thì dừng chân tại chỗ và bắn: mục tiêu đã trong tầm rồi, đi
-	// thêm vài bước nữa không đổi được gì, mà 25 giây câm lặng giữa chiến
-	// trường thì đổi tất cả.
-	phase6CombatSettleGrace = 1500 * time.Millisecond
 )
 
 // phase6CombatState là 6 trạng thái của CombatController (spec 05 §3.2).
@@ -260,7 +247,12 @@ func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation 
 	// đo lệch nhau, đúng kiểu livelock đã gặp ở các vòng trước.
 	approachRange := phase6ApproachRangeMPS(plan, snapshot.Character.Faction,
 		snapshot.Character.Route, snapshot.Character.Level)
-	if plan.IgnoreDistance || distance <= phase6DistanceSquaredLimit(approachRange) {
+	// plan.IgnoreDistance KHÔNG còn được coi là "đã trong tầm". Xem ghi chú tại
+	// needsRange trong phase6RouteCombatPolicyFor: cột đó chỉ nói server không
+	// chặn lúc bấm, và dùng nó ở đây là lý do Thúy Yên Đao chưa bao giờ áp sát —
+	// nhánh tiến vào thoát ra ngay từ dòng này nên không có một lệnh đi nào được
+	// phát.
+	if distance <= phase6DistanceSquaredLimit(approachRange) {
 		if snapshot.Character.MountedKnown && snapshot.Character.Mounted &&
 			!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) {
 			return taskReadyWithLeases("combat_dismount_due", []LeaseKind{LeaseMovement})
@@ -346,35 +338,29 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 	// đo lệch nhau, đúng kiểu livelock đã gặp ở các vòng trước.
 	approachRange := phase6ApproachRangeMPS(plan, snapshot.Character.Faction,
 		snapshot.Character.Route, snapshot.Character.Level)
-	if plan.IgnoreDistance || distance <= phase6DistanceSquaredLimit(approachRange) {
-		// Once pursuit has started, reaching cast range is not permission to cut
-		// the run short. Finish the admitted movement first; casting starts only
-		// on a later scheduler pass after Mover is idle and the lease is released.
+	if distance <= phase6DistanceSquaredLimit(approachRange) {
+		// VÀO TỚI TẦM LÀ DỪNG CHÂN, không đi nốt chặng còn lại.
+		//
+		// Bản cũ bắt đi hết hành trình đã nhận rồi mới cho bắn, với một đáy chờ
+		// 1,5 giây. Nhưng đi thêm vài bước khi mục tiêu đã nằm trong tầm không
+		// đổi được gì, mà cái giá thì đo được: chừng nào Mover còn bận,
+		// phase6FreshCastBlockReason trả "movement_in_progress" và không đòn nào
+		// được bắn.
+		//
+		// Đo trên log 30/08/2026: 1.010 trong 1.573 dòng PK_IDLE_WITH_TARGET
+		// (64%) mang đúng block_reason=movement_in_progress, và
+		// FUTURE_COMBAT_APPROACH vào trạng thái combat_approach_settling 2.714
+		// lần — mỗi lần là một quãng đứng trong tầm mà không ra chiêu. Đó là
+		// "nhìn thấy npc nhưng nó không ra chiêu luôn mà phải chờ khoảng 1s".
+		//
+		// An toàn vì hai thước đo đã khớp: approachRange dùng đúng
+		// phase6ClientCastRangeMPS (90% tầm) như cổng ra đòn, nên dừng ở đây
+		// nghĩa là ĐÃ ở trong tầm bắn thật, không phải đứng sát vành ngoài.
 		if b.mover != nil && b.mover.Busy() {
-			b.mover.Tick(now)
-			if b.mover.Busy() {
-				if b.phase6ApproachSettleSince.IsZero() {
-					b.phase6ApproachSettleSince = now
-				}
-				// Đáy của pha chờ chân dừng, xem phase6CombatSettleGrace.
-				if now.Sub(b.phase6ApproachSettleSince) >= phase6CombatSettleGrace {
-					b.mover.Stop(now, "combat_settle_grace_expired")
-					b.phase6ApproachSettleSince = time.Time{}
-					b.log.Event("COMBAT_APPROACH_SETTLE_FORCED",
-						"target_npc_id", plan.Target.ID, "range_mps", plan.RangeMPS,
-						"waited_ms", phase6CombatSettleGrace.Milliseconds(), "outbound", false)
-					return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "combat_approach_settled",
-						NextEligibleAt: now}
-				}
-				return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "combat_approach_settling",
-					NextEligibleAt: now.Add(taskPollInterval), PendingOperation: "combat_approach",
-					RetainLeases: []LeaseKind{LeaseMovement}}
-			}
-			b.phase6ApproachSettleSince = time.Time{}
+			b.mover.Stop(now, "combat_in_cast_range")
 			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "combat_approach_settled",
-				NextEligibleAt: now.Add(taskPollInterval)}
+				NextEligibleAt: now}
 		}
-		b.phase6ApproachSettleSince = time.Time{}
 		if b.mover != nil && b.mover.MountedKnown() && b.mover.Mounted() &&
 			!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) {
 			// Dismount only after reaching cast range; doing it while approaching

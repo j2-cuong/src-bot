@@ -69,7 +69,29 @@ const (
 	// Nhỏ hơn phase6HardLeashRadius (1200) để cụm quái của chỗ đứng này nằm gọn
 	// trong tầm quét mục tiêu — nếu lấy bằng hoặc lớn hơn thì "dọn sạch" sẽ đếm
 	// cả quái mà bộ chọn mục tiêu không với tới và PT đứng lì tại chỗ.
-	trainingSpotClearRadius = uint32(700)
+	//
+	// Lấy đúng formationRegionSpan (16 ô × 32 MPS = 512), tức bề rộng MỘT region
+	// của server, và cũng đúng bằng phase6TrainingMoveLeashRadius. Hai thước đo
+	// khớp nhau là điều kiện bắt buộc ở đây: "cụm phải dọn" và "chân được đi tới
+	// đâu" mà lệch nhau thì vòng bãi đếm cả những con mà chính nó cấm nhân vật
+	// đi tới.
+	//
+	// Số đo của bãi thật: bốn góc chỗ đứng của PT LiuKang trên map 109 là
+	// <1848,3821> <1845,3789> <1860,3797> <1830,3801>, mốc bãi ở <1847,3803>
+	// (anchor 59104/121696 MPS). Khoảng cách từ mốc tới bốn góc là 14,1–18,0 ô,
+	// tức 452–577 MPS. Vành 700 MPS cũ là đường tròn NGOẠI TIẾP hộp đó, nên nó
+	// luôn đếm thêm quái của cụm bên cạnh và "dọn sạch" không bao giờ xảy ra.
+	trainingSpotClearRadius = uint32(formationRegionSpan)
+
+	// trainingSpotClearThreshold là số quái CÒN LẠI mà dưới mức đó thì cụm coi
+	// như đã dọn xong.
+	//
+	// Vì sao không phải 0: một hai con sót lại quanh mốc bãi không đủ nuôi sáu
+	// nhân vật, mà chờ chúng chết hẳn thì cả PT đứng nhìn. Đo trên log
+	// 30/08/2026: TRAINING_SPOT_HOLD của PT JosephJoestar ghi
+	// remaining_npcs=2 với dwell_ms=85775 — tức đã đứng gần một phút rưỡi chỉ vì
+	// còn đúng hai con, và nó sẽ đứng tiếp tới hết trainingSpotMaxDwell 4 phút.
+	trainingSpotClearThreshold = 3
 
 	// trainingSpotClearDwell là khoảng lặng phải giữ trước khi công nhận đã dọn
 	// sạch. Quái chết theo đợt và ảnh chụp thế giới tới rời rạc, nên một nhịp
@@ -1713,7 +1735,7 @@ func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now tim
 	case !counted:
 		c.logSpotHold(now, "npc_count_unavailable", remaining, len(c.spots))
 		return false
-	case remaining > 0:
+	case remaining >= trainingSpotClearThreshold:
 		c.spotClearSince = time.Time{}
 		if now.Sub(c.spotEnteredAt) < trainingSpotMaxDwell {
 			c.logSpotHold(now, "cluster_not_cleared", remaining, len(c.spots))
@@ -2175,8 +2197,14 @@ func (c *TrainingController) reconcileRepeat(context TaskContext) TaskEvaluation
 	if c.phase != trainingPhaseActive {
 		return taskParked("training_combat_not_active")
 	}
-	if c.hasCombatTarget(context.Now) || c.bot.phase6CombatAttemptPending() {
+	// Cụm còn dày thì đánh tiếp; còn dưới ngưỡng thì vòng bãi được quyền chạy
+	// dù trên màn hình vẫn còn một hai con. Xem spotClusterEngaged.
+	if c.spotClusterEngaged(snapshot, context.Now) {
 		return taskWaitingExternal("phase6_combat_controller_active")
+	}
+	// Một đòn ĐANG BAY thì chờ nó xong, đừng cắt ngang để đổi chỗ đứng.
+	if c.bot.phase6CombatAttemptPending() {
+		return taskWaitingExternal("training_cast_in_flight")
 	}
 	if c.bot.mover == nil {
 		return taskParked("training_mover_unavailable")
@@ -2236,9 +2264,10 @@ func (c *TrainingController) stepRepeat(context TaskStepContext) TaskStepResult 
 			TriggerReason: "training_repeat_not_ready", BlockReason: c.AdmissionBlockReason()}
 	}
 	c.bot.claimMovementLease(TaskIDFutureTrainRepeat, context)
-	if c.hasCombatTarget(context.Now) || c.bot.phase6CombatAttemptPending() {
-		// Còn mục tiêu thì cụm chưa dọn xong: xoá đồng hồ lặng để lát nữa phải
-		// đếm lại từ đầu.
+	// Cùng một thước đo với reconcileRepeat. Xem spotClusterEngaged.
+	if c.spotClusterEngaged(snapshot, context.Now) || c.bot.phase6CombatAttemptPending() {
+		// Cụm còn dày thì chưa dọn xong: xoá đồng hồ lặng để lát nữa phải đếm
+		// lại từ đầu.
 		c.spotClearSince = time.Time{}
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "training_combat_started", Result: "movement_released"}
@@ -2480,6 +2509,37 @@ func (c *TrainingController) rosterGathered() bool {
 		}
 	}
 	return observed > 0
+}
+
+// spotClusterEngaged trả lời đúng một câu: cụm quái QUANH CHỖ ĐỨNG còn đủ dày
+// để ở lại đánh tiếp không.
+//
+// Đây là thước đo thay cho hasCombatTarget trong vòng bãi, và việc thay là bắt
+// buộc chứ không phải tinh chỉnh. hasCombatTarget đọc sổ mục tiêu dùng chung của
+// PT, mà sổ đó được đội trưởng công bố cho MỌI mục tiêu trong dây xích 1.200
+// MPS quanh mốc đội hình — rộng gấp đôi vành dọn bãi. Trên một bãi luyện thì
+// luôn có ít nhất một con trong dây xích đó, nên FUTURE_TRAIN_REPEAT không bao
+// giờ ra khỏi WAITING_EXTERNAL và advanceSpotIfClear không bao giờ được gọi.
+//
+// Đo trên log 30/08/2026 (6 PT, 38 phút): FUTURE_TRAIN_REPEAT chỉ vào READY
+// đúng 6 lần, trong khi nó nằm ở phase6_combat_controller_active và
+// training_combat_not_active; toàn bộ 476 dòng TRAINING_SPOT_PLAN đều mang
+// spot_index=0 và không có một dòng TRAINING_SPOT_ADVANCED nào. Đó là "các PT
+// đi train chưa bao giờ chạy được sang toạ độ thứ 2".
+//
+// Hai bên của vòng bãi — nhánh xét (reconcileRepeat) và nhánh chạy (stepRepeat)
+// — phải hỏi CHUNG hàm này. Lệch nhau là công thức của livelock: một bên bảo
+// còn việc, bên kia bảo không làm được.
+func (c *TrainingController) spotClusterEngaged(snapshot ServerSnapshot, now time.Time) bool {
+	if c == nil {
+		return false
+	}
+	remaining, counted := c.hostileNPCsNearSpot(snapshot, now)
+	if !counted {
+		// Chưa đếm được thì giữ nguyên hành vi cũ: còn mục tiêu chung thì đánh.
+		return c.hasCombatTarget(now)
+	}
+	return remaining >= trainingSpotClearThreshold
 }
 
 func (c *TrainingController) hasCombatTarget(now time.Time) bool {

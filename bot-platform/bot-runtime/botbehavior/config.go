@@ -696,7 +696,11 @@ func baseConfig() Config {
 		CombatReviveSettle:              1500 * time.Millisecond,
 		CombatCastTimeout:               2500 * time.Millisecond,
 		CombatCastQuarantine:            4 * time.Second,
-		CombatCastFloor:                 time.Second,
+		// Sàn nhịp thi triển. Lấy đúng taskPollInterval: bộ lịch chỉ đánh thức
+		// tác vụ mỗi 500 ms nên một sàn mịn hơn không thể tôn trọng được, còn
+		// sàn thô hơn thì lãng phí đúng những nhịp đã đánh thức. Xem
+		// castFloorDuration để biết vì sao 1 giây cũ là con số ghìm tốc độ thật.
+		CombatCastFloor:                 500 * time.Millisecond,
 		CombatCanaryPartyMax:            3,
 		AuraDamageQuota:                 60,
 		// Every bot may gather and enable PK, while only a fair rotating subset

@@ -19,6 +19,10 @@ import (
 // liệu hỏng không biến thành một cú đuổi vô tận.
 const phase6MaxCastRangeMPS = uint32(1000)
 
+// phase6ServerFramesPerSecond là nhịp khung hình của GameServer. Mọi con số thời
+// gian trong bảng kỹ năng gốc (TimePerCast, StateTime) đều tính bằng khung hình.
+const phase6ServerFramesPerSecond = 18.0
+
 // phase6RouteCombatPolicy là ba câu trả lời rút TỪ BẢNG KỸ NĂNG cho một route
 // Ở MỘT CẤP ĐỘ: có đánh được trên lưng ngựa không, tầm XA NHẤT của vòng chiêu,
 // và tầm mà vòng chiêu thật sự CẦN để chạy trọn vẹn.
@@ -120,13 +124,27 @@ func phase6RouteCombatPolicyFor(faction, route, level uint8) phase6RouteCombatPo
 			// khống chế tầm xa là thứ bắn thêm khi tiện, không phải lý do để
 			// dừng chân ở vành ngoài.
 			//
-			// IgnoreDistance cũng bị loại: chiêu bỏ qua khoảng cách thì đứng đâu
-			// cũng bắn được, nên nó không ràng buộc chỗ đứng.
+			// IgnoreDistance KHÔNG còn được dùng để loại: cột đó chỉ nói
+			// "server sẽ không trả RADIUSERR cho lần thi triển này", chứ không
+			// nói chiêu đó không có tầm. Bảng gốc chứng minh: Mục Dã Lưu Tinh
+			// (skill 123, chiêu đánh CHÍNH của Thúy Yên Đao ở cấp 50–89) có
+			// IgnoreDistance=1 nhưng AttackRadius=80 và IsUseAR=1 — nó là chiêu
+			// phóng ám khí, server không chặn lúc bấm, nhưng chỗ đứng đúng vẫn là
+			// 80 MPS.
+			//
+			// Đo trên log 30/08/2026, CôngTônChỉ (Thúy Yên Đao): 460 lượt thi
+			// triển skill 123 với khoảng cách TRUNG VỊ 502 MPS, bách phân vị 90
+			// là 742, xa nhất 904 — trong khi tầm khai báo của chính chiêu đó là
+			// 80. Đó là "Thúy Yên Đao là đánh tầm gần, sao nó đứng xa thế".
+			//
+			// radius > 0 vẫn giữ nguyên và nó là cái chốt thật: chiêu nào không
+			// khai báo tầm (Dạ Lai Tây Phong, radius=0) mới thật sự không ràng
+			// buộc chỗ đứng.
 			damage := rule.Action == gsfightplan.ActionPrimaryAttack ||
 				rule.Action == gsfightplan.ActionAttack ||
 				rule.Action == gsfightplan.ActionAlternateAttack ||
 				rule.Action == gsfightplan.ActionFillerAttack
-			needsRange := damage && !rule.IgnoreDistance && radius > 0
+			needsRange := damage && radius > 0
 			// Cửa sổ cấp độ của MỘT dòng có thể hở ở phía trên (MaxLevel = 0).
 			// Duyệt tới trần của kiểu uint8 là đủ và vẫn hữu hạn.
 			maxLevel := rule.MaxLevel
@@ -404,7 +422,11 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, allowOu
 			continue
 		}
 		rangeMPS := b.phase6RotationRangeMPS(rule, profile)
-		if !rule.IgnoreDistance && rangeMPS > 0 &&
+		// IgnoreDistance không miễn cổng tầm ở đây nữa — xem ghi chú tại
+		// needsRange trong phase6RouteCombatPolicyFor. Ba nơi cùng hỏi "chiêu
+		// này có tầm không" (chọn chỗ đứng, tiến vào, ra đòn) phải trả lời
+		// giống nhau, nếu không chân đứng một đằng còn tay bắn một nẻo.
+		if rangeMPS > 0 &&
 			!phase6WithinRange(character.Position, target.Position,
 				phase6ClientCastRangeMPS(rangeMPS)) && !allowOutOfRange {
 			// Đặt TÊN cho lý do này. "Có mục tiêu nhưng ngoài tầm mọi chiêu" và
@@ -673,7 +695,25 @@ func (b *Bot) phase6RotationSkillCooldown(skillID int32, now time.Time) bool {
 }
 
 // phase6RotationMarkCooldown đặt đồng hồ hồi chiêu cho skillID sau khi gói 93
-// xác nhận cast. Không có đường cong cooldown thì dùng một giây mặc định.
+// xác nhận cast.
+//
+// KHÔNG CÓ đường cong hồi chiêu và BaseTimePerCastFrames = 0 nghĩa là chiêu này
+// THẬT SỰ không có hồi chiêu, chứ không phải "chưa biết". Hai cột đó đọc từ hai
+// nguồn khác nhau của server và phải khớp nhau: đường cong lấy từ
+// skill_mintimepercast_v trong script môn phái, còn BaseTimePerCastFrames lấy
+// thẳng cột TimePerCast của setting/fightskill/skill.txt.
+//
+// Bản cũ đặt một giây mặc định cho mọi chiêu không có đường cong, và đó là hồi
+// chiêu do BOT tự bịa ra. Nó rơi đúng vào chiêu đánh CHÍNH của những tuyến chỉ
+// có một chiêu: Mục Dã Lưu Tinh (123, Thúy Yên Đao), Kim Ngọc Mãn Đường (229,
+// Đoàn Thị Khí Đoàn), Khai Thiên Thức (194, Minh Giáo Chùy), Dương Quan Tam
+// Điệp (43, Thiên Vương Thương) — cả bốn đều có TimePerCast = 0 trong bảng gốc.
+// Đo trên log 30/08/2026, ba tuyến chậm nhất hạm đội đúng là ba trong số đó:
+// Khí Đoàn 3,78 s, Thương Thiên 3,33 s, Chùy Minh 3,34 s trung vị giữa hai đòn.
+//
+// Giãn cách vẫn còn và vẫn đủ: castFloorDuration là sàn chung của cả nhân vật,
+// còn CDERR của server (phase6RotationMarkCooldownError) tự nới thêm nếu đồng hồ
+// cục bộ chạy nhanh hơn đồng hồ server.
 func (b *Bot) phase6RotationMarkCooldown(skillID int32, now time.Time) {
 	if b == nil {
 		return
@@ -683,16 +723,27 @@ func (b *Bot) phase6RotationMarkCooldown(skillID int32, now time.Time) {
 	}
 	level := b.phase6RotationLastCastLevel[skillID]
 	cooldown := 0.0
+	known := false
 	if data := gsfightplan.Canonical(); data != nil {
 		if curve, exists := data.Curve(skillID); exists {
+			known = true
 			if level > 0 && level < 256 {
 				cooldown = curve.At(uint8(level))
 			} else if len(curve.Cooldown) > 0 {
 				cooldown = curve.At(curve.Cooldown[len(curve.Cooldown)-1].Level)
 			}
+			if cooldown <= 0 && curve.BaseTimePerCastFrames > 0 {
+				cooldown = float64(curve.BaseTimePerCastFrames) / phase6ServerFramesPerSecond
+			}
 		}
 	}
 	if cooldown <= 0 {
+		if known {
+			// Bảng nói rõ: chiêu này không có hồi chiêu riêng.
+			delete(b.phase6RotationReadyAt, skillID)
+			return
+		}
+		// Không tra được chiêu trong bảng thì mới đoán, và đoán về phía an toàn.
 		cooldown = 1
 	}
 	b.phase6RotationReadyAt[skillID] = now.Add(time.Duration(cooldown * float64(time.Second)))
