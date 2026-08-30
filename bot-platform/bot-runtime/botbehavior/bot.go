@@ -3006,6 +3006,31 @@ func (b *Bot) releaseNormalTeamBinding() {
 // Close tắt nhịp tim khi phiên game kết thúc, thu hẹp khoảng thời gian mà một
 // yêu cầu cũ còn có thể được GameServer chấp nhận.
 func (b *Bot) Close(now time.Time) {
+	b.closeSession(now, false)
+}
+
+// CloseForGameServerExchange đóng phiên mà GIỮ NGUYÊN nhịp tim.
+//
+// Bàn giao GameServer không phải là "nhân vật rời game": nhân vật vẫn ở trong
+// thế giới, chỉ đổi tiến trình phục vụ, và một phiên mới cho đúng vai đó đang
+// được mở ngay lập tức. Xoá nhịp tim ở đây làm hai việc sai cùng lúc:
+//
+//   - Thẻ Admin đếm số bot online từ bot_online.tsv, nên mỗi lần bàn giao là
+//     một lần con số tụt xuống rồi lại lên — đúng câu hỏi của vận hành ở mục 2
+//     ("khi chuyển gs nó đâu có ảnh hưởng tới phần Số lượng bot đang online").
+//   - Phiên CŨ đóng có thể chạy SAU khi phiên MỚI đã kịp ghi nhịp tim. Khi đó
+//     lệnh xoá của phiên đã chết xoá mất bản ghi của phiên đang sống, và nhân
+//     vật biến mất khỏi danh sách online cho tới nhịp ghi kế tiếp.
+//
+// Hàng rào bảo mật KHÔNG bị nới: flushHeartbeatLocked đã tự bỏ mọi bản ghi cũ
+// hơn 2*heartbeatInterval (10 giây), nên một lần bàn giao hỏng vẫn tự rụng khỏi
+// danh sách đúng như trước. MarkOffline chỉ là đường tắt cho trường hợp thoát
+// hẳn — và trường hợp đó vẫn gọi Close như cũ.
+func (b *Bot) CloseForGameServerExchange(now time.Time) {
+	b.closeSession(now, true)
+}
+
+func (b *Bot) closeSession(now time.Time, retainPresence bool) {
 	if b.mantle != nil {
 		b.mantle.Close(now)
 	}
@@ -3030,11 +3055,13 @@ func (b *Bot) Close(now time.Time) {
 		b.training.Close(now)
 	}
 	b.releaseNormalTeamBinding()
-	if b.granter != nil && b.role != "" {
-		b.granter.MarkOffline(b.role, now)
-	}
-	if b.operations != nil && b.role != "" {
-		b.operations.MarkOffline(b.role, now)
+	if !retainPresence {
+		if b.granter != nil && b.role != "" {
+			b.granter.MarkOffline(b.role, now)
+		}
+		if b.operations != nil && b.role != "" {
+			b.operations.MarkOffline(b.role, now)
+		}
 	}
 	b.organizer.Close()
 }

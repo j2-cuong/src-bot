@@ -1,0 +1,251 @@
+package botbehavior
+
+import (
+	"time"
+
+	"kiemthe/bot-platform/bot-runtime/mapdata"
+)
+
+// Di chuyển bên trong chiến trường Tống Kim.
+//
+// Trước đây FUTURE_TK_MOVE không hề di chuyển: nhánh của nó trong
+// TongKimController.reconcile trả thẳng taskDone với lý do
+// "tong_kim_native_mission_owns_movement" ngay khi phase là ADMISSION hoặc
+// ACTIVE. Nhưng nhiệm vụ gốc KHÔNG đưa ai đi đâu cả — nó chỉ thả người chơi
+// xuống Hậu Doanh rồi để đó. Kết quả đúng như vận hành mô tả ở mục 16 và 19:
+// "bot báo danh xong đứng im ở Hậu Doanh" và "đến giờ mở PK, bot đứng im hết ở
+// Đại Doanh".
+//
+// Chặng đường có ba đoạn, và mỗi đoạn có một luật riêng của server:
+//
+//	Hậu Doanh --(cổng, cần tổ đội + nghỉ 5 giây)--> Đại Doanh --(mở PK)--> tuyến tiến quân
+//
+// Xem tongkim_battlefield.go cho toàn bộ toạ độ và nguồn của chúng.
+
+const (
+	// tongKimWaypointRadiusMPS là vành công nhận "đã tới điểm này".
+	//
+	// Một ô là 32 MPS, nên 6 ô. Rộng hơn khoảng cách giữa hai điểm liền nhau
+	// trên tuyến thì cả tuyến bị bỏ qua; hẹp quá thì nhân vật loay hoay đứng
+	// giữa hai vật cản mà không bao giờ "tới nơi".
+	tongKimWaypointRadiusMPS = 192.0
+
+	// tongKimGateApproachRadiusMPS là vành đứng trước cổng Hậu Doanh sang Đại
+	// Doanh. Cổng là một trap point: chỉ cần ĐI QUA là server tự dịch chuyển,
+	// nên bot nhắm vào cụm điểm Đại Doanh và để đường đi cắt qua trap.
+	tongKimGateApproachRadiusMPS = 96.0
+
+	tongKimMovePollInterval = 500 * time.Millisecond
+)
+
+// tongKimMoveEvaluation quyết định lượt cho FUTURE_TK_MOVE.
+func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) TaskEvaluation {
+	bot := controller.bot
+	if bot == nil || bot.world == nil || bot.mover == nil {
+		return taskParked("tong_kim_move_runtime_unavailable")
+	}
+	camp := controller.authoritativeCamp()
+	if camp != tongKimCampSong && camp != tongKimCampJin {
+		return taskWaitingData("tong_kim_camp_unknown")
+	}
+	if bot.world.MapTemplateID() != tongKimBattleMapID {
+		// Chưa vào chiến trường: nhiệm vụ gốc lo việc đưa vào, không phải bot.
+		return taskNotApplicable("tong_kim_not_on_battle_map")
+	}
+	self, known := bot.world.Self()
+	if !known || self.ID == 0 {
+		return taskWaitingData("tong_kim_self_position_unknown")
+	}
+	position := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+
+	if tongKimInRearCamp(camp, position) {
+		// CỔNG ĐÒI TỔ ĐỘI. tbCampBase:_BaseToOuter trả về ngay với hộp thoại
+		// "BẠN PHẢI CÓ TỔ ĐỘI ĐỂ RA KHỎI ĐẠI DOANH" khi GetTeamMemberList() rỗng.
+		// Đi tới cổng lúc chưa có đội chỉ tốn một hộp thoại rồi đứng lại.
+		if !controller.tongKimInParty() {
+			return TaskEvaluation{Status: TaskStatusWaitingExternal,
+				TriggerReason:  "tong_kim_gate_requires_party",
+				BlockReason:    "rear_camp_gate_needs_team",
+				NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
+		}
+		// NGHỈ ĐỦ 5 GIÂY RỒI MỚI RA CỔNG. Xem tongKimDeathWaitSeconds.
+		if ready, remaining := controller.tongKimGateRestReady(context.Now); !ready {
+			return TaskEvaluation{Status: TaskStatusCooldown,
+				TriggerReason:  "tong_kim_gate_rest",
+				BlockReason:    "rear_camp_death_wait",
+				NextEligibleAt: context.Now.Add(remaining)}
+		}
+		return taskReady("tong_kim_leave_rear_camp")
+	}
+
+	// Ra khỏi Hậu Doanh thì quên mốc nghỉ đi, để lần chết sau nạp lại từ đầu.
+	// Giữ mốc cũ nghĩa là lần hồi sinh thứ hai không phải chờ, và bot sẽ đâm vào
+	// cổng đúng lúc server còn đang đếm 5 giây của nó.
+	controller.rearCampSince = time.Time{}
+	if !tongKimInMainCamp(camp, position) {
+		// Đã ra ngoài chiến trường: tiếp tục tuyến tiến quân.
+		return controller.tongKimLaneEvaluation(context, camp, position)
+	}
+	// Đang ở Đại Doanh. Trước giờ mở PK thì đứng đây là đúng chỗ.
+	if controller.callback.Phase != "ACTIVE" {
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "tong_kim_hold_main_camp",
+			BlockReason:    "pk_not_open",
+			NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
+	}
+	return controller.tongKimLaneEvaluation(context, camp, position)
+}
+
+// tongKimLaneEvaluation quyết định bước kế trên tuyến tiến quân.
+func (controller *TongKimController) tongKimLaneEvaluation(context TaskContext,
+	camp uint8, position mapdata.Point) TaskEvaluation {
+
+	bot := controller.bot
+	lane, ok := tongKimLaneForTeam(camp, bot.config.TeamNumber)
+	if !ok {
+		return taskNotApplicable("tong_kim_no_lane_for_camp")
+	}
+	// ĐỊCH TRƯỚC MẶT THÌ DỪNG LẠI ĐÁNH, KHÔNG ĐI TIẾP.
+	//
+	// Đây là luật vận hành đặt ra ("vừa đi vừa check xem có địch không, có thì
+	// dừng đánh luôn"), và nó cũng là cách duy nhất đúng: một cánh quân chạy
+	// xuyên qua đội hình địch mà không đánh thì vừa không ghi được điểm vừa
+	// chết dọc đường.
+	//
+	// Buông lượt cho làn chiến đấu chứ không tự đánh ở đây: phase6 đã có đủ bộ
+	// chọn mục tiêu, vòng chiêu và cổng ra đòn. Nhiệm vụ của tuyến chỉ là ĐỪNG
+	// KÉO CHÂN ĐI trong lúc đó.
+	if controller.tongKimEngageableTargetNearby(context.Now) {
+		if bot.mover.Busy() {
+			bot.mover.Stop(context.Now, "tong_kim_enemy_in_lane")
+		}
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "tong_kim_lane_engage",
+			BlockReason:    "phase6_combat_owns_actions",
+			NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
+	}
+	if _, _, found := tongKimLaneEntry(lane, position, tongKimWaypointRadiusMPS); !found {
+		// Hết tuyến: đã tới doanh địch. Đứng lại đánh chứ không quay đầu.
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "tong_kim_lane_complete",
+			BlockReason:    "lane_end_reached",
+			NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
+	}
+	if bot.mover.Busy() {
+		return taskMovementPolling(context, "tong_kim_lane_advance_pending")
+	}
+	return taskReady("tong_kim_lane_advance:" + lane.Name)
+}
+
+// tongKimMoveStep thực thi một lượt di chuyển.
+func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) TaskStepResult {
+	bot := controller.bot
+	if bot == nil || bot.world == nil || bot.mover == nil {
+		return TaskStepResult{Status: TaskStatusParked,
+			TriggerReason: "tong_kim_move_runtime_unavailable"}
+	}
+	camp := controller.authoritativeCamp()
+	self, known := bot.world.Self()
+	if !known || self.ID == 0 {
+		return TaskStepResult{Status: TaskStatusWaitingData,
+			TriggerReason: "tong_kim_self_position_unknown"}
+	}
+	position := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+	bot.claimMovementLease(TaskIDFutureTKMove, context)
+	if bot.mover.Busy() {
+		bot.mover.Tick(context.Now)
+		return bot.movementStepResult("tong_kim_move", context.Now)
+	}
+
+	if tongKimInRearCamp(camp, position) {
+		gate, found := tongKimNearestCell(tongKimMainCamp[camp], position)
+		if !found {
+			return TaskStepResult{Status: TaskStatusNotApplicable,
+				TriggerReason: "tong_kim_no_main_camp_point"}
+		}
+		// Đi bộ, không cưỡi ngựa: cổng là trap point và nhân vật phải ĐI QUA nó.
+		if !bot.mover.GoToWithin(context.Now, gate, false, tongKimGateApproachRadiusMPS) {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason:  "tong_kim_gate_route_unavailable",
+				BlockReason:    "next_eligible_at",
+				NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
+		}
+		bot.log.Event("TONG_KIM_LEAVE_REAR_CAMP", "camp", camp,
+			"x", gate.X, "y", gate.Y, "outbound", true)
+		return bot.movementStepResult("tong_kim_move", context.Now)
+	}
+
+	lane, ok := tongKimLaneForTeam(camp, bot.config.TeamNumber)
+	if !ok {
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "tong_kim_no_lane_for_camp"}
+	}
+	waypoint, index, found := tongKimLaneEntry(lane, position, tongKimWaypointRadiusMPS)
+	if !found {
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "tong_kim_lane_complete"}
+	}
+	// Giữ ngựa trên tuyến: đoạn đường dài và không có trap nào cần đi bộ.
+	if !bot.mover.GoToWithin(context.Now, waypoint, true, tongKimWaypointRadiusMPS) {
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason:  "tong_kim_lane_route_unavailable",
+			BlockReason:    "next_eligible_at",
+			NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
+	}
+	bot.log.Event("TONG_KIM_LANE_ADVANCE", "camp", camp, "lane", lane.Name,
+		"waypoint_index", index, "waypoint_total", len(lane.Waypoints),
+		"x", waypoint.X, "y", waypoint.Y, "outbound", true)
+	return bot.movementStepResult("tong_kim_move", context.Now)
+}
+
+// tongKimInParty đọc tổ đội bằng đúng thước mà server dùng ở cổng:
+// GetTeamMemberList() phải trả về danh sách khác rỗng.
+func (controller *TongKimController) tongKimInParty() bool {
+	bot := controller.bot
+	if bot == nil || bot.team == nil {
+		return false
+	}
+	return bot.team.InTeam()
+}
+
+// tongKimGateRestReady trả lời "đã nghỉ đủ 5 giây chưa", đo từ lần cuối nhân
+// vật xuất hiện ở Hậu Doanh.
+//
+// Mốc đo là lần đầu tiên bot THẤY mình đứng trong Hậu Doanh, chứ không phải một
+// đồng hồ riêng: server tính nBackTime từ lúc nó đặt nhân vật xuống đó, và đó
+// đúng là lúc bot bắt đầu quan sát thấy mình ở trong vành.
+func (controller *TongKimController) tongKimGateRestReady(now time.Time) (bool, time.Duration) {
+	if controller.rearCampSince.IsZero() {
+		controller.rearCampSince = now
+	}
+	wait := time.Duration(tongKimDeathWaitSeconds) * time.Second
+	elapsed := now.Sub(controller.rearCampSince)
+	if elapsed >= wait {
+		return true, 0
+	}
+	return false, wait - elapsed
+}
+
+// tongKimEngageableTargetNearby cho biết có đáng dừng chân lại đánh không.
+//
+// Thứ tự ưu tiên do vận hành chốt và khớp với bảng điểm của server:
+//
+//	người chơi / bot phe địch  >  Đại Tướng, Nguyên Soái  >  (bỏ qua mọi NPC khác)
+//
+// Sĩ tốt, hiệu uý, thống lĩnh và phó tướng không có dòng điểm nào trong
+// marshal.lua, nên dừng lại giết chúng là đổi thời gian lấy số không.
+func (controller *TongKimController) tongKimEngageableTargetNearby(now time.Time) bool {
+	bot := controller.bot
+	if bot == nil || bot.world == nil {
+		return false
+	}
+	plan, status, _ := bot.phase6CombatCastPlan(bot.snapshots.Capture(bot, now, bot.generation), now)
+	if status != TaskStatusReady || plan.Target.ID == 0 {
+		return false
+	}
+	if plan.Target.Kind == 1 {
+		// Người chơi: ưu tiên cao nhất, luôn dừng lại đánh.
+		return true
+	}
+	return tongKimPriorityNpc(controller.authoritativeCamp(), plan.Target.TemplateID)
+}

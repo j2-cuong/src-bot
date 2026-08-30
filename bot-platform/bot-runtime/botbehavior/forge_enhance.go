@@ -407,7 +407,24 @@ func planPrioritizedEnhancement(items, ordered []gsitem.Item, targetEnhance uint
 			if request, ready := exchangeTowardMissingCrystal(counts, totals, needed); ready {
 				return enhancementAction{kind: enhancementActionExchange, exchange: request}, true
 			}
-			return enhancementAction{}, false
+			// KHÔNG dựng được lệnh đổi cho món NÀY thì đi tiếp món sau, đừng bỏ
+			// dở cả vòng quét.
+			//
+			// "Đủ giá trị" chỉ nói tổng đá trong túi quy đổi ra là đủ; nó không
+			// hứa rằng exchangeTowardMissingCrystal ghép được đúng cấp còn thiếu
+			// từ những cấp đang có. Một túi lẻ — HT9 x1, HT8 x4, HT5 x7 — rơi
+			// đúng vào khe đó: tổng thì đủ, mà không cấp nào ghép lên được cấp
+			// đang cần cho món đứng đầu danh sách.
+			//
+			// Bản trước trả về ngay tại đây, nên MỘT món không ghép được là khoá
+			// luôn chín món còn lại, và ENHANCE_EQUIPMENT khai
+			// no_enhancement_plan trong khi túi vẫn đầy huyền tinh. Đó là mục 14
+			// của báo cáo vận hành: "TưĐồNam còn dư quá nhiều Huyền tinh mà login
+			// lại không tự hoàn thành info. HT9 x1, HT8 x4, HT5 x7".
+			//
+			// Nhánh "không đủ giá trị" ngay dưới đã continue vì đúng lý do này;
+			// hai nhánh phải hành xử giống nhau.
+			continue
 		}
 		// Túi KHÔNG đủ giá trị để nuôi món này, kể cả sau khi đổi. Chờ ở đây là
 		// chờ vô hạn: huyền tinh chỉ về từ việc đi đánh, mà nhân vật thì đang

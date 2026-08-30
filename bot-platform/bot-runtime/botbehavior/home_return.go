@@ -291,7 +291,27 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	// nguyên liệu mới để cường hoá — nên cho nó cầm phanh là mở đúng cái van
 	// gây dao động. Vế nhập môn thì hữu hạn, và một nhân vật chưa mặc xong đồ
 	// mà kẹt ngoài vùng an toàn thì về nhà mới là việc đúng.
-	if b.training != nil && b.training.OwnsDestination() && !b.onboardingProgressionBlocked() {
+	// "Chưa nhìn" không phải lý do để lật đổ tuyến luyện cấp.
+	//
+	// Cổng này cố ý nhường đường cho khởi tạo: một nhân vật chưa nhập môn thì về
+	// thôn mới là việc đúng. Nhưng onboardingProgressionBlocked() cũng bật ở bước
+	// wait_ready — bước CHỈ đang chờ ảnh chụp nhân vật, chưa kết luận gì. Mỗi lần
+	// bàn giao GameServer là một lần quay lại bước đó, và trong cửa sổ vài giây
+	// ấy chuyến về thôn giành được quyền kéo một nhân vật ĐANG ĐỨNG TRÊN BÃI
+	// LUYỆN về nhà.
+	//
+	// Đo trên log 30/08/2026: BorisTepes (d8ae0e6a2c89) nhận chỗ đứng bãi luyện
+	// map 110 lúc 20:33:09,512 rồi bị RETURN_TO_HOME_MAP chộp lúc 20:33:25,513 —
+	// 16 giây sau, với result="Đạo Hương Thôn" và
+	// lease_owner=ACTION,MOVEMENT,ITEM:RETURN_TO_HOME_MAP, trong khi MOVE bị chặn
+	// bằng home_return_has_priority. Toàn hạm đội có 310 lượt
+	// trigger_reason=onboarding_safe_zone_recovery_due. Đó là "phù về Đạo Hương
+	// Thôn xong một lúc sau lại phù lên" ở mục 6.
+	//
+	// Xem Onboarder.WaitingForSnapshot. Các bước khởi tạo THẬT — đã mở hộp thoại,
+	// đã gửi gói — vẫn thắng cổng này như cũ.
+	if b.training != nil && b.training.OwnsDestination() &&
+		(!b.onboardingProgressionBlocked() || b.onboarder.WaitingForSnapshot()) {
 		return taskParked("training_route_owns_destination")
 	}
 	// Vừa tới map này thì chưa được đi ngay. Xem ghi chú ở homeReturnMapSettle.
@@ -317,7 +337,11 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	//
 	// Nhân vật kẹt thật vẫn thoát được: chốt này chỉ hoãn 45 giây, còn
 	// training_route_owns_destination phía trên vẫn nhường đường cho vế nhập môn.
-	if !b.onboardingProgressionBlocked() && !homeTransaction && !b.mapChangedAt.IsZero() &&
+	// Cùng một lý do với cổng ngay trên: bước wait_ready không được miễn khoảng
+	// lặng sau khi đổi map, nếu không mỗi lần bàn giao GameServer lại mở đúng cái
+	// van gây dao động mà khoảng lặng này sinh ra để đóng.
+	if (!b.onboardingProgressionBlocked() || b.onboarder.WaitingForSnapshot()) &&
+		!homeTransaction && !b.mapChangedAt.IsZero() &&
 		context.Now.Before(b.mapChangedAt.Add(homeReturnMapSettle)) {
 		return TaskEvaluation{Status: TaskStatusCooldown,
 			TriggerReason: "home_return_map_settle", BlockReason: "next_eligible_at",

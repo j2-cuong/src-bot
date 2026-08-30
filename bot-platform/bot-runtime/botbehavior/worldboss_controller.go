@@ -19,6 +19,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsactivity"
 	"kiemthe/bot-platform/bot-runtime/gschat"
 	"kiemthe/bot-platform/bot-runtime/gscombat"
+	"kiemthe/bot-platform/bot-runtime/gspk"
 	"kiemthe/bot-platform/bot-runtime/gsscript"
 	"kiemthe/bot-platform/bot-runtime/gsworld"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
@@ -608,6 +609,9 @@ type WorldBossController struct {
 	exhaustedAt    time.Time
 	exactKnown     bool
 	missingSince   time.Time
+	// bossPKModeSentAt là mốc gửi lệnh đổi chế độ PK gần nhất trên bãi boss.
+	// Xem ensureBossPKMode.
+	bossPKModeSentAt time.Time
 
 	// provisional đánh dấu rằng chỗ đứng hiện tại đến từ CATALOG chứ không từ
 	// thông báo spawn của server. Nó chỉ đủ để ĐI TRƯỚC, không đủ để kết luận
@@ -1465,6 +1469,9 @@ func (c *WorldBossController) step(id TaskID, ctx TaskStepContext) TaskStepResul
 	if !ok {
 		return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "world_boss_snapshot_pending"}
 	}
+	if result, handled := c.ensureBossPKMode(ctx.Now); handled {
+		return result
+	}
 	window, knownWindow := c.botWorldBossWindow()
 	if knownWindow {
 		if decision, decided := c.bot.decidedActivityReadiness(window); decided &&
@@ -1710,4 +1717,71 @@ func (c *WorldBossController) OwnsMovement(now time.Time) bool {
 		return true
 	}
 	return !c.observedAt.IsZero() && now.Sub(c.observedAt) < worldBossNoticeTTL
+}
+
+// worldBossPKModeRetry giới hạn nhịp gửi lại lệnh đổi chế độ PK trên bãi boss.
+const worldBossPKModeRetry = 5 * time.Second
+
+// ensureBossPKMode đổi từ Đồ Sát sang PK bang hội trên bãi săn boss.
+//
+// Vì sao phải đổi: bãi boss tự ép người chơi sang Đồ Sát, mà Đồ Sát là chế độ
+// TỐN THỂ LỰC NHẤT khi chạy. Bảng thuộc tính của server nói thẳng con số —
+// $GS\setting\playerttrib_jx1.txt:
+//
+//	ExerciseRunSub = 1   (luyện công)
+//	FightRunSub    = 1   (PK phe / PK bang)
+//	KillRunSub     = 9   (Đồ Sát)
+//
+// và KNpc::OnRun (gameworld/coregroup/framework/knpc.cpp) chọn đúng ba hằng số
+// đó theo GetNormalPKState(): emKPK_STATE_BUTCHER dùng m_nStaminaKillRunSub,
+// còn emKPK_STATE_TONG dùng m_nStaminaFightRunSub. Chạy ở Đồ Sát vì thế tốn
+// GẤP CHÍN LẦN thể lực mỗi bước, và khi thể lực cạn thì cùng hàm đó rẽ sang
+// DoWalk() — nhân vật chuyển từ chạy sang đi bộ giữa lúc đang tranh boss.
+//
+// PK bang hội vẫn đánh được mọi người khác bang (fnEnemy: nhánh
+// emKPK_STATE_TONG trả TRUE cho mọi đối thủ không ở chế độ luyện công), nên
+// không mất gì về khả năng giao tranh — chỉ bớt đi cái giá di chuyển.
+//
+// Dùng lại đúng bộ máy của rallyEnsurePKMode: cùng gói gspk.BuildFlag, cùng
+// cách đọc xác nhận qua selfDefense.PKModeConfirmed, cùng nhịp thử lại. Không
+// dựng đường gửi gói thứ hai cho cùng một việc.
+func (c *WorldBossController) ensureBossPKMode(now time.Time) (TaskStepResult, bool) {
+	if c == nil || c.bot == nil || c.bot.send == nil || c.bot.selfDefense == nil {
+		return TaskStepResult{}, false
+	}
+	// Chỉ can thiệp khi server ĐÃ ép sang Đồ Sát. Nhân vật đang ở luyện công
+	// hay đã ở PK bang thì không có gì để sửa, và gửi thêm gói chỉ tốn ngân sách.
+	if !c.bot.selfDefense.PKModeConfirmed(gspk.StateButcher) {
+		return TaskStepResult{}, false
+	}
+	// Đang có lượt đánh trả tại chỗ thì nhường: nó đã chốt chế độ PK cho lượt
+	// của nó, và hai bên cùng gửi gói đổi chế độ là đá nhau.
+	if c.bot.selfDefense.retaliationFresh(now) {
+		return TaskStepResult{}, false
+	}
+	if !c.bossPKModeSentAt.IsZero() && now.Sub(c.bossPKModeSentAt) < worldBossPKModeRetry {
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason:  "world_boss_pk_mode_pending",
+			NextEligibleAt: c.bossPKModeSentAt.Add(worldBossPKModeRetry)}, true
+	}
+	packet := gspk.BuildFlag(gspk.StateTong)
+	if packet == nil {
+		return TaskStepResult{}, false
+	}
+	if err := c.bot.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason:  "world_boss_pk_mode_throttled",
+				NextEligibleAt: now.Add(worldBossPKModeRetry)}, true
+		}
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "world_boss_pk_mode_failed", BlockReason: err.Error(),
+			NextEligibleAt: now.Add(worldBossPKModeRetry)}, true
+	}
+	c.bossPKModeSentAt = now
+	c.bot.log.Event("WORLD_BOSS_PK_MODE_SENT", "want", gspk.StateTong,
+		"from", gspk.StateButcher, "reason", "butcher_run_stamina_cost_9x",
+		"map_id", c.bot.world.MapTemplateID(), "outbound", true)
+	return TaskStepResult{Status: TaskStatusCooldown,
+		TriggerReason: "world_boss_pk_mode_sent", NextEligibleAt: now.Add(worldBossPKModeRetry)}, true
 }

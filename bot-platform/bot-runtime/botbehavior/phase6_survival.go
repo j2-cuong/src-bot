@@ -338,6 +338,18 @@ func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.T
 
 	priorPermille, hadPrior := runtime.noteLife(self, now)
 
+	// Máu vừa tụt là bằng chứng CÓ NGƯỜI ĐANG ĐÁNH, và nó tới sớm hơn mọi gói
+	// chiêu thức mà bot đọc được. Xem noteDamageWithoutObservedCast: đường phát
+	// hiện dựa trên gói 93/133 có khoảng mù 5–10 giây với kẻ tấn công vừa bước
+	// vào vùng đồng bộ, và hoàn toàn mù với đánh thường.
+	//
+	// Đặt ở đây, TRƯỚC mọi nhánh return sớm bên dưới, vì bộ sinh tồn thoát ra
+	// rất sớm khi máu còn cao — mà một vụ PK cần được nhận ra từ đòn ĐẦU TIÊN,
+	// không phải khi đã tụt xuống ngưỡng bỏ chạy.
+	if hadPrior && hp < priorPermille && b.selfDefense != nil {
+		b.selfDefense.noteDamageWithoutObservedCast(self, now)
+	}
+
 	if runtime.mode != phase6SurvivalNormal && hp >= phase6SurvivalResumePermille {
 		runtime.mode = phase6SurvivalReturning
 	}

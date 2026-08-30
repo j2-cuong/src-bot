@@ -45,6 +45,10 @@ type TongKimController struct {
 	nextPoll    time.Time
 	retryAt     time.Time
 	retries     int
+
+	// rearCampSince là lần đầu bot quan sát thấy mình đứng trong Hậu Doanh.
+	// Đó là mốc đo cho hạn nghỉ 5 giây của cổng; xem tongKimGateRestReady.
+	rearCampSince time.Time
 }
 
 func NewTongKimController(bot *Bot, send Sender) *TongKimController {
@@ -111,7 +115,7 @@ func (controller *TongKimController) HandleScriptCallback(event gsscript.Callbac
 		"epoch", callback.Epoch, "revision", callback.Revision, "phase", callback.Phase,
 		"map_id", callback.MapID, "mission_state", callback.MissionState,
 		"equipment_ready", callback.EquipmentReady, "reason", callback.Reason)
-	if tongKimServerRejected(callback) {
+	if tongKimServerRejected(callback, window, now) {
 		controller.bot.rejectActivityOccurrence(window, now,
 			"server_"+callback.Status+":"+callback.Reason)
 		return true
@@ -295,16 +299,41 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 		if !controller.hasReply {
 			return controller.ready(window, "tong_kim_query_required")
 		}
-		if controller.terminalFailure() {
+		if controller.terminalFailure(window, context.Now) {
 			return taskNotApplicable("tong_kim_admission_rejected:" + controller.callback.Status)
+		}
+		// Chiến trường chưa mở thì HỎI LẠI, đừng khai là đã biết trạng thái.
+		//
+		// taskDone ở đây chốt lượt cho cả chu kỳ: sau nó FUTURE_TK_REGISTER đọc
+		// đúng cái callback WINDOW_CLOSED cũ và không bao giờ báo danh. Vì
+		// WINDOW_CLOSED không còn là chung cuộc (xem tongKimServerRejected), lượt
+		// truy vấn phải chạy lại theo nhịp lùi đã đặt ở applyRetryPolicy.
+		if controller.callback.Status == "WINDOW_CLOSED" {
+			if !controller.retryAt.IsZero() && context.Now.Before(controller.retryAt) {
+				return TaskEvaluation{Status: TaskStatusCooldown,
+					TriggerReason:  "tong_kim_native_window_not_open_yet",
+					BlockReason:    "native_signup_not_open",
+					NextEligibleAt: controller.retryAt, PeriodKey: window.OccurrenceID}
+			}
+			return controller.readyAction(window, "tong_kim_native_window_requery", "QUERY")
 		}
 		return taskDone(window.OccurrenceID, "tong_kim_server_state_known")
 	case TaskIDFutureTKRegister:
 		if !controller.hasReply {
 			return taskParked("tong_kim_query_pending")
 		}
-		if controller.terminalFailure() {
+		if controller.terminalFailure(window, context.Now) {
 			return taskNotApplicable("tong_kim_admission_rejected:" + controller.callback.Status)
+		}
+		// Trả lời cuối cùng là "chưa mở" thì chưa có gì để báo danh: chờ lượt
+		// truy vấn của FUTURE_TK_CREATE_TEAM lấy về trạng thái mới. Không được
+		// rơi xuống nhánh taskDone bên dưới — nhánh đó khai là ĐÃ BÁO DANH.
+		if controller.callback.Status == "WINDOW_CLOSED" {
+			return TaskEvaluation{Status: TaskStatusWaitingExternal,
+				TriggerReason:  "tong_kim_native_window_not_open_yet",
+				BlockReason:    "native_signup_not_open",
+				NextEligibleAt: context.Now.Add(tongKimPollInterval),
+				PeriodKey:      window.OccurrenceID}
 		}
 		if controller.callback.Phase == "SELECTED" || controller.callback.Phase == "IDLE" {
 			if controller.callback.Status == "MOVED" {
@@ -332,10 +361,12 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 		if !controller.bindingOwned() {
 			return taskParked("tong_kim_binding_pending")
 		}
-		if controller.callback.Phase == "ADMISSION" || controller.callback.Phase == "ACTIVE" {
-			return taskDone(window.OccurrenceID, "tong_kim_native_mission_owns_movement")
+		if controller.callback.Phase != "ADMISSION" && controller.callback.Phase != "ACTIVE" {
+			return taskParked("tong_kim_waiting_admission")
 		}
-		return taskParked("tong_kim_waiting_admission")
+		// Nhiệm vụ gốc KHÔNG đưa ai đi đâu cả — nó thả người chơi xuống Hậu
+		// Doanh rồi để đó. Xem tongkim_movement.go.
+		return controller.tongKimMoveEvaluation(context)
 	case TaskIDFutureTKCombat:
 		if controller.callback.Phase == "ACTIVE" {
 			if controller.nextPoll.IsZero() || !context.Now.Before(controller.nextPoll) {
@@ -392,6 +423,12 @@ func (controller *TongKimController) step(id TaskID, context TaskStepContext) Ta
 			NextEligibleAt: context.Now.Add(tongKimPollInterval)}
 	}
 	action := context.State.Result
+	// FUTURE_TK_MOVE là task DI CHUYỂN, không gửi lệnh script nào. Nó phải rẽ
+	// trước khối dựng gói bên dưới, nếu không mọi lượt của nó lại biến thành một
+	// gói INSPECT — vừa vô nghĩa vừa ăn hết ngân sách gói của làn "other".
+	if id == TaskIDFutureTKMove && action == "" {
+		return controller.tongKimMoveStep(context)
+	}
 	forcedAction := action == "INSPECT" || action == "REWARD" || action == "LEAVE"
 	camp := controller.authoritativeCamp()
 	var packet []byte
@@ -551,7 +588,11 @@ func (controller *TongKimController) applyRetryPolicy(callback gsscript.TongKimC
 		return
 	}
 	switch callback.Status {
-	case "BUSY":
+	// WINDOW_CLOSED trong lúc cửa sổ báo danh còn mở là "chiến trường chưa kịp
+	// mở", không phải lời từ chối. Cho nó ĐÚNG chính sách lùi của BUSY: cùng
+	// một bản chất "hỏi lại sau", cùng một trần, nên không sinh thêm một đường
+	// thử lại thứ hai với nhịp riêng.
+	case "BUSY", "WINDOW_CLOSED":
 		controller.retries++
 		delay := tongKimBusyRetryBase
 		for attempt := 1; attempt < controller.retries && delay < tongKimBusyRetryCap; attempt++ {
@@ -588,22 +629,49 @@ func tongKimPriority(id TaskID) int {
 	}
 }
 
-func (controller *TongKimController) terminalFailure() bool {
+// terminalFailure dùng đúng một thước với tongKimServerRejected. Hai chỗ cùng
+// hỏi "lượt này hỏng hẳn chưa" mà trả lời khác nhau là công thức livelock đã
+// gặp nhiều lần trong mã này.
+func (controller *TongKimController) terminalFailure(window gsactivity.Window, now time.Time) bool {
 	if controller == nil || !controller.hasReply {
 		return false
 	}
-	switch controller.callback.Status {
-	case "NOT_READY", "WINDOW_CLOSED", "CAMP_MISMATCH", "REJECTED":
-		return true
-	default:
-		return false
-	}
+	return tongKimServerRejected(controller.callback, window, now)
 }
 
-func tongKimServerRejected(callback gsscript.TongKimCallback) bool {
+// tongKimServerRejected phân biệt LỜI TỪ CHỐI với CÂU "CHƯA TỚI LÚC".
+//
+// Ba mã NOT_READY / CAMP_MISMATCH / REJECTED nói về CHÍNH NHÂN VẬT: nó không đủ
+// điều kiện, sai phe, hoặc bị loại. Những mã đó là chung cuộc, và chốt lại là
+// đúng — hỏi lại cũng chỉ nhận cùng câu trả lời.
+//
+// WINDOW_CLOSED thì nói về THỜI GIAN, không nói gì về nhân vật. Trước khi chiến
+// trường mở, đó là câu trả lời ĐÚNG của server và nó sẽ tự đổi. Coi nó là chung
+// cuộc là tự loại mình khỏi một trận mà mình hoàn toàn đủ tư cách tham gia.
+//
+// Vì sao chuyện này xảy ra hàng loạt: mốc 20:50 trong activity-schedule.json là
+// lúc GameCenter BẮT ĐẦU chạy Battle:ScheduleSongJin (tasklist.ini Task_09,
+// TaskTime_02=2050). Từ đó còn cả một chuỗi RoundStart_GC → GlobalExcute →
+// RoundStart_GS → OpenBattle trên 9 GameServer rồi mission mới thật sự tồn tại.
+// Bot hỏi đúng mili-giây đầu tiên thì chắc chắn nhận WINDOW_CLOSED.
+//
+// Đo trên log 30/08/2026: lúc 20:50:00.45 có 237 dòng
+// ACTIVITY_READINESS_REJECTED_BY_SERVER, TẤT CẢ mang
+// reason=server_WINDOW_CLOSED:native_window_closed và decision=SKIPPED_NOT_READY.
+// Kết quả: chỉ 59 trên 248 nhân vật còn sống báo danh được. Đó chính là "đến giờ
+// báo danh tống kim, rất nhiều nhân vật chưa vào được".
+//
+// Cách chốt lại đúng: chỉ coi WINDOW_CLOSED là chung cuộc khi cửa sổ báo danh
+// đã thật sự đóng. Còn trong cửa sổ thì hỏi lại — có trần thử lại ở
+// applyRetryPolicy nên không thành vòng gửi gói vô hạn.
+func tongKimServerRejected(callback gsscript.TongKimCallback,
+	window gsactivity.Window, now time.Time) bool {
+
 	switch callback.Status {
-	case "NOT_READY", "WINDOW_CLOSED", "CAMP_MISMATCH", "REJECTED":
+	case "NOT_READY", "CAMP_MISMATCH", "REJECTED":
 		return true
+	case "WINDOW_CLOSED":
+		return !tongKimWindowAdmissionOpen(window, now)
 	default:
 		return false
 	}

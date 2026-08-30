@@ -400,7 +400,7 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 }
 
 // run chạy vòng lặp đọc cho tới khi mất kết nối hoặc gặp lỗi không phục hồi được.
-func (s *gameSession) run() error {
+func (s *gameSession) run() (runErr error) {
 	defer func() {
 		if s.capture != nil {
 			s.reportCaptureError(s.capture.Close())
@@ -416,6 +416,14 @@ func (s *gameSession) run() error {
 	defer func() {
 		now := time.Now()
 		runtimePhase8Checkpoints.Save(s.role, s.bot.Phase8CheckpointSnapshot(now), now)
+		// Bàn giao GameServer giữ nguyên nhịp tim. Xem
+		// Bot.CloseForGameServerExchange: nhân vật không rời game, và phiên mới
+		// cho đúng vai đó đang mở ngay sau đây.
+		var exchange *gameServerExchange
+		if errors.As(runErr, &exchange) {
+			s.bot.CloseForGameServerExchange(now)
+			return
+		}
 		s.bot.Close(now)
 	}()
 

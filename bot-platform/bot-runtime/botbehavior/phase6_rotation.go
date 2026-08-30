@@ -304,17 +304,53 @@ func (driver *rotationCastDriver) Plan(snapshot ServerSnapshot, now time.Time) (
 //
 // Không có chiêu nào vượt cổng là đứng yên hợp lệ (không phải lỗi).
 func (b *Bot) phase6RotationCastPlan(snapshot ServerSnapshot, now time.Time) (Phase6CastPlan, TaskStatus, string) {
-	return b.phase6RotationPlan(snapshot, now, false)
+	return b.phase6RotationPlan(snapshot, now, phase6PlanCast)
 }
 
 // phase6RotationApproachPlan chạy cùng các guard rotation nhưng cho phép trả
 // plan khi mục tiêu còn ngoài tầm. Controller dùng plan này để đi tới mép tầm;
 // cast task vẫn gọi phase6RotationCastPlan và không bao giờ bắn ngoài tầm.
 func (b *Bot) phase6RotationApproachPlan(snapshot ServerSnapshot, now time.Time) (Phase6CastPlan, TaskStatus, string) {
-	return b.phase6RotationPlan(snapshot, now, true)
+	return b.phase6RotationPlan(snapshot, now, phase6PlanApproach)
 }
 
-func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, allowOutOfRange bool) (Phase6CastPlan, TaskStatus, string) {
+// phase6RotationHaltPlan trả lời câu hỏi của CHÂN ĐANG CHẠY: "đã tới chỗ dừng
+// lại bắn được chưa?".
+//
+// Đây là chế độ thứ ba, và nó phải tồn tại riêng vì hai chế độ kia không trả
+// lời được câu này. phase6RotationCastPlan đòi nhân vật đứng yên, mà chân thì
+// đang chạy — hỏi nó lúc này thì câu trả lời luôn là "chưa". Còn
+// phase6RotationApproachPlan bỏ luôn cổng tầm, nên nó nói "được" kể cả khi mục
+// tiêu còn ở đầu kia bãi. Cả hai đều sai chỗ này.
+//
+// Halt bỏ ĐÚNG MỘT cổng: cổng đứng yên. Cổng tầm và cổng ngựa giữ nguyên, nên
+// nó READY khi và chỉ khi dừng chân ngay tại đây là bắn được thật.
+func (b *Bot) phase6RotationHaltPlan(snapshot ServerSnapshot, now time.Time) (Phase6CastPlan, TaskStatus, string) {
+	return b.phase6RotationPlan(snapshot, now, phase6PlanHalt)
+}
+
+// phase6PlanMode nói rõ CÂU HỎI mà một lượt duyệt vòng chiêu đang trả lời.
+//
+// Trước đây chỗ này là một biến bool tên allowOutOfRange, và nó gộp ba nới
+// lỏng khác hẳn nhau vào một cái công tắc: bỏ cổng đứng yên, bỏ cổng ngựa, bỏ
+// cổng tầm. Gộp như vậy thì chỉ diễn đạt được hai câu hỏi, trong khi mã cần
+// ba — và câu thứ ba (của phase6StopApproachWithinCastRange) buộc phải mượn
+// câu hỏi của cast, tạo ra một vòng khoá chết: muốn dừng chân thì phải có kế
+// hoạch chiêu READY, mà kế hoạch chiêu chỉ READY khi chân đã dừng.
+type phase6PlanMode uint8
+
+const (
+	// phase6PlanCast: "ngay bây giờ bắn được không?" — đủ mọi cổng.
+	phase6PlanCast phase6PlanMode = iota
+	// phase6PlanApproach: "có đáng đi tới không?" — bỏ cổng đứng yên, cổng
+	// ngựa và cổng tầm, vì cả ba đều là thứ chuyến đi sinh ra để giải quyết.
+	phase6PlanApproach
+	// phase6PlanHalt: "chân đang chạy, dừng lại ngay đây thì bắn được chưa?"
+	// — bỏ đúng cổng đứng yên.
+	phase6PlanHalt
+)
+
+func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode phase6PlanMode) (Phase6CastPlan, TaskStatus, string) {
 	if b == nil {
 		return Phase6CastPlan{}, TaskStatusFailedSafe, "rotation_unconfigured"
 	}
@@ -335,10 +371,10 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, allowOu
 	if !character.PositionKnown {
 		return Phase6CastPlan{}, TaskStatusWaitingData, "self_position_unknown"
 	}
-	if !allowOutOfRange && !b.phase6SelfAtRest(snapshot, now) {
+	if mode == phase6PlanCast && !b.phase6SelfAtRest(snapshot, now) {
 		return Phase6CastPlan{}, TaskStatusWaitingData, "self_not_stably_stationary"
 	}
-	if !allowOutOfRange {
+	if mode != phase6PlanApproach {
 		if !character.MountedKnown {
 			return Phase6CastPlan{}, TaskStatusWaitingData, "mount_state_unknown"
 		}
@@ -426,9 +462,9 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, allowOu
 		// needsRange trong phase6RouteCombatPolicyFor. Ba nơi cùng hỏi "chiêu
 		// này có tầm không" (chọn chỗ đứng, tiến vào, ra đòn) phải trả lời
 		// giống nhau, nếu không chân đứng một đằng còn tay bắn một nẻo.
-		if rangeMPS > 0 &&
+		if rangeMPS > 0 && mode != phase6PlanApproach &&
 			!phase6WithinRange(character.Position, target.Position,
-				phase6ClientCastRangeMPS(rangeMPS)) && !allowOutOfRange {
+				phase6ClientCastRangeMPS(rangeMPS)) {
 			// Đặt TÊN cho lý do này. "Có mục tiêu nhưng ngoài tầm mọi chiêu" và
 			// "vòng chiêu không có rule nào sẵn sàng" là hai tình huống khác
 			// hẳn nhau: cái đầu cần tiến vào, cái sau chỉ cần chờ hồi chiêu.

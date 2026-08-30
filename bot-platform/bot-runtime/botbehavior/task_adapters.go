@@ -1832,7 +1832,11 @@ func (b *Bot) reconcileOnboarding(id TaskID, context TaskContext) TaskEvaluation
 	}
 	wanted := onboardingTaskForPhase(phase)
 	if wanted == id {
-		if b.onboarder.InFlight() {
+		// Quá hạn thì trả READY, KHÔNG trả WAITING_RECEIPT nữa. Xem
+		// Onboarder.ReceiptOverdue: hạn giờ của bước nằm trong Tick(), mà Tick()
+		// chỉ chạy ở bước — nên chờ biên nhận vô hạn ở đây là khoá luôn cái đồng
+		// hồ duy nhất gỡ được bế tắc, trong khi vẫn giữ ba lease.
+		if b.onboarder.InFlight() && !b.onboarder.ReceiptOverdue(context.Now) {
 			return taskWaitingReceiptWithLeases(context,
 				"onboarding_phase_pending", []LeaseKind{LeaseAction, LeaseItem, LeaseDialog})
 		}

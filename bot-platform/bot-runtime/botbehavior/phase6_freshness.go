@@ -146,6 +146,11 @@ var phase6ApproachOwnedMovement = [...]TaskID{
 	TaskIDFutureCombatApproach,
 	TaskIDFollowLeader,
 	TaskIDFutureTrainRepeat,
+	// Tuyến tiến quân Tống Kim cũng là "đang đi trên chính map này". Vận hành
+	// chốt rõ luật cho nó: "vừa đi vừa check xem có địch không, có thì dừng
+	// đánh luôn, không có chạy tiếp". Thiếu dòng này thì cả cánh quân chạy
+	// xuyên qua đội hình địch mà không ra một đòn nào.
+	TaskIDFutureTKMove,
 }
 
 // phase6StopApproachWithinCastRange trả lời đúng một câu: chân đang bận, nhưng
@@ -188,7 +193,24 @@ func (b *Bot) phase6StopApproachWithinCastRange(snapshot ServerSnapshot, now tim
 			return false
 		}
 	}
-	plan, status, _ := b.phase6CombatCastPlan(snapshot, now)
+	// Hỏi bằng phase6PlanHalt, KHÔNG bằng phase6CombatCastPlan.
+	//
+	// Đây là chỗ vòng khoá chết nằm suốt các lượt trước.
+	// phase6CombatCastPlan đi qua phase6RotationCastPlan, mà hàm đó gọi
+	// phase6SelfAtRest — hàm này trả false ngay khi mover.Busy(). Nghĩa là:
+	// muốn dừng chân thì phải có kế hoạch chiêu READY, mà kế hoạch chiêu chỉ
+	// READY khi chân đã dừng. Điều kiện thoát tự phủ định chính điều kiện vào,
+	// nên nhánh này KHÔNG BAO GIỜ chạy được và cổng ra đòn cứ trả
+	// "movement_in_progress" mãi.
+	//
+	// Đo trên log 30/08/2026 (300 nhân vật, 20:30–21:04): 8.575 dòng
+	// PK_IDLE_WITH_TARGET, trong đó 4.916 dòng (57%) mang đúng
+	// block_reason=movement_in_progress — nhiều dòng có
+	// distance_sq < client_cast_range_mps², tức mục tiêu ĐÃ trong tầm bắn mà
+	// không đòn nào đi. Ví dụ nguyên văn: distance_sq=195464
+	// client_cast_range_mps=468 (468² = 219.024), movement_owner=FOLLOW_LEADER.
+	// Đó là "quái sinh ra tại chân không thấy đánh" và "cả đội đứng nhìn".
+	plan, status, _ := b.phase6RotationHaltPlan(snapshot, now)
 	if status != TaskStatusReady || plan.Target.ID == 0 || plan.RangeMPS == 0 {
 		return false
 	}

@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/gspk"
+	"kiemthe/bot-platform/bot-runtime/gsworld"
 )
 
 // Phản kháng tại chỗ khi bị người chơi khác đánh.
@@ -348,4 +349,127 @@ func (d *selfDefenseController) defensePKState(attackerNpcID uint32) uint8 {
 		return gspk.StateCamp
 	}
 	return gspk.StateTong
+}
+
+// selfDefenseDamageScanRadiusMPS là bán kính tìm kẻ tấn công khi bằng chứng chỉ
+// là "máu vừa tụt".
+//
+// 900 MPS là tầm chiêu công kích xa nhất trong bảng kỹ năng (800) cộng một biên
+// cho độ trễ đồng bộ vị trí. Rộng hơn nữa thì bắt đầu nhặt vào những người
+// không thể nào vừa ra đòn.
+const selfDefenseDamageScanRadiusMPS = uint32(900)
+
+// selfDefenseDamageScanLimit chặn chi phí của lượt quét. Kẻ tấn công gần như
+// luôn là người gần nhất; xét quá vài ứng viên chỉ tốn CPU.
+const selfDefenseDamageScanLimit = 8
+
+// noteDamageWithoutObservedCast là đường phát hiện bị đánh THỨ HAI, dựa trên
+// máu của chính mình chứ không dựa trên gói chiêu thức quan sát được.
+//
+// Vì sao phải có: noteLocalAttack chỉ được gọi từ observePhase6PartyAttacker,
+// tức chỉ khi bot ĐỌC ĐƯỢC một gói 93/133 nhắm vào mình hoặc đồng đội. Ba tình
+// huống rất thường gặp không sinh ra gói đó, hoặc sinh ra mà bot không dùng
+// được:
+//
+//   - Đánh thường (không dùng chiêu) không có gói chiêu thức nào cả.
+//   - Kẻ tấn công vừa bước vào vùng đồng bộ thì chưa có trong ảnh chụp thế
+//     giới, nên b.world.Entity(cast.LauncherID) trả "chưa biết" và cả nhánh bị
+//     bỏ qua. Server đồng bộ mỗi khung hình một npc cho mỗi region, nên khoảng
+//     mù này dài 5–10 giây — đúng quãng mở màn của một vụ PK bất ngờ.
+//   - Gói tới trong lúc bot đang bàn giao GameServer.
+//
+// Máu thì KHÔNG có khoảng mù nào: bot luôn biết máu của chính nó.
+//
+// Bằng chứng đòi hỏi ở đây gồm hai vế, và cả hai đều cần thiết:
+//
+//	(1) máu vừa tụt — chứng minh CÓ người đang đánh;
+//	(2) có một NGƯỜI CHƠI không cùng tổ đội / tộc / bang / liên minh đứng trong
+//	    tầm ra đòn — chứng minh người đó CÓ THỂ là thủ phạm.
+//
+// Chỉ vế (1) thì quái trên bãi luyện cấp cũng thoả, và bot sẽ bật PK vô cớ.
+// Chỉ vế (2) thì một người lạ đi ngang qua cũng thành cớ gây sự. Cả hai cùng
+// đúng mới là bằng chứng.
+//
+// Sau khi ghi nhận, đường đánh trả sẵn có lo phần còn lại: nó đổi chế độ PK,
+// và CHỈ KHI ĐÓ bảng quan hệ của server mới xếp người kia là địch. Đây không
+// phải chi tiết phụ mà là luật của server: trong fnEnemy (knpcrelation.cpp),
+// nhánh người-đấu-người bắt đầu bằng
+//
+//	if (npcThis.m_nPKFlag == emKPK_STATE_PRACTISE) return FALSE;
+//
+// tức một nhân vật đang ở chế độ luyện công thì KHÔNG AI là địch của nó, bất kể
+// đối phương đang bật Đồ Sát hay không. Đứng yên ở luyện công là tự tước quyền
+// đánh trả, nên đổi chế độ phải là việc đầu tiên chứ không phải việc cuối.
+func (d *selfDefenseController) noteDamageWithoutObservedCast(self gsworld.Entity,
+	now time.Time) {
+
+	if d == nil || d.bot == nil || d.bot.world == nil || now.IsZero() {
+		return
+	}
+	if !d.bot.config.CombatShadow || !d.bot.config.CombatCast {
+		return
+	}
+	// Đã có kẻ tấn công đích danh từ gói chiêu thức thì giữ nguyên: danh tính
+	// đọc thẳng từ gói bao giờ cũng chắc hơn suy ra từ khoảng cách.
+	if d.retaliationFresh(now) {
+		return
+	}
+	if self.ID == 0 || !self.RegionVisible {
+		return
+	}
+	candidates := d.bot.world.NearbyEntities(gsworld.NearbyEntityQuery{
+		Anchor:     self.Position,
+		Radius:     selfDefenseDamageScanRadiusMPS,
+		Limit:      selfDefenseDamageScanLimit,
+		Generation: d.bot.world.MapGeneration(),
+		MatchKind:  true,
+		Kind:       1,
+		ExcludeIDs: []uint32{self.ID},
+	})
+	for _, candidate := range candidates {
+		if !d.plausibleAttacker(self, candidate) {
+			continue
+		}
+		d.bot.log.Event("SELF_DEFENSE_DAMAGE_ATTACKER_INFERRED",
+			"attacker_npc_id", candidate.ID, "attacker_player_id", candidate.PlayerID,
+			"attacker_pk_mode", candidate.PKMode, "life_current", self.CurrentLife,
+			"evidence", "life_drop_with_nearby_player", "outbound", false)
+		d.noteLocalAttack(candidate.ID, candidate.PlayerID, now)
+		return
+	}
+}
+
+// plausibleAttacker lọc ứng viên bằng ĐÚNG những quan hệ mà server cũng loại
+// trong fnEnemy. Giữ cho hai bên nói cùng một thứ ngôn ngữ: bot không bao giờ
+// bật PK vì một người mà server sẽ không cho nó đánh.
+func (d *selfDefenseController) plausibleAttacker(self, candidate gsworld.Entity) bool {
+	if candidate.ID == 0 || candidate.ID == self.ID || candidate.Kind != 1 {
+		return false
+	}
+	if !candidate.RegionVisible || candidate.Dead || candidate.Reviving || candidate.Protected {
+		return false
+	}
+	// Cùng tổ đội thì không bao giờ là kẻ tấn công.
+	if d.bot.phase6PartyMemberNpcID(candidate.ID) {
+		return false
+	}
+	// Cùng tộc / cùng bang / cùng liên minh: fnTong, fnFamily và fnUnion đều
+	// trả FALSE cho các cặp này, nên có bật PK cũng không đánh được nhau.
+	if self.HasPlayerSync && candidate.HasPlayerSync {
+		if self.KinID != 0 && self.KinID == candidate.KinID {
+			return false
+		}
+		if self.TongID != 0 && self.TongID == candidate.TongID {
+			return false
+		}
+		if self.UnionID != 0 && self.UnionID == candidate.UnionID {
+			return false
+		}
+	}
+	// Đối phương còn ở chế độ luyện công thì chính họ cũng không đánh được ai:
+	// fnEnemy loại cặp này ở cả hai chiều. Máu tụt lúc này là do quái.
+	if candidate.HasPKMode && candidate.PKMode == gspk.StatePractice {
+		return false
+	}
+	return true
 }

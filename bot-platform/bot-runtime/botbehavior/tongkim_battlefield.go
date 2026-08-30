@@ -1,0 +1,223 @@
+package botbehavior
+
+import (
+	"kiemthe/bot-platform/bot-runtime/mapdata"
+)
+
+// Dữ liệu chiến trường Tống Kim.
+//
+// MỌI con số trong tệp này đọc từ dữ liệu server, không ước lượng:
+//
+//   - Toạ độ doanh trại: $GS\setting\battle\map\pingyuan\{houying,daying}%d.txt.
+//     Battle:_LoadMapData (mission/battle/battle.lua) nạp bốn khe camp rồi
+//     assert(tbMapData[1] and tbMapData[3]), nên khe 1 là Tống và khe 3 là Kim.
+//   - Toạ độ Đại Tướng / Nguyên Soái: dajiang%d.txt và yuanshuaidian%d.txt.
+//   - Mã bản mẫu NPC: $GS\setting\battle\songjin\battlenpc.txt, dòng
+//     BATTLE_LEVEL=2 (bản đồ 1638) — cùng bản đồ với toạ độ vận hành cung cấp.
+//   - Tuyến tiến quân: do người vận hành cung cấp, và điểm cuối của cả ba tuyến
+//     trùng với điểm Nguyên Soái của phe địch trong yuanshuaidian%d.txt
+//     (Tống kết ở 1662,3096 cạnh Nguyên Soái Kim 1664,3097; Kim kết ở
+//     1950..1954,2803..2807 cạnh Nguyên Soái Tống 1952,2804), nên hai nguồn
+//     xác nhận lẫn nhau.
+//
+// Toạ độ trong các tệp trên tính bằng Ô. mapdata.Cell.Center() đổi sang MPS —
+// đơn vị mà Mover dùng — nên không có chỗ nào nhân 32 bằng tay.
+
+// tongKimBattleMapID là bản đồ chiến trường cấp 2 (Phượng Tường).
+// battlemap.txt: BATTLE_LEVEL=2 chọn WORLD_MAP_ID1=1638.
+const tongKimBattleMapID int32 = 1638
+
+const (
+	tongKimCampSong uint8 = 1
+	tongKimCampJin  uint8 = 2
+)
+
+// tongKimDeathWaitSeconds là số giây phải nghỉ ở Hậu Doanh trước khi cổng ra
+// Đại Doanh chịu mở.
+//
+// Battle.TIME_DEATHWAIT = 5 (mission/battle/define.lua). tbCampBase:_BaseToOuter
+// tính nRemainTime = TIME_DEATHWAIT - (GetTime() - nBackTime); còn dương thì nó
+// trả về hộp thoại "Hãy nghỉ ngơi %d giây, trước khi ra trận giết giặc" — đúng
+// cái dialog vận hành mô tả ở mục 17. Tới cổng sớm hơn mốc này không hỏng gì,
+// chỉ tốn một lượt và một hộp thoại, nên bot chờ đủ rồi mới đi.
+const tongKimDeathWaitSeconds = 5
+
+// tongKimPriorityNpcTemplates là những NPC ĐÁNG đánh trên chiến trường.
+//
+// battlenpc.txt cấp 2 xếp sáu bậc: 2509/2515 sĩ tốt, 2510/2516 hiệu uý,
+// 2511/2517 thống lĩnh, 2512/2518 phó tướng, 2513/2519 ĐẠI TƯỚNG, 2514/2520
+// NGUYÊN SOÁI (cột SONGNPC_ID / JINNPC_ID). marshal.lua chấm điểm
+// RANKID_DAJIANG = 200 và RANKID_YUANSHUAI = 500, còn bốn bậc dưới không có
+// dòng điểm nào — nên chỉ hai bậc này đáng đổi lấy thời gian.
+//
+// Khoá theo phe của CHÍNH BOT và chứa NPC của phe ĐỊCH: một bot Tống đi giết
+// Đại Tướng và Nguyên Soái Kim.
+var tongKimPriorityNpcTemplates = map[uint8][]uint16{
+	tongKimCampSong: {2519, 2520},
+	tongKimCampJin:  {2513, 2514},
+}
+
+// tongKimPriorityNpc cho biết một bản mẫu NPC có đáng dừng lại để giết không.
+func tongKimPriorityNpc(camp uint8, templateID uint16) bool {
+	for _, candidate := range tongKimPriorityNpcTemplates[camp] {
+		if candidate == templateID {
+			return true
+		}
+	}
+	return false
+}
+
+// tongKimRearCamp là các điểm xuất hiện ở Hậu Doanh (houying%d.txt).
+var tongKimRearCamp = map[uint8][]mapdata.Cell{
+	tongKimCampSong: {{X: 2020, Y: 2715}, {X: 2021, Y: 2732}, {X: 2032, Y: 2717}, {X: 2035, Y: 2732}},
+	tongKimCampJin:  {{X: 1577, Y: 3176}, {X: 1579, Y: 3197}, {X: 1594, Y: 3175}, {X: 1593, Y: 3197}},
+}
+
+// tongKimMainCamp là các điểm xuất hiện ở Đại Doanh (daying%d.txt). Đây là nơi
+// server đặt nhân vật xuống SAU khi cổng Hậu Doanh sang Đại Doanh mở, nên bot
+// dùng chúng để biết mình đã ra tới nơi.
+var tongKimMainCamp = map[uint8][]mapdata.Cell{
+	tongKimCampSong: {
+		{X: 1922, Y: 2800}, {X: 1933, Y: 2828}, {X: 1941, Y: 2784}, {X: 1950, Y: 2837},
+		{X: 1960, Y: 2778}, {X: 1980, Y: 2805}, {X: 1968, Y: 2829},
+	},
+	tongKimCampJin: {
+		{X: 1636, Y: 3093}, {X: 1642, Y: 3114}, {X: 1655, Y: 3077}, {X: 1660, Y: 3132},
+		{X: 1679, Y: 3077}, {X: 1682, Y: 3119}, {X: 1696, Y: 3096},
+	},
+}
+
+// tongKimLane là một cánh quân: tên để đọc log, tỉ lệ quân số, và chuỗi điểm
+// phải đi qua.
+type tongKimLane struct {
+	Name string
+	// Weight là phần quân số của cánh này, tính theo đơn vị 25%.
+	Weight    int
+	Waypoints []mapdata.Cell
+}
+
+// tongKimLanes là ba cánh quân của mỗi phe, theo đúng thứ tự vận hành cung cấp.
+// Tổng Weight của mỗi phe là 4, tức 25% / 50% / 25%.
+var tongKimLanes = map[uint8][]tongKimLane{
+	tongKimCampSong: {
+		{Name: "ngach_1", Weight: 1, Waypoints: []mapdata.Cell{
+			{X: 1920, Y: 2774}, {X: 1858, Y: 2785}, {X: 1812, Y: 2834}, {X: 1813, Y: 2908},
+			{X: 1793, Y: 2941}, {X: 1744, Y: 2939}, {X: 1697, Y: 2959}, {X: 1664, Y: 2991},
+			{X: 1631, Y: 3056}, {X: 1662, Y: 3096},
+		}},
+		{Name: "cua_chinh", Weight: 2, Waypoints: []mapdata.Cell{
+			{X: 1907, Y: 2852}, {X: 1873, Y: 2880}, {X: 1843, Y: 2923}, {X: 1808, Y: 2953},
+			{X: 1777, Y: 2983}, {X: 1737, Y: 3023}, {X: 1714, Y: 3054}, {X: 1691, Y: 3078},
+			{X: 1662, Y: 3096},
+		}},
+		{Name: "ngach_2", Weight: 1, Waypoints: []mapdata.Cell{
+			{X: 1985, Y: 2853}, {X: 1950, Y: 2929}, {X: 1895, Y: 2974}, {X: 1853, Y: 2959},
+			{X: 1824, Y: 2975}, {X: 1830, Y: 2972}, {X: 1812, Y: 3013}, {X: 1795, Y: 3062},
+			{X: 1761, Y: 3114}, {X: 1700, Y: 3135}, {X: 1662, Y: 3096},
+		}},
+	},
+	tongKimCampJin: {
+		{Name: "ngach_1", Weight: 1, Waypoints: []mapdata.Cell{
+			{X: 1632, Y: 3051}, {X: 1655, Y: 2999}, {X: 1691, Y: 2964}, {X: 1744, Y: 2939},
+			{X: 1782, Y: 2950}, {X: 1812, Y: 2915}, {X: 1800, Y: 2849}, {X: 1838, Y: 2803},
+			{X: 1873, Y: 2765}, {X: 1913, Y: 2775}, {X: 1950, Y: 2803},
+		}},
+		{Name: "cua_chinh", Weight: 2, Waypoints: []mapdata.Cell{
+			{X: 1700, Y: 3069}, {X: 1724, Y: 3041}, {X: 1751, Y: 3013}, {X: 1789, Y: 2971},
+			{X: 1819, Y: 2940}, {X: 1850, Y: 2912}, {X: 1884, Y: 2877}, {X: 1915, Y: 2845},
+			{X: 1946, Y: 2807},
+		}},
+		{Name: "ngach_2", Weight: 1, Waypoints: []mapdata.Cell{
+			{X: 1700, Y: 3136}, {X: 1740, Y: 3129}, {X: 1775, Y: 3093}, {X: 1819, Y: 3031},
+			{X: 1824, Y: 2975}, {X: 1857, Y: 2954}, {X: 1901, Y: 2967}, {X: 1939, Y: 2936},
+			{X: 1972, Y: 2895}, {X: 1987, Y: 2853}, {X: 1954, Y: 2807},
+		}},
+	},
+}
+
+// tongKimLaneForTeam chia các PT vào ba cánh quân theo tỉ lệ 25/50/25.
+//
+// Chia theo SỐ HIỆU PT chứ không theo nhân vật, và đó là điều kiện bắt buộc chứ
+// không phải lựa chọn cho gọn: tbCampBase:_BaseToOuter từ chối mở cổng Hậu Doanh
+// khi người bấm không có tổ đội ("BẠN PHẢI CÓ TỔ ĐỘI ĐỂ RA KHỎI ĐẠI DOANH"), nên
+// xé một PT ra hai cánh là tự chặn chính mình ở cổng.
+//
+// Vành 4 cho ra đúng 1/4, 2/4, 1/4 và ổn định qua mọi lần đăng nhập lại vì nó
+// chỉ phụ thuộc số hiệu PT.
+func tongKimLaneForTeam(camp uint8, teamNumber uint16) (tongKimLane, bool) {
+	lanes := tongKimLanes[camp]
+	if len(lanes) == 0 {
+		return tongKimLane{}, false
+	}
+	total := 0
+	for _, lane := range lanes {
+		total += lane.Weight
+	}
+	if total <= 0 {
+		return tongKimLane{}, false
+	}
+	slot := int(teamNumber) % total
+	for _, lane := range lanes {
+		if slot < lane.Weight {
+			return lane, true
+		}
+		slot -= lane.Weight
+	}
+	return lanes[len(lanes)-1], true
+}
+
+// tongKimNearestCell trả điểm gần nhất trong một danh sách ô, tính bằng MPS.
+func tongKimNearestCell(cells []mapdata.Cell, from mapdata.Point) (mapdata.Point, bool) {
+	best := mapdata.Point{}
+	found := false
+	bestDistance := 0.0
+	for _, cell := range cells {
+		candidate := mapdata.CellCenter(cell)
+		distance := mapdata.Distance(from, candidate)
+		if !found || distance < bestDistance {
+			best, bestDistance, found = candidate, distance, true
+		}
+	}
+	return best, found
+}
+
+// tongKimCampRadiusMPS là vành nhận biết doanh trại.
+//
+// Đo bằng khoảng cách tới cụm điểm doanh trại chứ không bằng một cờ trạng thái:
+// server dịch chuyển nhân vật tới một trong các điểm đó, và bot KHÔNG nhận được
+// sự kiện nào nói "bạn vừa qua cổng". Vành rộng một region để nhân vật đã đi vài
+// bước khỏi điểm rơi vẫn được tính là còn trong doanh.
+const tongKimCampRadiusMPS = 1024.0
+
+func tongKimInMainCamp(camp uint8, position mapdata.Point) bool {
+	anchor, found := tongKimNearestCell(tongKimMainCamp[camp], position)
+	if !found {
+		return false
+	}
+	return mapdata.Distance(position, anchor) <= tongKimCampRadiusMPS
+}
+
+func tongKimInRearCamp(camp uint8, position mapdata.Point) bool {
+	anchor, found := tongKimNearestCell(tongKimRearCamp[camp], position)
+	if !found {
+		return false
+	}
+	return mapdata.Distance(position, anchor) <= tongKimCampRadiusMPS
+}
+
+// tongKimLaneEntry chọn điểm tiếp theo trên tuyến tiến quân.
+//
+// Không đi lại từ đầu tuyến mỗi lần: chọn điểm ĐẦU TIÊN mà nhân vật chưa tới,
+// bỏ qua các điểm đã nằm trong vành. Nhờ vậy một lần chết rồi hồi sinh ở Hậu
+// Doanh không làm cả cánh quân quay đầu đi lại từ đầu.
+func tongKimLaneEntry(lane tongKimLane, position mapdata.Point,
+	reachedRadiusMPS float64) (mapdata.Point, int, bool) {
+
+	for index, cell := range lane.Waypoints {
+		candidate := mapdata.CellCenter(cell)
+		if mapdata.Distance(position, candidate) > reachedRadiusMPS {
+			return candidate, index, true
+		}
+	}
+	return mapdata.Point{}, 0, false
+}

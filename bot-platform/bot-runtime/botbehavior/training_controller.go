@@ -1802,14 +1802,23 @@ func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now tim
 		// trống không để lại một dòng nào — người vận hành thấy "clear xong hết
 		// quái mà nó không di chuyển" và trong log không có gì giải thích. Một
 		// quãng đứng im không có tên thì không truy được.
-		if c.spotClearSince.IsZero() {
-			c.spotClearSince = now
-			c.logSpotHold(now, "cluster_clear_confirming", remaining, len(c.spots))
-			return false
-		}
-		if now.Sub(c.spotClearSince) < trainingSpotClearDwell {
-			c.logSpotHold(now, "cluster_clear_confirming", remaining, len(c.spots))
-			return false
+		//
+		// Hạn đứng bãi phải gác CẢ nhánh này, không chỉ nhánh "còn quái".
+		// spotClearSince có thể bị đặt lại bởi một con quái hồi lẻ tẻ, nên chỉ
+		// dựa vào nó thì hai trạng thái thay nhau reset đồng hồ và không nhánh
+		// nào đếm hết được — vòng bãi đứng im vô hạn mà vẫn đúng luật ở từng
+		// bước. Đáy này đo từ spotEnteredAt nên không một tổ hợp reset nào ghim
+		// được một PT quá trainingSpotMaxDwell tại một chỗ.
+		if now.Sub(c.spotEnteredAt) < trainingSpotMaxDwell {
+			if c.spotClearSince.IsZero() {
+				c.spotClearSince = now
+				c.logSpotHold(now, "cluster_clear_confirming", remaining, len(c.spots))
+				return false
+			}
+			if now.Sub(c.spotClearSince) < trainingSpotClearDwell {
+				c.logSpotHold(now, "cluster_clear_confirming", remaining, len(c.spots))
+				return false
+			}
 		}
 	}
 	previous := c.spotCursor
@@ -2327,10 +2336,31 @@ func (c *TrainingController) stepRepeat(context TaskStepContext) TaskStepResult 
 	}
 	c.bot.claimMovementLease(TaskIDFutureTrainRepeat, context)
 	// Cùng một thước đo với reconcileRepeat. Xem spotClusterEngaged.
-	if c.spotClusterEngaged(snapshot, context.Now) || c.bot.phase6CombatAttemptPending() {
+	clusterEngaged := c.spotClusterEngaged(snapshot, context.Now)
+	if clusterEngaged {
 		// Cụm còn dày thì chưa dọn xong: xoá đồng hồ lặng để lát nữa phải đếm
 		// lại từ đầu.
 		c.spotClearSince = time.Time{}
+	}
+	if clusterEngaged || c.bot.phase6CombatAttemptPending() {
+		// ĐÒN ĐANG BAY KHÔNG PHẢI BẰNG CHỨNG CỤM CÒN QUÁI.
+		//
+		// Bản trước xoá spotClearSince cho CẢ hai điều kiện. Nhưng
+		// phase6CombatAttemptPending chỉ nói "có một gói chiêu chưa nhận biên
+		// nhận" — nó đúng gần như liên tục khi bot đang đánh, và nó vẫn đúng khi
+		// mục tiêu là con quái CUỐI CÙNG hoặc một con nằm ngoài cụm. Xoá đồng hồ
+		// lặng theo nó nghĩa là khoảng lặng 6 giây không bao giờ đếm hết, nên
+		// nhánh "đã dọn xong" của advanceSpotIfClear không bao giờ tới được.
+		//
+		// Đo trên log 30/08/2026, đội trưởng TiêuPhong (0c8baf2dc7ae):
+		//   TRAINING_SPOT_HOLD reason=cluster_clear_confirming remaining_npcs=0
+		//   spot_index=1 dwell_ms=494417 max_dwell_ms=240000
+		// tức đứng 8 phút 14 giây ở một chỗ ĐÃ HẾT QUÁI, gấp đôi hạn đứng bãi.
+		// Đó chính là "PT TiêuPhong đã clear hết quái ở bãi mà nó không di
+		// chuyển sang bãi train thứ 2".
+		//
+		// Buông lease di chuyển thì vẫn phải buông — không đi bộ giữa lúc một
+		// đòn đang bay. Chỉ có ĐỒNG HỒ là không được đụng tới.
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "training_combat_started", Result: "movement_released"}
 	}

@@ -516,6 +516,54 @@ func (o *Onboarder) ProfileRepairPending() bool {
 	return o != nil && o.state == onboardProfileRepairPending
 }
 
+// WaitingForSnapshot cho biết khởi tạo mới chỉ ĐANG CHỜ NHÌN, chưa quyết định
+// gì và chưa gửi gói nào.
+//
+// onboardWaitReady là bước đọc ảnh chụp nhân vật để biết đã nhập môn chưa. Nó
+// tính là "đang khởi tạo" theo active()/BlocksProgression(), nên trong lúc nó
+// chạy thì mọi task ngoài onboarding đều bị park. Với một nhân vật MỚI thì đúng.
+// Với một nhân vật đã chơi xong từ lượt trước và vừa đăng nhập lại, hoặc vừa
+// bàn giao GameServer, thì đây chỉ là một quãng vài giây chờ gói — và trong
+// quãng đó nó KHÔNG được phép lật đổ những việc đang chạy dở.
+//
+// Đo trên log 30/08/2026 (lượt 2, 300 nhân vật đã hoàn tất info từ lượt 1):
+// 2.833 dòng block_reason=onboarding_progression_blocked:wait_ready, phủ ĐỦ CẢ
+// 300 char_id, và 874 lần ONBOARD_ARMED cho 300 nhân vật — tức trung bình mỗi
+// nhân vật vào lại bước này gần ba lần vì bàn giao GameServer.
+func (o *Onboarder) WaitingForSnapshot() bool {
+	return o != nil && o.state == onboardWaitReady
+}
+
+// ReceiptOverdue cho biết lượt chờ biên nhận hiện tại đã quá hạn của chính bước
+// đó, tức đã tới lúc cho bước chạy lại để nó tự kết luận.
+//
+// Vì sao cần một hàm riêng thay vì để nơi gọi tự đo: InFlight() trả true cho
+// một chuỗi trạng thái, và nơi gọi (reconcileOnboarding) biến true đó thành
+// WAITING_RECEIPT. Nhưng WAITING_RECEIPT KHÔNG CHẠY BƯỚC — mà chính bước mới là
+// chỗ gọi Tick(), và Tick() mới là chỗ failAfter() đo giờ. Nói cách khác: cái
+// hạn giờ duy nhất có thể gỡ bế tắc lại nằm sau đúng cái cổng đang gây bế tắc.
+//
+// Hậu quả đo được trên log 30/08/2026: Heimdall (7a331bd878ce) đứng ở
+// join_verify từ 13:24:10 tới hết phiên, mọi task khác đều mang
+// block_reason=onboarding_progression_blocked:join_verify. Nhân vật này giữ cả
+// ba lease Action/Item/Dialog suốt quãng đó, nên không trận pháp, không chế đồ,
+// không cộng điểm kỹ năng, không du long, không cường hoá — đúng mục 9 của báo
+// cáo vận hành. Đây là đúng cái bẫy "reconcile phải có lối thoát READY".
+//
+// Hạn dùng ở đây là hạn của chính bước (OnboardStepTimeout) đo từ stateSince,
+// cùng một thước mà failAfter dùng, nên mở cổng ra là bước chạy và tự quyết
+// ngay trong lượt đó — không thêm một đồng hồ thứ hai lệch pha.
+func (o *Onboarder) ReceiptOverdue(now time.Time) bool {
+	if o == nil || !o.InFlight() || o.stateSince.IsZero() || now.IsZero() {
+		return false
+	}
+	limit := o.config.OnboardStepTimeout
+	if limit <= 0 {
+		return false
+	}
+	return now.Sub(o.stateSince) >= limit
+}
+
 // RecoveryRequired reports a fail-closed onboarding switch that needs a fresh
 // authoritative login snapshot before any item workflow may continue.
 func (o *Onboarder) RecoveryRequired() bool {
