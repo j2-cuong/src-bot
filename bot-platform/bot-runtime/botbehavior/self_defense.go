@@ -1340,24 +1340,42 @@ func minTime(left, right time.Time) time.Time {
 	return right
 }
 
+// selfDefenseTriggerEligible trả lời câu hỏi của NGƯỜI BỊ ĐÁNH: "tôi có được
+// phép kêu bang lên không".
+//
+// Đây KHÔNG phải câu hỏi "tôi có rảnh không". Hai câu đó khác nhau, và bản trước
+// gộp làm một: nó lặp lại gần đủ bộ lọc bận của selfDefenseBusyReason — lò rèn
+// đang chạy, làn vật phẩm đang bay, cổng ngữ cảnh chưa nhả, bộ hoạch định kỹ
+// năng đang chặn, còn đang onboarding, giao dịch nguyên tử đang dở.
+//
+// Bộ lọc bận đó là ĐÚNG, nhưng đúng ở PHÍA NGƯỜI NHẬN. Yêu cầu vận hành là "call
+// thêm các team trong bang đang rảnh" — tức lọc ai được kéo đi, chứ không phải
+// lọc ai được kêu cứu. Đăng một sự vụ chỉ là gửi một tin nhắn: nó không tiêu làn
+// vật phẩm, không cắt lượt lò rèn, không đụng gì tới việc đang dở của chính
+// người báo.
+//
+// Hậu quả của việc gộp: trong một lượt soak thì gần như lúc nào cũng có một
+// trong các việc trên đang chạy, nên người bị đánh gần như KHÔNG BAO GIỜ báo
+// được. Đo trên log 31/08/2026: 9 lượt SELF_DEFENSE_RETALIATION_STARTED — tức
+// chín lần thật sự bị người chơi đánh — mà KHÔNG một sự vụ nào được đăng, không
+// một con nào lên đường; task SELF_DEFENSE nằm ở no_active_defense_incident
+// 1.040 lượt. Cơ chế gọi viện có đủ (travel → formation → PK → về nhà) nhưng
+// chưa bao giờ nổ.
+//
+// Giữ lại đúng những thứ làm cho một BÁO CÁO trở nên vô nghĩa: chưa vào game
+// xong, phiên đang hỏng, nhân vật chết hoặc đang hồi sinh, tính năng chiến đấu
+// tắt. Giữ cả cổng hoạt động: trong Tống Kim / BHD thì phòng vệ đi theo luật
+// riêng của sự kiện, không được để một sự vụ cướp lượt.
+//
+// Ai được kéo đi ứng cứu thì vẫn do selfDefenseBusyReason quyết, nguyên vẹn.
 func (b *Bot) selfDefenseTriggerEligible(now time.Time) bool {
 	if b == nil || b.operations == nil || !b.config.CombatShadow || !b.config.CombatCast ||
 		!b.loginReady || b.sessionRecoveryReason != "" || b.lifecycleBlocked ||
 		b.postRevivePending || b.CharacterLifeState() != CharacterLifeAlive ||
-		b.onboarder != nil && b.onboarder.Active() || b.phase7ActivityReservedLocally(now) {
+		b.phase7ActivityReservedLocally(now) {
 		return false
 	}
 	if b.activityDirector != nil && b.activityDirector.Snapshot().Gate != gsactivity.GateNormal {
-		return false
-	}
-	if b.organizer != nil && b.organizer.RitualActive() {
-		return false
-	}
-	if b.contextGate != nil && b.contextGate.State().Held() || b.itemWorkflowInFlight() ||
-		b.forge != nil && b.forge.Active() || b.planner != nil && b.planner.Blocking() {
-		return false
-	}
-	if busy, _ := b.schedulerAtomicTransactionInFlight(); busy {
 		return false
 	}
 	_, _, eligible := b.selfDefenseTrainEvidence(now)

@@ -142,15 +142,51 @@ func (b *Bot) phase6SelfAtRest(snapshot ServerSnapshot, now time.Time) bool {
 // Chỉ những chủ này mới được phép dừng chân giữa chừng để ra đòn. Một chuyến
 // vượt map, một lần rút lui, hay một giao dịch vật phẩm thì không: dừng nó lại
 // giữa đường là hỏng cả việc, và đòn đánh không phải lý do chính đáng để huỷ.
-var phase6ApproachOwnedMovement = [...]TaskID{
-	TaskIDFutureCombatApproach,
-	TaskIDFollowLeader,
-	TaskIDFutureTrainRepeat,
-	// Tuyến tiến quân Tống Kim cũng là "đang đi trên chính map này". Vận hành
-	// chốt rõ luật cho nó: "vừa đi vừa check xem có địch không, có thì dừng
-	// đánh luôn, không có chạy tiếp". Thiếu dòng này thì cả cánh quân chạy
-	// xuyên qua đội hình địch mà không ra một đòn nào.
-	TaskIDFutureTKMove,
+// phase6MovementHaltAllowed trả lời: chủ làn di chuyển hiện tại CÓ ĐƯỢC phép
+// bị dừng giữa chừng để ra một đòn không.
+//
+// Trước đây câu hỏi này được trả lời bằng một bảng liệt kê bốn TaskID
+// (COMBAT_APPROACH, FOLLOW_LEADER, TRAIN_REPEAT, TK_MOVE). Mọi chủ làn khác —
+// tuyến luyện cấp TRAIN_MOVE_ROUTE, dọn quái TRAIN_CLEAR_MONSTERS, hành quân
+// RALLY, tuyến săn boss, tuyến Bạch Hổ Đường, đường về nhà — đều rơi vào nhánh
+// "không được phép", nên cổng ra đòn trả "movement_in_progress" và bot chạy
+// xuyên qua mặt địch mà không đánh. Đúng hai hiện tượng vận hành báo: "bot hai
+// bên chạy qua nhau không thấy đánh nhau" và "trên đường gặp địch cũng không
+// đánh".
+//
+// Bảng liệt kê là sai về nguyên tắc: nó phải được sửa mỗi lần thêm một tác vụ
+// biết đi, và cái giá của việc quên sửa là bot đứng nhìn. Hỏi TÍNH CHẤT thì
+// đúng và tự bảo trì.
+//
+// Tính chất cần hỏi: chuyến đi này có phải một GIAO DỊCH mà dừng giữa chừng là
+// hỏng không. Câu trả lời nằm sẵn trong định nghĩa tác vụ — một chuyến đi tới
+// quầy NPC, tới thợ rèn, đi nhận đồ, đi báo danh đều phải giữ thêm LeaseItem
+// hoặc LeaseDialog vì chúng kết thúc bằng một cuộc trao đổi với server. Một
+// chuyến đi thuần tuý chỉ giữ LeaseMovement (và LeaseAction), và dừng nó lại
+// một nhịp không hỏng gì: nhịp sau nó tự đi tiếp.
+//
+// Ba lớp an toàn còn lại không đổi: chuyến vượt bản đồ đang bay vẫn bị
+// movementTransactionBlockReason chặn ngay sau chốt này, đường rút lui vẫn bị
+// phase6SurvivalBlocksCombat chặn trước nó, và chỉ dừng khi kế hoạch chiêu đã
+// READY với mục tiêu ĐÃ nằm trong tầm bắn thật.
+func (b *Bot) phase6MovementHaltAllowed(owner TaskID) bool {
+	if b == nil || b.scheduler == nil || owner == "" {
+		return true
+	}
+	if b.scheduler.TaskRequiresLease(owner, LeaseItem) ||
+		b.scheduler.TaskRequiresLease(owner, LeaseDialog) {
+		return false
+	}
+	// Và không bao giờ cắt ngang một GIAO DỊCH DI CHUYỂN đang bay.
+	//
+	// Chốt này vốn nằm ở phase6FreshCastBlockReason, NGAY SAU chỗ gọi hàm dừng
+	// chân — tức nó chạy quá muộn: lúc nó nói "đừng đụng vào" thì mover.Stop đã
+	// gọi rồi. Một cú dịch chuyển bị bỏ dở giữa chừng là nhân vật kẹt ở trạng
+	// thái chờ biên nhận không bao giờ về.
+	if state, known := b.scheduler.State(owner); known && state.PendingOperation != "" {
+		return false
+	}
+	return true
 }
 
 // phase6StopApproachWithinCastRange trả lời đúng một câu: chân đang bận, nhưng
@@ -181,17 +217,8 @@ func (b *Bot) phase6StopApproachWithinCastRange(snapshot ServerSnapshot, now tim
 		return false
 	}
 	lease := b.scheduler.Leases().MovementLease
-	if lease.Held() {
-		owned := false
-		for _, id := range phase6ApproachOwnedMovement {
-			if lease.Owner == id {
-				owned = true
-				break
-			}
-		}
-		if !owned {
-			return false
-		}
+	if lease.Held() && !b.phase6MovementHaltAllowed(lease.Owner) {
+		return false
 	}
 	// Hỏi bằng phase6PlanHalt, KHÔNG bằng phase6CombatCastPlan.
 	//

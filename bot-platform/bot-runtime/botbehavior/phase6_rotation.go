@@ -374,7 +374,33 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 	if mode == phase6PlanCast && !b.phase6SelfAtRest(snapshot, now) {
 		return Phase6CastPlan{}, TaskStatusWaitingData, "self_not_stably_stationary"
 	}
-	if mode != phase6PlanApproach {
+	// Cổng NGỰA chỉ thuộc về câu hỏi của CAST.
+	//
+	// Halt hỏi "dừng chân ngay đây thì tới nơi chưa", và câu trả lời của nó là
+	// điều kiện để LÀM hai việc: đứng yên, rồi xuống ngựa. Bắt nó phải đã ở dưới
+	// đất trước khi được phép dừng chân là để điều kiện thoát tự phủ định điều
+	// kiện vào — đúng cái bẫy mà phase6PlanMode sinh ra để gỡ cho cổng đứng yên,
+	// nhưng cổng ngựa thì vẫn còn nguyên.
+	//
+	// Vòng khoá đo được trên log 31/08/2026: nhân vật đang cưỡi ngựa, chân đang
+	// chạy dưới quyền FUTURE_TRAIN_REPEAT, mục tiêu ĐÃ trong tầm bắn. Halt hỏi
+	// vòng chiêu -> vòng chiêu trả PARKED combat_mounted -> phase6StopApproachWithinCastRange
+	// trả false -> cổng ra đòn trả "movement_in_progress" -> reconcilePhase6Cast
+	// park ngay tại đó nên KHÔNG BAO GIỜ chạy tới phase6CastNeedsDismount (hàm
+	// này còn đòi reason == "combat_mounted" và !mover.Busy()). Nhân vật cứ thế
+	// vừa cưỡi ngựa vừa chạy qua chạy lại giữa đám quái mà không ra một đòn.
+	//
+	// Số đo: 505 dòng PK_IDLE_WITH_TARGET mang block_reason=movement_in_progress,
+	// trong đó 198 dòng có distance_sq <= client_cast_range_mps², và 154/198 dòng
+	// (78%) mang mounted=true kèm route_fights_mounted=false. Đội trưởng GreyWarden
+	// (83cb6dd2347f) dính đúng thế này: 17 dòng movement_in_progress đều
+	// movement_owner=FUTURE_TRAIN_REPEAT, mounted=true, needs_dismount=false.
+	//
+	// Bỏ cổng ngựa khỏi halt KHÔNG nới lỏng gì: halt không bắn, nó chỉ dừng chân.
+	// Cổng TẦM giữ nguyên nên nó vẫn chỉ dừng khi thật sự tới nơi, và nhịp sau —
+	// lúc Mover đã rảnh — cổng ra đòn trả đúng "combat_mounted" để nhánh xuống
+	// ngựa nhận việc.
+	if mode == phase6PlanCast {
 		if !character.MountedKnown {
 			return Phase6CastPlan{}, TaskStatusWaitingData, "mount_state_unknown"
 		}
@@ -430,7 +456,30 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 		if forbidden != 0 {
 			continue
 		}
-		if b.phase6RotationSkillCooldown(rule.SkillID, now) {
+		// CỔNG HỒI CHIÊU CHỈ THUỘC VỀ CÂU HỎI CỦA CAST.
+		//
+		// Halt hỏi "chân đang chạy, dừng lại ngay đây thì tới nơi chưa" và
+		// Approach hỏi "có đáng đi tới không". Hồi chiêu không trả lời được câu
+		// nào trong hai câu đó: nó là một trạng thái tạm, và nó TỰ HẾT trong lúc
+		// nhân vật đứng yên.
+		//
+		// Để nó ở đây là dựng lại đúng cái vòng tự phủ định mà phase6PlanMode
+		// sinh ra để gỡ. Chuỗi thật: mục tiêu đã trong tầm -> chiêu chính đang
+		// hồi -> halt trả COOLDOWN thay vì READY -> phase6StopApproachWithinCastRange
+		// trả false -> cổng ra đòn trả "movement_in_progress" -> chân không dừng.
+		// Nhịp sau chiêu đã hồi xong, nhưng chân vẫn đang chạy nên cổng ra đòn
+		// vẫn chặn, và vòng lặp lại từ đầu. Nhân vật chạy xuyên qua mục tiêu.
+		//
+		// Số đo trên log 31/08/2026: 8.183 dòng PK_IDLE_WITH_TARGET, trong đó
+		// 2.026 dòng mang movement_owner=FUTURE_COMBAT_APPROACH — tức chính
+		// chuyến đi tiếp cận đang khoá đòn của mình — và
+		// COMBAT_APPROACH_HALTED_IN_RANGE bằng 0 trong cả lượt.
+		//
+		// Bỏ cổng này khỏi halt/approach KHÔNG cho phép bắn sớm một đòn nào:
+		// đường bắn thật vẫn là phase6PlanCast, và nó giữ nguyên cổng hồi chiêu.
+		// Cái thay đổi là nhân vật ĐỨNG LẠI cạnh mục tiêu để chờ hồi chiêu, thay
+		// vì chạy tiếp rồi bỏ lỡ cả cửa sổ.
+		if mode == phase6PlanCast && b.phase6RotationSkillCooldown(rule.SkillID, now) {
 			if blockedStatus == TaskStatusNotApplicable {
 				blockedStatus = TaskStatusCooldown
 				blockedReason = "rotation_cooldown"

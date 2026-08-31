@@ -35,6 +35,14 @@ const (
 	// nên bot nhắm vào cụm điểm Đại Doanh và để đường đi cắt qua trap.
 	tongKimGateApproachRadiusMPS = 96.0
 
+	// tongKimGateTrapRadiusMPS là vành công nhận khi đích ĐÚNG LÀ ô trap.
+	//
+	// Một ô là 32 MPS. Vành phải NHỎ HƠN một ô, nếu không mover coi như đã tới
+	// nơi trong khi nhân vật còn đứng ở ô bên cạnh — mà ô bên cạnh thì không
+	// kích hoạt trap, và cổng không mở. Đó là cách một chốt "đủ gần" biến thành
+	// một vòng lặp đứng ngay cạnh cửa.
+	tongKimGateTrapRadiusMPS = 24.0
+
 	tongKimMovePollInterval = 500 * time.Millisecond
 )
 
@@ -82,12 +90,26 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 	// Giữ mốc cũ nghĩa là lần hồi sinh thứ hai không phải chờ, và bot sẽ đâm vào
 	// cổng đúng lúc server còn đang đếm 5 giây của nó.
 	controller.rearCampSince = time.Time{}
-	if !tongKimInMainCamp(camp, position) {
-		// Đã ra ngoài chiến trường: tiếp tục tuyến tiến quân.
-		return controller.tongKimLaneEvaluation(context, camp, position)
-	}
-	// Đang ở Đại Doanh. Trước giờ mở PK thì đứng đây là đúng chỗ.
+
+	// CỔNG GIỜ MỞ PK CHẶN MỌI BƯỚC RA TUYẾN, KHÔNG CHỈ CHẶN KHI ĐANG ĐỨNG TRONG
+	// VÀNH ĐẠI DOANH.
+	//
+	// Bản trước đặt chốt phase SAU nhánh "không ở trong Đại Doanh", nên nó chỉ
+	// có hiệu lực với nhân vật còn nằm trong vành 1024 MPS quanh cụm điểm Đại
+	// Doanh. Bất kỳ ai ở ngoài vành đó — kể cả người vừa bị đẩy lệch vài chục ô
+	// — đi thẳng vào tuyến tiến quân bất kể đã tới giờ hay chưa.
+	//
+	// Đo trên log 31/08/2026: chặng FUTURE_TK_MOVE đầu tiên đi lúc 20:50:13,
+	// và 2.883 trên 2.936 dòng MOVE_STUCK xảy ra TRƯỚC 21:00:00. Đó là "kiểm
+	// tra đúng 21h00 mới được phép di chuyển từ đại doanh ra các toạ độ".
+	//
+	// Chốt đặt ở đây, TRƯỚC cả hai nhánh, nên nó là một điều kiện của việc ĐI
+	// chứ không phải một thuộc tính của chỗ đang đứng. Cổng Hậu Doanh nằm ở
+	// trên và không bị chặn: ra Đại Doanh để xếp chỗ là việc phải làm trước giờ.
 	if controller.callback.Phase != "ACTIVE" {
+		if bot.mover.Busy() {
+			bot.mover.Stop(context.Now, "tong_kim_pk_not_open")
+		}
 		return TaskEvaluation{Status: TaskStatusWaitingExternal,
 			TriggerReason:  "tong_kim_hold_main_camp",
 			BlockReason:    "pk_not_open",
@@ -158,20 +180,28 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 	}
 
 	if tongKimInRearCamp(camp, position) {
-		gate, found := tongKimNearestCell(tongKimMainCamp[camp], position)
+		// ĐÍCH LÀ Ô TRAP, KHÔNG PHẢI ĐẠI DOANH.
+		//
+		// Cổng chỉ mở khi nhân vật GIẪM LÊN một ô trap. Nhắm vào Đại Doanh rồi
+		// mong đường đi cắt qua trap là một phép tình cờ, và với phe Kim nó
+		// trượt 18 ô — xem tongKimGateTrap. Nhắm thẳng vào ô trap thì việc mở
+		// cổng không còn phụ thuộc hình dạng đường đi nữa.
+		gate, found := tongKimNearestCell(tongKimGateTrap[camp], position)
 		if !found {
 			return TaskStepResult{Status: TaskStatusNotApplicable,
-				TriggerReason: "tong_kim_no_main_camp_point"}
+				TriggerReason: "tong_kim_no_gate_trap_point"}
 		}
-		// Đi bộ, không cưỡi ngựa: cổng là trap point và nhân vật phải ĐI QUA nó.
-		if !bot.mover.GoToWithin(context.Now, gate, false, tongKimGateApproachRadiusMPS) {
+		// Đi bộ, không cưỡi ngựa: nhân vật phải ĐI QUA ô trap, và vành công
+		// nhận phải nhỏ hơn một ô (32 MPS) để mover thật sự đặt chân lên nó
+		// chứ không dừng ở rìa.
+		if !bot.mover.GoToWithin(context.Now, gate, false, tongKimGateTrapRadiusMPS) {
 			return TaskStepResult{Status: TaskStatusCooldown,
 				TriggerReason:  "tong_kim_gate_route_unavailable",
 				BlockReason:    "next_eligible_at",
 				NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
 		}
 		bot.log.Event("TONG_KIM_LEAVE_REAR_CAMP", "camp", camp,
-			"x", gate.X, "y", gate.Y, "outbound", true)
+			"x", gate.X, "y", gate.Y, "target", "gate_trap", "outbound", true)
 		return bot.movementStepResult("tong_kim_move", context.Now)
 	}
 

@@ -12,6 +12,9 @@ import (
 const (
 	ProtocolCastC2S uint8 = gsprotocol.C2SNpcskill
 	ProtocolAuraC2S uint8 = gsprotocol.C2SChangeauraskill
+	// ProtocolReviveC2S là c2s_playerrevive — gói mà chính client gốc gửi khi
+	// người chơi bấm nút trong hộp thoại lúc chết. Xem BuildRevive.
+	ProtocolReviveC2S uint8 = gsprotocol.C2SPlayerrevive
 
 	ProtocolNetCommandS2C   uint8 = gsprotocol.S2CNpcnetcmd
 	ProtocolDeathS2C        uint8 = gsprotocol.S2CNpcdeath
@@ -33,6 +36,7 @@ const (
 	skillLevelPacketSize = 11
 	stateEffectBaseSize  = 19
 	revivePacketSize     = 6
+	reviveCommandSize    = 14
 	npcRemovePacketSize  = 5
 	magicAttributeSize   = 16
 )
@@ -353,6 +357,34 @@ const (
 // Known reports whether the revive type exists in the audited native enum.
 func (reviveType ReviveType) Known() bool {
 	return reviveType <= ReviveAcceptCure
+}
+
+// BuildRevive dựng gói c2s_playerrevive — đường HỒI SINH GỐC của client.
+//
+// Vì sao gói này chứ không phải một thao tác trên cầu nối ops: cầu ops có trần
+// 8 lệnh mỗi 3 giây trên mỗi GameServer, và RALLY_REVIVE của nó còn từ chối mọi
+// bản đồ không phải chiến trường ("rally_map_not_allowed"). Nghĩa là một nhân
+// vật chết trên bãi luyện cấp KHÔNG có đường hồi sinh nào — nó nằm đó tới khi
+// watchdog dựng lại cả phiên. Gói 112 không đi qua cầu ops, dùng được trên MỌI
+// bản đồ, và là đúng thứ client thật gửi.
+//
+// NPC_REVIVE_COMMAND : ProtocolHeader { BYTE ReviveType; DWORD Reserved[3]; }
+// dưới #pragma pack(1) — 1 + 1 + 12 = 14 byte. Server đọc đúng ReviveType rồi
+// gọi KPlayer::Revive(nType):
+//
+//	ReviveRemote (0) : GetDeathRevivalPos + ChangeWorld + đầy máu/nội/thể lực.
+//	                   Đây là VỀ THÀNH.
+//	ReviveLocal  (1) : gọi script Player:OnLocalRevive — hồi sinh tại chỗ, có
+//	                   giá phải trả, và script có quyền từ chối.
+//	ReviveAcceptCure (2) : nhận cứu của Nga My, chỉ hợp lệ khi đang có m_dwCureState.
+func BuildRevive(reviveType ReviveType) []byte {
+	if !reviveType.Known() {
+		return nil
+	}
+	packet := make([]byte, reviveCommandSize)
+	packet[0] = ProtocolReviveC2S
+	packet[1] = byte(reviveType)
+	return packet
 }
 
 // PlayerRevive is NPC_REVIVE_SYNC.

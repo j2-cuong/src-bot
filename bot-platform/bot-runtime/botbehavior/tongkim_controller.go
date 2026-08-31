@@ -259,6 +259,15 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 				NextEligibleAt: context.Now.Add(tongKimPollInterval),
 				PeriodKey:      window.OccurrenceID}
 		}
+		// Tới lượt mình rồi mới gọi. Xem tongKimAdmissionDelayFor.
+		if openAt, ready := controller.tongKimAdmissionStaggerReady(window, serverNow); !ready {
+			return TaskEvaluation{Status: TaskStatusCooldown,
+				TriggerReason: "tong_kim_admission_staggered",
+				BlockReason:   "admission_stagger_slot",
+				NextEligibleAt: context.Now.Add(
+					minDuration(openAt.Sub(serverNow), tongKimBusyRetryCap)),
+				PeriodKey: window.OccurrenceID}
+		}
 		readiness := controller.bot.refreshActivityReadiness(window, serverNow, context.Now)
 		if readiness.Decision == activityReadinessPending {
 			return taskWaitingData(readiness.Reason)
@@ -747,4 +756,86 @@ func (controller *TongKimController) event(name string, fields ...any) {
 	if controller != nil && controller.bot != nil && controller.bot.log != nil {
 		controller.bot.log.Event(name, fields...)
 	}
+}
+
+// tongKimAdmissionStaggerCap là quãng rải tối đa cho đợt báo danh.
+//
+// Cửa sổ báo danh cấu hình là 13 phút. Rải trong 4 phút đầu giữ lại gần 9 phút
+// dự phòng cho các nhân vật phải thử lại, mà vẫn đủ dài để đợt gọi script không
+// còn là một đỉnh nhọn.
+const tongKimAdmissionStaggerCap = 4 * time.Minute
+
+// tongKimAdmissionDelayFor rải thời điểm gọi báo danh của từng nhân vật, tất
+// định theo tên nhân vật.
+//
+// VÌ SAO CẦN: cửa sổ báo danh mở đúng ReserveAt, và mọi nhân vật cùng thấy nó
+// mở trong cùng một nhịp. Cả hạm đội gọi c2s_scriptcall vào cùng một giây, mà
+// GameServer là vòng lặp ĐƠN LUỒNG ~18 khung/giây — mỗi lệnh script chạy trọn
+// trong một khung.
+//
+// Đo trên log server 31/08/2026, đúng chỗ này: cửa sổ mở lúc 20:50:00, và lúc
+// 20:50:06 GameServer ghi LostFps 110 khung trên một luồng — khoảng 6 giây đứng
+// hình — rồi tụt dần 62, 13, 0 ở ba giây kế. Cùng lúc đó log bot có 285 nhân vật
+// gửi TONG_KIM_REQUEST_SENT. Server đứng hình thì chính các lệnh báo danh đó
+// hết hạn biên nhận, nên đợt dồn vừa gây mất khung vừa tự làm hỏng việc của
+// mình.
+//
+// Rải nhịp KHÔNG làm ai bị loại: cửa sổ dài 13 phút, quãng rải tối đa 4 phút, và
+// nhân vật nào chưa vào được vẫn thử lại tới khi cửa sổ đóng. Đây cũng đúng luật
+// vận hành đặt ra — không cần vào cùng một đợt, nhưng mọi nhân vật đang online
+// đều phải vào được.
+//
+// Tất định theo tên chứ không ngẫu nhiên: đổi GameServer hay đăng nhập lại thì
+// phiên mới phải tính ra đúng chỗ cũ trong hàng, nếu không mỗi lần reconnect là
+// một lần bot nhảy về đầu hàng và cả đàn dồn cục trở lại.
+func tongKimAdmissionDelayFor(role string, window gsactivity.Window) time.Duration {
+	if role == "" || window.ReserveAt.IsZero() {
+		return 0
+	}
+	span := tongKimAdmissionStaggerCap
+	// Không bao giờ rải quá nửa cửa sổ: nửa còn lại là chỗ để thử lại.
+	if deadline := window.AdmissionDeadline(); !deadline.IsZero() &&
+		deadline.After(window.ReserveAt) {
+
+		if half := deadline.Sub(window.ReserveAt) / 2; half < span {
+			span = half
+		}
+	}
+	if span <= 0 {
+		return 0
+	}
+	var hash uint32 = 2166136261
+	for index := 0; index < len(role); index++ {
+		hash ^= uint32(role[index])
+		hash *= 16777619
+	}
+	return time.Duration(uint64(hash%1000) * uint64(span) / 1000)
+}
+
+// tongKimAdmissionStaggerReady cho biết đã tới lượt của nhân vật này chưa.
+//
+// Chỉ áp dụng khi CHƯA sở hữu suất nào: đã vào trận rồi thì mọi lệnh sau đó
+// (INSPECT, REWARD, LEAVE) là việc của riêng nhân vật đó, không phải một đợt.
+func (controller *TongKimController) tongKimAdmissionStaggerReady(window gsactivity.Window,
+	serverNow time.Time) (time.Time, bool) {
+
+	if controller == nil || controller.bot == nil || controller.bindingOwned() {
+		return time.Time{}, true
+	}
+	if window.ReserveAt.IsZero() || serverNow.IsZero() {
+		return time.Time{}, true
+	}
+	openAt := window.ReserveAt.Add(tongKimAdmissionDelayFor(controller.bot.role, window))
+	if !serverNow.Before(openAt) {
+		return time.Time{}, true
+	}
+	return openAt, false
+}
+
+// minDuration trả về quãng ngắn hơn trong hai quãng.
+func minDuration(left, right time.Duration) time.Duration {
+	if left < right {
+		return left
+	}
+	return right
 }

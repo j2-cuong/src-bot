@@ -107,6 +107,9 @@ type BaiHuTangController struct {
 	// exit task can still release a bot stranded inside a native BHD map.
 	admissionRejected     bool
 	admissionRejectReason string
+	// diedInRun latch lại việc CHÍNH NHÂN VẬT NÀY đã chết trong lượt Bạch Hổ
+	// Đường đang sở hữu. Xem NoteSelfDeath.
+	diedInRun bool
 }
 
 func NewBaiHuTangController(bot *Bot, send Sender) *BaiHuTangController {
@@ -883,7 +886,35 @@ func baiHuTangAdmissionRejected(callback gsscript.BaiHuTangCallback) bool {
 }
 
 func (controller *BaiHuTangController) sacrificed() bool {
-	return controller != nil && controller.hasReply && controller.callback.Status == "SACRIFICED"
+	if controller == nil {
+		return false
+	}
+	return controller.diedInRun ||
+		controller.hasReply && controller.callback.Status == "SACRIFICED"
+}
+
+// NoteSelfDeath chốt lượt Bạch Hổ Đường lại ngay khi nhân vật chết.
+//
+// Chết trong Bạch Hổ Đường là VĂNG RA NGOÀI và không báo danh lại được — đó là
+// luật của hoạt động, không phải một trục trặc để thử lại. Chờ callback
+// SACRIFICED của server mới kết luận thì nhân vật còn treo ở lượt đó thêm một
+// quãng, mà quãng ấy rơi đúng vào cửa sổ báo danh Tống Kim: Bạch Hổ Đường và
+// Tống Kim tranh nhau qua BaiHuTangBlockReason, nên một cái xác chưa được kết
+// luận sẽ giữ chỗ và chặn luôn việc báo danh.
+//
+// Chốt tại chỗ nên nhân vật về thành (xem requestSelfRevive) rồi rảnh ngay để
+// chuẩn bị báo danh Tống Kim. Task thoát vẫn chạy được vì mọi nhánh chặn đều
+// chừa TaskIDFutureBHDExit.
+func (controller *BaiHuTangController) NoteSelfDeath() {
+	if controller == nil || controller.diedInRun || !controller.ownsOccurrence() {
+		return
+	}
+	controller.diedInRun = true
+	if controller.bot != nil && controller.bot.log != nil {
+		controller.bot.log.Event("BHD_SELF_DEATH_TERMINAL",
+			"occurrence_id", controller.window.OccurrenceID,
+			"reason", "death_ejects_from_bai_ho_duong", "outbound", false)
+	}
 }
 
 func (controller *BaiHuTangController) occurrenceWindow() (gsactivity.Window, bool) {
@@ -933,6 +964,7 @@ func (controller *BaiHuTangController) reset(window gsactivity.Window) {
 	controller.travelling = false
 	controller.admissionRejected = false
 	controller.admissionRejectReason = ""
+	controller.diedInRun = false
 }
 
 func (controller *BaiHuTangController) event(name string, fields ...any) {

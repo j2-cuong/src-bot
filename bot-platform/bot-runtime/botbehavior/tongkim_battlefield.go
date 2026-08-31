@@ -87,6 +87,45 @@ var tongKimMainCamp = map[uint8][]mapdata.Cell{
 	},
 }
 
+// tongKimGateTrap là Ô TRAP của cổng Hậu Doanh sang Đại Doanh — thứ nhân vật
+// phải THẬT SỰ GIẪM LÊN thì server mới dịch chuyển nó ra.
+//
+// Nguồn: setting\map\map_info\zhanchang_pingyuan_fengxiang	rap\houying1_daying1.txt
+// (phe Tống) và houying3_daying3.txt (phe Kim). File ghi bằng MPS, đây là toạ độ
+// Ô (MPS/32). Tên trap khớp với wldh_battle_trap.lua: ["houying%d_daying%d"] =
+// "BaseToOuter1" -> tbCampBase:OnTrap_BaseToOuter1.
+//
+// VÌ SAO PHẢI CÓ BẢNG NÀY: bản trước nhắm thẳng vào cụm điểm Đại Doanh và trông
+// chờ đường đi "cắt qua" trap. Với phe Tống thì tình cờ đúng, với phe Kim thì
+// KHÔNG. Kiểm bằng số: từ điểm hồi sinh Kim (1577,3176) tới điểm Đại Doanh gần
+// nhất (1642,3114), đoạn thẳng đi qua y=3166 ở x=1587 — trong khi dải trap Kim
+// nằm ở x=1605..1611, y=3163..3170. Lệch 18 ô, không bao giờ chạm. Nhân vật đi
+// hết đường tới sát tường Đại Doanh, không qua được, mover báo tới nơi rồi lại
+// bị đẩy về — đúng hiện tượng "bot không ra được khỏi hậu doanh, cứ chạy quanh
+// khu vực ra".
+//
+// Nhắm vào trap thì không còn phụ thuộc vào hình dạng đường đi nữa: đích ĐÚNG LÀ
+// ô phải giẫm.
+var tongKimGateTrap = map[uint8][]mapdata.Cell{
+	tongKimCampSong: {
+		{X: 2001, Y: 2741}, {X: 2002, Y: 2741}, {X: 2003, Y: 2741}, {X: 2002, Y: 2740},
+		{X: 2003, Y: 2740}, {X: 2004, Y: 2741}, {X: 2004, Y: 2742}, {X: 2004, Y: 2743},
+		{X: 2005, Y: 2742}, {X: 2005, Y: 2743}, {X: 2005, Y: 2744}, {X: 2005, Y: 2745},
+		{X: 2006, Y: 2744}, {X: 2006, Y: 2745}, {X: 2005, Y: 2746}, {X: 2005, Y: 2747},
+		{X: 2006, Y: 2746}, {X: 2006, Y: 2747}, {X: 2006, Y: 2748}, {X: 2007, Y: 2747},
+		{X: 2007, Y: 2748}, {X: 2007, Y: 2749}, {X: 2007, Y: 2750}, {X: 2008, Y: 2749},
+		{X: 2008, Y: 2750}, {X: 2008, Y: 2751}, {X: 2009, Y: 2751}, {X: 2010, Y: 2750},
+		{X: 2010, Y: 2751}, {X: 2011, Y: 2750},
+	},
+	tongKimCampJin: {
+		{X: 1605, Y: 3163}, {X: 1605, Y: 3164}, {X: 1605, Y: 3165}, {X: 1606, Y: 3164},
+		{X: 1606, Y: 3165}, {X: 1606, Y: 3166}, {X: 1607, Y: 3165}, {X: 1607, Y: 3166},
+		{X: 1607, Y: 3167}, {X: 1608, Y: 3166}, {X: 1608, Y: 3167}, {X: 1608, Y: 3168},
+		{X: 1609, Y: 3167}, {X: 1609, Y: 3168}, {X: 1609, Y: 3169}, {X: 1610, Y: 3168},
+		{X: 1610, Y: 3169}, {X: 1610, Y: 3170}, {X: 1611, Y: 3169}, {X: 1611, Y: 3170},
+	},
+}
+
 // tongKimLane là một cánh quân: tên để đọc log, tỉ lệ quân số, và chuỗi điểm
 // phải đi qua.
 type tongKimLane struct {
@@ -189,20 +228,39 @@ func tongKimNearestCell(cells []mapdata.Cell, from mapdata.Point) (mapdata.Point
 // bước khỏi điểm rơi vẫn được tính là còn trong doanh.
 const tongKimCampRadiusMPS = 1024.0
 
-func tongKimInMainCamp(camp uint8, position mapdata.Point) bool {
-	anchor, found := tongKimNearestCell(tongKimMainCamp[camp], position)
-	if !found {
-		return false
-	}
-	return mapdata.Distance(position, anchor) <= tongKimCampRadiusMPS
-}
 
+// tongKimInRearCamp cho biết nhân vật CÒN Ở TRONG Hậu Doanh, tức chưa qua cổng.
+//
+// KHÔNG hỏi bằng vành quanh điểm rơi. Hậu Doanh là một khu có tường, rộng hơn
+// vành 1024 MPS (32 ô) rất nhiều: riêng cụm ô trap của cổng đã nằm cách điểm
+// rơi 25–35 ô. Một nhân vật đi vài bước khỏi điểm rơi là rơi ra ngoài vành, bị
+// coi là "đã ra khỏi Hậu Doanh", và nhánh tuyến tiến quân nhận việc — nó dựng
+// một đường 5 chặng xuyên qua tường tới waypoint giữa bản đồ.
+//
+// Đo trên log 31/08/2026: nhân vật ở (2026,2764) — cách điểm rơi Hậu Doanh gần
+// nhất 33,2 ô, tức vừa quá vành — nhận đích (1632,3051) với 5 chặng, rồi 2.936
+// dòng MOVE_STUCK và 295 dòng MOVE_DIRECT "pingyuanzhanchang: không có ô đi
+// được quanh điểm xuất phát", với ĐÚNG 0 dòng MOVE_ARRIVED trên map 1638. Đó
+// chính là "bot không ra được khỏi hậu doanh, cứ chạy quanh khu vực ra".
+//
+// Hỏi đúng: nhân vật ở GẦN CỤM HẬU DOANH HƠN hay gần CỤM ĐẠI DOANH HƠN. Hai cụm
+// nằm hai bên cổng, nên đây chính là câu "đã qua cổng chưa" mà không cần một
+// hằng số vành nào — và server thì không gửi sự kiện nào báo đã qua cổng.
+//
+// Kiểm lại bằng chính các toạ độ trong log: (2026,2764) cách Hậu Doanh 33,2 ô
+// và cách Đại Doanh 61,6 ô -> còn trong Hậu Doanh, đúng. Một nhân vật vừa được
+// cổng thả xuống điểm Đại Doanh có khoảng cách 0 tới cụm Đại Doanh -> đã ra,
+// đúng. Một nhân vật đang ở giữa tuyến tiến quân luôn gần Đại Doanh hơn.
 func tongKimInRearCamp(camp uint8, position mapdata.Point) bool {
-	anchor, found := tongKimNearestCell(tongKimRearCamp[camp], position)
-	if !found {
+	rear, rearFound := tongKimNearestCell(tongKimRearCamp[camp], position)
+	if !rearFound {
 		return false
 	}
-	return mapdata.Distance(position, anchor) <= tongKimCampRadiusMPS
+	main, mainFound := tongKimNearestCell(tongKimMainCamp[camp], position)
+	if !mainFound {
+		return true
+	}
+	return mapdata.Distance(position, rear) < mapdata.Distance(position, main)
 }
 
 // tongKimLaneEntry chọn điểm tiếp theo trên tuyến tiến quân.

@@ -260,6 +260,42 @@ func (b *Bot) refreshActivityReadiness(window gsactivity.Window, _ time.Time, lo
 		}
 		return current
 	}
+	// CỬA SỔ BÁO DANH CÒN MỞ THÌ CHƯA ĐƯỢC CHỐT "BỎ QUA".
+	//
+	// Đây là chốt then chốt của cả hoạt động. Bản trước quyết định một lần duy
+	// nhất, tại đúng khoảnh khắc ReserveAt, rồi ghi vào sổ toàn tiến trình —
+	// decidedActivityReadiness trả lại quyết định đó mãi mãi. Nhân vật nào chưa
+	// xong việc tại giây đó thì bị loại khỏi cả suất, kể cả khi nó sẵn sàng ở
+	// giây tiếp theo và cửa sổ báo danh còn mở thêm 13 phút.
+	//
+	// Với một hạm đội, "sẵn sàng tại một khoảnh khắc" là điều kiện không bao giờ
+	// đạt được đồng loạt: cầu ops có trần 8 lệnh mỗi 3 giây trên mỗi GameServer,
+	// nên riêng việc soát trang bị của vài trăm nhân vật đã trải dài nhiều phút.
+	// Đo trên log 31/08/2026: 285 nhân vật gửi báo danh, chỉ 106 vào được, và
+	// 255 nhân vật mang WINDOW_CLOSED — trong khi cửa sổ mở tới 21:03.
+	//
+	// Luật đúng, và cũng là luật vận hành yêu cầu: KHÔNG cần vào cùng một đợt,
+	// nhưng mọi nhân vật đang online đều phải vào được. Vì thế trong lúc cửa sổ
+	// còn mở, "chưa sẵn sàng" là ĐANG CHỜ chứ không phải BỊ LOẠI — quyết định
+	// loại chỉ được chốt khi cửa sổ đã thật sự đóng.
+	//
+	// Không nới lỏng điều kiện nào: vẫn đúng bộ điều kiện sẵn sàng cũ, vẫn phải
+	// READY mới báo danh. Chỗ thay đổi là số LẦN được hỏi — một lần thành nhiều
+	// lần trong suốt cửa sổ.
+	admissionDeadline := window.AdmissionDeadline()
+	admissionStillOpen := !admissionDeadline.IsZero() && serverNow.Before(admissionDeadline) &&
+		(window.EndAt.IsZero() || serverNow.Before(window.EndAt))
+	if admissionStillOpen && current.Decision != activityReadinessReady {
+		current.Decision = activityReadinessPending
+		if current.Reason == "" {
+			current.Reason = "activity_readiness_retry_while_admission_open"
+		}
+		current.Source = "admission_window_open"
+		if b != nil {
+			b.activityReadiness = current
+		}
+		return current
+	}
 	if !activityReadinessBoundaryObserved(previous, window) {
 		if activityLateHandoffReadinessAllowed(window, serverNow) {
 			current.Source = "late_activity_handoff"

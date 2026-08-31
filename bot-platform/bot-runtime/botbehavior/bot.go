@@ -169,6 +169,10 @@ type Bot struct {
 	postReviveStableKey         phase6PostReviveStableKey
 	sessionRecoveryReason       string
 	deathShadowGeneration       uint64
+	// reviveSentAt/reviveAttempts giãn nhịp gói c2s_playerrevive cho chính
+	// nhân vật này. Xem requestSelfRevive.
+	reviveSentAt   time.Time
+	reviveAttempts int
 	reviveShadowGeneration      uint64
 	postReviveShadowGeneration  uint64
 	// Trạng thái tập kết PK của riêng phiên này. rallyGeneration nhận ra một

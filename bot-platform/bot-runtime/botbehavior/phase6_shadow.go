@@ -17,6 +17,15 @@ const (
 	phase6LifeAbsTieBand           = uint32(500)
 	phase6ApproachTieBand          = uint32(100)
 	phase6DeadRecoveryTimeout      = 90 * time.Second
+
+	// phase6ReviveRetry là giãn nhịp giữa hai gói c2s_playerrevive.
+	//
+	// Server không trả biên nhận riêng cho gói này: bằng chứng duy nhất là
+	// nhân vật chuyển sang sống, và nó tới qua đường đồng bộ nhân vật. Nhịp
+	// phải rộng hơn một vòng đồng bộ để không bắn chồng, và hẹp hơn nhiều so
+	// với phase6DeadRecoveryTimeout để cái xác không bao giờ phải chờ tới lúc
+	// watchdog dựng lại cả phiên.
+	phase6ReviveRetry = 3 * time.Second
 )
 
 type phase6PartyStateKey struct {
@@ -131,8 +140,31 @@ func (b *Bot) reconcilePhase6LifecycleShadow(id TaskID, context TaskContext) Tas
 		if snapshot.Character.LifeState != CharacterLifeDead {
 			return taskNotApplicable("self_not_dead")
 		}
-		if generation != 0 && b.deathShadowGeneration == generation {
-			return taskDone(period, "death_gate_confirmed")
+		// CHẾT LÀ PHẢI XIN HỒI SINH, KHÔNG PHẢI CHỈ GHI NHẬN RỒI NGHỈ.
+		//
+		// Bản trước trả taskDone ngay sau lần đầu, nên nhánh này chỉ ghi một
+		// dòng COMBAT_SHADOW_DEATH_GATE rồi thôi. Không có đường nào khác xin
+		// hồi sinh trên bản đồ thường: RALLY_REVIVE của cầu ops từ chối mọi bản
+		// đồ không phải chiến trường. Cái xác nằm đó tới khi
+		// phase6DeadRecoveryTimeout hết hạn và watchdog dựng lại CẢ PHIÊN — tức
+		// mỗi cái chết là một lần đăng nhập lại.
+		//
+		// Nay nhánh này giữ lượt tới khi nhân vật sống lại, và mỗi lượt gửi
+		// đúng một gói c2s_playerrevive. Xem stepPhase6LifecycleShadow.
+		// Chiến trường tập kết đã có đường hồi sinh RIÊNG của nó
+		// (rallyReviveInPlace, qua cầu ops). Hai đường cùng xin hồi sinh cho một
+		// nhân vật là hai gói tranh nhau và một cái chắc chắn thừa.
+		if b.rallyOnBattlefield() {
+			return TaskEvaluation{Status: TaskStatusWaitingExternal,
+				TriggerReason:  "self_revive_owned_by_rally",
+				BlockReason:    "rally_owns_revive",
+				NextEligibleAt: context.Now.Add(phase6ReviveRetry)}
+		}
+		if !b.reviveSentAt.IsZero() && context.Now.Sub(b.reviveSentAt) < phase6ReviveRetry {
+			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+				TriggerReason:  "self_revive_requested",
+				BlockReason:    "waiting_authoritative_revive",
+				NextEligibleAt: b.reviveSentAt.Add(phase6ReviveRetry)}
 		}
 		return taskReady("authoritative_self_death")
 	case TaskIDFutureReviveRecovery:
@@ -190,10 +222,11 @@ func (b *Bot) stepPhase6LifecycleShadow(id TaskID, context TaskStepContext) Task
 			return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "life_changed",
 				BlockReason: "self_not_dead"}
 		}
-		b.deathShadowGeneration = generation
-		b.log.Event("COMBAT_SHADOW_DEATH_GATE", "lifecycle_generation", generation)
-		return TaskStepResult{Status: TaskStatusDoneForPeriod, TriggerReason: "death_gate_confirmed",
-			PeriodKey: period, Result: "shadow_only"}
+		if b.deathShadowGeneration != generation {
+			b.deathShadowGeneration = generation
+			b.log.Event("COMBAT_SHADOW_DEATH_GATE", "lifecycle_generation", generation)
+		}
+		return b.requestSelfRevive(context.Now, generation, period)
 	case TaskIDFutureReviveRecovery:
 		if !b.postReviveStable(context.Now, snapshot) {
 			return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "snapshot_pending",
@@ -258,6 +291,12 @@ func (b *Bot) observePhase6Lifecycle(now time.Time) {
 	b.lastShadowLifeState = state
 	switch state {
 	case CharacterLifeDead:
+		// Mỗi cái chết là một lượt xin hồi sinh mới: xoá mốc của lượt trước để
+		// gói đầu tiên đi ngay chứ không phải chờ hết giãn nhịp cũ.
+		b.reviveSentAt = time.Time{}
+		b.reviveAttempts = 0
+		// Chết trong Bạch Hổ Đường là văng ra ngoài, không vào lại được.
+		b.baiHuTang.NoteSelfDeath()
 		if b.phase6RegroupSupported(now) {
 			b.pkRegroupPending = true
 		}
@@ -267,6 +306,8 @@ func (b *Bot) observePhase6Lifecycle(now time.Time) {
 		b.resetPostReviveStability()
 		b.closePhase6ActionGate(now, "dead")
 	case CharacterLifeReviving:
+		b.reviveSentAt = time.Time{}
+		b.reviveAttempts = 0
 		if b.phase6RegroupSupported(now) {
 			b.pkRegroupPending = true
 		}
@@ -960,7 +1001,10 @@ func (b *Bot) phase6TargetCandidateWithFullSync(snapshot ServerSnapshot, entity 
 
 func phase6PlayerRelationObservation(entity gsworld.Entity) gscombat.PlayerRelationObservation {
 	return gscombat.PlayerRelationObservation{
-		PKMode: entity.PKMode, KinID: entity.KinID, TongID: entity.TongID, UnionID: entity.UnionID,
+		PKMode:         entity.PKMode,
+		Protected:      entity.Protected,
+		ProtectedKnown: entity.HasVitals,
+		KinID:          entity.KinID, TongID: entity.TongID, UnionID: entity.UnionID,
 		Meta: phase6ObservationMeta(entity.HasPlayerSync && entity.HasPKMode,
 			entity.PlayerSyncRevision, entity.Generation, entity.PlayerSyncObservedAt),
 	}
@@ -1027,4 +1071,47 @@ func phase6CurrentCampHostility(leaderCurrentCamp, targetCurrentCamp uint8) (boo
 		return false, true
 	}
 	return true, true
+}
+
+// requestSelfRevive gửi gói hồi sinh gốc của client cho chính nhân vật này.
+//
+// Đây là ĐƯỜNG HỒI SINH DUY NHẤT dùng được trên mọi bản đồ. Cầu nối ops chỉ có
+// RALLY_REVIVE và nó từ chối mọi bản đồ ngoài chiến trường
+// ("rally_map_not_allowed"), nên trước đây một nhân vật chết ở bãi luyện cấp
+// hay giữa thành không có cách nào sống lại.
+//
+// Luôn dùng gscombat.ReviveRemote (KE_PLAYER_REVIVE_TYPE = 0). Server xử lý nó
+// bằng KPlayer::Revive(0): lấy m_sDeathRevivalPos rồi ChangeWorld tới đó và
+// hoàn máu/nội/thể lực. Điểm đó do script bản đồ đặt, nên cùng một gói cho ra
+// đúng hành vi ở cả hai nơi — VỀ THÀNH trên bản đồ thường, và về HẬU DOANH trên
+// chiến trường Tống Kim, đúng luật của chính hoạt động đó.
+//
+// Không dùng ReviveLocal: nó gọi script Player:OnLocalRevive, tức hồi sinh tại
+// chỗ có giá phải trả và script có quyền từ chối. Một hạm đội 300 nhân vật đập
+// vào đường đó là vừa tốn tài nguyên nhân vật vừa sinh một chùm lệnh script.
+func (b *Bot) requestSelfRevive(now time.Time, generation uint64, period string) TaskStepResult {
+	if b == nil || b.send == nil {
+		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "revive_sender_unavailable"}
+	}
+	packet := gscombat.BuildRevive(gscombat.ReviveRemote)
+	if packet == nil {
+		return TaskStepResult{Status: TaskStatusFailedSafe, TriggerReason: "revive_packet_invalid"}
+	}
+	if err := b.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "revive_send_throttled",
+				NextEligibleAt: now.Add(250 * time.Millisecond)}
+		}
+		b.log.Error("SELF_REVIVE_SEND_FAILED", "lifecycle_generation", generation,
+			"attempt", b.reviveAttempts+1, "error", err.Error())
+		return TaskStepResult{Status: TaskStatusFailedRetryable, TriggerReason: "revive_send_failed",
+			BlockReason: err.Error(), NextEligibleAt: now.Add(phase6ReviveRetry)}
+	}
+	b.reviveSentAt = now
+	b.reviveAttempts++
+	b.log.Event("SELF_REVIVE_REQUESTED", "revive_type", uint8(gscombat.ReviveRemote),
+		"lifecycle_generation", generation, "attempt", b.reviveAttempts,
+		"period", period, "outbound", true)
+	return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "self_revive_requested",
+		BlockReason: "waiting_authoritative_revive", NextEligibleAt: now.Add(phase6ReviveRetry)}
 }

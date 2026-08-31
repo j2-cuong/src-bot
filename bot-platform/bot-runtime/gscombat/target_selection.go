@@ -57,11 +57,27 @@ type VitalsObservation struct {
 }
 
 type PlayerRelationObservation struct {
-	PKMode  uint8
-	KinID   uint32
-	TongID  uint32
-	UnionID uint32
-	Meta    ObservationMeta
+	PKMode uint8
+	// Protected là m_bProtected của server. fnEnemy loại cặp ngay khi một trong
+	// hai bên đang được bảo vệ (knpcrelation.cpp):
+	//
+	//	if ((npcThis.m_Kind == kind_player && (npcThis.m_FightMode == 0 || npcThis.m_bProtected))
+	//	 || (npcTag.m_Kind  == kind_player && (npcTag.m_FightMode  == 0 || npcTag.m_bProtected)))
+	//		return FALSE;
+	//
+	// CHỈ lấy vế m_bProtected, KHÔNG lấy vế m_FightMode. Hai vế này khác hẳn
+	// nhau về rủi ro khi đọc từ phía bot: bảo vệ là một trạng thái server đặt và
+	// tự hết, còn trạng thái chiến đấu thì Battle:SignUp gọi thẳng
+	// pPlayer.SetFightState(0) khi thả người chơi xuống điểm báo danh Tống Kim.
+	// Chốt theo m_FightMode ở đây là cả hai phe cùng ở trạng thái 0 lúc vào trận,
+	// không ai là địch của ai, và không một đòn nào được đánh trong cả trận Tống
+	// Kim. Vế trạng thái chiến đấu cứ để server tự từ chối gói chiêu.
+	ProtectedKnown bool
+	Protected      bool
+	KinID          uint32
+	TongID         uint32
+	UnionID        uint32
+	Meta           ObservationMeta
 }
 
 // HostilityResolver must interpret current camps for the active game mode. Its
@@ -587,6 +603,22 @@ func playerRelationAllowsTarget(self, target PlayerRelationObservation, generati
 		return false
 	}
 	if self.PKMode > 4 {
+		return false
+	}
+	// CỔNG TRẠNG THÁI CHIẾN ĐẤU — vế mà bản trước thiếu hẳn.
+	//
+	// fnEnemy đòi CẢ HAI bên đang ở trạng thái chiến đấu và không được bảo vệ.
+	// Thiếu vế này, tập mục tiêu người chơi của bot rộng hơn tập mà server cho
+	// phép đánh: bot thấy "địch" ở một người chỉ đang đứng đó, rồi tự chuyển chế
+	// độ PK để đánh người ấy. Đúng hiện tượng vận hành báo — "các nhân vật đánh
+	// nhau um củ tỏi trên Hoàng Lăng Đoàn Thị, tự động bật PK mặc dù đối phương
+	// vẫn chưa tấn công mình".
+	//
+	// Người đang được BẢO VỆ thì server từ chối mọi quan hệ địch với họ, nên
+	// chọn họ làm mục tiêu chỉ tạo ra một gói chiêu bị vứt. Chỉ kết luận khi đã
+	// biết chắc: chưa biết thì không được coi là đang được bảo vệ, vì như thế
+	// một ảnh chụp thiếu trường sẽ làm rỗng cả tập mục tiêu.
+	if target.ProtectedKnown && target.Protected {
 		return false
 	}
 	if self.KinID != 0 && self.KinID == target.KinID ||

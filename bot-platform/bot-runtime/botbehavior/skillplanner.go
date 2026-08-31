@@ -732,9 +732,38 @@ func (p *SkillPlanner) tickIDLE(now time.Time) {
 	plan := SolveSkillPlan(data, state.Faction, state.Route, state.Level, quest110,
 		skillLevels(snapshot), snapshot.RemainingPoints)
 	if plan.Blocked == SkillPlanBlockedRouteUnsupported {
+		// "Nhánh không có chính sách" là KẾT LUẬN CUỐI CÙNG, không phải một lượt
+		// đánh giá còn dở — phải ghim resolvedKey y như nhánh allocation_satisfied.
+		//
+		// Bản trước return trắng. resolvedKey vì thế ở nguyên giá trị cũ, nên
+		// MandatoryPending (so key với resolvedKey) trả true VĨNH VIỄN, và
+		// BlocksNewItemWork theo đó cũng true vĩnh viễn. Hậu quả không nằm ở
+		// planner mà ở bộ lập lịch: runOneReconciled với blockNewItems bỏ qua MỌI
+		// tác vụ READY có khai báo LeaseItem, tức nhân vật vĩnh viễn không
+		// AUTO_ACCEPT_NORMAL_TEAM, không CRAFT_CURRENT_LEVEL_EQUIPMENT, không
+		// EQUIP_NEW_EQUIPMENT, không RETURN_TO_HOME_MAP. Cùng lúc
+		// FUTURE_COMBAT_* nằm PARKED mandatory_skill_planner_pending nên nó cũng
+		// không đánh.
+		//
+		// Đo trên log 31/08/2026: Heimdall (7a331bd878ce, Võ Đang route 2 —
+		// route_key 9:2 nằm trọn trong UnsupportedCatalog nên không có BuildRule
+		// nào) chạy 0 step trong 11/13 cửa sổ BOT_STATS 60 giây liên tiếp, trong
+		// khi AUTO_ACCEPT_NORMAL_TEAM đứng READY 8 phút và
+		// CRAFT_CURRENT_LEVEL_EQUIPMENT đứng READY 12 phút. Nó nhận 12 lời mời
+		// vào PT của ThorOdinson mà không trả lời cái nào, nên PT 50 chỉ đi luyện
+		// cấp với 4/6 người; và vì không chế/không cường hoá được nên tài phú
+		// không nhích, phi phong dừng ở bậc đầu.
+		//
+		// Sáu nhánh 1:2, 2:2, 3:1, 5:1, 8:1 và 9:2 đều không có chính sách trong
+		// bảng sinh tự động. Không cộng điểm cho chúng vẫn đúng — thứ phải sửa là
+		// việc một kết luận DỮ LIỆU biến thành cái chốt chặn cả nhân vật.
+		p.resolvedKey = key
 		p.guardSummary(now, "route_unsupported", "route_key", plan.RouteKey,
 			"level", state.Level)
-		return // nhánh chưa có chính sách — không cộng điểm, không giao tranh
+		// Bí kíp và trận pháp KHÔNG phụ thuộc bảng cộng điểm, nên nhánh không có
+		// chính sách vẫn phải chạy tiếp phần tiến độ đứng riêng đó.
+		p.tickStandaloneProgression(now, state)
+		return // nhánh chưa có chính sách — không cộng điểm
 	}
 	if len(plan.Steps) == 0 && !overAllocated(plan, snapshot) {
 		p.resolvedKey = key

@@ -788,6 +788,28 @@ func (scheduler *TaskScheduler) State(id TaskID) (TaskRuntimeState, bool) {
 	return cloneTaskRuntimeStateForBoundary(state), exists
 }
 
+// TaskRequiresLease cho biết một tác vụ CÓ ĐĂNG KÝ giữ một loại làn hay không,
+// đọc thẳng từ định nghĩa đã đăng ký.
+//
+// Dùng để hỏi tính chất của chủ làn hiện tại thay vì so tên nó với một bảng
+// liệt kê. Bảng liệt kê là thứ phải sửa mỗi lần thêm một tác vụ biết đi, và mỗi
+// lần quên sửa là một lần bot đứng nhìn.
+func (scheduler *TaskScheduler) TaskRequiresLease(id TaskID, kind LeaseKind) bool {
+	if scheduler == nil {
+		return false
+	}
+	registration, exists := scheduler.registrations[id]
+	if !exists {
+		return false
+	}
+	for _, required := range registration.Definition.RequiredLeases {
+		if required == kind {
+			return true
+		}
+	}
+	return false
+}
+
 func (scheduler *TaskScheduler) Leases() SchedulerState {
 	if scheduler == nil {
 		return SchedulerState{}
@@ -2277,7 +2299,41 @@ func taskBlockReasonClass(reason string) string {
 	return reason
 }
 
+// taskReceiptPollCycle nhận ra một NHỊP THĂM DÒ chứ không phải một lần đổi
+// trạng thái.
+//
+// Một chuyến đi đang dở được bộ lập lịch nuôi bằng cách: reconcile thấy hạn thăm
+// dò tới thì trả READY, step chạy một nhịp mover rồi trả lại WAITING_RECEIPT.
+// Hạn thăm dò là taskPollInterval, đúng bằng nhịp của bộ lập lịch, nên mỗi 500 ms
+// sinh ra HAI dòng log trong khi task chỉ đang làm đúng một việc không đổi: chờ
+// chuyến đi kết thúc. Biên nhận, kết quả, thế hệ, lý do chặn đều y nguyên.
+//
+// Đo trên log 31/08/2026 (bots.log, 9,6 giây): FUTURE_COMBAT_APPROACH sinh 1.307
+// dòng READY->WAITING_RECEIPT với 1.077 dòng ngược lại, FOLLOW_LEADER thêm
+// 580+527 dòng nữa — tổng 3.491 dòng, tất cả cùng một pending_operation.
+//
+// Đây không phải chuyện lọc bớt log cho gọn: dòng TASK_STATE_CHANGE đang KHAI
+// SAI. Nó nói có một lần chuyển trạng thái, trong khi thứ vừa xảy ra là bộ lập
+// lịch tự hỏi lại chính mình. Việc gì thật sự xong — biên nhận về, chuyến đi kết
+// thúc, đổi mục tiêu — đều làm đổi PendingOperation/Receipt/Result nên vẫn ghi.
+func taskReceiptPollCycle(oldState, newState TaskRuntimeState) bool {
+	pollEdge := oldState.Status == TaskStatusWaitingReceipt && newState.Status == TaskStatusReady ||
+		oldState.Status == TaskStatusReady && newState.Status == TaskStatusWaitingReceipt
+	if !pollEdge {
+		return false
+	}
+	return oldState.PendingOperation != "" &&
+		oldState.PendingOperation == newState.PendingOperation &&
+		oldState.Receipt == newState.Receipt &&
+		oldState.Result == newState.Result &&
+		oldState.Generation == newState.Generation &&
+		taskBlockReasonClass(oldState.BlockReason) == taskBlockReasonClass(newState.BlockReason)
+}
+
 func significantTaskChange(oldState, newState TaskRuntimeState) bool {
+	if taskReceiptPollCycle(oldState, newState) {
+		return false
+	}
 	if oldState.Status != newState.Status ||
 		oldState.Generation != newState.Generation {
 		return true

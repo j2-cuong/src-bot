@@ -59,32 +59,65 @@ func progressionWaveStallBudget(stage progressionWaveStage) time.Duration {
 // Khoá theo TÊN NHÂN VẬT chứ không theo generation, đúng như ProcessMantleFleet:
 // generation đổi theo từng lượt vào game, mà thứ cần giữ lại là tiến độ của
 // nhân vật.
+//
+// Nhớ kèm cả MỐC VÀO BƯỚC, không chỉ số hiệu bước.
+//
+// Đồng hồ hết hạn nằm trên Bot, mà Bot dựng lại mỗi lần vào game, nên bản trước
+// đặt lại mốc về "bây giờ" ở MỖI lượt đăng nhập. Nhân vật nào vào lại thưa hơn
+// 120 giây thì đồng hồ không bao giờ chín: bước không xong bằng việc, cũng
+// không hết hạn được, và nó đứng đó vĩnh viễn.
+//
+// Đo trên log 31/08/2026, GeneralNappa (char ebd5e7a01e0b) vào lại 8 lần trong
+// 8 phút — các quãng 50, 178, 57, 13, 72, 30, 54, 8 giây — nên bước craft_equip
+// chỉ chín được đúng một lần, lúc phiên sống đủ lâu (20:35:05 -> 20:37:05).
+// Suốt quãng đó ENHANCE_EQUIPMENT nằm im ở PARKED và tài phú không nhích.
+//
+// Giữ mốc theo TÊN NHÂN VẬT, đúng như số hiệu bước.
 var progressionWaveMemory = struct {
 	mu     sync.Mutex
 	stages map[string]progressionWaveStage
-}{stages: make(map[string]progressionWaveStage)}
+	since  map[string]time.Time
+}{stages: make(map[string]progressionWaveStage), since: make(map[string]time.Time)}
 
-func rememberProgressionWaveStage(role string, stage progressionWaveStage) {
+func rememberProgressionWaveStage(role string, stage progressionWaveStage, since time.Time) {
 	role = strings.TrimSpace(role)
 	if role == "" || stage == 0 {
 		return
 	}
 	progressionWaveMemory.mu.Lock()
+	// Chỉ bước TIẾN LÊN mới đặt mốc mới. Vào lại game ở đúng bước cũ thì giữ
+	// nguyên mốc đã có, nếu không mỗi lần vào lại là một chu kỳ được tặng thêm.
 	if stage > progressionWaveMemory.stages[role] {
 		progressionWaveMemory.stages[role] = stage
+		progressionWaveMemory.since[role] = since
 	}
 	progressionWaveMemory.mu.Unlock()
 }
 
-func recallProgressionWaveStage(role string) progressionWaveStage {
+// refreshProgressionWaveStageSince đẩy mốc lên khi bước ĐANG đứng thật sự nhích
+// được một nấc, để lần vào lại sau nối đúng chỗ chứ không nối vào mốc quá cũ.
+func refreshProgressionWaveStageSince(role string, stage progressionWaveStage, since time.Time) {
+	role = strings.TrimSpace(role)
+	if role == "" || stage == 0 {
+		return
+	}
+	progressionWaveMemory.mu.Lock()
+	if progressionWaveMemory.stages[role] == stage {
+		progressionWaveMemory.since[role] = since
+	}
+	progressionWaveMemory.mu.Unlock()
+}
+
+func recallProgressionWaveStage(role string) (progressionWaveStage, time.Time) {
 	role = strings.TrimSpace(role)
 	if role == "" {
-		return 0
+		return 0, time.Time{}
 	}
 	progressionWaveMemory.mu.Lock()
 	stage := progressionWaveMemory.stages[role]
+	since := progressionWaveMemory.since[role]
 	progressionWaveMemory.mu.Unlock()
-	return stage
+	return stage, since
 }
 
 type progressionWaveStage uint8
@@ -193,6 +226,7 @@ func (b *Bot) noteProgressionWaveProgress(stage progressionWaveStage,
 		return
 	}
 	b.progressionWaveStageSince = now
+	refreshProgressionWaveStageSince(b.role, stage, now)
 	if b.log != nil {
 		b.log.Event("PROGRESSION_STAGE_PROGRESS", "stage", stage.String(),
 			"generation", b.generation, "mark", mark, "outbound", false)
@@ -273,11 +307,18 @@ func (b *Bot) startProgressionWave(now time.Time) {
 		return
 	}
 	// Nối lại đúng chỗ nhân vật đã đi tới ở phiên trước, không tua về đầu.
-	stage := recallProgressionWaveStage(b.role)
+	stage, since := recallProgressionWaveStage(b.role)
 	if stage == 0 {
 		stage = progressionWaveMantleFirst
+		since = time.Time{}
 	}
 	b.setProgressionWaveStage(stage, now)
+	// Nối lại cả ĐỒNG HỒ, không chỉ số hiệu bước. Xem ghi chú ở
+	// progressionWaveMemory: đặt lại mốc mỗi lần vào game làm bước không bao giờ
+	// hết hạn được với những nhân vật hay mất kết nối.
+	if !since.IsZero() && since.Before(now) {
+		b.progressionWaveStageSince = since
+	}
 }
 
 func (b *Bot) setProgressionWaveStage(stage progressionWaveStage, now time.Time) {
@@ -301,7 +342,7 @@ func (b *Bot) applyProgressionWaveStage(stage progressionWaveStage, now time.Tim
 	}
 	b.progressionWaveStage = stage
 	b.progressionWaveStageSince = now
-	rememberProgressionWaveStage(b.role, stage)
+	rememberProgressionWaveStage(b.role, stage, now)
 	b.wakeProgressionWave(stage, now)
 	if b.log != nil {
 		b.log.Event("PROGRESSION_STAGE", "stage", stage.String(),

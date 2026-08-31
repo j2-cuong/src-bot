@@ -171,10 +171,22 @@ func (b *Bot) registerPhase8TaskAdapters() error {
 		err := b.scheduler.Register(TaskRegistration{
 			Definition: definition,
 			Reconcile: func(context TaskContext) TaskEvaluation {
-				if !b.prestige.Active() && !b.SkillPlannerCastSettled() {
+				// Hỏi controller TRƯỚC, rồi mới rào. Xem ghi chú ở nhánh Du Long.
+				//
+				// Cổng "chiêu đang bay" sinh ra để một lượt tài phú đừng chen
+				// vào giữa lúc hàng đợi chiêu chưa rút hết. Nhưng lúc luyện công
+				// thì gần như LÚC NÀO cũng có chiêu đang bay, nên rào trước khi
+				// hỏi biến nó thành cái chặn thường trực: tài phú không bao giờ
+				// chạy được lượt nào, và trạng thái thì nhấp nháy
+				// NOT_APPLICABLE<->PARKED theo từng nhịp chiêu.
+				evaluation := b.prestige.Reconcile(context)
+				if b.prestige.Active() || evaluation.Status != TaskStatusReady {
+					return evaluation
+				}
+				if !b.SkillPlannerCastSettled() {
 					return taskParked("phase6_combat_receipt_draining")
 				}
-				return b.prestige.Reconcile(context)
+				return evaluation
 			},
 			Step:    b.prestige.Step,
 			Recover: b.prestige.Recover,
@@ -188,10 +200,15 @@ func (b *Bot) registerPhase8TaskAdapters() error {
 		err := b.scheduler.Register(TaskRegistration{
 			Definition: definition,
 			Reconcile: func(context TaskContext) TaskEvaluation {
-				if !b.activityBuyback.Active() && !b.SkillPlannerCastSettled() {
+				// Hỏi controller TRƯỚC, rồi mới rào. Xem ghi chú ở nhánh tài phú.
+				evaluation := b.activityBuyback.Reconcile(context)
+				if b.activityBuyback.Active() || evaluation.Status != TaskStatusReady {
+					return evaluation
+				}
+				if !b.SkillPlannerCastSettled() {
 					return taskParked("phase6_combat_receipt_draining")
 				}
-				return b.activityBuyback.Reconcile(context)
+				return evaluation
 			},
 			Step:    b.activityBuyback.Step,
 			Recover: b.activityBuyback.Recover,
@@ -229,15 +246,29 @@ func (b *Bot) registerPhase8TaskAdapters() error {
 		err := b.scheduler.Register(TaskRegistration{
 			Definition: YoulongTaskDefinition(),
 			Reconcile: func(context TaskContext) TaskEvaluation {
-				if !b.youlong.Active() {
-					if reason := b.youlongAdmissionBlock(); reason != "" {
-						return taskParked(reason)
-					}
-					if !b.SkillPlannerCastSettled() {
-						return taskParked("phase6_combat_receipt_draining")
-					}
+				// Hỏi controller TRƯỚC, rồi mới rào.
+				//
+				// Cổng này chỉ rào đúng một ranh giới: một lượt INSPECT/ENTER
+				// SẮP mở. Bản trước rào trước khi hỏi, nên cả khi Du Long đã
+				// xong ngày — chẳng có gì để rào — task vẫn bị park chỉ vì một
+				// làn đang bận, rồi nhịp sau làn rảnh lại trả về
+				// DONE_FOR_PERIOD. Đo trên log 31/08/2026 (9,6 giây): 693 dòng
+				// DONE_FOR_PERIOD->PARKED và 689 dòng ngược lại, toàn bộ mang
+				// block_reason=youlong_scheduler_transaction_owned_by:*.
+				//
+				// Chỉ trạng thái READY mới thật sự sắp tiêu lệnh, nên chỉ nó
+				// cần rào. Mọi trạng thái còn lại đã là câu trả lời cuối.
+				evaluation := b.youlong.Reconcile(context)
+				if b.youlong.Active() || evaluation.Status != TaskStatusReady {
+					return evaluation
 				}
-				return b.youlong.Reconcile(context)
+				if reason := b.youlongAdmissionBlock(); reason != "" {
+					return taskParked(reason)
+				}
+				if !b.SkillPlannerCastSettled() {
+					return taskParked("phase6_combat_receipt_draining")
+				}
+				return evaluation
 			},
 			Step:    b.youlong.Step,
 			Recover: b.youlong.Recover,
@@ -515,6 +546,20 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.mover == nil {
 			return taskParked("movement_controller_unavailable")
 		}
+		// ĐÃ CƯỠI NGỰA là sự thật đã chốt, phải trả lời TRƯỚC mọi cổng tạm thời.
+		//
+		// Bản trước hỏi mover.Busy() trước: đang cưỡi ngựa mà di chuyển thì task
+		// rơi xuống NOT_APPLICABLE, dừng chân một cái là quay lại DONE_FOR_PERIOD,
+		// rồi đi tiếp lại rớt ra — task đã xong việc bị hất ra vào liên tục ở
+		// đúng tần số bộ lập lịch. Đo trên log 31/08/2026 (9,6 giây): 323 dòng
+		// DONE_FOR_PERIOD->NOT_APPLICABLE và 320 dòng ngược lại.
+		//
+		// Đảo thứ tự là an toàn: chốt bên dưới sinh ra để task này không GIÀNH
+		// làn di chuyển của luồng khác khi đang CHƯA cưỡi ngựa. Đã cưỡi rồi thì
+		// nó không xin lease nào cả, nên không có gì để giành.
+		if snapshot.Character.MountedKnown && snapshot.Character.Mounted {
+			return taskDone(snapshot.Resources.PeriodKey, "mounted")
+		}
 		// A transient unmounted sync can arrive while another workflow is still
 		// moving (including while it is waiting for a mount ACK). Do not let the
 		// onboarding task preempt that workflow's movement lease.
@@ -526,9 +571,6 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 			if owner == "" || owner != id {
 				return taskNotApplicable("movement_in_progress")
 			}
-		}
-		if snapshot.Character.MountedKnown && snapshot.Character.Mounted {
-			return taskDone(snapshot.Resources.PeriodKey, "mounted")
 		}
 		// Một controller khác đang CHỦ Ý cho bot đứng dưới đất (bám sát đội
 		// trưởng, đứng trước NPC). Lên ngựa lúc này chỉ để nhịp sau bị cho
@@ -965,6 +1007,36 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		if b.shouldPrefetchTalisman(context.Now) {
 			return taskNotApplicable("talisman_prefetch_due")
+		}
+		// Hai cổng dưới đây phải nằm ở CẢ hai bên, đúng như đã làm cho
+		// USE_QIANKUN_TALISMAN ở nhánh bên dưới.
+		//
+		// Bản trước chỉ kiểm chúng ở stepTask: reconcile trả READY vì có đội
+		// trưởng ở xa, rồi step trả ngay NOT_APPLICABLE với
+		// combat_engaged_in_position / profile_not_ready. Nhịp sau reconcile vẫn
+		// thấy đúng cái đội trưởng ấy nên lại trả READY — hai trạng thái quay
+		// vòng ở đúng tần số bộ lập lịch mà không có việc gì được làm.
+		//
+		// Đo trên log 31/08/2026 (bots.log, 9,6 giây): FOLLOW_LEADER sinh 1.127
+		// dòng READY->NOT_APPLICABLE và 1.107 dòng NOT_APPLICABLE->READY, cộng
+		// thêm 580+527 dòng READY<->WAITING_RECEIPT — tổng 3.341 trong 4.106
+		// dòng TASK_STATE_CHANGE của chính task này, và là nguồn ngập log lớn
+		// nhất của cả hạm đội.
+		// Giữ nguyên tác dụng phụ "dừng chân" của bước chạy: buông task mà vẫn
+		// để mover đi tiếp là kéo nhân vật ra khỏi tầm đánh.
+		if reason := requiredCombatProfileBlockReasonForTask(b, context.Now,
+			TaskIDFollowLeader); reason != "" {
+			if b.mover != nil && b.mover.Busy() {
+				b.mover.Stop(context.Now, "profile_not_ready:"+reason)
+			}
+			return taskNotApplicable("profile_not_ready:" + reason)
+		}
+		if snapshot, ok := taskServerSnapshot(context.Snapshot); ok &&
+			b.followLeaderYieldsToEngagedCombat(snapshot, context.Now) {
+			if b.mover != nil && b.mover.Busy() {
+				b.mover.Stop(context.Now, "combat_engaged_in_position")
+			}
+			return taskNotApplicable("combat_engaged_in_position")
 		}
 		if b.mover != nil && b.mover.Busy() {
 			return taskMovementPolling(context, "follow_movement_pending")

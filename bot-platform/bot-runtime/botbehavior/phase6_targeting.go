@@ -151,7 +151,7 @@ func (b *Bot) phase6BannedNpcIDs(now time.Time) []uint32 {
 // tiêu. Chỉ áp dụng khi đội trưởng khác chính bot (leader của mình cũng có
 // thể là chính mình trong đội 1 người — khi đó mục tiêu do bộ chọn quyết).
 func (b *Bot) observePhase6LeaderHit(packet gsprotocol.Packet, now time.Time) {
-	if b == nil || b.world == nil || b.team == nil {
+	if b == nil || b.world == nil {
 		return
 	}
 	var cast gscombat.SkillCast
@@ -164,10 +164,26 @@ func (b *Bot) observePhase6LeaderHit(packet gsprotocol.Packet, now time.Time) {
 	default:
 		return
 	}
+	// nMpsX == -1 là dấu hiệu "nMpsY mang id mục tiêu" chứ không phải toạ độ.
+	// Ngoài dạng này thì nMpsY là một con số toạ độ và đọc nó như id là sai.
 	if err != nil || cast.MpsX != -1 {
 		return
 	}
+	// PHÁT HIỆN BỊ TẤN CÔNG CHẠY TRƯỚC VÀ ĐỘC LẬP VỚI TỔ ĐỘI.
+	//
+	// Bản trước để cả hàm thoát sớm khi b.team == nil, nên đường phát hiện kẻ
+	// tấn công — thứ chỉ cần biết "ai vừa nhắm chiêu vào mình" — bị treo vào một
+	// hệ thống chẳng liên quan. Một nhân vật chưa lập tổ đội, hoặc vừa đăng nhập
+	// lại và tổ đội chưa dựng xong, thì bị đánh cũng không nhận ra.
+	//
+	// Đo trên log 31/08/2026: cả 35 lượt đánh trả của toàn hạm đội đều đến từ
+	// SELF_DEFENSE_DAMAGE_ATTACKER_INFERRED — tức đường suy ra từ cú tụt máu.
+	// Không lượt nào đến từ đường đọc gói, dù đường đọc gói mới là đường có danh
+	// tính chắc chắn.
 	b.observePhase6PartyAttacker(cast, now)
+	if b.team == nil {
+		return
+	}
 	leaderID := b.team.LeaderID()
 	if leaderID == 0 {
 		return
@@ -528,9 +544,27 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 	//
 	// Nói cách khác: mở cổng này KHÔNG làm bot đi gây sự. Nó chỉ thôi bắt bot
 	// đứng nhìn một người mà chính server đã xếp là địch.
+	// Chế độ PK CỦA CHÍNH MÌNH phải đọc từ gói cờ trả thẳng, không đợi đồng bộ
+	// vòng tròn.
+	//
+	// world.Self().PKMode chỉ được đặt trong applyPlayerSync, tức gói
+	// s2c_syncplayer — thứ server rải theo vòng tròn mỗi khung hình một npc cho
+	// mỗi region, nên trễ 5–10 giây. Trong khi đó server trả cờ PK mới NGAY trên
+	// kênh riêng (ProtocolNormalFlagS2C), và selfDefenseController đã đọc sẵn
+	// vào d.pkMode.
+	//
+	// Đó chính là quãng "thấy chuyển PK mà 5-6 giây sau mới bắt đầu đánh": gói
+	// đổi chế độ đi và về gần như tức thì, nhưng cổng này vẫn nhìn vào bản chụp
+	// cũ nên tập mục tiêu người chơi còn rỗng suốt quãng chờ đồng bộ.
+	//
+	// Vẫn giữ đường ảnh chụp làm dự phòng cho lúc chưa nhận được gói cờ nào.
 	selfPKFighting := false
-	if self, known := b.world.Self(); known && self.HasPlayerSync && self.HasPKMode &&
-		self.PKMode != 0 && self.PKMode <= 4 {
+	if b.selfDefense != nil && b.selfDefense.pkModeKnown &&
+		b.selfDefense.pkMode != 0 && b.selfDefense.pkMode <= 4 {
+		selfPKFighting = true
+	}
+	if self, known := b.world.Self(); !selfPKFighting && known && self.HasPlayerSync &&
+		self.HasPKMode && self.PKMode != 0 && self.PKMode <= 4 {
 		selfPKFighting = true
 	}
 	allowRelationHostility := allowActivityHostility || b.rallyCombatAdmissionOpen(now) ||
