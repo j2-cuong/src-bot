@@ -3156,7 +3156,7 @@ func (b *Bot) shouldTeleportToLeader(now time.Time) bool {
 		return false
 	}
 	leaderMapID, leaderName, known := b.team.LeaderMapID()
-	if _, visible := b.world.EntityByPlayerID(b.team.LeaderID()); visible {
+	if _, visible := b.visibleTeamLeader(now); visible {
 		return false
 	}
 	selfMapID := uint32(b.world.MapIndex())
@@ -3171,7 +3171,7 @@ func (b *Bot) shouldPrefetchTalisman(now time.Time) bool {
 	if b.baiHuTang != nil && b.baiHuTang.TransportRestricted() {
 		return false
 	}
-	if _, visible := b.world.EntityByPlayerID(b.team.LeaderID()); visible {
+	if _, visible := b.visibleTeamLeader(now); visible {
 		return true
 	}
 	leaderMapID, _, known := b.team.LeaderMapID()

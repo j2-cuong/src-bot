@@ -240,7 +240,8 @@ type Config struct {
 	// điều kiện dùng phù; bot xin lại thông tin đội để xác định map chính xác.
 	LeaderLostRecall time.Duration
 	// FollowRecallMinGap được giữ để tương thích cấu hình cũ. Hàng rào hiện tại
-	// mạnh hơn: nhìn thấy đội trưởng trong World là cấm dùng phù ở mọi khoảng cách.
+	// mạnh hơn: một lần nhìn thấy đội trưởng CÒN TƯƠI trong World (xem
+	// visibleTeamLeader) là cấm dùng phù ở mọi khoảng cách.
 	FollowRecallMinGap float64
 
 	// TeleportCooldown là nhịp tối thiểu giữa hai lần dùng phù THÀNH CÔNG. Chỉ

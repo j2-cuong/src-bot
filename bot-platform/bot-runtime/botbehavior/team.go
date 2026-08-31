@@ -23,6 +23,12 @@ type TeamState struct {
 	teamID              uint32
 	leaderID            uint32
 	members             []gsteam.Member
+	// leaderMapObserved/leaderMapOwner/leaderMapChangedAt là mốc thời điểm gói
+	// tổ đội bắt đầu nói đội trưởng đứng ở map hiện tại. Xem
+	// noteLeaderMapObservation.
+	leaderMapObserved  uint32
+	leaderMapOwner     uint32
+	leaderMapChangedAt time.Time
 	selfName            string
 	snapshotKnown       bool
 	membershipPendingAt time.Time
@@ -394,7 +400,41 @@ func (t *TeamState) Handle(packet gsprotocol.Packet, now time.Time) bool {
 	default:
 		t.log.Debug("TEAM_SUB_IGNORED", "sub", subMessage, "bytes", len(packet.Payload))
 	}
+	t.noteLeaderMapObservation(now)
 	return true
+}
+
+// noteLeaderMapObservation đóng dấu THỜI ĐIỂM gói tổ đội bắt đầu nói đội trưởng
+// đang ở map hiện tại.
+//
+// Vì sao cần một cái mốc riêng: bốn đường khác nhau đều đặt được MapID của đội
+// trưởng (SELF_INFO, ADD_MEMBER, MEMBER_STATE, CHANGE_LEADER), nhưng không
+// đường nào để lại dấu thời gian. Mà bên bám theo đội trưởng phải phân xử giữa
+// HAI nguồn tin có thể mâu thuẫn — thực thể nhìn thấy trong World và MapID của
+// gói tổ đội — và cách phân xử đúng là lấy nguồn MỚI HƠN. Xem visibleTeamLeader.
+//
+// Chỉ đóng dấu khi giá trị thật sự ĐỔI, nên một gói nhắc lại cùng một map không
+// đẩy mốc về phía trước và không làm mất hiệu lực một lần nhìn thấy hợp lệ.
+func (t *TeamState) noteLeaderMapObservation(now time.Time) {
+	mapID, _, known := t.LeaderMapID()
+	if !known || mapID == 0 || t.leaderID == 0 {
+		return
+	}
+	if t.leaderID == t.leaderMapOwner && mapID == t.leaderMapObserved {
+		return
+	}
+	t.leaderMapOwner = t.leaderID
+	t.leaderMapObserved = mapID
+	t.leaderMapChangedAt = now
+}
+
+// LeaderMapChangedAt trả về lúc gói tổ đội LẦN ĐẦU báo đội trưởng ở map hiện
+// tại. Zero nghĩa là chưa từng có tin nào về map của đội trưởng.
+func (t *TeamState) LeaderMapChangedAt() time.Time {
+	if t == nil {
+		return time.Time{}
+	}
+	return t.leaderMapChangedAt
 }
 
 // onCreateOK records the server-assigned TeamID immediately. The server does

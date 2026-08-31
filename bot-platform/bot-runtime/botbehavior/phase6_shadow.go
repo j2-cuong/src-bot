@@ -693,12 +693,23 @@ func (b *Bot) phase6CombatLeaderAnchor(snapshot ServerSnapshot, now time.Time, s
 			leader := gsworld.Entity{}
 			leaderKnown := false
 			if team := snapshot.Organization.Team; team.Meta.Known && team.InTeam && team.LeaderID != 0 {
+				// DANH TÍNH lấy từ tra cứu thô, VỊ TRÍ thì phải còn tươi.
+				//
+				// leaderNpcID chỉ dùng để bộ chọn khỏi nhắm vào chính đội trưởng,
+				// mà liên kết PlayerID <-> npc id thì bền qua cả s2c_npcremove nên
+				// tra thô là đúng. Còn câu hỏi bên dưới — "đội trưởng có đang đứng
+				// xa mốc bãi không" — thì một toạ độ đóng băng không trả lời được:
+				// nó kéo tâm vành về chỗ cũ của đội trưởng rồi chính cổng tươi mới
+				// của gscombat gạch cả lượt chọn (scan_input_reject=
+				// leader_position_stale), tức thành viên đứng đúng chỗ, quái đầy
+				// quanh chân, mà không ra nổi một đòn. Xem visibleTeamLeader.
 				if visibleLeader, visible := b.world.EntityByPlayerID(team.LeaderID); visible {
 					leaderNpcID = visibleLeader.ID
-					if visibleLeader.PositionRevision != 0 && !visibleLeader.PositionObservedAt.IsZero() &&
-						self.PlayerID != team.LeaderID {
-						leader, leaderKnown = visibleLeader, true
-					}
+				}
+				if visibleLeader, fresh := b.visibleTeamLeader(now); fresh &&
+					visibleLeader.PositionRevision != 0 && !visibleLeader.PositionObservedAt.IsZero() &&
+					self.PlayerID != team.LeaderID {
+					leader, leaderKnown = visibleLeader, true
 				}
 			}
 			// Bản sao chỗ đứng của THÀNH VIÊN chỉ đúng khi đội trưởng cũng đang

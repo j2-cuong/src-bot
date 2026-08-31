@@ -70,9 +70,10 @@ func (p followPhase) name() string {
 //   - Cùng SubWorld: di chuyển tới đội trưởng, ở xa bắt buộc cưỡi ngựa.
 //   - Khác SubWorld: mới được dùng Càn Khôn Phù.
 //
-// Thực thể đội trưởng trong World là bằng chứng cùng SubWorld mạnh hơn MapID
-// trong gói tổ đội, vì MapID đó có thể cũ. Invariant này được kiểm tra cả ở Tick
-// lẫn recall để một thay đổi sau này không vô tình đốt phù khi đang cùng map.
+// Một lần nhìn thấy đội trưởng CÒN TƯƠI là bằng chứng cùng SubWorld mạnh hơn
+// MapID trong gói tổ đội, vì MapID đó có thể cũ. Chữ "còn tươi" là bắt buộc —
+// xem visibleTeamLeader. Invariant này được kiểm tra cả ở Tick lẫn recall để một
+// thay đổi sau này không vô tình đốt phù khi đang cùng map.
 type Follower struct {
 	config    Config
 	log       *botlog.Logger
@@ -233,7 +234,7 @@ func (f *Follower) Observe(now time.Time, combatActive bool, combatRadius uint32
 	// Keep leader memory fresh even when Combat owns the movement lease and
 	// the Follow task is not selected by the scheduler.
 	if f.team != nil && f.world != nil && f.team.InTeam() && f.team.LeaderID() != 0 {
-		if leader, visible := f.world.EntityByPlayerID(f.team.LeaderID()); visible {
+		if leader, visible := f.visibleLeader(now); visible {
 			if leader.Moving() {
 				f.observeFormationHeading(f.team.LeaderID(),
 					float64(leader.DeltaX), float64(leader.DeltaY))
@@ -319,10 +320,11 @@ func (f *Follower) Tick(now time.Time) bool {
 	f.lastCheck = now
 
 	leaderMapID, leaderName, known := f.team.LeaderMapID()
-	_, leaderVisible := f.world.EntityByPlayerID(f.team.LeaderID())
+	_, leaderVisible := f.visibleLeader(now)
 	if leaderVisible {
-		// World chỉ giữ thực thể của SubWorld hiện tại. Nếu còn thấy đội trưởng
-		// thì MapID trong gói team đang cũ; huỷ ý định dùng phù và chạy bộ.
+		// Còn nhận được toạ độ TƯƠI của đội trưởng thì hai bên chắc chắn cùng
+		// SubWorld, nên MapID trong gói team đang cũ: huỷ ý định dùng phù và
+		// chạy bộ. Xem visibleTeamLeader về việc vì sao phải là toạ độ tươi.
 		if f.phase != phaseIdle {
 			f.setPhase(now, phaseIdle, "leader_visible_same_map")
 			f.dialogLeader = ""
@@ -398,6 +400,85 @@ func (f *Follower) followDecisionDue(now time.Time) bool {
 		now.Sub(f.lastCheck) >= f.config.FollowRecheck
 }
 
+// visibleTeamLeader trả lời đúng một câu: đội trưởng có đang ở CÙNG SubWorld
+// với bot ngay lúc này không.
+//
+// Vì sao không hỏi thẳng World.EntityByPlayerID: cờ Visible của một thực thể
+// người chơi chỉ TẮT khi gói s2c_npcremove tới, mà gói đó KHÔNG tới cho mọi
+// đồng đội. Hai đường tin của server hoàn toàn khác nhau:
+//
+//   - Vị trí đồng đội đi bằng KNpc::NormalSync, gửi THẲNG theo net connection
+//     cho từng thành viên tổ đội, không giới hạn khoảng cách, nhưng CHỈ cho
+//     thành viên có `m_SubWorldIndex` trùng người phát (knpc.cpp).
+//   - s2c_npcremove lúc đổi SubWorld đi bằng KNpc::SendDataToNearRegion từ chỗ
+//     VỪA RỜI, và KRegion::BroadCast lọc theo khoảng cách MAX_SYNC_RANGE
+//     (kregion.cpp) — tức nó là gói CÓ ĐIỀU KIỆN theo từng người nhận.
+//
+// Nên khi đội trưởng đổi map, dòng vị trí tắt cho tất cả, còn dấu hiệu xoá thì
+// chỉ tới một số người. Ai không nhận được thì giữ lại thực thể đội trưởng với
+// cờ Visible bật và toạ độ CỦA MAP CŨ, đóng băng vĩnh viễn.
+//
+// Đó là lý do lỗi này chỉ LỌT vài người chứ không hỏng cả đội. Đo trên log
+// 31/08/2026, PT TâyĐộc đổi sang map 108 lúc 14:19:36,362:
+//
+//   - DươngKhang nhận được npcremove: FOLLOW_RECALL reason="khác map" lúc
+//     14:19:36,366 — bốn mili giây sau gói tổ đội — rồi TELEPORT_ARRIVED
+//     map_id=108 sau 212 ms.
+//   - HoắcĐô vào đội lúc 14:19:38, tức SAU khi đội trưởng đã đi, nên chưa từng
+//     học npc id của họ: cũng đi thẳng nhánh "khác map", tới nơi lúc 14:19:44.
+//   - CôngTônChỉ, LýMạcSầu, ThiênNhận giữ lại thực thể ma: teleports=0
+//     recalls=0, KHÔNG một dòng FOLLOW_LEADER_NOT_VISIBLE nào, FOLLOW_MOVE lặp
+//     đúng leader_x=53456 leader_y=102864 (toạ độ trong Long Môn Trấn, không
+//     phải mốc bãi 62752/102912 trên map 108) với gap không đổi suốt 33 phút.
+//
+// Vì thế bằng chứng "cùng SubWorld" phải qua hai cửa, và cửa thứ nhất mới là
+// cửa quyết định:
+//
+//  1. Gói tổ đội là NGUỒN CÓ THẨM QUYỀN về map. Nếu nó báo đội trưởng đổi map
+//     SAU lần cuối ta thấy họ, thì lần thấy đó là ảnh của map cũ — bỏ.
+//  2. Toạ độ phải còn trong Config.LeaderMemory. Đây là đáy cho trường hợp gói
+//     tổ đội cũng im: cùng con số mà phase6 nâng LeaderPositionMaxAge lên, nên
+//     cổng bám theo và bộ chọn mục tiêu không thể kết luận ngược nhau.
+//
+// Kết luận SAI theo hướng "không thấy" không đốt phù oan: nhánh dùng Càn Khôn
+// Phù vẫn phải qua so sánh MapID của chính gói tổ đội đó (leaderMapID !=
+// selfMapID), và cùng map thì mọi nhánh đều rơi về followSameMap.
+func visibleTeamLeader(world *gsworld.World, team *TeamState, memory time.Duration,
+	now time.Time) (gsworld.Entity, bool) {
+
+	if world == nil || team == nil {
+		return gsworld.Entity{}, false
+	}
+	leaderID := team.LeaderID()
+	if leaderID == 0 {
+		return gsworld.Entity{}, false
+	}
+	leader, visible := world.EntityByPlayerID(leaderID)
+	if !visible || leader.ID == 0 {
+		return gsworld.Entity{}, false
+	}
+	if changedAt := team.LeaderMapChangedAt(); !changedAt.IsZero() &&
+		leader.PositionObservedAt.Before(changedAt) {
+		return gsworld.Entity{}, false
+	}
+	if memory <= 0 {
+		// Cấu hình đã tắt hạn nhớ đội trưởng: chỉ còn cửa thẩm quyền ở trên.
+		return leader, true
+	}
+	if leader.PositionObservedAt.IsZero() || now.Sub(leader.PositionObservedAt) > memory {
+		return gsworld.Entity{}, false
+	}
+	return leader, true
+}
+
+// visibleLeader là visibleTeamLeader cho đội trưởng của tổ đội hiện tại.
+func (f *Follower) visibleLeader(now time.Time) (gsworld.Entity, bool) {
+	if f == nil {
+		return gsworld.Entity{}, false
+	}
+	return visibleTeamLeader(f.world, f.team, f.config.LeaderMemory, now)
+}
+
 // followSameMap giữ bot ở phía sau đội trưởng trong cùng một map.
 //
 // Ở đây có một chuyện về giao thức phải nắm cho đúng, nếu không sẽ tưởng bot
@@ -413,7 +494,7 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 	}
 	selfPoint := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
 
-	leader, seen := f.world.EntityByPlayerID(f.team.LeaderID())
+	leader, seen := f.visibleLeader(now)
 	var leaderPoint mapdata.Point
 	var leaderMoving bool
 	var leaderDelta mapdata.Point
@@ -736,10 +817,10 @@ func (f *Follower) arrivedAfterTeleport(now time.Time) bool {
 // Trả về true khi đã bắt đầu một cú dịch chuyển (hoặc đang chờ vật phẩm cho nó),
 // tức là nơi gọi không nên tự đi lại nữa.
 func (f *Follower) recall(now time.Time, leaderName, reason string, fields ...any) bool {
-	// Chặn cứng invariant ở ngay cổng dùng vật phẩm. Thực thể nhìn thấy là bằng
-	// chứng cùng SubWorld; MapID bằng 0 hoặc bằng map hiện tại đều không đủ điều
-	// kiện tiêu phù.
-	if _, visible := f.world.EntityByPlayerID(f.team.LeaderID()); visible {
+	// Chặn cứng invariant ở ngay cổng dùng vật phẩm. Một lần nhìn thấy đội
+	// trưởng CÒN TƯƠI là bằng chứng cùng SubWorld; MapID bằng 0 hoặc bằng map
+	// hiện tại đều không đủ điều kiện tiêu phù.
+	if _, visible := f.visibleLeader(now); visible {
 		return false
 	}
 	leaderMapID, currentName, known := f.team.LeaderMapID()

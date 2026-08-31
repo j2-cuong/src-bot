@@ -1050,6 +1050,16 @@ func (b *Bot) handleNpcDiscovery(packet gsprotocol.Packet, now time.Time) {
 	b.npcRequests[id] = npcSnapshotRequest{}
 }
 
+// visibleTeamLeader hỏi đúng câu mà Follower hỏi, và bằng đúng thước đo đó:
+// đội trưởng có đang ở CÙNG SubWorld với bot không. Xem visibleTeamLeader trong
+// follow.go về việc vì sao cờ Visible một mình không trả lời được câu này.
+func (b *Bot) visibleTeamLeader(now time.Time) (gsworld.Entity, bool) {
+	if b == nil || b.team == nil {
+		return gsworld.Entity{}, false
+	}
+	return visibleTeamLeader(b.world, b.team, b.config.LeaderMemory, now)
+}
+
 // npcSnapshotConsumerActive admits the expensive mini-sync recovery path only
 // while a controller can consume a newly resolved NPC identity. Normal idle,
 // onboarding, organization, and item work rely on the server's regular full
@@ -1058,7 +1068,7 @@ func (b *Bot) npcSnapshotConsumerActive(now time.Time) bool {
 	if b == nil || b.world == nil {
 		return false
 	}
-	if b.npcSnapshotFollowerConsumerActive() {
+	if b.npcSnapshotFollowerConsumerActive(now) {
 		return true
 	}
 	// OnTrainingRoute chứ không phải TargetingActive.
@@ -1100,11 +1110,11 @@ func (b *Bot) npcSnapshotConsumerActive(now time.Time) bool {
 		b.phase6CombatAttemptPending()
 }
 
-func (b *Bot) npcSnapshotFollowerConsumerActive() bool {
+func (b *Bot) npcSnapshotFollowerConsumerActive(now time.Time) bool {
 	if !b.shouldFollowLeader() || b.team.LeaderID() == 0 {
 		return false
 	}
-	if _, visible := b.world.EntityByPlayerID(b.team.LeaderID()); visible {
+	if _, visible := b.visibleTeamLeader(now); visible {
 		return false
 	}
 	leaderMapID, _, known := b.team.LeaderMapID()

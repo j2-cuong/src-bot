@@ -1745,6 +1745,38 @@ func (c *TrainingController) publishedSpotCursor(revision uint64, now time.Time)
 	return rally.spotIndex, true
 }
 
+// spotDwellExpired trả lời: PT đã đứng ở chỗ này quá trainingSpotMaxDwell chưa.
+//
+// Đây là ĐÁY của vòng bãi, và nó phải được HỎI Ở CẢ HAI TẦNG — tầng quyết định
+// "vòng bãi có được chạy không" (reconcileRepeat/stepRepeat) lẫn tầng quyết định
+// "đổi chỗ ngay bây giờ" (advanceSpotIfClear).
+//
+// Vì sao: hai tầng đó vốn hỏi CÙNG một câu hỏi duy nhất — spotClusterEngaged,
+// tức "quanh mốc bãi còn >= trainingSpotClearThreshold con quái không". Tầng
+// trên trả WAITING_EXTERNAL / NOT_APPLICABLE khi cụm còn dày, nên
+// advanceSpotIfClear KHÔNG BAO GIỜ được gọi trong đúng cái trạng thái mà nhánh
+// trainingSpotMaxDwell của nó sinh ra để xử lý. Cái đáy bốn phút vì thế là code
+// chết, và một bãi có quái hồi đều đặn giữ PT ở spot_index=0 vĩnh viễn — đúng
+// điều mà chú thích của trainingSpotMaxDwell nói là không được phép xảy ra.
+//
+// Đo trên log 31/08/2026 (6 PT, 33 phút): dòng FUTURE_TRAIN_REPEAT CUỐI CÙNG
+// của các PT JosephJoestar, DươngQuá, DioBrando và LiuKang đều là
+// WAITING_RECEIPT -> WAITING_EXTERNAL block_reason=phase6_combat_controller_active,
+// lúc 14:20:53 / 14:23:35 / 14:24:24 / 14:28:55, rồi im lặng tới hết phiên —
+// trong khi COMBAT_CAST_SENT của chính bốn đội trưởng đó vẫn chạy đều tới
+// 14:52. Bốn PT xoay bãi đúng một tới hai lần rồi đứng nguyên tại chỗ, và không
+// có lấy một dòng TRAINING_SPOT_HOLD nào để giải thích vì sao.
+//
+// Hết hạn đứng bãi thì vòng bãi THẮNG bộ điều khiển chiến đấu. Đó không phải là
+// bỏ đánh: đổi chỗ đứng chỉ dời mốc vài trăm MPS trong cùng bãi, và cụm quái ở
+// chỗ mới lập tức nuôi lại chính bộ chọn mục tiêu đó.
+func (c *TrainingController) spotDwellExpired(now time.Time) bool {
+	if c == nil || len(c.spots) <= 1 || c.spotEnteredAt.IsZero() {
+		return false
+	}
+	return now.Sub(c.spotEnteredAt) >= trainingSpotMaxDwell
+}
+
 // advanceSpotIfClear đổi chỗ đứng khi cụm quái quanh chỗ hiện tại đã hết, hoặc
 // khi đã đứng quá lâu ở một chỗ.
 //
@@ -1763,36 +1795,44 @@ func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now tim
 		c.spotEnteredAt = now
 	}
 	remaining, counted := c.hostileNPCsNearSpot(snapshot, now)
-	// ĐỘI CHƯA LÊN TỚI thì đội trưởng không được đi sang chỗ đứng kế tiếp.
-	//
-	// Chỗ đứng là điểm hẹn của cả tổ đội. Đội trưởng nhảy sang chỗ kế trong lúc
-	// thành viên còn ở chỗ cũ thì cả PT bị xé làm hai: thành viên đuổi theo một
-	// mốc đang chạy, và không ai đánh được gì trên đường. Đo trên log
-	// 30/08/2026, PT của TâyĐộc: TRAINING_RALLY_READY lúc 12:46:31,4 rồi
-	// TRAINING_SPOT_ADVANCED 0→1 lúc 12:46:31,8 với remaining_npcs=13 — tức đổi
-	// chỗ vì hết hạn trainingSpotMaxDwell chứ không phải vì đã dọn xong. Sau đó
-	// TRAINING_ROSTER_GATHER_ABANDONED lúc 12:55:02 ghi rõ: chờ 4 phút 5 giây mà
-	// không đủ 6 người. Đó là "nó chạy đi tận toạ độ thứ 2 trong khi team vẫn ở
-	// toạ độ 1".
-	//
-	// Dùng đúng rosterGathered() — cùng một thước đo với cổng tập hợp — nên hai
-	// bên không thể kết luận ngược nhau. Đáy chống kẹt có sẵn và không cần thêm
-	// đồng hồ mới: rosterGatherAbandoned chốt lại sau trainingRosterGatherGiveUp,
-	// và từ lúc đó việc đổi chỗ đứng chạy y như cũ.
-	// Dùng đúng kết quả đã chốt ở observe: cùng một thước đo với đáy bỏ cuộc,
-	// nên cổng tập hợp và đáy của nó không thể kết luận ngược nhau.
-	if !c.rosterGatheredForAdvance {
-		c.logSpotHold(now, "roster_not_gathered_at_spot", remaining, len(c.spots))
-		return false
-	}
 	switch {
 	case !counted:
 		c.logSpotHold(now, "npc_count_unavailable", remaining, len(c.spots))
 		return false
 	case remaining >= trainingSpotClearThreshold:
 		c.spotClearSince = time.Time{}
-		if now.Sub(c.spotEnteredAt) < trainingSpotMaxDwell {
+		if !c.spotDwellExpired(now) {
 			c.logSpotHold(now, "cluster_not_cleared", remaining, len(c.spots))
+			return false
+		}
+		// CÒN QUÁI mà vẫn đổi chỗ thì chỉ có một lý do: đã đứng quá
+		// trainingSpotMaxDwell. Đúng ở ĐÂY — và chỉ ở đây — cổng tập hợp mới có
+		// nghĩa.
+		//
+		// Chỗ đứng là điểm hẹn của cả tổ đội. Bỏ đi khi bãi CHƯA dọn xong và đội
+		// hình chưa tới nơi thì PT bị xé làm hai: thành viên đuổi theo một mốc
+		// đang chạy, và không ai đánh được gì trên đường. Đo trên log
+		// 30/08/2026, PT của TâyĐộc: TRAINING_RALLY_READY lúc 12:46:31,4 rồi
+		// TRAINING_SPOT_ADVANCED 0→1 lúc 12:46:31,8 với remaining_npcs=13, rồi
+		// TRAINING_ROSTER_GATHER_ABANDONED lúc 12:55:02 ghi chờ 4 phút 5 giây mà
+		// không đủ 6 người. Đó là "nó chạy đi tận toạ độ thứ 2 trong khi team vẫn
+		// ở toạ độ 1".
+		//
+		// Nhưng cổng này TUYỆT ĐỐI không được gác nhánh "đã dọn sạch". Bãi hết
+		// quái mà vẫn đứng chờ đội hình là cả PT đứng nhìn chỗ trống: không còn
+		// việc gì để làm tại đây, và chính việc đội trưởng dịch sang chỗ mới
+		// (kèm storeRally) mới là thứ kéo đội hình đi theo. Đo trên log
+		// 31/08/2026, PT TâyĐộc: TRAINING_SPOT_HOLD reason=
+		// roster_not_gathered_at_spot remaining_npcs=1..2 với dwell_ms bò tới
+		// 1.061.054 — 17 phút 41 giây tại một chỗ đã sạch, gấp bốn lần
+		// trainingSpotMaxDwell — và PT chỉ xoay bãi đúng ba lần cả phiên, mỗi
+		// lần ngay sau một TRAINING_ROSTER_GATHER_ABANDONED. Tức nhịp xoay bãi
+		// thật sự bị hạ xuống bằng nhịp bỏ cuộc ba phút của cổng tập hợp.
+		//
+		// Dùng đúng kết quả đã chốt ở observe: cùng một thước đo với đáy bỏ cuộc,
+		// nên cổng tập hợp và đáy của nó không thể kết luận ngược nhau.
+		if !c.rosterGatheredForAdvance {
+			c.logSpotHold(now, "roster_not_gathered_at_spot", remaining, len(c.spots))
 			return false
 		}
 	default:
@@ -1809,7 +1849,7 @@ func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now tim
 		// nào đếm hết được — vòng bãi đứng im vô hạn mà vẫn đúng luật ở từng
 		// bước. Đáy này đo từ spotEnteredAt nên không một tổ hợp reset nào ghim
 		// được một PT quá trainingSpotMaxDwell tại một chỗ.
-		if now.Sub(c.spotEnteredAt) < trainingSpotMaxDwell {
+		if !c.spotDwellExpired(now) {
 			if c.spotClearSince.IsZero() {
 				c.spotClearSince = now
 				c.logSpotHold(now, "cluster_clear_confirming", remaining, len(c.spots))
@@ -2270,7 +2310,11 @@ func (c *TrainingController) reconcileRepeat(context TaskContext) TaskEvaluation
 	}
 	// Cụm còn dày thì đánh tiếp; còn dưới ngưỡng thì vòng bãi được quyền chạy
 	// dù trên màn hình vẫn còn một hai con. Xem spotClusterEngaged.
-	if c.spotClusterEngaged(snapshot, context.Now) {
+	//
+	// Trừ khi đã đứng quá hạn: hết trainingSpotMaxDwell thì vòng bãi thắng, kể
+	// cả khi quái vẫn hồi đều. Xem spotDwellExpired — thiếu vế này thì đáy bốn
+	// phút không bao giờ chạm tới được.
+	if c.spotClusterEngaged(snapshot, context.Now) && !c.spotDwellExpired(context.Now) {
 		return taskWaitingExternal("phase6_combat_controller_active")
 	}
 	// Một đòn ĐANG BAY thì chờ nó xong, đừng cắt ngang để đổi chỗ đứng.
@@ -2341,6 +2385,11 @@ func (c *TrainingController) stepRepeat(context TaskStepContext) TaskStepResult 
 		// Cụm còn dày thì chưa dọn xong: xoá đồng hồ lặng để lát nữa phải đếm
 		// lại từ đầu.
 		c.spotClearSince = time.Time{}
+	}
+	// Cùng một vế nhượng bộ với reconcileRepeat: quá hạn đứng bãi thì cụm còn
+	// dày cũng không giữ được PT ở lại. Xem spotDwellExpired.
+	if clusterEngaged && c.spotDwellExpired(context.Now) {
+		clusterEngaged = false
 	}
 	if clusterEngaged || c.bot.phase6CombatAttemptPending() {
 		// ĐÒN ĐANG BAY KHÔNG PHẢI BẰNG CHỨNG CỤM CÒN QUÁI.
