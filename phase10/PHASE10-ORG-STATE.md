@@ -135,6 +135,71 @@ reconnect nó tỉnh dậy hỏi lại từ đầu — **đúng vòng đang mu�
 
 ---
 
+## 3b. Đã làm (02/09/2026)
+
+### Hảo hữu — `result=0` là đáp án chung cuộc
+
+`OnFriendshipResult` nay chốt `settled` **ngay lần đầu** với `friendResultFailed`,
+thay vì leo bậc thang 6 lần. Với TMPFRIEND, server trả `emKEADDRELATION_FAIL` mỗi
+khi quan hệ **đã tồn tại** — theo cả hai chiều — nên thử lại không bao giờ đổi
+được kết quả.
+
+`friendResultOffline` thì **ngược lại, vẫn thử lại**: người kia offline là trạng
+thái tạm thật và nó tự đổi khi họ đăng nhập. Trần cũ giữ nguyên cho nhánh này.
+
+Lời mời vẫn gửi đúng một lần như cũ — **logic không mất gì**, cái bỏ đi chỉ là
+việc hỏi lại. `friendshipTaskPending` đã tôn trọng `settled` nên chuỗi
+`organization_profile_pending:team_friendship` (17,7% toàn bộ log phiên) tắt theo.
+
+### Mời vào TỘC — ngủ đông theo `generation`
+
+Động cơ spam thật: vòng mời quét lại **mọi thành viên online chưa vào tộc**, cứ
+mỗi `SyncTimeout` một lần, **vô hạn** — kể cả người sẽ không bao giờ vào (ngoài lô
+account đang chạy, hoặc đã từ chối).
+
+Chốt mới `kinInviteDue` đếm theo **`generation` của thành viên**, mà generation
+đổi mỗi lần vai đó đăng nhập lại. Nên nó chính là tín hiệu "bot mới online" mà
+không cần dựng thêm sự kiện đánh thức nào:
+
+```
+chưa mời trong lượt đăng nhập này   -> GỬI  (đây là "bot mới online")
+đã đủ kinInviteAttemptsPerSession   -> NGỦ  (tới khi người đó đăng nhập lại)
+chưa đủ, đã qua SyncTimeout         -> GỬI
+```
+
+Kết quả: tải Lua tỉ lệ với **số bot mới vào**, không còn tỉ lệ với **thời gian chạy**.
+
+`kinInviteAttemptsPerSession = 2`, không phải 1. Tính chất phải giữ là **có biên
+và ngủ**, không phải con số. Đường mời tộc đo được 91 gửi / 84 nhận = **92%**;
+chốt ở 1 thì 8% trượt phải chờ tới lần đăng nhập sau, thêm đúng một lần thử đưa
+rủi ro xuống dưới 1% mà vẫn không mở lại vòng lặp vô hạn.
+
+Cổng dùng **CHUNG** giữa bên sinh kế hoạch (`stepKin*`) và bên báo có việc
+(`kinPostCreateTaskPending`) — đúng bài học §5.3: hai bên viết lại điều kiện riêng
+là lỗi tái đi tái lại ở phase 8, 9 và 12.
+
+### KHÔNG áp trần cho bên BANG — và đây là chỗ suýt hỏng
+
+Đã thử áp cùng luật cho `tong.invited` rồi **revert**.
+
+`Tong:InviteAdd_GS1` tra người nhận bằng `KPlayer.GetPlayerObjById` — chỉ thấy
+người **cùng một GameServer**, thất bại **trong im lặng**. Hạm đội rải 9 GS nên
+~8/9 lời mời rơi mất bất kể nội dung đúng hay sai. Phase16: **39 gửi / 2 nhận /
+0 từ chối** — zero từ chối là bằng chứng gói chưa từng tới.
+
+Nghĩa là chính **việc lặp lại đang gánh cho lỗi vận chuyển**: mỗi lần thử là một
+lần bốc thăm xem tộc trưởng có tình cờ cùng GS không. Chốt nó lại còn một lần là
+cắt mất cơ chế duy nhất khiến tộc vào được bang — hỏng đúng thứ nặng nhất để đổi
+lấy một khoản tiết kiệm nhỏ.
+
+**Sửa đúng chỗ trước rồi mới chốt:** đổi sang `Tong:JoinReply_GS1(nKinId,
+nMemberId, nAccept)` (`tonglogic_gs.lua:478`). Nhánh `nAccept == 1` chỉ đọc
+`KKin.GetKin(nKinId)` — dữ liệu tộc do GameCenter đồng bộ cho **mọi GS** — nên tộc
+trưởng đích không cần online, không cần cùng máy chủ, không cần bấm chấp nhận.
+Khi lời mời tới được 100% thì áp trần một lần mới an toàn.
+
+---
+
 ## 4. Ràng buộc kỹ thuật — đọc trước khi thiết kế lại
 
 ### 4.1 Không có gói native để thay Lua

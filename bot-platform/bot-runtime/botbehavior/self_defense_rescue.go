@@ -34,6 +34,14 @@ const (
 	// người đọc cũng hiểu.
 	rescueChatTag = "[CỨU]"
 
+	// pkDisbandTag là nhãn RIÊNG của lệnh giải tán.
+	//
+	// Cố ý không bám ké nhãn [CỨU]: bản trước ghép "giải tán" vào cuối một tin
+	// [CỨU] rồi phân tích lại bằng parseRescueChat, mà hàm đó đòi trường thứ hai
+	// phải là "x,y" — tin giải tán không có toạ độ nên KHÔNG BAO GIỜ khớp, và
+	// lệnh giải tán không ai nhận ra. Hai loại tin thì hai nhãn.
+	pkDisbandTag = "[TAN]"
+
 	// rescueCallWindow là hiệu lực của một lời gọi cứu: lên đó đánh nhau chừng
 	// này rồi tất cả về.
 	//
@@ -129,10 +137,14 @@ func (b *Bot) maybeSendRescueCall(playerID uint32, now time.Time) {
 	if b.rescue.sentMapID == mapID {
 		return
 	}
-	// Chỉ gọi cứu khi đang ở bãi luyện công. Trong sự kiện, đi boss hay đang
-	// hành quân thì đã có cơ chế riêng, và một lời gọi ở đó chỉ kéo người ra
-	// khỏi việc của họ.
-	if b.training == nil || !b.training.Enabled() {
+	// Chỉ gọi cứu khi ĐANG TRÊN TUYẾN LUYỆN CẤP — đúng luật "các thành viên
+	// trong toạ độ train đó mới có quyền chát kênh bang".
+	//
+	// Dùng OnTrainingRoute chứ KHÔNG dùng Enabled: Enabled chỉ nói tính năng
+	// train có bật cho nhân vật này, nên nó vẫn true khi bot đang ở Tống Kim,
+	// đang đi boss hay đang hành quân — những nơi đã có cơ chế riêng và một lời
+	// gọi cứu ở đó chỉ kéo người ra khỏi việc của họ.
+	if b.training == nil || !b.training.OnTrainingRoute() {
 		return
 	}
 	self, known := b.world.Self()
@@ -162,6 +174,18 @@ func (b *Bot) maybeSendRescueCall(playerID uint32, now time.Time) {
 func (b *Bot) noteRescueChat(message gschat.Message, now time.Time) bool {
 	if b == nil || message.Channel != gschat.ChannelTong {
 		return false
+	}
+	// Lệnh giải tán đóng vụ đang mở, và phải xét TRƯỚC lời gọi cứu vì nó cũng
+	// mang khuôn [CỨU].
+	if mapID, disband := parsePKDisband(message.Text); disband {
+		if b.rescue.inbound.mapID == mapID {
+			b.rescue.inbound = rescueCall{}
+			if b.log != nil {
+				b.log.Event("RESCUE_CALL_CLOSED", "map_id", mapID,
+					"reason", "disband_announced", "outbound", false)
+			}
+		}
+		return true
 	}
 	call, ok := parseRescueChat(message.Text)
 	if !ok {
@@ -230,5 +254,44 @@ func (b *Bot) rescueResponderFree(now time.Time) bool {
 	if b.world != nil && b.world.MapTemplateID() == call.mapID {
 		return true
 	}
-	return b.training != nil && b.training.Enabled()
+	// "Đang đi train ở nơi khác" — lại là OnTrainingRoute, không phải Enabled.
+	// Enabled true cả khi bot đang giữa Tống Kim, mà kéo người khỏi chiến trường
+	// đi cứu một vụ PK ở bãi là đổi một việc lớn lấy một việc nhỏ.
+	return b.training != nil && b.training.OnTrainingRoute()
+}
+
+// sendPKDisbandChat phát lệnh giải tán lên kênh bang.
+//
+// Dùng lại đúng đường của chát cứu hộ nên không thêm loại gói nào vào hệ thống,
+// và người đọc thấy hai tin cùng khuôn nên hiểu ngay chúng thuộc một vụ.
+func (b *Bot) sendPKDisbandChat(playerID uint32, mapID int32) {
+	if b == nil || b.send == nil || b.log == nil {
+		return
+	}
+	text := fmt.Sprintf("%s %d — giải tán, ai về nhà nấy", pkDisbandTag, mapID)
+	packet, err := gschat.BuildChannel(playerID, b.role, gschat.ChannelTong, text)
+	if err != nil {
+		b.log.Debug("PK_DISBAND_SKIPPED", "reason", "build_failed", "error", err)
+		return
+	}
+	if err := b.send.Send(packet); err != nil {
+		b.log.Debug("PK_DISBAND_SKIPPED", "reason", "send_failed", "error", err)
+	}
+}
+
+// parsePKDisband nhận ra lệnh giải tán để bên nhận đóng vụ.
+func parsePKDisband(text string) (int32, bool) {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, pkDisbandTag) {
+		return 0, false
+	}
+	fields := strings.Fields(strings.TrimSpace(strings.TrimPrefix(trimmed, pkDisbandTag)))
+	if len(fields) < 1 {
+		return 0, false
+	}
+	mapID, err := strconv.ParseInt(fields[0], 10, 32)
+	if err != nil || mapID <= 0 {
+		return 0, false
+	}
+	return int32(mapID), true
 }

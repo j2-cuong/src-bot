@@ -338,3 +338,24 @@ func containsFold(values []string, target string) bool {
 	}
 	return false
 }
+
+// HasRole cho biết một tên nhân vật có trong catalog hay không.
+func (c *Coordinator) HasRole(name string) bool {
+	if c == nil {
+		return false
+	}
+	_, ok := c.catalog.Role(name)
+	return ok
+}
+
+// RoleKinName trả về tên tộc cấu hình của một vai.
+func (c *Coordinator) RoleKinName(role string) string {
+	if c == nil {
+		return ""
+	}
+	info, ok := c.catalog.Role(role)
+	if !ok {
+		return ""
+	}
+	return info.KinName
+}

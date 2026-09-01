@@ -1,6 +1,7 @@
 package botbehavior
 
 import (
+	"errors"
 	"strings"
 	"time"
 
@@ -1287,4 +1288,88 @@ func (o *Organizer) drainEvents() {
 	for _, event := range o.coordinator.DrainEventsFor(o.role) {
 		o.log.Event(event.Name, event.Fields...)
 	}
+}
+
+// RoleInCatalog cho biết một tên nhân vật có thuộc catalog hạm đội hay không.
+//
+// Dùng để phân biệt NGƯỜI CHƠI THẬT với bot của chính mình: bot đã có đường vào
+// tộc riêng, mở thêm đường thứ hai cho chúng là nhân đôi lời mời.
+func (o *Organizer) RoleInCatalog(name string) bool {
+	if o == nil || o.coordinator == nil {
+		return false
+	}
+	return o.coordinator.HasRole(name)
+}
+
+// RequestPlayerKinAdmission chuyển lời xin của người chơi tới tộc còn chỗ.
+//
+// Tộc được hỏi là tộc của CHÍNH nhân vật này (nó là người nhận tin nhắn); nếu
+// tộc đó đã đủ thì Coordinator tự chuyển sang tộc còn thiếu.
+func (o *Organizer) RequestPlayerKinAdmission(playerID uint32, roleName string) (string, error) {
+	if o == nil || o.coordinator == nil {
+		return "", errors.New("organizer: coordinator chua san sang")
+	}
+	return o.coordinator.RequestPlayerKinAdmission(o.kinName(), playerID, roleName, o.role)
+}
+
+// kinName trả về tên tộc cấu hình của nhân vật này.
+func (o *Organizer) kinName() string {
+	if o == nil || o.coordinator == nil {
+		return ""
+	}
+	return o.coordinator.RoleKinName(o.role)
+}
+
+// HoldConfiguredTeamPaused giữ tầng tổ chức im lặng tới mốc đã cho.
+//
+// Dùng khi PT đã được nhường cho người chơi thật: nếu không giữ, Coordinator
+// thấy đội hình lệch cấu hình và lập lại PT cũ — đá người chơi ra khỏi chính cái
+// đội vừa trao cho họ.
+func (o *Organizer) HoldConfiguredTeamPaused(until time.Time) bool {
+	if o == nil || o.coordinator == nil {
+		return false
+	}
+	return o.coordinator.HoldConfiguredTeamPaused(o.role, until)
+}
+
+// RequestLogoff ghi yêu cầu cho một nhân vật KHÁC của hạm đội thoát game.
+//
+// Không có gói tin nào tham gia: Coordinator là sổ dùng chung cho cả tiến trình,
+// nên đây chỉ là đặt một cờ mà chính phiên của nhân vật đó đọc.
+func (o *Organizer) RequestLogoff(role, reason string) {
+	if o == nil || o.coordinator == nil {
+		return
+	}
+	o.coordinator.RequestLogoff(role, reason)
+}
+
+// LogoffRequested cho biết phiên này đã được yêu cầu thoát game hay chưa.
+func (o *Organizer) LogoffRequested() (string, bool) {
+	if o == nil || o.coordinator == nil {
+		return "", false
+	}
+	return o.coordinator.LogoffRequested(o.role)
+}
+
+// AssignPartyHandover chuyển lời xin nhường PT cho đội trưởng của CHÍNH PT này.
+//
+// Trả về false khi không tra được đội trưởng, hoặc đội trưởng đang có một lời
+// xin khác chưa xử lý xong.
+func (o *Organizer) AssignPartyHandover(playerName string, playerID uint32) bool {
+	if o == nil || o.coordinator == nil {
+		return false
+	}
+	leader := o.coordinator.TeamLeaderRoleFor(o.role)
+	if leader == "" {
+		return false
+	}
+	return o.coordinator.RequestPartyHandover(leader, playerName, playerID)
+}
+
+// TakePartyHandover lấy lời xin nhường PT đã giao cho nhân vật này.
+func (o *Organizer) TakePartyHandover() (organization.PartyHandoverRequest, bool) {
+	if o == nil || o.coordinator == nil {
+		return organization.PartyHandoverRequest{}, false
+	}
+	return o.coordinator.TakePartyHandover(o.role)
 }

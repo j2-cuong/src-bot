@@ -530,105 +530,38 @@ func (controller *PrestigeController) Step(context TaskStepContext) TaskStepResu
 }
 
 func (controller *PrestigeController) stepConvert(context TaskStepContext) TaskStepResult {
-	if !prestigeLeaseHeld(context, LeaseAction) || !prestigeLeaseHeld(context, LeaseItem) {
-		if controller.context.Valid() {
-			if !controller.conversion.StartedAt.IsZero() {
-				controller.fence(prestigePhaseFencedConvert, context.Now, "scheduler_lease_missing")
-				controller.unknownSince = context.Now.Add(-controller.config.ReconnectAfter)
-				return prestigeStep(TaskStatusWaitingReceipt, "prestige_lease_missing",
-					"convert_requires_action_item", controller.reconnectDeadline(), controller.period,
-					[]LeaseKind{LeaseItem})
-			}
-			controller.beginRelease(false, "scheduler_lease_missing_before_convert")
-			return prestigeStep(TaskStatusReady, "prestige_release_due", "convert_requires_action_item",
-				time.Time{}, controller.period, []LeaseKind{})
-		}
-		return prestigeStep(TaskStatusFailedSafe, "prestige_lease_missing", "convert_requires_action_item",
-			time.Time{}, controller.period, nil)
-	}
-	if context.State.Generation == 0 || context.State.Generation > maxLuaExactInteger {
-		if controller.context.Valid() {
-			if !controller.conversion.StartedAt.IsZero() {
-				controller.fence(prestigePhaseFencedConvert, context.Now, "generation_invalid")
-				controller.unknownSince = context.Now.Add(-controller.config.ReconnectAfter)
-				return prestigeStep(TaskStatusWaitingReceipt, "prestige_generation_invalid",
-					"reconnect_required", controller.reconnectDeadline(), controller.period,
-					[]LeaseKind{LeaseItem})
-			}
-			controller.beginRelease(false, "generation_invalid_before_convert")
-			return prestigeStep(TaskStatusReady, "prestige_release_due", "generation_invalid",
-				time.Time{}, controller.period, []LeaseKind{})
-		}
-		return prestigeStep(TaskStatusFailedSafe, "prestige_generation_invalid", "", time.Time{}, controller.period, nil)
-	}
-	entry, state, outcome, detail := controller.selectPriority()
-	if outcome != prestigeSelectDue || entry.Priority != controller.selected.Priority ||
-		entry.Token != controller.selected.Token || !entry.untouched(state) {
-		controller.beginRelease(false, "priority_changed_before_convert")
-		return prestigeStep(TaskStatusReady, "prestige_release_due", detail, time.Time{}, controller.period, []LeaseKind{})
-	}
-	summary := controller.snapshotInventory()
-	level := entry.Token.Level
-	if !summary.TokenKnown[level] || !summary.MoneyKnown {
-		return controller.stepDataUnknown(context.Now, "prestige_inventory_count_unknown")
-	}
-	if summary.Token[level] > 0 {
-		controller.unknownSince = time.Time{}
-		controller.setPhase(prestigePhaseUseToken, "token_arrived_before_convert")
-		return prestigeStep(TaskStatusReady, "prestige_existing_token", "", time.Time{}, controller.period,
-			[]LeaseKind{})
-	}
-	if summary.Money < PrestigeConvertCost {
-		controller.beginRelease(false, "currency_changed_before_convert")
-		return prestigeStep(TaskStatusReady, "prestige_release_due", "currency_insufficient", time.Time{},
-			controller.period, []LeaseKind{})
-	}
-	if controller.operations == nil {
-		controller.beginRelease(false, "convert_operation_unavailable")
-		return prestigeStep(TaskStatusReady, "prestige_release_due", "operation_dependency_missing",
+	// ĐỔI DANH VỌNG DU LONG ĐÃ TẮT (02/09/2026) — người vận hành chốt.
+	//
+	// Lý do vận hành: Du Long với hạm đội chỉ để che mắt người chơi. Phần thưởng
+	// đã cố định và set theo phần trăm phía server, nên gói đổi danh vọng không
+	// đổi được gì cả.
+	//
+	// Lý do kỹ thuật, nặng hơn: op DU_LONG_REPUTE_CONVERT **không có handler Lua
+	// nào** trên server — đã grep toàn bộ server/Gameserver/script/. Mỗi lần
+	// submit là ba thứ cùng lúc:
+	//
+	//	1. một c2s_scriptcall thật, chạy Lua đồng bộ trong khung hình GS;
+	//	2. một biên nhận KHÔNG BAO GIỜ về;
+	//	3. controller rào lại rồi hết reconnectDeadline -> DỰNG LẠI CẢ PHIÊN.
+	//
+	// Với 300 bot đó là một đợt đăng nhập lại hàng loạt cho một việc vô nghĩa,
+	// đúng khuôn bão đăng nhập đã đo được ở các lượt trước.
+	//
+	// Thoát bằng đường release THÀNH CÔNG chứ không phải FailedSafe: nó đặt
+	// doneFor = period nên lượt này khép lại gọn, không quay vòng thử lại. Du
+	// Long vẫn đi bình thường; chỉ bước đổi danh vọng là bỏ.
+	//
+	// Muốn bật lại: THÊM handler Lua trước, rồi mới khôi phục thân hàm cũ từ
+	// lịch sử git (commit trước 02/09/2026).
+	if controller.context.Valid() {
+		controller.beginRelease(true, "du_long_convert_disabled")
+		return prestigeStep(TaskStatusReady, "prestige_release_due", "du_long_convert_disabled",
 			time.Time{}, controller.period, []LeaseKind{})
 	}
-	if !allowItemAction(controller.limiter, context.Now) {
-		return prestigeStep(TaskStatusCooldown, "prestige_convert_throttled", "", context.Now.Add(taskPollInterval),
-			controller.period, []LeaseKind{})
-	}
-	if !controller.ensureOwnership(context.State.Generation, context.Now, "submit_convert") {
-		return prestigeStep(TaskStatusParked, "prestige_context_busy", "", context.Now.Add(taskPollInterval),
-			controller.period, []LeaseKind{})
-	}
-	controller.conversion = prestigeConversionFlight{
-		StartedAt: context.Now, Deadline: context.Now.Add(controller.config.ConvertTimeout),
-		Baseline: PrestigeMutationBaseline{
-			InventoryRevision: summary.Revision, CurrencyCount: summary.Money,
-			TokenCount: summary.Token[level], Repute: state,
-		},
-	}
-	requestID, err := controller.operations.RequestDuLongReputeConvert(controller.config.Role,
-		controller.period, level, entry.Repute.Camp, entry.Repute.Class,
-		context.State.Generation, context.Now)
-	if err != nil {
-		controller.conversion.RequestID = requestID
-		controller.fence(prestigePhaseFencedConvert, context.Now, "convert_submit_result_unknown")
-		controller.event("PRESTIGE_CONVERT_SUBMIT_UNKNOWN", "request_id", requestID,
-			"period", controller.period, "level", level, "error", err)
-		return prestigeStep(TaskStatusWaitingReceipt, "prestige_convert_unknown", err.Error(),
-			controller.reconnectDeadline(), controller.period, []LeaseKind{LeaseItem})
-	}
-	if requestID == "" {
-		controller.unknownSince = context.Now
-		controller.setPhase(prestigePhaseFencedConvert, "empty_request_id")
-		return prestigeStep(TaskStatusWaitingReceipt, "prestige_convert_unknown", "empty_request_id",
-			controller.reconnectDeadline(), controller.period, []LeaseKind{LeaseItem})
-	}
-	controller.conversion.RequestID = requestID
-	controller.nextTry = time.Time{}
-	controller.unknownSince = time.Time{}
-	controller.setPhase(prestigePhaseWaitConvert, "operation_submitted")
-	controller.event("PRESTIGE_CONVERT_SUBMITTED", "request_id", requestID, "period", controller.period,
-		"priority", entry.Priority, "level", level, "currency_before", summary.Money,
-		"inventory_revision", summary.Revision)
-	return prestigeStep(TaskStatusWaitingReceipt, "prestige_convert_pending", "",
-		controller.conversion.Deadline, controller.period, []LeaseKind{LeaseItem})
+	controller.doneFor = controller.period
+	controller.resetActive()
+	return prestigeStep(TaskStatusDoneForPeriod, "du_long_convert_disabled", "",
+		time.Time{}, controller.period, []LeaseKind{})
 }
 
 func (controller *PrestigeController) reconcileConversion(now time.Time) TaskEvaluation {

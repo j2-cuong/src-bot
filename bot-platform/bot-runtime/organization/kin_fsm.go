@@ -186,6 +186,102 @@ const kinInviteSkipRelogInterval = 2 * time.Minute
 type kinInviteAttempt struct {
 	sentAt     time.Time
 	generation uint64
+	attempts   uint8
+}
+
+// LỜI XIN VÀO TỘC DO THÀNH VIÊN PHÁT — cơ chế chốt ngày 02/09/2026.
+//
+// Luật của người vận hành:
+//
+//	Thành viên nào online thì TỰ PHÁT lệnh tới tộc trưởng để được mời vào tộc,
+//	kèm luôn lệnh hảo hữu. Thử lại mỗi 5 phút, tối đa 3 lần trong một lượt
+//	đăng nhập. Ai đã trong tộc và đã kết bạn rồi thì state nằm im, không khởi
+//	động lại nữa.
+//
+// Vì sao đảo chiều: bản trước để TỘC TRƯỞNG quét lại mọi thành viên online chưa
+// vào tộc, cứ mỗi SyncTimeout, VÔ HẠN — kể cả người sẽ không bao giờ vào (ngoài
+// lô account đang chạy, hoặc đã từ chối). Đó là động cơ thật của 6.932 lệnh thừa
+// mỗi nửa giờ, và nó tỉ lệ với THỜI GIAN CHẠY.
+//
+// Đảo lại thì tải tỉ lệ với SỐ LƯỢT ĐĂNG NHẬP, và có trần cứng: mỗi vai góp
+// nhiều nhất 3 lời mời cho mỗi lượt vào game của nó, không bao giờ hơn.
+//
+// Tín hiệu member -> leader không tốn gói: Coordinator là một thể dùng chung cho
+// cả tiến trình, nên "phát lệnh" ở đây là ghi một trường trong sổ chung. Gói duy
+// nhất đi ra vẫn là lời mời thật của tộc trưởng.
+const (
+	kinAdmissionInterval      = 5 * time.Minute
+	kinAdmissionMaxPerSession = 3
+
+	// kinAdmissionStagger rải lượt ĐẦU TIÊN của mỗi vai trong một cửa sổ, để
+	// hàng trăm bot cùng đăng nhập không bắn cùng một giây.
+	//
+	// Người vận hành nói thẳng: "lựa chọn các luồng này tách nhau ra, đừng có
+	// sát nhau quá". Đây là chỗ thực thi câu đó. Rải TẤT ĐỊNH theo tên vai —
+	// cùng một vai luôn ra cùng một độ trễ — nên hành vi lặp lại được giữa các
+	// lượt chạy và log đọc được.
+	kinAdmissionStagger = 90 * time.Second
+)
+
+type kinAdmissionRequest struct {
+	generation uint64
+	attempts   uint8
+	nextAt     time.Time
+}
+
+// kinAdmissionStaggerFor rải tất định theo tên vai.
+//
+// Dùng bội số NGUYÊN TỐ (37) chứ không phải bội của 6: STT của 24 tộc trưởng đều
+// đồng dư 1 mod 6, nên mọi modulo là bội của 6 sẽ dồn họ vào chung một chỗ —
+// đúng cái bẫy đã gặp ở vành đứng NPC.
+func kinAdmissionStaggerFor(role string) time.Duration {
+	sum := uint32(0)
+	for _, char := range strings.ToLower(strings.TrimSpace(role)) {
+		sum = sum*37 + uint32(char)
+	}
+	slots := uint32(kinAdmissionStagger / time.Second)
+	if slots == 0 {
+		return 0
+	}
+	return time.Duration(sum%slots) * time.Second
+}
+
+// kinAdmissionDue cho biết thành viên này có đang xin vào tộc hay không.
+//
+// CỔNG DUY NHẤT, dùng chung giữa bên sinh kế hoạch (stepKin*) và bên báo có việc
+// (kinPostCreateTaskPending). Hai bên viết lại điều kiện riêng là lỗi tái đi tái
+// lại ở phase 8, 9 và 12.
+func (c *Coordinator) kinAdmissionDue(state *roleState, now time.Time) bool {
+	if state == nil {
+		return false
+	}
+	generation := state.snapshot.Generation
+	if state.admission.generation != generation {
+		// Lượt đăng nhập MỚI: đây chính là "thành viên online". Nạp lại ngân
+		// sách và rải lượt đầu.
+		state.admission = kinAdmissionRequest{
+			generation: generation,
+			nextAt:     now.Add(kinAdmissionStaggerFor(state.info.RoleName)),
+		}
+	}
+	if state.admission.attempts >= kinAdmissionMaxPerSession {
+		// NGỦ. Chỉ lượt đăng nhập sau mới đánh thức lại.
+		return false
+	}
+	return !now.Before(state.admission.nextAt)
+}
+
+// noteKinAdmissionSent ghi nhận tộc trưởng vừa gửi lời mời cho thành viên này.
+func (c *Coordinator) noteKinAdmissionSent(role string, now time.Time) {
+	state := c.roleSnapshot(role)
+	if state == nil {
+		return
+	}
+	if state.admission.generation != state.snapshot.Generation {
+		state.admission = kinAdmissionRequest{generation: state.snapshot.Generation}
+	}
+	state.admission.attempts++
+	state.admission.nextAt = now.Add(kinAdmissionInterval)
 }
 
 // kinForLeader trả về tộc mà nhân vật này làm tộc trưởng. Người gọi giữ khoá.
@@ -1309,9 +1405,7 @@ func (c *Coordinator) stepKinInvite(kin *kinRuntime, leader *roleState,
 			continue
 		}
 		kin.clearInviteSkip(name)
-		if attempt, invited := kin.invited[key]; invited &&
-			attempt.generation == state.snapshot.Generation &&
-			now.Sub(attempt.sentAt) < c.config.SyncTimeout {
+		if !c.kinAdmissionDue(state, now) {
 			continue
 		}
 		packet, err := gsscript.BuildKinInvite(state.snapshot.PlayerID, name)
@@ -1481,9 +1575,7 @@ func (c *Coordinator) stepKinInviteWithoutRoster(kin *kinRuntime, leader *roleSt
 			continue
 		}
 		kin.clearInviteSkip(name)
-		if attempt, invited := kin.invited[key]; invited &&
-			attempt.generation == state.snapshot.Generation &&
-			now.Sub(attempt.sentAt) < c.config.SyncTimeout {
+		if !c.kinAdmissionDue(state, now) {
 			continue
 		}
 		packet, err := gsscript.BuildKinInvite(state.snapshot.PlayerID, name)
@@ -1654,4 +1746,79 @@ func (c *Coordinator) stepKinAssistant(kin *kinRuntime, roster *gskin.BaseInfo, 
 		Packets: [][]byte{packet}, State: kinAssistant.String(),
 		KinMutation: KinMutation{Kind: KinMutationSetAssistant, MemberID: desired.MemberID},
 	}, false
+}
+
+// RequestPlayerKinAdmission là đường vào cho LỜI XIN CỦA NGƯỜI CHƠI THẬT.
+//
+// Luật của người vận hành, chốt 02/09/2026:
+//
+//	Người chơi chát mật nội dung "Tộc" cho một tộc trưởng. Tộc trưởng đó kiểm
+//	tộc mình đã đủ thành viên trong danh sách chưa; nếu đã đủ thì chuyển lệnh
+//	sang tộc trưởng của một tộc CÒN THIẾU để tộc đó mời vào.
+//
+// Vì sao định tuyến ở đây chứ không bắt người chơi tự tìm đúng tộc: người chơi
+// không nhìn thấy tộc nào còn chỗ. Bắt họ chát thử từng tộc trưởng là đúng cái
+// vòng hỏi-lại mà cả Task 3 sinh ra để diệt, chỉ là đổi người hỏi.
+//
+// Coordinator dùng chung cho cả tiến trình nên bước chuyển lệnh này KHÔNG tốn
+// một gói nào: nó chỉ là xếp một mục vào hàng đợi của tộc kia. Gói duy nhất đi
+// ra vẫn là lời mời thật của tộc trưởng nhận việc.
+//
+// Trả về tên tộc đã nhận việc.
+func (c *Coordinator) RequestPlayerKinAdmission(preferredKin string, playerID uint32,
+	roleName, requestedBy string) (string, error) {
+
+	if c == nil {
+		return "", fmt.Errorf("organization: coordinator chưa khởi tạo")
+	}
+	roleName = strings.TrimSpace(roleName)
+	if playerID == 0 || roleName == "" {
+		return "", fmt.Errorf("organization: PlayerID hoặc tên nhân vật đích rỗng")
+	}
+	target := ""
+	c.mu.Lock()
+	if kin := c.kins[strings.ToLower(strings.TrimSpace(preferredKin))]; kin != nil &&
+		c.kinHasRoomLocked(kin) {
+		target = kin.spec.Name
+	}
+	if target == "" {
+		// Tộc được hỏi đã đủ: tìm tộc còn thiếu. Duyệt theo thứ tự catalog để
+		// kết quả TẤT ĐỊNH — hai người chơi hỏi cùng lúc thì được xếp vào cùng
+		// một tộc, và tộc đó đầy lên trước khi mở tộc kế tiếp, thay vì rải mỏng
+		// mỗi tộc một người.
+		for _, name := range c.catalog.KinNames() {
+			kin := c.kins[strings.ToLower(name)]
+			if kin != nil && c.kinHasRoomLocked(kin) {
+				target = kin.spec.Name
+				break
+			}
+		}
+	}
+	c.mu.Unlock()
+	if target == "" {
+		return "", fmt.Errorf("organization: không còn tộc nào trống chỗ")
+	}
+	if err := c.RequestManualKinInvite(target, playerID, roleName, requestedBy); err != nil {
+		return "", err
+	}
+	return target, nil
+}
+
+// kinHasRoomLocked cho biết tộc này còn chỗ nhận người ngoài. Người gọi giữ khoá.
+//
+// Đo bằng roster THẬT của server, không bằng sổ cấu hình: danh sách cấu hình nói
+// tộc NÊN có ai, còn roster nói tộc ĐANG có bao nhiêu người — và trần chỗ ngồi là
+// của server.
+func (c *Coordinator) kinHasRoomLocked(kin *kinRuntime) bool {
+	leader := c.roleSnapshot(kin.spec.LeaderName)
+	if leader == nil || !leader.online || leader.snapshot.Kin.KinID == 0 {
+		return false
+	}
+	roster := leader.snapshot.KinRoster
+	if roster == nil || roster.KinID != leader.snapshot.Kin.KinID {
+		// Chưa biết roster thì KHÔNG đoán là còn chỗ: mời vào một tộc đã đầy chỉ
+		// tạo ra một gói bị server từ chối.
+		return false
+	}
+	return roster.Occupancy() < c.config.ServerKinCap
 }

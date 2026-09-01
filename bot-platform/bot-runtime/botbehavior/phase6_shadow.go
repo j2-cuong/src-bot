@@ -238,6 +238,49 @@ func (b *Bot) stepPhase6LifecycleShadow(id TaskID, context TaskStepContext) Task
 		if b.deathShadowGeneration != generation {
 			b.deathShadowGeneration = generation
 			b.log.Event("COMBAT_SHADOW_DEATH_GATE", "lifecycle_generation", generation)
+			// NGÂN SÁCH CỦA MỘT VỤ PK: chết trong lúc đang có vụ PK thì tiêu một
+			// cục Cửu Chuyển Tục Mệnh Hoàn. Hết cục là hết vụ.
+			//
+			// Đo bằng TÀI NGUYÊN chứ không bằng đồng hồ, và đó là chủ ý: cổng đo
+			// bằng đồng hồ luôn thủng — hạn chờ biến thành hành vi mặc định. Túi
+			// đồ thì không bịa được, sống qua reconnect, và tự hết khi đánh mãi
+			// không thắng.
+			//
+			// Đặt trong nhánh "generation mới" nên đúng MỘT lần cho mỗi cái chết,
+			// không phải mỗi nhịp task.
+			if b.selfDefense != nil && b.selfDefense.retaliationFresh(context.Now) {
+				err := b.useRevivePill(context.Now)
+				switch {
+				case err == nil:
+					// CỤC THUỐC ĐÃ LÀ MỘT LẦN HỒI SINH — KHÔNG gửi thêm gói 112.
+					//
+					// jiuzhuanxumingwan là vật phẩm hồi sinh (cột ClassName của
+					// scriptitem.txt dòng 356). Dùng cục XONG rồi vẫn bắn
+					// c2s_playerrevive là hai đường cùng xin hồi sinh cho một
+					// nhân vật — đúng cái mẫu đã cấm ở nhánh rallyOnBattlefield
+					// ngay phía trên: hai gói tranh nhau và một cái chắc chắn
+					// thừa. Tệ hơn, gói 112 đưa về THÀNH, tức phá luôn ý nghĩa
+					// của cục thuốc là đứng dậy tại trận.
+					//
+					// Chờ đúng như chờ gói 112: bằng chứng duy nhất là nhân vật
+					// chuyển sang sống, và nó tới qua đường đồng bộ nhân vật.
+					b.reviveSentAt = context.Now
+					return TaskStepResult{Status: TaskStatusWaitingReceipt,
+						TriggerReason:  "revive_pill_used",
+						NextEligibleAt: context.Now.Add(phase6ReviveRetry),
+						PeriodKey:      period, Result: "outbound_pending"}
+				case RevivePillExhausted(err):
+					// Hết cục = hết vụ PK. Báo giải tán rồi rơi xuống đường hồi
+					// sinh thường bên dưới (về thành), đúng luật "hết 20 cục thì
+					// về thành chạy lại bãi train".
+					if self, ok := b.world.Self(); ok {
+						b.announcePKDisband(self.PlayerID, context.Now)
+					}
+				default:
+					// Lỗi vận chuyển: không kết luận hết cục, cứ hồi sinh thường.
+					b.log.Debug("PK_REVIVE_PILL_USE_FAILED", "error", err)
+				}
+			}
 		}
 		return b.requestSelfRevive(context.Now, generation, period)
 	case TaskIDFutureReviveRecovery:
@@ -507,7 +550,7 @@ func (b *Bot) reconcilePhase6TargetShadow(context TaskContext, snapshot ServerSn
 			}
 			return TaskEvaluation{Status: TaskStatusCooldown,
 				TriggerReason: "shared_target_validation_deferred",
-				BlockReason: "authoritative_target_evidence_pending", NextEligibleAt: next,
+				BlockReason:   "authoritative_target_evidence_pending", NextEligibleAt: next,
 				PeriodKey: fmt.Sprintf("party:%d:target:%d", registrySnapshot.PartyEpoch, registrySnapshot.Target.Revision)}
 		}
 		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "shared_target_lease_valid",
@@ -886,7 +929,10 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 			Meta: phase6ObservationMeta(self.HasCurrentCamp, self.CurrentCampRevision,
 				generation, self.CurrentCampObservedAt),
 		},
-		SelfPlayerRelation: phase6PlayerRelationObservation(self),
+		// Cấp của CHÍNH bot lấy từ ảnh chụp nhân vật, không lấy từ entity thế
+		// giới: entity của bản thân học được từ gói đồng bộ npc nên thường
+		// thiếu, mà cổng IsFreshPlayer cần biết chắc cấp mới kết luận được.
+		SelfPlayerRelation: phase6SelfPlayerRelationObservation(self, snapshot),
 		AnchorX:            leaderPosition.X, AnchorY: leaderPosition.Y,
 		HardLeashRadius: b.phase6LeashRadius(snapshot), SafeCastMax: castRange,
 		ApproachBudget:  approachBudget,
@@ -1012,12 +1058,29 @@ func (b *Bot) phase6TargetCandidateWithFullSync(snapshot ServerSnapshot, entity 
 	}
 }
 
+// phase6SelfPlayerRelationObservation là bản dành cho CHÍNH bot: giống bản
+// chung, nhưng cấp lấy từ ảnh chụp nhân vật vì đó là nguồn chắc chắn nhất.
+func phase6SelfPlayerRelationObservation(entity gsworld.Entity,
+	snapshot ServerSnapshot) gscombat.PlayerRelationObservation {
+
+	observation := phase6PlayerRelationObservation(entity)
+	if snapshot.Character.IdentityKnown && snapshot.Character.Level > 0 {
+		observation.Level = snapshot.Character.Level
+		observation.LevelKnown = true
+	}
+	return observation
+}
+
 func phase6PlayerRelationObservation(entity gsworld.Entity) gscombat.PlayerRelationObservation {
 	return gscombat.PlayerRelationObservation{
 		PKMode:         entity.PKMode,
 		Protected:      entity.Protected,
 		ProtectedKnown: entity.HasVitals,
 		KinID:          entity.KinID, TongID: entity.TongID, UnionID: entity.UnionID,
+		Level:            entity.Level,
+		LevelKnown:       entity.Level > 0,
+		CurrentCamp:      entity.CurrentCamp,
+		CurrentCampKnown: entity.HasCurrentCamp,
 		Meta: phase6ObservationMeta(entity.HasPlayerSync && entity.HasPKMode,
 			entity.PlayerSyncRevision, entity.Generation, entity.PlayerSyncObservedAt),
 	}
@@ -1036,12 +1099,12 @@ func phase6ObservationMeta(known bool, revision, generation uint64, observedAt t
 //
 // Thứ tự các luật là một phần của câu trả lời, không được đảo:
 //
-//	1. camp_event ở một trong hai bên  -> không có quan hệ chiến đấu
-//	2. camp_begin gặp camp_animal       -> địch
-//	3. camp_begin ở một trong hai bên   -> đồng minh
-//	4. camp_free ở một trong hai bên    -> ĐỊCH
-//	5. cùng camp                        -> đồng minh
-//	6. khác camp                        -> địch
+//  1. camp_event ở một trong hai bên  -> không có quan hệ chiến đấu
+//  2. camp_begin gặp camp_animal       -> địch
+//  3. camp_begin ở một trong hai bên   -> đồng minh
+//  4. camp_free ở một trong hai bên    -> ĐỊCH
+//  5. cùng camp                        -> đồng minh
+//  6. khác camp                        -> địch
 //
 // Bản cũ thiếu hẳn luật 4, và đặt luật 5 lên trước. Hậu quả: hai người chơi CÙNG
 // bật Đồ Sát đều mang camp_free (=4), tức "cùng camp", nên bot kết luận là ĐỒNG

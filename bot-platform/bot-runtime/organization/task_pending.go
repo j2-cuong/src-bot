@@ -322,9 +322,8 @@ func (c *Coordinator) kinPostCreateTaskPending(kin *kinRuntime, leader *roleStat
 				if target == nil || !target.online || kinInviteSkipReason(target, c.config) != "" {
 					continue
 				}
-				attempt := kin.invited[strings.ToLower(name)]
-				if attempt.generation == target.snapshot.Generation &&
-					!attempt.sentAt.IsZero() && now.Sub(attempt.sentAt) < c.config.SyncTimeout {
+				// CÙNG MỘT CỔNG với bên sinh kế hoạch. Xem kinAdmissionDue.
+				if !c.kinAdmissionDue(target, now) {
 					continue
 				}
 				return true

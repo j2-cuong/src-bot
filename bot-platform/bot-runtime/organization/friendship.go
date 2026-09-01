@@ -32,9 +32,22 @@ const (
 	// result=0, thử tới attempt=17, và 0 dòng ORG_FRIEND_ADD_CONFIRMED — trong
 	// khi phiên chạy từ đầu cùng ngày có 60 gửi / 60 xác nhận.
 	//
-	// friendshipRetryDelay đã bão hoà ở bậc 6 (base * 32), nên quá bậc đó việc
-	// thử lại không còn thêm thông tin gì.
-	friendshipMaxAttempts = 6
+	// Nay chỉ còn nhánh OFFLINE dùng trần này (nhánh FAILED chốt ngay lần đầu),
+	// và số 3 là luật người vận hành: "thử lại mỗi 5 phút, tối đa 3 lần trong
+	// một phiên login".
+	friendshipMaxAttempts = 3
+
+	// friendshipRetryInterval là giãn cách giữa hai lần thử lại cho MỘT cặp.
+	//
+	// Cố định 5 phút thay cho bậc thang nhân đôi cũ (3s → 96s). Bậc thang sinh
+	// ra để dò một lỗi TẠM, nhưng lý do duy nhất còn thử lại bây giờ là "người
+	// kia đang offline" — trạng thái chỉ đổi khi họ đăng nhập, tức tính bằng
+	// phút chứ không phải giây. Dò nhanh ở đây chỉ tạo gói thừa.
+	//
+	// Cùng con số với kinAdmissionInterval là có chủ ý: lời mời tộc và lệnh hảo
+	// hữu đi cùng một nhịp, đúng như luật "phát lệnh mời vào tộc, kèm theo lệnh
+	// hảo hữu nữa".
+	friendshipRetryInterval = 5 * time.Minute
 )
 
 type friendRetry struct {
@@ -138,17 +151,44 @@ func (c *Coordinator) OnFriendshipResult(role string, generation uint64, friend 
 		retries[friendKey] = retry
 		c.log("ORG_FRIEND_ADD_CONFIRMED", "role", role, "friend", friend,
 			"request_id", requestID, "result", result)
-	case friendResultFailed, friendResultOffline:
+	case friendResultFailed:
+		// result=0 LÀ CÂU TRẢ LỜI ĐÚNG VÀ VĨNH VIỄN, KHÔNG PHẢI LỖI TẠM.
+		//
+		// Với emKPLAYERRELATION_TYPE_TMPFRIEND, server trả emKEADDRELATION_FAIL
+		// ngay khi quan hệ ĐÃ TỒN TẠI — theo cả hai chiều:
+		//
+		//	relation_gc.lua:52 -> CheckCanAddRelation -> KRelation.CanCreateRelation
+		//	kbidunequalrelationfactory_t.h: FALSE khi FindRelation(A,B) HOẶC (B,A)
+		//	krelationrulemanager.cpp:41: cấm TMPFRIEND khi đã là BINDFRIEND
+		//
+		// GS-side KPlayer.CheckRelation KHÔNG bắt được (nó chỉ soi đúng loại
+		// TMPFRIEND), nên bot không nhận emKEHAVE_RELATION = 2 mà nhận thẳng 0.
+		//
+		// Nghĩa là: thử lại KHÔNG BAO GIỜ đổi được kết quả. Bậc thang 6 lần chỉ
+		// nhân sáu một câu hỏi đã có đáp án. Đo phiên đăng nhập lại 30/08/2026:
+		// 811 gửi / 810 rejected / 0 xác nhận, và chuỗi
+		// organization_profile_pending:team_friendship chiếm 17,7% TOÀN BỘ log.
+		//
+		// Chốt ngay từ lần đầu. Lời mời vẫn được gửi đúng một lần như cũ — logic
+		// không mất gì; cái bỏ đi chỉ là việc hỏi lại.
+		//
+		// friendResultOffline thì NGƯỢC LẠI, vẫn thử lại: người kia offline là
+		// trạng thái tạm thật, và nó tự đổi khi họ đăng nhập.
+		retry.settled = true
+		retry.nextAt = time.Time{}
+		retries[friendKey] = retry
+		c.log("ORG_FRIEND_ADD_SETTLED", "role", role, "friend", friend,
+			"request_id", requestID, "result", result, "attempt", retry.attempts,
+			"reason", "server_rejects_relation_already_present")
+	case friendResultOffline:
 		retry.nextAt = now.Add(c.friendshipRetryDelay(retry.attempts))
-		// Hết bậc thang thì thôi, không thử tiếp tới hết phiên. Xem
-		// friendshipMaxAttempts.
-		if result == friendResultFailed && retry.attempts >= friendshipMaxAttempts {
+		if retry.attempts >= friendshipMaxAttempts {
 			retry.settled = true
 			retry.nextAt = time.Time{}
 			retries[friendKey] = retry
 			c.log("ORG_FRIEND_ADD_SETTLED", "role", role, "friend", friend,
 				"request_id", requestID, "result", result, "attempt", retry.attempts,
-				"reason", "server_rejects_relation_already_present")
+				"reason", "offline_retry_ladder_exhausted")
 			return
 		}
 		retries[friendKey] = retry
@@ -425,18 +465,8 @@ func (c *Coordinator) takeFriendshipToken(now time.Time) bool {
 	return true
 }
 
-func (c *Coordinator) friendshipRetryDelay(attempt int) time.Duration {
-	base := c.config.FriendshipInterval
-	if base <= 0 {
-		base = time.Second
-	}
-	if attempt < 1 {
-		attempt = 1
-	}
-	if attempt > 6 {
-		attempt = 6
-	}
-	return base * time.Duration(1<<(attempt-1))
+func (c *Coordinator) friendshipRetryDelay(int) time.Duration {
+	return friendshipRetryInterval
 }
 
 // resetFriendshipGeneration drops only flights owned by the disconnected

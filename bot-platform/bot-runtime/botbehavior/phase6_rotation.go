@@ -847,9 +847,27 @@ func (b *Bot) phase6NoteTargetInRange(snapshot ServerSnapshot, now time.Time,
 	b.phase6InRangeNpcID = target.ID
 	b.phase6InRangeAt = now
 	if b.log != nil {
+		// self_fight_mode / target_fight_mode là PHÉP ĐO, không phải cổng.
+		//
+		// fnEnemy đòi m_FightMode != 0 ở CẢ HAI bên (knpcrelation.cpp:275), mà
+		// không có gói c2s nào bật cờ đó — engine chỉ khôi phục nó từ DB lúc vào
+		// thế giới (kplayer.cpp:3562). Nếu hạm đội chạy với cờ đã bật sẵn thì
+		// KHÔNG cần thêm lệnh Lua SetFightState nào cả, tiết kiệm đúng một lệnh
+		// script mỗi bot mỗi map.
+		//
+		// Đo trước, quyết sau. Cố tình KHÔNG chặn theo cờ này ở đây: chốt theo
+		// m_FightMode ở tầng chọn mục tiêu là cách chắc chắn để không đánh một
+		// đòn nào trong cả trận Tống Kim (Battle:SignUp đặt cả hai phe về 0).
+		selfFightMode, selfFightModeKnown := false, false
+		if self, ok := b.world.Self(); ok {
+			selfFightMode, selfFightModeKnown = self.FightMode, self.HasFightMode
+		}
 		b.log.Event("COMBAT_TARGET_IN_RANGE",
 			"target_npc_id", target.ID, "reach_mps", reach,
 			"distance_sq", phase6DistanceSquared(snapshot.Character.Position, target.Position),
+			"self_fight_mode", selfFightMode, "self_fight_mode_known", selfFightModeKnown,
+			"target_fight_mode", target.FightMode, "target_fight_mode_known", target.HasFightMode,
+			"target_level", target.Level, "target_camp", target.CurrentCamp,
 			"outbound", false)
 	}
 }

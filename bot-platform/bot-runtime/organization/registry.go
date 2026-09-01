@@ -71,6 +71,22 @@ type roleState struct {
 	pendingKinInvite  *kinInvite
 	pendingTongInvite *tongInvite
 
+	// partyHandover là lời xin nhường PT đã giao cho vai này (đội trưởng).
+	partyHandover *PartyHandoverRequest
+
+	// logoffReason khác rỗng nghĩa là nhân vật này đã được yêu cầu thoát game.
+	// Xem Coordinator.RequestLogoff.
+	logoffReason string
+
+	// admission là LỜI XIN VÀO TỘC do CHÍNH THÀNH VIÊN sở hữu.
+	//
+	// Đảo chiều so với bản trước: tộc trưởng thôi đi QUÉT mọi thành viên mỗi
+	// SyncTimeout, thay vào đó thành viên nào online thì tự phát một lời xin và
+	// tộc trưởng chỉ thực thi. Vì Coordinator dùng chung cho cả tiến trình nên
+	// tín hiệu member -> leader KHÔNG tốn một gói nào; gói duy nhất đi ra vẫn là
+	// lời mời thật của tộc trưởng.
+	admission kinAdmissionRequest
+
 	// lastAction chặn việc cấp hai việc liên tiếp quá gần nhau cho cùng một
 	// nhân vật.
 	lastAction time.Time

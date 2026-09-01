@@ -818,6 +818,49 @@ CHỦ PT ra quyết định đi cứu và dẫn đường tới toạ độ chư
 
 ---
 
+## 4c. Ngân sách vụ PK và cổng nhân vật mới — đã làm (02/09/2026)
+
+**Cổng nhân vật mới** (`gscombat.playerRelationAllowsTarget`). `IsFreshPlayer`
+(`knpc.cpp:1167`) = **cấp < 50** (`FRESHMAN_LIMIT`, `knpcdef.h:36`) **HOẶC** chưa
+gia nhập môn phái (`camp_begin = 0`). `fnEnemy` loại cặp ngay khi **một trong hai
+bên** là người mới, nên nhắm vào họ chỉ tạo gói chiêu bị vứt — và nếu chính bot
+còn mới thì nó không đánh được ai, kể cả đánh trả.
+
+Chỉ kết luận khi **đã biết** giá trị: cấp 0 hay camp chưa quan sát được là "chưa
+biết", không phải "người mới". Coi thiếu dữ liệu là người mới sẽ làm rỗng cả tập
+mục tiêu ngay khi một ảnh chụp tới chậm.
+
+**Ngân sách 20 cục** (`self_defense_revive_pill.go`). Theo đúng luồng Càn Khôn Phù:
+
+| Mốc | Hành vi |
+|---|---|
+| Bị tấn công | **xin luôn 20 cục** qua `granter.RequestItem`, chốt một lần mỗi map |
+| Chết trong lúc có vụ PK | dùng một cục (`gsitem.BuildUseItem`) |
+| Không còn cục | lệnh dùng trả `errRevivePillExhausted` → **phát lệnh giải tán** lên kênh bang |
+| Giữa hai mốc | **không giữ state nào** |
+
+"Không giữ state" là phần quan trọng nhất và không phải để tiết kiệm mã: một bộ
+đếm cục thuốc trong RAM Go sẽ lệch với túi đồ thật ngay lần reconnect đầu tiên
+(soak có 119 reconnect trong 30 phút), rồi bot hoặc dừng sớm khi vẫn còn thuốc,
+hoặc đòi dùng thuốc không tồn tại mãi mãi. **Túi đồ chính là state** — server đồng
+bộ, sống qua reconnect, không bịa được. Vì thế **không đếm**; cứ thử dùng, không
+tìm thấy trong túi CHÍNH LÀ tín hiệu đã hết.
+
+Đây là cổng đo bằng **tài nguyên**, không phải bằng đồng hồ — đúng bài học "cổng
+đo bằng đồng hồ luôn thủng".
+
+**Đo FightMode thay vì đoán.** `COMBAT_TARGET_IN_RANGE` nay mang `self_fight_mode`,
+`target_fight_mode`, `target_level`, `target_camp`. Lý do: `fnEnemy` đòi
+`m_FightMode != 0` cả hai bên, mà không gói c2s nào bật được cờ đó — engine chỉ
+khôi phục từ DB lúc vào thế giới (`kplayer.cpp:3562`). Nếu hạm đội chạy với cờ đã
+bật sẵn thì **không cần thêm lệnh Lua `SetFightState` nào**, tiết kiệm đúng một
+lệnh script mỗi bot mỗi map. Đo trước, quyết sau.
+
+Cố ý **không** chặn theo cờ này ở tầng chọn mục tiêu: `Battle:SignUp` đặt cả hai
+phe về 0 lúc vào Tống Kim, nên chốt theo nó là không đánh một đòn nào trong cả trận.
+
+---
+
 ## 5b. Nguồn thông số chiêu thức — đã đổi tận gốc (02/09/2026)
 
 Bảng cũ `gsfightplan/data_generated.go` sinh từ 10 tệp CSV ở `docs/phase6/data/`.

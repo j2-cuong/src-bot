@@ -39,6 +39,8 @@ const (
 	CommandApplyJoin     uint8 = 4  // xin vào đội người khác
 	CommandAcceptMember  uint8 = 6  // đồng ý cho người khác vào đội mình
 	CommandLeave         uint8 = 7  // rời đội
+	CommandKickMember    uint8 = 8  // đá một thành viên khỏi đội (chỉ đội trưởng)
+	CommandChangeCaptain uint8 = 9  // trao quyền đội trưởng (chỉ đội trưởng)
 	CommandDismiss       uint8 = 10 // giải tán đội (chỉ đội trưởng)
 	CommandInviteAdd     uint8 = 11 // mời người khác vào đội theo PlayerID
 	CommandInviteAddName uint8 = 12 // mời người khác vào đội theo TÊN
@@ -267,6 +269,37 @@ func BuildInvite(playerID uint32) []byte {
 func BuildInviteByName(name string) []byte {
 	packet := newPacket(4+nameSize, CommandInviteAddName)
 	gsprotocol.PutCString(packet, 4, nameSize, name)
+	return packet
+}
+
+// BuildKickMember dựng gói ĐÁ một thành viên khỏi đội. Tổng 8 byte, giống hệt
+// BuildInvite: [4..7] là PlayerID đích (C2S_TEAM_KICK_MEMBER, kprotocol.h:465).
+//
+// Chỉ ĐỘI TRƯỞNG gửi được. Server tự từ chối nếu người gửi không phải đội trưởng
+// hoặc đích không thuộc đội.
+func BuildKickMember(playerID uint32) []byte {
+	packet := newPacket(8, CommandKickMember)
+	gsprotocol.PutU32(packet, 4, playerID)
+	return packet
+}
+
+// BuildChangeCaptain dựng gói TRAO QUYỀN đội trưởng. Tổng 8 byte:
+// [4..7] PlayerID người nhận (C2S_TEAM_CHANGE_CAPTAIN, kprotocol.h:471).
+//
+// Bốn điều kiện server kiểm, đọc từ KPlayerTeamManager_Client::ApplyTeamChangeCaptain
+// (kplayerteammanager_client.cpp:280) — sai một cái là gói bị vứt:
+//
+//	1. người gửi PHẢI đang là đội trưởng;
+//	2. đích KHÔNG được là chính mình;
+//	3. đích PHẢI đang là thành viên của đội;
+//	4. đích PHẢI đang ONLINE.
+//
+// Số hiệu lệnh con lấy từ enumTEAM_COMMAND_* (kprotocoldef.h:523) và đã ĐỐI CHIẾU
+// CHÉO với các hằng số sẵn có ở tệp này — Dismiss 10, InviteAdd 11,
+// InviteAddByName 12, ReplyInvite 13 đều khớp, nên phép đếm không lệch.
+func BuildChangeCaptain(playerID uint32) []byte {
+	packet := newPacket(8, CommandChangeCaptain)
+	gsprotocol.PutU32(packet, 4, playerID)
 	return packet
 }
 

@@ -669,3 +669,102 @@ func (c *Coordinator) tongPartyReleaseFinalizable(tong *tongRuntime) bool {
 	master := c.roleSnapshot(tong.party[0])
 	return master != nil && master.snapshot.Kin.TongID != 0
 }
+
+// RequestLogoff đặt cờ "nhân vật này phải thoát game".
+//
+// Vì sao đặt ở Coordinator: nó là một thể dùng chung cho cả tiến trình, nên một
+// bot ghi cờ và một bot khác đọc được — KHÔNG tốn gói tin nào. Bot này không thể
+// điều khiển phiên của bot kia; nó chỉ để lại lời nhắn.
+//
+// Cờ là CHUNG CUỘC trong phiên: đã yêu cầu thoát thì không rút lại. Phiên sau
+// đăng nhập lại sẽ có generation mới và cờ không còn hiệu lực.
+func (c *Coordinator) RequestLogoff(role, reason string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.roles[strings.ToLower(strings.TrimSpace(role))]
+	if state == nil || state.logoffReason != "" {
+		return
+	}
+	state.logoffReason = reason
+	c.log("ORG_LOGOFF_REQUESTED", "role", role, "reason", reason)
+}
+
+// LogoffRequested trả về lý do thoát, nếu có.
+func (c *Coordinator) LogoffRequested(role string) (string, bool) {
+	if c == nil {
+		return "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.roles[strings.ToLower(strings.TrimSpace(role))]
+	if state == nil || state.logoffReason == "" {
+		return "", false
+	}
+	return state.logoffReason, true
+}
+
+// TeamLeaderRoleFor trả về TÊN VAI đội trưởng cấu hình của PT chứa vai này.
+//
+// Dùng cho luồng nhường tổ đội: người chơi chát mật cho một bot bất kỳ, nhưng
+// chỉ đội trưởng mới gửi được gói đá / mời / trao quyền. Bot nhận tin tra ra
+// đội trưởng của CHÍNH PT MÌNH rồi chuyển việc — nên đúng một PT hành động, chứ
+// không phải mọi PT nghe thấy.
+func (c *Coordinator) TeamLeaderRoleFor(role string) string {
+	if c == nil {
+		return ""
+	}
+	info, ok := c.catalog.Role(role)
+	if !ok || info.TeamNumber == 0 {
+		return ""
+	}
+	team, ok := c.catalog.Team(info.TeamNumber)
+	if !ok {
+		return ""
+	}
+	return team.LeaderName
+}
+
+// PartyHandoverRequest là lời xin nhường PT đang chờ đội trưởng xử lý.
+type PartyHandoverRequest struct {
+	PlayerName string
+	PlayerID   uint32
+}
+
+// RequestPartyHandover giao việc nhường PT cho ĐÚNG MỘT đội trưởng.
+//
+// Ghi vào sổ dùng chung của tiến trình nên không tốn gói. Lời xin thứ hai tới
+// khi lời xin cũ chưa xử lý xong thì BỊ BỎ, không xếp hàng: một PT chỉ nhường
+// được một lần, và hàng đợi ở đây chỉ đẻ ra lời mời chồng nhau.
+func (c *Coordinator) RequestPartyHandover(leaderRole, playerName string, playerID uint32) bool {
+	if c == nil || playerID == 0 || strings.TrimSpace(playerName) == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.roles[strings.ToLower(strings.TrimSpace(leaderRole))]
+	if state == nil || !state.online || state.partyHandover != nil {
+		return false
+	}
+	state.partyHandover = &PartyHandoverRequest{PlayerName: playerName, PlayerID: playerID}
+	c.log("ORG_PARTY_HANDOVER_ASSIGNED", "leader", leaderRole, "player", playerName)
+	return true
+}
+
+// TakePartyHandover lấy và XOÁ lời xin đang chờ của vai này.
+func (c *Coordinator) TakePartyHandover(role string) (PartyHandoverRequest, bool) {
+	if c == nil {
+		return PartyHandoverRequest{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.roles[strings.ToLower(strings.TrimSpace(role))]
+	if state == nil || state.partyHandover == nil {
+		return PartyHandoverRequest{}, false
+	}
+	request := *state.partyHandover
+	state.partyHandover = nil
+	return request, true
+}

@@ -53,6 +53,30 @@ func (state tongState) String() string {
 	return "unknown"
 }
 
+// KHÔNG áp trần "một lời mời mỗi lượt đăng nhập" cho bên BANG.
+//
+// Bên TỘC thì áp được (xem kinInviteAttemptsPerSession) vì lời mời tộc gửi cho
+// người CÙNG PT — cùng map, nên cùng GameServer — và nó chạy thật: đo được 91
+// gửi / 84 nhận.
+//
+// Bên bang thì ngược hẳn. Tong:InviteAdd_GS1 (tonglogic_gs.lua:528) tra người
+// nhận bằng KPlayer.GetPlayerObjById, mà hàm đó CHỈ thấy người cùng một
+// GameServer và thất bại TRONG IM LẶNG — không log, không nhắn người gửi. Hạm
+// đội rải 9 GS nên khoảng 8/9 lời mời rơi mất bất kể nội dung đúng hay sai.
+// Phase16 (19/08/2026): 39 gửi / 2 nhận / **0 từ chối** — zero từ chối là bằng
+// chứng gói chưa từng tới, không phải tới rồi bị loại.
+//
+// Nghĩa là chính VIỆC LẶP LẠI đang gánh cho lỗi vận chuyển: mỗi lần thử là một
+// lần bốc thăm xem tộc trưởng có tình cờ ở cùng GS không. Chốt nó lại còn một
+// lần là cắt mất cơ chế duy nhất khiến tộc vào được bang — hỏng đúng thứ nặng
+// nhất, để đổi lấy một khoản tiết kiệm nhỏ.
+//
+// SỬA ĐÚNG CHỖ trước rồi mới chốt: đổi sang Tong:JoinReply_GS1(nKinId,
+// nMemberId, nAccept) (cùng tệp, dòng 478). Nhánh nAccept == 1 chỉ đọc
+// KKin.GetKin(nKinId) — dữ liệu tộc do GameCenter đồng bộ cho MỌI GS — nên tộc
+// trưởng đích không cần online, không cần cùng máy chủ, không cần bấm chấp nhận.
+// Khi lời mời tới được 100% thì mới áp trần một lần được.
+
 // tongRuntime là trạng thái chạy của một bang.
 type tongRuntime struct {
 	spec  *TongSpec

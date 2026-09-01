@@ -269,6 +269,10 @@ func (b *Bot) observePhase6PartyAttacker(cast gscombat.SkillCast, now time.Time)
 	// tin, không phải sáu — đồng đội đã tự thấy gói 93/133 rồi.
 	if self, selfKnown := b.world.Self(); selfKnown && self.ID == targetNPCID {
 		b.maybeSendRescueCall(self.PlayerID, now)
+		// Xin cục hồi sinh NGAY lúc bị đánh, theo đúng luồng Càn Khôn Phù. Xin
+		// sớm vì hàng đợi cấp vật phẩm mất một quãng mới tới túi, mà lúc chết
+		// mới xin thì đã muộn.
+		b.requestRevivePills(now)
 	}
 	key := b.phase6HostilePlayerKey()
 	party := phase6HostilePartyFor(key)

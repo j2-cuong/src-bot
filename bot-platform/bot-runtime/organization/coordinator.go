@@ -451,6 +451,12 @@ func (c *Coordinator) ConfirmPlanSent(role string, generation uint64, plan Plan,
 				kin.invited[strings.ToLower(plan.KinMutation.Target)] = kinInviteAttempt{
 					sentAt: now, generation: plan.KinMutation.Generation,
 				}
+				// Trừ ngân sách của CHÍNH THÀNH VIÊN, không phải của tộc trưởng.
+				//
+				// Sổ nằm bên người xin nên nó tự hết hiệu lực khi người đó đăng
+				// nhập lại — không cần ai dọn, và tộc trưởng đổi phiên cũng không
+				// làm mất số đã đếm. Xem kinAdmissionDue.
+				c.noteKinAdmissionSent(plan.KinMutation.Target, now)
 				c.setKinState(kin, kinInviteMembers, now, "invite_member")
 			case KinMutationManualInvite:
 				for index := range kin.manualInvites {

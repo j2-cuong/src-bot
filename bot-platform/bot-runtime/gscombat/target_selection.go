@@ -77,7 +77,45 @@ type PlayerRelationObservation struct {
 	KinID          uint32
 	TongID         uint32
 	UnionID        uint32
-	Meta           ObservationMeta
+
+	// Level và CurrentCamp phục vụ đúng một chốt: IsFreshPlayer.
+	//
+	// fnEnemy loại cặp ngay khi MỘT trong hai bên là "người mới"
+	// (knpcrelation.cpp, nhánh người ↔ người):
+	//
+	//	if ((npcThis.IsFreshPlayer() || npcTag.IsFreshPlayer())) return FALSE;
+	//
+	// và định nghĩa là (knpc.cpp:1167):
+	//
+	//	m_Level < FRESHMAN_LIMIT (50)  HOẶC  m_Camp == camp_begin (0)
+	//
+	// Vế camp chính là "chưa gia nhập môn phái". Người vận hành nhắc đúng điểm
+	// này: nhân vật mới lập KHÔNG ai PK được, phải vào môn phái đã.
+	Level            uint8
+	LevelKnown       bool
+	CurrentCamp      uint8
+	CurrentCampKnown bool
+
+	Meta ObservationMeta
+}
+
+const (
+	// freshmanLevelLimit là FRESHMAN_LIMIT của engine (knpcdef.h:36).
+	freshmanLevelLimit = 50
+	// campBegin là camp_begin (gamedatadef.h:497) — chưa gia nhập môn phái.
+	campBegin = 0
+)
+
+// freshPlayer sao chép KNpc::IsFreshPlayer (knpc.cpp:1167).
+//
+// CHỈ kết luận khi đã BIẾT giá trị. Cấp 0 hay camp chưa quan sát được là "chưa
+// biết", không phải "người mới" — coi thiếu dữ liệu là người mới sẽ làm rỗng cả
+// tập mục tiêu ngay khi một ảnh chụp đến chậm.
+func (observation PlayerRelationObservation) freshPlayer() bool {
+	if observation.LevelKnown && observation.Level < freshmanLevelLimit {
+		return true
+	}
+	return observation.CurrentCampKnown && observation.CurrentCamp == campBegin
 }
 
 // HostilityResolver must interpret current camps for the active game mode. Its
@@ -619,6 +657,14 @@ func playerRelationAllowsTarget(self, target PlayerRelationObservation, generati
 	// biết chắc: chưa biết thì không được coi là đang được bảo vệ, vì như thế
 	// một ảnh chụp thiếu trường sẽ làm rỗng cả tập mục tiêu.
 	if target.ProtectedKnown && target.Protected {
+		return false
+	}
+	// NGƯỜI MỚI KHÔNG PK ĐƯỢC, cả hai chiều.
+	//
+	// Nhân vật chưa gia nhập môn phái (camp 0) hoặc dưới cấp 50 thì fnEnemy trả
+	// FALSE, nên nhắm vào họ chỉ tạo ra một gói chiêu bị vứt — và nếu CHÍNH bot
+	// còn mới thì nó không đánh được ai cả, kể cả đánh trả.
+	if self.freshPlayer() || target.freshPlayer() {
 		return false
 	}
 	if self.KinID != 0 && self.KinID == target.KinID ||

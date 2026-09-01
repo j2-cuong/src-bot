@@ -37,6 +37,15 @@ type Channel int32
 const (
 	ChannelNearby Channel = 1
 	ChannelWorld  Channel = 3
+	// ChannelTeam là kênh TỔ ĐỘI (emKCHANNEL_TEAM = 6, kchanneldef.h:49).
+	//
+	// CỐ Ý KHÔNG nằm trong Supported(): bot không nhận lệnh qua kênh này.
+	//
+	// Lý do: một tin trên kênh tổ đội tới MỌI thành viên, nên mỗi bot nghe được
+	// sẽ tự chạy cùng một việc. Với luồng nhường PT thì hậu quả là nhiều PT cùng
+	// đá người cùng lúc chỉ vì một câu chát. Lệnh của người chơi phải đi bằng
+	// CHÁT MẬT — nó tới đúng một bot, nên phạm vi tự đúng một PT.
+	ChannelTeam Channel = 6
 	ChannelTong   Channel = 7
 	ChannelKin    Channel = 9
 	ChannelGM     Channel = 11
@@ -61,6 +70,8 @@ func (channel Channel) String() string {
 		return "nearby"
 	case ChannelWorld:
 		return "world"
+	case ChannelTeam:
+		return "team"
 	case ChannelTong:
 		return "tong"
 	case ChannelKin:

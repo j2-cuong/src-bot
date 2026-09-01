@@ -98,12 +98,12 @@ type Bot struct {
 	// phase6LastSelection giữ kết quả của lần quét mục tiêu gần nhất, CHỈ để ghi
 	// log. Xem TargetSelectionResult.Reject: không có nó thì mọi lần "không có
 	// mục tiêu" đều in ra như nhau và không suy luận được gì.
-	phase6LastSelection    gscombat.TargetSelectionResult
-	phase6LastSelectionAt  time.Time
-	phase6LastSelectionOK  bool
+	phase6LastSelection   gscombat.TargetSelectionResult
+	phase6LastSelectionAt time.Time
+	phase6LastSelectionOK bool
 	// movementStallLoggedAt giữ nhịp ghi MOVE_LEASE_STALLED.
 	movementStallLoggedAt time.Time
-	random              *rand.Rand
+	random                *rand.Rand
 
 	role                      string
 	granter                   ItemGranter
@@ -154,27 +154,27 @@ type Bot struct {
 	lastClockErrorAt            time.Time
 	// strandedEscapeAt là lần cuối đã đánh thức lối thoát khỏi ô chết. Xem
 	// escapeStrandedCell.
-	strandedEscapeAt time.Time
-	lastCombatParseLog          time.Time
-	lastSkillParseLog           time.Time
-	lastSkillUnknownLog         time.Time
-	lastScriptParseLog          time.Time
-	lastReputeParseLog          time.Time
-	lastRequestNpcFailLog       time.Time
-	lastShadowLifeState         CharacterLifeState
-	phase6DeadSince             time.Time
-	lifecycleBlocked            bool
-	postRevivePending           bool
-	postReviveStableAt          time.Time
-	postReviveStableKey         phase6PostReviveStableKey
-	sessionRecoveryReason       string
-	deathShadowGeneration       uint64
+	strandedEscapeAt      time.Time
+	lastCombatParseLog    time.Time
+	lastSkillParseLog     time.Time
+	lastSkillUnknownLog   time.Time
+	lastScriptParseLog    time.Time
+	lastReputeParseLog    time.Time
+	lastRequestNpcFailLog time.Time
+	lastShadowLifeState   CharacterLifeState
+	phase6DeadSince       time.Time
+	lifecycleBlocked      bool
+	postRevivePending     bool
+	postReviveStableAt    time.Time
+	postReviveStableKey   phase6PostReviveStableKey
+	sessionRecoveryReason string
+	deathShadowGeneration uint64
 	// reviveSentAt/reviveAttempts giãn nhịp gói c2s_playerrevive cho chính
 	// nhân vật này. Xem requestSelfRevive.
-	reviveSentAt   time.Time
-	reviveAttempts int
-	reviveShadowGeneration      uint64
-	postReviveShadowGeneration  uint64
+	reviveSentAt               time.Time
+	reviveAttempts             int
+	reviveShadowGeneration     uint64
+	postReviveShadowGeneration uint64
 	// Trạng thái tập kết PK của riêng phiên này. rallyGeneration nhận ra một
 	// lượt tập kết mới (admin bấm lại), rallyArrivedAt chặn ghi log tới nơi
 	// lặp lại, rallyNudgedAt giãn nhịp báo còn thiếu PT/bang.
@@ -239,6 +239,12 @@ type Bot struct {
 	phase6RotationLastCastMounted map[int32]bool
 	// rescue giữ chát cứu hộ: bên phát (chốt một tin mỗi map) và bên nhận.
 	rescue rescueState
+	// revivePillMapID / pkDisbandMapID là hai chốt "một lần mỗi map", cùng họ
+	// với rescue.sentMapID. Về thôn là đổi map nên cả ba tự mở cho vụ PK sau.
+	revivePillMapID int32
+	pkDisbandMapID  int32
+	// handover là lượt nhường tổ đội cho người chơi thật đang chạy.
+	handover partyHandover
 	// phase6InRangeNpcID / phase6InRangeAt là mốc "mục tiêu vào tầm" — nửa đầu
 	// của phép đo độ trễ ra chiêu. Nửa sau là COMBAT_CAST_SENT.
 	//
@@ -250,27 +256,27 @@ type Bot struct {
 	// Mốc gắn với ĐÚNG MỘT npc id: đổi mục tiêu là đổi mốc. Rời tầm thì xoá,
 	// nên một mục tiêu chạy ra chạy vào sinh nhiều mốc — đúng ý, vì mỗi lần vào
 	// tầm là một cơ hội ra đòn riêng.
-	phase6InRangeNpcID uint32
-	phase6InRangeAt    time.Time
-	phase6RotationRulesData       *gsfightplan.Data
-	phase6RotationRulesFaction    uint8
-	phase6RotationRulesRoute      uint8
-	phase6RotationRulesLevel      uint8
-	phase6RotationRulesCached     []gsfightplan.RotationRule
-	phase6RotationHoldNpcID       uint32
-	phase6RotationHoldSince       time.Time
-	phase6CombatPlanCache         phase6CombatPlanCache
-	phase6LeashBreakLogTarget     uint32
-	phase6LeashBreakLogAt         time.Time
-	auraDamageQuota               *AuraDamageQuota
-	phase6AuraDamageClaimed       bool
-	engagedQuota                  *EngagedQuota
-	phase6EngagedClaimed          bool
-	phase6EngagedQueuedAt         time.Time
-	phase6EngagedLogAt            time.Time
-	phase6AuraSwitchAt            time.Time
-	phase6AuraRevision            uint64
-	phase6AuraUrgentRevision      uint64
+	phase6InRangeNpcID         uint32
+	phase6InRangeAt            time.Time
+	phase6RotationRulesData    *gsfightplan.Data
+	phase6RotationRulesFaction uint8
+	phase6RotationRulesRoute   uint8
+	phase6RotationRulesLevel   uint8
+	phase6RotationRulesCached  []gsfightplan.RotationRule
+	phase6RotationHoldNpcID    uint32
+	phase6RotationHoldSince    time.Time
+	phase6CombatPlanCache      phase6CombatPlanCache
+	phase6LeashBreakLogTarget  uint32
+	phase6LeashBreakLogAt      time.Time
+	auraDamageQuota            *AuraDamageQuota
+	phase6AuraDamageClaimed    bool
+	engagedQuota               *EngagedQuota
+	phase6EngagedClaimed       bool
+	phase6EngagedQueuedAt      time.Time
+	phase6EngagedLogAt         time.Time
+	phase6AuraSwitchAt         time.Time
+	phase6AuraRevision         uint64
+	phase6AuraUrgentRevision   uint64
 	// phase6AuraConfirmedPeriod là khoá chu kỳ của lần aura được máy chủ xác
 	// nhận gần nhất. Khác chu kỳ hiện tại nghĩa là aura KHÔNG còn chắc chắn
 	// đang bật — xem notePhase6AuraNeedsRefresh.
@@ -307,10 +313,10 @@ type Bot struct {
 	// Nhịp ghi chẩn đoán "thấy địch mà chưa đánh", xem phase6PKIdleLogInterval.
 	phase6PKIdleLogAt          time.Time
 	phase6PKNoTargetLogAt      time.Time
-	phase6AuraPendingRequestID   string
-	phase6AuraPendingSkillID     int32
-	phase6AuraPendingPeriod      string
-	phase6AuraPendingDeadline    time.Time
+	phase6AuraPendingRequestID string
+	phase6AuraPendingSkillID   int32
+	phase6AuraPendingPeriod    string
+	phase6AuraPendingDeadline  time.Time
 	// phase6AuraPendingLifecycle là lifecycle generation của nhân vật TẠI LÚC gửi
 	// request aura. Hồi sinh/đổi GameServer làm generation thay đổi và trạng thái
 	// aura phía server không còn chắc chắn; giữ mối liên hệ này cho phép nhận ra
@@ -709,9 +715,12 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 			if b.worldBoss != nil {
 				b.worldBoss.HandleChat(message, now)
 			}
-			// Lời gọi cứu đọc TRƯỚC ChatController: nó là lệnh của hạm đội, không
-			// phải một câu hội thoại, và không được rơi vào hàng đợi trả lời.
+			// Lời gọi cứu và lời xin vào tộc đọc TRƯỚC ChatController: chúng là
+			// LỆNH, không phải câu hội thoại, và không được rơi vào hàng đợi trả
+			// lời tự động.
 			b.noteRescueChat(message, now)
+			b.notePlayerKinRequest(message, now)
+			b.notePartyHandoverRequest(message, now)
 		}
 	}
 	if packet.Protocol == gsprotocol.S2CChat && b.chat != nil {
@@ -1866,6 +1875,10 @@ func (b *Bot) Tick(now time.Time) {
 	//
 	// Làn vẫn tôn trọng lease và NextEligibleAt: chân vẫn không bị hai nơi điều
 	// khiển, và sàn nhịp ra chiêu vẫn nguyên. Xem TaskScheduler.RunCombatLane.
+	// Bước trao quyền của lượt nhường tổ đội chạy mỗi nhịp: nó chỉ CHỜ bằng chứng
+	// người chơi đã vào đội, không gửi gì khi chưa có.
+	b.tickPartyHandover(now)
+
 	b.scheduler.RunCombatLane(snapshot, now)
 	if b.sessionRecoveryReason != "" {
 		return
