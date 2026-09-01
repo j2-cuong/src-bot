@@ -171,7 +171,10 @@ type Bot struct {
 	deathShadowGeneration uint64
 	// reviveSentAt/reviveAttempts giãn nhịp gói c2s_playerrevive cho chính
 	// nhân vật này. Xem requestSelfRevive.
-	reviveSentAt               time.Time
+	reviveSentAt time.Time
+	// reviveSnapshotAskedAt là lần gần nhất bot tự xin gói 78 cho CHÍNH nó
+	// trong lúc còn mắc chốt "đang hồi sinh". Xem stepPhase6ReviveSelfSnapshot.
+	reviveSnapshotAskedAt      time.Time
 	reviveAttempts             int
 	reviveShadowGeneration     uint64
 	postReviveShadowGeneration uint64

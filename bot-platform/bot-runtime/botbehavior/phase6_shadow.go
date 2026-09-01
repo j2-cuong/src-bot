@@ -188,8 +188,54 @@ func (b *Bot) reconcilePhase6LifecycleShadow(id TaskID, context TaskContext) Tas
 			return taskWaitingExternal("waiting_authoritative_revive")
 		}
 		if snapshot.Character.LifeState == CharacterLifeReviving {
+			// CHỜ SUÔNG Ở ĐÂY LÀ VÒNG KHOÁ CHẾT. PHẢI TỰ ĐI XIN GÓI.
+			//
+			// Chốt "đang hồi sinh" của gschar.Tracker chỉ mở khi có gói 78, mà
+			// gói 78 CHỈ tới khi nhân vật bước vào một region (xem
+			// goi-78-chi-toi-khi-vao-region). Nhánh này trước đây chỉ ngồi chờ,
+			// nên vòng tự nuôi khép lại:
+			//
+			//	REVIVING -> lifecycleBlocked -> mọi tác vụ xin lease bị PARKED
+			//	bằng lifecycle_action_gate -> không đi được -> không vào region
+			//	nào -> gói 78 không bao giờ tới -> REVIVING không bao giờ tắt.
+			//
+			// Đường duy nhất có thể phá vòng — hàng đợi xin gói 78 của
+			// REFRESH_NPC_SNAPSHOT — lại LOẠI TRỪ chính mình (bot.go, nhánh
+			// mini-sync bỏ qua id == world.SelfID()). Còn nhánh cứu hộ
+			// COMBAT_REVIVE_SNAPSHOT_REFRESH thì nằm sau watchdog, mà watchdog
+			// chỉ chạy cho tác vụ đang CHỜ BIÊN NHẬN, không chạy cho tác vụ bị
+			// PARKED — đo trên log 01/09/2026: 0 dòng.
+			//
+			// Đo được hậu quả: 5 nhân vật chết vì PK lúc 20:22–20:25, cả 5 hồi
+			// sinh về map 2 rồi đứng im. s000006 và s000009 vẫn còn
+			// combat_lifecycle_blocked ở 20:24:5x, hơn hai phút sau khi chết, 0
+			// dòng MOVE_PLAN. TRAINING_SPOT_PLAN vẫn đều đặn công bố chỗ đứng
+			// trên map 108 mà nhân vật thì đứng ở map 2. Đây là "TâyĐộc bị PK
+			// chết nó không chạy lên bãi nữa, đứng im ở Long Môn Trấn, phải
+			// kickout ra rồi login lại mới hoạt động tiếp".
+			//
+			// Xin gói cho CHÍNH MÌNH là một gói c2s_requestnpc, không cần lease,
+			// không cần đi lại, nên nó chạy được ngay trong lúc cổng hành động
+			// đang đóng. Có mốc thử lại để không thành vòng gửi gói.
+			//
+			// PHẢI TRẢ RequiredLeases RỖNG. Cổng vòng đời
+			// (blockedBySchedulerPolicy) park mọi tác vụ READY có
+			// LeaseAction hoặc LeaseMovement, mà tác vụ này khai
+			// LeaseAction ở future_tasks.go. Xin ảnh chụp của chính mình
+			// là một phép ĐỌC: một gói c2s_requestnpc, không động vào
+			// nhân vật, không chiếm làn nào. Khai đúng như thế thì lượt
+			// này đi lọt cổng đang đóng — giống hệt cách
+			// REFRESH_NPC_SNAPSHOT vẫn làm.
+			if b.reviveSnapshotAskedAt.IsZero() ||
+				context.Now.Sub(b.reviveSnapshotAskedAt) >= phase6ReviveSnapshotRetry {
+				return TaskEvaluation{Status: TaskStatusReady,
+					TriggerReason:  "revive_self_snapshot_due",
+					RequiredLeases: []LeaseKind{}}
+			}
 			return TaskEvaluation{Status: TaskStatusWaitingData,
-				TriggerReason: "revive_hp_position_pending"}
+				TriggerReason:  "revive_hp_position_pending",
+				NextEligibleAt: b.reviveSnapshotAskedAt.Add(phase6ReviveSnapshotRetry),
+				RequiredLeases: []LeaseKind{}}
 		}
 		if !b.postRevivePending {
 			return taskNotApplicable("no_post_revive_recovery")
@@ -284,6 +330,11 @@ func (b *Bot) stepPhase6LifecycleShadow(id TaskID, context TaskStepContext) Task
 		}
 		return b.requestSelfRevive(context.Now, generation, period)
 	case TaskIDFutureReviveRecovery:
+		// Còn REVIVING thì việc của lượt này là XIN ẢNH CHỤP CỦA CHÍNH MÌNH.
+		// Xem chú thích dài ở nhánh reconcile tương ứng.
+		if snapshot.Character.LifeState == CharacterLifeReviving {
+			return b.stepPhase6ReviveSelfSnapshot(context.Now)
+		}
 		if !b.postReviveStable(context.Now, snapshot) {
 			return TaskStepResult{Status: TaskStatusWaitingData, TriggerReason: "snapshot_pending",
 				BlockReason: "post_revive_snapshot_not_stable"}
@@ -309,6 +360,45 @@ func (b *Bot) stepPhase6LifecycleShadow(id TaskID, context TaskStepContext) Task
 		return TaskStepResult{Status: TaskStatusFailedSafe, TriggerReason: "phase6_shadow_unknown",
 			BlockReason: string(id), Result: "failed_safe"}
 	}
+}
+
+// phase6ReviveSnapshotRetry là khoảng cách giữa hai lần xin ảnh chụp của chính
+// mình trong lúc còn mắc chốt "đang hồi sinh". Đủ thưa để không thành vòng gửi
+// gói, đủ dày để nhân vật không nằm chờ hết phiên.
+const phase6ReviveSnapshotRetry = 2 * time.Second
+
+// stepPhase6ReviveSelfSnapshot gửi đúng một gói c2s_requestnpc cho CHÍNH nhân
+// vật này, để kéo về gói 78 mở chốt "đang hồi sinh".
+func (b *Bot) stepPhase6ReviveSelfSnapshot(now time.Time) TaskStepResult {
+	npcID := uint32(0)
+	if b.world != nil {
+		npcID = b.world.SelfID()
+	}
+	if npcID == 0 || b.send == nil {
+		return TaskStepResult{Status: TaskStatusWaitingData,
+			TriggerReason: "revive_self_npc_id_unknown",
+			BlockReason:   "self_identity_pending"}
+	}
+	b.reviveSnapshotAskedAt = now
+	if err := b.send.Send(buildRequestNpc(npcID)); err != nil {
+		if SendThrottled(err) {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason:  "revive_self_snapshot_throttled",
+				NextEligibleAt: now.Add(phase6ReviveSnapshotRetry)}
+		}
+		b.log.Error("COMBAT_REVIVE_SELF_SNAPSHOT", "status", "send_failed",
+			"npc_id", npcID, "error", err)
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason:  "revive_self_snapshot_failed",
+			BlockReason:    err.Error(),
+			NextEligibleAt: now.Add(phase6ReviveSnapshotRetry)}
+	}
+	b.log.Event("COMBAT_REVIVE_SELF_SNAPSHOT", "status", "requested",
+		"npc_id", npcID, "outbound", true)
+	return TaskStepResult{Status: TaskStatusWaitingData,
+		TriggerReason:  "revive_self_snapshot_requested",
+		BlockReason:    "revive_hp_position_pending",
+		NextEligibleAt: now.Add(phase6ReviveSnapshotRetry)}
 }
 
 func (b *Bot) observePhase6Lifecycle(now time.Time) {
@@ -956,8 +1046,29 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 		if candidateLimit <= 0 {
 			candidateLimit = gscombat.DefaultTargetCandidateCap
 		}
+		// VÒNG QUÉT VÙNG PHẢI LẤY CẢ NGƯỜI CHƠI KHI ĐANG BỊ ĐÁNH.
+		//
+		// Trên tuyến luyện cấp, NPCOnlyTargeting hạ kind thứ hai xuống 0, tức
+		// vòng quét chỉ trả về QUÁI. Mọi ngoại lệ đánh trả phía sau
+		// (ForceHostile, KindAllowed, LeaderLockNpcID trong
+		// phase6TargetSelectionInputWithHold) đều thao tác trên danh sách ứng
+		// viên này — mà kẻ tấn công chưa bao giờ có mặt trong đó, nên không
+		// ngoại lệ nào có gì để mở.
+		//
+		// Đo trên log 01/09/2026: 8 lượt SELF_DEFENSE_RETALIATION_STARTED, 8
+		// lượt self_defense_retaliation_engaged, chế độ PK đã đổi thành công —
+		// nhưng `target_npc_id=<kẻ tấn công>` xuất hiện ĐÚNG 0 lần trong toàn
+		// bộ log, và mục tiêu của các bot bị đánh vẫn là quái 6058..6077.
+		// Đây là "cả team TâyĐộc bị giết mà không đánh lại tí nào".
+		//
+		// Vẫn là CÙNG một vòng quét theo vùng, cùng bán kính, cùng các cổng
+		// tươi mới — chỉ thôi giấu người chơi khỏi nó. Lưới "trên bãi chỉ đánh
+		// quái" không hề nới: nó nằm ở nhánh NPCOnlyTargeting trong
+		// phase6TargetSelectionInputWithHold, nơi mọi ứng viên Kind==1 vẫn bị
+		// Denied trừ đúng kẻ vừa đánh mình.
 		secondKind := uint8(1)
-		if b.training != nil && b.training.NPCOnlyTargeting(now) {
+		if b.training != nil && b.training.NPCOnlyTargeting(now) &&
+			!b.phase6PlayerTargetsAllowed(now) {
 			secondKind = 0
 		}
 		// QUÉT QUANH CHÍNH MÌNH, bán kính bằng tầm với thật của nhân vật.
@@ -1188,6 +1299,15 @@ func (b *Bot) requestSelfRevive(now time.Time, generation uint64, period string)
 	b.log.Event("SELF_REVIVE_REQUESTED", "revive_type", uint8(gscombat.ReviveRemote),
 		"lifecycle_generation", generation, "attempt", b.reviveAttempts,
 		"period", period, "outbound", true)
+	// PendingOperation là BẮT BUỘC với mọi WAITING_RECEIPT.
+	//
+	// normalizeTaskWaitInvariant (task_scheduler.go) ép thẳng sang FAILED_SAFE
+	// khi thiếu — đo trên log 01/09/2026, s000006: SELF_REVIVE_REQUESTED lúc
+	// 20:22:42.071 rồi READY -> FAILED_SAFE cùng mili giây đó, block_reason
+	// waiting_receipt_missing_operation. Gói hồi sinh đã gửi xong nên lượt đó
+	// không mất, nhưng tác vụ mất danh tính công việc đang chờ, và watchdog
+	// không còn gì để canh nếu server im lặng.
 	return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: "self_revive_requested",
-		BlockReason: "waiting_authoritative_revive", NextEligibleAt: now.Add(phase6ReviveRetry)}
+		BlockReason: "waiting_authoritative_revive", NextEligibleAt: now.Add(phase6ReviveRetry),
+		PendingOperation: "revive:self_ack"}
 }

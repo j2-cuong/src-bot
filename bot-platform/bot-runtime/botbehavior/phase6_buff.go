@@ -162,13 +162,30 @@ func (b *Bot) reconcilePhase6Aura(context TaskContext) TaskEvaluation {
 					"period", period, "outbound", false)
 				b.clearPhase6AuraPending()
 				return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "aura_receipt_wait_expired",
-					BlockReason: phase6AuraTrackingReason(tracking),
+					BlockReason:    phase6AuraTrackingReason(tracking),
 					NextEligibleAt: context.Now.Add(b.phase6AuraRetryDelay()), PeriodKey: period}
 			}
+			// PendingOperation là BẮT BUỘC với mọi WAITING_RECEIPT.
+			//
+			// Thiếu nó thì normalizeTaskWaitInvariant ép thẳng tác vụ sang
+			// FAILED_SAFE ngay trong cùng nhịp (task_scheduler.go). Đo trên log
+			// 01/09/2026: 408 lượt waiting_receipt_missing_operation mang
+			// task_id=FUTURE_AURA_SELECT — nhiều gấp 20 lần mọi tác vụ khác cộng
+			// lại.
+			//
+			// Với aura thì đây không phải một vết bẩn trong log. Aura là vòng
+			// đắp lại mỗi 2 giây và dự phòng chỉ 0,5 giây, nên một lượt bị hất
+			// sang FAILED_SAFE là một nhịp đắp lại bị mất — đúng nguồn của
+			// AURA_STATE_FLICKER. Luật vận hành: aura là luồng KHÔNG ĐƯỢC TẮT
+			// trong mọi trường hợp.
+			//
+			// Lấy chính request id của cầu ops làm danh tính: nó là công việc mà
+			// lượt này đang chờ, nên watchdog canh đúng thứ cần canh.
 			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
 				TriggerReason: "aura_receipt_pending", BlockReason: "admin_receipt_pending",
-				NextEligibleAt: b.phase6AuraPendingDeadline,
-				PeriodKey:      period, Result: "server_request_pending"}
+				NextEligibleAt:   b.phase6AuraPendingDeadline,
+				PendingOperation: "aura:" + requestID,
+				PeriodKey:        period, Result: "server_request_pending"}
 		}
 	}
 	if context.State.Status == TaskStatusDoneForPeriod && context.State.PeriodKey == period {
@@ -246,13 +263,16 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 					"period", period, "outbound", false)
 				b.clearPhase6AuraPending()
 				return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "aura_receipt_wait_expired",
-					BlockReason: phase6AuraTrackingReason(tracking),
+					BlockReason:    phase6AuraTrackingReason(tracking),
 					NextEligibleAt: context.Now.Add(b.phase6AuraRetryDelay()), PeriodKey: period}
 			}
+			// Cùng lý do với nhánh reconcile ở trên: WAITING_RECEIPT không có
+			// PendingOperation thì bị ép sang FAILED_SAFE ngay lập tức.
 			return TaskStepResult{Status: TaskStatusWaitingReceipt,
 				TriggerReason: "aura_receipt_pending", BlockReason: "admin_receipt_pending",
-				NextEligibleAt: b.phase6AuraPendingDeadline,
-				PeriodKey:      period, Result: "server_request_pending"}
+				NextEligibleAt:   b.phase6AuraPendingDeadline,
+				PendingOperation: "aura:" + requestID,
+				PeriodKey:        period, Result: "server_request_pending"}
 		}
 	}
 	if context.State.Status == TaskStatusDoneForPeriod && context.State.PeriodKey == period {

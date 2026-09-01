@@ -509,6 +509,48 @@ func (b *Bot) phase6TargetBanned(targetNpcID uint32, now time.Time) bool {
 // phase6TargetSelectionInputWithHold mở rộng phase6TargetSelectionInput với
 // chính sách giữ mục tiêu và loại trừ mục tiêu bị ban (spec 04 §6, §2.1).
 // holdNpcID == 0 thì không áp dụng chính sách giữ.
+// phase6UnderLocalAttack cho biết CHÍNH nhân vật này (hoặc đồng đội của nó)
+// vừa ăn một đòn từ người chơi khác và cửa sổ đánh trả còn hiệu lực.
+//
+// Một vị từ dùng chung cho hai tầng, và phải là cùng một vị từ ở cả hai:
+// tầng QUÉT (phase6TargetSelectionInput quyết định có lấy người chơi vào
+// danh sách ứng viên không) và tầng LỌC (nhánh NPCOnlyTargeting quyết định
+// ứng viên nào bị Denied). Lệch nhau thì một tầng mở còn tầng kia đóng, và
+// kết quả đúng bằng đóng cả hai.
+func (b *Bot) phase6UnderLocalAttack(now time.Time) bool {
+	if b == nil || b.selfDefense == nil {
+		return false
+	}
+	if b.selfDefense.retaliationFresh(now) {
+		return true
+	}
+	_, found := b.selfDefense.AttackerNPCID(now)
+	return found
+}
+
+// phase6PlayerTargetsAllowed cho biết vòng quét vùng có được lấy NGƯỜI CHƠI
+// vào danh sách ứng viên hay không, khi nhân vật đang trên tuyến luyện cấp.
+//
+// Hai lối, và cả hai đều là chốt của vận hành:
+//
+//   - Đang bị đánh: kẻ tấn công phải vào được danh sách, nếu không mọi ngoại lệ
+//     đánh trả phía sau không có gì để mở.
+//   - Đã đứng trên chỗ được giao: *"nó bật PK là nó chuẩn bị đánh mình đó, có
+//     thể bụp nó luôn"*. Xem chú thích dài ở allowRelationHostility.
+//
+// Vị từ này phải dùng ở CẢ HAI tầng — tầng quét (phase6TargetSelectionInput) và
+// tầng lọc (nhánh NPCOnlyTargeting bên dưới). Lệch nhau thì một tầng mở còn
+// tầng kia đóng, và kết quả đúng bằng đóng cả hai.
+func (b *Bot) phase6PlayerTargetsAllowed(now time.Time) bool {
+	if b == nil {
+		return false
+	}
+	if b.phase6UnderLocalAttack(now) {
+		return true
+	}
+	return b.training != nil && b.training.CombatReady()
+}
+
 func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now time.Time,
 	lockedNpcID uint32, entities []gsworld.Entity, holdNpcID uint32, holdSince time.Time) (gscombat.TargetSelectionInput, bool) {
 
@@ -528,9 +570,21 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 	if !defenseTargetValid && retaliationValid {
 		defenseTarget, defenseTargetValid = retaliationTarget, true
 	}
-	if lockedNpcID == 0 && defenseTargetValid {
+	// KẺ ĐANG ĐÁNH MÌNH THẮNG CẢ MỤC TIÊU ĐANG KHOÁ.
+	//
+	// Bản cũ chỉ đặt khoá khi lockedNpcID == 0, tức khi nhân vật chưa nhắm gì
+	// cả. Nhưng lockedNpcID chính là mục tiêu dùng chung của tổ đội (xem
+	// stepPhase6TargetShadow), nên trên bãi luyện nó gần như luôn khác 0 —
+	// đúng lúc bị đánh thì cả PT đang bám một con quái. Kết quả: người chơi
+	// vừa đánh mình không bao giờ được khoá, và bot đánh nốt con quái.
+	//
+	// Đây cũng là điều người vận hành mô tả: "quét thấy thanh máu có màu sắc
+	// khác khi các tổ đội đang train thì tự động ưu tiên đánh nhân vật đó, bỏ
+	// qua npc". Ưu tiên nghĩa là GIÀNH mục tiêu, không phải chờ trống chỗ.
+	switch {
+	case defenseTargetValid:
 		input.LeaderLockNpcID = defenseTarget
-	} else if lockedNpcID == 0 && leaderHitValid {
+	case lockedNpcID == 0 && leaderHitValid:
 		input.LeaderLockNpcID = leaderHit
 	}
 	if scanAll {
@@ -609,10 +663,58 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 	// (chiến trường Hán Thủy). Ngoài hai chỗ đó, bot chỉ đánh đúng kẻ đã đánh
 	// mình hoặc đánh đồng đội mình — qua defenseTarget/retaliationTarget/leaderHit
 	// và sổ kẻ địch dùng chung của TỔ ĐỘI.
-	allowRelationHostility := allowActivityHostility || b.rallyCombatAdmissionOpen(now)
+	// ĐỨNG TRÊN TOẠ ĐỘ TRAIN THÌ BẢNG QUAN HỆ ĐƯỢC QUYẾT ĐỊNH.
+	//
+	// Chốt của vận hành (02/09/2026): *"nó bật PK là nó chuẩn bị đánh mình đó,
+	// có thể bụp nó luôn, miễn là nhân vật đã tới toạ độ train"*. Và tài liệu
+	// mục 1: *"quét thấy thanh máu có màu sắc khác khi các tổ đội đang train
+	// thì tự động ưu tiên đánh nhân vật đó, bỏ qua npc"*.
+	//
+	// Thanh máu đổi màu CHÍNH LÀ bảng quan hệ: client tô màu bằng cùng
+	// KNpcRelation::CheckRelationSet mà AutoAi::PlayerCanAttack hỏi. Nên "thấy
+	// màu khác thì đánh" dịch đúng ra là "để ResolveHostility +
+	// playerRelationAllowsTarget quyết định", không phải chờ ăn đòn trước.
+	//
+	// Điều kiện CombatReady là hàng rào mà chốt vận hành nêu ra: ĐÃ TỚI chỗ
+	// đứng được giao. Nhân vật đang đi đường không mở cổng này, nên bot không
+	// bao giờ rẽ ngang đi gây sự — nó chỉ giữ chỗ đứng của mình.
+	//
+	// Ba lưới lọc vẫn nguyên và chúng mới là thứ giữ an toàn:
+	//   - playerRelationAllowsTarget loại người ở chế độ luyện công, người mới
+	//     (chưa môn phái / dưới cấp 50), người đang được bảo hộ, và cùng
+	//     tộc/bang/liên minh/tổ đội.
+	//   - Dây xích quanh đội trưởng + tầm với vẫn giới hạn ai với tới được.
+	//   - Trong hoạt động (Tống Kim, BHD, boss) NPCOnlyTargeting đã tự tắt, nên
+	//     cổng này không chồng lên allowActivityHostility.
+	//
+	// RỦI RO CÒN LẠI, ghi ra để người vận hành thấy: script bản đồ có quyền ép
+	// cả map sang Đồ Sát (me.nPkModel = emKPK_STATE_BUTCHER, xem
+	// PHASE10-SPEC.md §2). Trong khung giờ đó không còn ai ở luyện công, nên
+	// hai bot KHÁC BANG trên cùng một bãi là mục tiêu hợp lệ của nhau. Hàng rào
+	// duy nhất khi ấy là cùng bang/cùng tộc — nên hạm đội phải xếp mỗi bãi
+	// train về cùng một bang.
+	atTrainingSpot := b.training != nil && b.training.CombatReady()
+	allowRelationHostility := allowActivityHostility || b.rallyCombatAdmissionOpen(now) ||
+		atTrainingSpot
 	b.phase6ApplyHostilePlayerPolicy(input.Candidates, leaderHit, leaderHitValid,
 		defenseTarget, defenseTargetValid, allowRelationHostility, now)
-	// Kẻ vừa đánh mình được bỏ qua bảng doanh trại. Xem TargetCandidate.ForceHostile.
+	// Kẻ vừa đánh mình được bỏ qua bảng doanh trại, và được xét ĐÁNH ĐƯỢC theo
+	// đúng luật của một con quái.
+	//
+	// Vì sao phải chạm tới Attackable: ứng viên Kind==1 phải qua thêm một vế mà
+	// Kind==0 không có — `attackable = ... && HasFightMode && FightMode`
+	// (phase6TargetCandidateWithFullSync). Cờ m_FightMode chỉ về theo gói đồng
+	// bộ đầy đủ, mà PHASE10-SPEC.md §1.3 đã cảnh báo thẳng: chốt theo
+	// m_FightMode ở TẦNG CHỌN MỤC TIÊU là cách chắc chắn để không đánh một đòn
+	// nào (Battle:SignUp đặt cả hai phe về 0 lúc vào Tống Kim).
+	//
+	// Với đúng kẻ vừa đánh mình thì bot có bằng chứng TRỰC TIẾP và mới hơn mọi
+	// cờ đồng bộ: gói chiêu thức 93/133 vừa nhắm vào mình. Nên ở đây ứng viên
+	// đó được xét bằng chính công thức của quái — còn sống, có máu, máu còn
+	// tươi — chứ không phải bằng một cờ có thể chưa bao giờ về.
+	//
+	// KHÔNG nới cho ai khác: vòng lặp chỉ chạm đúng defenseTarget/
+	// retaliationTarget, và cả hai đều đã khoá về đúng một npc id.
 	if defenseTargetValid || retaliationValid {
 		for index := range input.Candidates {
 			candidate := &input.Candidates[index]
@@ -622,10 +724,44 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 			if defenseTargetValid && candidate.NpcID == defenseTarget ||
 				retaliationValid && candidate.NpcID == retaliationTarget {
 				candidate.ForceHostile = true
+				candidate.KindAllowed = true
+				candidate.Denied = false
+				candidate.Attackable = gscombat.BoolObservation{
+					Value: candidate.Vitals.MaxLife > 0,
+					Meta:  candidate.Vitals.Meta,
+				}
 			}
 		}
 	}
-	if b.training != nil && b.training.NPCOnlyTargeting(now) {
+	// NGƯỜI CHƠI ĐI TRƯỚC QUÁI, không phải ngược lại.
+	//
+	// Chốt vận hành (02/09/2026): *"còn phải ưu tiên bụp nó trước, chứ không
+	// phải là ưu tiên npc"*, và tài liệu mục 1: *"tự động ưu tiên đánh nhân vật
+	// đó, bỏ qua npc"*.
+	//
+	// Không thể để bậc so sánh máu/khoảng cách quyết định: một con quái đầy máu
+	// đứng sát chân luôn thắng một người chơi cách vài ô, nên "cho người chơi
+	// vào danh sách" mà không xếp bậc thì bot vẫn đánh quái tới hết trận.
+	//
+	// ActivityPolicyRank là bậc SẴN CÓ, xếp ngay sau LeaderLockRank và trước
+	// mọi bậc máu (CompareTargetKeys). Trước thay đổi này chưa nơi nào trong
+	// botbehavior đặt nó, nên nó luôn bằng 0 cho tất cả — tức là một bậc đang
+	// bỏ trống, đúng chỗ để diễn đạt luật này mà không phải thêm trường mới.
+	//
+	// Chỉ xếp bậc khi người chơi ĐƯỢC PHÉP làm mục tiêu. Ngoài lúc đó, mọi ứng
+	// viên giữ nguyên bậc 0 và thứ tự cũ không đổi một li.
+	if b.phase6PlayerTargetsAllowed(now) {
+		for index := range input.Candidates {
+			candidate := &input.Candidates[index]
+			if candidate.Kind == 1 {
+				candidate.ActivityPolicyRank = 0
+				continue
+			}
+			candidate.ActivityPolicyRank = 1
+		}
+	}
+	if b.training != nil && b.training.NPCOnlyTargeting(now) &&
+		!b.phase6PlayerTargetsAllowed(now) {
 		// Trên tuyến luyện cấp chỉ đánh quái — TRỪ đúng người vừa đánh mình.
 		//
 		// Bản cũ chặn thẳng mọi ứng viên Kind==1 ở đây, kể cả người đã được

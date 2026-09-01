@@ -22,7 +22,7 @@ import (
 // gói chiêu thức cũng bị chặn.
 //
 // Đường này là NỬA ĐẦU của cơ chế phản kháng: PT bị đánh tự chuyển sang PK bang
-// hội (hoặc PK phe khi kẻ tấn công khác phe) rồi đánh trả ngay tại chỗ, không
+// hội rồi đánh trả ngay tại chỗ, không
 // chờ cầu nối ops và không chiếm bộ lập lịch.
 //
 // Nửa sau — gọi các PT ĐANG RẢNH trong cùng bang lên đánh cùng — vẫn do
@@ -362,14 +362,19 @@ func (d *selfDefenseController) sendRetaliationFlag(context TaskStepContext,
 		"attacker_npc_id", d.retaliation.attackerNpcID,
 		"attempt", d.retaliation.pkSendAttempts+d.retaliation.releaseAttempts,
 		"bytes", len(packet), "outbound", true)
+	operation := "defense:retaliation_pk_ack"
+	if state == gspk.StatePractice {
+		operation = "defense:retaliation_release_pk_ack"
+	}
 	return TaskStepResult{Status: TaskStatusWaitingReceipt,
-		TriggerReason:  "self_defense_retaliation_pk_ack_pending",
-		BlockReason:    "pk_mode_ack_pending",
-		NextEligibleAt: context.Now.Add(selfDefensePollInterval)}
+		TriggerReason:    "self_defense_retaliation_pk_ack_pending",
+		BlockReason:      "pk_mode_ack_pending",
+		NextEligibleAt:   context.Now.Add(selfDefensePollInterval),
+		PendingOperation: operation}
 }
 
 // retaliationPKState chốt chế độ PK cho lượt đánh trả tại chỗ và giữ tới hết
-// lượt. Xem defensePKState về cách chọn giữa PK phe và PK bang hội.
+// lượt. Phản kháng ngoài hoạt động luôn dùng PK bang hội.
 func (d *selfDefenseController) retaliationPKState() uint8 {
 	if d == nil {
 		return gspk.StateTong
@@ -377,41 +382,14 @@ func (d *selfDefenseController) retaliationPKState() uint8 {
 	if d.retaliation.pkWantState != 0 {
 		return d.retaliation.pkWantState
 	}
-	state := d.defensePKState(d.retaliation.attackerNpcID)
+	state := d.defensePKState()
 	d.retaliation.pkWantState = state
 	return state
 }
 
-// defensePKState chọn giữa PK PHE và PK BANG HỘI.
-//
-// Yêu cầu vận hành là "chuyển sang PK bang hội hoặc phe", không phải Đồ Sát.
-// Hai chế độ này khác nhau ở phạm vi bắn nhầm:
-//
-//   - StateCamp cho đánh người KHÁC PHE. Hẹp nhất, và đủ khi kẻ tấn công đúng là
-//     phe đối địch — hạm đội có ba bang Tống và ba bang Kim, nên chế độ này
-//     không bao giờ cho bot đánh nhầm bot cùng phe.
-//   - StateTong cho đánh mọi người KHÔNG CÙNG BANG. Rộng hơn, nhưng là chế độ
-//     DUY NHẤT phủ được kẻ tấn công cùng phe — đúng trường hợp một GM hay một
-//     người chơi ngoài hạm đội bật đồ sát rồi đánh vào bãi luyện.
-//
-// Chọn StateCamp khi doanh trại của kẻ tấn công được xác nhận là đối địch, lui
-// về StateTong trong mọi trường hợp còn lại. Không bao giờ chọn StateButcher:
-// nó dồn sát khí và cho phép đánh cả bot cùng bang.
-func (d *selfDefenseController) defensePKState(attackerNpcID uint32) uint8 {
-	if d == nil || d.bot == nil || d.bot.world == nil || attackerNpcID == 0 {
-		return gspk.StateTong
-	}
-	self, known := d.bot.world.Self()
-	if !known || !self.HasCurrentCamp {
-		return gspk.StateTong
-	}
-	attacker, found := d.bot.world.Entity(attackerNpcID)
-	if !found || !attacker.HasCurrentCamp {
-		return gspk.StateTong
-	}
-	if hostile, resolved := phase6CurrentCampHostility(self.CurrentCamp, attacker.CurrentCamp); resolved && hostile {
-		return gspk.StateCamp
-	}
+// defensePKState luôn dùng PK bang hội để đánh được cả kẻ tấn công cùng phe,
+// đồng thời vẫn loại người cùng bang và không cộng sát khí như PK đồ sát.
+func (d *selfDefenseController) defensePKState() uint8 {
 	return gspk.StateTong
 }
 

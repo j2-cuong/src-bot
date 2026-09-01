@@ -279,7 +279,7 @@ func (d *selfDefenseController) reconcile(context TaskContext) TaskEvaluation {
 		}
 		d.teardown(context.Now, "incident_expired")
 		// Không có sự vụ toàn hạm đội, nhưng chính mình vừa bị người chơi khác
-		// đánh: bật Đồ Sát tại chỗ rồi đánh trả, không gọi ai tới.
+		// đánh: bật PK bang hội tại chỗ rồi đánh trả, không gọi ai tới.
 		if evaluation, handled := d.reconcileRetaliation(context); handled {
 			return evaluation
 		}
@@ -1181,9 +1181,8 @@ func (d *selfDefenseController) CombatAnchor(now time.Time) (gsworld.Position, b
 
 // defensePKModeConfirmed kiểm chế độ PK mà LƯỢT NÀY cần.
 //
-// Không dùng Đồ Sát nữa. Yêu cầu vận hành là chuyển sang PK BANG HỘI hoặc PHE:
-// hai chế độ đó cho phép đánh kẻ tấn công mà KHÔNG cho phép đánh nhầm đồng đội
-// cùng bang, và không dồn sát khí như Đồ Sát. Xem defensePKState.
+// Phản kháng luôn dùng PK BANG HỘI: đánh được kẻ tấn công cùng phe nhưng không
+// đánh nhầm người cùng bang và không dồn sát khí như Đồ Sát. Xem defensePKState.
 func (d *selfDefenseController) defensePKModeConfirmed() bool {
 	return d.pkModeConfirmed(d.desiredPKState())
 }
@@ -1201,11 +1200,11 @@ func (d *selfDefenseController) desiredPKState() uint8 {
 	if d.pkWantState != 0 {
 		return d.pkWantState
 	}
-	state := d.defensePKState(d.incident.AttackerNPCID)
+	state := d.defensePKState()
 	d.pkWantState = state
 	if d.bot != nil && d.bot.log != nil {
 		d.bot.log.Event("SELF_DEFENSE_PK_MODE_CHOSEN", "generation", d.incident.Generation,
-			"pk_state", state, "camp_mode", state == gspk.StateCamp,
+			"pk_state", state, "tong_mode", state == gspk.StateTong,
 			"attacker_npc_id", d.incident.AttackerNPCID, "outbound", false)
 	}
 	return state

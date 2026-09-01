@@ -62,23 +62,8 @@ func (b *Bot) notePartyHandoverRequest(message gschat.Message, now time.Time) bo
 	if b == nil || b.log == nil || b.team == nil {
 		return false
 	}
-	// CHỈ CHÁT MẬT. Kênh tổ đội cố ý không nhận.
-	//
-	// Một tin trên kênh tổ đội tới MỌI thành viên, nên mỗi bot nghe được sẽ tự
-	// chạy cùng một việc — hậu quả là nhiều PT cùng đá người chỉ vì một câu chát.
-	// Chát mật tới đúng một bot, nên phạm vi tự đúng một PT.
-	if message.Command != gschat.CommandPrivate {
-		return false
-	}
-	if !strings.EqualFold(strings.TrimSpace(message.Text), partyHandoverKeyword) {
-		return false
-	}
-	// Tự xác nhận MÌNH là người nhận. Gói chát mật mang sẵn tên người nhận, và
-	// server chỉ giao cho đúng người đó — nhưng chốt lại ở đây là hàng rào cuối
-	// chống đúng cái hỏng nặng nhất của luồng này: một câu chát làm NHIỀU PT
-	// cùng đá người. Rẻ, và không phụ thuộc vào việc tin có bị nhân bản ở tầng
-	// nào phía dưới hay không.
-	if !strings.EqualFold(strings.TrimSpace(message.Receiver), strings.TrimSpace(b.role)) {
+	if !b.chatCommandAddressedToSelf(message,
+		map[string]bool{strings.ToLower(partyHandoverKeyword): true}) {
 		return false
 	}
 	sender := strings.TrimSpace(message.Sender)

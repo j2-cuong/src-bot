@@ -39,15 +39,7 @@ func (b *Bot) notePlayerKinRequest(message gschat.Message, now time.Time) bool {
 	if b == nil || b.organizer == nil || b.log == nil {
 		return false
 	}
-	if message.Command != gschat.CommandPrivate {
-		return false
-	}
-	if !playerKinRequestKeyword[strings.ToLower(strings.TrimSpace(message.Text))] {
-		return false
-	}
-	// Cùng hàng rào với luồng "PT": tự xác nhận mình là người nhận, để một câu
-	// chát không thể làm nhiều bot cùng xếp việc.
-	if !strings.EqualFold(strings.TrimSpace(message.Receiver), strings.TrimSpace(b.role)) {
+	if !b.chatCommandAddressedToSelf(message, playerKinRequestKeyword) {
 		return false
 	}
 	sender := strings.TrimSpace(message.Sender)

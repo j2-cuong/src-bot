@@ -601,6 +601,29 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 			if state, stateReason := b.phase6CombatControllerState(snapshot, context.Now); state == phase6CombatEngaged {
 				return taskNotApplicable("combat_engaged:" + stateReason)
 			}
+			// ĐANG BỊ NGƯỜI CHƠI ĐÁNH thì tuyệt đối không lên ngựa, kể cả
+			// khi vòng chiêu đang KHÔNG engaged.
+			//
+			// phase6CombatEngaged đòi kế hoạch chiến đấu trả Ready, tức phải
+			// đang có mục tiêu hợp lệ. Giữa hai đòn thì nó rỗng: mục tiêu vừa
+			// chết, vừa mất một nhịp đồng bộ, hoặc nhân vật vừa lui máu. Đúng
+			// những khe đó ENSURE_MOUNTED chộp được và cho lên ngựa — mà cưỡi
+			// ngựa lại là điều kiện chặn của chính vòng chiêu
+			// (phase6CanFightMounted). Nhân vật tự tước vũ khí của mình ngay
+			// giữa trận PK.
+			//
+			// Đây là vế thứ hai người vận hành mô tả ở mục 4: *"quay lại xuống
+			// ngựa đánh vài đòn rồi lại lên ngựa tiếp"*. Vế thứ nhất — ngồi trên
+			// ngựa không đánh — là do kẻ tấn công chưa bao giờ vào được danh
+			// sách mục tiêu (xem phase6PlayerTargetsAllowed).
+			//
+			// Cửa sổ này TỰ ĐÓNG: retaliationFresh hết hiệu lực sau
+			// selfDefenseRetaliationWindow tính từ đòn CUỐI CÙNG nhận được, nên
+			// kẻ tấn công bỏ đi là nhân vật lên ngựa lại bình thường. Không có
+			// đường nào để nó kẹt dưới đất vĩnh viễn.
+			if b.phase6UnderLocalAttack(context.Now) {
+				return taskNotApplicable("combat_under_local_attack")
+			}
 		}
 		horse := snapshotHorseAvailability(snapshot, craftCatalogFor(b))
 		switch horse.state {
