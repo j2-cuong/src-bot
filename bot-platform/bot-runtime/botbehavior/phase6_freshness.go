@@ -278,7 +278,8 @@ func (b *Bot) phase6FreshCastBlockReason(snapshot ServerSnapshot, now time.Time)
 	if reason := b.phase6RegroupCombatBlockReason(snapshot, now); reason != "" {
 		return reason
 	}
-	if b.mover != nil && b.mover.Busy() && !b.phase6StopApproachWithinCastRange(snapshot, now) {
+	if b.mover != nil && b.mover.FeetCommitted() &&
+		!b.phase6StopApproachWithinCastRange(snapshot, now) {
 		return "movement_in_progress"
 	}
 	if reason := b.movementTransactionBlockReason(); reason != "" {

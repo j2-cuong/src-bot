@@ -190,6 +190,26 @@ func (d *selfDefenseController) reconcileRetaliation(context TaskContext) (TaskE
 	if !d.retaliationFresh(context.Now) {
 		// Hết hạn: trả chế độ về Hoà Bình rồi mới buông. Bỏ qua bước này là để
 		// nhân vật mang chế độ PK mở suốt phiên và ai đi ngang cũng đánh được nó.
+		//
+		// NHƯNG PHẢI CHỜ ĐỦ MỐC CỦA SERVER TRƯỚC KHI XIN.
+		//
+		// kplayerpk.cpp:476 chỉ nhận nhánh về Hoà Bình khi nhân vật đã giữ chế
+		// độ PK hiện tại đủ PKStateChangeLimitTime (180 giây). Cửa sổ đánh trả
+		// chỉ 45 giây, nên mọi lần xin đầu tiên đều rơi vào lúc chưa tới mốc:
+		// ba lần thử tiêu hết trong vài giây, rồi clearRetaliation() xoá trạng
+		// thái và nhân vật MẮC KẸT ở chế độ PK mở tới hết phiên — đúng cái hậu
+		// quả mà đoạn chú thích ngay trên cảnh báo.
+		//
+		// Chờ ở đây không tốn gói và không giữ lease: chỉ là một lượt nghỉ tới
+		// đúng lúc server chịu trả lời.
+		if d.pkModeKnown && d.pkMode != gspk.StatePractice && !d.pkModeSince.IsZero() {
+			if elapsed := context.Now.Sub(d.pkModeSince); elapsed < selfDefensePKPracticeFloor {
+				return TaskEvaluation{Status: TaskStatusWaitingExternal,
+					TriggerReason:  "self_defense_retaliation_release_floor",
+					BlockReason:    "pk_state_change_limit_time",
+					NextEligibleAt: d.pkModeSince.Add(selfDefensePKPracticeFloor)}, true
+			}
+		}
 		if d.pkModeKnown && d.pkMode != gspk.StatePractice &&
 			d.retaliation.releaseAttempts < selfDefenseRetaliationPKAttempts {
 			// Chờ biên nhận của gói VỪA GỬI rồi mới gửi tiếp.
@@ -278,30 +298,35 @@ func (d *selfDefenseController) sendRetaliationFlag(context TaskStepContext,
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "self_defense_retaliation_invalid_pk_state"}
 	}
-	// KHÔNG GỬI KHI ĐANG Ở TRẠNG THÁI CHIẾN ĐẤU. Server sẽ vứt gói, IM LẶNG.
+	// TRẠNG THÁI CHIẾN ĐẤU KHÔNG CHẶN VIỆC BẬT PK. Đã kiểm lại từ engine.
 	//
-	// kprotocolmgr.cpp:4601 chốt đổi chế độ PK bằng ba điều kiện, và một trong
-	// số đó là `!Npc[...].m_FightMode`. Sai điều kiện thì handler không làm gì —
-	// không lỗi, không hồi báo. Bot chờ xác nhận sẽ thử lại tới trần rồi bỏ, và
-	// mỗi lần thử là một gói chết.
+	// Bản trước bỏ qua mọi lần gửi khi thấy m_FightMode, dẫn nguồn là
+	// "kprotocolmgr.cpp:4601 chốt bằng ba điều kiện, sai thì handler không làm
+	// gì". Đọc lại chính hàm đó (KProtocolMgr::c2sPKApplyChangeNormalFlag,
+	// kprotocolmgr.cpp:4588) thì nhánh else KHÔNG rỗng:
 	//
-	// Đây gần như chắc chắn là lý do 41/41 sự kiện SELF_DEFENSE_PK_MODE đo được
-	// đều đọc ra mode=0: bot bị đánh nên đã vào trạng thái chiến đấu, rồi mới đi
-	// xin đổi PK — tức luôn xin sai lúc.
+	//	if (m_nIndex && !m_FightMode && !GetForbidClientChangePKFlag())
+	//		SetNormalPKState(byState, TRUE);
+	//	else
+	//		SetNormalPKState(byState, FALSE);
 	//
-	// Thứ tự đúng, và là thứ tự Task 2 phải giữ khi thêm SetFightState: ĐỔI PK
-	// TRƯỚC, vào trạng thái chiến đấu SAU.
+	// Tức đang chiến đấu thì server vẫn đặt chế độ, chỉ khác ở bForce. Và trong
+	// KPlayerPk::SetNormalPKState (kplayerpk.cpp:467), bForce chỉ có nghĩa với
+	// đúng MỘT nhánh — emKPK_STATE_PRACTISE. Các nhánh CAMP/TONG/BUTCHER/UNION
+	// gán thẳng `m_nNormalPKFlag = nFlag` bất kể bForce.
 	//
-	// Chỉ chặn khi ĐÃ BIẾT chắc cờ đang bật. Chưa quan sát được thì cứ gửi —
-	// im lặng vì thiếu dữ liệu còn tệ hơn một gói có thể thừa.
-	if self, known := d.bot.world.Self(); known && self.HasFightMode && self.FightMode {
-		d.bot.log.Debug("SELF_DEFENSE_PK_SEND_SKIPPED_FIGHT_MODE",
-			"pk_state", state, "attacker_npc_id", d.retaliation.attackerNpcID)
-		return TaskStepResult{Status: TaskStatusCooldown,
-			TriggerReason:  "self_defense_pk_blocked_by_fight_mode",
-			BlockReason:    "fight_mode_active",
-			NextEligibleAt: context.Now.Add(selfDefensePKRetryGap)}
-	}
+	// Nói cách khác: BẬT PK trong lúc đang bị đánh luôn chạy được, còn chốt cũ
+	// chặn đúng cái duy nhất chạy được. Mà bị đánh thì đương nhiên đang ở trạng
+	// thái chiến đấu, nên chốt đó biến "bị tấn công" thành "không bao giờ đánh
+	// trả nổi". Đo trên log 01/09/2026: 101 dòng
+	// SELF_DEFENSE_PK_SEND_SKIPPED_FIGHT_MODE đối lại 6 dòng
+	// SELF_DEFENSE_RETALIATION_PK_SENT và 3 dòng RETALIATION_STARTED trên 300
+	// nhân vật — đúng "TâyĐộc, ShaoKahn bị đánh vẫn chưa thấy phản kháng".
+	//
+	// Thứ duy nhất thật sự chặn là m_bForbidClientChangePKFlag (script bản đồ
+	// đặt me.nForbidChangePK). Bot không có gói nào đọc được cờ ấy, nên bằng
+	// chứng duy nhất là gửi rồi thấy chế độ không đổi — đúng việc mà trần
+	// selfDefenseRetaliationPKAttempts đang làm. Không cần chốt phủ đầu nào.
 	if err := d.bot.send.Send(packet); err != nil {
 		if SendThrottled(err) {
 			return TaskStepResult{Status: TaskStatusCooldown,

@@ -39,6 +39,21 @@ const (
 	selfDefenseAttackerFresh  = 10 * time.Second
 	selfDefenseCombatQuiet    = 30 * time.Second
 	selfDefenseTrainFresh     = 6 * time.Second
+
+	// selfDefensePKPracticeFloor là quãng server BẮT phải giữ một chế độ PK
+	// trước khi cho quay về Hoà Bình.
+	//
+	// Lấy từ engine, không phải từ tài liệu: kplayerpksetting.cpp:56 đọc
+	// PKRegular/PKStateChangeLimitTime với mặc định 180 giây, và
+	// KPlayerPk::SetNormalPKState (kplayerpk.cpp:476) chỉ nhận nhánh
+	// emKPK_STATE_PRACTISE khi `m_nNormalPKTime >= GetPKStateChangeLimitTime()`.
+	// Xin sớm hơn thì server trả về đúng chế độ cũ kèm enumMSG_ID_PK_ERROR_8 —
+	// không phải lỗi, chỉ là chưa tới lúc.
+	//
+	// Cộng thêm một quãng đệm vì đồng hồ của server đếm bằng KHUNG HÌNH
+	// (ms_nPKStateChangeLimitTime *= GAME_FPS) chứ không bằng đồng hồ treo
+	// tường, mà GameServer đang mất khung đều đặn.
+	selfDefensePKPracticeFloor = 195 * time.Second
 )
 
 type selfDefenseStage uint8
@@ -92,8 +107,12 @@ type selfDefenseController struct {
 	retireReason        string
 	retireToHome        bool
 
-	pkMode                uint8
-	pkModeKnown           bool
+	pkMode      uint8
+	pkModeKnown bool
+	// pkModeSince là lúc server xác nhận chế độ PK HIỆN TẠI. Nó là mẫu số của
+	// mốc 180 giây mà server bắt phải giữ trước khi cho quay về Hoà Bình; xem
+	// selfDefensePKPracticeFloor.
+	pkModeSince           time.Time
 	pkModeMapTemplateID   int32
 	pkModeSubWorldID      int32
 	pkValue               int32
@@ -198,6 +217,9 @@ func (d *selfDefenseController) ObservePacket(packet gsprotocol.Packet, now time
 			return
 		}
 		changed := !d.pkModeKnown || d.pkMode != flag
+		if changed {
+			d.pkModeSince = now
+		}
 		d.pkMode = flag
 		d.pkModeKnown = true
 		if d.bot != nil && d.bot.world != nil {

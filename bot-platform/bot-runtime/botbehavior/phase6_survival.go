@@ -18,9 +18,16 @@ const (
 	phase6SurvivalRetreatPermille  = uint16(300)
 	phase6SurvivalResumePermille   = uint16(800)
 
-	phase6SurvivalPriority       = 2248 // Aura maintenance remains the absolute combat invariant at 2250.
-	phase6SurvivalUseTimeout     = 3 * time.Second
-	phase6SurvivalUseFloor       = 400 * time.Millisecond // Native CDType 1 is 6 frames at 18 FPS.
+	phase6SurvivalPriority   = 2248 // Aura maintenance remains the absolute combat invariant at 2250.
+	phase6SurvivalUseTimeout = 3 * time.Second
+	// phase6SurvivalUseFloor là giãn cách giữa hai bình thuốc.
+	//
+	// Hồi chiêu thật của server chỉ 6 khung hình ở 18 FPS (CDType 1), tức ~333
+	// ms — nhưng đó là TRẦN DƯỚI của giao thức, không phải nhịp nên dùng. Vận
+	// hành chốt 1 giây mỗi bình (02/09/2026): uống dồn không cứu được nhân vật
+	// đang bị burst, nó chỉ đốt sạch túi thuốc. ShaoKahn bắn 3 viên trong 0,1
+	// giây rồi chết sau 0,9 giây.
+	phase6SurvivalUseFloor       = time.Second
 	phase6SurvivalUseQuarantine  = 4 * time.Second
 	phase6SurvivalGrantCooldown  = 60 * time.Second
 	phase6SurvivalGrantRetry     = 5 * time.Second
@@ -369,34 +376,26 @@ func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.T
 	if hp > phase6SurvivalRetreatPermille || !b.phase6SurvivalCombatContext(now) {
 		return
 	}
-	// BỊ NGƯỜI CHƠI ĐÁNH THÌ KHÔNG BỎ CHẠY.
+	// MÁU THẤP THÌ BỎ CHẠY, BẤT KỂ AI ĐANG ĐÁNH.
 	//
-	// Bỏ chạy chỉ có nghĩa trước quái: quái có dây xích, rời khỏi vành là thoát.
-	// Người chơi thì không — họ có khinh công, có chiêu tầm xa, và họ đuổi theo.
-	// Chạy trước một người chơi là vừa không thoát, vừa tự nguyện không đánh
-	// trả, nên nhân vật chỉ chết chậm hơn một chút.
+	// Ở đây từng có một chốt từ chối bỏ chạy khi kẻ tấn công là NGƯỜI CHƠI, lập
+	// luận rằng người chơi có khinh công và chiêu tầm xa nên chạy cũng không
+	// thoát, chi bằng đứng đánh trả. Vận hành đã bác bỏ (02/09/2026): "bị đánh
+	// mà máu thấp thì phải bỏ chạy, dùng khinh công mà bỏ chạy, bất kể đó là
+	// boss hay người".
 	//
-	// Quan sát của vận hành (30/08/2026): "nhân vật bị PK không thấy có phản
-	// kháng, có thấy nó khinh công bỏ chạy mà không có phản kháng". Log cùng
-	// lượt: 4 dòng COMBAT_SURVIVAL_RETREAT, cả bốn đều mang attacker_npc_id=0 —
-	// bộ sinh tồn quyết định lui mà KHÔNG hề biết ai đang đánh mình; hai trong
-	// số đó tụt từ prior_permille=1000 xuống 215 chỉ trong một nhịp 220 ms, tức
-	// đúng dạng burst của một người chơi chứ không phải quái.
+	// Chốt cũ hiểu sai vấn đề nó đang giải. Việc không đánh trả KHÔNG phải do
+	// bỏ chạy gây ra — nó do sendRetaliationFlag tự chặn mình gửi lệnh đổi chế
+	// độ PK khi thấy m_FightMode, mà bị đánh thì luôn đang ở trạng thái đó. Đo
+	// trên log 01/09/2026: 101 dòng SELF_DEFENSE_PK_SEND_SKIPPED_FIGHT_MODE đối
+	// lại 6 dòng PK_SENT. Cấm bỏ chạy vì thế không đổi được gì về phản kháng,
+	// chỉ bỏ mất đường sống duy nhất. ShaoKahn chết lúc 20:22:00 sau khi uống 3
+	// viên thuốc trong 0,1 giây mà không nhảy lấy một cú.
 	//
-	// Thuốc vẫn dùng bình thường: nhánh đó nằm ở stepPhase6SurvivalMedicine và
-	// không đi qua chốt này. Cái bỏ đi ở đây chỉ là việc BỎ CHẠY.
-	if b.selfDefense != nil && b.selfDefense.retaliationFresh(now) {
-		if b.log != nil && (runtime.unconfirmedLoggedAt.IsZero() ||
-			now.Sub(runtime.unconfirmedLoggedAt) >= 15*time.Second) {
-			runtime.unconfirmedLoggedAt = now
-			attacker, _ := b.selfDefense.AttackerNPCID(now)
-			b.log.Event("COMBAT_SURVIVAL_RETREAT_REFUSED_PK",
-				"life_permille", hp, "prior_permille", priorPermille,
-				"attacker_npc_id", attacker,
-				"reason", "player_attacker_requires_retaliation", "outbound", false)
-		}
-		return
-	}
+	// Hai việc nay chạy song song và không đá nhau: đánh trả do
+	// selfDefenseController lo (đổi chế độ PK, mở ngoại lệ mục tiêu), còn bỏ
+	// chạy do đây lo. Kẻ tấn công vẫn nằm trong ngoại lệ mục tiêu suốt cửa sổ
+	// đánh trả, nên đủ máu quay lại là đánh tiếp được ngay.
 	if runtime.mode != phase6SurvivalNormal && runtime.mode != phase6SurvivalReturning {
 		return
 	}
@@ -642,6 +641,20 @@ func (b *Bot) reconcilePhase6Survival(context TaskContext) TaskEvaluation {
 	runtime := &b.phase6Survival
 	period := fmt.Sprintf("survival:%d:%d", character.CombatGeneration, runtime.startedAt.UnixNano())
 
+	// KHINH CÔNG ĐI TRƯỚC BIÊN NHẬN THUỐC.
+	//
+	// Nhánh biên nhận thuốc từng đứng đầu hàm, nên chừng nào còn một gói thuốc
+	// chưa có hồi báo thì nhánh lui chân KHÔNG BAO GIỜ tới lượt. Mà ngưỡng uống
+	// thuốc là 900‰ còn ngưỡng bỏ chạy là 300‰, nghĩa là gần như suốt trận đều
+	// có một biên nhận đang bay. Kết quả đo được: cả hạm đội chỉ 4 trên 282 nhân
+	// vật từng bỏ chạy được một lần.
+	//
+	// Biên nhận không mất đi khi bị hoãn: medicineItemID vẫn còn, và
+	// phase6SurvivalUseTimeout vẫn gặt nó sau 3 giây. Cái đổi ở đây chỉ là THỨ
+	// TỰ — đúng thứ tự vận hành yêu cầu: khinh công xong rồi mới uống.
+	if runtime.mode == phase6SurvivalRetreating {
+		return taskReadyWithLeases("survival_jump_due", []LeaseKind{LeaseAction, LeaseMovement})
+	}
 	if runtime.medicineItemID != 0 {
 		leases := []LeaseKind{LeaseItem}
 		if runtime.mode != phase6SurvivalNormal {
@@ -654,9 +667,6 @@ func (b *Bot) reconcilePhase6Survival(context TaskContext) TaskEvaluation {
 
 	if runtime.mode == phase6SurvivalReturning {
 		return taskReadyWithLeases("survival_return_due", []LeaseKind{LeaseMovement})
-	}
-	if runtime.mode == phase6SurvivalRetreating {
-		return taskReadyWithLeases("survival_jump_due", []LeaseKind{LeaseAction, LeaseMovement})
 	}
 	if runtime.mode == phase6SurvivalRecovering {
 		if hp >= phase6SurvivalResumePermille {
@@ -734,13 +744,14 @@ func (b *Bot) stepPhase6Survival(context TaskStepContext) TaskStepResult {
 			TriggerReason: "survival_vitals_unknown"}
 	}
 	runtime := &b.phase6Survival
-	if runtime.medicineItemID != 0 {
-		return b.stepPhase6SurvivalMedicineReceipt(context.Now)
-	}
+	// Cùng thứ tự với reconcilePhase6Survival: khinh công trước, thuốc sau.
 	if runtime.mode == phase6SurvivalRetreating || runtime.mode == phase6SurvivalRecovering &&
 		hp <= phase6SurvivalRetreatPermille && runtime.jumpCount < phase6SurvivalMaxRetreatJump &&
 		(runtime.jumpSentAt.IsZero() || !context.Now.Before(runtime.jumpSentAt.Add(phase6SurvivalJumpRetry))) {
 		return b.stepPhase6SurvivalJump(snapshot, self, context.Now)
+	}
+	if runtime.medicineItemID != 0 {
+		return b.stepPhase6SurvivalMedicineReceipt(context.Now)
 	}
 	if runtime.mode == phase6SurvivalReturning || hp >= phase6SurvivalResumePermille &&
 		runtime.mode != phase6SurvivalNormal {

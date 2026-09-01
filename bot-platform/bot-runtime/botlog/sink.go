@@ -163,7 +163,7 @@ func configFromEnvironment() logConfig {
 	for _, group := range allGroups {
 		levels[group] = envLogLevel("BOT_LOG_"+strings.ToUpper(string(group)), defaultLogLevel(group))
 	}
-	return logConfig{
+	config := logConfig{
 		directory: directory, maxFileBytes: maxFileBytes,
 		maxTotalBytes:   maxTotalBytes,
 		queueLines:      envInteger("BOT_LOG_QUEUE_LINES", 32768, 1024, 262144),
@@ -173,8 +173,85 @@ func configFromEnvironment() logConfig {
 		taskTransitions: envTaskTransitionMode("BOT_LOG_TASK_TRANSITIONS", taskTransitionsMinimal),
 		console:         envConsoleMode("BOT_LOG_CONSOLE", consoleSummary),
 		sampleSize:      envInteger("BOT_LOG_SAMPLE_SIZE", 2, 0, 32),
-		sampleStates:    envStringSet("BOT_LOG_SAMPLE_STATES", "TASK:RUNNING,TASK:FAILED_SAFE"),
+		sampleStates:    parseStringSet(envString("BOT_LOG_SAMPLE_STATES", logFleetSampleStates)),
 	}
+	return clampLogVolumeToFleetSize(config, envInteger("BOT_FLEET_MAX_ACTIVE_BOTS", 0, 0, 1<<20))
+}
+
+// logFleetDetailCeiling là số nhân vật lớn nhất mà một lượt chạy còn được phép
+// giữ mức log chẩn đoán (detail cho cả nhóm, hoặc audit cho chuyển trạng thái).
+//
+// VÌ SAO CHỐT NÀY PHẢI NẰM TRONG GO, KHÔNG PHẢI TRONG SUPERVISOR.
+//
+// loginprobe-supervisor.ps1 đã có Assert-SoakProfile với đúng hai hồ sơ
+// character-state-10 (audit + detail + mẫu 32 + SAMPLE_STATES=any) và
+// character-state-300 (minimal + summary + mẫu 8). Nhưng nó chỉ chạy bên trong
+// nhánh `if ($soakEnabled)`. Lượt 01/09/2026 chạy với BOT_SOAK_PROFILE và
+// BOT_SOAK_EXPECTED_BOTS bị chú thích trong loginprobe.env, nên không dòng nào
+// đối chiếu, và 300 nhân vật chạy nguyên hồ sơ log dành cho 10 nhân vật.
+//
+// Số đo của lượt đó: 3.190.000 dòng trong 47,5 phút, 1,5 GB, một tệp 64 MB mỗi
+// ~85 giây. Riêng TASK_STATE_CHANGE 1.228.157 dòng (38,5%) — vì `audit` giữ MỌI
+// lần đổi trạng thái, trong khi `minimal` bỏ đúng các nhịp thăm dò lặp lại.
+// Cộng thêm TASK_SCHEDULER_LEASE_CHANGE (14,4%) và TASK_PENDING_OPERATION_CHANGE
+// (12,6%) thành 65,5% khối lượng chỉ từ ba sự kiện ghi sổ của bộ lập lịch.
+//
+// Đo bằng SỐ NHÂN VẬT chứ không bằng cờ soak: khối lượng log tỉ lệ với số nhân
+// vật, không tỉ lệ với việc người vận hành có nhớ bật cờ hay không. Bản thương
+// mại của khách hàng chạy thẳng tệp thực thi, không qua supervisor, nên cũng
+// phải được che bởi đúng chốt này.
+const logFleetDetailCeiling = 32
+
+// logFleetSampleCeiling và logFleetSampleStates là ngân sách lấy mẫu mà hồ sơ
+// character-state-300 đã chốt cho tải lớn: 8 phiên, và chỉ những trạng thái
+// đáng mổ xẻ chứ không phải "any".
+const (
+	logFleetSampleCeiling = 8
+	logFleetSampleStates  = "TASK:FAILED_SAFE,TASK:FAILED_RETRYABLE,LIFECYCLE:DEAD,LIFECYCLE:REVIVING"
+)
+
+// clampLogVolumeToFleetSize hạ độ chi tiết xuống đúng thứ một hạm đội lớn chịu
+// được, và nói ra mình đã hạ cái gì.
+//
+// Hạ chứ không tắt: nhóm org/item/movement vẫn giữ mức summary vì đó là dữ liệu
+// vận hành cần cho bang hội và gia tộc. Chỉ phần detail — thứ chỉ ghi cho phiên
+// được lấy mẫu, và cũng là thứ kéo cả nhóm từ off lên — bị cắt.
+//
+// fleetSize = 0 nghĩa là không ai khai báo trần, tức đang chạy tay một vài
+// nhân vật để mổ xẻ. Không hạ gì trong trường hợp đó.
+func clampLogVolumeToFleetSize(config logConfig, fleetSize int) logConfig {
+	if fleetSize <= logFleetDetailCeiling {
+		return config
+	}
+	clamped := make([]string, 0, len(allGroups)+3)
+	for _, group := range allGroups {
+		if config.levels[group] > levelSummary {
+			config.levels[group] = levelSummary
+			clamped = append(clamped, "BOT_LOG_"+strings.ToUpper(string(group)))
+		}
+	}
+	if config.taskTransitions > taskTransitionsMinimal {
+		config.taskTransitions = taskTransitionsMinimal
+		clamped = append(clamped, "BOT_LOG_TASK_TRANSITIONS")
+	}
+	if _, unbounded := config.sampleStates["ANY"]; unbounded {
+		config.sampleStates = parseStringSet(logFleetSampleStates)
+		clamped = append(clamped, "BOT_LOG_SAMPLE_STATES")
+	}
+	if config.sampleSize > logFleetSampleCeiling {
+		config.sampleSize = logFleetSampleCeiling
+		clamped = append(clamped, "BOT_LOG_SAMPLE_SIZE")
+	}
+	if len(clamped) == 0 {
+		return config
+	}
+	// Ra STDERR có chủ ý: installConsoleFilter lọc stdout, nên một cảnh báo đặt
+	// ở stdout có thể bị nuốt. Xem announceFleetClamp trong bot_quota.go.
+	fmt.Fprintf(os.Stderr,
+		"BOT_LOG_VOLUME_CLAMPED fleet_size=%d ceiling=%d settings=%q reason=%q\n",
+		fleetSize, logFleetDetailCeiling, strings.Join(clamped, ","),
+		"muc log chan doan chi danh cho lo nho; xem logFleetDetailCeiling")
+	return config
 }
 
 func defaultLogLevel(group logGroup) logLevel {
@@ -210,11 +287,14 @@ func envInteger(name string, fallback, minimum, maximum int) int {
 	return parsed
 }
 
-func envStringSet(name, fallback string) map[string]struct{} {
-	value := strings.TrimSpace(os.Getenv(name))
-	if value == "" {
-		value = fallback
+func envString(name, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(name)); value != "" {
+		return value
 	}
+	return fallback
+}
+
+func parseStringSet(value string) map[string]struct{} {
 	result := make(map[string]struct{})
 	for _, part := range strings.Split(value, ",") {
 		part = strings.ToUpper(strings.TrimSpace(part))

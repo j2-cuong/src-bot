@@ -109,6 +109,8 @@ type pendingOrganizationPlan struct {
 	teamRevision  uint64
 	cashRevision  uint64
 	stateRevision uint64
+	// started là true từ lúc gói ĐẦU TIÊN của kế hoạch đã rời máy. Xem validFor.
+	started bool
 }
 
 const friendRequestTTL = 5 * time.Minute
@@ -883,8 +885,14 @@ func (o *Organizer) onCallback(callback gsscript.CallbackEvent, source string, n
 
 // DiscardTaskPlan forces the coordinator to re-plan after team state changes
 // that are not reflected in the local snapshot revision until a later ACK.
+// DiscardTaskPlan bỏ kế hoạch đang giữ để coordinator lập lại.
+//
+// KHÔNG lọc theo taskID nữa, cùng lý do đã ghi ở validFor: ô kế hoạch thuộc về
+// nhân vật chứ không thuộc về làn nào. Nơi gọi chỉ gọi hàm này khi vừa làm một
+// việc thật sự làm kế hoạch cũ hết giá trị (gửi xong một lượt tổ đội, hoặc phát
+// hiện xung đột ràng buộc tổ đội), và việc đó đúng với mọi làn.
 func (o *Organizer) DiscardTaskPlan(taskID TaskID, reason string) {
-	if o == nil || o.pendingPlan == nil || o.pendingPlan.taskID != taskID {
+	if o == nil || o.pendingPlan == nil {
 		return
 	}
 	if o.log != nil {
@@ -903,7 +911,7 @@ func (o *Organizer) PrimeTaskPlan(taskID TaskID, now time.Time) bool {
 		return false
 	}
 	o.refreshMembershipFromViews()
-	if o.pendingPlan != nil && !o.pendingPlan.validFor(o, taskID) {
+	if o.pendingPlan != nil && !o.pendingPlan.validFor(o) {
 		o.log.Event("ORG_PLAN_INVALIDATED", "task_id", taskID,
 			"plan_task_id", o.pendingPlan.taskID, "state", o.pendingPlan.plan.State)
 		o.pendingPlan = nil
@@ -965,6 +973,10 @@ func (o *Organizer) TickForTask(taskID TaskID, now time.Time) bool {
 			"state", plan.State, "protocol", packet[0], "bytes", len(packet),
 			"hex", hexPreview(packet, 64))
 		plan.Packets = plan.Packets[1:]
+		// Từ đây kế hoạch là một chuỗi ĐANG DỞ: phần còn lại của nó chỉ tồn tại
+		// trong ô này. Đánh dấu để validFor không cho số hiệu bản ghi — thứ mà
+		// chính gói vừa gửi làm đổi — đá nó ra giữa chừng.
+		o.pendingPlan.started = true
 		if len(plan.Packets) == 0 {
 			o.coordinator.ConfirmPlanSent(o.role, o.generation, *plan, now)
 			o.drainEvents()
@@ -1033,12 +1045,47 @@ func newPendingOrganizationPlan(o *Organizer, taskID TaskID,
 	return pending
 }
 
-func (pending *pendingOrganizationPlan) validFor(o *Organizer, taskID TaskID) bool {
-	if pending == nil || o == nil || pending.taskID != taskID ||
-		pending.generation != o.generation || pending.stateRevision != o.stateRevision {
+// validFor cho biết kế hoạch đang giữ còn dùng được không.
+//
+// HAI THỨ ĐÃ BỊ BỎ KHỎI VỊ TỪ NÀY, VÀ ĐÂY LÀ LÝ DO.
+//
+// 1) taskID. Coordinator.Plan(role, snapshot, now) KHÔNG nhận taskID — kế hoạch
+// mô tả việc của NHÂN VẬT, còn taskID chỉ là làn nào của bộ lập lịch đang đẩy
+// nó. Giữ đúng một ô kế hoạch rồi đuổi nó mỗi khi làn khác hỏi tới là biến một
+// dữ liệu thuộc về nhân vật thành thứ thuộc về task. Hai làn tổ chức chạy xen
+// kẽ nhau — AUTO_ACCEPT_NORMAL_TEAM (task_adapters.go:1709) và nhóm
+// CLAN_*/GUILD_* (task_adapters.go:1330) — nên mỗi bên xoá kế hoạch của bên kia
+// đúng một nhịp một lần. Đo trên log 01/09/2026: 2.582 dòng
+// ORG_PLAN_INVALIDATED, trong đó AUTO_ACCEPT_NORMAL_TEAM 1.518 và
+// CLAN_APPOINT_OFFICERS 1.423 — hai con số gần bằng nhau là dấu hiệu kinh điển
+// của một cặp đối xứng, không phải của hai lỗi riêng lẻ.
+//
+// 2) Các số hiệu bản ghi (stateRevision/teamRevision/cashRevision) SAU KHI kế
+// hoạch đã bắt đầu gửi. TickForTask đẩy MỘT gói mỗi nhịp và chỉ gọi
+// ConfirmPlanSent khi hàng gói đã cạn. Một kế hoạch nhiều gói vì thế cần vài
+// nhịp liên tiếp giữ nguyên ô kế hoạch. Nhưng chính gói vừa gửi làm server trả
+// về trạng thái tổ đội mới, tức teamRevision đổi, tức kế hoạch tự huỷ mình ở
+// nhịp kế — rồi được dựng lại từ đầu và gửi lại đúng gói đầu tiên. Vòng đó
+// không bao giờ tới được ConfirmPlanSent, nên gia tộc và bang hội đứng nguyên
+// tại một bước trong khi vẫn đều đặn phát gói.
+//
+// Còn giữ nguyên: generation và mapGeneration. Đổi phiên hoặc đổi bản đồ thì
+// kế hoạch cũ vô nghĩa thật, và đó là hai thứ bot KHÔNG tự gây ra bằng chính
+// gói của mình.
+//
+// Muốn bỏ kế hoạch giữa chừng thì gọi thẳng DiscardTaskPlan — nơi gọi biết rõ
+// mình đang bỏ cái gì, khác hẳn với việc bị số hiệu bản ghi đá ra.
+func (pending *pendingOrganizationPlan) validFor(o *Organizer) bool {
+	if pending == nil || o == nil || pending.generation != o.generation {
 		return false
 	}
 	if o.world != nil && pending.mapGeneration != o.world.MapGeneration() {
+		return false
+	}
+	if pending.started {
+		return true
+	}
+	if pending.stateRevision != o.stateRevision {
 		return false
 	}
 	if o.team != nil && pending.teamRevision != o.team.Revision() {

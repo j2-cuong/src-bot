@@ -1770,6 +1770,31 @@ func (m *Mover) setState(now time.Time, state moveState, reason string) {
 // Busy cho biết bot có đang trên đường đi hay không.
 func (m *Mover) Busy() bool { return m != nil && m.state != stateIdle }
 
+// FeetCommitted cho biết CHÂN nhân vật đang bị cam kết cho một chặng đường.
+//
+// Khác Busy() ở đúng một trạng thái: stateMounting. Lên hay xuống ngựa là thao
+// tác lên CHÍNH MÌNH tại đúng toạ độ đang đứng — nó không dịch chuyển nhân vật
+// một MPS nào, không chiếm hàng đợi di chuyển của server, và không phá đội hình.
+// Đây cũng chính là lập luận mà phase6CastNeedsDismount đã dùng để đưa việc
+// xuống ngựa vào nhánh ra đòn.
+//
+// VÌ SAO PHẢI TÁCH RA. Chờ xác nhận lên ngựa có hạn cứng mountActionHardTimeout
+// = 30 giây, và trong suốt quãng đó Busy() trả true. Cổng ra đòn
+// (phase6FreshCastBlockReason) đọc Busy() nên trả "movement_in_progress", còn
+// nhánh xuống ngựa cũng đọc Busy() nên tự khoá luôn. Nhân vật vừa không đánh
+// vừa không xuống được ngựa, tới khi hạn cứng bắn thì lùi 5 giây rồi xin lên
+// ngựa lại — một vòng kín.
+//
+// Đo trên log 01/09/2026: 73 dòng MOVE_LEASE_STALLED mang
+// mover_state=mounting, stall_ms từ 30.015 tới hơn 90.000, leg_acked=false; và
+// 3.242 trong 9.144 dòng PK_IDLE_NO_TARGET (35%) mang block_reason=combat_mounted
+// kèm mounted=true, route_fights_mounted=false. Đó là "toàn bộ đội trưởng đều ở
+// trên ngựa và nó không đánh".
+//
+// Đứng yên chờ ngựa thì phải được ĐÁNH: cổng tầm và cổng đứng yên vẫn nguyên,
+// nên không có đòn nào bay ra ngoài tầm hay giữa lúc đang chạy.
+func (m *Mover) FeetCommitted() bool { return m != nil && m.state == stateMoving }
+
 func (m *Mover) Moving() bool { return m != nil && m.state == stateMoving }
 
 // Mounted cho biết server đã xác nhận bot đang cưỡi ngựa hay chưa.

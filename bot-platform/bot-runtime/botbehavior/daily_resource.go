@@ -47,7 +47,7 @@ const (
 	dailyRetryCap   = 30 * time.Minute
 	dailyLedgerPoll = 2 * time.Second
 	// dailyResourceDefaultPartySize là cỡ tổ đội đầy đủ của bảng tài khoản.
-	// Cùng con số với formationTeamSize và phase6BuffPartyTeamSize, và cũng là
+	// Cùng con số với formationTeamSize, và cũng là
 	// trần mà chính script server áp (nMemberCount > 6 là từ chối).
 	dailyResourceDefaultPartySize = 6
 )

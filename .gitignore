@@ -9,6 +9,7 @@ docs/
 report/
 old_src/
 auto-example/
+hex_report/
 bot-platform/tools/loginprobe/loginprobe.credentials
 build/bot-platform/loginprobe.credentials
 build/bot-platform/loginprobe.queue-state.bin

@@ -584,17 +584,32 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 	// cũ nên tập mục tiêu người chơi còn rỗng suốt quãng chờ đồng bộ.
 	//
 	// Vẫn giữ đường ảnh chụp làm dự phòng cho lúc chưa nhận được gói cờ nào.
-	selfPKFighting := false
-	if b.selfDefense != nil && b.selfDefense.pkModeKnown &&
-		b.selfDefense.pkMode != 0 && b.selfDefense.pkMode <= 4 {
-		selfPKFighting = true
-	}
-	if self, known := b.world.Self(); !selfPKFighting && known && self.HasPlayerSync &&
-		self.HasPKMode && self.PKMode != 0 && self.PKMode <= 4 {
-		selfPKFighting = true
-	}
-	allowRelationHostility := allowActivityHostility || b.rallyCombatAdmissionOpen(now) ||
-		selfPKFighting
+	// CHẾ ĐỘ PK CỦA CHÍNH MÌNH KHÔNG MỞ ĐƯỢC QUYỀN ĐÁNH NGƯỜI LẠ.
+	//
+	// Ở đây từng có selfPKFighting: hễ chế độ PK của bot khác Hoà Bình thì
+	// allowRelationHostility bật, và phase6ApplyHostilePlayerPolicy khi đó cho
+	// phép MỌI người chơi nhìn thấy được — không kiểm tổ đội, không kiểm ai đánh
+	// ai. Lưới an toàn cuối (NPCOnlyTargeting: trên tuyến train chỉ đánh quái)
+	// cũng bị chính cờ đó tắt.
+	//
+	// Lập luận bảo vệ nó là "bảng quan hệ tự lọc, fnEnemy loại ngay khi MỘT
+	// trong hai bên ở chế độ luyện công". Lập luận đó thủng đúng ở nơi nguy
+	// hiểm nhất: script bản đồ có quyền ép cả map sang Đồ Sát
+	// (me.nPkModel = emKPK_STATE_BUTCHER). Khi đó KHÔNG CÒN AI ở luyện công, nên
+	// lưới lọc rỗng sạch và mọi bot khác bang thành mục tiêu hợp lệ của mọi bot
+	// khác — cả bản đồ đánh nhau vì một cờ do server đặt, không phải vì ai bị
+	// đánh.
+	//
+	// Cờ ấy cũng không phân biệt được "bot tự xin đổi PK" với "server ép đổi",
+	// nên không có cách nào giữ nó mà vẫn đúng luật vận hành đã chốt
+	// (02/09/2026): "tôi đánh team nào thì team đó phản kháng thôi".
+	//
+	// Hai đường đánh loạn HỢP LỆ vẫn nguyên vẹn, và chúng có phạm vi rõ ràng:
+	// allowActivityHostility (Tống Kim, Bạch Hổ Đường) và rallyCombatAdmissionOpen
+	// (chiến trường Hán Thủy). Ngoài hai chỗ đó, bot chỉ đánh đúng kẻ đã đánh
+	// mình hoặc đánh đồng đội mình — qua defenseTarget/retaliationTarget/leaderHit
+	// và sổ kẻ địch dùng chung của TỔ ĐỘI.
+	allowRelationHostility := allowActivityHostility || b.rallyCombatAdmissionOpen(now)
 	b.phase6ApplyHostilePlayerPolicy(input.Candidates, leaderHit, leaderHitValid,
 		defenseTarget, defenseTargetValid, allowRelationHostility, now)
 	// Kẻ vừa đánh mình được bỏ qua bảng doanh trại. Xem TargetCandidate.ForceHostile.
@@ -610,18 +625,17 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 			}
 		}
 	}
-	if b.training != nil && b.training.NPCOnlyTargeting(now) && !selfPKFighting {
+	if b.training != nil && b.training.NPCOnlyTargeting(now) {
 		// Trên tuyến luyện cấp chỉ đánh quái — TRỪ đúng người vừa đánh mình.
 		//
 		// Bản cũ chặn thẳng mọi ứng viên Kind==1 ở đây, kể cả người đã được
 		// phase6ApplyHostilePlayerPolicy cho phép vì là kẻ tấn công. Đó là nút
 		// cuối cùng làm bot đứng yên chịu đòn: mục tiêu đã chọn xong rồi bị gạch
-		// lại ngay trước khi ra quyết định.
+		// lại ngay trước khi ra quyết định. Ba ngoại lệ dưới đây giữ nguyên.
 		//
-		// Cả khối này chỉ còn hiệu lực khi CHÍNH BOT đang ở chế độ luyện công.
-		// Bot đã bật PK thì "chỉ đánh quái" là mâu thuẫn với chính lệnh vừa đặt:
-		// người vận hành bật PK nghĩa là muốn nó đánh nhau, và bảng quan hệ đã
-		// lọc sẵn đồng đội, cùng tộc, cùng bang, cùng phe.
+		// Điều kiện "trừ khi chính bot đang bật PK" đã bị bỏ cùng selfPKFighting:
+		// một cờ PK do script bản đồ ép không phải là lệnh đánh loạn. Xem chú
+		// thích ở allowRelationHostility.
 		for index := range input.Candidates {
 			candidate := &input.Candidates[index]
 			if candidate.Kind != 1 {

@@ -946,6 +946,56 @@ func buildCharacterSnapshot(bot *Bot, loginReady bool) CharacterSnapshot {
 			snapshot.MovingKnown = true
 			snapshot.CombatGeneration = self.Generation
 			snapshot.LifecycleGeneration = self.LifecycleGeneration
+			// SỰ SỐNG LẤY TỪ NGUỒN NGHE ĐƯỢC NHIỀU GÓI NHẤT.
+			//
+			// Hai bộ theo dõi cùng giữ MỘT chốt "đang hồi sinh", nhưng nghe hai
+			// tập gói khác nhau:
+			//
+			//   gschar.Tracker  chỉ đọc s2c_syncnpc (gói 78)
+			//   gsworld.World   đọc thêm s2c_syncnpcmin2 (gói 80)
+			//
+			// Gói 78 CHỈ tới khi nhân vật bước vào một region; gói 80 là nhịp
+			// đồng bộ round-robin và vẫn chảy đều cho mọi thực thể đang đứng
+			// trong region. Vì thế chốt của gschar có đúng một lối thoát, và lối
+			// thoát đó đòi nhân vật phải DI CHUYỂN.
+			//
+			// Đó là một vòng kín tự nuôi, và nó đã đóng thật: hồi sinh đặt
+			// Reviving = true -> LifeState = REVIVING -> FUTURE_REVIVE_RECOVERY
+			// nằm ở WAITING_DATA (revive_hp_position_pending) -> lifecycleBlocked
+			// không bao giờ mở -> mọi tác vụ đòi lease bị PARKED bằng
+			// lifecycle_action_gate -> nhân vật không đi được -> không vào region
+			// nào -> gói 78 không bao giờ tới -> chốt không bao giờ gỡ.
+			//
+			// Đo trên log 01/09/2026, TâyĐộc (char_id=56046ae821e5): chết
+			// 20:12:12.641 ở map 108, hồi sinh về map 2 lúc 20:12:12.841, rồi
+			// đứng bất động 1.220 giây tới hết lượt — cùng bot_id, không đổi
+			// GameServer, 0 lệnh di chuyển. Trước khi chết bot nhận máu của chính
+			// nó đều đặn mỗi 4,85 giây; sau khi hồi sinh là 0 lần trong 10 phút
+			// 20 giây.
+			//
+			// Hàm dựng ảnh chụp này VỐN ĐÃ tin thực thể self của gsworld cho vị
+			// trí, byDoing, và cả hai bộ đếm thế hệ ngay bên trên. Chỉ riêng sự
+			// sống — trường gác toàn bộ bộ lập lịch — là đọc từ bộ theo dõi nghe
+			// ít gói hơn. Đây chỉ là sửa lại chỗ lệch đó.
+			//
+			// applyVitalsLifecycleLocked bảo đảm HasVitals kèm CurrentLife > 0
+			// thì Reviving và Dead đều đã tắt, nên ba nhánh dưới đây không chồng
+			// nhau. Ngay sau gói hồi sinh thì HasVitals = false, và lúc đó ảnh
+			// chụp giữ nguyên câu trả lời của gschar — tức vẫn REVIVING cho tới
+			// khi có mẫu máu thật.
+			if self.HasVitals {
+				snapshot.CurrentLife = self.CurrentLife
+				snapshot.LifeKnown = true
+				snapshot.LifeStateKnown = true
+				switch {
+				case self.Reviving:
+					snapshot.LifeState = CharacterLifeReviving
+				case self.Dead || self.CurrentLife == 0:
+					snapshot.LifeState = CharacterLifeDead
+				default:
+					snapshot.LifeState = CharacterLifeAlive
+				}
+			}
 		}
 	}
 	if bot.mover != nil {

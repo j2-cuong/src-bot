@@ -612,6 +612,10 @@ type WorldBossController struct {
 	// bossPKModeSentAt là mốc gửi lệnh đổi chế độ PK gần nhất trên bãi boss.
 	// Xem ensureBossPKMode.
 	bossPKModeSentAt time.Time
+	// bossPKModeAttempts đếm số lần đã xin đổi chế độ trên BẢN ĐỒ hiện tại, và
+	// bossPKModeMapID là bản đồ mà bộ đếm ấy thuộc về. Xem ensureBossPKMode.
+	bossPKModeAttempts int
+	bossPKModeMapID    int32
 
 	// provisional đánh dấu rằng chỗ đứng hiện tại đến từ CATALOG chứ không từ
 	// thông báo spawn của server. Nó chỉ đủ để ĐI TRƯỚC, không đủ để kết luận
@@ -1768,8 +1772,12 @@ func (c *WorldBossController) OwnsMovement(now time.Time) bool {
 	return !c.observedAt.IsZero() && now.Sub(c.observedAt) < worldBossNoticeTTL
 }
 
-// worldBossPKModeRetry giới hạn nhịp gửi lại lệnh đổi chế độ PK trên bãi boss.
-const worldBossPKModeRetry = 5 * time.Second
+// worldBossPKModeRetry giới hạn nhịp gửi lại lệnh đổi chế độ PK trên bãi boss,
+// còn worldBossPKModeAttempts giới hạn TỔNG số lần thử trên một bản đồ.
+const (
+	worldBossPKModeRetry    = 5 * time.Second
+	worldBossPKModeAttempts = 3
+)
 
 // ensureBossPKMode đổi từ Đồ Sát sang PK bang hội trên bãi săn boss.
 //
@@ -1801,6 +1809,34 @@ func (c *WorldBossController) ensureBossPKMode(now time.Time) (TaskStepResult, b
 	// Chỉ can thiệp khi server ĐÃ ép sang Đồ Sát. Nhân vật đang ở luyện công
 	// hay đã ở PK bang thì không có gì để sửa, và gửi thêm gói chỉ tốn ngân sách.
 	if !c.bot.selfDefense.PKModeConfirmed(gspk.StateButcher) {
+		c.bossPKModeAttempts = 0
+		return TaskStepResult{}, false
+	}
+	// TRẦN THỬ LẠI, ĐẶT LẠI THEO BẢN ĐỒ CHỨ KHÔNG THEO ĐỒNG HỒ.
+	//
+	// Script bản đồ có quyền CẤM đổi chế độ PK: me.nForbidChangePK = 1 (xem
+	// map/lua dòng 713 cho Hoàng Lăng Tây Hạ trong khung 19:15–20:50). Khi cờ
+	// đó bật, KProtocolMgr::c2sPKApplyChangeNormalFlag vẫn gọi SetNormalPKState
+	// nhưng với bForce = FALSE, và KPlayerPk::SetNormalPKState ép nFlag = -1 nên
+	// không nhánh nào khớp — chế độ giữ nguyên, còn gói hồi báo vẫn được gửi với
+	// đúng giá trị cũ.
+	//
+	// Bot không có gói nào đọc được cờ cấm, nên bằng chứng duy nhất là "gửi rồi
+	// mà chế độ không đổi". Bản cũ không đếm gì cả: nó chỉ giãn nhịp 5 giây rồi
+	// gửi lại, mãi mãi, suốt cả khung giờ bản đồ ép Đồ Sát. Đó là một dòng gói
+	// đều đặn không bao giờ đạt được gì, cộng thẳng vào tải khung hình của
+	// GameServer.
+	//
+	// Đặt lại bộ đếm khi ĐỔI BẢN ĐỒ hoặc khi server báo một chế độ khác — hai
+	// sự kiện thật, không phải một hạn chờ. Hạn chờ ở đây sẽ chỉ biến thành
+	// chính cái vòng gửi lại vừa bỏ đi.
+	mapID := c.bot.world.MapTemplateID()
+	if mapID != c.bossPKModeMapID {
+		c.bossPKModeMapID = mapID
+		c.bossPKModeAttempts = 0
+		c.bossPKModeSentAt = time.Time{}
+	}
+	if c.bossPKModeAttempts >= worldBossPKModeAttempts {
 		return TaskStepResult{}, false
 	}
 	// Đang có lượt đánh trả tại chỗ thì nhường: nó đã chốt chế độ PK cho lượt
@@ -1828,9 +1864,11 @@ func (c *WorldBossController) ensureBossPKMode(now time.Time) (TaskStepResult, b
 			NextEligibleAt: now.Add(worldBossPKModeRetry)}, true
 	}
 	c.bossPKModeSentAt = now
+	c.bossPKModeAttempts++
 	c.bot.log.Event("WORLD_BOSS_PK_MODE_SENT", "want", gspk.StateTong,
 		"from", gspk.StateButcher, "reason", "butcher_run_stamina_cost_9x",
-		"map_id", c.bot.world.MapTemplateID(), "outbound", true)
+		"attempt", c.bossPKModeAttempts, "attempt_limit", worldBossPKModeAttempts,
+		"map_id", mapID, "outbound", true)
 	return TaskStepResult{Status: TaskStatusCooldown,
 		TriggerReason: "world_boss_pk_mode_sent", NextEligibleAt: now.Add(worldBossPKModeRetry)}, true
 }

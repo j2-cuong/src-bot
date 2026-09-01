@@ -15,10 +15,6 @@ const (
 	// StateUnknown (chết/hồi sinh) mà bot đứng im chờ gói 135 tới đủ, trước
 	// khi coi trạng thái là mất thật sự (spec 06 §2.3, StateSyncWindow = 3s).
 	phase6BuffStateWindow = 3 * time.Second
-	// phase6BuffPartyTeamSize là kích thước tổ đội chuẩn của PartyBuffGate.
-	// Bảng tài khoản không có cột kích thước riêng; đội luôn đủ 6 chỗ
-	// (follow.go formationLateral dùng cùng hằng số).
-	phase6BuffPartyTeamSize = 6
 	// phase6BuffHoldLogInterval giới hạn nhật ký BUFF_HELD_TEAM_INCOMPLETE
 	// xuống còn một dòng mỗi 30 giây cho mỗi bot (spec 06 §4).
 	phase6BuffHoldLogInterval = 30 * time.Second
@@ -970,9 +966,11 @@ func (b *Bot) phase6BuffPick(snapshot ServerSnapshot, kind gsfightplan.BuffKind,
 			// "đội đủ người mà bot chưa thấy ai": nếu không ghi ra thì lần soak
 			// sau lại chỉ có party_size và vẫn phải đoán.
 			present, sameMap := b.phase6PartyBuffPresence(snapshot)
+			team := snapshot.Organization.Team
 			b.log.Event("BUFF_HELD_TEAM_INCOMPLETE",
 				"party_size", phase6AuthoritativePartySize(snapshot),
-				"expected_size", phase6BuffPartyTeamSize, "map_id", character.MapID,
+				"in_team", team.Meta.Known && team.InTeam && team.TeamID != 0,
+				"at_rest", b.phase6SelfAtRest(snapshot, now), "map_id", character.MapID,
 				"present", present, "same_map", sameMap,
 				"outbound", false)
 		}
@@ -1171,9 +1169,6 @@ func (b *Bot) phase6PartyBuffGateOpen(snapshot ServerSnapshot, now time.Time) bo
 	if !team.Meta.Known || !team.InTeam || team.TeamID == 0 {
 		return false
 	}
-	if phase6AuthoritativePartySize(snapshot) != phase6BuffPartyTeamSize {
-		return false
-	}
 	self, selfKnown := b.world.Self()
 	if !selfKnown || self.ID == 0 || self.Dead || self.ID != character.NpcID {
 		return false
@@ -1192,6 +1187,29 @@ func (b *Bot) phase6PartyBuffGateOpen(snapshot ServerSnapshot, now time.Time) bo
 	//
 	// Vẫn phải có ít nhất một đồng đội hiện diện, nếu không thì đây là buff đơn
 	// chứ không phải buff tổ đội.
+	//
+	// VÀ ĐÂY LÀ CHỐT DUY NHẤT VỀ QUY MÔ ĐỘI. Chốt cũ nằm ngay trên đầu hàm đòi
+	// phase6AuthoritativePartySize(snapshot) == 6 — ĐÚNG SÁU, không phải "từ hai
+	// trở lên". Nó phủ định thẳng chính đoạn chú thích ngay trên đây: nới điều
+	// kiện hiện diện xuống present > 0 để "buff cho năm người đang đứng đây hơn
+	// hẳn không buff cho ai", rồi vẫn để nguyên một cổng đòi đủ sáu người ở phía
+	// trước, nên nhánh đã nới không bao giờ chạy tới.
+	//
+	// Tệ hơn, phase6AuthoritativePartySize chỉ đếm thành viên có PlayerID != 0
+	// VÀ Online. PlayerID là thứ bot học muộn, chỉ tới từ đồng bộ npc theo
+	// region (xem noteLocalAttack và phase6PartyMemberNpcID), nên một tổ đội SÁU
+	// người thật vẫn đọc ra party_size=1 trong suốt quãng chưa học được id.
+	// Đo trên log 01/09/2026: 10.637 dòng BUFF_HELD_TEAM_INCOMPLETE, trong đó
+	// 5.885 dòng (55%) ghi party_size=1 và 1.948 dòng (18%) ghi party_size=6
+	// kèm present=0. Nhịp ghi là một dòng mỗi 30 giây cho mỗi bot, nên 10.637
+	// dòng trên 300 nhân vật trong ~31 phút chạy nghĩa là hơn nửa thời gian của
+	// cả hạm đội không ai được buff tổ đội.
+	//
+	// present > 0 đã bao hàm quy mô: nó chỉ đếm thành viên Online, có PlayerID,
+	// cùng map và NHÌN THẤY ĐƯỢC — thấy được một người thì đội đã có ít nhất hai
+	// người. Cùng khuôn với cổng ở phase6_cast.go:536, nơi cùng đại lượng này
+	// được đo bằng một KHOẢNG (partySize < 2 || partySize > partyMax) chứ không
+	// bằng một con số duy nhất.
 	present, _ := b.phase6PartyBuffPresence(snapshot)
 	return present > 0
 }

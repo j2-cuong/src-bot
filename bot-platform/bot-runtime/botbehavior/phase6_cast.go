@@ -96,7 +96,7 @@ func (b *Bot) phase6CastNeedsDismount(snapshot ServerSnapshot, now time.Time, re
 	if b == nil || reason != "combat_mounted" || b.mover == nil {
 		return false
 	}
-	if b.mover.Busy() {
+	if b.mover.FeetCommitted() {
 		return false
 	}
 	if !snapshot.Character.MountedKnown || !snapshot.Character.Mounted {

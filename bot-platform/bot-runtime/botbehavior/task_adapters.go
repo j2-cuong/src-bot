@@ -3612,9 +3612,23 @@ func reconcileForgeStationWait(b *Bot, id TaskID, context TaskContext) (TaskEval
 				pendingOperation = probeRequest
 			}
 		}
-		reason := context.State.TriggerReason
-		if reason == "" {
-			reason = "forge_station_pending"
+		// LÝ DO ĐÁNH THỨC PHẢI LẤY TỪ NGỮ CẢNH, KHÔNG LẤY LẠI TỪ CHÍNH NÓ.
+		//
+		// Bản cũ đọc context.State.TriggerReason — tức lý do mà chính hàm này
+		// vừa ghi ở vòng trước — rồi nối thêm "_poll_due". Nhịp sau đọc lại
+		// chuỗi đã nối và nối tiếp, nên lý do dài thêm 9 ký tự mỗi lần thăm dò
+		// và không có gì cắt nó. Đo trên log 01/09/2026:
+		//   task_wake_reason=forge_station_probe_pending_poll_due_poll_due_
+		//   poll_due... lặp hơn 50 lần trong MỘT trường
+		// Mỗi dòng log của tác vụ đó mang theo cả chuỗi ấy, và nó cũng đi vào
+		// so sánh semanticProgress của bộ lập lịch — hai vòng liên tiếp không
+		// bao giờ còn "giống nhau", nên mọi cơ chế gộp nhịp thăm dò đều thủng.
+		//
+		// Hai giá trị dưới đây là toàn bộ ngữ nghĩa thật của nhánh này, và
+		// chúng ổn định qua mọi vòng.
+		reason := "forge_station_pending"
+		if ownsProbe {
+			reason = "forge_station_probe_pending"
 		}
 		if context.State.Status == TaskStatusWaitingReceipt &&
 			!context.State.NextEligibleAt.IsZero() && !context.Now.Before(context.State.NextEligibleAt) {
