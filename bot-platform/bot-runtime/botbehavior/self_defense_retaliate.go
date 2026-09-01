@@ -4,7 +4,6 @@ import (
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/gspk"
-	"kiemthe/bot-platform/bot-runtime/gsworld"
 )
 
 // Phản kháng tại chỗ khi bị người chơi khác đánh.
@@ -279,6 +278,30 @@ func (d *selfDefenseController) sendRetaliationFlag(context TaskStepContext,
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "self_defense_retaliation_invalid_pk_state"}
 	}
+	// KHÔNG GỬI KHI ĐANG Ở TRẠNG THÁI CHIẾN ĐẤU. Server sẽ vứt gói, IM LẶNG.
+	//
+	// kprotocolmgr.cpp:4601 chốt đổi chế độ PK bằng ba điều kiện, và một trong
+	// số đó là `!Npc[...].m_FightMode`. Sai điều kiện thì handler không làm gì —
+	// không lỗi, không hồi báo. Bot chờ xác nhận sẽ thử lại tới trần rồi bỏ, và
+	// mỗi lần thử là một gói chết.
+	//
+	// Đây gần như chắc chắn là lý do 41/41 sự kiện SELF_DEFENSE_PK_MODE đo được
+	// đều đọc ra mode=0: bot bị đánh nên đã vào trạng thái chiến đấu, rồi mới đi
+	// xin đổi PK — tức luôn xin sai lúc.
+	//
+	// Thứ tự đúng, và là thứ tự Task 2 phải giữ khi thêm SetFightState: ĐỔI PK
+	// TRƯỚC, vào trạng thái chiến đấu SAU.
+	//
+	// Chỉ chặn khi ĐÃ BIẾT chắc cờ đang bật. Chưa quan sát được thì cứ gửi —
+	// im lặng vì thiếu dữ liệu còn tệ hơn một gói có thể thừa.
+	if self, known := d.bot.world.Self(); known && self.HasFightMode && self.FightMode {
+		d.bot.log.Debug("SELF_DEFENSE_PK_SEND_SKIPPED_FIGHT_MODE",
+			"pk_state", state, "attacker_npc_id", d.retaliation.attackerNpcID)
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason:  "self_defense_pk_blocked_by_fight_mode",
+			BlockReason:    "fight_mode_active",
+			NextEligibleAt: context.Now.Add(selfDefensePKRetryGap)}
+	}
 	if err := d.bot.send.Send(packet); err != nil {
 		if SendThrottled(err) {
 			return TaskStepResult{Status: TaskStatusCooldown,
@@ -367,201 +390,27 @@ func (d *selfDefenseController) defensePKState(attackerNpcID uint32) uint8 {
 	return gspk.StateTong
 }
 
-// selfDefenseDamageScanRadiusMPS là bán kính tìm kẻ tấn công khi bằng chứng chỉ
-// là "máu vừa tụt".
+// ĐƯỜNG ĐOÁN KẺ TẤN CÔNG ĐÃ BỊ XOÁ (02/09/2026).
 //
-// 900 MPS là tầm chiêu công kích xa nhất trong bảng kỹ năng (800) cộng một biên
-// cho độ trễ đồng bộ vị trí. Rộng hơn nữa thì bắt đầu nhặt vào những người
-// không thể nào vừa ra đòn.
-const selfDefenseDamageScanRadiusMPS = uint32(900)
-
-// selfDefenseDamageScanLimit chặn chi phí của lượt quét. Kẻ tấn công gần như
-// luôn là người gần nhất; xét quá vài ứng viên chỉ tốn CPU.
-const selfDefenseDamageScanLimit = 8
-
-// noteDamageWithoutObservedCast là đường phát hiện bị đánh THỨ HAI, dựa trên
-// máu của chính mình chứ không dựa trên gói chiêu thức quan sát được.
+// Trước đây ở đây có noteDamageWithoutObservedCast + npcDamagePlausible +
+// plausibleAttacker: thấy máu tụt thì quét bán kính 900 MPS, lấy tối đa 8 ứng
+// viên, rồi ĐOÁN ai vừa đánh mình.
 //
-// Vì sao phải có: noteLocalAttack chỉ được gọi từ observePhase6PartyAttacker,
-// tức chỉ khi bot ĐỌC ĐƯỢC một gói 93/133 nhắm vào mình hoặc đồng đội. Ba tình
-// huống rất thường gặp không sinh ra gói đó, hoặc sinh ra mà bot không dùng
-// được:
+// Vì sao xoá: client không bao giờ đoán. Nó biết chính xác qua
+// CalcDamage -> SetLastDamageNpcIdx(nAttacker) (knpc.cpp:3488), tức tự tính sát
+// thương cục bộ khi nhận gói chiêu 93/133. Không có gói "ai vừa đánh tôi", và
+// cũng không có nhánh suy đoán nào trong AutoAi.
 //
-//   - Đánh thường (không dùng chiêu) không có gói chiêu thức nào cả.
-//   - Kẻ tấn công vừa bước vào vùng đồng bộ thì chưa có trong ảnh chụp thế
-//     giới, nên b.world.Entity(cast.LauncherID) trả "chưa biết" và cả nhánh bị
-//     bỏ qua. Server đồng bộ mỗi khung hình một npc cho mỗi region, nên khoảng
-//     mù này dài 5–10 giây — đúng quãng mở màn của một vụ PK bất ngờ.
-//   - Gói tới trong lúc bot đang bàn giao GameServer.
+// Ghi chú cũ biện hộ cho đường đoán bằng câu "gói 93/133 mù hoàn toàn với đánh
+// thường". Câu đó SAI, đã kiểm lại từ engine: CalcDamage chỉ tới từ ba nơi —
+// ReceiveDamage (knpc.cpp:3631, LUÔN kèm một KFightSkill, nên đòn thường cũng là
+// một chiêu và vẫn có gói), độc theo thời gian (ProcessState, knpc.cpp:1366), và
+// phản đòn (knpc.cpp:3468). Hai đường sau là nối tiếp của một chiêu mà bot ĐÃ
+// thấy, nên danh tính kẻ tấn công không hề mất.
 //
-// Máu thì KHÔNG có khoảng mù nào: bot luôn biết máu của chính nó.
+// Hậu quả đo được của đường đoán: 35/35 lượt phản kháng toàn hạm đội đi qua nó,
+// 0 lượt qua đường đọc gói — tức đường có danh tính chắc chắn chưa bao giờ chạy.
+// Và nó là gốc của lỗi bot tự bật PK khi chỉ THẤY người lạ đứng gần.
 //
-// Bằng chứng đòi hỏi ở đây gồm hai vế, và cả hai đều cần thiết:
-//
-//	(1) máu vừa tụt — chứng minh CÓ người đang đánh;
-//	(2) có một NGƯỜI CHƠI không cùng tổ đội / tộc / bang / liên minh đứng trong
-//	    tầm ra đòn — chứng minh người đó CÓ THỂ là thủ phạm.
-//
-// Chỉ vế (1) thì quái trên bãi luyện cấp cũng thoả, và bot sẽ bật PK vô cớ.
-// Chỉ vế (2) thì một người lạ đi ngang qua cũng thành cớ gây sự. Cả hai cùng
-// đúng mới là bằng chứng.
-//
-// Sau khi ghi nhận, đường đánh trả sẵn có lo phần còn lại: nó đổi chế độ PK,
-// và CHỈ KHI ĐÓ bảng quan hệ của server mới xếp người kia là địch. Đây không
-// phải chi tiết phụ mà là luật của server: trong fnEnemy (knpcrelation.cpp),
-// nhánh người-đấu-người bắt đầu bằng
-//
-//	if (npcThis.m_nPKFlag == emKPK_STATE_PRACTISE) return FALSE;
-//
-// tức một nhân vật đang ở chế độ luyện công thì KHÔNG AI là địch của nó, bất kể
-// đối phương đang bật Đồ Sát hay không. Đứng yên ở luyện công là tự tước quyền
-// đánh trả, nên đổi chế độ phải là việc đầu tiên chứ không phải việc cuối.
-func (d *selfDefenseController) noteDamageWithoutObservedCast(self gsworld.Entity,
-	now time.Time) {
-
-	if d == nil || d.bot == nil || d.bot.world == nil || now.IsZero() {
-		return
-	}
-	if !d.bot.config.CombatShadow || !d.bot.config.CombatCast {
-		return
-	}
-	// Đã có kẻ tấn công đích danh từ gói chiêu thức thì giữ nguyên: danh tính
-	// đọc thẳng từ gói bao giờ cũng chắc hơn suy ra từ khoảng cách.
-	if d.retaliationFresh(now) {
-		return
-	}
-	if self.ID == 0 || !self.RegionVisible {
-		return
-	}
-	// Máu tụt CHỈ là bằng chứng khi không có con quái nào giải thích được nó.
-	//
-	// Đây là chỗ lập luận cũ hỏng. Ghi chú bên trên nói hai vế (máu tụt) và (có
-	// người chơi đứng gần) là bằng chứng độc lập, nên chập lại thì đủ. Trên bãi
-	// LUYỆN CÔNG thì không: vế (1) đúng gần như liên tục vì quái đang đánh bot
-	// suốt, nên phép AND thoái hoá về đúng vế (2) — "có một người lạ đứng trong
-	// vòng 900 MPS". Người đó chỉ cần ĐỨNG ĐÓ là cả tổ đội bật PK.
-	//
-	// Đúng cái hiện tượng vận hành báo: nick Administrator đứng cạnh toạ độ
-	// train, không đánh ai, mà đội ShaoKahn vẫn chuyển chế độ PK.
-	//
-	// Vá bằng cách hỏi thêm: cú tụt máu này có con quái nào ở đủ gần để gây ra
-	// không. Có thì đây là máu luyện công, không phải máu bị PK. Không có con
-	// nào mà máu vẫn tụt thì vế (1) mới thật sự mang thông tin — đúng tình
-	// huống bị phục kích mà đường đọc gói 93/133 còn đang mù.
-	if d.npcDamagePlausible(self) {
-		return
-	}
-	candidates := d.bot.world.NearbyEntities(gsworld.NearbyEntityQuery{
-		Anchor:     self.Position,
-		Radius:     selfDefenseDamageScanRadiusMPS,
-		Limit:      selfDefenseDamageScanLimit,
-		Generation: d.bot.world.MapGeneration(),
-		MatchKind:  true,
-		Kind:       1,
-		ExcludeIDs: []uint32{self.ID},
-	})
-	for _, candidate := range candidates {
-		if !d.plausibleAttacker(self, candidate) {
-			continue
-		}
-		d.bot.log.Event("SELF_DEFENSE_DAMAGE_ATTACKER_INFERRED",
-			"attacker_npc_id", candidate.ID, "attacker_player_id", candidate.PlayerID,
-			"attacker_pk_mode", candidate.PKMode, "life_current", self.CurrentLife,
-			"evidence", "life_drop_with_nearby_player", "outbound", false)
-		d.noteLocalAttack(candidate.ID, candidate.PlayerID, now)
-		return
-	}
-}
-
-// selfDefenseNpcDamageRadiusMPS là tầm mà một con quái còn có thể vừa đánh trúng
-// bot. Lấy rộng hơn tầm đánh thường một quãng cho độ trễ đồng bộ vị trí: server
-// chỉ đồng bộ mỗi khung hình một npc cho mỗi region, nên toạ độ quái trong ảnh
-// chụp có thể cũ vài giây.
-const selfDefenseNpcDamageRadiusMPS = uint32(400)
-
-// selfDefenseNpcDamageScanLimit chặn chi phí lượt quét. Chỉ cần biết CÓ hay
-// KHÔNG, không cần đếm hết.
-const selfDefenseNpcDamageScanLimit = 6
-
-// npcDamagePlausible trả lời đúng một câu: có con quái nào đủ gần để vừa gây ra
-// cú tụt máu này không.
-//
-// Không hỏi "bot có đang đánh nhau không" mà hỏi "có quái ở gần không", vì hai
-// thứ đó lệch nhau đúng lúc cần nhất: một con quái đuổi theo và đánh bot trong
-// khi bot đang chạy thì bộ điều khiển chiến đấu chưa ở trạng thái engaged, mà
-// máu thì vẫn tụt.
-func (d *selfDefenseController) npcDamagePlausible(self gsworld.Entity) bool {
-	if d == nil || d.bot == nil || d.bot.world == nil {
-		return false
-	}
-	nearby := d.bot.world.NearbyEntities(gsworld.NearbyEntityQuery{
-		Anchor:     self.Position,
-		Radius:     selfDefenseNpcDamageRadiusMPS,
-		Limit:      selfDefenseNpcDamageScanLimit,
-		Generation: d.bot.world.MapGeneration(),
-		ExcludeIDs: []uint32{self.ID},
-	})
-	for _, entity := range nearby {
-		// byKind 1 là người chơi; mọi giá trị khác là NPC.
-		if entity.Kind == 1 || entity.ID == 0 {
-			continue
-		}
-		if entity.Dead || entity.Reviving {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-// plausibleAttacker lọc ứng viên bằng ĐÚNG những quan hệ mà server cũng loại
-// trong fnEnemy. Giữ cho hai bên nói cùng một thứ ngôn ngữ: bot không bao giờ
-// bật PK vì một người mà server sẽ không cho nó đánh.
-func (d *selfDefenseController) plausibleAttacker(self, candidate gsworld.Entity) bool {
-	if candidate.ID == 0 || candidate.ID == self.ID || candidate.Kind != 1 {
-		return false
-	}
-	if !candidate.RegionVisible || candidate.Dead || candidate.Reviving || candidate.Protected {
-		return false
-	}
-	// Cùng tổ đội thì không bao giờ là kẻ tấn công.
-	if d.bot.phase6PartyMemberNpcID(candidate.ID) {
-		return false
-	}
-	// Cùng tộc / cùng bang / cùng liên minh: fnTong, fnFamily và fnUnion đều
-	// trả FALSE cho các cặp này, nên có bật PK cũng không đánh được nhau.
-	if self.HasPlayerSync && candidate.HasPlayerSync {
-		if self.KinID != 0 && self.KinID == candidate.KinID {
-			return false
-		}
-		if self.TongID != 0 && self.TongID == candidate.TongID {
-			return false
-		}
-		if self.UnionID != 0 && self.UnionID == candidate.UnionID {
-			return false
-		}
-	}
-	// Đối phương còn ở chế độ luyện công thì chính họ cũng không đánh được ai:
-	// fnEnemy loại cặp này ở cả hai chiều. Máu tụt lúc này là do quái.
-	if candidate.HasPKMode && candidate.PKMode == gspk.StatePractice {
-		return false
-	}
-	// VÀ PHẢI ĐANG Ở TRẠNG THÁI CHIẾN ĐẤU.
-	//
-	// Đây là đường suy ra kẻ tấn công từ cú tụt máu, tức đường YẾU NHẤT trong
-	// hai đường phát hiện — nó không đọc được danh tính từ gói nào, chỉ chọn
-	// người đứng gần nhất còn hợp lệ. Đo trên log 31/08/2026, cả 35 lượt đánh
-	// trả của toàn hạm đội đều đến từ đúng đường này
-	// (SELF_DEFENSE_DAMAGE_ATTACKER_INFERRED = 35). Một suy luận yếu mà lại là
-	// nguồn duy nhất thì mọi sai số của nó trở thành hành vi.
-	//
-	// fnEnemy đòi m_FightMode != 0 và !m_bProtected ở phía đối phương. Người
-	// đang đứng ngoài trạng thái chiến đấu không hiện màu địch và server cũng
-	// không cho ai đánh họ — nên họ không thể là người vừa đánh mình. Thiếu vế
-	// này, một người lạ chỉ cần ĐỨNG trong vòng quét lúc bot bị quái cắn là cả
-	// tổ đội chuyển chế độ PK.
-	if !candidate.HasFightMode || !candidate.FightMode {
-		return false
-	}
-	return true
-}
+// Đường duy nhất còn lại: noteLocalAttack, gọi từ observePhase6PartyAttacker khi
+// đọc được gói 93/133 nhắm vào mình hoặc đồng đội.

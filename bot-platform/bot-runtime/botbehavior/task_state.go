@@ -527,6 +527,25 @@ type TaskRegistration struct {
 	Reconcile  TaskReconcileFunc
 	Step       TaskStepFunc
 	Recover    TaskRecoverFunc
+	// CombatLane đưa tác vụ ra khỏi suất MỘT-TASK-MỖI-NHỊP và cho nó một làn
+	// chạy riêng (TaskScheduler.RunCombatLane), chạy mỗi nhịp, trước mọi việc
+	// vặt.
+	//
+	// Vì sao phải có ở tầng kiến trúc chứ không phải một ngoại lệ rải rác:
+	// client không có bộ lập lịch cho chiến đấu. AutoAi kiểm mỗi khung hình,
+	// không xin phép ai, không xếp hàng với việc gì (kautoai.cpp:1045). Bot đặt
+	// PK ngang hàng với chế đồ và mua bán, nên mỗi nhịp chỉ một trong số đó được
+	// chạy. Đo trên log 31/08/2026: 8.183 dòng PK_IDLE_WITH_TARGET, trong đó
+	// 2.026 dòng (80% số dòng bị chặn) mang movement_owner=FUTURE_COMBAT_APPROACH
+	// — chính chuyến đi tiếp cận khoá đòn của nó — và
+	// COMBAT_APPROACH_HALTED_IN_RANGE bằng 0 trong cả lượt.
+	//
+	// Làn riêng KHÔNG bỏ lease: hai tay hai chân vẫn phải loại trừ lẫn nhau, đó
+	// là ràng buộc vật lý chứ không phải thủ tục. Nó cũng KHÔNG bỏ
+	// NextEligibleAt: sàn nhịp ra chiêu và hạn chờ biên nhận là hợp đồng với
+	// server. Cái bị bỏ đúng một thứ — việc phải XẾP HÀNG với những tác vụ
+	// không liên quan.
+	CombatLane bool
 }
 
 // CurrentTaskDefinitions is a catalog, not an active registry. Wiring code

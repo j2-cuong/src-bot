@@ -1663,6 +1663,55 @@ func (c *WorldBossController) visibleBossState() (gsworld.Entity, bool) {
 
 func (c *WorldBossController) bossVisible() bool { _, ok := c.visibleBoss(); return ok }
 
+// TravellingToBoss cho biết nhân vật đang TRÊN ĐƯỜNG tới boss và CHƯA tới nơi.
+//
+// Đây là vế "đi săn boss thì chạy lên toạ độ xong mới đánh nhau". Không có nó,
+// hạm đội dừng lại đánh nhau ngay tại cổng bản đồ và không con nào tới chỗ boss.
+//
+// Đã xảy ra thật, trên Hoàng Lăng Tây Hạ (map 108). Chuỗi nhân quả nằm ở luật
+// server, không phải ở bot: map 108 thuộc dải MapChoPhep 100–108 của
+// script/map/map.lua nên trong giờ boss server ép nPkModel = BUTCHER và đặt
+// nForbidChangePK = 1; 108 lại KHÔNG có trong khối kéo về PK bang nên nó kẹt Đồ
+// Sát suốt cả khung giờ; và mọi cửa ra từ hầm (map 219) gọi SetFightState(1).
+// Ba điều kiện của fnEnemy — FightMode 1, PK Đồ Sát, khác bang — hội đủ ngay tại
+// cổng. Bot đánh nhau ở đó là hành vi ĐÚNG theo luật; thứ phải sửa là cái này.
+//
+// Vì sao travelling một mình không đủ: cờ đó chỉ nói chuyện ĐỔI MAP. Vừa đặt
+// chân lên map boss là nó tắt, trong khi quãng đi trong map — từ cổng tới chỗ
+// boss — mới đúng là quãng xảy ra sự cố.
+//
+// Thấy boss là kết thúc chuyến đi: từ đó formationTarget cầm lái, và dây xích
+// đội hình mới là thứ giới hạn chân, không phải một lệnh cấm đánh.
+func (c *WorldBossController) TravellingToBoss(snapshot ServerSnapshot) bool {
+	if c == nil || c.bot == nil || c.bot.world == nil {
+		return false
+	}
+	if c.spawn.MapID == 0 || c.occurrence == "" {
+		return false
+	}
+	// Đã bỏ cuộc thì không còn chuyến đi nào để bảo vệ. Trạng thái tận cùng
+	// không được tiếp tục cấm đánh — xem trang-thai-bo-cuoc-khong-duoc-khoa-tien-do.
+	if !c.exhaustedAt.IsZero() {
+		return false
+	}
+	if c.travelling {
+		return true
+	}
+	if c.bot.world.MapTemplateID() != c.spawn.MapID {
+		return false
+	}
+	if c.bossVisible() {
+		return false
+	}
+	if !snapshot.Character.PositionKnown {
+		return false
+	}
+	target := c.probePoint()
+	return phase6DistanceSquared(snapshot.Character.Position,
+		gsworld.Position{X: target.X, Y: target.Y}) >
+		uint64(worldBossArriveRadius*worldBossArriveRadius)
+}
+
 func (c *WorldBossController) teamGathered(snapshot ServerSnapshot, boss gsworld.Entity) bool {
 	if !snapshot.Organization.Team.InTeam {
 		return true

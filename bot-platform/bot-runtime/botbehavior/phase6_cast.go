@@ -69,6 +69,7 @@ func (b *Bot) registerPhase6CastTask() error {
 		Definition: definition,
 		Reconcile:  b.reconcilePhase6Cast,
 		Step:       b.stepPhase6Cast,
+		CombatLane: true,
 	})
 }
 
@@ -316,11 +317,19 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 			BlockReason: "packet_sent_without_trackable_attempt", Result: "failed_safe"}
 	}
 	attempt = updated
+	// in_range_latency_ms là nửa sau của phép đo Task 1: khoảng cách từ mốc
+	// COMBAT_TARGET_IN_RANGE tới gói chiêu này. Chỉ ghi khi mốc thuộc ĐÚNG mục
+	// tiêu vừa bắn — mốc lệch mục tiêu thì bỏ mẫu, không suy đoán.
+	inRangeLatencyMS := int64(-1)
+	if latency, ok := b.phase6TargetInRangeLatency(attempt.Signature.TargetNpcID, sentAt); ok {
+		inRangeLatencyMS = latency.Milliseconds()
+	}
 	b.log.Event("COMBAT_CAST_SENT",
 		"attempt_id", attempt.ID, "driver", plan.Driver,
 		"skill_id", plan.SkillID, "skill_level", plan.SkillLevel,
 		"target_npc_id", attempt.Signature.TargetNpcID, "combat_generation", attempt.Signature.Generation,
 		"range_mps", plan.RangeMPS, "distance_sq", phase6DistanceSquared(snapshot.Character.Position, plan.Target.Position),
+		"in_range_latency_ms", inRangeLatencyMS,
 		"anti_bot_key_zero", true, "outbound", true)
 	return TaskStepResult{
 		Status: TaskStatusWaitingReceipt, TriggerReason: "cast_packet_sent",
@@ -394,6 +403,25 @@ func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerm
 		trigger = "cast_rejected"
 		result = "authoritative_failure"
 		level = "error"
+		// SÀN NHỊP ÁP CHO CẢ ĐÒN BỊ TỪ CHỐI, không riêng đòn thành công.
+		//
+		// castFloorDuration là "khoảng cách tối thiểu giữa hai lần THI TRIỂN".
+		// Một đòn bị server từ chối vẫn là một lần thi triển: gói đã đi, GS đã
+		// xử lý, chi phí đã trả. Bản trước chỉ áp sàn ở nhánh biên nhận, nên
+		// nhánh này để next = now.
+		//
+		// Chỗ đó vô hại chừng nào CDERR còn tự cộng một giây vào đồng hồ hồi
+		// chiêu. Bỏ lớp bịa đó đi thì nó lộ ra, và cộng với làn chiến đấu chạy
+		// MỖI NHỊP, nó thành vòng gửi lại chặt: bảng ghi chiêu không có hồi
+		// chiêu -> xoá mốc -> đủ điều kiện ngay -> bắn -> server trả CDERR ->
+		// lặp lại trong cùng một giây.
+		//
+		// Sàn chung đóng vòng đó mà không phải bịa thêm hằng số nào: nó là số
+		// của chính bot (CombatCastFloor, tối thiểu phase6CastFloorMin), đo từ
+		// lúc GỬI nên đòn bị từ chối nhanh vẫn còn lại gần trọn sàn.
+		if floorAt := b.phase6CastFloorFrom(terminal.Attempt.SentAt, now); floorAt.After(next) {
+			next = floorAt
+		}
 		skillID := int32(terminal.Attempt.Signature.SkillID)
 		if terminal.Failure == gscombat.SkillFailureNoTarget || terminal.Failure == gscombat.SkillFailureTarget {
 			// Server đã chứng minh mục tiêu không đánh được (spec 04 §2.1):
@@ -401,9 +429,17 @@ func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerm
 			b.phase6BanTarget(terminal.Attempt.Signature.TargetNpcID, now)
 		}
 		if terminal.Failure == gscombat.SkillFailureCooldown {
-			// CDERR +1s: server báo hồi chiêu chưa xong dù đồng hồ cục bộ
-			// đã hết — nới thêm một giây (spec 05 §2.2).
-			b.phase6RotationMarkCooldownError(skillID, now)
+			// Ghi lại hồi chiêu TỪ BẢNG, đúng như client làm khi phóng chiêu
+			// hỏng (knpc.cpp:3131 gọi SetNextCastTime với GetDelayPerCast trên
+			// chính nhánh thất bại). KHÔNG cộng biên an toàn: bản cũ cộng 1 giây
+			// mỗi lần CDERR và mốc chỉ nới ra chứ không co lại, nên một lần lệch
+			// đồng hồ làm chiêu đó chậm mãi tới hết phiên.
+			//
+			// CDERR là câu trả lời ĐÚNG của server, nghĩa là bot bắn sớm. Đường
+			// sửa là làm đúng bảng số, không phải đắp thêm biên — nên số dòng
+			// COMBAT_CAST_TERMINAL failure=Cooldown chính là thước đo bảng số có
+			// khớp hay không.
+			b.phase6RotationMarkCooldown(skillID, now)
 		}
 		// A server rejection belongs to this skill/target, not to the whole
 		// character. Defer only the rejected rule so lower-priority filler skills

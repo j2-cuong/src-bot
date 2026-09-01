@@ -36,7 +36,6 @@ const (
 	selfDefenseResetRetryGap  = 5 * time.Second
 	selfDefensePKResetTimeout = 60 * time.Second
 	selfDefensePollInterval   = 500 * time.Millisecond
-	selfDefenseCastDedupe     = time.Second
 	selfDefenseAttackerFresh  = 10 * time.Second
 	selfDefenseCombatQuiet    = 30 * time.Second
 	selfDefenseTrainFresh     = 6 * time.Second
@@ -74,12 +73,6 @@ func (stage selfDefenseStage) String() string {
 	default:
 		return "inactive"
 	}
-}
-
-type phase6DefenseDedupeKey struct {
-	mapID      int32
-	launcherID uint32
-	targetID   uint32
 }
 
 type selfDefenseController struct {
@@ -1459,58 +1452,24 @@ func freshDefenseTrainObservation(observedAt, now time.Time) bool {
 		now.Sub(observedAt) <= selfDefenseTrainFresh
 }
 
-func (b *Bot) publishSelfDefenseIncident(castLauncher, targetNPCID uint32,
-	launcher, target gsworld.Entity, now time.Time) {
-	if !b.selfDefenseTriggerEligible(now) || launcher.PlayerID == 0 {
-		return
-	}
-	trainEvidence, trainTargetNPCID, _ := b.selfDefenseTrainEvidence(now)
-	mapID := b.world.MapTemplateID()
-	if mapID <= 0 {
-		return
-	}
-	key := phase6DefenseDedupeKey{mapID: mapID, launcherID: castLauncher, targetID: targetNPCID}
-	if key == b.phase6DefenseDedupe && !b.phase6DefenseDedupeAt.IsZero() {
-		age := now.Sub(b.phase6DefenseDedupeAt)
-		if age >= 0 && age <= selfDefenseCastDedupe {
-			return
-		}
-	}
-	b.phase6DefenseDedupe = key
-	b.phase6DefenseDedupeAt = now
-	if active, found := b.operations.ActiveDefenseIncident(now); found &&
-		active.MapTemplateID == mapID && active.AttackerPlayerID == launcher.PlayerID &&
-		active.TongID != 0 && active.TongID == b.organizerTongID() &&
-		(b.selfDefense == nil || b.selfDefense.completedGeneration != active.Generation) {
-		b.log.Debug("SELF_DEFENSE_INCIDENT_COALESCED", "generation", active.Generation,
-			"map_id", mapID, "attacker_player_id", launcher.PlayerID,
-			"target_npc_id", targetNPCID)
-		return
-	}
-	tongID := b.organizerTongID()
-	if tongID == 0 {
-		return
-	}
-	incident := adminqueue.DefenseIncident{
-		MapTemplateID: mapID, X: target.Position.X, Y: target.Position.Y,
-		AttackerNPCID: launcher.ID, AttackerPlayerID: launcher.PlayerID,
-		TargetNPCID: targetNPCID, TargetPlayerID: target.PlayerID,
-		TongID:     tongID,
-		SourceRole: b.role, DeadlineUnixNano: now.Add(adminqueue.DefenseIncidentTTL).UnixNano(),
-	}
-	requestID, err := b.operations.PublishDefenseIncident(incident, now)
-	if err != nil {
-		b.log.Error("SELF_DEFENSE_INCIDENT_PUBLISH_FAIL", "map_id", mapID,
-			"attacker_npc_id", launcher.ID, "attacker_player_id", launcher.PlayerID,
-			"target_npc_id", targetNPCID, "error", err)
-		return
-	}
-	b.log.Event("SELF_DEFENSE_INCIDENT_PUBLISHED", "request", requestID, "map_id", mapID,
-		"x", target.Position.X, "y", target.Position.Y,
-		"attacker_npc_id", launcher.ID, "attacker_player_id", launcher.PlayerID,
-		"target_npc_id", targetNPCID, "tong_id", tongID, "train_evidence", trainEvidence,
-		"train_target_npc_id", trainTargetNPCID)
-}
+// publishSelfDefenseIncident ĐÃ BỊ XOÁ (02/09/2026).
+//
+// Nó là bên PHÁT của cơ chế điều động toàn hạm đội: mỗi đòn thù địch quan sát
+// được ghi một dòng vào bot_defense_active.json.
+//
+// KHÔNG phải bỏ vì tải server — đã kiểm, không script Lua nào đọc tệp đó; nó là
+// phối hợp thuần phía Go giữa các tiến trình bot, tốn 0 gói.
+//
+// Bỏ vì hành vi: nó đòi bằng chứng "đang luyện cấp" và đòi có tộc/bang nên im
+// lặng đúng lúc cần nhất, và nó đi qua một tệp dùng chung nên các bot khác chỉ
+// thấy sau hàng chục giây — trong khi một vụ PK xong trong vài giây.
+//
+// Thay bằng: PT tại chỗ tự đọc gói 93/133 (tức thì), và chát kênh bang để gọi
+// người ngoài PT (gói native, xuyên mọi GS).
+//
+// Bên NGHE giữ nguyên: acceptIncident + ActiveDefenseIncident vẫn còn, nên người
+// vận hành ra lệnh điều động tay vẫn tới được hạm đội. Chỉ không còn đường TỰ
+// ĐỘNG nào đẩy vào.
 
 func (b *Bot) organizerTongID() uint32 {
 	if b == nil || b.organizer == nil || !b.organizer.MembershipKnown() || !b.organizer.hasKinState {

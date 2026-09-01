@@ -238,16 +238,38 @@ func (b *Bot) observePhase6PartyAttacker(cast gscombat.SkillCast, now time.Time)
 	if !phase6HostileCastEvidence(cast) {
 		return
 	}
-	// Đánh trả TẠI CHỖ trước, rồi mới xét tới việc gọi cả hạm đội.
+	// ĐÁNH TRẢ TẠI CHỖ, và không tự đăng sự vụ điều động nữa.
 	//
-	// Hai đường độc lập nhau có chủ ý: publishSelfDefenseIncident còn đòi bằng
-	// chứng "đang luyện cấp" và đòi nhân vật có tộc/bang, nên nó im lặng đúng
-	// lúc cần nhất — nhân vật đứng một mình ở bãi và bị đánh. Đường tại chỗ chỉ
-	// cần đúng một điều kiện: vừa có người đánh mình.
+	// ĐỌC KỸ LÝ DO — nó KHÔNG phải "để giảm tải server".
+	//
+	// publishSelfDefenseIncident ghi vào bot_defense_active.json qua adminqueue.
+	// Đã kiểm: KHÔNG script Lua nào đọc tệp đó. Nó là phối hợp thuần phía Go
+	// giữa các tiến trình bot, tốn 0 gói và 0 lệnh Lua. Đừng nhầm nó với
+	// bot_ops.tsv — tệp kia thì bot_operations.lua có đọc, và đó mới là chỗ đắt.
+	//
+	// Bỏ nó vì hai lý do khác, đều về HÀNH VI:
+	//
+	// 1. Nó im lặng đúng lúc cần nhất. Nó đòi bằng chứng "đang luyện cấp" VÀ đòi
+	//    nhân vật có tộc/bang, nên người đứng một mình ở bãi bị đánh thì không
+	//    đăng được gì.
+	// 2. Nó chậm. Sự vụ đi qua một tệp dùng chung có khoá tiến trình, các bot
+	//    khác chỉ thấy ở vòng đọc sau — tính bằng chục giây, trong khi một vụ PK
+	//    xong trong vài giây.
+	//
+	// Thay bằng hai đường nhanh hơn hẳn, và cũng không tốn lệnh Lua nào:
+	//   - PT tại chỗ: đồng đội tự đọc gói 93/133, không cần ai báo (dòng dưới).
+	//   - Ngoài PT: chát kênh bang — gói native, tới ngay, xuyên mọi GS.
+	//
+	// Bên NGHE giữ nguyên (ActiveDefenseIncident): người vận hành vẫn ra lệnh
+	// điều động tay được, chỉ không còn đường nào TỰ ĐỘNG đẩy vào.
 	if b.selfDefense != nil {
 		b.selfDefense.noteLocalAttack(cast.LauncherID, launcher.PlayerID, now)
 	}
-	b.publishSelfDefenseIncident(cast.LauncherID, targetNPCID, launcher, target, now)
+	// Chỉ CHÍNH NGƯỜI BỊ ĐÁNH mới gọi cứu. Một vụ vây đánh sáu người ra đúng một
+	// tin, không phải sáu — đồng đội đã tự thấy gói 93/133 rồi.
+	if self, selfKnown := b.world.Self(); selfKnown && self.ID == targetNPCID {
+		b.maybeSendRescueCall(self.PlayerID, now)
+	}
 	key := b.phase6HostilePlayerKey()
 	party := phase6HostilePartyFor(key)
 	party.mu.Lock()

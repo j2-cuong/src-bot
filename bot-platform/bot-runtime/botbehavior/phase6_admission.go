@@ -96,6 +96,21 @@ func (b *Bot) phase6ContextBlockReasonAt(snapshot ServerSnapshot, now time.Time,
 	if !combatOwner && b.training != nil && b.training.TravellingToSpot(snapshot) {
 		return "training_travel_to_spot"
 	}
+	// ĐI SĂN BOSS: chạy lên tới toạ độ boss xong mới đánh nhau.
+	//
+	// Chốt này KHÔNG được đặt sau `!combatOwner` như chốt luyện cấp ngay trên.
+	// World boss CHÍNH LÀ một combatOwner (xem phase6PriorityCombatOwner), nên
+	// đặt sau vế đó thì nó không bao giờ chạy — và đó đúng là lý do hạm đội dừng
+	// lại đánh nhau ở cổng Hoàng Lăng Tây Hạ thay vì đi tới chỗ boss.
+	//
+	// `!stationary` là toàn bộ sự khác nhau giữa CẤM CHỦ ĐỘNG và CẤM ĐÁNH TRẢ.
+	// Nhánh tiến vào (approach) hỏi bằng stationary=false nên bị chặn: không rời
+	// tuyến để đuổi theo ai. Nhánh ra đòn hỏi bằng stationary=true nên vẫn mở:
+	// đứng tại chỗ mà có địch trong tầm thì vẫn bắn. Giữa hai chặng đường Mover
+	// rảnh, nhân vật đứng yên, và đó chính là lúc nó được phép đánh trả.
+	if !stationary && b.worldBoss != nil && b.worldBoss.TravellingToBoss(snapshot) {
+		return "world_boss_travel_to_spawn"
+	}
 	engaged := stationary || b.phase6InFormationCombatTarget(snapshot, now)
 	// Tập hợp cho một hoạt động (rally bang hội) KHÔNG bao giờ được miễn: ở đó
 	// cả bang phải hành quân theo đội hình, không ai được tạt ngang đánh quái.

@@ -437,6 +437,11 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 	if len(rules) == 0 {
 		return Phase6CastPlan{}, TaskStatusNotApplicable, "rotation_route_unsupported"
 	}
+	// Chỉ ghi mốc trên đường CAST: approach và halt cùng chạy qua hàm này, và
+	// ghi ba lần một nhịp thì "vào tầm" mất nghĩa thời điểm.
+	if mode == phase6PlanCast {
+		b.phase6NoteTargetInRange(snapshot, now, data, rules)
+	}
 
 	blockedStatus := TaskStatusNotApplicable
 	blockedReason := "rotation_no_rule_ready"
@@ -506,7 +511,7 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 			}
 			continue
 		}
-		rangeMPS := b.phase6RotationRangeMPS(rule, profile)
+		rangeMPS := b.phase6RotationRangeMPS(rule, profile, skillLevel)
 		// IgnoreDistance không miễn cổng tầm ở đây nữa — xem ghi chú tại
 		// needsRange trong phase6RouteCombatPolicyFor. Ba nơi cùng hỏi "chiêu
 		// này có tầm không" (chọn chỗ đứng, tiến vào, ra đòn) phải trả lời
@@ -538,7 +543,7 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 		packet := gscombat.BuildCast(gscombat.CastRequest{
 			AntiBotKey: 0, MpsY: int32(target.ID), SkillID: int32(rule.SkillID), MpsX: -1,
 		})
-		b.phase6RotationRecordCastLevel(int32(rule.SkillID), skillLevel)
+		b.phase6RotationRecordCastLevel(int32(rule.SkillID), skillLevel, snapshot.Character.Mounted)
 		return Phase6CastPlan{
 			Driver: "rotation", SkillID: uint32(rule.SkillID), SkillLevel: skillLevel,
 			RangeMPS: rangeMPS, IgnoreDistance: rule.IgnoreDistance,
@@ -594,7 +599,7 @@ func (b *Bot) phase6EmeiSupportPlan(snapshot ServerSnapshot, now time.Time) (Pha
 		packet := gscombat.BuildCast(gscombat.CastRequest{
 			AntiBotKey: 0, MpsY: int32(target.entity.ID), SkillID: skillID, MpsX: -1,
 		})
-		b.phase6RotationRecordCastLevel(skillID, level)
+		b.phase6RotationRecordCastLevel(skillID, level, snapshot.Character.Mounted)
 		return Phase6CastPlan{
 			Driver: "rotation_support", SkillID: uint32(skillID), SkillLevel: level,
 			RangeMPS: phase6SupportRange(profile.AttackRadiusMPS), IgnoreDistance: profile.IgnoreDistance,
@@ -748,8 +753,12 @@ func (b *Bot) phase6RotationSkillForbidden(snapshot ServerSnapshot, skillID int3
 	return 0, false
 }
 
-// phase6RotationRecordCastLevel ghi cấp chiêu vừa tung, dùng lại ở
-// phase6RotationMarkCooldown để tra đường cong hồi chiêu theo cấp.
+// phase6RotationRecordCastLevel ghi cấp chiêu và trạng thái cưỡi ngựa lúc tung,
+// dùng lại ở phase6RotationMarkCooldown để tra đúng ô của bảng game.
+//
+// Phải ghi cả NGỰA vì bảng có hai cột riêng và chúng khác nhau thật: 10 chiêu
+// trong bảng có TimePerCastOnHorse khác TimePerCast, và cả 10 đều bằng 0 trên
+// ngựa — tức không hồi chiêu. Dùng nhầm cột trên ngựa là bot tự chờ vô cớ.
 //
 // Bắt buộc đi qua hàm này chứ không gán thẳng vào map: phase6RotationLastCastLevel
 // KHÔNG được khởi tạo ở NewBot, nên mọi phép gán trực tiếp là
@@ -758,7 +767,7 @@ func (b *Bot) phase6RotationSkillForbidden(snapshot ServerSnapshot, skillID int3
 // block_reason="panic:assignment to entry in nil map" trên task Du Long, khiến
 // task về FAILED_SAFE mà không nhả RuntimeContextGate — 126 nhân vật chiếm ngữ
 // cảnh, chỉ 6 nhân vật nhả ra.
-func (b *Bot) phase6RotationRecordCastLevel(skillID, level int32) {
+func (b *Bot) phase6RotationRecordCastLevel(skillID, level int32, mounted bool) {
 	if b == nil {
 		return
 	}
@@ -766,6 +775,105 @@ func (b *Bot) phase6RotationRecordCastLevel(skillID, level int32) {
 		b.phase6RotationLastCastLevel = make(map[int32]int32)
 	}
 	b.phase6RotationLastCastLevel[skillID] = level
+	if b.phase6RotationLastCastMounted == nil {
+		b.phase6RotationLastCastMounted = make(map[int32]bool)
+	}
+	b.phase6RotationLastCastMounted[skillID] = mounted
+}
+
+// phase6NoteTargetInRange ghi mốc "mục tiêu vào tầm" — nửa đầu của phép đo độ
+// trễ ra chiêu.
+//
+// Chạy TRƯỚC vòng duyệt luật chiêu và hoàn toàn CHỈ ĐỌC: nó không mở, không
+// đóng, không đổi lý do của bất kỳ cổng nào. Đặt ở đây thay vì trong vòng lặp vì
+// vòng lặp `continue` ở cổng hồi chiêu TRƯỚC khi tính tầm — mốc đặt trong đó sẽ
+// bỏ qua đúng những lần mục tiêu vào tầm trong lúc chiêu đang hồi, tức tự giấu
+// mất phần độ trễ cần đo nhất.
+//
+// Thước đo là "trong tầm của ÍT NHẤT MỘT chiêu dùng được ngay": đúng thời điểm
+// bot đã có thể bắt đầu bắn. Vì thế lấy tầm LỚN NHẤT trong các luật đã học,
+// không bị cấm, và khớp vũ khí. Không dùng phase6RouteCastRangeMPS ở đây —
+// hàm đó lấy sàn 520 MPS nên với ba hệ phái cận chiến (Thương Thiên 140, Chuỳ
+// Minh 80, Chỉ Đoàn 80) nó sẽ báo "vào tầm" từ lúc còn cách bốn lần tầm thật.
+func (b *Bot) phase6NoteTargetInRange(snapshot ServerSnapshot, now time.Time,
+	data *gsfightplan.Data, rules []gsfightplan.RotationRule) {
+
+	if b == nil || data == nil {
+		return
+	}
+	target, targetReady := b.phase6RotationTarget(snapshot, now)
+	if !targetReady || target.ID == 0 {
+		b.phase6ClearTargetInRange()
+		return
+	}
+	weaponCategory, weaponKnown := phase6WeaponCategory(snapshot)
+	reach := uint32(0)
+	for _, rule := range rules {
+		skillLevel, learned := b.phase6RotationSkillLevel(snapshot, rule.SkillID)
+		if !learned {
+			continue
+		}
+		if forbidden, known := b.phase6RotationSkillForbidden(snapshot, rule.SkillID); !known || forbidden != 0 {
+			continue
+		}
+		profile, valid := data.Profile(rule.SkillID)
+		if !valid {
+			continue
+		}
+		if profile.WeaponLimit != 0 {
+			if !weaponKnown || int16(weaponCategory) != profile.WeaponLimit {
+				continue
+			}
+		}
+		rangeMPS := b.phase6RotationRangeMPS(rule, profile, skillLevel)
+		if rangeMPS == 0 {
+			continue
+		}
+		if clientRange := phase6ClientCastRangeMPS(rangeMPS); clientRange > reach {
+			reach = clientRange
+		}
+	}
+	if reach == 0 {
+		b.phase6ClearTargetInRange()
+		return
+	}
+	if !phase6WithinRange(snapshot.Character.Position, target.Position, reach) {
+		b.phase6ClearTargetInRange()
+		return
+	}
+	if b.phase6InRangeNpcID == target.ID {
+		return
+	}
+	b.phase6InRangeNpcID = target.ID
+	b.phase6InRangeAt = now
+	if b.log != nil {
+		b.log.Event("COMBAT_TARGET_IN_RANGE",
+			"target_npc_id", target.ID, "reach_mps", reach,
+			"distance_sq", phase6DistanceSquared(snapshot.Character.Position, target.Position),
+			"outbound", false)
+	}
+}
+
+func (b *Bot) phase6ClearTargetInRange() {
+	if b == nil {
+		return
+	}
+	b.phase6InRangeNpcID = 0
+	b.phase6InRangeAt = time.Time{}
+}
+
+// phase6TargetInRangeLatency trả về độ trễ từ lúc mục tiêu vào tầm tới bây giờ,
+// và false nếu mốc thuộc về một mục tiêu khác. Mốc lệch mục tiêu thì KHÔNG được
+// suy ra số nào cả — thà thiếu một mẫu còn hơn có một mẫu sai.
+func (b *Bot) phase6TargetInRangeLatency(targetNpcID uint32, now time.Time) (time.Duration, bool) {
+	if b == nil || targetNpcID == 0 || b.phase6InRangeNpcID != targetNpcID || b.phase6InRangeAt.IsZero() {
+		return 0, false
+	}
+	latency := now.Sub(b.phase6InRangeAt)
+	if latency < 0 {
+		return 0, false
+	}
+	return latency, true
 }
 
 // phase6RotationSkillCooldown kiểm tra đồng hồ hồi chiêu cục bộ. Mốc khởi
@@ -806,50 +914,62 @@ func (b *Bot) phase6RotationMarkCooldown(skillID int32, now time.Time) {
 	if b.phase6RotationReadyAt == nil {
 		b.phase6RotationReadyAt = make(map[int32]time.Time)
 	}
-	level := b.phase6RotationLastCastLevel[skillID]
-	cooldown := 0.0
-	known := false
-	if data := gsfightplan.Canonical(); data != nil {
-		if curve, exists := data.Curve(skillID); exists {
-			known = true
-			if level > 0 && level < 256 {
-				cooldown = curve.At(uint8(level))
-			} else if len(curve.Cooldown) > 0 {
-				cooldown = curve.At(curve.Cooldown[len(curve.Cooldown)-1].Level)
-			}
-			if cooldown <= 0 && curve.BaseTimePerCastFrames > 0 {
-				cooldown = float64(curve.BaseTimePerCastFrames) / phase6ServerFramesPerSecond
-			}
-		}
+	// TRA THẲNG BẢNG GAME. Không còn đường cong của bảng cũ.
+	//
+	// gsfightplan.SkillTable sinh từ setting/fightskill/skill.txt cộng ghi đè
+	// theo cấp tính bằng CHÍNH hàm FightSkill:GetLevelData của game, nên con số
+	// ở đây là con số server dùng, không phải bản xấp xỉ.
+	//
+	// Đơn vị của bảng là KHUNG HÌNH — đúng đơn vị engine lưu
+	// (m_nMinTimePerCast, kfightskilltemplate.cpp:208). Đổi ra giây ở đúng một
+	// chỗ, tại đây.
+	level := clampSkillLevel(b.phase6RotationLastCastLevel[skillID])
+	mounted := b.phase6RotationLastCastMounted[skillID]
+	frames := int64(0)
+	if skill, found := gsfightplan.Skill(skillID); found {
+		frames = skill.CastFrames(level, mounted)
 	}
-	if cooldown <= 0 {
-		if known {
-			// Bảng nói rõ: chiêu này không có hồi chiêu riêng.
-			delete(b.phase6RotationReadyAt, skillID)
-			return
-		}
-		// Không tra được chiêu trong bảng thì mới đoán, và đoán về phía an toàn.
-		cooldown = 1
+	if frames <= 0 {
+		// KHÔNG ĐOÁN. Bảng nói chiêu này không có giãn cách riêng, hoặc bot
+		// không tra được chiêu. Client cũng không có nhánh đoán nào: nó chạy
+		// cùng bộ mã với server nên GetDelayPerCast luôn trả một con số thật,
+		// và 0 nghĩa là THẬT SỰ không có hồi chiêu.
+		//
+		// Giãn cách vẫn còn và vẫn đủ: castFloorDuration là sàn chung của cả
+		// nhân vật, áp cho mọi chiêu, đo từ lúc GỬI.
+		delete(b.phase6RotationReadyAt, skillID)
+		return
 	}
+	cooldown := float64(frames) / phase6ServerFramesPerSecond
 	b.phase6RotationReadyAt[skillID] = now.Add(time.Duration(cooldown * float64(time.Second)))
 }
 
-// phase6RotationMarkCooldownError thực hiện chính sách CDERR +1s: server báo
-// hồi chiêu chưa xong dù đồng hồ cục bộ đã hết — lệch đồng hồ, nới thêm một
-// giây cho lần sau.
-func (b *Bot) phase6RotationMarkCooldownError(skillID int32, now time.Time) {
-	if b == nil {
-		return
-	}
-	readyAt := now.Add(time.Second)
-	if previous, exists := b.phase6RotationReadyAt[skillID]; exists && previous.After(readyAt) {
-		readyAt = previous
-	}
-	if b.phase6RotationReadyAt == nil {
-		b.phase6RotationReadyAt = make(map[int32]time.Time)
-	}
-	b.phase6RotationReadyAt[skillID] = readyAt
-}
+// Không còn phase6RotationMarkCooldownError.
+//
+// Chính sách CDERR +1 giây đã bị xoá. Nó là lớp trạng thái thứ hai do bot tự
+// bịa, và nó ĐẦU ĐỘC vĩnh viễn đồng hồ cục bộ: mốc chỉ bị nới ra, không bao giờ
+// co lại, nên một lần lệch đồng hồ làm chiêu đó chậm mãi tới hết phiên.
+//
+// Client làm gì khi thi triển thất bại: nó ghi lại CD TỪ BẢNG, không cộng biên.
+// knpc.cpp:3131 gọi thẳng SetNextCastTime(m_ActiveSkillID, dwCurrentTime,
+// spSkill->GetDelayPerCast(m_bRideHorse)) trên nhánh thất bại, kèm đúng ghi chú
+// của tác giả rằng client vẫn ghi CD dù phóng chiêu hỏng. Đó là hành vi Task 1
+// sao chép: xem nhánh SkillFailureCooldown trong finishPhase6CastTerminal, nó
+// gọi lại phase6RotationMarkCooldown với mốc "bây giờ".
+//
+// Công thức thật của client, để đối chiếu khi bảng số nghi ngờ có sai:
+//
+//	delay = bRideHorse ? TimePerCastOnHorse : TimePerCast   (kfightskill.cpp:362)
+//	next  = now + delay - GetDecreaseSkillCastTime(skillId) (knpcskill.cpp:597)
+//	cổng  = dwNextCastTime <= dwCurrTime, sai thì CDERR     (knpcskill.cpp:1683)
+//
+// Hai vế bot CHƯA có dữ liệu, và cả hai đều lệch về phía AN TOÀN (bot chờ lâu
+// hơn client, nên không sinh thêm CDERR):
+//   - TimePerCastOnHorse: gsfightplan chỉ sinh BaseTimePerCastFrames từ cột
+//     TimePerCast. Bot xuống ngựa mới đánh (xem cổng combat_mounted) nên đường
+//     đi ngựa gần như không chạm tới.
+//   - GetDecreaseSkillCastTime: giảm hồi chiêu từ trang bị/hiệu ứng. Bỏ qua nó
+//     làm bot chờ DÀI hơn mức cần, không bao giờ ngắn hơn.
 
 // phase6RotationTarget chọn mục tiêu cho rotation: ưu tiên lease dùng chung
 // của đội (đồng bộ với targeting), không có thì tự chọn qua bộ so sánh với
@@ -1075,6 +1195,30 @@ func (b *Bot) phase6RotationHoldTarget(npcID uint32, selectedAt time.Time) {
 //
 // Chỉ thu ở CỔNG RA ĐÒN. Điểm dừng khi tiến vào vẫn tính theo tầm đầy đủ trừ
 // phase6CombatApproachMargin, nên nhân vật không phải chạy sát thêm.
+// phase6ClientCastRangeMPS trả về tầm mà BOT tự cho phép mình bắn: 90% tầm thật
+// của chiêu.
+//
+// XUẤT XỨ CỦA CON SỐ 90% — hai vế, đừng nhầm vế nào với vế nào.
+//
+// (1) SERVER kiểm ở ĐÚNG 100%. knpcskill.cpp:559 chốt
+// `nDistance <= spFightSkill->GetAttackRadius()`, sai thì trả
+// emFIGHTSKILL_USEFAILED_RADIUSERR. Không có biên nới nào ở phía server.
+//
+// (2) CLIENT tự thu về 90% khi TỰ ĐÁNH. libscriptfuns_ai.cpp:69, trong
+// LuaSetActiveSkill — hàm mà script tự đánh gọi để chọn chiêu đang dùng:
+//
+//	nAttackRadius = min(spSkill->GetAttackRadius() * 9 / 10, nAttackRadius);
+//
+// rồi gán vào g_cAutoAi.m_nAttackRadius. Nên 90% CÓ xuất xứ từ client gốc, và
+// bot dùng nó là sao chép đúng, không phải tự đặt.
+//
+// Lý do vật lý của biên đó giống nhau ở cả hai bên: server kiểm khoảng cách tại
+// THỜI ĐIỂM XỬ LÝ gói, còn mục tiêu vẫn đang chạy suốt quãng gói bay. Bắn ở mép
+// tầm là bắn vào một khoảng cách đã hết hạn. Với bot còn nặng hơn client, vì bot
+// chỉ biết vị trí qua gói đồng bộ mà server sync MỖI KHUNG HÌNH CHỈ MỘT npc cho
+// mỗi region — ảnh chụp có thể cũ 5–10 giây.
+//
+// Chỉ được siết VÀO, không bao giờ nới RA.
 func phase6ClientCastRangeMPS(rangeMPS uint32) uint32 {
 	if rangeMPS == 0 {
 		return 0
@@ -1082,17 +1226,63 @@ func phase6ClientCastRangeMPS(rangeMPS uint32) uint32 {
 	return rangeMPS * 9 / 10
 }
 
-func (b *Bot) phase6RotationRangeMPS(rule gsfightplan.RotationRule, profile gsfightplan.SkillProfile) uint32 {
-	rangeMPS := uint32(rule.AttackRadiusMPS)
+// phase6RotationRangeMPS lấy tầm đánh từ gsfightplan.SkillTable — bảng sinh
+// THẲNG từ dữ liệu game — chứ không lấy từ rule hay profile của bảng cũ.
+//
+// Vì sao đổi nguồn: bảng cũ sinh từ một bộ CSV mà người vận hành viết để minh
+// hoạ cách cộng điểm, và nó lệch thật. Đo ngày 02/09/2026 ở cấp chiêu 20, chín
+// chiêu sai tầm, trong đó hai chiêu bắn NGOÀI tầm server cho phép nên mọi đòn ở
+// dải đó ăn RADIUSERR:
+//
+//	Huyền Âm Trảm (83)       bảng cũ 640 -> thật 520   (chiêu chính)
+//	Hỏa Liên Phần Hoa (494)  bảng cũ 800 -> thật 520
+//	Lệ Ma Đoạt Hồn (154)     bảng cũ 800 -> thật 520
+//	Nhiếp Hồn Loạn Tâm (155) bảng cũ 800 -> thật 520
+//
+// Hai chiêu nữa cho thấy vì sao phải chạy script chứ không đọc suông skill.txt:
+// Thiên Trúc Tuyệt Đao (27) và Thiên Ngoại Lưu Tinh (156) có tầm NỀN 640/520
+// trong skill.txt, nhưng script môn phái ghi đè cả hai thành 600.
+//
+// Rule vẫn giữ quyền quyết định DÙNG CHIÊU NÀO Ở CẤP NÀO — đó là lựa chọn của
+// người vận hành. Nhưng TẦM ĐÁNH là sự thật của game, và chỉ có một nguồn.
+func (b *Bot) phase6RotationRangeMPS(rule gsfightplan.RotationRule,
+	profile gsfightplan.SkillProfile, skillLevel int32) uint32 {
+
+	rangeMPS := uint32(0)
+	if skill, found := gsfightplan.Skill(int32(rule.SkillID)); found {
+		if radius := skill.AttackRadiusMPS(clampSkillLevel(skillLevel)); radius > 0 {
+			rangeMPS = uint32(radius)
+		}
+	}
 	if rangeMPS == 0 {
-		if profile.AttackRadiusMPS > 0 {
-			rangeMPS = uint32(profile.AttackRadiusMPS)
-		} else {
-			rangeMPS = phase6SafeCastMax
+		// Không tra được chiêu trong bảng game: giữ nguyên đường cũ thay vì đoán
+		// một con số. Bảng game phủ 1.863 chiêu nên nhánh này gần như không tới.
+		rangeMPS = uint32(rule.AttackRadiusMPS)
+		if rangeMPS == 0 {
+			if profile.AttackRadiusMPS > 0 {
+				rangeMPS = uint32(profile.AttackRadiusMPS)
+			} else {
+				rangeMPS = phase6SafeCastMax
+			}
 		}
 	}
 	if rangeMPS > phase6MaxCastRangeMPS {
 		return phase6MaxCastRangeMPS
 	}
 	return rangeMPS
+}
+
+// clampSkillLevel đưa cấp chiêu về miền tra bảng.
+//
+// Cấp 0 (chưa biết) tra như cấp 1: 75 trong 1.863 chiêu có đường cong theo cấp,
+// và ở cấp 1 đường cong luôn cho tầm NGẮN nhất, hồi chiêu DÀI nhất — sai về phía
+// an toàn, không bao giờ sinh RADIUSERR hay CDERR.
+func clampSkillLevel(level int32) uint8 {
+	if level <= 0 {
+		return 1
+	}
+	if level > 255 {
+		return 255
+	}
+	return uint8(level)
 }

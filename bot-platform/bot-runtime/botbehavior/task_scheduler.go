@@ -50,7 +50,11 @@ type TaskScheduler struct {
 	priorityOrder    []TaskID
 	priorityDirty    bool
 	readyScratch     []TaskID
+	combatScratch    []TaskID
 	oldStateScratch  []TaskRuntimeState
+	// combatLane là tập tác vụ chạy ở LÀN RIÊNG: mỗi nhịp, trước việc vặt, và
+	// không tiêu suất một-task-mỗi-nhịp. Xem TaskRegistration.CombatLane.
+	combatLane       map[TaskID]bool
 	stepCounts       map[TaskID]*atomic.Uint64
 	leases           SchedulerState
 	graphErr         error
@@ -97,6 +101,7 @@ func NewTaskScheduler(character string, log TaskTransitionLogger) *TaskScheduler
 		registrations: make(map[TaskID]TaskRegistration),
 		states:        make(map[TaskID]TaskRuntimeState),
 		orderIndex:    make(map[TaskID]int),
+		combatLane:    make(map[TaskID]bool),
 		stepCounts:    make(map[TaskID]*atomic.Uint64),
 		graphErr:      fmt.Errorf("task graph not validated"),
 	}
@@ -176,6 +181,12 @@ func (scheduler *TaskScheduler) Register(registration TaskRegistration) error {
 
 	registration.Definition = definition
 	scheduler.registrations[definition.TaskID] = registration
+	if registration.CombatLane {
+		if scheduler.combatLane == nil {
+			scheduler.combatLane = make(map[TaskID]bool)
+		}
+		scheduler.combatLane[definition.TaskID] = true
+	}
 	scheduler.orderIndex[definition.TaskID] = len(scheduler.order)
 	scheduler.order = append(scheduler.order, definition.TaskID)
 	scheduler.stepCounts[definition.TaskID] = new(atomic.Uint64)
@@ -631,92 +642,164 @@ func (scheduler *TaskScheduler) runOneReconciled(snapshot TaskSnapshotView, now 
 		if onlyTask != "" && id != onlyTask {
 			continue
 		}
+		// Tác vụ chiến đấu KHÔNG tiêu suất một-task-mỗi-nhịp: chúng đã chạy ở
+		// RunCombatLane, trước vòng này. Bỏ qua ở đây để một đòn đánh không
+		// cướp mất lượt của chế đồ, mua bán hay onboarding — và ngược lại.
+		//
+		// onlyTask vẫn xuyên qua được: nhánh đó là ngoại lệ hẹp do người gọi chỉ
+		// đích danh, không phải lượt chọn theo ưu tiên.
+		if onlyTask == "" && scheduler.combatLane[id] {
+			continue
+		}
 		state := cloneTaskRuntimeState(scheduler.states[id])
 		if blockNewItems && state.Status == TaskStatusReady && !state.SnapshotWakePending &&
 			hasLeaseKind(state.RequiredLeases, LeaseItem) {
 			continue
 		}
-		acquired, _ := scheduler.acquireLeases(
-			id, state.Generation, state.RequiredLeases, now,
-		)
-		if !acquired {
+		if !scheduler.executeTask(id, state, snapshot, now) {
 			continue
-		}
-
-		preStepState := cloneTaskRuntimeState(state)
-		state.Status = TaskStatusRunning
-		state.SnapshotWakePending = false
-		state.TriggerReason = "selected"
-		state.BlockReason = ""
-		state.LastAttemptAt = now
-		scheduler.syncTaskLeases(&state)
-		stepLeases := taskLeaseSummary(state)
-		scheduler.states[id] = cloneTaskRuntimeState(state)
-		finishLogScope := func() {}
-		if scopedLog, ok := scheduler.log.(taskScopeLogger); ok {
-			finishLogScope = scopedLog.BeginTaskScope(string(id), state.Generation)
-		}
-		defer finishLogScope()
-
-		registration := scheduler.registrations[id]
-		scheduler.stepCounts[id].Add(1)
-		result := callTaskStep(registration.Step, TaskStepContext{
-			TaskContext: TaskContext{
-				Now: now, Snapshot: snapshot, State: scheduler.callbackState(state),
-			},
-			Leases: scheduler.leases,
-		})
-
-		oldState := cloneTaskRuntimeState(state)
-		state = applyTaskStepResult(state, result)
-		if state.Status == TaskStatusWaitingReceipt || state.Status == TaskStatusWaitingSnapshot {
-			// Retention is an explicit post-step contract. Nil and an empty slice both
-			// mean that the wait releases every lease.
-			state.RequiredLeases = cloneLeaseKinds(result.RetainLeases)
-		}
-		if state.Status == "" || state.Status == TaskStatusRunning {
-			state.Status = TaskStatusReady
-			if state.TriggerReason == "" {
-				state.TriggerReason = "bounded_step_complete"
-			}
-		}
-		applyTaskRecheckCadence(registration.Definition, &state, now)
-		normalizeTaskOutcome(oldState, &state, now,
-			scheduler.character+":"+string(state.TaskID))
-		updateTaskRetryFence(oldState, &state, now)
-		updateTaskOperationFence(registration.Definition, oldState, &state,
-			taskRecheckRevision(snapshot, registration.Definition), now)
-
-		retain := result.RetainLeases
-		if state.Status != TaskStatusWaitingReceipt && state.Status != TaskStatusWaitingSnapshot {
-			retain = nil
-		}
-		scheduler.releaseExcept(id, retain)
-		scheduler.syncTaskLeases(&state)
-		updateTaskWaitingSince(preStepState, &state, now)
-		scheduler.states[id] = cloneTaskRuntimeState(state)
-		// RUNNING remains an internal state and a sampling signal, but one bounded
-		// step now emits only its externally useful pre-step -> outcome transition.
-		scheduler.logTransition(preStepState, state, now)
-		scheduler.notifyFatalTransition(preStepState, state)
-		if scheduler.log != nil && taskStepOutcomeWorthLogging(preStepState, state) {
-			scheduler.log.Event("TASK_STEP_OUTCOME",
-				"task_id", id,
-				"generation", state.Generation,
-				"old_status", preStepState.Status,
-				"new_status", state.Status,
-				"trigger_reason", state.TriggerReason,
-				"block_reason", state.BlockReason,
-				"executed_with_leases", stepLeases,
-				"retained_leases", taskLeaseSummary(state),
-				"pending_operation", state.PendingOperation,
-				"receipt", state.Receipt,
-				"result", state.Result,
-				"next_eligible_at", formatTaskTime(state.NextEligibleAt))
 		}
 		return id, true
 	}
 	return "", false
+}
+
+// RunCombatLane chạy MỌI tác vụ chiến đấu đủ điều kiện trong cùng một nhịp,
+// trước khi bộ lập lịch chọn việc vặt.
+//
+// Vì sao chạy TẤT CẢ chứ không chọn một: hai tác vụ chiến đấu giữ hai lease
+// KHÁC nhau — ra đòn giữ ACTION, tiến vào giữ MOVEMENT — nên chúng không loại
+// trừ nhau. Bắt chúng thay phiên là dựng lại đúng cái vòng tự phủ định đã đo
+// được: chuyến đi tiếp cận giữ làn, đòn đánh chờ làn, và
+// COMBAT_APPROACH_HALTED_IN_RANGE không bao giờ bắn.
+//
+// Vẫn tôn trọng đầy đủ: readyTasks lọc theo NextEligibleAt (sàn nhịp ra chiêu,
+// hạn chờ biên nhận) và acquireLeases lo loại trừ với chuyến đi đang chạy. Cái
+// duy nhất bị bỏ là việc phải xếp hàng với những tác vụ không liên quan.
+//
+// Trả về số tác vụ đã chạy, để người gọi ghi số đo mà không phải đoán.
+func (scheduler *TaskScheduler) RunCombatLane(snapshot TaskSnapshotView, now time.Time) int {
+	if scheduler == nil || scheduler.graphErr != nil || len(scheduler.combatLane) == 0 {
+		return 0
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	// Sao ra bộ đệm riêng: readyTasks dùng chung readyScratch, mà bộ lập lịch
+	// sẽ gọi lại nó ngay sau làn này. Đọc trên một mảng vừa bị ghi đè là lỗi im
+	// lặng đúng loại khó tìm nhất.
+	candidates := scheduler.readyTasks(now)
+	lane := scheduler.combatScratch[:0]
+	if cap(lane) < len(candidates) {
+		lane = make([]TaskID, 0, len(candidates))
+	}
+	for _, id := range candidates {
+		if scheduler.combatLane[id] {
+			lane = append(lane, id)
+		}
+	}
+	scheduler.combatScratch = lane
+
+	executed := 0
+	for _, id := range lane {
+		state := cloneTaskRuntimeState(scheduler.states[id])
+		if scheduler.executeTask(id, state, snapshot, now) {
+			executed++
+		}
+	}
+	return executed
+}
+
+// executeTask chạy đúng một bước có biên của một tác vụ: xin lease, gọi Step,
+// áp kết quả, nhả lease, ghi chuyển trạng thái.
+//
+// Tách khỏi vòng chọn để hai người gọi — lượt việc vặt và làn chiến đấu — dùng
+// CHUNG một thân thực thi. Sao chép thân này ra chỗ thứ hai là cách chắc chắn
+// nhất để hai bên lệch nhau ở hàng rào watchdog, sổ lease hoặc log chuyển
+// trạng thái.
+//
+// Trả về false khi không xin được lease — người gọi tự quyết định đi tiếp hay
+// dừng.
+func (scheduler *TaskScheduler) executeTask(id TaskID, state TaskRuntimeState,
+	snapshot TaskSnapshotView, now time.Time) bool {
+
+	acquired, _ := scheduler.acquireLeases(id, state.Generation, state.RequiredLeases, now)
+	if !acquired {
+		return false
+	}
+
+	preStepState := cloneTaskRuntimeState(state)
+	state.Status = TaskStatusRunning
+	state.SnapshotWakePending = false
+	state.TriggerReason = "selected"
+	state.BlockReason = ""
+	state.LastAttemptAt = now
+	scheduler.syncTaskLeases(&state)
+	stepLeases := taskLeaseSummary(state)
+	scheduler.states[id] = cloneTaskRuntimeState(state)
+	finishLogScope := func() {}
+	if scopedLog, ok := scheduler.log.(taskScopeLogger); ok {
+		finishLogScope = scopedLog.BeginTaskScope(string(id), state.Generation)
+	}
+	defer finishLogScope()
+
+	registration := scheduler.registrations[id]
+	scheduler.stepCounts[id].Add(1)
+	result := callTaskStep(registration.Step, TaskStepContext{
+		TaskContext: TaskContext{
+			Now: now, Snapshot: snapshot, State: scheduler.callbackState(state),
+		},
+		Leases: scheduler.leases,
+	})
+
+	oldState := cloneTaskRuntimeState(state)
+	state = applyTaskStepResult(state, result)
+	if state.Status == TaskStatusWaitingReceipt || state.Status == TaskStatusWaitingSnapshot {
+		// Retention is an explicit post-step contract. Nil and an empty slice both
+		// mean that the wait releases every lease.
+		state.RequiredLeases = cloneLeaseKinds(result.RetainLeases)
+	}
+	if state.Status == "" || state.Status == TaskStatusRunning {
+		state.Status = TaskStatusReady
+		if state.TriggerReason == "" {
+			state.TriggerReason = "bounded_step_complete"
+		}
+	}
+	applyTaskRecheckCadence(registration.Definition, &state, now)
+	normalizeTaskOutcome(oldState, &state, now,
+		scheduler.character+":"+string(state.TaskID))
+	updateTaskRetryFence(oldState, &state, now)
+	updateTaskOperationFence(registration.Definition, oldState, &state,
+		taskRecheckRevision(snapshot, registration.Definition), now)
+
+	retain := result.RetainLeases
+	if state.Status != TaskStatusWaitingReceipt && state.Status != TaskStatusWaitingSnapshot {
+		retain = nil
+	}
+	scheduler.releaseExcept(id, retain)
+	scheduler.syncTaskLeases(&state)
+	updateTaskWaitingSince(preStepState, &state, now)
+	scheduler.states[id] = cloneTaskRuntimeState(state)
+	// RUNNING remains an internal state and a sampling signal, but one bounded
+	// step now emits only its externally useful pre-step -> outcome transition.
+	scheduler.logTransition(preStepState, state, now)
+	scheduler.notifyFatalTransition(preStepState, state)
+	if scheduler.log != nil && taskStepOutcomeWorthLogging(preStepState, state) {
+		scheduler.log.Event("TASK_STEP_OUTCOME",
+			"task_id", id,
+			"generation", state.Generation,
+			"old_status", preStepState.Status,
+			"new_status", state.Status,
+			"trigger_reason", state.TriggerReason,
+			"block_reason", state.BlockReason,
+			"executed_with_leases", stepLeases,
+			"retained_leases", taskLeaseSummary(state),
+			"pending_operation", state.PendingOperation,
+			"receipt", state.Receipt,
+			"result", state.Result,
+			"next_eligible_at", formatTaskTime(state.NextEligibleAt))
+	}
+	return true
 }
 
 func hasLeaseKind(kinds []LeaseKind, want LeaseKind) bool {

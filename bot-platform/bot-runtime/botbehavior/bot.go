@@ -236,6 +236,22 @@ type Bot struct {
 	phase6LeaderHitAt             time.Time
 	phase6RotationReadyAt         map[int32]time.Time
 	phase6RotationLastCastLevel   map[int32]int32
+	phase6RotationLastCastMounted map[int32]bool
+	// rescue giữ chát cứu hộ: bên phát (chốt một tin mỗi map) và bên nhận.
+	rescue rescueState
+	// phase6InRangeNpcID / phase6InRangeAt là mốc "mục tiêu vào tầm" — nửa đầu
+	// của phép đo độ trễ ra chiêu. Nửa sau là COMBAT_CAST_SENT.
+	//
+	// Vì sao phải đo: tiêu chí nghiệm thu Task 1 là p90 từ lúc mục tiêu vào tầm
+	// đến lúc gói chiêu đi < 1 giây, mà hiện KHÔNG có mốc nào cho vế đầu. Cảm
+	// nhận "chậm 10-15 giây" không kiểm chứng được, và sau khi tách lõi chiến
+	// đấu ra khỏi TaskScheduler thì cũng không có gì để so trước/sau.
+	//
+	// Mốc gắn với ĐÚNG MỘT npc id: đổi mục tiêu là đổi mốc. Rời tầm thì xoá,
+	// nên một mục tiêu chạy ra chạy vào sinh nhiều mốc — đúng ý, vì mỗi lần vào
+	// tầm là một cơ hội ra đòn riêng.
+	phase6InRangeNpcID uint32
+	phase6InRangeAt    time.Time
 	phase6RotationRulesData       *gsfightplan.Data
 	phase6RotationRulesFaction    uint8
 	phase6RotationRulesRoute      uint8
@@ -302,8 +318,6 @@ type Bot struct {
 	// nhận — aura phải bật lại gần như tức thì sau hồi sinh.
 	phase6AuraPendingLifecycle uint64
 	phase6ThrottleSequence     uint64
-	phase6DefenseDedupe        phase6DefenseDedupeKey
-	phase6DefenseDedupeAt      time.Time
 	phase8CheckpointPending    Phase8Checkpoint
 	phase8CheckpointPendingSet bool
 	phase8CheckpointRestored   bool
@@ -691,8 +705,13 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 	}
 	if packet.Protocol == gsprotocol.S2CChat {
 		message, parseErr := gschat.Parse(packet)
-		if parseErr == nil && b.worldBoss != nil {
-			b.worldBoss.HandleChat(message, now)
+		if parseErr == nil {
+			if b.worldBoss != nil {
+				b.worldBoss.HandleChat(message, now)
+			}
+			// Lời gọi cứu đọc TRƯỚC ChatController: nó là lệnh của hạm đội, không
+			// phải một câu hội thoại, và không được rơi vào hàng đợi trả lời.
+			b.noteRescueChat(message, now)
 		}
 	}
 	if packet.Protocol == gsprotocol.S2CChat && b.chat != nil {
@@ -1833,6 +1852,25 @@ func (b *Bot) Tick(now time.Time) {
 	}
 	blocksNewItemWork := b.planner != nil && !activityOwnsRole && !activityReserved && !defensePriority &&
 		!onboardingBlocked && b.planner.BlocksNewItemWork(now)
+	// LÀN CHIẾN ĐẤU CHẠY TRƯỚC, MỖI NHỊP, KHÔNG ĐIỀU KIỆN.
+	//
+	// Đây là chỗ bot thôi coi PK như một việc vặt. Client kiểm chiến đấu mỗi
+	// khung hình và không xin phép ai (AutoAi::PlayerCanAttack, kautoai.cpp:1045);
+	// bot trước đây để PK xếp hàng cùng chế đồ, mua bán và onboarding, nên mỗi
+	// nhịp chỉ một trong số đó được chạy.
+	//
+	// Đặt TRƯỚC khối dưới, không phải trong một nhánh của nó: mọi cổng ở dưới —
+	// planner giữ nhân vật, làn vật phẩm bận, giao dịch đang bay — đều là lý do
+	// hoãn VIỆC VẶT, không phải lý do ngừng đánh trả. Đặt vào trong là dựng lại
+	// đúng cái nó vừa gỡ.
+	//
+	// Làn vẫn tôn trọng lease và NextEligibleAt: chân vẫn không bị hai nơi điều
+	// khiển, và sàn nhịp ra chiêu vẫn nguyên. Xem TaskScheduler.RunCombatLane.
+	b.scheduler.RunCombatLane(snapshot, now)
+	if b.sessionRecoveryReason != "" {
+		return
+	}
+
 	if skillBlocking {
 		b.mover.ResetMovement(now, "skill_alloc")
 		// Aura selection only changes server-side aura state. Let exactly this

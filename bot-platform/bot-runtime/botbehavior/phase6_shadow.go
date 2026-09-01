@@ -101,6 +101,19 @@ func (b *Bot) registerPhase6ShadowTasks() error {
 				return b.stepPhase6LifecycleShadow(taskID, context)
 			},
 			Recover: recover,
+			// Chọn mục tiêu là một BƯỚC của lõi chiến đấu, không phải việc vặt.
+			// Để nó trong hàng đợi chung thì cast và approach vẫn phải chờ nó
+			// tới lượt mới có mục tiêu để dùng — tức vẫn còn đúng cái nút thắt
+			// mà làn riêng sinh ra để gỡ, chỉ lùi lại một bước.
+			//
+			// An toàn để chạy mỗi nhịp: nó không giữ lease nào
+			// (RequiredLeases rỗng ở trên) và chỉ công bố một đề xuất chỉ-đọc.
+			//
+			// Ba tác vụ vòng đời còn lại (chết / hồi sinh / dựng lại sau hồi
+			// sinh) KHÔNG vào làn ở Task 1. Chúng thuộc Task 2 cùng với hồi
+			// sinh, và đổi nhịp của chúng trước khi có đường hồi sinh thật chỉ
+			// làm nhiễu số đo.
+			CombatLane: id == TaskIDFutureCombatTargetSelect,
 		}); err != nil {
 			return err
 		}

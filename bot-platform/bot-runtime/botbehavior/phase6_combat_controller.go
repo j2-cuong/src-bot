@@ -182,11 +182,13 @@ func (b *Bot) registerPhase6CombatApproachTask() error {
 		Definition: definition,
 		Reconcile:  b.reconcilePhase6CombatApproach,
 		Step:       b.stepPhase6CombatApproach,
+		CombatLane: true,
 	})
 }
 
 // phase6ApproachRangeMPS là khoảng cách mà nhánh TIẾN VÀO phải đi tới, tính
-// theo biên an toàn 90% của client gốc.
+// theo biên an toàn 90% của client gốc (libscriptfuns_ai.cpp:69; server thì kiểm
+// ở đúng 100% — xem hai vế ở phase6ClientCastRangeMPS).
 //
 // Không dùng thẳng tầm của chiêu đang sẵn sàng. Chiêu sẵn sàng chỉ nói "đứng
 // đây bắn được cái này"; chỗ đứng phải trả lời "đứng đây thì chạy được CẢ vòng
