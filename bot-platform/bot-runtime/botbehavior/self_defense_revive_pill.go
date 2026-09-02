@@ -33,7 +33,15 @@ import (
 
 const (
 	// revivePillCount là số cục xin cho mỗi vụ PK.
-	revivePillCount = 20
+	//
+	// PHẢI ≤ TRẦN CỦA CẢ HAI PHÍA, và cả hai đều chốt 5:
+	// grantqueue.MaxCountPerRequest = 5, và bot_item_grant.lua:56
+	// tb.nMaxCount = 5. Giá trị cũ là 20, tức mọi lời xin đều bị hàng đợi trả
+	// lỗi "số lượng phải trong khoảng 1..5" TRƯỚC KHI chạm tới server — tính
+	// năng thuốc hồi sinh chưa từng cấp được một cục nào. Đo trên log
+	// 02/09/2026: 115 dòng PK_REVIVE_PILL_GRANT_FAIL, 0 dòng
+	// PK_REVIVE_PILL_REQUESTED.
+	revivePillCount = 5
 
 	// Cửu Chuyển Tục Mệnh Hoàn — setting/item/001/other/scriptitem.txt dòng 356.
 	// Genre 18 / Detail 1 / Particular 218 / Level 1, ClassName jiuzhuanxumingwan.
@@ -76,6 +84,13 @@ func (b *Bot) requestRevivePills(now time.Time) {
 		// Không thử lại theo đồng hồ. Lần bị đánh sau trên một map khác là cơ hội
 		// tiếp theo, và một vòng thử lại ở đây chỉ đổ thêm yêu cầu vào hàng đợi
 		// đúng lúc hạm đội đang bận nhất.
+		//
+		// Chốt phải đóng Ở ĐÂY chứ không chỉ ở nhánh thành công. Bản trước chỉ
+		// ghi revivePillMapID khi xin được, nên một lời xin hỏng được lặp lại ở
+		// MỌI nhịp — đúng như ghi chú ngay trên nói là không được làm. Đo trên
+		// log 02/09/2026: 9 nhân vật sinh 115 dòng lỗi, riêng MộDungPhục 9 dòng
+		// trong 14 giây, đều trên cùng một map.
+		b.revivePillMapID = mapID
 		b.log.Error("PK_REVIVE_PILL_GRANT_FAIL", "map_id", mapID, "error", err)
 		return
 	}

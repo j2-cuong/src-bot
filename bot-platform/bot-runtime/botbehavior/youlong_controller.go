@@ -201,6 +201,10 @@ type YoulongController struct {
 	day     string
 	doneFor string
 
+	// deadEndLoggedFor là ngày đã ghi dòng "thành phố xuất phát không có map Du
+	// Long". Một dòng mỗi ngày là đủ: đó là hằng số cấu hình, không phải sự kiện.
+	deadEndLoggedFor string
+
 	// used/limit là ảnh chụp sổ server ở lần INSPECT gần nhất. usedCursor là con
 	// số dùng cho chốt so-rồi-mới-ghi của lệnh đang bay.
 	used        int32
@@ -417,6 +421,41 @@ func (controller *YoulongController) Reconcile(context TaskContext) TaskEvaluati
 			youlongDailyRunBudget {
 			return youlongEvaluation(TaskStatusDoneForPeriod, "youlong_daily_budget_spent", "",
 				time.Time{}, day)
+		}
+		// THÀNH PHỐ NGÕ CỤT PHẢI KẾT THÚC, KHÔNG ĐƯỢC THỬ LẠI MÃI.
+		//
+		// Kiểm lại từ chính cấu hình máy chủ, không từ tài liệu
+		// (Gamecenter/setting/worldset.txt cột GAMESVR_SET_9 + youlongmibao_mapid.txt):
+		// 28 map Du Long 1665–1692 chia đúng 4 map cho mỗi GS1..GS7, GS8 và GS9
+		// không nhận map nào; mà map 8 (Ba Lăng Huyện) và map 22 (Thiên Vương
+		// Bang) là hai thành phố DUY NHẤT nằm trên GS8. Mọi thành phố còn lại
+		// (1..7, 23..29) đều nằm trên một GS có map Du Long.
+		//
+		// Vì Battle/tbYouManager:FindMap chỉ nhận map thoả SubWorldID2Idx >= 0 —
+		// tức map phải nằm trên CHÍNH GameServer nhân vật đang đứng — nhân vật
+		// trú ở map 8 bị từ chối VĨNH VIỄN, không phải vì hết chỗ.
+		//
+		// Bản trước biết điều đó (nó ghi hẳn YOULONG_TOWN_HAS_NO_ROOMS kèm gợi ý
+		// "doi thanh pho xuat phat") nhưng vẫn chỉ lùi hạn rồi thử lại, nên
+		// nhiệm vụ không bao giờ rời trạng thái "đang dở". Hậu quả KHÔNG dừng ở
+		// Du Long: nó là một cổng tiến trình cá nhân, nên luyện cấp bị chặn bằng
+		// training_admission_invalid:personal_progression_pending_YOULONG_FAST_COMPLETE
+		// và DAILY_BLESSING_PRAY bị park bằng
+		// item_workflow_owned_by:YOULONG_FAST_COMPLETE.
+		//
+		// Đo trên log 02/09/2026: 18 nhân vật của ba PT (PT008, PT098, PT128)
+		// đứng nguyên ở map 8 suốt phiên với 0 dòng TRAINING_SPOT_PLAN — đúng
+		// "một đám bang Hắc Minh ở tiền trang Ba Lăng Huyện mà không làm gì
+		// luôn" (mục 6) và "VânSơn không đi du long luôn" (mục 5).
+		//
+		// Chốt theo HomeMapID chứ không theo map đang đứng: câu hỏi là "chỗ xuất
+		// phát của nhân vật này có cửa không", và nó phải trả lời được cả khi
+		// nhân vật đang ở bãi luyện cấp — nếu không thì mỗi lần về thành lại thử
+		// lại từ đầu.
+		if name, dead := youlongTownHasNoRooms(controller.homeTownMapID()); dead {
+			controller.markDeadEndTown(day, name)
+			return youlongEvaluation(TaskStatusDoneForPeriod, "youlong_home_town_has_no_rooms",
+				"", time.Time{}, day)
 		}
 	}
 	if controller.phase != youlongIdle {
@@ -1352,6 +1391,37 @@ func youlongMap(mapID int32) bool {
 // townMapID trả về id bản mẫu map nhân vật đang đứng, 0 khi chưa biết. Dùng để
 // log phân bố lượt Du Long theo thành phố — mỗi thành phố nằm trên một
 // GameServer, và chính GameServer đó quyết định có bao nhiêu map mật thất.
+// homeTownMapID là thành phố XUẤT PHÁT đã khai cho nhân vật, không phải map nó
+// đang đứng. Xem chốt ngõ cụt trong Reconcile để biết vì sao phải là mốc bền.
+func (controller *YoulongController) homeTownMapID() int32 {
+	if controller == nil || controller.bot == nil {
+		return 0
+	}
+	return controller.bot.config.HomeMapID
+}
+
+// markDeadEndTown ghi đúng MỘT dòng cho mỗi ngày, và ghi ở mức error để người
+// vận hành thấy được danh sách nhân vật cần đổi "Khu vực thường trú".
+//
+// Đây là hỏng hóc về CẤU HÌNH HẠM ĐỘI, không phải hỏng hóc của phiên: cách duy
+// nhất để nhân vật này chạy được Du Long là khai chỗ xuất phát nằm trên GS1..GS7
+// (mọi thành phố trừ map 8 và map 22). Bot không tự đổi chỗ trú vì đó cũng là
+// mốc về nhà, mốc bãi luyện và mốc tổ đội của cả PT.
+func (controller *YoulongController) markDeadEndTown(day, town string) {
+	if controller == nil || controller.bot == nil {
+		return
+	}
+	if controller.deadEndLoggedFor == day {
+		return
+	}
+	controller.deadEndLoggedFor = day
+	controller.bot.log.Error("YOULONG_TOWN_HAS_NO_ROOMS", "day", day,
+		"town_map_id", controller.homeTownMapID(), "town", town,
+		"decision", "done_for_period",
+		"hint", "GameServer cua thanh pho nay khong host map Du Long nao; doi Khu vuc thuong tru sang thanh pho tren GS1..GS7",
+		"outbound", false)
+}
+
 func (controller *YoulongController) townMapID() int32 {
 	if controller == nil || controller.bot == nil || controller.bot.world == nil {
 		return 0

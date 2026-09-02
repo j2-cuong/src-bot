@@ -83,7 +83,34 @@ const (
 )
 
 const (
-	mountActionHardTimeout  = 30 * time.Second
+	mountActionHardTimeout = 30 * time.Second
+
+	// moverRequiredMountAttemptCap là số lần xin lên ngựa tối đa cho MỘT chuyến
+	// đi, kể cả chuyến khai requireMounted. Quá mốc thì đi bộ.
+	//
+	// CƯỠI NGỰA LÀ TỐI ƯU TỐC ĐỘ, KHÔNG PHẢI ĐIỀU KIỆN ĐÚNG SAI.
+	//
+	// Bản trước để nhánh requireMounted thử lại VÔ HẠN — ghi chú ở
+	// continueAfterMount nói thẳng "only an explicit GoToMounted journey keeps
+	// retrying". Nhưng lease MOVEMENT bị giữ suốt quãng đó, và một task giữ
+	// lease di chuyển thì chặn luôn cả làn đánh: bộ chọn mục tiêu trả
+	// block_reason=movement_transaction:<task>:<op>, mà nhánh xuống ngựa
+	// (phase6CastNeedsDismount) chỉ mở khi lý do đúng bằng "combat_mounted".
+	// Nên hỏng một lệnh lên ngựa = nhân vật vừa không đi, vừa không đánh, vừa
+	// không xuống được ngựa.
+	//
+	// Đo trên log 02/09/2026: 336 trong 389 dòng MOVE_LEASE_STALLED mang
+	// mover_state=mounting và TẤT CẢ đều lease_owner=FUTURE_TRAIN_REPEAT, dài
+	// tới stall_ms=211187 — đúng 6 vòng (hạn cứng 30 giây + giãn cách 5 giây)
+	// trước khi watchdog 240 giây dọn. MộDungPhục kẹt như thế từ 20:26:02 tới
+	// 20:31:02. Cùng lúc, đội trưởng TiêuPhong có 62/137 dòng PK_IDLE mang
+	// block_reason=movement_transaction:FUTURE_TRAIN_REPEAT:training_wander và
+	// ngồi trên ngựa 56/60 mẫu — đúng mục 3.
+	//
+	// Ba lần là đủ để phân biệt "gói rơi" với "không cưỡi được": ba lần hụt
+	// nghĩa là server im lặng có hệ thống (thường là chưa mặc ngựa), và lúc đó
+	// đi bộ về đích còn hơn đứng yên.
+	moverRequiredMountAttemptCap = 3
 	dismountAckHardTimeout  = 15 * time.Second
 	deferredLegHardTimeout  = 10 * time.Second
 	selfSnapshotHardTimeout = 15 * time.Second
@@ -254,6 +281,10 @@ type Mover struct {
 	// requireMounted is reserved for explicit GoToMounted journeys. Ordinary
 	// travel may fall back to running when the server does not acknowledge riding.
 	requireMounted bool
+	// mountAttempts đếm số lần đã xin lên ngựa cho CHUYẾN ĐI hiện tại. Reset ở
+	// mỗi hành trình mới và mỗi lần server xác nhận đã cưỡi. Xem
+	// moverRequiredMountAttemptCap.
+	mountAttempts int
 	// shortJourney ghi rằng chuyến hiện tại ngắn hơn moverMountDistanceFloor,
 	// nên nó đi bộ và KHÔNG nhả ý định đứng dưới đất. Xem goTo.
 	shortJourney bool
@@ -349,6 +380,7 @@ func (m *Mover) Handle(protocol uint8, payload []byte) bool {
 	if mounted {
 		// Server đã xác nhận nên lần lỗi trước không còn ý nghĩa. Nếu ACK tới muộn
 		// trong lúc đang chờ retry thì Tick kế tiếp vẫn xuất phát ngay.
+		m.mountAttempts = 0
 		m.mountRetryAt = time.Time{}
 		m.dismountRequestedAt = time.Time{}
 		m.mountDeadline = time.Time{}
@@ -392,6 +424,7 @@ func (m *Mover) ObservePlayerMountSync(protocol uint8, payload []byte, selfNPCID
 	m.mountedKnown = true
 	m.mountSnapshotUnknownSince = time.Time{}
 	if mounted {
+		m.mountAttempts = 0
 		m.mountRetryAt = time.Time{}
 		m.waitingMountAck = false
 		m.mountSendPending = false
@@ -887,8 +920,21 @@ func (m *Mover) goDirect(now time.Time, from, destination mapdata.Point, reason 
 	return true
 }
 
+// mountStillRequired cho biết chuyến đi này CÒN được phép đứng chờ ngựa không.
+//
+// Tách khỏi requireMounted vì hai câu hỏi khác nhau: requireMounted nói "chuyến
+// này muốn cưỡi", còn hàm này nói "đã thử đủ chưa". Hết ngân sách thì đi bộ —
+// xem moverRequiredMountAttemptCap để biết vì sao chờ vô hạn lại chặn cả việc
+// đánh.
+func (m *Mover) mountStillRequired() bool {
+	return m != nil && m.requireMounted && m.mountAttempts < moverRequiredMountAttemptCap
+}
+
 // beginJourney lên ngựa trước khi xuất phát.
 func (m *Mover) beginJourney(now time.Time) {
+	// Ngân sách xin ngựa thuộc về CHUYẾN ĐI, không thuộc về phiên: mỗi hành
+	// trình mới lại được ba lần thử.
+	m.mountAttempts = 0
 	// Chuyến ngắn mà đang đứng dưới đất thì chạy thẳng, không gửi lệnh ngựa.
 	// Xem moverMountDistanceFloor. GoToMounted (requireMounted) vẫn được cưỡi:
 	// cú lui khi sắp chết cần tốc độ chứ không cần tiết kiệm gói.
@@ -930,7 +976,7 @@ func (m *Mover) beginJourney(now time.Time) {
 			m.nextAction = m.mountRetryAt
 			return
 		}
-		if m.requireMounted {
+		if m.mountStillRequired() {
 			m.startMountDeadline(now, now)
 			m.setState(now, stateMounting, "mount_retry_backoff")
 			m.nextAction = m.mountRetryAt
@@ -945,7 +991,7 @@ func (m *Mover) beginJourney(now time.Time) {
 		if m.mountSendPending {
 			return
 		}
-		if m.requireMounted {
+		if m.mountStillRequired() {
 			m.nextAction = now.Add(m.mountRetryDelay())
 			m.mountRetryAt = m.nextAction
 			return
@@ -993,10 +1039,19 @@ func (m *Mover) continueAfterMount(now time.Time) {
 			"reason", "no_confirm_from_server",
 			"retry_ms", m.mountRetryDelay().Milliseconds(),
 			"required", m.requireMounted,
+			"attempts", m.mountAttempts,
+			"attempt_cap", moverRequiredMountAttemptCap,
 			"hint", "nhân vật có thể chưa mặc ngựa")
-		if !m.requireMounted {
+		if !m.mountStillRequired() {
+			// Hết ngân sách xin ngựa (hoặc chuyến này vốn không đòi cưỡi): đi bộ.
+			// Đứng chờ tiếp là giữ lease MOVEMENT, mà giữ lease MOVEMENT là chặn
+			// luôn cả làn đánh — xem moverRequiredMountAttemptCap.
 			m.mountDeadline = time.Time{}
-			m.setState(now, stateMoving, "mount_optional_timeout")
+			reason := "mount_optional_timeout"
+			if m.requireMounted {
+				reason = "mount_required_attempts_exhausted"
+			}
+			m.setState(now, stateMoving, reason)
 			m.sendLeg(now)
 			return
 		}
@@ -1084,6 +1139,7 @@ func (m *Mover) requestMount(now time.Time, reason string) bool {
 	m.mountRetryAt = time.Time{}
 	m.mountRequestedAt = now
 	m.waitingMountAck = true
+	m.mountAttempts++
 	// The ACK watchdog starts only after bytes were accepted by the sender.
 	// Admission throttling is not an in-flight mount operation.
 	m.startMountDeadline(now, now)

@@ -721,9 +721,25 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 			// Lời gọi cứu và lời xin vào tộc đọc TRƯỚC ChatController: chúng là
 			// LỆNH, không phải câu hội thoại, và không được rơi vào hàng đợi trả
 			// lời tự động.
-			b.noteRescueChat(message, now)
-			b.notePlayerKinRequest(message, now)
-			b.notePartyHandoverRequest(message, now)
+			rescue := b.noteRescueChat(message, now)
+			kin := b.notePlayerKinRequest(message, now)
+			party := b.notePartyHandoverRequest(message, now)
+			// MỘT CÂU CHÁT MẬT KHÔNG KHỚP LỆNH NÀO PHẢI ĐỂ LẠI DẤU VẾT.
+			//
+			// Ba nhánh trên trả false rồi thoát mà không ghi gì, nên khi người
+			// vận hành gõ sai từ khoá thì log sạch trơn — không phân biệt được
+			// "gói không tới" với "gói tới nhưng không khớp". Lượt 02/09/2026 có
+			// 0 dòng CHAT_* trên cả 300 nhân vật, và chính khoảng trắng đó làm
+			// không kết luận nổi điều gì.
+			//
+			// Chỉ ghi cho chát MẬT: gói đó đã tới đúng một người nên mỗi câu ra
+			// đúng một dòng. Kênh chung thì không, vì một câu tới cả bang.
+			if message.Command == gschat.CommandPrivate && !rescue && !kin && !party {
+				b.log.Event("CHAT_COMMAND_NO_MATCH", "sender", message.Sender,
+					"source_player_id", message.SourcePlayerID,
+					"words", chatCommandWordCount(message.Text),
+					"accepted", "tộc|toc|pt", "outbound", false)
+			}
 		}
 	}
 	if packet.Protocol == gsprotocol.S2CChat && b.chat != nil {
@@ -1085,6 +1101,39 @@ func (b *Bot) handleNpcDiscovery(packet gsprotocol.Packet, now time.Time) {
 	b.npcRequests[id] = npcSnapshotRequest{}
 }
 
+// requestAttackerIdentity xếp hàng xin ảnh chụp đầy đủ của một npc VỪA ĐÁNH bot
+// hoặc đồng đội.
+//
+// Khác handleNpcDiscovery ở đúng một điểm, và đó là điểm quan trọng: nó KHÔNG
+// hỏi npcSnapshotConsumerActive. Hàm kia là hàng rào chống bão gói cho đường
+// khám phá thường — "đang có ai dùng được danh tính này không". Ở đây câu trả
+// lời luôn là có: bot vừa ăn một chiêu từ id này, và cả đường đánh trả lẫn
+// đường bỏ chạy đều đang chờ đúng cái Kind mà chỉ gói 78 mang tới.
+//
+// Vẫn giữ nguyên mọi chốt còn lại — trần số npc theo dõi, trần số lần thử, nhịp
+// thử lại, và ngân sách gói của sendNPCSnapshotRequest — nên nó không mở được
+// đường nào cho một bão gói.
+func (b *Bot) requestAttackerIdentity(id uint32, now time.Time) {
+	if b == nil || b.world == nil || b.npcRequests == nil {
+		return
+	}
+	if id == 0 || id == b.world.SelfID() || b.world.HasFullNpc(id) {
+		return
+	}
+	if request, pending := b.npcRequests[id]; pending {
+		if request.attempts >= maxNpcRequestAttempts || request.requestedAt.IsZero() ||
+			now.Sub(request.requestedAt) < npcRequestRetry {
+			return
+		}
+		request.requestedAt = time.Time{}
+		b.npcRequests[id] = request
+		return
+	} else if len(b.npcRequests) >= maxTrackedNpcRequests {
+		return
+	}
+	b.npcRequests[id] = npcSnapshotRequest{}
+}
+
 // visibleTeamLeader hỏi đúng câu mà Follower hỏi, và bằng đúng thước đo đó:
 // đội trưởng có đang ở CÙNG SubWorld với bot không. Xem visibleTeamLeader trong
 // follow.go về việc vì sao cờ Visible một mình không trả lời được câu này.
@@ -1394,6 +1443,20 @@ func (b *Bot) onDialog(payload []byte, now time.Time) {
 	owner := TaskID("")
 	if b.scheduler != nil {
 		owner = b.scheduler.Leases().DialogLease.Owner
+	}
+	// BÁO DANH TỐNG KIM PHẢI ĐỨNG TRƯỚC CHỐT pkTransportRestricted.
+	//
+	// Chốt đó bỏ MỌI hộp thoại trong suốt sự kiện PK, và chú thích của chính nó
+	// nói rõ ngoại lệ: "trong mỗi sự kiện PK, đường dịch chuyển liên map DUY
+	// NHẤT được phép là truyền tống phù vô hạn". Chuỗi báo danh chạy bằng đúng
+	// vật phẩm đó, và nó chạy đúng trong cửa sổ sự kiện — đặt sau chốt thì hộp
+	// thoại của nó bị vứt cùng với hộp thoại Càn Khôn Phù, và bot không bao giờ
+	// báo danh được.
+	//
+	// Đặt trước là an toàn: HandleSignupDialog tự trả false khi chuỗi thoại
+	// không đang chạy dở, nên nó không cướp hộp thoại của bất kỳ ai.
+	if b.tongKim != nil && b.tongKim.HandleSignupDialog(script, now) {
+		return
 	}
 	itemDialogOwner := owner == TaskIDDailyBlessing || owner == TaskIDOpenGoldenFortuneBags
 	if b.pkTransportRestricted(now) && !itemDialogOwner {

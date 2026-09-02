@@ -67,10 +67,29 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 	position := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
 
 	if tongKimInRearCamp(camp, position) {
-		// CỔNG ĐÒI TỔ ĐỘI. tbCampBase:_BaseToOuter trả về ngay với hộp thoại
-		// "BẠN PHẢI CÓ TỔ ĐỘI ĐỂ RA KHỎI ĐẠI DOANH" khi GetTeamMemberList() rỗng.
-		// Đi tới cổng lúc chưa có đội chỉ tốn một hộp thoại rồi đứng lại.
+		// CỔNG ĐÒI TỔ ĐỘI. tbCampBase:_BaseToOuter (battle_trap.lua:69) trả về
+		// ngay với hộp thoại "BẠN PHẢI CÓ TỔ ĐỘI ĐỂ RA KHỎI ĐẠI DOANH" khi
+		// GetTeamMemberList() rỗng. Đi tới cổng lúc chưa có đội chỉ tốn một hộp
+		// thoại rồi đứng lại.
+		//
+		// TỔ ĐỘI PHẢI LÀ PT CẤU HÌNH, KHÔNG ĐƯỢC TỰ LẬP MỘT ĐỘI KHÁC.
+		//
+		// Đường lập đội đã có sẵn và đúng: Coordinator.planConfiguredTeam —
+		// chỉ đội trưởng cấu hình mới tạo, mời thành viên theo tên, và người lạ
+		// trong danh sách thì chuyển sang team_manual. Chờ ở đây là chờ ĐÚNG
+		// đường đó, không được đi tắt bằng một tổ đội một người: server chấp
+		// nhận, nhưng nó phá cấu hình PT và làm hỏng đội hình chiến đấu.
+		//
+		// Vì sao lượt 02/09/2026 chờ mãi: chỉ 41/300 nhân vật tới được chiến
+		// trường, nên đồng đội của một PT gần như không bao giờ có mặt đủ để
+		// đội hình dựng lên. Gốc nằm ở báo danh — xem chốt đã sửa trong
+		// bot_tongkim.lua : tb:Register. Sửa xong báo danh thì cả PT vào cùng
+		// nhau và đường lập đội cấu hình tự chạy.
+		//
+		// Đây cũng là lý do bot đứng im lúc 21:00: cổng "chờ giờ mở PK" nằm
+		// PHÍA SAU cổng này, nên nó chưa bao giờ được chạm tới.
 		if !controller.tongKimInParty() {
+			controller.noteRearCampGateBlocked(context.Now)
 			return TaskEvaluation{Status: TaskStatusWaitingExternal,
 				TriggerReason:  "tong_kim_gate_requires_party",
 				BlockReason:    "rear_camp_gate_needs_team",
@@ -230,6 +249,66 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 
 // tongKimInParty đọc tổ đội bằng đúng thước mà server dùng ở cổng:
 // GetTeamMemberList() phải trả về danh sách khác rỗng.
+// noteRearCampGateBlocked ghi ra ĐÚNG lý do nhân vật còn đứng trong Hậu Doanh.
+//
+// VÌ SAO PHẢI LÀ MỘT SỰ KIỆN RIÊNG, KHÔNG DỰA VÀO TASK_STATE_CHANGE.
+//
+// Cổng này chỉ lộ ra qua block_reason=rear_camp_gate_needs_team trên
+// TASK_STATE_CHANGE, mà TASK_STATE_CHANGE nay đã chuyển sang lấy mẫu khi hạm
+// đội lớn (xem clampLogVolumeToFleetSize). Không có dòng riêng thì lượt soak
+// sau sẽ MẤT HẲN bằng chứng của mục 9 — đúng cái bẫy "thiếu một dòng log không
+// chứng minh code path không chạy".
+//
+// Số đo của lượt 02/09/2026: 41 nhân vật vào được chiến trường map 1638, và CẢ
+// 41 dừng ở đây với 0 dòng tong_kim_gate_rest và 0 dòng
+// tong_kim_leave_rear_camp — tức không một ai qua nổi cổng đầu tiên. Chốt bên
+// server là tbCampBase:_BaseToOuter (mission/battle/battle_trap.lua:69):
+// GetTeamMemberList() rỗng thì trả hộp thoại rồi thôi.
+//
+// Nguyên nhân gốc nằm ở TRÊN: chỉ 41 trong 300 nhân vật tới được chiến trường,
+// nên đồng đội của một PT gần như không bao giờ có mặt đủ để lập đội. Dòng này
+// là thước đo để lượt sau phân biệt "không có đồng đội ở đây" với "có đồng đội
+// mà không lập được đội" — team_size và members_here trả lời đúng câu đó.
+//
+// Ghi mỗi tongKimGateLogInterval một dòng cho mỗi nhân vật: cổng được hỏi lại
+// mỗi tongKimMovePollInterval, mà một trận kéo dài hàng chục phút.
+func (controller *TongKimController) noteRearCampGateBlocked(now time.Time) {
+	if controller == nil || controller.bot == nil {
+		return
+	}
+	if !controller.rearCampGateLoggedAt.IsZero() &&
+		now.Sub(controller.rearCampGateLoggedAt) < tongKimGateLogInterval {
+		return
+	}
+	controller.rearCampGateLoggedAt = now
+	teamSize, membersHere := 0, 0
+	if controller.bot.team != nil {
+		members := controller.bot.team.Members()
+		teamSize = len(members)
+		if controller.bot.world != nil {
+			for _, member := range members {
+				if member.PlayerID == 0 {
+					continue
+				}
+				if _, visible := controller.bot.world.EntityByPlayerID(member.PlayerID); visible {
+					membersHere++
+				}
+			}
+		}
+	}
+	waited := time.Duration(0)
+	if !controller.rearCampSince.IsZero() {
+		waited = now.Sub(controller.rearCampSince)
+	}
+	controller.bot.log.Event("TONG_KIM_REAR_CAMP_GATE_BLOCKED",
+		"reason", "rear_camp_gate_needs_team",
+		"team_size", teamSize, "members_here", membersHere,
+		"waited_seconds", int64(waited.Seconds()),
+		"map_id", controller.bot.world.MapTemplateID(),
+		"hint", "battle_trap.lua:_BaseToOuter doi GetTeamMemberList() khong rong",
+		"outbound", false)
+}
+
 func (controller *TongKimController) tongKimInParty() bool {
 	bot := controller.bot
 	if bot == nil || bot.team == nil {

@@ -467,7 +467,12 @@ func (controller *ChatController) Handle(packet gsprotocol.Packet, now time.Time
 	}
 	controller.queue(pending, now)
 	controller.counters.rxAccepted++
-	controller.logDebug("CHAT_RX_ACCEPTED",
+	// SUMMARY, KHÔNG PHẢI DETAIL. Đây là bằng chứng "gói chat CÓ tới bot", và
+	// nó phải đếm được trên TOÀN hạm đội chứ không trên một mẫu 32 phiên. Lượt
+	// 02/09/2026 ghi 0 dòng CHAT_* trên cả 300 nhân vật, mà với mức detail thì
+	// con số 0 đó không phân biệt được "không có gói nào tới" với "bot nhận gói
+	// nhưng phiên đó không nằm trong mẫu" — tức không kết luận được gì.
+	controller.logEvent("CHAT_RX_ACCEPTED",
 		"channel", chatRouteName(private, message.Channel), "command", message.Command,
 		"sender_hash", chatHash(peerKey), "source_player_id", message.SourcePlayerID, "bytes", message.WireBytes,
 		"intent", analysis.Intent, "confidence", analysis.Confidence, "grounded_kind", knowledge.Kind,
@@ -839,7 +844,12 @@ func (controller *ChatController) logReject(now time.Time, event string, keyValu
 		return
 	}
 	controller.lastReject = now
-	controller.logDebug(event, keyValues...)
+	// Cùng lý do như CHAT_RX_ACCEPTED: đây là nửa còn lại của câu trả lời "gói
+	// tới rồi thì chốt nào gạch nó" (CHAT_RX_REJECTED khi gói không phân tích
+	// nổi, CHAT_REPLY_DROPPED kèm reason khi gói hợp lệ nhưng bị lọc). Đã có
+	// chốt nhịp chatRejectLogInterval ở ngay trên nên mức summary không thành
+	// nguồn ngập log: mỗi controller chỉ ghi một dòng mỗi khoảng.
+	controller.logEvent(event, keyValues...)
 }
 
 func (controller *ChatController) emitStats(now time.Time) {

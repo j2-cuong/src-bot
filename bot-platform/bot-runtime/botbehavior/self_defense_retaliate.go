@@ -54,6 +54,12 @@ type selfDefenseRetaliation struct {
 	releasing        bool
 	releaseAttempts  int
 	announced        bool
+
+	// pendingNpcID là kẻ vừa nhắm chiêu vào bot hoặc đồng đội mà ảnh chụp thế
+	// giới CHƯA ĐỊNH DANH được. Xem notePendingAttack.
+	pendingNpcID uint32
+	pendingAt    time.Time
+	pendingMapID int32
 }
 
 // noteLocalAttack ghi nhận một đòn thù địch nhắm vào chính mình hoặc đồng đội.
@@ -105,6 +111,103 @@ func (d *selfDefenseController) noteLocalAttack(attackerNpcID, attackerPlayerID 
 	if d.bot.scheduler != nil {
 		d.bot.scheduler.RearmTask(TaskIDSelfDefense, "self_defense_local_attack")
 	}
+}
+
+// notePendingAttack ghi một kẻ tấn công mà thế giới CHƯA ĐỊNH DANH, rồi xin
+// server gửi ảnh chụp đầy đủ của nó.
+//
+// VÌ SAO PHẢI CÓ BƯỚC CHỜ NÀY, THAY VÌ BỎ QUA HOẶC ARM NGAY.
+//
+// Danh tính "người chơi hay quái" nằm ở Entity.Kind, mà Kind CHỈ được đặt bởi
+// gói 78 (gsworld.applyNpcSync). Gói 79/80 mang toạ độ và máu nhưng không mang
+// Kind. Server lại rải gói 78 theo vòng tròn mỗi khung hình một npc cho mỗi
+// region, nên một người chơi vừa bước tới đánh bot hoàn toàn có thể mang
+// Kind == 0 trong nhiều giây.
+//
+// Bản trước gặp Kind != 1 là `return` lặng lẽ, nên đúng dạng tấn công phổ biến
+// nhất — người lạ tiến vào rồi đánh — bị bỏ qua hoàn toàn: không đánh trả,
+// không khinh công, không gọi cứu, không xin thuốc hồi sinh.
+//
+// Đo trên log 02/09/2026, toàn hạm đội 300 nhân vật trong 39 phút: chỉ 18 dòng
+// SELF_DEFENSE_RETALIATION_STARTED, dồn vào 6 PT. PT044 (ShaoKahn) và PT004
+// (MộDungPhục) — hai PT người vận hành nói rõ là đã đánh — có ĐÚNG 0 dòng, và
+// PT044 cũng có 0 dòng COMBAT_SURVIVAL_* trong cả phiên dù đã uống 8 lần thuốc.
+// Cả PT004 chết sạch lúc 20:31:46–20:31:59 mà không một ai nhận ra mình bị đánh.
+//
+// Cũng KHÔNG được arm ngay khi chưa biết Kind: arm nghĩa là đổi chế độ PK và hạ
+// ngưỡng bỏ chạy xuống 600‰. Làm thế với một con quái vừa xuất hiện là bot tự
+// bật PK và bỏ chạy giữa bãi luyện cấp — đúng hành vi mà chốt Kind sinh ra để
+// chặn.
+//
+// Nên: ghi lại, xin ảnh chụp, và chờ. Gói 78 về mà Kind == 1 thì nâng thành kẻ
+// tấn công thật (resolvePendingAttack); Kind khác 1 thì vứt bỏ, vì đó là PvE
+// bình thường và làn đánh quái đã lo.
+func (d *selfDefenseController) notePendingAttack(attackerNpcID uint32, now time.Time) {
+	if d == nil || d.bot == nil || attackerNpcID == 0 || now.IsZero() {
+		return
+	}
+	if !d.bot.config.CombatShadow || !d.bot.config.CombatCast {
+		return
+	}
+	mapID := int32(0)
+	if d.bot.world != nil {
+		mapID = d.bot.world.MapTemplateID()
+	}
+	if mapID <= 0 {
+		return
+	}
+	// Kẻ tấn công THẬT đang trong cửa sổ thì đừng để một id chưa rõ chen ngang.
+	if d.retaliationFresh(now) && d.retaliation.attackerNpcID != attackerNpcID {
+		return
+	}
+	d.retaliation.pendingNpcID = attackerNpcID
+	d.retaliation.pendingAt = now
+	d.retaliation.pendingMapID = mapID
+	d.bot.requestAttackerIdentity(attackerNpcID, now)
+	if d.bot.scheduler != nil {
+		d.bot.scheduler.RearmTask(TaskIDSelfDefense, "self_defense_attacker_identity_pending")
+	}
+}
+
+// resolvePendingAttack nâng bản ghi chờ thành kẻ tấn công thật ngay khi thế giới
+// định danh được nó, hoặc vứt bỏ khi đã rõ đó không phải người chơi.
+//
+// Cửa sổ chờ dùng lại selfDefenseRetaliationWindow: quá cửa sổ đánh trả thì dù
+// có định danh được cũng không còn gì để trả đũa.
+func (d *selfDefenseController) resolvePendingAttack(now time.Time) {
+	if d == nil || d.bot == nil || d.bot.world == nil || d.retaliation.pendingNpcID == 0 {
+		return
+	}
+	pending := d.retaliation.pendingNpcID
+	if d.bot.world.MapTemplateID() != d.retaliation.pendingMapID ||
+		now.Sub(d.retaliation.pendingAt) > selfDefenseRetaliationWindow {
+		d.clearPendingAttack()
+		return
+	}
+	entity, known := d.bot.world.Entity(pending)
+	if !known || entity.ID == 0 {
+		// Chưa có ảnh chụp: xin lại. requestAttackerIdentity tự giữ nhịp thử lại
+		// và trần số lần, nên gọi mỗi nhịp không sinh bão gói.
+		d.bot.requestAttackerIdentity(pending, now)
+		return
+	}
+	if entity.Kind != 1 {
+		// Quái. Không phải việc của đường phản kháng.
+		d.clearPendingAttack()
+		return
+	}
+	at := d.retaliation.pendingAt
+	d.clearPendingAttack()
+	d.noteLocalAttack(pending, entity.PlayerID, at)
+}
+
+func (d *selfDefenseController) clearPendingAttack() {
+	if d == nil {
+		return
+	}
+	d.retaliation.pendingNpcID = 0
+	d.retaliation.pendingAt = time.Time{}
+	d.retaliation.pendingMapID = 0
 }
 
 // retaliationFresh cho biết cửa sổ đánh trả còn hiệu lực.
@@ -179,7 +282,18 @@ func (d *selfDefenseController) reconcileRetaliation(context TaskContext) (TaskE
 	if d.ownsScheduler || d.retiringGeneration != 0 {
 		return TaskEvaluation{}, false
 	}
+	// Bản ghi chờ phải được xét TRƯỚC chốt attackerNpcID == 0 bên dưới: chính nó
+	// là thứ biến một cú đánh chưa định danh thành một kẻ tấn công thật.
+	d.resolvePendingAttack(context.Now)
 	if d.retaliation.attackerNpcID == 0 {
+		if d.retaliation.pendingNpcID != 0 {
+			// Còn đang chờ gói 78 định danh kẻ vừa bắn. Giữ lượt để nhịp sau xét
+			// lại, nhưng không giữ lease và không gửi gói nào.
+			return TaskEvaluation{Status: TaskStatusWaitingData,
+				TriggerReason:  "self_defense_attacker_identity_pending",
+				BlockReason:    "attacker_kind_unknown",
+				NextEligibleAt: context.Now.Add(selfDefensePollInterval)}, true
+		}
 		return TaskEvaluation{}, false
 	}
 	if d.bot.sessionRecoveryReason != "" || d.bot.lifecycleBlocked || d.bot.postRevivePending ||

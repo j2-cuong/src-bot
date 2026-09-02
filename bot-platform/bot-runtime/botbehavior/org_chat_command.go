@@ -50,7 +50,7 @@ func (b *Bot) chatCommandAddressedToSelf(message gschat.Message, keywords map[st
 		return false
 	}
 	if message.Command == gschat.CommandPrivate {
-		if !keywords[strings.ToLower(text)] {
+		if !chatCommandKeywordPresent(text, keywords) {
 			return false
 		}
 		// Tự xác nhận MÌNH là người nhận. Gói chát mật mang sẵn tên người nhận
@@ -75,7 +75,59 @@ func (b *Bot) chatCommandAddressedToSelf(message gschat.Message, keywords map[st
 		!strings.EqualFold(mentionedRole, strings.TrimSpace(b.role)) {
 		return false
 	}
-	return keywords[strings.ToLower(chatCommandStripMention(text, mentionedRole))]
+	return chatCommandKeywordPresent(chatCommandStripMention(text, mentionedRole), keywords)
+}
+
+// chatCommandMaxWords là độ dài tối đa của một câu còn được coi là LỆNH.
+//
+// Ngắn thì mới là lệnh. Giữ trần này để một đoạn hội thoại dài tình cờ có chữ
+// "tộc" hay "pt" không khởi động luồng nào — đúng nỗi lo đã ghi trong
+// playerKinRequestKeyword.
+const chatCommandMaxWords = 8
+
+// chatCommandKeywordPresent hỏi "câu này CÓ từ khoá lệnh không", thay cho câu
+// hỏi cũ "câu này CÓ PHẢI đúng một từ khoá không".
+//
+// VÌ SAO NỚI. Bản trước đòi TOÀN BỘ câu bằng đúng từ khoá, nên "pt" chạy còn
+// "cho tôi vào pt" thì im lặng tuyệt đối — không một dòng log nào, vì nhánh
+// không khớp trả false trước mọi chỗ ghi sổ. Người vận hành gõ một câu tự nhiên
+// rồi kết luận luồng chát hỏng, mà không có gì để đối chiếu.
+//
+// Lý lẽ của chốt chặt nằm ở ghi chú playerKinRequestKeyword: "kênh chát là nơi
+// người ta nói đủ thứ". Lý lẽ đó đúng với KÊNH CHUNG, và trên kênh chung câu
+// lệnh vẫn buộc phải gọi đích danh tên bot — mention đã là hàng rào rồi. Với
+// chát mật thì gói vốn đã tới đúng một người và đã đối chiếu tên người nhận.
+// Hai hàng rào ấy làm việc phân biệt lệnh với chuyện phiếm, không phải việc bắt
+// người chơi gõ chính xác hai ký tự.
+//
+// Vẫn chặt ở hai điểm: so khớp theo TỪ (không phải chuỗi con, nên "ptx" hay
+// "toàn" không khớp), và chỉ nhận câu ngắn.
+func chatCommandKeywordPresent(text string, keywords map[string]bool) bool {
+	if len(keywords) == 0 {
+		return false
+	}
+	if keywords[strings.ToLower(strings.TrimSpace(text))] {
+		return true
+	}
+	fields := strings.Fields(text)
+	if len(fields) == 0 || len(fields) > chatCommandMaxWords {
+		return false
+	}
+	for _, field := range fields {
+		if keywords[strings.ToLower(strings.Trim(field, chatCommandTrimCutset))] {
+			return true
+		}
+	}
+	return false
+}
+
+// chatCommandTrimCutset là dấu câu bám quanh một từ. "pt." và "pt!" vẫn là "pt".
+const chatCommandTrimCutset = ".,!?;:\"'()[]{}<>@"
+
+// chatCommandWordCount đếm số từ, để nơi ghi sổ nói được câu chát dài bao nhiêu
+// mà KHÔNG ghi nội dung — chát của người chơi không thuộc về tệp log.
+func chatCommandWordCount(text string) int {
+	return len(strings.Fields(text))
 }
 
 // chatCommandStripMention bóc phần gọi tên ra khỏi câu lệnh, để phần còn lại đối

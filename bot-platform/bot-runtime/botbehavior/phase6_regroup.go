@@ -171,10 +171,44 @@ func (b *Bot) phase6RegroupPlan(snapshot ServerSnapshot, now time.Time) phase6Re
 		return phase6RegroupPlan{kind: phase6RegroupHold, reason: "pk_regroup_lifecycle_pending"}
 	}
 	self, selfKnown := b.world.Self()
-	if !selfKnown || self.PlayerID == 0 {
-		return phase6RegroupPlan{kind: phase6RegroupWait, reason: "pk_regroup_self_unknown"}
-	}
 	leaderID := snapshot.Organization.Team.LeaderID
+	// DANH TÍNH CỦA CHÍNH MÌNH CÓ HAI NGUỒN, VÀ ĐỘI TRƯỞNG PHẢI NHẬN RA MÌNH.
+	//
+	// world.Self().PlayerID chỉ được đặt từ gói 78, mà server rải gói đó theo
+	// vòng tròn mỗi khung hình một npc cho mỗi region, nên nó bằng 0 trong một
+	// quãng dài — và trên bản đồ đông thì rất lâu. Sổ tổ đội biết PlayerID của
+	// chính bot từ danh sách thành viên, tức một luồng gói khác và thường sớm
+	// hơn; đó là TeamState.SelfPlayerID.
+	//
+	// Vì sao đây là lỗi chứ không phải chuyện nhỏ: ngay dưới, `self.PlayerID ==
+	// leaderID` là nhánh nói "tôi LÀ mốc, không phải đi tập hợp". Với PlayerID
+	// bằng 0 thì ĐỘI TRƯỞNG không nhận ra chính mình, rơi xuống nhánh chờ, và
+	// phase6RegroupCombatBlockReason biến cái chờ đó thành lệnh CẤM ĐÁNH.
+	//
+	// Đo trên log 02/09/2026, PT003: đội trưởng TiêuPhong có 47/137 dòng
+	// PK_IDLE mang block_reason=pk_regroup_pending:pk_regroup_self_unknown và
+	// 0 dòng combat_mounted — nên nhánh xuống ngựa (chỉ mở khi lý do đúng bằng
+	// "combat_mounted") KHÔNG BAO GIỜ chạy, và nó ngồi trên ngựa suốt phiên
+	// (56/60 mẫu mounted=true) đúng như mục 3 mô tả. Toàn hạm đội có 249 dòng
+	// cùng lý do trong riêng cửa sổ Tống Kim.
+	selfPlayerID := uint32(0)
+	if selfKnown {
+		selfPlayerID = self.PlayerID
+	}
+	if selfPlayerID == 0 {
+		selfPlayerID = b.team.SelfPlayerID()
+	}
+	if !selfKnown || selfPlayerID == 0 {
+		// KHÔNG BIẾT MÌNH LÀ AI THÌ KHÔNG TÍNH ĐƯỢC ĐIỂM TẬP HỢP — VÀ MỘT VIỆC
+		// KHÔNG LÀM ĐƯỢC THÌ KHÔNG ĐƯỢC QUYỀN PHỦ QUYẾT VIỆC KHÁC.
+		//
+		// Trả Wait ở đây là sai loại: Wait nghĩa là "đang trên đường tập hợp,
+		// đừng đánh", còn tình huống này là "ảnh chụp chưa tới". Luật vận hành
+		// đã chốt: cổng tập hợp là điều kiện của việc ĐI, không phải điều kiện
+		// của việc ĐÁNH. Trả None để làn chiến đấu chạy bình thường; nhịp nào
+		// danh tính về thì tập hợp lại tiếp tục đúng từ chỗ đang dở.
+		return phase6RegroupPlan{kind: phase6RegroupNone, reason: "pk_regroup_self_unknown"}
+	}
 	// ĐỘI TRƯỞNG LÀ MỐC, LUÔN LUÔN.
 	//
 	// Luật vận hành mới ở mục 3: đội trưởng chết thì cả đội chạy VỀ đội trưởng;
@@ -186,7 +220,9 @@ func (b *Bot) phase6RegroupPlan(snapshot ServerSnapshot, now time.Time) phase6Re
 	// sống (pk_regroup_leader_to_team), còn thành viên thì "giữ nguyên vị trí"
 	// khi đội trưởng chết (pk_regroup_leader_dead_hold). Hai vế đó kéo đội ra xa
 	// nhau đúng lúc cần dồn lại.
-	if self.PlayerID == leaderID {
+	// So bằng selfPlayerID, không bằng self.PlayerID: đội trưởng phải nhận ra
+	// mình kể cả khi ảnh chụp thế giới chưa gắn danh tính. Xem khối trên.
+	if selfPlayerID == leaderID {
 		if b.pkRegroupPending {
 			b.pkRegroupPending = false
 		}

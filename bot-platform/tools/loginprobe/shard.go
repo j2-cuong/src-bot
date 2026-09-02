@@ -129,6 +129,27 @@ func configureRuntimeShard(arguments []string) error {
 	}
 	runtimeShardConfig = shardConfig{Index: index, Count: count, Affinity: affinity}
 	runtimeFleetMaxActiveBots = maxActiveBots
+
+	// CÔNG BỐ SỐ NHÂN VẬT CHO botlog.
+	//
+	// clampLogVolumeToFleetSize (botlog/sink.go) hạ mức log xuống hồ sơ dành cho
+	// hạm đội lớn khi số nhân vật vượt logFleetDetailCeiling. Nó chỉ đọc được
+	// con số đó qua biến môi trường, mà cờ --fleet-max-active-bots thì không đi
+	// qua môi trường. Trước bản sửa này botlog luôn thấy 0, nên chốt ấy KHÔNG
+	// BAO GIỜ nổ dù người vận hành khai báo bao nhiêu bot.
+	//
+	// Đo được của lượt 02/09/2026 (300 nhân vật, cờ dòng lệnh): 42 tệp × 64 MB
+	// = 2,7 GB trong 38 phút, đỉnh 1,77 MB/s và ~5.000 dòng/giây; riêng nhóm
+	// TASK_* chiếm 90,4% khối lượng vì taskTransitions vẫn ở `audit`.
+	//
+	// Đặt tại đây vì đây là nơi đầu tiên biết con số cuối cùng (cờ đè lên tệp
+	// env) và nó chạy trước mọi lần ghi log — activeConfig() chốt cấu hình một
+	// lần duy nhất ở lần ghi đầu tiên.
+	if maxActiveBots > 0 {
+		if err := os.Setenv("BOT_FLEET_MAX_ACTIVE_BOTS", strconv.Itoa(maxActiveBots)); err != nil {
+			return fmt.Errorf("publish fleet size for log volume clamp: %w", err)
+		}
+	}
 	return nil
 }
 

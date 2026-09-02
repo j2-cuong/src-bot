@@ -964,9 +964,6 @@ func (b *Bot) phase6BuffPick(snapshot ServerSnapshot, kind gsfightplan.BuffKind,
 	if character.NpcID == 0 {
 		return empty, 0, TaskStatusWaitingData, "self_npc_id_unknown"
 	}
-	if !character.PositionKnown || !b.phase6SelfAtRest(snapshot, now) {
-		return empty, 0, TaskStatusWaitingData, "self_not_stably_stationary"
-	}
 	if !snapshot.Skills.Known || snapshot.Skills.Generation != b.sessionObserverGeneration() {
 		return empty, 0, TaskStatusWaitingData, "skill_snapshot_unknown"
 	}
@@ -979,28 +976,14 @@ func (b *Bot) phase6BuffPick(snapshot ServerSnapshot, kind gsfightplan.BuffKind,
 	if globalFloor := b.phase6BuffNextAt; !globalFloor.IsZero() && now.Before(globalFloor) {
 		return empty, 0, TaskStatusCooldown, "buff_global_floor"
 	}
-	if kind == gsfightplan.BuffTeam && !b.phase6PartyBuffGateOpen(snapshot, now) {
-		if b.phase6BuffHoldLogAt.IsZero() || now.Sub(b.phase6BuffHoldLogAt) >= phase6BuffHoldLogInterval {
-			b.phase6BuffHoldLogAt = now
-			// present/same_map là hai con số phân biệt "đội chưa hình thành" với
-			// "đội đủ người mà bot chưa thấy ai": nếu không ghi ra thì lần soak
-			// sau lại chỉ có party_size và vẫn phải đoán.
-			present, sameMap := b.phase6PartyBuffPresence(snapshot)
-			team := snapshot.Organization.Team
-			b.log.Event("BUFF_HELD_TEAM_INCOMPLETE",
-				"party_size", phase6AuthoritativePartySize(snapshot),
-				"in_team", team.Meta.Known && team.InTeam && team.TeamID != 0,
-				"at_rest", b.phase6SelfAtRest(snapshot, now), "map_id", character.MapID,
-				"present", present, "same_map", sameMap,
-				"outbound", false)
-		}
-		return empty, 0, TaskStatusWaitingExternal, "party_gate_closed"
-	}
 	routeKey := fmt.Sprintf("%d:%d", character.Faction, character.Route)
 	data := gsfightplan.Canonical()
 	blockedRule := empty
 	blockedLevel := int32(0)
 	blockedStatus := TaskStatusNotApplicable
+	// Cổng đủ đội hỏi một lần cho cả vòng duyệt: nó quét danh sách thành viên và
+	// tra thế giới, mà câu trả lời không đổi giữa hai rule trong cùng một nhịp.
+	partyGateKnown, partyGateOpen := false, false
 	blockedReason := ""
 	for _, rule := range data.Buffs {
 		if rule.RouteKey != routeKey || rule.Kind != kind {
@@ -1082,6 +1065,82 @@ func (b *Bot) phase6BuffPick(snapshot ServerSnapshot, kind gsfightplan.BuffKind,
 					}
 					continue
 				}
+			}
+			// ĐỨNG YÊN LÀ ĐIỀU KIỆN CỦA VIỆC ĐẮP, KHÔNG PHẢI ĐIỀU KIỆN CỦA VIỆC
+			// QUYẾT ĐỊNH.
+			//
+			// Chốt này trước đây nằm ngay đầu hàm, trước cả vòng duyệt rule. Hệ
+			// quả: trạng thái của task buff bị buộc vào việc nhân vật có đang
+			// nhúc nhích hay không, chứ không vào việc có buff nào thiếu hay
+			// không. Mỗi lần chớm đi thì task lật sang WAITING_DATA
+			// (self_not_stably_stationary), mỗi lần dừng lại thì duyệt hết rule,
+			// thấy không thiếu gì và lật về NOT_APPLICABLE (no_buff_rule_active).
+			// Trong lúc luyện cấp thì bot đi–dừng liên tục, nên cặp đó nhấp nháy
+			// vô tận: đo trên log 02/09/2026 là 9.581 lần lật trong 38 giây, 96%
+			// của toàn bộ cặp WAITING_DATA<->NOT_APPLICABLE, có nhịp chỉ cách
+			// nhau 176 ms.
+			//
+			// Đặt ở đây thì câu trả lời "không thiếu buff nào" là NOT_APPLICABLE
+			// bất kể đang đi hay đứng — một trạng thái ổn định. Chỉ khi thật sự
+			// có buff cần đắp mới phải hỏi đứng yên chưa, và lúc đó
+			// self_not_stably_stationary mới mang đúng nghĩa của nó.
+			if !character.PositionKnown || !b.phase6SelfAtRest(snapshot, now) {
+				if blockedStatus == TaskStatusNotApplicable {
+					blockedStatus = TaskStatusWaitingData
+					blockedReason = "self_not_stably_stationary"
+					blockedRule, blockedLevel = rule, level
+				}
+				continue
+			}
+			// ĐỦ ĐỘI CŨNG LÀ ĐIỀU KIỆN CỦA VIỆC ĐẮP, KHÔNG PHẢI CỦA VIỆC QUYẾT
+			// ĐỊNH — CÙNG MỘT LÝ LẼ VỚI CHỐT ĐỨNG YÊN NGAY TRÊN.
+			//
+			// Chốt này cũng vừa nằm ở đầu hàm và cũng vừa sinh ra đúng cái nhấp
+			// nháy ấy, chỉ đổi tên trạng thái: WAITING_EXTERNAL (party_gate_closed)
+			// ↔ NOT_APPLICABLE (no_buff_rule_active). Đo trên log 02/09/2026,
+			// cửa sổ 20:50–21:02: FUTURE_TEAM_BUFF lật 18.398 lần một chiều và
+			// 18.206 lần chiều ngược, tổng 36.604 lần trong 12 phút — đứng thứ
+			// ba trong danh sách đốt CPU ở mục 7, sau FUTURE_COMBAT_APPROACH và
+			// FUTURE_COMBAT_CAST.
+			//
+			// Vì sao nó nhấp nháy: phase6PartyBuffGateOpen hỏi "có thấy đủ đồng
+			// đội quanh mình không", mà tập thực thể nhìn thấy được lên xuống
+			// theo vòng đồng bộ round-robin của server. Nên cổng chớp tắt theo
+			// nhịp gói, chứ không theo nhịp có-buff-cần-đắp.
+			//
+			// Đặt trong vòng duyệt thì "không thiếu buff nào" trả NOT_APPLICABLE
+			// ổn định bất kể đội có tụ đủ hay chưa, và party_gate_closed chỉ xuất
+			// hiện khi THẬT SỰ có buff đang chờ được đắp — lúc đó nó mới đúng
+			// nghĩa.
+			if kind == gsfightplan.BuffTeam && !partyGateKnown {
+				partyGateKnown = true
+				partyGateOpen = b.phase6PartyBuffGateOpen(snapshot, now)
+			}
+			if kind == gsfightplan.BuffTeam && !partyGateOpen {
+				if b.phase6BuffHoldLogAt.IsZero() ||
+					now.Sub(b.phase6BuffHoldLogAt) >= phase6BuffHoldLogInterval {
+					b.phase6BuffHoldLogAt = now
+					// present/same_map là hai con số phân biệt "đội chưa hình
+					// thành" với "đội đủ người mà bot chưa thấy ai": nếu không
+					// ghi ra thì lần soak sau lại chỉ có party_size và vẫn phải
+					// đoán.
+					present, sameMap := b.phase6PartyBuffPresence(snapshot)
+					team := snapshot.Organization.Team
+					b.log.Event("BUFF_HELD_TEAM_INCOMPLETE",
+						"party_size", phase6AuthoritativePartySize(snapshot),
+						"in_team", team.Meta.Known && team.InTeam && team.TeamID != 0,
+						"at_rest", b.phase6SelfAtRest(snapshot, now),
+						"map_id", character.MapID, "skill_id", rule.SkillID,
+						"present", present, "same_map", sameMap,
+						"outbound", false)
+				}
+				if blockedStatus == TaskStatusNotApplicable ||
+					blockedStatus == TaskStatusWaitingData {
+					blockedStatus = TaskStatusWaitingExternal
+					blockedReason = "party_gate_closed"
+					blockedRule, blockedLevel = rule, level
+				}
+				continue
 			}
 			return rule, level, TaskStatusReady, ""
 		}

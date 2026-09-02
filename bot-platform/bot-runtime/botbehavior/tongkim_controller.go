@@ -21,7 +21,35 @@ const (
 	tongKimRetryInterval    = 2 * time.Second
 	tongKimBusyRetryBase    = 3 * time.Second
 	tongKimBusyRetryCap     = 30 * time.Second
-	tongKimWatchdog         = 2 * time.Minute
+
+	// tongKimSignupTravelInterval là quãng nghỉ SAU LƯỢT ĐẦU xin đi tới điểm báo
+	// danh; mỗi lượt hỏng lại nhân đôi, chặn trên ở tongKimSignupTravelCap.
+	//
+	// Mỗi nhân vật chỉ cần đi MỘT lần cho mỗi trận: lượt đầu thành công thì
+	// server trả MOVED và nhánh này không chạy nữa. Con số chỉ chặn trường hợp
+	// lượt đi hỏng — và chính trường hợp đó đã xảy ra suốt 11 phút ngày
+	// 02/09/2026, nên nhịp phẳng 10 giây trở thành hành vi MẶC ĐỊNH chứ không
+	// phải ngoại lệ: 1.380 gói mỗi phút cho cả hạm đội.
+	tongKimSignupTravelInterval = 10 * time.Second
+
+	// tongKimSignupTravelCap là trần của nhịp lùi trên.
+	//
+	// 60 giây giữ tổng tải ở 300/60 = 5 gói mỗi giây cho toàn hạm đội kể cả khi
+	// mọi nhân vật đều kẹt, và vẫn đủ dày để bắt kịp cửa sổ báo danh — cửa sổ đó
+	// tính bằng phút, không phải bằng giây.
+	tongKimSignupTravelCap = 60 * time.Second
+
+	// tongKimGateLogInterval là nhịp ghi TONG_KIM_REAR_CAMP_GATE_BLOCKED cho mỗi
+	// nhân vật. Cổng được hỏi lại mỗi tongKimMovePollInterval nhưng một trận kéo
+	// dài hàng chục phút, nên 30 giây là đủ dày để dựng lại dòng thời gian mà
+	// không thành một nguồn ngập log mới.
+	tongKimGateLogInterval = 30 * time.Second
+
+	// tongKimTeamCreateRetry là giãn cách giữa hai lệnh lập tổ đội. Server trả
+	// lời gần như tức thì (s2c team create result), nên 5 giây vừa đủ để một
+	// biên nhận muộn về trước lần thử sau mà không thành nguồn gói lặp.
+	tongKimTeamCreateRetry = 5 * time.Second
+	tongKimWatchdog        = 2 * time.Minute
 )
 
 var tongKimTaskIDs = [...]TaskID{
@@ -45,6 +73,35 @@ type TongKimController struct {
 	nextPoll    time.Time
 	retryAt     time.Time
 	retries     int
+
+	// travelAt là đồng hồ RIÊNG của lượt đi tới điểm báo danh.
+	//
+	// Không được dùng chung retryAt với lượt truy vấn. Bộ lập lịch chạy MỘT tác
+	// vụ mỗi nhịp theo ưu tiên (runOneReconciled), mà FUTURE_TK_CREATE_TEAM
+	// (2010) đứng trên FUTURE_TK_REGISTER (2000). Dùng chung một mốc thì cứ tới
+	// hạn là truy vấn giành lượt trước, câu trả lời WINDOW_CLOSED lại đẩy mốc ra
+	// xa, và lượt đi KHÔNG BAO GIỜ tới phiên — đúng cái vòng khoá mà bản vá này
+	// sinh ra để phá.
+	travelAt time.Time
+
+	// travelBackoff là quãng nghỉ SẼ DÙNG cho lượt đi kế tiếp. Nhân đôi sau mỗi
+	// lượt gửi, chặn trên ở tongKimSignupTravelCap, và reset về 0 khi trận đổi
+	// hoặc khi server đã chuyển được nhân vật đi.
+	travelBackoff time.Duration
+
+	// signup giữ chuỗi thoại báo danh bằng truyền tống phù. Xem
+	// tongkim_signup_talisman.go.
+	signup tongKimSignupTalisman
+
+	// teamCreateAt là nhịp thử lại của lệnh lập tổ đội trong Hậu Doanh. Server
+	// chỉ đòi GetTeamMemberList() khác nil, nên một tổ đội MỘT NGƯỜI là đủ; mốc
+	// này chỉ chặn việc gửi lặp trong lúc chờ biên nhận.
+	teamCreateAt time.Time
+
+	// rearCampGateLoggedAt giữ nhịp cho TONG_KIM_REAR_CAMP_GATE_BLOCKED, dòng
+	// duy nhất còn nói được vì sao nhân vật kẹt trong Hậu Doanh sau khi sổ ghi
+	// của bộ lập lịch chuyển sang lấy mẫu. Xem noteRearCampGateBlocked.
+	rearCampGateLoggedAt time.Time
 
 	// rearCampSince là lần đầu bot quan sát thấy mình đứng trong Hậu Doanh.
 	// Đó là mốc đo cho hạn nghỉ 5 giây của cổng; xem tongKimGateRestReady.
@@ -334,18 +391,88 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 		if controller.terminalFailure(window, context.Now) {
 			return taskNotApplicable("tong_kim_admission_rejected:" + controller.callback.Status)
 		}
-		// Trả lời cuối cùng là "chưa mở" thì chưa có gì để báo danh: chờ lượt
-		// truy vấn của FUTURE_TK_CREATE_TEAM lấy về trạng thái mới. Không được
-		// rơi xuống nhánh taskDone bên dưới — nhánh đó khai là ĐÃ BÁO DANH.
+		// WINDOW_CLOSED KHÔNG PHẢI CÂU TRẢ LỜI CUỐI CÙNG KHI CÒN ĐỨNG SAI CHỖ.
+		//
+		// Tống Kim chỉ chạy trên MỘT GameServer, và Battle.tbMissions là bảng
+		// trong tiến trình của từng GS. Nhân vật đứng trên GS luyện cấp hỏi GS
+		// của chính nó thì không bao giờ thấy trận nào — SelectMission trả
+		// "no_admission_mission" mãi mãi. Bản trước đỗ ở WaitingExternal chờ một
+		// lượt QUERY khác mang về trạng thái mới, nhưng lượt đó hỏi lại đúng cái
+		// GS đã trả lời không, nên nó không bao giờ đổi.
+		//
+		// Đường duy nhất sang đúng GS là EnterRegistPlace, và bên Lua nó nằm
+		// trong nhánh REGISTER. Đỗ tại đây tức là không bao giờ gửi REGISTER,
+		// tức là không bao giờ được chuyển đi: hỏi để được đi, đi để được hỏi.
+		//
+		// Đo trên log 02/09/2026: GS khởi động lúc 20:50:09 chỉ có 57 nhân vật
+		// và CẢ 31 người vào được đều nằm trên nó; 239 nhân vật còn lại nhận
+		// 2.391 dòng WINDOW_CLOSED rồi đứng yên tới hết giờ.
+		//
+		// Nay cứ thử REGISTER, nhưng theo NHỊP LÙI TĂNG DẦN chứ không phải một
+		// hằng số.
+		//
+		// Bản 20:16 ngày 02/09/2026 dùng đúng 10 giây phẳng cho mọi lần, và đó
+		// là một cái bơm gói: 232 nhân vật × 6 lần/phút = 1.380 gói REGISTER mỗi
+		// phút, liên tục 11 phút. Đổi lại đúng 64 dòng MOVED và 41 dòng JOINED —
+		// tỉ lệ 0,3%. Cùng lúc đó FUTURE_TK_REGISTER sinh 13.661 lượt
+		// READY→WAITING_RECEIPT và 27.275 dòng TASK_PENDING_OPERATION_CHANGE,
+		// tức nó cũng là một trong ba nguồn đốt CPU ở mục 7.
+		//
+		// Nhịp lùi hỏi đúng câu cần hỏi: một nhân vật đã xin chuyển chỗ mà vẫn
+		// chưa được chuyển thì lần xin thứ mười trong một phút không mang thêm
+		// thông tin nào so với lần thứ hai. Trần 60 giây giữ tổng tải ở mức
+		// 300/60 = 5 gói mỗi giây cho toàn hạm đội, thay vì 23.
+		//
+		// Chốt bên Lua nay mới thật sự phân biệt được hai trường hợp (đã sửa
+		// cùng lượt này): chưa tới điểm báo danh thì nó CHUYỂN ĐI và trả MOVED;
+		// đã đứng đúng chỗ mà vẫn đóng thì mới trả WINDOW_CLOSED. Nên một
+		// WINDOW_CLOSED bây giờ nghĩa là "đứng đúng chỗ rồi, chưa tới giờ" —
+		// đúng lúc phải CHỜ chứ không phải bắn thêm gói.
 		if controller.callback.Status == "WINDOW_CLOSED" {
-			return TaskEvaluation{Status: TaskStatusWaitingExternal,
-				TriggerReason:  "tong_kim_native_window_not_open_yet",
-				BlockReason:    "native_signup_not_open",
-				NextEligibleAt: context.Now.Add(tongKimPollInterval),
+			// ĐỨNG ĐÚNG CHỖ RỒI THÌ CHỜ, ĐỨNG SAI CHỖ THÌ ĐI — VÀ ĐI BẰNG
+			// TRUYỀN TỐNG PHÙ.
+			//
+			// Sau bản sửa Lua, WINDOW_CLOSED từ REGISTER chỉ còn phát ra ở nhánh
+			// `pPlayer.nMapId == nSignupMap`, tức "đã tới điểm báo danh mà cửa
+			// chưa mở". Lúc đó gửi thêm gói nào cũng vô ích: chờ là đúng, và
+			// chờ không tốn gói nào.
+			//
+			// Còn khi CHƯA tới điểm báo danh thì việc phải làm là ĐI. Đi bằng
+			// chuỗi thoại của truyền tống phù chứ không bằng REGISTER: chuỗi đó
+			// dựng lựa chọn từ bảng cấu hình tĩnh Battle.MAPID_LEVEL_CAMP nên
+			// chạy được trên MỌI GameServer, trong khi mọi đường phải hỏi
+			// Battle.tbMissions đều mù trên GS không chạy trận. Xem
+			// tongkim_signup_talisman.go.
+			//
+			// Đây cũng là đường của người chơi thật: Battle:SendBTOpenInfo nói
+			// thẳng "tìm Quan Mộ Binh hoặc dùng Chiêu Thư Tống Kim", và tuỳ chọn
+			// "Chiến Trường Tống Kim" của truyền tống phù gọi đúng script ấy.
+			if controller.tongKimOnSignupMap() {
+				controller.resetSignupTalisman(context.Now, "already_at_signup_map")
+				return TaskEvaluation{Status: TaskStatusWaitingExternal,
+					TriggerReason:  "tong_kim_signup_window_not_open",
+					BlockReason:    "native_admission_closed_at_signup_map",
+					NextEligibleAt: context.Now.Add(tongKimInspectInterval),
+					PeriodKey:      window.OccurrenceID}
+			}
+			if controller.signupTalismanBusy(context.Now) {
+				return TaskEvaluation{Status: TaskStatusWaitingReceipt,
+					TriggerReason:  "tong_kim_signup_talisman_dialog_pending",
+					BlockReason:    "signup_dialog_in_flight",
+					NextEligibleAt: context.Now.Add(tongKimPollInterval),
+					PeriodKey:      window.OccurrenceID}
+			}
+			return TaskEvaluation{Status: TaskStatusReady,
+				TriggerReason:  "tong_kim_signup_talisman_due",
+				RequiredLeases: []LeaseKind{LeaseAction, LeaseItem},
 				PeriodKey:      window.OccurrenceID}
 		}
 		if controller.callback.Phase == "SELECTED" || controller.callback.Phase == "IDLE" {
 			if controller.callback.Status == "MOVED" {
+				// Đã sang đúng GameServer: nhịp lùi của lượt ĐI đã xong việc.
+				// Trả nó về 0 để nếu sau này phải đi lần nữa (đổi trận, bị đá
+				// về) thì lượt đầu vẫn nhanh.
+				controller.travelBackoff = 0
 				if controller.nextPoll.IsZero() || !context.Now.Before(controller.nextPoll) {
 					return controller.readyAction(window, "tong_kim_move_inspect", "INSPECT")
 				}
@@ -487,6 +614,20 @@ func (controller *TongKimController) step(id TaskID, context TaskStepContext) Ta
 	controller.waiting = action
 	controller.waitingTask = id
 	controller.deadline = context.Now.Add(tongKimSendTimeout)
+	if action == "REGISTER" {
+		// Đặt mốc ngay khi gói RỜI ĐI, không phải khi câu trả lời về: nếu câu
+		// trả lời mất, mốc này vẫn là thứ giữ nhịp cho lượt sau.
+		if controller.travelBackoff <= 0 {
+			controller.travelBackoff = tongKimSignupTravelInterval
+		}
+		controller.travelAt = context.Now.Add(controller.travelBackoff)
+		if controller.travelBackoff < tongKimSignupTravelCap {
+			controller.travelBackoff *= 2
+			if controller.travelBackoff > tongKimSignupTravelCap {
+				controller.travelBackoff = tongKimSignupTravelCap
+			}
+		}
+	}
 	controller.event("TONG_KIM_REQUEST_SENT", "action", action,
 		"occurrence_id", window.OccurrenceID, "schedule_revision", window.ScheduleRevision,
 		"camp", camp, "outbound", true)
@@ -750,6 +891,8 @@ func (controller *TongKimController) reset(window gsactivity.Window) {
 	controller.nextPoll = time.Time{}
 	controller.retryAt = time.Time{}
 	controller.retries = 0
+	controller.travelAt = time.Time{}
+	controller.travelBackoff = 0
 }
 
 func (controller *TongKimController) event(name string, fields ...any) {

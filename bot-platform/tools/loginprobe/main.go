@@ -73,6 +73,11 @@ func localEnvironmentKeyAllowed(key string) bool {
 	case "BOT_DB_HOST", "BOT_DB_PORT", "BOT_DB_USER", "BOT_DB_PASSWORD", "BOT_DB_NAME",
 		"BOT_GAMESERVER_DIR", "BOT_LICENSE_DIR",
 		"BOT_SHARD_COUNT", "BOT_SHARD_INDEX", "BOT_ADMIN_BASE_PORT",
+		// Số nhân vật là ĐẦU VÀO CHẨN ĐOÁN của botlog, không phải hành vi FSM:
+		// clampLogVolumeToFleetSize hạ mức log theo đúng con số này và chỉ đọc
+		// được nó qua môi trường. Thiếu khoá này trong allowlist thì botlog luôn
+		// thấy 0 và không bao giờ hạ mức — xem ghi chú ở configureRuntimeShard.
+		"BOT_FLEET_MAX_ACTIVE_BOTS",
 		"BOT_GOMAXPROCS", "BOT_GOMEMLIMIT_MB":
 		return true
 	default:

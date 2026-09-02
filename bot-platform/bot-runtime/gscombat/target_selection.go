@@ -556,22 +556,45 @@ func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPoli
 	// Bảo hộ dùng IdentityMaxAge chứ không dùng StatusMaxAge: nó là thuộc tính
 	// chỉ có trong gói đồng bộ đầy đủ, mà gói đó không đi theo chu kỳ. Xem ghi
 	// chú dài ở TargetFreshnessPolicy.IdentityMaxAge.
+	//
+	// KẺ VỪA ĐÁNH MÌNH KHÔNG PHẢI QUA CỔNG TUỔI CỦA QUAN SÁT.
+	//
+	// ForceHostile chỉ được đặt cho đúng một npc id: kẻ vừa nhắm chiêu vào bot
+	// hoặc vào đồng đội (phase6_targeting.go, khối defenseTarget/
+	// retaliationTarget). Với đúng ứng viên đó, bot có bằng chứng TRỰC TIẾP và
+	// mới hơn mọi gói đồng bộ vùng — gói chiêu thức 93/133 vừa bay tới mình — và
+	// bằng chứng ấy đã bị chặn thời hạn riêng bởi selfDefenseRetaliationWindow.
+	//
+	// VÌ SAO PHẢI NỚI: server đồng bộ npc theo vòng tròn, mỗi khung hình một
+	// con, nên trên bản đồ đông thì vị trí quan sát được luôn cũ 5–15 giây,
+	// trong khi PositionMaxAge là 2 giây và LockedPositionMaxAge là 5 giây. Hệ
+	// quả đo được trên log 02/09/2026, map 108: reject_stale_position = 829
+	// trong tổng số 897 lần gạch (92,4%), mọi cổng khác gần như bằng 0 —
+	// scan_eligible tụt về 0 nên KHÔNG ứng viên nào được chọn, kể cả người chơi
+	// đang giết bot. Hai nhân vật PT004 đổi chế độ PK xong rồi đứng chịu đòn tới
+	// chết mà không bắn một chiêu: CưuMaTrí chết sau 8,2 giây, MộDungPhục sau 54
+	// giây, cả hai đều 0 dòng COMBAT_CAST_SENT trong quãng đó.
+	//
+	// Chỉ nới TUỔI của quan sát. Mọi cổng GIÁ TRỊ giữ nguyên: còn máu, máu hợp
+	// lệ, chưa chết, không được bảo hộ, đánh được. Vị trí cũ vẫn là ước lượng
+	// tốt nhất đang có, và Mover sẽ vẽ lại tuyến khi gói mới về.
+	ageGated := !candidate.ForceHostile
 	switch {
-	case !observationFresh(candidate.Position.Meta, input.Generation, input.BuiltAt, positionMaxAge):
+	case ageGated && !observationFresh(candidate.Position.Meta, input.Generation, input.BuiltAt, positionMaxAge):
 		tally.Stale++
 		tally.StalePosition++
 		return 0, 0, false
-	case !observationFresh(candidate.CurrentCamp.Meta, input.Generation, input.BuiltAt, policy.CampMaxAge):
+	case ageGated && !observationFresh(candidate.CurrentCamp.Meta, input.Generation, input.BuiltAt, policy.CampMaxAge):
 		tally.Stale++
 		tally.StaleCamp++
 		return 0, 0, false
-	case !observationFresh(candidate.Vitals.Meta, input.Generation, input.BuiltAt, lifeMaxAge),
-		!observationFresh(candidate.Dead.Meta, input.Generation, input.BuiltAt, policy.StatusMaxAge),
+	case ageGated && !observationFresh(candidate.Vitals.Meta, input.Generation, input.BuiltAt, lifeMaxAge),
+		ageGated && !observationFresh(candidate.Dead.Meta, input.Generation, input.BuiltAt, policy.StatusMaxAge),
 		candidate.Vitals.MaxLife == 0, candidate.Vitals.LifePermille > 1000:
 		tally.Stale++
 		tally.StaleVitals++
 		return 0, 0, false
-	case !observationFresh(candidate.Protected.Meta, input.Generation, input.BuiltAt, policy.IdentityMaxAge):
+	case ageGated && !observationFresh(candidate.Protected.Meta, input.Generation, input.BuiltAt, policy.IdentityMaxAge):
 		tally.Stale++
 		tally.StaleIdentity++
 		return 0, 0, false
@@ -579,7 +602,7 @@ func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPoli
 		tally.Stale++
 		tally.DeadOrProtected++
 		return 0, 0, false
-	case !observationFresh(candidate.Attackable.Meta, input.Generation, input.BuiltAt, policy.StatusMaxAge),
+	case ageGated && !observationFresh(candidate.Attackable.Meta, input.Generation, input.BuiltAt, policy.StatusMaxAge),
 		!candidate.Attackable.Value:
 		tally.Stale++
 		tally.Unattackable++

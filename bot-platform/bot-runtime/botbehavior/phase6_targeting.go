@@ -232,10 +232,26 @@ func (b *Bot) observePhase6PartyAttacker(cast gscombat.SkillCast, now time.Time)
 	// đòi nó ở đây tức là bỏ qua đúng những kẻ vừa bước vào vùng đồng bộ — dạng
 	// tấn công bất ngờ phổ biến nhất. Xem noteLocalAttack.
 	launcher, known := b.world.Entity(cast.LauncherID)
-	if !known || launcher.Kind != 1 || b.phase6PartyMemberNpcID(cast.LauncherID) {
+	if b.phase6PartyMemberNpcID(cast.LauncherID) {
 		return
 	}
 	if !phase6HostileCastEvidence(cast) {
+		return
+	}
+	// CHƯA ĐỊNH DANH ĐƯỢC KẺ BẮN THÌ HỎI SERVER, KHÔNG PHẢI IM LẶNG BỎ QUA.
+	//
+	// Kind chỉ đến từ gói 78, mà server rải gói đó theo vòng tròn từng npc một
+	// cho mỗi region — nên người vừa tiến vào đánh bot thường mang Kind == 0.
+	// Bản trước `return` ngay tại đây, tức chính dạng tấn công bất ngờ phổ biến
+	// nhất không bao giờ được ghi nhận. Xem notePendingAttack để biết số đo và
+	// vì sao cũng không được arm ngay.
+	if !known || launcher.ID == 0 || launcher.Kind == 0 {
+		if b.selfDefense != nil {
+			b.selfDefense.notePendingAttack(cast.LauncherID, now)
+		}
+		return
+	}
+	if launcher.Kind != 1 {
 		return
 	}
 	// ĐÁNH TRẢ TẠI CHỖ, và không tự đăng sự vụ điều động nữa.

@@ -48,6 +48,10 @@ type logConfig struct {
 	console         consoleMode
 	sampleSize      int
 	sampleStates    map[string]struct{}
+	// taskBookkeepingSampled hạ ba sự kiện ghi sổ của bộ lập lịch xuống mức
+	// detail, tức chỉ ghi cho các phiên được lấy mẫu. Chỉ bật bởi
+	// clampLogVolumeToFleetSize; xem ghi chú ở đó để biết số đo.
+	taskBookkeepingSampled bool
 }
 
 type taskTransitionMode uint8
@@ -233,6 +237,35 @@ func clampLogVolumeToFleetSize(config logConfig, fleetSize int) logConfig {
 	if config.taskTransitions > taskTransitionsMinimal {
 		config.taskTransitions = taskTransitionsMinimal
 		clamped = append(clamped, "BOT_LOG_TASK_TRANSITIONS")
+	}
+	// SỔ GHI CỦA BỘ LẬP LỊCH CHUYỂN SANG LẤY MẪU KHI HẠM ĐỘI LỚN.
+	//
+	// taskTransitionsMinimal KHÔNG đủ, và đo được là không đủ. Nó giữ nguyên
+	// `newStatus == WAITING_RECEIPT` vô điều kiện và giữ luôn chiều quay về
+	// READY — mà đó đúng là khuôn nhịp thăm dò của mọi task đang chờ Mover:
+	// step trả WAITING_RECEIPT kèm NextEligibleAt = +500 ms, reconcile tới hạn
+	// trả READY, lặp lại. Ngoài ra filterTaskTransition chỉ được gọi cho
+	// TASK_STATE_CHANGE, nên TASK_PENDING_OPERATION_CHANGE và
+	// TASK_FSM_STATE_CHANGE không hề bị lọc.
+	//
+	// Đo trên log 02/09/2026 (300 nhân vật, 39 phút, clamp ĐÃ chạy): 1.780.677
+	// TASK_STATE_CHANGE + 1.158.763 TASK_PENDING_OPERATION_CHANGE + 386.305
+	// TASK_FSM_STATE_CHANGE = 91% của 3,6 triệu dòng và 1,6 GB. Riêng cặp
+	// FUTURE_COMBAT_APPROACH READY↔WAITING_RECEIPT chiếm 162.000 dòng trong 12
+	// phút, và cặp pending-operation tương ứng thêm 166.000 dòng nữa.
+	//
+	// KHÔNG sửa hình dạng FSM để chữa việc này: nhịp READY↔WAITING_RECEIPT là
+	// đường DUY NHẤT để Mover được tick (step mới gọi Tick), nên ép task đứng
+	// yên ở WAITING_RECEIPT là dựng lại đúng thế kẹt "reconcile phải có lối
+	// thoát READY". Thứ sai không phải nhịp, mà là việc ghi mỗi nhịp ra đĩa.
+	//
+	// Lấy mẫu chứ không tắt: 8 phiên mẫu (logFleetSampleCeiling) vẫn giữ nguyên
+	// dòng thời gian đầy đủ để mổ xẻ, còn TASK_PROGRESS_SUMMARY và
+	// TASK_BUSINESS_STUCK vẫn ở mức summary cho TOÀN hạm đội nên một task đứng
+	// im vẫn lộ ra ở mọi nhân vật.
+	if !config.taskBookkeepingSampled {
+		config.taskBookkeepingSampled = true
+		clamped = append(clamped, "BOT_LOG_TASK_BOOKKEEPING_SAMPLED")
 	}
 	if _, unbounded := config.sampleStates["ANY"]; unbounded {
 		config.sampleStates = parseStringSet(logFleetSampleStates)
@@ -876,7 +909,16 @@ func groupForEvent(event string) logGroup {
 func alwaysSummaryEvent(upper string) bool {
 	switch upper {
 	case "COMBAT_CAST_SENT", "COMBAT_CAST_TERMINAL",
-		"COMBAT_SURVIVAL_RETREAT", "COMBAT_SURVIVAL_JUMP", "COMBAT_SURVIVAL_RETURNED":
+		"COMBAT_SURVIVAL_RETREAT", "COMBAT_SURVIVAL_JUMP", "COMBAT_SURVIVAL_RETURNED",
+		// Hai sự kiện trả lời "vì sao nhân vật đứng im": một cái sau khi chết,
+		// một cái khi đang ngồi trên ngựa nhìn địch. Cả hai đều rơi vào
+		// groupCombat theo tiền tố COMBAT_ nên mặc định bị lấy mẫu — đếm ra 0
+		// mà không có nghĩa là không xảy ra. Chúng phải đếm được trên TOÀN hạm
+		// đội vì đó chính là thước đo nghiệm thu.
+		//
+		// Cả hai đều thưa: xin ảnh chụp tối đa mỗi 2 giây cho một nhân vật đang
+		// mắc chốt hồi sinh, còn xuống ngựa thì mỗi lần vào trận đúng một dòng.
+		"COMBAT_REVIVE_SELF_SNAPSHOT", "COMBAT_DISMOUNT_FOR_CAST":
 		return true
 	default:
 		return false
@@ -893,10 +935,15 @@ func detailedEvent(group logGroup, event string) bool {
 		// Per-step outcomes and short-lived lease edges dominate fleet logs. Keep
 		// them for sampled detail sessions; TASK_STATE_CHANGE plus the periodic
 		// progress summary remains the authoritative fleet-wide timeline.
-		return hasAnyPrefix(upper,
+		if hasAnyPrefix(upper,
 			"TASK_STEP_OUTCOME",
 			"TASK_SCHEDULER_LEASE_CHANGE",
-		)
+		) {
+			return true
+		}
+		// Ba sổ ghi của bộ lập lịch: ở lô nhỏ chúng là dòng thời gian chính, ở
+		// hạm đội lớn chúng là 91% khối lượng. Xem clampLogVolumeToFleetSize.
+		return taskBookkeepingEvent(upper) && activeConfig().taskBookkeepingSampled
 	case groupMovement:
 		return !hasAnySuffix(upper, "_ARRIVED", "_TIMEOUT", "_STUCK", "_UNAVAILABLE")
 	case groupOrg:
@@ -904,6 +951,19 @@ func detailedEvent(group logGroup, event string) bool {
 			"ORG_TONG_SYNC", "ORG_TONG_KINS", "TEAM_MEMBER_UPDATED", "TEAM_MEMBER_STATE_CACHED")
 	case groupCombat:
 		return !hasAnySuffix(upper, "_SUMMARY", "_RESULT", "_TIMEOUT", "_FAILED", "_STATE_CHANGE")
+	default:
+		return false
+	}
+}
+
+// taskBookkeepingEvent nhận ba sự kiện mà bộ lập lịch ghi ở MỖI nhịp thăm dò.
+// Chúng không mang thông tin nghiệp vụ nào mà TASK_PROGRESS_SUMMARY và
+// TASK_BUSINESS_STUCK không có; giá trị của chúng là dựng lại được dòng thời
+// gian chi tiết, và một dòng thời gian chi tiết chỉ cần trên phiên được lấy mẫu.
+func taskBookkeepingEvent(upper string) bool {
+	switch upper {
+	case "TASK_STATE_CHANGE", "TASK_PENDING_OPERATION_CHANGE", "TASK_FSM_STATE_CHANGE":
+		return true
 	default:
 		return false
 	}

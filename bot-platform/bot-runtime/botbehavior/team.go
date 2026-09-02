@@ -338,6 +338,23 @@ func (t *TeamState) SetSelfPlayerID(playerID uint32) {
 	}
 }
 
+// SelfPlayerID là PlayerID của chính bot theo SỔ TỔ ĐỘI, độc lập với ảnh chụp
+// thế giới.
+//
+// Vì sao phải có đường đọc riêng: world.Self().PlayerID chỉ được đặt từ gói 78,
+// mà server rải gói đó theo vòng tròn mỗi khung hình một npc cho mỗi region —
+// nên nó bằng 0 trong một quãng dài sau khi vào game, và có thể bằng 0 rất lâu
+// trên bản đồ đông. Sổ tổ đội thì học được PlayerID từ danh sách thành viên
+// (organizer khớp theo tên vai), tức từ một luồng gói KHÁC và thường sớm hơn.
+//
+// Trả 0 khi cả hai luồng đều chưa biết.
+func (t *TeamState) SelfPlayerID() uint32 {
+	if t == nil {
+		return 0
+	}
+	return t.selfPlayerID
+}
+
 // SetSelfName supplies the configured role name used to seed the roster after
 // this character creates a team. The create acknowledgement has no name field.
 func (t *TeamState) SetSelfName(name string) {

@@ -27,6 +27,42 @@ import (
 // battlemap.txt: BATTLE_LEVEL=2 chọn WORLD_MAP_ID1=1638.
 const tongKimBattleMapID int32 = 1638
 
+// tongKimSignupMaps là TOÀN BỘ bản đồ điểm báo danh của mọi bậc và mọi thứ tự
+// trận, bản sao của Battle.MAPID_LEVEL_CAMP (mission/battle/define.lua:201):
+//
+//	[1] = { {181, 184}, {257, 260}, {282, 283} }   -- sơ cấp (Dương Châu)
+//	[2] = { {182, 185}, {258, 261} }               -- trung cấp (Phượng Tường)
+//	[3] = { {183, 186}, {259, 262} }               -- cao cấp (Tương Dương)
+//
+// Mỗi cặp là {Tống, Kim}. Bảng này là CẤU HÌNH TĨNH nạp trên mọi GameServer —
+// đó chính là lý do đường truyền tống phù báo danh được từ bất kỳ GS nào, trong
+// khi mọi đường phải hỏi Battle.tbMissions thì không.
+//
+// Bot chỉ cần biết "map này có phải điểm báo danh không" nên giữ dạng tập hợp
+// phẳng, không cần tra theo bậc/phe: phe do server chốt lại trong
+// Battle:EnterRegistPlace bằng ResolveTongKimCamp, và bậc do Battle:GetJoinLevel
+// tính từ cấp nhân vật.
+//
+// Đối chiếu với log 02/09/2026: các lượt chuyển thật quan sát được là 108→185
+// (41 lượt) và 108→182 (17 lượt), rồi 185→1638 và 182→1638 — đúng cặp bậc 2.
+var tongKimSignupMaps = map[int32]struct{}{
+	181: {}, 184: {}, 257: {}, 260: {}, 282: {}, 283: {},
+	182: {}, 185: {}, 258: {}, 261: {},
+	183: {}, 186: {}, 259: {}, 262: {},
+}
+
+// tongKimOnSignupMap cho biết nhân vật đã đứng ở điểm báo danh chưa.
+//
+// Đây là thứ phân biệt hai nghĩa của cùng một câu trả lời WINDOW_CLOSED:
+// đứng sai GS (phải đi) với đứng đúng chỗ mà chưa tới giờ (phải chờ).
+func (controller *TongKimController) tongKimOnSignupMap() bool {
+	if controller == nil || controller.bot == nil || controller.bot.world == nil {
+		return false
+	}
+	_, found := tongKimSignupMaps[controller.bot.world.MapTemplateID()]
+	return found
+}
+
 const (
 	tongKimCampSong uint8 = 1
 	tongKimCampJin  uint8 = 2

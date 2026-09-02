@@ -18,6 +18,30 @@ const (
 	phase6SurvivalRetreatPermille  = uint16(300)
 	phase6SurvivalResumePermille   = uint16(800)
 
+	// phase6SurvivalPlayerRetreatPermille là ngưỡng lui chân khi kẻ đánh mình là
+	// NGƯỜI CHƠI, chứ không phải quái.
+	//
+	// Vì sao phải có một ngưỡng RIÊNG thay vì bỏ hẳn ngưỡng: hai hỏng hóc đối
+	// nghịch đã đo được trên cùng một lượt soak 02/09/2026.
+	//
+	//   - Giữ nguyên 300‰ cho người chơi thì không kịp. MộDungPhục chết 54 giây
+	//     sau đòn đầu và cú khinh công duy nhất bắn lúc còn 130‰, đúng 11 giây
+	//     trước khi chết; CưuMaTrí chết sau 8,2 giây. Người chơi dồn sát thương
+	//     nhanh hơn hẳn quái nên mốc viết cho quái luôn tới muộn.
+	//
+	//   - Bỏ hẳn ngưỡng thì hỏng nặng hơn. Bản chạy lúc 20:16 làm đúng thế —
+	//     "đang bị người chơi đánh" cho đi thẳng qua cả cổng máu lẫn cổng xác
+	//     nhận sát thương — và PT001 sinh 1.127 dòng COMBAT_SURVIVAL_RETREAT
+	//     trong 11 phút, 1.027 dòng trong số đó ở ĐÚNG 1000‰ máu đầy,
+	//     attacker_npc_id=0, hai dòng liền nhau cách 21 ms. Đó là "nó nhảy liên
+	//     tục ... chạy xong bỏ bãi train luôn" ở mục 2 của báo cáo.
+	//
+	// 600‰ là mốc "đã ăn đủ đòn để biết mình đang thua", không phải mốc "có
+	// người vừa chạm vào mình". Nó cho khinh công sớm hơn 300‰ đúng một nửa cây
+	// máu — thừa cho quãng 8,2 giây ngắn nhất đo được — mà vẫn đòi mất máu THẬT
+	// nên máu đầy thì không bao giờ chạy.
+	phase6SurvivalPlayerRetreatPermille = uint16(600)
+
 	phase6SurvivalPriority   = 2248 // Aura maintenance remains the absolute combat invariant at 2250.
 	phase6SurvivalUseTimeout = 3 * time.Second
 	// phase6SurvivalUseFloor là giãn cách giữa hai bình thuốc.
@@ -95,11 +119,17 @@ type phase6SurvivalRuntime struct {
 
 	// Hai mẫu máu liên tiếp, dùng làm BẰNG CHỨNG mất máu trước khi bỏ chạy.
 	// Xem phase6SurvivalDamageConfirmed.
+	//
+	// lifeSampleMaxLife/lifePriorMaxLife là MẪU SỐ của từng mẫu. Bắt buộc phải
+	// giữ, vì tỉ lệ máu chỉ so được với nhau khi hai mẫu cùng mẫu số — xem
+	// phase6SurvivalDamageConfirmed.
 	lifeSampleRevision  uint64
 	lifeSamplePermille  uint16
+	lifeSampleMaxLife   uint32
 	lifeSampleValid     bool
 	lifeSampleAt        time.Time
 	lifePriorPermille   uint16
+	lifePriorMaxLife    uint32
 	lifePriorValid      bool
 	lifePriorAt         time.Time
 	unconfirmedLoggedAt time.Time
@@ -107,6 +137,30 @@ type phase6SurvivalRuntime struct {
 	// collapseRevision: số hiệu bản ghi máu của cú SỤT ĐỘT NGỘT đang chờ được
 	// một mẫu ĐỘC LẬP xác nhận. Xem phase6SurvivalCollapsePending.
 	collapseRevision uint64
+
+	// retreatRevision là số hiệu bản ghi máu đã SINH RA lượt lui gần nhất.
+	//
+	// MỘT MẪU MÁU CHỈ ĐƯỢC QUYẾT ĐỊNH MỘT LẦN.
+	//
+	// observePhase6SurvivalEmergency chạy mỗi nhịp reconcile, nhưng mọi dữ kiện
+	// nó dùng đều đến từ một mẫu máu. Không có chốt này thì bất kỳ điều kiện nào
+	// còn ĐÚNG ở mức (level-true) cũng sinh ra một lượt lui mới ở mỗi nhịp, và
+	// beginPhase6SurvivalRetreat thì huỷ chiêu đang niệm, huỷ buff, dừng Mover
+	// rồi ghi một dòng log — nên vòng ấy vừa làm nhân vật không đánh nổi vừa đốt
+	// CPU.
+	//
+	// Đã xảy ra thật: bản chạy 20:16 ngày 02/09/2026 để "đang bị người chơi
+	// đánh" đi vòng qua cổng máu, nên máu đầy 1000‰ vẫn vào lui; lui xong mode
+	// thành Retreating, nhịp sau `hp >= phase6SurvivalResumePermille` lật nó
+	// sang Returning, mà Returning lại được phép vào lui tiếp — vòng kín chạy ở
+	// ~50 Hz. PT001 sinh 1.127 dòng COMBAT_SURVIVAL_RETREAT trong 11 phút, hai
+	// dòng liền nhau cách 21 ms.
+	//
+	// Khoá theo VitalsRevision chứ không theo đồng hồ: nó hỏi đúng câu cần hỏi —
+	// "đã có quan sát máu MỚI nào kể từ lần lui trước chưa" — nên không có hạn
+	// chờ nào để chỉnh sai, và một cú mất máu thật ở gói kế tiếp vẫn lui được
+	// ngay.
+	retreatRevision uint64
 
 	// Trạng thái ngựa GẦN NHẤT đã biết, và mẫu máu phải bỏ đi vì nó rơi đúng vào
 	// lần đổi trạng thái đó. Xem notePhase6MountRegime.
@@ -124,9 +178,11 @@ func (runtime *phase6SurvivalRuntime) noteLife(self gsworld.Entity, now time.Tim
 		return runtime.lifePriorPermille, runtime.lifePriorValid
 	}
 	runtime.lifePriorPermille = runtime.lifeSamplePermille
+	runtime.lifePriorMaxLife = runtime.lifeSampleMaxLife
 	runtime.lifePriorValid = runtime.lifeSampleValid
 	runtime.lifePriorAt = runtime.lifeSampleAt
 	runtime.lifeSamplePermille = self.LifePermille
+	runtime.lifeSampleMaxLife = self.MaxLife
 	runtime.lifeSampleRevision = self.VitalsRevision
 	runtime.lifeSampleValid = true
 	runtime.lifeSampleAt = self.VitalsObservedAt
@@ -216,9 +272,44 @@ func (runtime *phase6SurvivalRuntime) clearLifeSamples() {
 // Cửa sổ liền nhau lấy đúng nhịp đồng bộ đo được nhân đôi — cùng thước với
 // phase6SyncWindow — nên nó tự giãn khi máy chủ tụt FPS thay vì là một hằng số
 // đoán.
+// HAI MẪU CHỈ SO ĐƯỢC KHI CÙNG MẪU SỐ.
+//
+// priorMaxLife/sampleMaxLife là cây máu tối đa của từng mẫu. Server gửi tỉ lệ
+// dưới dạng _CalcPercent(m_CurrentLife, m_CurrentLifeMax) (knpc.cpp:5514), và
+// m_CurrentLifeMax bị VIẾT LẠI mỗi lần thuộc tính nhân vật đổi: lên/xuống ngựa
+// (KPlayerItem::UpdateRideHorse gỡ rồi đắp lại thuộc tính ngẫu nhiên của ngựa,
+// KNpc::SetRideHorse gọi RefreshPassivitySkill), buff cộng sinh lực hết hạn, và
+// KNpc::RestoreNpcBaseInfo. Khi mẫu số đổi, một tỉ lệ THẤP HƠN không chứng minh
+// mất máu — nó chỉ chứng minh phép chia đã đổi thước.
+//
+// Vận hành cảnh báo thẳng (02/09/2026): *"lên xuống ngựa là tụt máu đấy nhé"*.
+// Đo lại trên chính log lượt đó: riêng DươngQuá (char_id=666a33e1d3fa) có ba giá
+// trị life_max khác nhau trong 11 phút — 10708, 9908 và 7296; HồngThất có năm
+// giá trị 10628/11428/9191/8391/7483. Đi từ mẫu số 10708 sang 7296 kéo tỉ lệ
+// tụt 32% chỉ bằng phép chia, thừa sức xuyên cả ngưỡng 600‰ của
+// phase6SurvivalPlayerRetreatPermille.
+//
+// Đây là chốt theo GIÁ TRỊ, không phải theo đồng hồ: không có cửa sổ mù nào để
+// chỉnh sai, và mẫu kế tiếp — đã cùng mẫu số với mẫu này — lại so được bình
+// thường, nên một cú mất máu thật chỉ chậm đúng một gói.
+//
+// Nó KHÔNG thay thế notePhase6MountRegime: hàm kia bỏ mẫu vắt qua ranh giới cờ
+// ngựa mà bot NHÌN THẤY, còn chốt này bắt mọi lần đổi thước kể cả khi bot không
+// thấy nguyên nhân.
+func phase6SurvivalLifeScaleStable(hadPrior bool, priorMaxLife, sampleMaxLife uint32) bool {
+	if !hadPrior {
+		return false
+	}
+	return priorMaxLife != 0 && sampleMaxLife != 0 && priorMaxLife == sampleMaxLife
+}
+
 func phase6SurvivalDamageConfirmed(hp, prior uint16, hadPrior bool,
+	priorMaxLife, sampleMaxLife uint32,
 	priorAt, sampleAt time.Time, window time.Duration) bool {
 	if !hadPrior {
+		return false
+	}
+	if !phase6SurvivalLifeScaleStable(hadPrior, priorMaxLife, sampleMaxLife) {
 		return false
 	}
 	// A low but unchanged sample is stale-state evidence, not damage. Require a
@@ -373,7 +464,25 @@ func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.T
 		runtime.mode = phase6SurvivalReturning
 		return
 	}
-	if hp > phase6SurvivalRetreatPermille || !b.phase6SurvivalCombatContext(now) {
+	// BỊ NGƯỜI CHƠI ĐÁNH THÌ HẠ NGƯỠNG LUI, KHÔNG PHẢI BỎ NGƯỠNG.
+	//
+	// Ngưỡng 300‰ là ngưỡng viết cho quái: quái đánh chậm và bot đánh lại được,
+	// nên chờ tới khi máu thấp rồi mới lui là hợp lý. Người chơi thì dồn sát
+	// thương nhanh hơn hẳn, nên mốc ấy tới muộn — xem
+	// phase6SurvivalPlayerRetreatPermille để biết cả hai vế của phép đo.
+	//
+	// Bỏ chạy KHÔNG loại trừ đánh trả: phase6SurvivalBlocksCombat mở riêng một
+	// cửa cho đúng kẻ vừa đánh mình, nên nhân vật vừa nhảy vừa bắn lại nó. Hai
+	// việc chạy song song, đúng như ghi chú ở khối ngay dưới.
+	underPlayerAttack := b.phase6UnderLocalAttack(now)
+	retreatFloor := phase6SurvivalRetreatPermille
+	if underPlayerAttack {
+		retreatFloor = phase6SurvivalPlayerRetreatPermille
+	}
+	if hp > retreatFloor {
+		return
+	}
+	if !b.phase6SurvivalCombatContext(now) {
 		return
 	}
 	// MÁU THẤP THÌ BỎ CHẠY, BẤT KỂ AI ĐANG ĐÁNH.
@@ -399,8 +508,44 @@ func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.T
 	if runtime.mode != phase6SurvivalNormal && runtime.mode != phase6SurvivalReturning {
 		return
 	}
+	// Mẫu máu này đã sinh ra một lượt lui rồi thì thôi. Xem retreatRevision.
+	if self.VitalsRevision != 0 && self.VitalsRevision == runtime.retreatRevision {
+		return
+	}
 	window := b.phase6SurvivalSampleWindow()
-	if !phase6SurvivalDamageConfirmed(hp, priorPermille, hadPrior,
+	// MẪU SỐ ĐỔI THÌ KHÔNG AI ĐƯỢC MIỄN, KỂ CẢ KHI ĐANG BỊ NGƯỜI CHƠI ĐÁNH.
+	//
+	// Đây là chốt về PHÉP TÍNH, không phải chốt về sự kiên nhẫn: hai tỉ lệ tính
+	// trên hai cây máu tối đa khác nhau thì hiệu của chúng không mang nghĩa gì.
+	// Lên/xuống ngựa đổi mẫu số, mà lên/xuống ngựa lại xảy ra NHIỀU NHẤT đúng
+	// lúc đang giao tranh — tức đúng lúc underPlayerAttack đang true. Miễn chốt
+	// này cho nhánh bị đánh là mở lại đúng cái bẫy đã sinh ra khinh công liên
+	// tục. Xem phase6SurvivalDamageConfirmed để biết số đo.
+	if !phase6SurvivalLifeScaleStable(hadPrior, runtime.lifePriorMaxLife,
+		runtime.lifeSampleMaxLife) {
+		if b.log != nil && (runtime.unconfirmedLoggedAt.IsZero() ||
+			now.Sub(runtime.unconfirmedLoggedAt) >= 15*time.Second) {
+			runtime.unconfirmedLoggedAt = now
+			b.log.Event("COMBAT_SURVIVAL_RETREAT_UNCONFIRMED",
+				"life_permille", hp, "prior_permille", priorPermille,
+				"prior_known", hadPrior,
+				"life_max", runtime.lifeSampleMaxLife,
+				"prior_life_max", runtime.lifePriorMaxLife,
+				"under_player_attack", underPlayerAttack,
+				"reason", "life_scale_changed", "outbound", false)
+		}
+		return
+	}
+	// Cổng xác nhận sát thương tồn tại để lọc CÚ TỤT MÁU GIẢ — mẫu máu vắt qua
+	// ranh giới lên/xuống ngựa từng sinh ra khinh công liên tục. Nó hỏi "cú tụt
+	// này có thật không" vì lúc đó bằng chứng duy nhất là hai mẫu máu.
+	//
+	// Khi kẻ tấn công là NGƯỜI CHƠI thì đã có bằng chứng trực tiếp và mạnh hơn
+	// hẳn: gói chiêu thức vừa nhắm vào mình, và nó đã bị chặn thời hạn riêng bởi
+	// selfDefenseRetaliationWindow. Bắt nó chờ thêm một cặp mẫu máu hợp lệ chính
+	// là quãng trễ đã giết MộDungPhục.
+	if !underPlayerAttack && !phase6SurvivalDamageConfirmed(hp, priorPermille, hadPrior,
+		runtime.lifePriorMaxLife, runtime.lifeSampleMaxLife,
 		runtime.lifePriorAt, runtime.lifeSampleAt, window) {
 		if b.log != nil && (runtime.unconfirmedLoggedAt.IsZero() ||
 			now.Sub(runtime.unconfirmedLoggedAt) >= 15*time.Second) {
@@ -414,8 +559,11 @@ func (b *Bot) observePhase6SurvivalEmergency(snapshot ServerSnapshot, now time.T
 		}
 		return
 	}
-	// Cú sụt đột ngột phải được một bản ghi máu ĐỘC LẬP xác nhận.
-	if runtime.phase6SurvivalCollapsePending(hp, priorPermille, self.VitalsRevision) {
+	// Cú sụt đột ngột phải được một bản ghi máu ĐỘC LẬP xác nhận — trừ khi đã
+	// biết ai đang đánh mình. Cùng lý lẽ với cổng ngay trên: chờ thêm một bản
+	// ghi máu độc lập là chờ đúng quãng thời gian mà người chơi cần để kết liễu.
+	if !underPlayerAttack &&
+		runtime.phase6SurvivalCollapsePending(hp, priorPermille, self.VitalsRevision) {
 		if b.log != nil {
 			b.log.Event("COMBAT_SURVIVAL_RETREAT_UNCONFIRMED",
 				"life_permille", hp, "prior_permille", priorPermille,
@@ -475,6 +623,7 @@ func (b *Bot) beginPhase6SurvivalRetreat(snapshot ServerSnapshot, self gsworld.E
 	}
 	runtime.mode = phase6SurvivalRetreating
 	runtime.startedAt = now
+	runtime.retreatRevision = self.VitalsRevision
 	runtime.jumpCount = 0
 	runtime.jumpSentAt = time.Time{}
 	b.abortPhase6Cast(now, "survival_retreat")
