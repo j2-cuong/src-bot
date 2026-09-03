@@ -753,7 +753,29 @@ func currentTask(id TaskID, group TaskGroup, priority int, snapshots []SnapshotK
 	leases []LeaseKind, description string) TaskDefinition {
 	// Normal, onboarding, and organization work must drain before a role-local
 	// activity reservation. Snapshot refresh remains explicitly allowed.
-	if id != TaskIDEnsureMounted && eventPolicy == EventConflictAllow && group != TaskGroupSnapshot &&
+	//
+	// [FIX_EVENT_PARK_TEAM 2026-09-03] AUTO_ACCEPT_NORMAL_TEAM ĐƯỢC MIỄN TRỪ
+	// như ENSURE_MOUNTED.
+	//
+	// Lập tổ đội KHÔNG phải việc vặt tranh lượt với sự kiện — nó là ĐIỀU KIỆN
+	// CẦN của chính sự kiện. Vào Tống Kim là mất PT (server đẩy mỗi người vào
+	// chiến trường rồi rã đội), mà cổng Hậu Doanh lại đòi GetTeamMemberList()
+	// khác rỗng (battle_trap.lua:_BaseToOuter) nên phải PT LẠI NGAY TRONG ĐÓ
+	// mới ra khỏi được. Đỗ đường lập đội trong lúc sự kiện chạy là tự khoá
+	// chính mình: cổng chờ tổ đội, mà tổ đội thì chờ sự kiện kết thúc.
+	//
+	// Đo trên log 03/09/2026: in_team đạt 300/300 lúc 20:47 khi còn đi train,
+	// rồi sụp 274 -> 188 -> 97 -> 24 -> 0 trong bốn phút từ 20:50 (lúc vào Tống
+	// Kim) và ĐỨNG NGUYÊN 0 suốt tới 21:05. Sau 20:54 danh sách task chỉ còn
+	// FUTURE_TK_COMBAT và FUTURE_TK_MOVE; REFRESH_TEAM_SNAPSHOT từ 361 xuống 0.
+	// Kết quả: 4.855 dòng TONG_KIM_REAR_CAMP_GATE_BLOCKED, không một ai ra khỏi
+	// Hậu Doanh.
+	//
+	// Tác vụ này ĐÃ khai báo EventConflictAllow ở nơi định nghĩa — ý định của
+	// tác giả là cho chạy trong sự kiện — nhưng luật ép kiểu bên dưới ghi đè
+	// mất vì nó thuộc TaskGroupNormal.
+	if id != TaskIDEnsureMounted && id != TaskIDAutoAcceptNormalTeam &&
+		eventPolicy == EventConflictAllow && group != TaskGroupSnapshot &&
 		(group == TaskGroupOnboarding || group == TaskGroupClan ||
 			group == TaskGroupGuild || group == TaskGroupNormal) {
 		eventPolicy = EventConflictParkWhenActive

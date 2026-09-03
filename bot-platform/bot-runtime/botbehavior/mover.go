@@ -561,6 +561,32 @@ func (m *Mover) Tick(now time.Time) {
 		m.sendLeg(now)
 		return
 	}
+	// [FIX_MOUNT_STALL_DEADLINE 2026-09-03] HẠN LÊN/XUỐNG NGỰA PHẢI ĐƯỢC THI
+	// HÀNH Ở ĐÂY, TRONG NHỊP CỦA MOVER.
+	//
+	// Cả hai hạn đã tồn tại từ trước nhưng chỉ được ĐỌC bên trong Dismount() và
+	// Wander(). Khi mover đã rơi vào nhánh "wait_dismount_ack" của
+	// continueAfterMount thì không ai gọi lại hai hàm đó nữa: đường gọi
+	// Dismount() duy nhất là nhánh chiến đấu, mà nhánh đó chỉ mở khi cổng ra
+	// đòn trả đúng "combat_mounted" — trong khi chính cú kẹt này làm nó trả
+	// "movement_transaction:<task>:<op>". Hạn 15 giây vì thế không bao giờ được
+	// đánh giá, và mover nằm ở stateMounting cho tới khi watchdog task 240 giây
+	// dọn hộ.
+	//
+	// Đo trên log 03/09/2026, đội TâyĐộc: MOVE_LEASE_STALLED lúc 20:24:24 báo
+	// stall 30 giây với mover_state=mounting và leg_acked=false, tới 20:29:04
+	// vẫn cùng nhân vật đó với stall 210 giây; chỉ TRAINING_WATCHDOG_TIMEOUT
+	// lúc 20:29:33 mới gỡ được, và COMBAT_DISMOUNT_FOR_CAST đầu tiên tới
+	// 20:29:45 — nhân vật đứng trên ngựa giữa bãi quái 5 phút 21 giây không ra
+	// một đòn. Cùng con số 210 giây đã ghi trong chú thích
+	// moverRequiredMountAttemptCap từ lượt 02/09: chốt 3 lần ở đó không chạm
+	// tới nhánh này vì nhánh này không đếm lần nào cả.
+	//
+	// Đặt TRƯỚC switch chứ không trong case stateMounting: một hạn đã tới thì
+	// phải cắt ngay, không phụ thuộc lúc đó mover đang ở trạng thái nào.
+	if m.expireDismountDeadline(now) || m.expireMountDeadline(now) {
+		return
+	}
 	switch m.state {
 	case stateMounting:
 		m.continueAfterMount(now)

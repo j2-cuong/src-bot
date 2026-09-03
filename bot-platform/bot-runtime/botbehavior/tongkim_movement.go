@@ -45,6 +45,15 @@ const (
 	tongKimGateTrapRadiusMPS = 24.0
 
 	tongKimMovePollInterval = 500 * time.Millisecond
+
+	// tongKimLaneRouteFailCap là số lần LIÊN TIẾP không dựng được đường tới một
+	// điểm trên tuyến trước khi bỏ qua điểm đó.
+	//
+	// Sáu lần × nhịp 500 ms là ba giây đứng yên — đủ dài để một vật cản tạm
+	// thời (đám đông chặn lối, một chặng đang bay) tự tan, và đủ ngắn để không
+	// mất một phần trận. Có đáy này thì tiến độ chỉ-tăng không biến thành đứng
+	// im vĩnh viễn khi một điểm không tới được.
+	tongKimLaneRouteFailCap = 6
 )
 
 // tongKimMoveEvaluation quyết định lượt cho FUTURE_TK_MOVE.
@@ -68,6 +77,11 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 	position := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
 
 	if tongKimInRearCamp(camp, position) {
+		// [FIX_TK_LANE_PROGRESS 2026-09-03] Về tới Hậu Doanh là đi lại tuyến từ
+		// điểm đầu. Đứng ở đây chỉ có hai lý do — vừa vào trận, hoặc vừa chết
+		// và bị server thả về — và cả hai đều đưa nhân vật về sau vạch xuất
+		// phát, nên giữ tiến độ cũ sẽ làm nó bỏ qua nửa đầu tuyến.
+		controller.tongKimResetLaneProgress()
 		// CỔNG ĐÒI TỔ ĐỘI. tbCampBase:_BaseToOuter (battle_trap.lua:69) trả về
 		// ngay với hộp thoại "BẠN PHẢI CÓ TỔ ĐỘI ĐỂ RA KHỎI ĐẠI DOANH" khi
 		// GetTeamMemberList() rỗng. Đi tới cổng lúc chưa có đội chỉ tốn một hộp
@@ -251,7 +265,7 @@ func (controller *TongKimController) tongKimLaneEvaluation(context TaskContext,
 			BlockReason:    "phase6_combat_owns_actions",
 			NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
 	}
-	if _, _, found := tongKimLaneEntry(lane, position, tongKimWaypointRadiusMPS); !found {
+	if _, _, found := controller.tongKimLaneWaypoint(lane, position); !found {
 		// Hết tuyến: đã tới doanh địch. Đứng lại đánh chứ không quay đầu.
 		return TaskEvaluation{Status: TaskStatusWaitingExternal,
 			TriggerReason:  "tong_kim_lane_complete",
@@ -325,22 +339,129 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "tong_kim_no_lane_for_camp"}
 	}
-	waypoint, index, found := tongKimLaneEntry(lane, position, tongKimWaypointRadiusMPS)
+	waypoint, index, found := controller.tongKimLaneWaypoint(lane, position)
 	if !found {
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "tong_kim_lane_complete"}
 	}
 	// Giữ ngựa trên tuyến: đoạn đường dài và không có trap nào cần đi bộ.
 	if !bot.mover.GoToWithin(context.Now, waypoint, true, tongKimWaypointRadiusMPS) {
+		// [FIX_TK_LANE_PROGRESS 2026-09-03] TIẾN ĐỘ CHỈ TĂNG THÌ PHẢI CÓ ĐÁY
+		// CHO ĐIỂM KHÔNG TỚI ĐƯỢC.
+		//
+		// Bản lặp hai điểm cũ tuy sai nhưng vẫn di chuyển, nên một điểm hỏng
+		// đường không bao giờ lộ ra thành đứng im. Khi tiến độ chỉ tăng thì nó
+		// lộ ra ngay: hỏng đường ở điểm N là đứng lại ở N mãi mãi, vì không còn
+		// nhánh nào đề cử điểm khác. Đó là một vòng chờ không đáy, và tuyến
+		// tiến quân thì không có ai bên ngoài mở nó ra hộ.
+		//
+		// Bỏ qua điểm hỏng là an toàn: các điểm chỉ là mốc dẫn đường tới doanh
+		// địch, không phải trap phải giẫm — cổng duy nhất phải giẫm là trap Hậu
+		// Doanh và nó nằm ở nhánh khác. Mất một mốc thì chặng sau dài hơn, chứ
+		// tuyến không sai.
+		controller.laneRouteFails++
+		if controller.laneRouteFails >= tongKimLaneRouteFailCap {
+			controller.laneRouteFails = 0
+			// Bỏ qua theo ĐÚNG CHIỀU đang đi: rà ngược mà cộng 1 là quay đầu
+			// tại chỗ rồi kẹt giữa hai điểm — đúng cái vòng lặp vừa gỡ.
+			if controller.laneReverse {
+				controller.laneProgress = index - 1
+			} else {
+				controller.laneProgress = index + 1
+			}
+			bot.log.Event("TONG_KIM_LANE_WAYPOINT_SKIPPED", "camp", camp,
+				"lane", lane.Name, "waypoint_index", index,
+				"waypoint_total", len(lane.Waypoints),
+				"reason", "route_unavailable", "outbound", false)
+		}
 		return TaskStepResult{Status: TaskStatusCooldown,
 			TriggerReason:  "tong_kim_lane_route_unavailable",
 			BlockReason:    "next_eligible_at",
 			NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
 	}
+	controller.laneRouteFails = 0
+	sweep := "outbound"
+	if controller.laneReverse {
+		sweep = "sweep_back"
+	}
 	bot.log.Event("TONG_KIM_LANE_ADVANCE", "camp", camp, "lane", lane.Name,
 		"waypoint_index", index, "waypoint_total", len(lane.Waypoints),
-		"x", waypoint.X, "y", waypoint.Y, "outbound", true)
+		"direction", sweep, "x", waypoint.X, "y", waypoint.Y, "outbound", true)
 	return bot.movementStepResult("tong_kim_move", context.Now)
+}
+
+// tongKimLaneWaypoint trả điểm kế trên tuyến và GHI LẠI TIẾN ĐỘ.
+//
+// [FIX_TK_LANE_PROGRESS 2026-09-03] Đây là NGUỒN DUY NHẤT trả lời "đi điểm
+// nào", dùng chung cho cả nhánh reconcile lẫn nhánh step. Hai tầng mà hỏi hai
+// thước đo khác nhau cho cùng một sự thật là gốc của livelock: reconcile bảo
+// "còn điểm để đi", step lại tính ra một điểm khác rồi quay đầu.
+//
+// Đổi cánh thì tiến độ về 0: số điểm đã qua của cánh cũ không nói gì về cánh
+// mới.
+func (controller *TongKimController) tongKimLaneWaypoint(lane tongKimLane,
+	position mapdata.Point) (mapdata.Point, int, bool) {
+
+	if controller == nil {
+		return mapdata.Point{}, 0, false
+	}
+	if controller.laneProgressLane != lane.Name {
+		controller.laneProgressLane = lane.Name
+		controller.laneProgress = 0
+		controller.laneReverse = false
+	}
+	step := 1
+	if controller.laneReverse {
+		step = -1
+	}
+	waypoint, index, found := tongKimLaneEntry(lane, position,
+		tongKimWaypointRadiusMPS, controller.laneProgress, step)
+	if !found {
+		// [FIX_TK_LANE_SWEEP 2026-09-03] HẾT TUYẾN THÌ ĐẢO CHIỀU, KHÔNG ĐỨNG IM.
+		//
+		// Tuyến tiến quân là ĐƯỜNG DẪN, không phải đường ray một chiều. Coi
+		// "hết tuyến" là trạng thái cuối sinh ra một thế trận hoà: rời Hậu
+		// Doanh có 3 giây an toàn, thừa để chạy xuyên qua đội hình địch đang
+		// tới, nên hai phe hoàn toàn có thể ĐỔI CHỖ cho nhau — Tống đứng ở
+		// doanh Kim, Kim đứng ở doanh Tống — rồi cả hai cùng đứng yên vì bên
+		// nào cũng đã "hết tuyến" và không còn ai quanh mình để đánh.
+		//
+		// Đảo chiều biến tuyến thành một đường tuần: rà ngược lại đúng những
+		// điểm vừa đi qua, gặp ai đánh nấy, tới đầu tuyến thì quay ra. Địch có
+		// lọt qua cũng bị bắt lại ở lượt rà kế tiếp.
+		//
+		// Quét lại NGAY trong nhịp này để không mất một lượt. Chỉ thử đúng một
+		// lần: nếu chiều ngược cũng không ra điểm nào thì nhân vật đang đứng
+		// trong vành của mọi điểm — chuyện không xảy ra với tuyến thật, nhưng
+		// vẫn phải chặn để không thành vòng lặp.
+		controller.laneReverse = !controller.laneReverse
+		if controller.laneReverse {
+			controller.laneProgress = len(lane.Waypoints) - 1
+			step = -1
+		} else {
+			controller.laneProgress = 0
+			step = 1
+		}
+		waypoint, index, found = tongKimLaneEntry(lane, position,
+			tongKimWaypointRadiusMPS, controller.laneProgress, step)
+	}
+	controller.laneProgress = index
+	return waypoint, index, found
+}
+
+// tongKimResetLaneProgress đưa tiến độ tuyến về đầu.
+//
+// Gọi khi nhân vật đứng trong Hậu Doanh: đó vừa là lúc mới vào trận, vừa là
+// lúc vừa chết và được server thả về. Cả hai đều phải đi lại tuyến từ điểm
+// đầu, vì nhân vật đã bị kéo về sau vạch xuất phát.
+func (controller *TongKimController) tongKimResetLaneProgress() {
+	if controller == nil {
+		return
+	}
+	controller.laneProgress = 0
+	controller.laneProgressLane = ""
+	controller.laneRouteFails = 0
+	controller.laneReverse = false
 }
 
 // tongKimInParty đọc tổ đội bằng đúng thước mà server dùng ở cổng:

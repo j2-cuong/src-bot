@@ -17,6 +17,12 @@ const (
 	// make every bot invoke the Lua bridge in the same two-second wave.
 	tongKimActiveInspectMin = 10 * time.Second
 	tongKimActiveInspectMax = 15 * time.Second
+
+	// tongKimBattleInspectMin/Max là nhịp hỏi lại KHI TRẬN ĐÃ ĐÁNH (pha ACTIVE).
+	// Việc duy nhất còn lại của nó là nhận ra trận đóng, nên nhịp phải thưa hơn
+	// hẳn nhịp chờ báo danh. Xem activeInspectInterval để biết số đo.
+	tongKimBattleInspectMin = 60 * time.Second
+	tongKimBattleInspectMax = 90 * time.Second
 	tongKimSendTimeout      = 8 * time.Second
 	tongKimRetryInterval    = 2 * time.Second
 	tongKimBusyRetryBase    = 3 * time.Second
@@ -100,10 +106,30 @@ type TongKimController struct {
 	// tongkim_signup_talisman.go.
 	signup tongKimSignupTalisman
 
-	// teamCreateAt là nhịp thử lại của lệnh lập tổ đội trong Hậu Doanh. Server
-	// chỉ đòi GetTeamMemberList() khác nil, nên một tổ đội MỘT NGƯỜI là đủ; mốc
-	// này chỉ chặn việc gửi lặp trong lúc chờ biên nhận.
-	teamCreateAt time.Time
+	// [FIX_TK_LANE_PROGRESS 2026-09-03] laneProgress là SỐ ĐIỂM ĐÃ CHECK-IN
+	// trên tuyến tiến quân, tức chỉ số điểm đang đi tới. Nó chỉ tăng.
+	//
+	// Bản trước không giữ trạng thái nào: nó suy ra "đã tới đâu" bằng cách quét
+	// từ đầu tuyến và lấy điểm ĐẦU TIÊN còn XA vị trí hiện tại. Cách đó chỉ
+	// đúng đúng một lần, lúc còn đứng ở Hậu Doanh. Đi tới wp0 xong thì wp1 xa
+	// nên đi wp1; đứng ở wp1 thì wp0 LẠI XA nên quay về wp0. Vòng qua lại vô
+	// hạn giữa hai điểm đầu, không bao giờ chạm điểm thứ ba.
+	//
+	// Đo trên log 03/09/2026, 16.088 dòng TONG_KIM_LANE_ADVANCE: waypoint_index
+	// bằng 0 đúng 8.142 lần, bằng 1 đúng 7.946 lần, và bằng 2 trở lên ĐÚNG 0
+	// lần trên cả bốn cánh — trong khi mỗi cánh có 9 tới 11 điểm.
+	//
+	// laneProgressLane giữ tên cánh mà tiến độ này thuộc về, để đổi cánh là
+	// tiến độ về 0 chứ không mang sang tuyến khác.
+	laneProgress     int
+	laneProgressLane string
+	// laneReverse cho biết đang RÀ NGƯỢC về đầu tuyến thay vì tiến về doanh
+	// địch. Hết tuyến thì đảo chiều chứ không đứng im — xem tongKimLaneWaypoint.
+	laneReverse bool
+	// laneRouteFails đếm số lần LIÊN TIẾP không dựng được đường tới điểm hiện
+	// tại. Đủ tongKimLaneRouteFailCap lần thì bỏ qua điểm đó và tiến sang điểm
+	// kế — đáy chống đứng im, xem chỗ gọi trong tongKimLaneStep.
+	laneRouteFails int
 
 	// rearCampGateLoggedAt giữ nhịp cho TONG_KIM_REAR_CAMP_GATE_BLOCKED, dòng
 	// duy nhất còn nói được vì sao nhân vật kẹt trong Hậu Doanh sau khi sổ ghi
@@ -213,23 +239,47 @@ func (controller *TongKimController) nextActiveInspectAt(callback gsscript.TongK
 	return next
 }
 
-// activeInspectInterval returns a stable delay in [10s, 15s]. The role and
-// occurrence identity are local, durable inputs; no wall-clock randomness is
-// needed, and all roles still receive a different slot for a given run.
+// activeInspectInterval trả một giãn cách ỔN ĐỊNH theo vai, rải đều để 300 bot
+// không hỏi cùng một khung hình. Vai và định danh lượt trận là dữ liệu cục bộ,
+// bền, nên không cần ngẫu nhiên theo đồng hồ.
+//
+// [FIX_TK_ACTIVE_POLL_RATE 2026-09-03] HAI PHA, HAI NHỊP KHÁC NHAU.
+//
+// Bản trước dùng chung nhịp 10-15 giây cho cả ADMISSION lẫn ACTIVE. Với
+// ADMISSION thì đúng: pha đó là thứ cả trận đang chờ, và cổng ra tuyến tiến
+// quân đúng bằng `Phase != "ACTIVE"`, nên biết muộn là đứng im.
+//
+// Với ACTIVE thì sai. Nhịp tim đó sinh ra CHỈ để bắt lúc chuyển sang ACTIVE;
+// bắt được rồi thì việc duy nhất còn lại là nhận ra trận đóng (CLOSING /
+// RELEASED), mà trận thì kéo dài hàng chục phút và nextActiveInspectAt đã kẹp
+// theo window.EndAt sẵn. Hỏi mỗi 10-15 giây suốt trận là công vô ích.
+//
+// Đo trên log 03/09/2026, khung 20:59:29-21:05:34 (365 giây, pha đã ACTIVE):
+// TONG_KIM_REQUEST_SENT 7.134 lần = 19,5 gói/giây cho toàn hạm đội. Trần cầu
+// ops ghi trong CLAUDE.md §3 là 8 lệnh mỗi 3 giây, tức 2,7/giây — vượt 7 lần,
+// và mỗi lệnh chạy Lua TRONG luồng chính 18 FPS của GameServer.
+//
+// Nhịp ACTIVE 60-90 giây đưa con số đó về ~4 gói/giây mà vẫn nhận ra trận đóng
+// trong vòng một phút rưỡi, trong khi phần thưởng và lối ra còn được chốt thêm
+// bằng chính callback của server.
 func (controller *TongKimController) activeInspectInterval(callback gsscript.TongKimCallback) time.Duration {
 	role := ""
 	if controller != nil && controller.bot != nil {
 		role = controller.bot.role
 	}
+	minimum, maximum := tongKimActiveInspectMin, tongKimActiveInspectMax
+	if callback.Phase == "ACTIVE" {
+		minimum, maximum = tongKimBattleInspectMin, tongKimBattleInspectMax
+	}
 	hash := fnv.New32a()
 	_, _ = fmt.Fprintf(hash, "tong-kim-active-inspect-v1\x00%s\x00%s\x00%d",
 		role, callback.Occurrence, callback.ScheduleRevision)
-	span := tongKimActiveInspectMax - tongKimActiveInspectMin
+	span := maximum - minimum
 	if span <= 0 {
-		return tongKimActiveInspectMin
+		return minimum
 	}
 	steps := uint64(span/time.Millisecond) + 1
-	return tongKimActiveInspectMin + time.Duration(uint64(hash.Sum32())%steps)*time.Millisecond
+	return minimum + time.Duration(uint64(hash.Sum32())%steps)*time.Millisecond
 }
 
 func (controller *TongKimController) observeCallback(callback gsscript.TongKimCallback,

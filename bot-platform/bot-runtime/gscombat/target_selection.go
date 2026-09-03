@@ -227,54 +227,75 @@ type TargetFreshnessPolicy struct {
 
 func DefaultTargetFreshnessPolicy() TargetFreshnessPolicy {
 	return TargetFreshnessPolicy{
-		PositionMaxAge:       2 * time.Second,
-		LeaderPositionMaxAge: 2 * time.Second,
-		LifeMaxAge:           2 * time.Second,
-		// [FIX_TARGET_HOLD 2026-09-03] Hạn của MỤC TIÊU ĐÃ CAM KẾT lấy đúng
-		// hạn mà CHÍNH CLIENT dùng: MAX_SYNC_TIMES = 120 (kregion.h:23). Quá
-		// 120 KHUNG HÌNH không nhận được gói nào của một npc thì client XOÁ
-		// HẲN npc đó khỏi thế giới (knpc.cpp:758):
+		// [FIX_CLIENT_NO_FRESHNESS_GATE 2026-09-03] MỌI ỨNG VIÊN DÙNG CHUNG MỘT
+		// HẠN, VÀ HẠN ĐÓ LÀ HẠN DUY NHẤT ENGINE CÓ.
 		//
-		//   if (!IsPlayer() && SubWorld[0].m_dwCurrentTime - m_SyncSignal > MAX_SYNC_TIMES)
+		// Client KHÔNG có cổng độ tươi nào khi chọn mục tiêu. Đọc thẳng
+		// AutoAi::PlayerFindAim (kautoai.cpp:863-1041): nó duyệt
+		// SubWorld[..].m_Region[..].m_NpcList và đọc Npc[idx].m_MapX/m_MapY
+		// THẲNG TỪ MẢNG NPC CỤC BỘ, xếp theo khoảng cách rồi lấy con gần nhất
+		// đi thẳng tới được. Không một dòng nào hỏi "quan sát này cũ bao lâu".
+		// Cổng hợp lệ duy nhất là AutoAi::PlayerCanAttack (kautoai.cpp:1045)
+		// với đúng bốn phép kiểm: chưa do_death, chưa do_revive, m_dwID > 0;
+		// InEyeshot; và quan hệ địch. Hết.
 		//
-		// và mốc đó được làm mới mỗi lần có gói (knpc.cpp:922). Nói cách khác,
-		// một npc còn nằm trong thế giới của client thì chắc chắn đã được nhắc
-		// tới trong vòng 120 khung — nên đó là trần tin cậy tự nhiên, không
-		// phải một con số tự đặt.
+		// Lý do engine làm được thế: một npc chỉ còn nằm trong thế giới của
+		// client khi nó được nhắc tới trong vòng MAX_SYNC_TIMES = 120 khung
+		// (kregion.h:23, cưỡng chế ở knpc.cpp:758). Quá hạn là npc bị XOÁ HẲN,
+		// nên "còn trong danh sách" ĐÃ LÀ phép kiểm độ tươi. Không cần cái thứ
+		// hai, và thêm cái thứ hai chặt hơn là tự bịt mắt mình.
 		//
-		// ĐƠN VỊ LÀ KHUNG HÌNH, KHÔNG PHẢI MILI-GIÂY — đọc sai chỗ này thì ra
-		// 120 ms thay vì 6,67 giây, lệch 55 lần. Ba bằng chứng độc lập:
-		//   - ksubworld.h:225 khai báo m_dwCurrentTime kèm chú thích “当前帧”
-		//     (khung hình hiện tại).
-		//   - ksubworld.cpp:162-167 KSubWorld::Activate() tăng nó đúng một đơn
-		//     vị mỗi lần chạy, mà Activate() chính là thân vòng lặp khung hình.
-		//   - ksubworld.cpp:1768 gán WorldSync.Frame = m_dwCurrentTime, và
-		//     ksubworldset.h:143 SetCurTime(DWORD dwFrame) — engine gọi thẳng
-		//     nó là Frame.
-		// Cùng codebase quy đổi NGƯỢC LẠI bằng chính hằng số đó:
-		// kfightpartner.h:28 TIME_BLACK_LAST = GAME_FPS*15 (15 giây),
-		// databaseconnection.h:25 emPING_INTERVAL = 10*GAME_FPS. GAME_FPS = 18
-		// tại gamedatadef.h:28. Vậy 120 / 18 = 6,667 giây.
+		// Hạn 2 giây trước đây chính là cái thứ hai đó, và nó gạch nhầm hàng
+		// loạt: server đồng bộ toàn trạng theo vòng tròn, MỖI KHUNG HÌNH CHỈ
+		// MỘT NPC (KRegion::Activate, kregion.cpp:526-533), nên trên bãi đông
+		// quan sát luôn cũ 5-15 giây. Đo trên log 02/09/2026 map 108:
+		// reject_stale_position chiếm 829/897 lần gạch (92,4%) và scan_eligible
+		// tụt về 0 — không ứng viên nào được chọn. Đo tiếp trên log 03/09/2026:
+		// độ trễ từ lúc vào tầm tới lúc ra chiêu trung bình 1.746-2.019 ms,
+		// đúng hiện tượng vận hành báo là "thấy quái ngay bên cạnh mà phản ứng
+		// quá chậm".
 		//
-		// 6,667 giây là CẬN DƯỚI của thời gian thực: đồng hồ đếm theo khung nên
-		// mỗi khung bị mất (LostFPS — host này mất thường xuyên) chỉ KÉO DÀI
-		// hạn đó ra, không bao giờ rút ngắn. Dùng làm hạn “mục tiêu còn đáng
-		// tin” thì lệch về phía an toàn.
+		// Đặt riêng một hạn dài CHỈ cho mục tiêu đang giữ (bản trước) sửa sai
+		// chỗ: nó giữ được con đang đánh dở nhưng vẫn gạch con đứng ngay cạnh,
+		// nên bot bám một mục tiêu ngoài tầm trong khi bỏ qua mục tiêu trong
+		// tầm — chậm đi chứ không nhanh lên.
 		//
-		// PHÂN BIỆT HAI LOẠI GÓI, đây là chỗ dễ suy luận sai nhất:
+		// 120 khung / 18 FPS = 6,667 giây. ĐƠN VỊ LÀ KHUNG, không phải mili-
+		// giây: ksubworld.h:225 khai báo m_dwCurrentTime kèm chú thích “当前帧”,
+		// ksubworld.cpp:162-167 KSubWorld::Activate() tăng nó đúng một đơn vị
+		// mỗi khung, ksubworld.cpp:1768 gán WorldSync.Frame = m_dwCurrentTime,
+		// và ksubworldset.h:143 nhận tham số tên dwFrame. Cùng codebase quy đổi
+		// ngược bằng chính hằng số đó: kfightpartner.h:28 TIME_BLACK_LAST =
+		// GAME_FPS*15, databaseconnection.h:25 emPING_INTERVAL = 10*GAME_FPS,
+		// GAME_FPS = 18 tại gamedatadef.h:28. Vì đếm theo khung nên mỗi khung bị
+		// mất chỉ KÉO DÀI hạn đó, không rút ngắn — lệch về phía an toàn.
 		//
-		//   - SỰ KIỆN (đi, chạy, ra chiêu, trúng đòn, chết, đổi cờ PK) đi NGAY
-		//     bằng SendDataToNearRegion, tính bằng mili-giây. Địch đứng cạnh
-		//     được nhận ra tức thì, không có chuyện chờ vài giây.
-		//   - TOÀN TRẠNG (NPC_NORMAL_SYNC) đi theo vòng tròn: KRegion::Activate
-		//     mỗi khung hình chỉ gọi NormalSync cho ĐÚNG MỘT npc, và bộ đếm
-		//     quấn tại NodeCount*2 (kregion.cpp:526-533) — tức một vòng mất
-		//     2×N khung cho region có N npc.
+		// Giữ mục tiêu KHÔNG còn dựa vào hạn tuổi nữa mà dựa vào đúng thứ client
+		// dùng: HoldNpcID được xếp trước trong proximityLess, và buông ngay khi
+		// một cổng GIÁ TRỊ hỏng (chết, ngoài tầm nhìn, sai quan hệ) hoặc khi sổ
+		// đen bắt nó — xem phase6BanTarget.
+		PositionMaxAge:       6667 * time.Millisecond,
+		LeaderPositionMaxAge: 6667 * time.Millisecond,
+		LifeMaxAge:           6667 * time.Millisecond,
+		// [FIX_CLIENT_NO_FRESHNESS_GATE 2026-09-03] HAI TRƯỜNG NÀY GIỮ LẠI LÀM
+		// NÚT VẶN, VÀ MẶC ĐẮC BẰNG ĐÚNG GIÁ TRỊ NỀN Ở TRÊN.
 		//
-		// Vì vậy hạn 2 giây của PositionMaxAge là ĐÚNG cho ứng viên mới (vị trí
-		// của kẻ đang di chuyển luôn tươi), nhưng nó gạch nhầm đúng một loại:
-		// mục tiêu ĐANG ĐÁNH DỞ mà đứng yên — nó không sinh gói sự kiện nào
-		// nên quan sát già đi trong khi vị trí vẫn hoàn toàn đúng.
+		// Bản trước đặt riêng cho mục tiêu đang giữ một hạn DÀI HƠN hạn của
+		// ứng viên mới (6667 ms so với 2 giây). Đó là một phân biệt TỰ ĐẶT:
+		// client không hề có hai hạng ứng viên, và cũng không có hạn tuổi nào —
+		// AutoAi::PlayerFindAim đọc thẳng mảng Npc của region, AutoAi::PlayerCanAttack
+		// chỉ hỏi chết/tầm nhìn/quan hệ. Hệ quả của phân biệt đó: bot giữ được con
+		// đang đánh dở nhưng VẪN gạch con đứng ngay cạnh, tức bám một mục tiêu
+		// ngoài tầm trong khi bỏ qua mục tiêu trong tầm.
+		//
+		// Nay cả hai bằng hạn nền, tức phân biệt bị VÔ HIỆU HOÁ có chủ đích. Việc
+		// giữ mục tiêu chuyển sang đúng cơ chế của client: HoldNpcID được xếp
+		// trước trong proximityLess, và buông ngay khi một cổng GIÁ TRỊ hỏng hoặc
+		// khi sổ đen bắt nó.
+		//
+		// KHÔNG xoá hẳn hai trường: chúng vẫn là nút vặn hợp lệ để thử nghiệm, và
+		// validTargetCandidate vẫn đọc chúng. ĐỪNG ĐẶT CHÚNG DÀI HƠN hạn nền lại
+		// một lần nữa mà không đo lại: đó chính là cái đã làm phản ứng chậm đi.
 		LockedPositionMaxAge: 6667 * time.Millisecond,
 		LockedLifeMaxAge:     6667 * time.Millisecond,
 		CampMaxAge:           5 * time.Second,

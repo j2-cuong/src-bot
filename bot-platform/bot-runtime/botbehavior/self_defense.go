@@ -423,6 +423,35 @@ func (d *selfDefenseController) reconcile(context TaskContext) TaskEvaluation {
 		}
 		return d.readyEvaluation("defense_stagger_complete")
 	case selfDefenseTravel, selfDefenseFormation:
+		// [FIX_DEFENSE_FORMATION_BLOCKS_FIGHT 2026-09-03] ĐÃ ĐỨNG CẠNH KẺ TẤN
+		// CÔNG THÌ ĐÁNH NGAY, KHÔNG ĐI XẾP ĐỘI HÌNH TRƯỚC.
+		//
+		// formationTarget() đẩy nhân vật ra một chỗ trên vành 120-450 MPS quanh
+		// điểm sự vụ. Với người đang ở xa thì đó là việc ĐI đúng đắn — nó giữ
+		// cho cả đội không chồng lên nhau khi ập tới. Nhưng với người ĐANG
+		// ĐỨNG NGAY ĐÓ và kẻ tấn công đã ở trong tầm, nó là một chuyến đi
+		// ngược: bot quay lưng chạy ra vành rồi mới quay lại đánh.
+		//
+		// Client không có bước này. AutoAi::RunAutoAttack (kautoai.cpp:451-461)
+		// lấy GetLastDamageNpcIdx(), thử AutoAi::PlayerCanAttack — chỉ ba phép
+		// kiểm: chưa chết/hồi sinh, InEyeshot, quan hệ địch (kautoai.cpp:1045-
+		// 1058) — rồi nhắm luôn trong cùng nhịp. Không có khái niệm đội hình.
+		//
+		// Đây cũng là luật vận hành đã chốt: đứng tại vị trí mà có địch thì
+		// đánh ngay; tập hợp là điều kiện của việc ĐI, không phải của việc ĐÁNH.
+		if d.bot.world.MapTemplateID() == d.incident.MapTemplateID &&
+			d.attackerPresent(context.Now) {
+			d.attackerLastSeenAt = context.Now
+			// Chế độ PK đã đúng thì vào đánh ngay trong chính nhịp này; chưa
+			// đúng thì sang nhánh bật PK, nhánh đó đã có đủ hạn và trần thử
+			// lại riêng. Không gọi đệ quy lại hàm đánh giá.
+			if d.defensePKModeConfirmed() {
+				d.transition(context.Now, selfDefenseCombat, "attacker_already_in_reach")
+				return d.combatEvaluation(context)
+			}
+			d.transition(context.Now, selfDefenseEnablePK, "attacker_already_in_reach")
+			return d.readyEvaluation("enable_butcher_required")
+		}
 		return d.waitOrReadyEvaluation(context, d.stage.String())
 	case selfDefenseEnablePK:
 		if d.defensePKModeConfirmed() {
@@ -1329,12 +1358,35 @@ func (d *selfDefenseController) periodKey() string {
 	return fmt.Sprintf("defense:%d", d.incident.Generation)
 }
 
+// staggerDelay giãn nhịp phản ứng TRONG MỘT TỔ ĐỘI, không giãn theo cả hạm đội.
+//
+// [FIX_DEFENSE_STAGGER_PARTY 2026-09-03] Bản trước lấy vành 300 (cả hạm đội)
+// nhân 50 ms, tức 0 tới 14,95 GIÂY. Nhưng một vụ đánh trả chỉ gọi đúng những
+// người trong PT của nạn nhân — nhiều nhất 6 — nên trải 6 người trên một cửa sổ
+// 15 giây là vô nghĩa: hai người cùng đội có thể lệch nhau 14 giây, và đó đúng
+// là hiện tượng vận hành báo, "cả đội không cùng lúc phản ứng, mà phải đợi".
+//
+// Client không có giãn cách nào cả: AutoAi::RunAutoAttack (kautoai.cpp:451-461)
+// đọc GetLastDamageNpcIdx() rồi nếu PlayerCanAttack thì nhắm luôn NGAY TRONG
+// NHỊP ĐÓ. Giãn cách ở đây chỉ tồn tại để tránh dồn gói, nên nó phải tỉ lệ với
+// SỐ NGƯỜI THẬT SỰ ĐÁP LỜI, không phải với quy mô hạm đội.
+//
+// Vành 6 là số người tối đa của một PT. Bước 40 ms cho cửa sổ tối đa 200 ms —
+// đủ để sáu người không bắn cùng một khung hình, mà vẫn nằm gọn dưới ngưỡng
+// người chơi cảm nhận được. Trần gói không đổi theo hướng xấu: sáu lượt đáp lời
+// trong 200 ms là 30 gói/giây trên một GS trong đúng một phần năm giây, còn
+// trần PK đo được là 25 đòn/giây mỗi GS DUY TRÌ — và làn chiến đấu vẫn qua
+// PACKET_CIRCUIT_BREAKER như mọi khi.
+//
+// Nạn nhân vẫn phản ứng ở 0 ms: nó có bằng chứng trực tiếp, không phải chờ ai.
 func (d *selfDefenseController) staggerDelay() time.Duration {
 	if d.bot.role == d.incident.SourceRole {
 		return 0
 	}
-	slot := stableDefenseSlot(d.bot.role, d.bot.config.SpreadSlot, 300)
-	return time.Duration(slot) * 50 * time.Millisecond
+	const defenseStaggerPartySize = 6
+	const defenseStaggerStep = 40 * time.Millisecond
+	slot := stableDefenseSlot(d.bot.role, d.bot.config.SpreadSlot, defenseStaggerPartySize)
+	return time.Duration(slot) * defenseStaggerStep
 }
 
 func (d *selfDefenseController) formationTarget() mapdata.Point {

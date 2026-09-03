@@ -231,7 +231,26 @@ func tongKimLaneForTeam(camp uint8, teamNumber uint16) (tongKimLane, bool) {
 	if total <= 0 {
 		return tongKimLane{}, false
 	}
-	slot := int(teamNumber) % total
+	// [FIX_TK_LANE_ALIAS 2026-09-03] CHIA CÁNH THEO THỨ TỰ PT TRONG PHE, KHÔNG
+	// THEO SỐ HIỆU PT TOÀN CỤC.
+	//
+	// Phe được quyết định hoàn toàn bởi chẵn/lẻ số hiệu PT. Đếm trên chính
+	// catalog data_account.txt (300 vai đang chạy):
+	//
+	//	Nhóm%4=0 -> Kim   72 vai      Nhóm%4=1 -> Tống  78 vai
+	//	Nhóm%4=2 -> Kim   77 vai      Nhóm%4=3 -> Tống  72 vai
+	//
+	// Tổng trọng số ba cánh là 4 (1+2+1). Lấy teamNumber%4 nghĩa là phe Tống —
+	// toàn số lẻ — chỉ chạm được slot 1 và 3, còn phe Kim — toàn số chẵn — chỉ
+	// chạm slot 0 và 2. MỖI PHE MẤT ĐÚNG MỘT CÁNH, vĩnh viễn, không phụ thuộc
+	// quy mô lô. Đo trên log 03/09/2026, 16.088 dòng TONG_KIM_LANE_ADVANCE:
+	// Tống có cua_chinh 4.606 + ngach_2 3.322 và ngach_1 ĐÚNG 0 lần; Kim có
+	// cua_chinh 4.169 + ngach_1 3.991 và ngach_2 ĐÚNG 0 lần.
+	//
+	// Chia cho 2 trước là gỡ đúng chu kỳ gây trùng: các PT cùng một phe có số
+	// hiệu 1,3,5,7... nên teamNumber/2 chạy 0,1,2,3... liên tục và quét đủ cả
+	// bốn slot, giữ nguyên tỉ lệ 1/4-2/4-1/4 mà vành 4 sinh ra.
+	slot := int(teamNumber/2) % total
 	for _, lane := range lanes {
 		if slot < lane.Weight {
 			return lane, true
@@ -263,7 +282,6 @@ func tongKimNearestCell(cells []mapdata.Cell, from mapdata.Point) (mapdata.Point
 // sự kiện nào nói "bạn vừa qua cổng". Vành rộng một region để nhân vật đã đi vài
 // bước khỏi điểm rơi vẫn được tính là còn trong doanh.
 const tongKimCampRadiusMPS = 1024.0
-
 
 // tongKimInRearCamp cho biết nhân vật CÒN Ở TRONG Hậu Doanh, tức chưa qua cổng.
 //
@@ -299,19 +317,34 @@ func tongKimInRearCamp(camp uint8, position mapdata.Point) bool {
 	return mapdata.Distance(position, rear) < mapdata.Distance(position, main)
 }
 
-// tongKimLaneEntry chọn điểm tiếp theo trên tuyến tiến quân.
+// tongKimLaneEntry chọn điểm tiếp theo trên tuyến tiến quân, ĐI TỚI CHỨ KHÔNG
+// QUAY LẠI.
 //
-// Không đi lại từ đầu tuyến mỗi lần: chọn điểm ĐẦU TIÊN mà nhân vật chưa tới,
-// bỏ qua các điểm đã nằm trong vành. Nhờ vậy một lần chết rồi hồi sinh ở Hậu
-// Doanh không làm cả cánh quân quay đầu đi lại từ đầu.
+// progress là số điểm đã check-in. Mọi điểm mà nhân vật đang đứng trong vành
+// được check-in ngay tại đây rồi tiến sang điểm kế; hàm không bao giờ trả về
+// một chỉ số nhỏ hơn progress đầu vào.
+//
+// VÌ SAO PHẢI CÓ TRẠNG THÁI. Không thể suy ra "đã tới đâu" từ mỗi vị trí hiện
+// tại: khoảng cách chỉ nói nhân vật ĐANG ở đâu, không nói nó ĐÃ QUA những đâu.
+// Đứng ở điểm 1 thì điểm 0 cũng xa y như điểm 2, nên phép quét từ đầu tuyến
+// luôn bắt lại điểm 0 và sinh vòng qua lại giữa hai điểm đầu. Xem
+// TongKimController.laneProgress để biết số đo của lượt 03/09/2026.
+//
+// Trả về (điểm kế, chỉ số của nó, còn điểm để đi). Hết tuyến thì trả false, và
+// chỉ số trả về bằng số điểm của tuyến để nơi gọi ghi lại tiến độ cuối.
+// step là +1 khi đang tiến về doanh địch, -1 khi đang rà ngược về nhà.
 func tongKimLaneEntry(lane tongKimLane, position mapdata.Point,
-	reachedRadiusMPS float64) (mapdata.Point, int, bool) {
+	reachedRadiusMPS float64, progress, step int) (mapdata.Point, int, bool) {
 
-	for index, cell := range lane.Waypoints {
-		candidate := mapdata.CellCenter(cell)
-		if mapdata.Distance(position, candidate) > reachedRadiusMPS {
-			return candidate, index, true
-		}
+	if step == 0 {
+		step = 1
 	}
-	return mapdata.Point{}, 0, false
+	for progress >= 0 && progress < len(lane.Waypoints) {
+		candidate := mapdata.CellCenter(lane.Waypoints[progress])
+		if mapdata.Distance(position, candidate) > reachedRadiusMPS {
+			return candidate, progress, true
+		}
+		progress += step
+	}
+	return mapdata.Point{}, progress, false
 }
