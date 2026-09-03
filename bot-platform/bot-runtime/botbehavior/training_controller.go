@@ -2428,6 +2428,37 @@ func (c *TrainingController) stepRepeat(context TaskStepContext) TaskStepResult 
 		c.bot.mover.Stop(context.Now, "training_spot_changed")
 	}
 	if c.atRallyAnchor(snapshot) {
+		// XUỐNG NGỰA Ở MỌI BÃI — cùng một cổng với lần đến bãi đầu tiên ở
+		// stepMoveRoute ("training_rally_reached").
+		//
+		// Bản cũ chỉ xuống ngựa đúng MỘT lần duy nhất trong stepMoveRoute, mà
+		// task đó DONE-FOR-PERIOD ngay khi vào map (periodKey không mang số
+		// bãi). Vòng bãi 2/3 của trưởng lão/bang chủ đi qua stepRepeat ở đây,
+		// đến nơi thì trả "training_spot_holding" mà không đụng vào ngựa: chủ
+		// PT vẫn cưỡi ngựa đứng giữa bãi, mọi chiêu bị
+		// phase6CanFightMounted từ chối (Thiên Vương Thương HorseLimit=1 ở cả
+		// hai chiêu chính), và đường thoát phase6CastNeedsDismount lại đòi
+		// ĐÃ CÓ mục tiêu — vòng phụ thuộc hoàn toàn: không xuống ngựa thì
+		// không có target, không có target thì không xuống ngựa. Đó chính là
+		// "chủ PT không xuống ngựa, ngồi im trên ngựa và không tự đánh".
+		if snapshot.Character.MountedKnown && snapshot.Character.Mounted &&
+			!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route,
+				snapshot.Character.Level) {
+			c.bot.mover.DismountAndHold(context.Now, DismountOwnerTraining, "training_spot_arrived")
+			if err := c.bot.mover.TakeSendError(); err != nil {
+				return TaskStepResult{Status: TaskStatusFailedRetryable,
+					TriggerReason: "training_dismount_failed", BlockReason: err.Error()}
+			}
+			return TaskStepResult{Status: TaskStatusWaitingReceipt,
+				TriggerReason: "training_dismount_pending", NextEligibleAt: context.Now.Add(taskPollInterval),
+				BlockReason: "mounted_snapshot_pending", PendingOperation: "training_dismount",
+				RetainLeases: []LeaseKind{LeaseMovement}}
+		}
+		if !snapshot.Character.MountedKnown &&
+			c.bot.mover.AssumeUnmountedAfterSettle(context.Now) {
+			snapshot.Character.MountedKnown = true
+			snapshot.Character.Mounted = false
+		}
 		// Đứng đúng chỗ và cụm chưa hồi: giữ nguyên vị trí, KHÔNG giữ làn di
 		// chuyển — bộ điều khiển chiến đấu còn cần nó để áp sát mục tiêu mới.
 		return TaskStepResult{Status: TaskStatusCooldown,

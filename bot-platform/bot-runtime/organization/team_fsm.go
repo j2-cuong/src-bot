@@ -253,6 +253,36 @@ func rostersOverlap(left, right []string) bool {
 	return false
 }
 
+// configuredTeamCoLocated cho biết PT đủ người để lập ngay tại map đưa vào:
+// tối thiểu đội trưởng + 1 thành viên đang online và TẤT CẢ thành viên đang
+// online đều đứng cùng map đó.
+//
+// Bản đầu đòi MỌI thành viên cấu hình phải online — một con rớt mạng (hoặc
+// 3 con chưa tới nổi map báo danh như lượt 02/09) là khoá luôn việc lập đội
+// tại chỗ giữa trận, cả PT đứng chết trong Hậu Doanh. Cổng server ở cổng
+// Hậu Doanh chỉ đòi danh sách thành viên khác rỗng, nên đội 4-5 người vẫn
+// ra được cổng; thành viên online sau sẽ được mời bổ sung theo nhịp thường.
+// Cột sàn "đội trưởng + 1" là để không sinh tổ đội một người — server chấp
+// nhận đội đó nhưng nó phá cấu hình PT (xem ghi chú cổng tổ đội trong
+// botbehavior/tongkim_movement.go).
+func (c *Coordinator) configuredTeamCoLocated(team *teamRuntime, mapID int32) bool {
+	if team == nil || mapID <= 0 {
+		return false
+	}
+	online := 0
+	for _, name := range team.spec.MemberNames {
+		member := c.roleSnapshot(name)
+		if member == nil || !member.online {
+			continue
+		}
+		if member.snapshot.MapTemplateID != mapID {
+			return false
+		}
+		online++
+	}
+	return online >= 2
+}
+
 func (c *Coordinator) allOnlineTeamMembersFree(team *teamRuntime) bool {
 	for _, name := range team.spec.MemberNames {
 		member := c.roleSnapshot(name)
@@ -270,6 +300,25 @@ func (c *Coordinator) teamHasActiveRitual(team *teamRuntime) bool {
 		}
 	}
 	return false
+}
+
+// ConfiguredTeamLeader trả về tên đội trưởng của PT cấu hình mà role thuộc về.
+//
+// Phía hành vi (Tống Kim, Bạch Hổ...) cần biết CHÍNH MÌNH có phải đội trưởng
+// cấu hình không, để chỉ đội trưởng dẫn tuyến và dừng đánh địch trên đường,
+// còn thành viên bám theo đội trưởng (nguyên tắc vận hành mục 11).
+func (c *Coordinator) ConfiguredTeamLeader(role string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.roles[strings.ToLower(strings.TrimSpace(role))]
+	if state == nil {
+		return "", false
+	}
+	team := c.configuredTeamFor(state)
+	if team == nil || team.spec.LeaderName == "" {
+		return "", false
+	}
+	return team.spec.LeaderName, true
 }
 
 func (c *Coordinator) planConfiguredTeam(state *roleState, now time.Time) Plan {
@@ -324,6 +373,26 @@ func (c *Coordinator) planConfiguredTeam(state *roleState, now time.Time) Plan {
 		if !team.relocateRetryAt.IsZero() {
 			team.relocateRetryAt = time.Time{}
 			team.relocateSince = now
+		}
+		// [FIX_TK_TEAM_IN_BATTLE 2026-09-03] CẢ ĐỘI ĐANG CO CỤM TRÊN CÙNG MAP
+		// THÌ LẬP ĐỘI NGAY TẠI ĐÓ, khỏi dời về map phân tán.
+		//
+		// Chiến trường Tống Kim (map 1638) là nơi cả PT bị server thả xuống cùng
+		// lúc, mà cổng ra Hậu Doanh đòi tổ đội (battle_trap.lua:69). Nếu lúc đó
+		// cờ relocate-before-create còn bật (hạm đội restart giữa chừng, hoặc
+		// leader có bang và đứng ở Dương Châu), bản cũ ép đội trưởng TRAVEL về
+		// map phân tán — tức rời trận giữa chừng — và cả PT kẹt vĩnh viễn trong
+		// Hậu Doanh với 4.817 dòng TONG_KIM_REAR_CAMP_GATE_BLOCKED. Co cụm là
+		// bằng chứng đủ để lập đội tại chỗ: mục đích của relocate chỉ là phân
+		// tán, mà đã co cụm thì không có gì để phân tán nữa.
+		if state.snapshot.MapTemplateID != team.relocateMapID &&
+			c.configuredTeamCoLocated(team, state.snapshot.MapTemplateID) {
+			team.relocateBeforeCreate = false
+			team.relocateSince = time.Time{}
+			team.relocateAttempts = 0
+			c.log("ORG_CONFIG_TEAM_RELOCATED", "team", team.spec.Number,
+				"leader", team.spec.LeaderName, "map_id", state.snapshot.MapTemplateID,
+				"note", "team_co_located_in_activity_map")
 		}
 		if state.snapshot.MapTemplateID == team.relocateMapID {
 			team.relocateBeforeCreate = false

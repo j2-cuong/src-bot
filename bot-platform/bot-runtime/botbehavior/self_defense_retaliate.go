@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/gspk"
+	"kiemthe/bot-platform/bot-runtime/gsscript"
 )
 
 // Phản kháng tại chỗ khi bị người chơi khác đánh.
@@ -54,6 +55,13 @@ type selfDefenseRetaliation struct {
 	releasing        bool
 	releaseAttempts  int
 	announced        bool
+
+	// fightStateArmed là dedup một-lượt: true khi bridge fight-state ĐÃ được
+	// gửi bật cho lượt đánh trả này (hoặc Go tự đọc được server đã bật sẵn).
+	// Mỗi lượt chỉ được TỐI ĐA một gói BẬT và một gói TẮT — không có vòng gửi
+	// lại, nên kể cả 300 bot bị đánh cùng lúc thì tổng số scriptcall vẫn bằng
+	// số bot, và fightStateSendGate còn nhường nhau từng gói.
+	fightStateArmed bool
 
 	// pendingNpcID là kẻ vừa nhắm chiêu vào bot hoặc đồng đội mà ảnh chụp thế
 	// giới CHƯA ĐỊNH DANH được. Xem notePendingAttack.
@@ -358,6 +366,15 @@ func (d *selfDefenseController) reconcileRetaliation(context TaskContext) (TaskE
 			NextEligibleAt: context.Now.Add(selfDefensePollInterval)}, true
 	}
 	if d.pkMode == d.retaliationPKState() {
+		// Chế độ đã đúng. Nhưng nếu TRẠNG THÁI CHIẾN ĐẤU chưa bật thì vẫn chưa
+		// đánh được ai: fnEnemy đòi cả hai bên m_FightMode=1. Lượt này giữ quyền
+		// một nhịp để gửi fight-state (dedup + cổng hạm đội ở sendRetaliation
+		// FightState), sau đó mới nhường làn chiến đấu.
+		if d.retaliationFightStateDue(context.Now) {
+			return TaskEvaluation{Status: TaskStatusReady,
+				TriggerReason:  "self_defense_fight_state_due",
+				RequiredLeases: []LeaseKind{LeaseAction}}, true
+		}
 		// Chế độ đã đúng: buông lease cho làn chiến đấu làm việc của nó.
 		return TaskEvaluation{Status: TaskStatusWaitingExternal,
 			TriggerReason:  "self_defense_retaliation_engaged",
@@ -396,6 +413,12 @@ func (d *selfDefenseController) stepRetaliation(context TaskStepContext) (TaskSt
 		return TaskStepResult{}, false
 	}
 	if d.pkModeKnown && d.pkMode == d.retaliationPKState() {
+		if d.retaliationFightStateDue(context.Now) {
+			d.sendRetaliationFightState(true, "retaliation_engage_pk")
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason:  "self_defense_fight_state_step",
+				NextEligibleAt: context.Now.Add(selfDefensePollInterval)}, true
+		}
 		return TaskStepResult{Status: TaskStatusWaitingExternal,
 			TriggerReason:  "self_defense_retaliation_engaged",
 			NextEligibleAt: context.Now.Add(selfDefensePollInterval)}, true
@@ -461,8 +484,34 @@ func (d *selfDefenseController) sendRetaliationFlag(context TaskStepContext,
 	}
 	if state == gspk.StatePractice {
 		d.retaliation.releaseAttempts++
+		// Về Hoà Bình: tắt trạng thái chiến đấu theo đúng nghĩa "hết lượt tự
+		// vệ thì về luyện công". CHỈ TẮT khi chính lượt này đã BẬT — server đã
+		// bật sẵn từ trước (map.lua khung giờ PK) thì giữ nguyên như một người
+		// chơi để nút chiến đấu bật, không đốt thêm một scriptcall vô ích.
+		if d.retaliation.fightStateArmed {
+			d.sendRetaliationFightState(false, "retaliation_release_pk")
+		}
 	} else {
 		d.retaliation.pkSendAttempts++
+		// BẬT TRẠNG THÁI CHIẾN ĐẤU — mắt xích mà bản trước thiếu hẳn.
+		//
+		// fnEnemy đòi m_FightMode != 0 ở CẢ HAI bên (knpcrelation.cpp:275) và
+		// cast skill đòi `m_FightMode || PeaceCanUse` (knpc.cpp:2666), mà KHÔNG
+		// có protocol C2S nào bật cờ đó: trên server thật chỉ script sự kiện mới
+		// được đặt (me.SetFightState — kluaplayer.cpp:11526). Bot đứng nghi ngời
+		// bị đánh thì đổi PK xong vẫn không cast nổi một chiêu nào vào kẻ tấn
+		// công — đúng hiện tượng "đã bật được PK nhưng không thấy nó đánh lại".
+		// Bridge botai/bot_selfdefense.lua làm đúng một việc
+		// me.SetFightState(1) cho chính người gọi, cùng khuôn với
+		// battle_trap.lua:101 (Tống Kim) và MapsBosHoangKim.lua:17.
+		//
+		// Go tự đọc được FightMode của CHÍNH MÌNH qua sync (tracker
+		// applyPlayerSync cờ 0x08): server đã bật sẵn thì đánh dấu armed mà
+		// KHÔNG gọi lua — chỉ bot thật sự đang ở thế nghi ngời mới tốn một
+		// scriptcall, mỗi lượt đúng một gói.
+		if d.retaliationFightStateDue(context.Now) {
+			d.sendRetaliationFightState(true, "retaliation_engage_pk")
+		}
 	}
 	d.retaliation.pkAckDeadline = context.Now.Add(selfDefensePKAckWait)
 	if !d.retaliation.announced && state != gspk.StatePractice {
@@ -505,6 +554,63 @@ func (d *selfDefenseController) retaliationPKState() uint8 {
 // đồng thời vẫn loại người cùng bang và không cộng sát khí như PK đồ sát.
 func (d *selfDefenseController) defensePKState() uint8 {
 	return gspk.StateTong
+}
+
+// retaliationFightStateDue cho biết lượt đánh trả này còn cần BẬT trạng thái
+// chiến đấu không. true ở đúng hai tình huống: server chưa báo cờ (chưa sync)
+// hoặc sync báo đang ở thế nghi ngời. Server ĐÃ bật sẵn (map.lua khung giờ PK,
+// hoặc lượt trước để lại) thì chỉ đánh dấu armed — Go tự trả lời được, KHÔNG
+// tốn scriptcall nào.
+func (d *selfDefenseController) retaliationFightStateDue(now time.Time) bool {
+	if d == nil || d.bot == nil {
+		return false
+	}
+	if d.retaliation.fightStateArmed {
+		return false
+	}
+	self, known := d.bot.world.Self()
+	if known && self.HasFightMode {
+		if self.FightMode {
+			d.retaliation.fightStateArmed = true
+			return false
+		}
+		return true
+	}
+	// Chưa sync được cờ của mình: hỏi một lần theo lượt (dedup + cổng hạm đội
+	// giữ nhịp); nếu thực ra đã bật thì engine bỏ qua và sync xác nhận.
+	return true
+}
+
+// sendRetaliationFightState bật/tắt trạng thái chiến đấu của chính bot qua cầu
+// lua botai/bot_selfdefense.lua.
+//
+// Fire-and-forget, MỖI LƯỢT GỬI MỘT GÓI (dedup bởi fightStateArmed ở nơi gọi),
+// và phải qua cổng fightStateSendGap của toàn tiến trình: không bao giờ có hai
+// scriptcall fight-state trong cùng 200ms trên cả hạm đội — GS 32-bit không
+// bị dồn script cùng tick. Gửi thành công mới đánh dấu armed; lỗi thì nhịp sau
+// tự thử lại vì chưa armed.
+func (d *selfDefenseController) sendRetaliationFightState(on bool, reason string) {
+	if d == nil || d.bot == nil || d.bot.send == nil || !d.bot.config.CombatShadow {
+		return
+	}
+	if !fightStateSendSlotAvailable(time.Now()) {
+		return
+	}
+	packet, err := gsscript.BuildSelfDefenseFightState(on, reason)
+	if err != nil {
+		d.bot.log.Error("SELF_DEFENSE_FIGHT_STATE_BUILD_FAIL", "on", on, "error", err)
+		return
+	}
+	if err := d.bot.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return
+		}
+		d.bot.log.Error("SELF_DEFENSE_FIGHT_STATE_SEND_FAIL", "on", on, "error", err)
+		return
+	}
+	d.retaliation.fightStateArmed = on
+	d.bot.log.Event("SELF_DEFENSE_FIGHT_STATE_SENT", "on", on,
+		"attacker_npc_id", d.retaliation.attackerNpcID, "outbound", true)
 }
 
 // ĐƯỜNG ĐOÁN KẺ TẤN CÔNG ĐÃ BỊ XOÁ (02/09/2026).

@@ -336,9 +336,16 @@ const (
 	protocolRequestNpc           uint8 = 73
 	protocolNpcRequestFail       uint8 = 138
 	protocolPlayerLoginEnd       uint8 = 165
-	npcRequestRetry                    = 5 * time.Second
+	// npcRequestRetry/maxNpcRequestAttempts: nhịp hỏi lại định danh npc (gói
+	// 73/78). Bản cũ 5s × 2 lần = kẻ tấn công có thể ẩn danh tới 10 giây, trong
+	// khi tự vệ và chọn mục tiêu đều phải chờ định danh đó. 1.2s × 3 lần rút
+	// quãng chết về tối đa ~3.6s. TRẦN GÓI tăng tối đa +1 gói 73 cho mỗi npc
+	// chưa định danh (gói 73 đi qua GovernorSnapshot nên vẫn bị tiết chế, và
+	// 73 kéo theo fan-out gói 78 của server) — đổi này phải đo trước/sau bằng
+	// pprof BOT_PPROF_ADDR, xem F5 của bản thẩm định 03/09.
+	npcRequestRetry                    = 1200 * time.Millisecond
 	npcSnapshotBudgetMaxBackoff        = 15 * time.Second
-	maxNpcRequestAttempts              = 2
+	maxNpcRequestAttempts              = 3
 	maxTrackedNpcRequests              = 64
 	moveSnapshotStaleAfter             = 3 * time.Second
 	moveSnapshotRequestInterval        = 5 * time.Second

@@ -239,6 +239,17 @@ func (o *Organizer) Active() bool {
 	return o != nil && o.registered
 }
 
+// ConfiguredTeamLeader trả về tên đội trưởng của PT cấu hình mà nhân vật này
+// thuộc về. Đọc thẳng từ catalog tổ chức, không phụ thuộc đội trong game:
+// trong chiến trường Tống Kim đội chưa lập lại xong thì server-team chưa tồn
+// tại, nhưng vai trò đội trưởng VẪN phải rõ để chia vai dẫn tuyến.
+func (o *Organizer) ConfiguredTeamLeader() (string, bool) {
+	if o == nil || o.coordinator == nil {
+		return "", false
+	}
+	return o.coordinator.ConfiguredTeamLeader(o.role)
+}
+
 // RitualActive is deliberately narrower than Active: it is true only while
 // the coordinator has frozen this role into a Kin/Tong founding party.
 func (o *Organizer) RitualActive() bool {

@@ -589,9 +589,17 @@ func (f *Follower) followSameMap(now time.Time, leaderName string, mapUnknown bo
 		if f.mover.Busy() {
 			f.mover.Stop(now, "leader_in_range")
 		}
-		// Chỉ giữ dưới đất khi đang thực sự chiến đấu và route không thi triển
-		// được trên ngựa. Đi tới điểm đứng trong thành không được đổi mount state.
-		if f.combatActive && !f.mountedCombatAllowed {
+		// Chỉ giữ dưới đất khi route không thi triển được trên ngựa. Đi tới điểm
+		// đứng trong thành không được đổi mount state.
+		//
+		// Bản cũ đòi thêm f.combatActive — tức PHẢI có người đang đánh. Vòng
+		// phụ thuộc: ở bãi train thứ 2/3 chủ PT còn kẹt trên ngựa (không ai đánh
+		// được), combatActive=false → follower không xuống ngựa → không ai cast
+		// được → combatActive mãi=false. Route mà phase6CanFightMounted chặn
+		// (HorseLimit) thì đứng tại chỗ đội hình cũng phải xuống: lý do duy nhất
+		// để cưỡi ngựa là đi đường xa, và cái đó do GoToMounted (>=
+		// moverMountDistanceFloor) quyết định, không phải chỗ đứng.
+		if !f.mountedCombatAllowed {
 			f.mover.HoldDismounted(DismountOwnerFollow, "leader_near")
 			f.mover.Dismount(now, "leader_near")
 		} else {

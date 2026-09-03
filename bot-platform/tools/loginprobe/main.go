@@ -119,6 +119,12 @@ func main() {
 	}
 	defer closeRuntimeLicense()
 	defer closeMachineBotCap()
+	stopPprof, err := startPprofListener()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "STARTUP_ERROR error=%q\n", clean(err))
+		os.Exit(2)
+	}
+	defer stopPprof()
 	if err := runApplication(); err != nil {
 		fmt.Fprintf(os.Stderr, "STARTUP_ERROR error=%q\n", clean(err))
 		os.Exit(2)

@@ -1,6 +1,7 @@
 package botbehavior
 
 import (
+	"strings"
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/mapdata"
@@ -134,7 +135,72 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 			BlockReason:    "pk_not_open",
 			NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
 	}
+	// Thành viên có đội ra tới Đại Doanh sau giờ mở PK thì dừng lái: bám đội
+	// trưởng qua hệ thống follow. Cổng giờ nằm TRƯỚC guard này nên thành viên
+	// vẫn bị giữ ở Đại Doanh tới đúng 21h00 như mọi người. Xem
+	// tongKimLaneEvaluation.
+	if !controller.tongKimIsTeamLeader() && controller.tongKimInParty() &&
+		controller.tongKimFollowOwnsMovement(context.Now) {
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "tong_kim_follower_follows_leader",
+			BlockReason:    "follow_leader_owns_movement",
+			NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
+	}
 	return controller.tongKimLaneEvaluation(context, camp, position)
+}
+
+// tongKimLeaderFallbackAfter là nhịp nhớ đội trưởng khi thành viên nhường làn
+// cho hệ follow: đội trưởng có toạ độ tươi trong khoảng này thì coi là còn
+// bám được. Đủ rộng cho round-robin đồng bộ 2-10s của region đông, đủ hẹp để
+// một đội trưởng khuất thật sự không treo thành viên cả trận.
+const tongKimLeaderFallbackAfter = 15 * time.Second
+
+// tongKimLeaderLostGrace là quãng nthêm sau khi hết nhịp nhớ trước khi trả
+// lane về tuyến của chính thành viên — hysteresis chống nhấp nháy giữa hai
+// chế độ theo từng gói sync.
+const tongKimLeaderLostGrace = 20 * time.Second
+
+// tongKimFollowOwnsMovement trả lời "thành viên có đội vẫn nên nhường làn di
+// chuyển cho hệ follow không".
+//
+// Đội trưởng còn thấy được (toạ độ tươi trong tongKimLeaderFallbackAfter) →
+// follow sở hữu. Mất dấu thì cho follow thêm một quãng grace (nó tự đi tới
+// toạ độ cuối và tự hồi), rồi mới trả lane về tuyến của chính thành viên —
+// đứng im là kết quả tệ nhất, và đây là đáy chống đúng kết quả đó. Thấy lại
+// đội trưởng là follow nhận lại ngay.
+func (controller *TongKimController) tongKimFollowOwnsMovement(now time.Time) bool {
+	bot := controller.bot
+	if bot.team == nil || bot.world == nil {
+		return false
+	}
+	if leader, ok := visibleTeamLeader(bot.world, bot.team,
+		tongKimLeaderFallbackAfter, now); ok && leader.ID != 0 {
+		controller.followerLeaderLostSince = time.Time{}
+		return true
+	}
+	if controller.followerLeaderLostSince.IsZero() {
+		controller.followerLeaderLostSince = now
+		return true
+	}
+	return now.Sub(controller.followerLeaderLostSince) < tongKimLeaderLostGrace
+}
+
+// tongKimIsTeamLeader cho biết nhân vật này có phải ĐỘI TRƯỞNG cấu hình không.
+//
+// Nguyên tắc vận hành: "Chủ PT di chuyển còn các thành viên khác chỉ theo sau".
+// Vai đọc thẳng từ catalog tổ chức (không phụ thuộc đội trong game — đội có thể
+// chưa lập lại xong giữa trận). Không đọc được cấu hình thì coi như đội trưởng:
+// giữ đúng hành vi cũ "mọi bot tự chủ tuyến" thay vì làm cả PT đứng im.
+func (controller *TongKimController) tongKimIsTeamLeader() bool {
+	bot := controller.bot
+	if bot == nil {
+		return false
+	}
+	leader, known := bot.organizer.ConfiguredTeamLeader()
+	if !known || leader == "" {
+		return true
+	}
+	return strings.EqualFold(bot.role, leader)
 }
 
 // tongKimLaneEvaluation quyết định bước kế trên tuyến tiến quân.
@@ -142,6 +208,26 @@ func (controller *TongKimController) tongKimLaneEvaluation(context TaskContext,
 	camp uint8, position mapdata.Point) TaskEvaluation {
 
 	bot := controller.bot
+	isLeader := controller.tongKimIsTeamLeader()
+	// THÀNH VIÊN CÓ ĐỘI CHỈ BÁM THEO ĐỘI TRƯỞNG, KHÔNG TỰ CHẠY TUYẾN.
+	//
+	// Nguyên tắc vận hành mục 11: "Chủ PT di chuyển còn các thành viên khác chỉ
+	// theo sau... nếu trên đường tập hợp với chủ pt thấy địch cũng bỏ qua, chỉ
+	// có chủ pt di chuyển mà thấy địch thì dừng lại đánh". Bản cũ cho MỌI bot tự
+	// đi theo lane của số PT: đội hình bị xé thành sáu người đi sáu hướng, và
+	// thành viên dừng đánh địch dọc đường thì càng không bao giờ về được cạnh
+	// đội trưởng. Ở đây nhường hẳn làn di chuyển cho hệ thống follow (nó bám
+	// đúng đội trưởng của server-team); việc ĐÁNH vẫn do phase6 tự quyết — địch
+	// lọt vào tầm thì thành viên vẫn phản đòn tại chỗ mà không kéo chân rời đội
+	// hình. Thành viên CHƯA CÓ đội thì chưa ai để bám: giữ nguyên luật cũ (tự đi
+	// tuyến, gặp địch dừng đánh) để không ai đứng chết giữa đại doanh.
+	if !isLeader && controller.tongKimInParty() &&
+		controller.tongKimFollowOwnsMovement(context.Now) {
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "tong_kim_follower_follows_leader",
+			BlockReason:    "follow_leader_owns_movement",
+			NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
+	}
 	lane, ok := tongKimLaneForTeam(camp, bot.config.TeamNumber)
 	if !ok {
 		return taskNotApplicable("tong_kim_no_lane_for_camp")
@@ -224,6 +310,16 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 		return bot.movementStepResult("tong_kim_move", context.Now)
 	}
 
+	// Thành viên có đội không tự chạy tuyến — bám đội trưởng qua follow. Phòng
+	// khi step vẫn được gọi bởi một lượt READY giữ trước đó. Xem
+	// tongKimLaneEvaluation.
+	if !controller.tongKimIsTeamLeader() && controller.tongKimInParty() &&
+		controller.tongKimFollowOwnsMovement(context.Now) {
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "tong_kim_follower_follows_leader",
+			BlockReason:    "follow_leader_owns_movement",
+			NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
+	}
 	lane, ok := tongKimLaneForTeam(camp, bot.config.TeamNumber)
 	if !ok {
 		return TaskStepResult{Status: TaskStatusNotApplicable,

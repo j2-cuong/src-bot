@@ -30,7 +30,11 @@ const (
 	selfDefenseWatchdog       = 2 * time.Minute
 	selfDefenseTravelAttempt  = 90 * time.Second
 	selfDefenseFormationLimit = 90 * time.Second
-	selfDefensePKAckWait      = 5 * time.Second
+	// selfDefensePKAckWait là quãng chờ gói 202 xác nhận đổi PK trước khi coi
+	// là mất gói. Bản cũ 5s: server trả ack gần như ngay khi gói tới, chờ 5s
+	// nghĩa là mỗi lần đổi chế độ tự vệ bị kéo dài thêm 5 giây vô nghĩa. 2s
+	// vẫn dư cho một nhịp frame lag của GS.
+	selfDefensePKAckWait      = 2 * time.Second
 	selfDefensePKRetryGap     = 2 * time.Second
 	selfDefensePKEnsureGap    = 30 * time.Second
 	selfDefenseResetRetryGap  = 5 * time.Second

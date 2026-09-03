@@ -247,9 +247,13 @@ func phase6RouteCastRangeMPS(faction, route, level uint8) uint32 {
 // trưởng còn online, KHÔNG chứng minh nó đang quét. Quá mốc này mà vẫn chưa có
 // mục tiêu chung thì tự quét — chậm một nhịp còn hơn cả PT đứng nhìn.
 //
-// Ba giây ≈ nửa vòng đồng bộ round-robin của một region đông, đủ để đội trưởng
-// công bố trong trường hợp bình thường.
-const phase6PartyTargetGapGiveUp = 3 * time.Second
+// Một giây ≈ một vòng round-robin của một region đông, đủ để đội trưởng công
+// bố trong trường hợp bình thường; quá mốc thì thành viên tự quét — chậm một
+// nhịp còn hơn cả PT đứng nhìn.
+//
+// Bản cũ 3s: thành viên chờ mù tới 3 giây trước khi tự quét — đúng quãng
+// "thấy địch mà cả đội đứng nhìn".
+const phase6PartyTargetGapGiveUp = 1 * time.Second
 
 const (
 	phase6EmeiFaction       uint8  = 5
@@ -1194,50 +1198,42 @@ func (b *Bot) phase6RotationHoldTarget(npcID uint32, selectedAt time.Time) {
 // đều có chiêu tầm 640–800. Nhân vật phải chạy sát thêm 120–280 MPS mới chịu ra
 // đòn, và trên bãi đông thì quãng đó là vài giây đứng im mỗi lần đổi mục tiêu —
 // đúng hiện tượng "phạm vi đánh quái quá hẹp" ở mục 7.
-// phase6ClientCastRangeMPS áp đúng biên an toàn mà CLIENT GỐC dùng khi tự đánh.
+// phase6ClientCastRangeMPS trả về tầm cho phép RA ĐÒN: 100% tầm thật của chiêu.
 //
-// Tính năng tự đánh của client (Ctrl+F, AutoAi trong kautoai.cpp) không bắn ở
-// mép tầm. libscriptfuns_ai.cpp:69 thu tầm lại còn 90% trước khi cho phép:
+// XUẤT XỨ — hai vế, đừng nhầm vế nào với vế nào (đã kiểm chứng lại trên engine
+// gốc sau phản hồi "quái khá gần, client đánh tới mà bot không đánh tới"):
 //
-//	nAttackRadius = min(spSkill->GetAttackRadius() * 9 / 10, nAttackRadius);
-//
-// Lý do nằm ở phía server: KSkillCast kiểm `nDistance <= GetAttackRadius()` tại
-// THỜI ĐIỂM XỬ LÝ gói (kskillcast.cpp:246), còn mục tiêu thì vẫn đang chạy suốt
-// quãng gói bay và suốt vòng đồng bộ round-robin mà bot dùng để đọc vị trí nó.
-// Bắn đúng ở mép tầm là bắn vào một khoảng cách đã hết hạn — server trả
-// KE_FIGHTSKILL_USEFAILED và cả nhịp đó mất trắng.
-//
-// Đo trên log 26/08/2026: 24 trong 99 dòng COMBAT_CAST_TERMINAL là
-// terminal=FAILURE reason=opcode_89, tức gần một phần tư số đòn đã gửi bị server
-// từ chối.
-//
-// Chỉ thu ở CỔNG RA ĐÒN. Điểm dừng khi tiến vào vẫn tính theo tầm đầy đủ trừ
-// phase6CombatApproachMargin, nên nhân vật không phải chạy sát thêm.
-// phase6ClientCastRangeMPS trả về tầm mà BOT tự cho phép mình bắn: 90% tầm thật
-// của chiêu.
-//
-// XUẤT XỨ CỦA CON SỐ 90% — hai vế, đừng nhầm vế nào với vế nào.
-//
-// (1) SERVER kiểm ở ĐÚNG 100%. knpcskill.cpp:559 chốt
+// (1) ENGINE cho phép bắn ở ĐÚNG 100%. knpcskill.cpp:559 chốt
 // `nDistance <= spFightSkill->GetAttackRadius()`, sai thì trả
-// emFIGHTSKILL_USEFAILED_RADIUSERR. Không có biên nới nào ở phía server.
+// emFIGHTSKILL_USEFAILED_RADIUSERR; client tự kiểm y hệt trước khi gửi
+// (KNpc::DoSkill — knpc.cpp:2776). Không có biên thu nào ở cổng cho phép bắn.
 //
-// (2) CLIENT tự thu về 90% khi TỰ ĐÁNH. libscriptfuns_ai.cpp:69, trong
-// LuaSetActiveSkill — hàm mà script tự đánh gọi để chọn chiêu đang dùng:
+// (2) CON SỐ 90% chỉ là bán kính TIẾN VÀO của auto-AI. libscriptfuns_ai.cpp:69
+// (LuaSetActiveSkill) thu tầm còn 90% rồi gán vào g_cAutoAi.m_nAttackRadius —
+// đại lượng mà FollowPeople (knpcai.cpp:3666) dùng để quyết định ĐÁNH ngay hay
+// CHẠY ĐẾN, KHÔNG phải cổng cho phép bắn. Bản cũ của hàm này trả
+// rangeMPS*9/10 và dùng chung cho CẢ cổng ra đòn lẫn nhánh tiến vào, nên bot
+// tự siết hẹp hơn client 10% ở cổng ra đòn: mục tiêu đứng trong dải 90–100%
+// tầm thì client bắn được còn bot đứng nhìn.
+//
+// Mọi nơi hỏi "chiêu này với tới được không" (rotation gate, freshness gate,
+// dây xích, follow lane) đều qua hàm này, nên đổi về 100% là đổi toàn bộ các
+// câu hỏi "với tới" về đúng chuẩn engine cùng một lúc — các thước đo vẫn khớp
+// nhau, không sinh livelock "chân dừng ở vành ngoài, tay không bắn".
+func phase6ClientCastRangeMPS(rangeMPS uint32) uint32 {
+	return rangeMPS
+}
+
+// phase6ClientApproachRangeMPS trả về bán kính bot TIẾN VÀO tới là dừng: 90%
+// tầm thật, đúng theo auto-AI của client gốc — libscriptfuns_ai.cpp:69:
 //
 //	nAttackRadius = min(spSkill->GetAttackRadius() * 9 / 10, nAttackRadius);
 //
-// rồi gán vào g_cAutoAi.m_nAttackRadius. Nên 90% CÓ xuất xứ từ client gốc, và
-// bot dùng nó là sao chép đúng, không phải tự đặt.
-//
-// Lý do vật lý của biên đó giống nhau ở cả hai bên: server kiểm khoảng cách tại
-// THỜI ĐIỂM XỬ LÝ gói, còn mục tiêu vẫn đang chạy suốt quãng gói bay. Bắn ở mép
-// tầm là bắn vào một khoảng cách đã hết hạn. Với bot còn nặng hơn client, vì bot
-// chỉ biết vị trí qua gói đồng bộ mà server sync MỖI KHUNG HÌNH CHỈ MỘT npc cho
-// mỗi region — ảnh chụp có thể cũ 5–10 giây.
-//
-// Chỉ được siết VÀO, không bao giờ nới RA.
-func phase6ClientCastRangeMPS(rangeMPS uint32) uint32 {
+// Dừng sâu hơn mép tầm 10% là quãng đệm chống mục tiêu chạy tiếp trong quãng
+// gói bay: server kiểm khoảng cách tại thời điểm xử lý gói (kskillcast.cpp:246),
+// bắn đúng mép tầm là bắn vào một khoảng cách đã hết hạn. Chỉ được siết VÀO so
+// với cổng ra đòn (phase6ClientCastRangeMPS), không bao giờ nới RA.
+func phase6ClientApproachRangeMPS(rangeMPS uint32) uint32 {
 	if rangeMPS == 0 {
 		return 0
 	}

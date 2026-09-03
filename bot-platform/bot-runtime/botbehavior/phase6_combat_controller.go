@@ -200,12 +200,15 @@ func (b *Bot) registerPhase6CombatApproachTask() error {
 // ra đòn đều thoả, còn dừng xa hơn chính là công thức livelock "chân dừng ở
 // vành ngoài, tay không bao giờ bắn".
 func phase6ApproachRangeMPS(plan Phase6CastPlan, faction, route, level uint8) uint32 {
-	castRange := phase6ClientCastRangeMPS(plan.RangeMPS)
+	// Tiến vào dừng ở 90% tầm (auto-AI client, libscriptfuns_ai.cpp:69); cổng ra
+	// đòn thì kiểm ở 100% (phase6ClientCastRangeMPS) — dừng điểm nằm TRONG cổng
+	// ra đòn nên hai thước không thể đánh nhau.
+	castRange := phase6ClientApproachRangeMPS(plan.RangeMPS)
 	engage := phase6RouteEngageRangeMPS(faction, route, level)
 	if engage == 0 {
 		return castRange
 	}
-	if engageRange := phase6ClientCastRangeMPS(engage); engageRange < castRange {
+	if engageRange := phase6ClientApproachRangeMPS(engage); engageRange < castRange {
 		return engageRange
 	}
 	return castRange

@@ -64,6 +64,13 @@ type TongKimController struct {
 	bot  *Bot
 	send Sender
 
+	// followerLeaderLostSince là mốc MẤT DẤU đội trưởng gần nhất của thành viên
+	// đang nhường làn di chuyển cho hệ follow. Dùng làm đáy chống kẹt: quá
+	// tongKimLeaderLostGrace mà vẫn không thấy đội trưởng thì trả lane về cho
+	// tuyến của chính nó (bản vá đầu nhường hẳn, đội trưởng khuất khỏi vùng
+	// đồng bộ là thành viên đứng im — đúng kiểu đứng im mà lỗi 11/13 cần sửa).
+	followerLeaderLostSince time.Time
+
 	window      gsactivity.Window
 	callback    gsscript.TongKimCallback
 	hasReply    bool
@@ -752,6 +759,24 @@ func (controller *TongKimController) applyRetryPolicy(callback gsscript.TongKimC
 			}
 		}
 		controller.retryAt = now.Add(delay)
+	// [FIX_TK_RETRY 2026-09-03] Lệch quân số hai phe (CheckNumDif) là từ chối
+	// TAM THỜI: cùng bản chất "hỏi lại sau" với BUSY, đi cùng chính sách lùi đó.
+	// Xem tongKimServerRejected.
+	case "REJECTED":
+		if callback.Reason == "native_check_balance_rejected" {
+			controller.retries++
+			delay := tongKimBusyRetryBase
+			for attempt := 1; attempt < controller.retries && delay < tongKimBusyRetryCap; attempt++ {
+				delay *= 2
+				if delay > tongKimBusyRetryCap {
+					delay = tongKimBusyRetryCap
+				}
+			}
+			controller.retryAt = now.Add(delay)
+		} else {
+			controller.retryAt = time.Time{}
+			controller.retries = 0
+		}
 	case "REWARD_BLOCKED":
 		controller.retryAt = now.Add(2 * time.Minute)
 	default:
@@ -818,8 +843,17 @@ func tongKimServerRejected(callback gsscript.TongKimCallback,
 	window gsactivity.Window, now time.Time) bool {
 
 	switch callback.Status {
-	case "NOT_READY", "CAMP_MISMATCH", "REJECTED":
+	case "NOT_READY", "CAMP_MISMATCH":
 		return true
+	case "REJECTED":
+		// [FIX_TK_RETRY 2026-09-03] native_check_balance_rejected là từ chối TAM
+		// THỜI theo luật quân số của server (mubingxiaowei.lua:CheckNumDif — hai
+		// phe lệch nhau >= Battle.BTPLNUM_NUMDIF=6): đợi phe đông tiêu bớt là
+		// vào được. Coi nó là chung cuộc như bản cũ thì 10/300 bot bị loại vĩnh
+		// viễn khỏi trận dù đủ tư cách — đúng lỗ hổng "báo danh được 288/300".
+		// Nguyên văn native_check_player_rejected (sai cấp, tân thủ, không bang)
+		// và các lý do khác vẫn là chung cuộc.
+		return callback.Reason != "native_check_balance_rejected"
 	case "WINDOW_CLOSED":
 		return !tongKimWindowAdmissionOpen(window, now)
 	default:

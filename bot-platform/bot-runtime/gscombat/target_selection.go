@@ -156,6 +156,12 @@ type TargetCandidate struct {
 	MatchupRank        Uint8Observation
 	PlayerRelation     PlayerRelationObservation
 	ActivityPolicyRank uint8
+
+	// TemplateID là id mẫu NPC trong thế giới (quái/boss), chỉ có nghĩa với
+	// Kind == 0. Nó cho phép phía hoạt động xếp bậc theo LOẠI quái — ví dụ
+	// Bạch Hổ Đường ưu tiên boss đài (2661/2682/2686) hơn quái lính để mở
+	// cửa lên tầng — mà không cần thêm một quan sát mới nào.
+	TemplateID uint16
 }
 
 type TargetFreshnessPolicy struct {
@@ -618,8 +624,17 @@ func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPoli
 	if candidate.Kind == 1 {
 		if !playerRelationAllowsTarget(input.SelfPlayerRelation, candidate.PlayerRelation,
 			input.Generation, input.BuiltAt, policy.PlayerRelationMaxAge) {
-			tally.Relation++
-			return 0, 0, false
+			// ForceHostile là kẻ ĐANG RA TAY đánh mình. Server đã xác thực đòn đó
+			// qua fnEnemy trước khi cho bắn — tức kẻ tấn công chắc chắn không ở
+			// chế độ Hoà Bình, nên việc chờ độ tươi của PKMode qua gói 74
+			// round-robin (2-10 giây) chỉ là quãng đứng chịu đòn. Vẫn phải qua
+			// rào cản tổ chức tĩnh bên dưới: cùng tộc/bang/liên minh thì engine
+			// cấm hẳn quan hệ địch, phản đòn vào họ chỉ tạo ra gói bị vứt.
+			if !candidate.ForceHostile ||
+				!playerOrganizationAllowsTarget(input.SelfPlayerRelation, candidate.PlayerRelation) {
+				tally.Relation++
+				return 0, 0, false
+			}
 		}
 	}
 	leashDistanceSquared := squaredDistance(input.AnchorX, input.AnchorY, candidate.Position.X, candidate.Position.Y)
@@ -693,6 +708,30 @@ func playerRelationAllowsTarget(self, target PlayerRelationObservation, generati
 	if self.KinID != 0 && self.KinID == target.KinID ||
 		self.TongID != 0 && self.TongID == target.TongID ||
 		self.UnionID != 0 && self.UnionID == target.UnionID {
+		return false
+	}
+	return true
+}
+
+// playerOrganizationAllowsTarget là rào cản tổ chức TĨNH cho mục tiêu
+// ForceHostile: cùng tộc/bang/liên minh thì engine cấm hẳn quan hệ địch
+// (knpcrelation.cpp:576-594 áp trước bảng PK mode), nên phản đòn vào họ chỉ
+// tạo ra một gói chiêu bị vứt. Chỉ chặn khi CẢ HAI vế đều khai báo cùng một tổ
+// chức — id bằng 0 nghĩa là "chưa biết", không phải "không thuộc tổ chức nào".
+//
+// IsFreshPlayer (knpc.cpp:1167) là rào cản HAI CHIỀU: chính bot còn mới (dưới
+// cấp 50 hoặc chưa vào môn phái) thì server vứt mọi đòn PvP của nó, nên bỏ
+// qua vế self ở đây là đốt gói chiêu đúng lúc đang bị đánh.
+func playerOrganizationAllowsTarget(self, target PlayerRelationObservation) bool {
+	if self.freshPlayer() || target.freshPlayer() {
+		return false
+	}
+	if self.KinID != 0 && self.KinID == target.KinID ||
+		self.TongID != 0 && self.TongID == target.TongID ||
+		self.UnionID != 0 && self.UnionID == target.UnionID {
+		return false
+	}
+	if target.ProtectedKnown && target.Protected {
 		return false
 	}
 	return true

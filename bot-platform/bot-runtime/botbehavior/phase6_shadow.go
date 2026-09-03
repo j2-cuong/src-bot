@@ -1143,7 +1143,7 @@ func (b *Bot) phase6TargetCandidateWithFullSync(snapshot ServerSnapshot, entity 
 	return gscombat.TargetCandidate{
 		NpcID: entity.ID, PlayerID: entity.PlayerID, Kind: entity.Kind,
 		MapID: snapshot.Character.MapID, SubWorldID: snapshot.Character.SubWorldID,
-		KindAllowed: kindAllowed,
+		KindAllowed: kindAllowed, TemplateID: entity.TemplateID,
 		Position: gscombat.PositionObservation{
 			X: entity.Position.X, Y: entity.Position.Y,
 			Meta: phase6ObservationMeta(entity.PositionRevision != 0, entity.PositionRevision,

@@ -48,7 +48,16 @@ const minBrainInterval = 150 * time.Millisecond
 const licenseSessionDisconnectSpread = 10 * time.Second
 
 const (
-	sessionReadWakeInterval = 2 * time.Second
+	// sessionReadWakeInterval là nhịp bot TỰ THỨC DẬY khi server im lặng.
+	//
+	// Bản cũ 2s: trong vùng vắng (không gói nào tới) não bot chỉ chạy mỗi 2
+	// giây — đúng quãng "1-2s mới nhận diện ra kẻ địch" mà người vận hành đo
+	// được, trong khi client JX1 quét target mỗi 10ms (knpcai.cpp:340,
+	// m_nNextAITime = nCurTime + 10). 500ms là nhịp quyết định của mọi poller
+	// trong bot (taskPollInterval), nên đây là nhịp não tự nhiên thấp nhất mà
+	// không phá mô hình poll: 300 bot ~ 600 nhịp/giây, thi hành Tick rỗng rẻ
+	// hơn nhiều so với quãng đứng im 2s mỗi lần mất gói.
+	sessionReadWakeInterval = 500 * time.Millisecond
 	securityFrameStallLimit = 8 * time.Second
 	writeDeadlineWindow     = 3 * time.Second
 	writeDeadlineMinimum    = 2 * time.Second

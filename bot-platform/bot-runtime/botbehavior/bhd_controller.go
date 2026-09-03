@@ -88,6 +88,23 @@ var bhdCombatTemplates = map[uint16]bool{
 	2685: true, 2686: true,
 }
 
+// bhdBossTemplates là BOSS đài của Bạch Hổ Đường, đủ CẢ BA BẬC
+// (baihutang_def.lua:395-413 — ChuJi boss {2661,2682,2686}, GaoJi boss
+// {2663,2684,2688}, Goldlen boss {3684,3686,3688}; quái lính của từng bậc là
+// bộ liền trước đó). Boss chết server mới mở cửa lên tầng (baihutang_gs.lua
+// CallBoss/OnDeath_Boss), nên trong tranh chấp mục tiêu, boss phải thắng
+// quái lính: đánh lính cả ngày mà không ai chém boss thì cả PB đứng mãi một
+// tầng. Quét cả ba bậc một lúc vô hại: world là theo map nên mỗi tầng chỉ có
+// đúng bộ template của tầng đó.
+var bhdBossTemplates = map[uint16]bool{
+	2661: true, 2682: true, 2686: true, // ChuJi
+	2663: true, 2684: true, 2688: true, // GaoJi
+	3684: true, 3686: true, 3688: true, // Goldlen
+}
+
+// bhdBossTemplateIDs là các boss trên ở dạng danh sách để quét tuần tự.
+var bhdBossTemplateIDs = []uint16{2661, 2682, 2686, 2663, 2684, 2688, 3684, 3686, 3688}
+
 type BaiHuTangController struct {
 	bot  *Bot
 	send Sender
@@ -681,6 +698,18 @@ func (controller *BaiHuTangController) patrolTarget(snapshot ServerSnapshot, now
 		}
 		return mapdata.Point{}
 	}
+	// [FIX_BHD_BOSS_HUNT 2026-09-03] CLEAR NGƯỜI XONG THÌ ĐI TIÊU DIỆT BOSS
+	// TẦNG, không quay vòng 5 điểm tuần tra nữa. Đường này CHỈ chạy tới với
+	// leader/anchor (follower đã early-return ở trên bám theo đội hình), nên
+	// cả PT đi cùng nhau lên đài: bot nhìn thấy boss (template
+	// 2661/2682/2686 — baihutang_def.lua:395-396) còn sống thì nhắm thẳng vị
+	// trí boss, để bước kế tiếp phase6 ra đòn với đúng bậc ưu tiên boss đã
+	// đặt trong phase6TargetingInput. Boss chết server mới mở cửa lên tầng
+	// (baihutang_gs.lua CallBoss/OnDeath_Boss), nên "đi tìm boss" chính là
+	// điều kiện tiên quyết của việc qua tầng.
+	if bossPoint, found := controller.floorBossHuntTarget(); found {
+		return bossPoint
+	}
 	index := int(now.Unix()/6) % len(bhdPatrolPoints)
 	target := bhdPatrolPoints[index]
 	if !selfKnown || self.PlayerID == 0 {
@@ -714,6 +743,42 @@ func (controller *BaiHuTangController) patrolTarget(snapshot ServerSnapshot, now
 			slot, distance, spacing, false)
 	}
 	return target
+}
+
+// floorBossHuntTarget trả về vị trí con boss đài còn sống trên tầng hiện tại.
+//
+// Quét đúng ba template boss của Bạch Hổ Đường trên world hiện tại (world là
+// theo map nên không nhầm sang tầng khác); không thấy boss nào nghĩa là boss
+// đã chết hoặc chưa spawn — trả false để tuần tra chạy như cũ. Chỉ ĐỌC world,
+// không gửi gói nào: việc tiếp cận boss là di chuyển, việc ra đòn là việc của
+// phase6 với đúng cổng tầm và hồi chiêu.
+func (controller *BaiHuTangController) floorBossHuntTarget() (mapdata.Point, bool) {
+	if controller == nil || controller.bot == nil || controller.bot.world == nil {
+		return mapdata.Point{}, false
+	}
+	self, selfKnown := controller.bot.world.Self()
+	if !selfKnown {
+		return mapdata.Point{}, false
+	}
+	best := mapdata.Point{}
+	bestDistance := float64(0)
+	found := false
+	for _, template := range bhdBossTemplateIDs {
+		boss, known := controller.bot.world.NearestByTemplate(template,
+			gsworld.Position{X: self.Position.X, Y: self.Position.Y})
+		if !known || boss.Dead || boss.Reviving {
+			continue
+		}
+		deltaX := float64(boss.Position.X - self.Position.X)
+		deltaY := float64(boss.Position.Y - self.Position.Y)
+		distance := deltaX*deltaX + deltaY*deltaY
+		if !found || distance < bestDistance {
+			best = mapdata.Point{X: boss.Position.X, Y: boss.Position.Y}
+			bestDistance = distance
+			found = true
+		}
+	}
+	return best, found
 }
 
 func (controller *BaiHuTangController) tongName() string {

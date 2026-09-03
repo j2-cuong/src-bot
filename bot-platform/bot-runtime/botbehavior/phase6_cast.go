@@ -639,9 +639,33 @@ func phase6DoingAtRest(doing uint8) bool {
 	return doing == 0 || doing == 1 || doing == 8 || doing == 11
 }
 
+// phase6CellFloor lượng tử hoá một toạ độ MPS về GỐC Ô (bội của 32 MPS,
+// defLOGIC_CELL_WIDTH — ksubworld.h:19).
+//
+// VÌ SAO PHẢI LƯỢNG TỬ HOÁ: kiểm tầm của engine đo bằng khoảng cách giữa các
+// Ô, không phải MPS chính xác — CanCastOutSkill nhắm npc gọi
+// GetDistanceBaseCellCenter (knpcskill.cpp:544 → knpcmgr.cpp:607-655), tính
+// HIỆU CHỈ SỐ cell nhân 32, tức phần lẻ trong ô bị VỨT. Client tự kiểm trước
+// khi gửi cũng đi qua đúng hàm đó (KNpc::DoSkill — knpc.cpp:2776), nên thước
+// "có bắn tới được không" của cả engine lẫn client là thước tâm-ô. Bot đo MPS
+// chính xác trước đây thì lệch thước với server tới ~16 MPS mỗi trục
+// (~22 đường chéo) — đúng dải mép tầm, sinh RADIUSERR cho những đòn mà client
+// cho là trong tầm. Lượng tử hoá ở ĐÂY — thước đo dùng chung của mọi cổng
+// (rotation gate, freshness gate, tiến vào, dây xích clamp, follow lane) — để
+// mọi câu hỏi "với tới được không" trả lời bằng CÙNG MỘT thước với server,
+// không chắp vá từng nơi gọi.
+//
+// Dùng >>5<<5 (dịch số học) thay vì chia lấy dư: đúng nghĩa floor về bội của
+// 32 với cả giá trị âm, không có nhánh.
+func phase6CellFloor(value int32) int64 {
+	return int64(value>>5) << 5
+}
+
+// phase6WithinRange trả lời "from có nằm trong bán kính radius quanh right
+// không" — bằng thước tâm-ô của engine, xem phase6CellFloor.
 func phase6WithinRange(left, right gsworld.Position, radius uint32) bool {
-	dx := int64(left.X) - int64(right.X)
-	dy := int64(left.Y) - int64(right.Y)
+	dx := phase6CellFloor(left.X) - phase6CellFloor(right.X)
+	dy := phase6CellFloor(left.Y) - phase6CellFloor(right.Y)
 	limit := int64(radius)
 	if dx < -limit || dx > limit || dy < -limit || dy > limit {
 		return false
@@ -649,9 +673,12 @@ func phase6WithinRange(left, right gsworld.Position, radius uint32) bool {
 	return dx*dx+dy*dy <= limit*limit
 }
 
+// phase6DistanceSquared là bình phương khoảng cách tâm-ô giữa hai toạ độ —
+// thước dùng chung của botbehavior, khớp cách server tính khi nhận gói chiêu
+// (xem phase6CellFloor).
 func phase6DistanceSquared(left, right gsworld.Position) uint64 {
-	dx := int64(left.X) - int64(right.X)
-	dy := int64(left.Y) - int64(right.Y)
+	dx := phase6CellFloor(left.X) - phase6CellFloor(right.X)
+	dy := phase6CellFloor(left.Y) - phase6CellFloor(right.Y)
 	if dx < 0 {
 		dx = -dx
 	}

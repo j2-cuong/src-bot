@@ -22,7 +22,13 @@ const (
 	phase6LeaderTargetTTL = 6 * time.Second
 	// phase6TargetSwitchGrace là thời gian tối thiểu phải giữ mục tiêu hiện
 	// tại trước khi được đổi sang ứng viên "tốt hơn hẳn" (spec 04 §6).
-	phase6TargetSwitchGrace = 2 * time.Second
+	//
+	// Bản cũ 2s: client gốc không có cánh cửa này — nó đổi mục tiêu ngay nhịp
+	// AI kế tiếp khi thấy kẻ đánh mình (kautoai.cpp:454-465 đọc
+	// GetLastDamageNpcIdx), chỉ chống rung bằng blacklist 3s cho mục tiêu
+	// đánh-hông-chảy-máu. 600ms giữ đúng vai trò chống nhấp nháy của cửa sổ
+	// mà không thêm quãng chết 1-2s vào mỗi lần chuyển mục tiêu.
+	phase6TargetSwitchGrace = 600 * time.Millisecond
 	// phase6SwitchHPBand gấp đôi LifeStep (50‰) — biên "tốt hơn hẳn" của bậc
 	// tỉ lệ máu (spec 04 §6).
 	phase6SwitchHPBand = uint16(100)
@@ -767,10 +773,23 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 	// Chỉ xếp bậc khi người chơi ĐƯỢC PHÉP làm mục tiêu. Ngoài lúc đó, mọi ứng
 	// viên giữ nguyên bậc 0 và thứ tự cũ không đổi một li.
 	if b.phase6PlayerTargetsAllowed(now) {
+		// Bạch Hổ Đường: người chơi địch vẫn bậc cao nhất (luật "đi vòng quanh
+		// map tìm và tiêu diệt địch"), boss đài xếp ngay sau, quái lính sau
+		// cùng. Boss là chìa khoá mở cửa lên tầng, không phải quái lính.
+		bhdActive := snapshot.Event.ActivityKnown && snapshot.Event.ActivityType == ActivityBHD &&
+			snapshot.Event.ActivityBinding.Type == ActivityBHD
 		for index := range input.Candidates {
 			candidate := &input.Candidates[index]
 			if candidate.Kind == 1 {
 				candidate.ActivityPolicyRank = 0
+				continue
+			}
+			if bhdActive {
+				if bhdBossTemplates[candidate.TemplateID] {
+					candidate.ActivityPolicyRank = 1
+				} else {
+					candidate.ActivityPolicyRank = 2
+				}
 				continue
 			}
 			candidate.ActivityPolicyRank = 1
