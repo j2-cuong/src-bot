@@ -17,8 +17,19 @@ type teamRuntime struct {
 	relocateSince        time.Time
 	relocateAttempts     int
 	relocateRetryAt      time.Time
-	lastCreate           time.Time
-	invited              map[string]time.Time
+	// relocateFromMapID là map đã SINH RA yêu cầu dời đội. Lối thoát "cả đội
+	// đang co cụm thì lập ngay tại chỗ" không được phép nhận map này: co cụm
+	// TRÊN CHÍNH map phải rời đi chính là tình huống mà việc dời sinh ra để
+	// xử lý, nên nhận nó ở đó là gỡ cờ mà không dời được một bước nào.
+	relocateFromMapID int32
+	// tongRecoveryDone chốt rằng đội này ĐÃ hoàn tất một lần dời sau khi lập
+	// bang ở Dương Châu. Đây là một lần PHỤC HỒI, không phải một chính sách
+	// thường trực: nếu để nó bật lại theo điều kiện mức (đội trưởng đang đứng
+	// ở Dương Châu và đã có bang), mỗi lần đội trưởng quay lại Dương Châu —
+	// nghi lễ tộc/bang nào cũng đưa nó về đó — là một lần giải tán đội.
+	tongRecoveryDone bool
+	lastCreate       time.Time
+	invited          map[string]time.Time
 	// friendDone marks senders whose bounded leader/member star is exhausted.
 	// It is not confirmation from the relation server.
 	friendDone map[string]bool
@@ -65,6 +76,7 @@ func (c *Coordinator) markConfiguredTeamsForRelocation(party []string, now time.
 		team.relocateBeforeCreate = true
 		team.relocateAttempts = 0
 		team.relocateMapID = c.dispersalMapForRole(team.spec.LeaderName, 0)
+		team.relocateFromMapID = c.leaderMapID(team)
 		team.relocateSince = now
 		team.relocateRetryAt = time.Time{}
 		c.log("ORG_CONFIG_TEAM_RELOCATE_REQUIRED", "team", team.spec.Number,
@@ -72,9 +84,43 @@ func (c *Coordinator) markConfiguredTeamsForRelocation(party []string, now time.
 	}
 }
 
+// leaderMapID trả map hiện tại của đội trưởng cấu hình, 0 nếu chưa biết.
+func (c *Coordinator) leaderMapID(team *teamRuntime) int32 {
+	if team == nil {
+		return 0
+	}
+	leader := c.roleSnapshot(team.spec.LeaderName)
+	if leader == nil || !leader.online {
+		return 0
+	}
+	return leader.snapshot.MapTemplateID
+}
+
+// ensureConfiguredTeamRelocation là một lần PHỤC HỒI, chạy đúng một lần cho
+// mỗi đội trong một phiên: đội trưởng vừa lập bang ở Dương Châu thì tổ đội
+// được dựng ngay tại đó, và cả hạm đội dồn về một map là điều phải gỡ.
+//
+// VÌ SAO PHẢI CÓ CHỐT tongRecoveryDone.
+//
+// Điều kiện của hàm này là MỨC, không phải SƯỜN: "đội trưởng đang ở Dương Châu
+// và đã có bang". Sau khi bang lập xong, vế thứ hai đúng vĩnh viễn, còn vế thứ
+// nhất đúng lại mỗi lần một nghi lễ tộc/bang kéo đội trưởng về Dương Châu. Ghép
+// với lối thoát co cụm ở planConfiguredTeam, hai cái đó tạo thành một vòng kín:
+//
+//	đặt cờ dời -> giải tán đội -> thấy cả đội co cụm (ở CHÍNH Dương Châu) ->
+//	gỡ cờ -> lập lại đội -> nhịp sau đặt cờ dời lại...
+//
+// Đo trên log 03/09/2026: 443 dòng ORG_CONFIG_TEAM_RELOCATED map_id=26 (Dương
+// Châu) và 488 dòng TEAM_CREATED, mỗi đội tạo rồi rã cứ 4-6 giây liên tục từ
+// 20:18 tới hết phiên; số hiệu tổ đội của một nhân vật chạy từ 3 tới 251. Hậu
+// quả dây chuyền: 0/300 nhân vật ở trong tổ đội lúc Tống Kim mở, nên 4.806 dòng
+// TONG_KIM_REAR_CAMP_GATE_BLOCKED (cổng Hậu Doanh đòi tổ đội), không PT nào
+// theo được đội trưởng, và không ai đánh trả theo đội. Đây cũng là nguồn tải
+// CPU thường trực: mỗi vòng là một gói lập đội + một gói giải tán + cả chuỗi
+// tính lại kế hoạch tổ chức cho từng thành viên.
 func (c *Coordinator) ensureConfiguredTeamRelocation(team *teamRuntime, state *roleState,
 	now time.Time) {
-	if team == nil || state == nil || team.relocateBeforeCreate ||
+	if team == nil || state == nil || team.relocateBeforeCreate || team.tongRecoveryDone ||
 		!strings.EqualFold(team.spec.LeaderName, state.info.RoleName) ||
 		state.snapshot.Kin.TongID == 0 || state.snapshot.MapTemplateID != c.config.YangzhouMapID {
 		return
@@ -82,6 +128,7 @@ func (c *Coordinator) ensureConfiguredTeamRelocation(team *teamRuntime, state *r
 	team.relocateBeforeCreate = true
 	team.relocateAttempts = 0
 	team.relocateMapID = c.dispersalMapForRole(team.spec.LeaderName, 0)
+	team.relocateFromMapID = state.snapshot.MapTemplateID
 	team.relocateSince = now
 	team.relocateRetryAt = time.Time{}
 	c.log("ORG_CONFIG_TEAM_RELOCATE_REQUIRED", "team", team.spec.Number,
@@ -351,6 +398,22 @@ func (c *Coordinator) planConfiguredTeam(state *roleState, now time.Time) Plan {
 	if leader == nil || !leader.online || leader.snapshot.PlayerID == 0 {
 		return Plan{State: "team_leader_offline", Reason: team.spec.LeaderName}
 	}
+	// [FIX_TEAM_RELOCATE_LOOP 2026-09-03] ĐANG TRONG CHIẾN TRƯỜNG THÌ HUỶ HẲN
+	// YÊU CẦU DỜI ĐỘI, lập đội ngay tại chỗ.
+	//
+	// Rời chiến trường giữa trận để "phân tán" là bỏ trận, mà cổng Hậu Doanh
+	// của Tống Kim lại đòi tổ đội khác rỗng (battle_trap.lua:_BaseToOuter) nên
+	// dời đội ở đó khoá chết cả PT. Xem Config.ActivityMapIDs.
+	if team.relocateBeforeCreate && c.onActivityMap(state.snapshot.MapTemplateID) {
+		team.relocateBeforeCreate = false
+		team.relocateSince = time.Time{}
+		team.relocateAttempts = 0
+		team.relocateRetryAt = time.Time{}
+		team.tongRecoveryDone = true
+		c.log("ORG_CONFIG_TEAM_RELOCATE_CANCELLED", "team", team.spec.Number,
+			"leader", team.spec.LeaderName, "map_id", state.snapshot.MapTemplateID,
+			"reason", "inside_activity_battlefield")
+	}
 	if team.relocateBeforeCreate {
 		if !strings.EqualFold(state.info.RoleName, team.spec.LeaderName) {
 			return Plan{}
@@ -385,11 +448,23 @@ func (c *Coordinator) planConfiguredTeam(state *roleState, now time.Time) Plan {
 		// Hậu Doanh với 4.817 dòng TONG_KIM_REAR_CAMP_GATE_BLOCKED. Co cụm là
 		// bằng chứng đủ để lập đội tại chỗ: mục đích của relocate chỉ là phân
 		// tán, mà đã co cụm thì không có gì để phân tán nữa.
+		//
+		// [FIX_TEAM_RELOCATE_LOOP 2026-09-03] LỐI THOÁT NÀY KHÔNG ĐƯỢC NHẬN
+		// CHÍNH MAP ĐÃ SINH RA YÊU CẦU DỜI.
+		//
+		// Co cụm TRÊN map phải rời đi không phải là bằng chứng "khỏi cần dời" —
+		// nó chính là tình huống mà việc dời sinh ra để xử lý. Bản trước không
+		// phân biệt, nên ở Dương Châu (map 26) nó gỡ cờ ngay tại chỗ, đội được
+		// lập lại, rồi ensureConfiguredTeamRelocation đặt cờ lại ở nhịp sau —
+		// vòng lập/rã đội vô hạn, 443 dòng ORG_CONFIG_TEAM_RELOCATED map_id=26
+		// và 488 dòng TEAM_CREATED trong một phiên 45 phút.
 		if state.snapshot.MapTemplateID != team.relocateMapID &&
+			state.snapshot.MapTemplateID != team.relocateFromMapID &&
 			c.configuredTeamCoLocated(team, state.snapshot.MapTemplateID) {
 			team.relocateBeforeCreate = false
 			team.relocateSince = time.Time{}
 			team.relocateAttempts = 0
+			team.tongRecoveryDone = true
 			c.log("ORG_CONFIG_TEAM_RELOCATED", "team", team.spec.Number,
 				"leader", team.spec.LeaderName, "map_id", state.snapshot.MapTemplateID,
 				"note", "team_co_located_in_activity_map")
@@ -398,6 +473,7 @@ func (c *Coordinator) planConfiguredTeam(state *roleState, now time.Time) Plan {
 			team.relocateBeforeCreate = false
 			team.relocateSince = time.Time{}
 			team.relocateAttempts = 0
+			team.tongRecoveryDone = true
 			c.log("ORG_CONFIG_TEAM_RELOCATED", "team", team.spec.Number,
 				"leader", team.spec.LeaderName, "map_id", team.relocateMapID)
 		} else {
@@ -836,4 +912,17 @@ func (c *Coordinator) TakePartyHandover(role string) (PartyHandoverRequest, bool
 	request := *state.partyHandover
 	state.partyHandover = nil
 	return request, true
+}
+
+// onActivityMap cho biết bản đồ này là một CHIẾN TRƯỜNG. Xem Config.ActivityMapIDs.
+func (c *Coordinator) onActivityMap(mapID int32) bool {
+	if c == nil || mapID <= 0 {
+		return false
+	}
+	for _, activityMapID := range c.config.ActivityMapIDs {
+		if activityMapID == mapID {
+			return true
+		}
+	}
+	return false
 }

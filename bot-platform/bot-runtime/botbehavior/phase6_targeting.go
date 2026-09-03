@@ -23,12 +23,25 @@ const (
 	// phase6TargetSwitchGrace là thời gian tối thiểu phải giữ mục tiêu hiện
 	// tại trước khi được đổi sang ứng viên "tốt hơn hẳn" (spec 04 §6).
 	//
-	// Bản cũ 2s: client gốc không có cánh cửa này — nó đổi mục tiêu ngay nhịp
-	// AI kế tiếp khi thấy kẻ đánh mình (kautoai.cpp:454-465 đọc
-	// GetLastDamageNpcIdx), chỉ chống rung bằng blacklist 3s cho mục tiêu
-	// đánh-hông-chảy-máu. 600ms giữ đúng vai trò chống nhấp nháy của cửa sổ
-	// mà không thêm quãng chết 1-2s vào mỗi lần chuyển mục tiêu.
-	phase6TargetSwitchGrace = 600 * time.Millisecond
+	// [FIX_TARGET_HOLD 2026-09-03] ĐỌC LẠI CLIENT: 600ms là sai chiều.
+	//
+	// Bản 600ms viết rằng "client đổi mục tiêu ngay nhịp AI kế tiếp". Điều đó
+	// chỉ đúng cho ĐÚNG MỘT lối: khi đang KHÔNG có mục tiêu và
+	// GetLastDamageNpcIdx() > 0 (kautoai.cpp:454-465) — tức lối đánh trả, mà
+	// trong bot lối đó đi bằng ForceHostile/defenseTarget và không đi qua cửa
+	// sổ này.
+	//
+	// Lối thường thì ngược hẳn: đang có mục tiêu thì AutoAi::RunAutoAttack chỉ
+	// hỏi PlayerCanAttack rồi GIỮ NGUYÊN, gọi Lua đổi chiêu chứ không đổi mục
+	// tiêu (kautoai.cpp:408-422). Nó chỉ buông khi TargetCircle::IsDoIt trả
+	// false, và điều kiện đó là 15 nhịp AI liên tiếp không tụt máu
+	// (AI_TIMES_ADDBLACK, kautoai.cpp:40) rồi vào sổ đen 3 giây
+	// (AI_TIME_BLACK_LAST = 1000*3, kautoai.cpp:42).
+	//
+	// 3 giây lấy đúng từ AI_TIME_BLACK_LAST: đó là quãng client cam kết với một
+	// mục tiêu trước khi cho phép quay lại nó. Ngắn hơn thì bot nhảy mục tiêu
+	// theo từng gói đồng bộ và không con quái nào chết.
+	phase6TargetSwitchGrace = 3 * time.Second
 	// phase6SwitchHPBand gấp đôi LifeStep (50‰) — biên "tốt hơn hẳn" của bậc
 	// tỉ lệ máu (spec 04 §6).
 	phase6SwitchHPBand = uint16(100)
@@ -252,7 +265,33 @@ func (b *Bot) observePhase6PartyAttacker(cast gscombat.SkillCast, now time.Time)
 	// nhất không bao giờ được ghi nhận. Xem notePendingAttack để biết số đo và
 	// vì sao cũng không được arm ngay.
 	if !known || launcher.ID == 0 || launcher.Kind == 0 {
-		if b.selfDefense != nil {
+		// [FIX_RETALIATE_LATENCY 2026-09-03] CHIÊU THỨC LÀ BẰNG CHỨNG ĐỊNH
+		// DANH, KHÔNG CẦN CHỜ GÓI 78.
+		//
+		// Client học "ai vừa đánh mình" ngay từ chính gói chiêu thức:
+		// kprotocolmgr.cpp:1048 gọi Npc[MapY].SetLastDamageNpcIdx(nIdx) khi
+		// nhận gói cast, KHÔNG hỏi Kind, KHÔNG hỏi PKMode, KHÔNG chờ đồng bộ
+		// nào. AutoAi::RunAutoAttack (kautoai.cpp:454) nhận thẳng id đó làm
+		// mục tiêu, chỉ qua PlayerCanAttack.
+		//
+		// Bot không copy được nguyên vẹn vì nó CÒN PHẢI đổi chế độ PK, mà đổi
+		// PK vì một con quái đánh mình là sai. Nhưng có một bằng chứng định
+		// danh sẵn trong chính gói: chiêu có FactionLimit khác 0 là chiêu môn
+		// phái, và engine chỉ cho người chơi ĐÚNG môn phái đó thi triển
+		// (knpcskill.cpp:1628 __CheckLimit:
+		// `spFightSkill->GetFactionLimited() == rcPlayer.m_cPlayerFaction.GetFactionId()`).
+		// Quái không có môn phái, nên chiêu môn phái ⇒ kẻ bắn là người chơi.
+		//
+		// Vì sao đáng: gói 78 tới theo vòng tròn mỗi khung hình một npc cho mỗi
+		// region, nên đúng dạng tấn công bất ngờ (người lạ vừa bước vào) phải
+		// chờ cả quãng xin-định-danh 1,2s × 3. Đo trên log 03/09/2026: 6 lượt
+		// SELF_DEFENSE_RETALIATION_STARTED trên cả hạm đội, độ trễ tới đòn đầu
+		// tiên lên tới 4,3 giây — đúng mục 3 của vận hành.
+		if phase6PlayerOnlySkill(cast.SkillID) {
+			if b.selfDefense != nil {
+				b.selfDefense.noteLocalAttack(cast.LauncherID, launcher.PlayerID, now, true)
+			}
+		} else if b.selfDefense != nil {
 			b.selfDefense.notePendingAttack(cast.LauncherID, now)
 		}
 		return
@@ -285,7 +324,7 @@ func (b *Bot) observePhase6PartyAttacker(cast gscombat.SkillCast, now time.Time)
 	// Bên NGHE giữ nguyên (ActiveDefenseIncident): người vận hành vẫn ra lệnh
 	// điều động tay được, chỉ không còn đường nào TỰ ĐỘNG đẩy vào.
 	if b.selfDefense != nil {
-		b.selfDefense.noteLocalAttack(cast.LauncherID, launcher.PlayerID, now)
+		b.selfDefense.noteLocalAttack(cast.LauncherID, launcher.PlayerID, now, true)
 	}
 	// Chỉ CHÍNH NGƯỜI BỊ ĐÁNH mới gọi cứu. Một vụ vây đánh sáu người ra đúng một
 	// tin, không phải sáu — đồng đội đã tự thấy gói 93/133 rồi.
@@ -836,4 +875,52 @@ func phase6CandidatePresent(candidates []gscombat.TargetCandidate, npcID uint32)
 		}
 	}
 	return false
+}
+
+// phase6PartyHostileAttacker trả kẻ tấn công MỚI NHẤT mà TỔ ĐỘI đã ghi nhận,
+// kể cả khi chính bot này không thấy gói chiêu nào.
+//
+// [FIX_PARTY_RETALIATE 2026-09-03] VÌ SAO CẦN.
+//
+// Gói chiêu thức 93/133 chỉ tới những người ĐANG Ở TRONG VÙNG của kẻ bắn, nên
+// trong một PT sáu người bị đánh, chỉ vài người đọc được nó. Bản trước chỉ
+// những người đó gọi noteLocalAttack, tức chỉ họ đổi chế độ PK. Những người còn
+// lại đứng ở Luyện Công, mà fnEnemy loại ngay khi MỘT trong hai bên ở Luyện
+// Công (knpcrelation.cpp:275 chốt m_FightMode, và bảng quan hệ chốt PK mode) —
+// nên họ không đánh được ai dù mục tiêu đã được mở khoá.
+//
+// Vận hành mô tả đúng hiện tượng này (mục 2, 03/09): "team DươngQuá bật PK
+// không đồng đều, Hồng Thất và Tiểu Long Nữ không bật PK".
+//
+// Sổ kẻ địch dùng chung của PT (phase6HostilePlayers) đã có sẵn và đã được
+// dùng để MỞ KHOÁ mục tiêu cho cả đội. Đây chỉ là đọc thêm nó cho việc thứ hai:
+// đổi chế độ PK. Không tốn một gói mạng nào — sổ nằm trong cùng tiến trình.
+func (b *Bot) phase6PartyHostileAttacker(now time.Time) (uint32, bool) {
+	if b == nil {
+		return 0, false
+	}
+	key := b.phase6HostilePlayerKey()
+	// Khoá dự phòng theo con trỏ bot là sổ RIÊNG của chính nó — đọc lại chính
+	// mình thì không có gì để lan.
+	if key.bot != nil {
+		return 0, false
+	}
+	value, found := phase6HostilePlayers.Load(key)
+	if !found {
+		return 0, false
+	}
+	party := value.(*phase6HostileParty)
+	party.mu.RLock()
+	defer party.mu.RUnlock()
+	var latestNpcID uint32
+	var latestUntil time.Time
+	for npcID, until := range party.attackers {
+		if !now.Before(until) {
+			continue
+		}
+		if latestNpcID == 0 || until.After(latestUntil) {
+			latestNpcID, latestUntil = npcID, until
+		}
+	}
+	return latestNpcID, latestNpcID != 0
 }

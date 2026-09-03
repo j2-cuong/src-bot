@@ -6,6 +6,7 @@ import (
 	"net/http"
 	_ "net/http/pprof"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -24,9 +25,13 @@ import (
 // Mặc định TẮT (không ai khai báo biến thì không mở cổng nào), chỉ lắng nghe
 // loopback, và không ảnh hưởng tới luồng chạy của hạm đội.
 func startPprofListener() (func(), error) {
-	address := strings.TrimSpace(os.Getenv("BOT_PPROF_ADDR"))
-	if address == "" {
+	configured := strings.TrimSpace(os.Getenv("BOT_PPROF_ADDR"))
+	if configured == "" {
 		return func() {}, nil
+	}
+	address, err := shardPprofAddress(configured)
+	if err != nil {
+		return nil, err
 	}
 	listener, err := net.Listen("tcp", address)
 	if err != nil {
@@ -43,4 +48,37 @@ func startPprofListener() (func(), error) {
 	return func() {
 		_ = server.Close()
 	}, nil
+}
+
+// shardPprofAddress coi cổng khai báo trong BOT_PPROF_ADDR là CỔNG GỐC và cộng
+// thêm chỉ số shard, giống hệt cách adminBasePort+partition.config.Index dựng
+// cổng admin (application.go:157).
+//
+// VÌ SAO CẦN: supervisor chạy MỖI SHARD LÀ MỘT TIẾN TRÌNH loginprobe.exe
+// riêng và truyền nguyên cùng một khối biến môi trường cho tất cả
+// (loginprobe-supervisor.ps1, danh sách biến chuyển tiếp). Một cổng cố định
+// thì shard 0 chiếm được, shard 1 trở đi net.Listen báo "address already in
+// use" — và main.go:123-126 coi lỗi này là STARTUP_ERROR rồi os.Exit(2). Tức
+// là bật một cờ CHẨN ĐOÁN sẽ GIẾT toàn bộ shard trừ một. Env hiện tại
+// đặt BOT_SHARD_COUNT=1 nên chưa cắn, nhưng bản prod chạy 2 shard.
+//
+// Nhờ vậy một dòng env duy nhất dùng được cho mọi số shard: shard i nằm ở
+// cổng gốc+i, và dòng PPROF_LISTENING ra stderr nói rõ cổng thật.
+func shardPprofAddress(configured string) (string, error) {
+	if runtimeShardConfig.Count <= 1 {
+		return configured, nil
+	}
+	host, portText, err := net.SplitHostPort(configured)
+	if err != nil {
+		return "", fmt.Errorf("BOT_PPROF_ADDR %q phải có dạng host:port khi chạy nhiều shard: %w", configured, err)
+	}
+	basePort, err := strconv.Atoi(strings.TrimSpace(portText))
+	if err != nil {
+		return "", fmt.Errorf("BOT_PPROF_ADDR %q có cổng không phải số: %w", configured, err)
+	}
+	port := basePort + runtimeShardConfig.Index
+	if port < 1024 || port > 65535 {
+		return "", fmt.Errorf("BOT_PPROF_ADDR %q cộng shard %d ra cổng %d ngoài khoảng 1024-65535", configured, runtimeShardConfig.Index, port)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }

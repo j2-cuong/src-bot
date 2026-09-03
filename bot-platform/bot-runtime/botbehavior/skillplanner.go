@@ -219,9 +219,12 @@ type SkillPlanner struct {
 	failureCode          string // code FAILED_SAFE gần nhất để log định kỳ
 	lastGuardReason      string
 	lastGuardAt          time.Time
-	guardSince           time.Time
-	guardRecoverySent    bool
-	recoveryRequested    bool
+	// guardReasonChanges đếm số lần lý do chặn đổi trong cửa sổ tiết chế hiện
+	// tại. Xem guardSummary.
+	guardReasonChanges int
+	guardSince         time.Time
+	guardRecoverySent  bool
+	recoveryRequested  bool
 
 	// Ảnh chụp của lần chạy đang dở.
 	sessionGen      uint64 // generation phiên (Bot truyền vào mỗi Tick)
@@ -2300,14 +2303,34 @@ func (p *SkillPlanner) guardSummary(now time.Time, reason string, fields ...any)
 	if changed {
 		p.guardSince = now
 		p.guardRecoverySent = false
+		p.guardReasonChanges++
 	}
 	p.lastGuardReason = reason
-	if !changed && !p.lastGuardAt.IsZero() && now.Sub(p.lastGuardAt) < skillPlannerGuardLogInterval {
+	// [FIX_GUARD_LOG_SPAM 2026-09-03] TIẾT CHẾ THEO THỜI GIAN, KHÔNG THEO
+	// "LÝ DO CÓ ĐỔI KHÔNG".
+	//
+	// Bản trước ghi NGAY mỗi lần lý do đổi, và chỉ tiết chế 30 giây khi lý do
+	// giữ nguyên. Nhưng hai lý do phổ biến nhất thay nhau nhấp nháy theo từng
+	// nhịp lập lịch — safe_zone_required (67.526 dòng) và
+	// scheduler_transaction_in_flight (65.088 dòng) — nên `changed` gần như
+	// luôn true và cổng tiết chế không bao giờ chạm tới.
+	//
+	// Kết quả đo trên log 03/09/2026: SKILL_ALLOC_GUARD_SUMMARY là sự kiện
+	// ĐÔNG NHẤT toàn hạm đội với 182.503 dòng trong 45 phút — nhiều hơn cả
+	// COMBAT_CAST_SENT (104.229) — trong khi state của nó là IDLE ở 100% số
+	// dòng và skill_points = 0, tức KHÔNG có việc gì để làm. Đó là chi phí ghi
+	// log và định dạng chuỗi thuần tuý, nhân với 300 phiên.
+	//
+	// Tín hiệu không mất: guardReasonChanges đếm số lần lý do đổi trong cửa sổ
+	// và đi kèm dòng tóm tắt, nên vẫn thấy được hiện tượng nhấp nháy.
+	if !p.lastGuardAt.IsZero() && now.Sub(p.lastGuardAt) < skillPlannerGuardLogInterval {
 		return
 	}
 	p.lastGuardAt = now
-	values := []any{"reason", reason, "state", p.state, "outbound", false}
+	values := []any{"reason", reason, "state", p.state,
+		"reason_changes", p.guardReasonChanges, "outbound", false}
 	values = append(values, fields...)
+	p.guardReasonChanges = 0
 	p.log.Event("SKILL_ALLOC_GUARD_SUMMARY", values...)
 }
 

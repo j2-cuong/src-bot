@@ -93,6 +93,19 @@ type Config struct {
 	// DispersalMapIDs are safe cities/newbie villages used after organization
 	// rituals so normal teams never converge in Yangzhou.
 	DispersalMapIDs []int32
+	// [FIX_TEAM_RELOCATE_LOOP 2026-09-03] ActivityMapIDs là các bản đồ CHIẾN
+	// TRƯỜNG: đứng trong đó thì KHÔNG BAO GIỜ dời đội đi phân tán.
+	//
+	// Việc dời sinh ra để hạm đội không dồn cục ở Dương Châu sau nghi lễ
+	// tộc/bang. Trong một chiến trường thì "dồn cục" là chuyện của server —
+	// nó thả cả hai phe xuống cùng một map — và rời map giữa trận là bỏ trận.
+	// Tệ hơn, cổng Hậu Doanh của Tống Kim đòi tổ đội khác rỗng
+	// (battle_trap.lua:_BaseToOuter), nên dời đội ở đó là khoá chết cả PT
+	// trong Hậu Doanh: 4.806 dòng TONG_KIM_REAR_CAMP_GATE_BLOCKED ngày
+	// 03/09/2026.
+	//
+	// 1638 = Gia Dụ Quan (chiến trường Tống Kim).
+	ActivityMapIDs []int32
 	// This cap applies only to clan provisioning in Yangzhou, never combat.
 	MaxConcurrentKinRituals int
 
@@ -170,6 +183,7 @@ func DefaultConfig() Config {
 		DriverTemplateID:        2597,
 		RequireYangzhou:         true,
 		DispersalMapIDs:         []int32{1, 2, 3, 4, 5, 6, 7, 8, 23, 24, 25, 27, 28, 29},
+		ActivityMapIDs:          []int32{1638},
 		MaxConcurrentKinRituals: 8,
 
 		PartyAssembleTimeout:       120 * time.Second,

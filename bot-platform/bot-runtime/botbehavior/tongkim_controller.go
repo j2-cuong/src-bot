@@ -164,11 +164,18 @@ func (controller *TongKimController) HandleScriptCallback(event gsscript.Callbac
 	controller.deadline = time.Time{}
 	if callback.Status == "MOVED" {
 		controller.nextPoll = now.Add(tongKimBusyRetryBase)
-	} else if callback.Phase == "ACTIVE" && (callback.Status == "OK" ||
-		callback.Status == "JOINED" || callback.Status == "ALREADY_JOINED") {
+	} else if (callback.Phase == "ACTIVE" || callback.Phase == "ADMISSION") &&
+		(callback.Status == "OK" || callback.Status == "JOINED" ||
+			callback.Status == "ALREADY_JOINED") {
 		// Keep the heartbeat cadence deterministic per role and occurrence so a
 		// fleet restart does not collapse even the first ACTIVE inspect into one
 		// wave after simultaneous registration callbacks.
+		//
+		// [FIX_TK_ADMISSION_HEARTBEAT 2026-09-03] ADMISSION dùng CHUNG nhịp rải
+		// 10-15 giây này, không dùng tongKimInspectInterval (2 giây): quãng chờ
+		// báo danh dài đúng 10 phút (Battle.TIMER_SIGNUP), nên 2 giây một gói
+		// cho 300 bot là 90.000 lệnh lua vào một GameServer đơn luồng. Xem
+		// nhánh ADMISSION trong reconcile để biết vì sao phải hỏi lại.
 		controller.nextPoll = controller.nextActiveInspectAt(callback, window, now)
 	} else {
 		controller.nextPoll = now.Add(tongKimInspectInterval)
@@ -521,6 +528,35 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 		}
 		if controller.callback.Phase == "CLOSING" || controller.callback.Phase == "RELEASED" {
 			return taskDone(window.OccurrenceID, "tong_kim_combat_closed")
+		}
+		// [FIX_TK_ADMISSION_HEARTBEAT 2026-09-03] BÁO DANH XONG VẪN PHẢI HỎI
+		// LẠI SERVER, nếu không không ai biết trận đã bắt đầu.
+		//
+		// Trận Tống Kim chuyển từ báo danh sang đánh nhau bằng MỘT timer của
+		// server: mission.lua OnTimer_SignupEnd sau Battle.TIMER_SIGNUP (10
+		// phút) gọi _SetState(2,1), rồi TransTo mọi người ra Đại Doanh và
+		// SetFightState(1). Server KHÔNG đẩy sự kiện nào cho client; bot chỉ
+		// biết qua nMissionState mà bot_tongkim.lua:275-284 dịch thành
+		// szPhase = "ACTIVE".
+		//
+		// Bản trước không có nhánh nào hỏi trong pha ADMISSION: task này trả
+		// parked, FUTURE_TK_MOVE thì đứng ở cổng Hậu Doanh (WaitingExternal),
+		// còn FUTURE_TK_REGISTER đã taskDone. Ba lối đều im, nên gói hỏi cuối
+		// cùng đi lúc 20:54:03 và pha đứng nguyên EVENT_ADMISSION tới hết phiên
+		// — 3.145/3.413 dòng BOT_STATS mang phase7_phase=EVENT_ADMISSION lúc
+		// 21:03. Mà cổng ra tuyến tiến quân lại đúng bằng
+		// `callback.Phase != "ACTIVE"` (tongkim_movement.go), nên "2 phút sau
+		// khi tống kim bắt đầu vẫn không có 1 con nào di chuyển".
+		//
+		// Nhịp dùng lại nextActiveInspectAt (10-15 giây, rải theo vai) nên
+		// 300 bot không hỏi cùng một khung hình.
+		if controller.callback.Phase == "ADMISSION" && owned {
+			if controller.nextPoll.IsZero() || !context.Now.Before(controller.nextPoll) {
+				return controller.readyAction(window, "tong_kim_admission_inspect", "INSPECT")
+			}
+			return TaskEvaluation{Status: TaskStatusWaitingExternal,
+				TriggerReason: "tong_kim_admission_wait_start", BlockReason: "native_battle_not_started",
+				NextEligibleAt: controller.nextPoll, PeriodKey: window.OccurrenceID}
 		}
 		return taskParked("tong_kim_combat_not_active")
 	case TaskIDFutureTKReward:

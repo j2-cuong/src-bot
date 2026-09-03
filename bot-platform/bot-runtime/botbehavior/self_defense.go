@@ -116,7 +116,31 @@ type selfDefenseController struct {
 	// pkModeSince là lúc server xác nhận chế độ PK HIỆN TẠI. Nó là mẫu số của
 	// mốc 180 giây mà server bắt phải giữ trước khi cho quay về Hoà Bình; xem
 	// selfDefensePKPracticeFloor.
-	pkModeSince           time.Time
+	pkModeSince time.Time
+	// [FIX_PK_RESTORE 2026-09-03] TRẢ VỀ LUYỆN CÔNG LÀ MỘT VIỆC BỀN, KHÔNG
+	// PHẢI MỘT PHẦN CỦA LƯỢT ĐÁNH TRẢ.
+	//
+	// Bản trước để ba biến đếm này nằm trong selfDefenseRetaliation, mà
+	// clearRetaliation() xoá sạch cả bản ghi. Hết ba lần thử là nhân vật mang
+	// chế độ PK bang tới hết phiên: đo trên log 03/09/2026, 6 lượt
+	// SELF_DEFENSE_RETALIATION_STARTED và 0 lượt trả về Hoà Bình; hai nhân vật
+	// 666a33e1d3fa và 97780996c30e còn ở PK lúc 20:53:50 sau khi bật lúc
+	// 20:34:30 — đúng mục 4 và 5 của vận hành ("5 phút sau quay lại nó vẫn
+	// đang ở PK phe, không tự tắt PK và quay về bãi train").
+	//
+	// Vì sao ba lần là không đủ, theo đúng engine: server chỉ nhận nhánh về
+	// Hoà Bình khi đã giữ chế độ hiện tại đủ PKStateChangeLimitTime = 180 giây
+	// (kplayerpk.cpp:476), và nó bị nuốt hẳn khi script bản đồ bật
+	// m_bForbidClientChangePKFlag (kplayerpk.cpp:469). Cả hai điều kiện đó TỰ
+	// HẾT theo thời gian hoặc khi rời map — nên câu trả lời đúng là thử lại có
+	// nhịp lùi, không phải bỏ cuộc.
+	//
+	// Cái giá: đúng một gói mỗi lần thử, nhịp lùi tới trần
+	// selfDefensePKRestoreMaxGap. Không có lượt nào giữ lease.
+	pkRestoreDue      bool
+	pkRestoreNextAt   time.Time
+	pkRestoreAttempts int
+
 	pkModeMapTemplateID   int32
 	pkModeSubWorldID      int32
 	pkValue               int32

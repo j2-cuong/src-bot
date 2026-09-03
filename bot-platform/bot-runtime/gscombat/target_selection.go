@@ -230,8 +230,53 @@ func DefaultTargetFreshnessPolicy() TargetFreshnessPolicy {
 		PositionMaxAge:       2 * time.Second,
 		LeaderPositionMaxAge: 2 * time.Second,
 		LifeMaxAge:           2 * time.Second,
-		LockedPositionMaxAge: 5 * time.Second,
-		LockedLifeMaxAge:     5 * time.Second,
+		// [FIX_TARGET_HOLD 2026-09-03] Hạn của MỤC TIÊU ĐÃ CAM KẾT lấy đúng
+		// hạn mà CHÍNH CLIENT dùng: MAX_SYNC_TIMES = 120 (kregion.h:23). Quá
+		// 120 KHUNG HÌNH không nhận được gói nào của một npc thì client XOÁ
+		// HẲN npc đó khỏi thế giới (knpc.cpp:758):
+		//
+		//   if (!IsPlayer() && SubWorld[0].m_dwCurrentTime - m_SyncSignal > MAX_SYNC_TIMES)
+		//
+		// và mốc đó được làm mới mỗi lần có gói (knpc.cpp:922). Nói cách khác,
+		// một npc còn nằm trong thế giới của client thì chắc chắn đã được nhắc
+		// tới trong vòng 120 khung — nên đó là trần tin cậy tự nhiên, không
+		// phải một con số tự đặt.
+		//
+		// ĐƠN VỊ LÀ KHUNG HÌNH, KHÔNG PHẢI MILI-GIÂY — đọc sai chỗ này thì ra
+		// 120 ms thay vì 6,67 giây, lệch 55 lần. Ba bằng chứng độc lập:
+		//   - ksubworld.h:225 khai báo m_dwCurrentTime kèm chú thích “当前帧”
+		//     (khung hình hiện tại).
+		//   - ksubworld.cpp:162-167 KSubWorld::Activate() tăng nó đúng một đơn
+		//     vị mỗi lần chạy, mà Activate() chính là thân vòng lặp khung hình.
+		//   - ksubworld.cpp:1768 gán WorldSync.Frame = m_dwCurrentTime, và
+		//     ksubworldset.h:143 SetCurTime(DWORD dwFrame) — engine gọi thẳng
+		//     nó là Frame.
+		// Cùng codebase quy đổi NGƯỢC LẠI bằng chính hằng số đó:
+		// kfightpartner.h:28 TIME_BLACK_LAST = GAME_FPS*15 (15 giây),
+		// databaseconnection.h:25 emPING_INTERVAL = 10*GAME_FPS. GAME_FPS = 18
+		// tại gamedatadef.h:28. Vậy 120 / 18 = 6,667 giây.
+		//
+		// 6,667 giây là CẬN DƯỚI của thời gian thực: đồng hồ đếm theo khung nên
+		// mỗi khung bị mất (LostFPS — host này mất thường xuyên) chỉ KÉO DÀI
+		// hạn đó ra, không bao giờ rút ngắn. Dùng làm hạn “mục tiêu còn đáng
+		// tin” thì lệch về phía an toàn.
+		//
+		// PHÂN BIỆT HAI LOẠI GÓI, đây là chỗ dễ suy luận sai nhất:
+		//
+		//   - SỰ KIỆN (đi, chạy, ra chiêu, trúng đòn, chết, đổi cờ PK) đi NGAY
+		//     bằng SendDataToNearRegion, tính bằng mili-giây. Địch đứng cạnh
+		//     được nhận ra tức thì, không có chuyện chờ vài giây.
+		//   - TOÀN TRẠNG (NPC_NORMAL_SYNC) đi theo vòng tròn: KRegion::Activate
+		//     mỗi khung hình chỉ gọi NormalSync cho ĐÚNG MỘT npc, và bộ đếm
+		//     quấn tại NodeCount*2 (kregion.cpp:526-533) — tức một vòng mất
+		//     2×N khung cho region có N npc.
+		//
+		// Vì vậy hạn 2 giây của PositionMaxAge là ĐÚNG cho ứng viên mới (vị trí
+		// của kẻ đang di chuyển luôn tươi), nhưng nó gạch nhầm đúng một loại:
+		// mục tiêu ĐANG ĐÁNH DỞ mà đứng yên — nó không sinh gói sự kiện nào
+		// nên quan sát già đi trong khi vị trí vẫn hoàn toàn đúng.
+		LockedPositionMaxAge: 6667 * time.Millisecond,
+		LockedLifeMaxAge:     6667 * time.Millisecond,
 		CampMaxAge:           5 * time.Second,
 		StatusMaxAge:         5 * time.Second,
 		IdentityMaxAge:       0,
@@ -549,6 +594,37 @@ func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPoli
 		excludedNpcID(input.ExcludedNpcIDs, candidate.NpcID) {
 		tally.Identity++
 		return 0, 0, false
+	}
+	// [FIX_TARGET_HOLD 2026-09-03] MỤC TIÊU ĐANG ĐÁNH DỞ CŨNG LÀ MỤC TIÊU ĐÃ
+	// CAM KẾT, ngang hàng với khoá của đội trưởng.
+	//
+	// Client làm gì (kautoai.cpp:370-425, AutoAi::RunAutoAttack): còn mục tiêu
+	// thì chỉ hỏi PlayerCanAttack — sống, chưa hồi sinh, trong tầm nhìn, quan hệ
+	// địch (kautoai.cpp:1045). KHÔNG có một cổng tuổi quan sát nào. Nó chỉ buông
+	// mục tiêu khi TargetCircle::IsDoIt trả false, mà điều kiện đó là đánh
+	// AI_TIMES_ADDBLACK = 15 nhịp AI liên tiếp không tụt máu (kautoai.cpp:40).
+	//
+	// Bot thì ngược lại: mục tiêu đang đánh dở phải qua PositionMaxAge 2 giây
+	// mỗi nhịp. Mà một con quái ĐỨNG YÊN đánh nhau tại chỗ không sinh gói sự
+	// kiện nào, còn gói toàn trạng thì đi theo vòng tròn 2×N khung hình cho
+	// region có N npc (KRegion::Activate, kregion.cpp:526-533). Nên đúng con
+	// đang bị đánh là con hay quá hạn nhất, bị gạch khỏi danh sách, và
+	// applyTargetHoldPolicy không tìm thấy nó trong ranked nên buông luôn.
+	// Nhịp sau bot nhắm con khác — con nào vừa có gói mới.
+	//
+	// Đo trên log 03/09/2026, một nhân vật Thiên Vương (7ceb3ca9d735), 20:25:22
+	// → 20:26:02: 15 lần ra chiêu vào 9 mục tiêu khác nhau (6377, 6378, 6380,
+	// 6381, 6368, 6374, 6353, 6375, 6389), không con nào chết. Đó chính là mục
+	// 7 của vận hành: "dùng mỗi Đoạn Hồn Thích lao vào NPC rồi không làm gì
+	// nữa" — Đoạn Hồn Thích là chiêu lao tới (tầm 550), nên mỗi lần đổi mục
+	// tiêu là một cú lao sang con mới.
+	//
+	// Chỉ nới TUỔI của quan sát cho đúng một ứng viên. Mọi cổng GIÁ TRỊ giữ
+	// nguyên: chết, được bảo hộ, không đánh được, sai quan hệ, ngoài dây xích.
+	// Con quái chết mà bot chưa nhận gói thì server trả NOTARGET và sổ ban 30
+	// giây dọn nó — đúng cơ chế blacklist 3 giây của client.
+	if input.HoldNpcID != 0 && candidate.NpcID == input.HoldNpcID {
+		locked = true
 	}
 	positionMaxAge := policy.PositionMaxAge
 	lifeMaxAge := policy.LifeMaxAge
