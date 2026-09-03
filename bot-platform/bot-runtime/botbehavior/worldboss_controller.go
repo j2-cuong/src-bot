@@ -1667,6 +1667,17 @@ func (c *WorldBossController) visibleBossState() (gsworld.Entity, bool) {
 
 func (c *WorldBossController) bossVisible() bool { _, ok := c.visibleBoss(); return ok }
 
+// [FIX_BOSS_TARGET_PRIORITY 2026-09-04] HuntTemplateID trả template id của boss
+// đang được săn (bản chọn hiện tại), để bảng xếp hạng mục tiêu ở
+// phase6_targeting.go đặt boss đứng ngay sau người chơi khác phe. Chưa có lựa
+// chọn nào thì trả 0 (bảng xếp hạng sẽ không phân biệt boss/quái).
+func (c *WorldBossController) HuntTemplateID() uint16 {
+	if c == nil {
+		return 0
+	}
+	return c.spawn.TemplateID
+}
+
 // TravellingToBoss cho biết nhân vật đang TRÊN ĐƯỜNG tới boss và CHƯA tới nơi.
 //
 // Đây là vế "đi săn boss thì chạy lên toạ độ xong mới đánh nhau". Không có nó,
@@ -1779,11 +1790,13 @@ const (
 	worldBossPKModeAttempts = 3
 )
 
-// ensureBossPKMode đổi từ Đồ Sát sang PK bang hội trên bãi săn boss.
+// ensureBossPKMode đưa chế độ PK của bot về PK BANG (StateTong) trên bãi săn
+// boss — yêu cầu nghiệp vụ chốt 04/09/2026: 100% bot PK Bang khi săn boss,
+// bất kể server giờ boss ép chế độ gì.
 //
-// Vì sao phải đổi: bãi boss tự ép người chơi sang Đồ Sát, mà Đồ Sát là chế độ
-// TỐN THỂ LỰC NHẤT khi chạy. Bảng thuộc tính của server nói thẳng con số —
-// $GS\setting\playerttrib_jx1.txt:
+// Vì sao phải đổi: bãi boss có thể bị script ép sang Đồ Sát, mà Đồ Sát là chế
+// độ TỐN THỂ LỰC NHẤT khi chạy. Bảng thuộc tính của server nói thẳng con số —
+// $GS\setting\player\ttrib_jx1.txt:
 //
 //	ExerciseRunSub = 1   (luyện công)
 //	FightRunSub    = 1   (PK phe / PK bang)
@@ -1806,9 +1819,18 @@ func (c *WorldBossController) ensureBossPKMode(now time.Time) (TaskStepResult, b
 	if c == nil || c.bot == nil || c.bot.send == nil || c.bot.selfDefense == nil {
 		return TaskStepResult{}, false
 	}
-	// Chỉ can thiệp khi server ĐÃ ép sang Đồ Sát. Nhân vật đang ở luyện công
-	// hay đã ở PK bang thì không có gì để sửa, và gửi thêm gói chỉ tốn ngân sách.
-	if !c.bot.selfDefense.PKModeConfirmed(gspk.StateButcher) {
+	// [FIX_BOSS_PK_TONG 2026-09-04] Mục tiêu là PK BANG, không phụ thuộc server
+	// ép chế độ nào. Điều kiện cũ đòi server ĐÃ ép Đồ Sát
+	// (PKModeConfirmed(StateButcher)) mới gửi — sau khi script map luyện bỏ ép
+	// Đồ Sát (map/map.lua giờ boss ép TONG, [FIX PK_LUYEN_CONG 2026-09-03]) điều
+	// kiện đó KHÔNG BAO GIỜ đúng nữa: bot đứng trên map từ TRƯỚC giờ boss
+	// (OnEnter đã chạy ngoài khung) vẫn nằm ở Luyện Công và không bao giờ tự
+	// chuyển sang Bang — cả đội đứng nhìn nhau trong giờ boss. Giờ: đã confirmed
+	// TONG thì thôi; chưa thì gửi StateTong, dù hiện tại là Đồ Sát hay Luyện
+	// Công. Nhánh nào của script mà bật lại nForbidChangePK=1 thì gói bị server
+	// nuốt (kplayerpk.cpp:469-470) — trần thử bên dưới tự dừng, và lúc đó phải
+	// sửa lua chứ không phải gửi thêm gói.
+	if c.bot.selfDefense.PKModeConfirmed(gspk.StateTong) {
 		c.bossPKModeAttempts = 0
 		return TaskStepResult{}, false
 	}
@@ -1866,7 +1888,7 @@ func (c *WorldBossController) ensureBossPKMode(now time.Time) (TaskStepResult, b
 	c.bossPKModeSentAt = now
 	c.bossPKModeAttempts++
 	c.bot.log.Event("WORLD_BOSS_PK_MODE_SENT", "want", gspk.StateTong,
-		"from", gspk.StateButcher, "reason", "butcher_run_stamina_cost_9x",
+		"reason", "boss_run_stamina_cost_9x_vs_practise",
 		"attempt", c.bossPKModeAttempts, "attempt_limit", worldBossPKModeAttempts,
 		"map_id", mapID, "outbound", true)
 	return TaskStepResult{Status: TaskStatusCooldown,

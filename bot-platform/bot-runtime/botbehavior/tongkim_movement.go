@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"kiemthe/bot-platform/bot-runtime/gspk"
 	"kiemthe/bot-platform/bot-runtime/gsteam"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
@@ -55,6 +56,28 @@ const (
 	// mất một phần trận. Có đáy này thì tiến độ chỉ-tăng không biến thành đứng
 	// im vĩnh viễn khi một điểm không tới được.
 	tongKimLaneRouteFailCap = 6
+
+	// [FIX_TK_CAMP_PK 2026-09-04] Nhịp và trần của cờ PK Chiến Trường.
+	//
+	// tongKimPKModeRetry: giãn cách giữa hai gói c2s PK. Server trả lời MỌI
+	// yêu cầu bằng PK_NORMAL_FLAG_SYNC (kplayerpk.cpp:508-518) nên 8 giây là
+	// đủ xác nhận, không cần dồn.
+	//
+	// tongKimPKModeAttempts: trần cho một lần MỞ TRẬN. Script bản đồ có quyền
+	// nuốt yêu cầu đổi PK (m_bForbidClientChangePKFlag → nFlag = -1,
+	// kplayerpk.cpp:469-470) — gửi lại vô hạn là một dòng gói đều đặn không bao
+	// giờ đạt được gì, đúng cái vòng mà worldboss ensureBossPKMode đã sửa.
+	//
+	// tongKimPKRestoreFloor: trần 180 giây của server khi TRẢ về Luyện Công
+	// (m_nNormalPKTime >= GetPKStateChangeLimitTime, kplayerpk.cpp:476; mặc định
+	// 180 s, kplayerpksetting.cpp:56-57). Gói gửi sớm hơn bị server từ chối bằng
+	// msgshow enumMSG_ID_PK_ERROR_8 (kplayerpk.cpp:483-490), nên tính từ lúc cờ
+	// CAMP được XÁC NHẬN. Bật PK thì không có mốc này (kplayerpk.cpp:496-503).
+	tongKimPKModeRetry      = 8 * time.Second
+	tongKimPKModeAttempts   = 5
+	tongKimPKRestoreFloor   = 185 * time.Second
+	tongKimPKRestoreRetry   = 20 * time.Second
+	tongKimPKRestoreAttempt = 15
 )
 
 // tongKimMoveEvaluation quyết định lượt cho FUTURE_TK_MOVE.
@@ -74,6 +97,12 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 	self, known := bot.world.Self()
 	if !known || self.ID == 0 {
 		return taskWaitingData("tong_kim_self_position_unknown")
+	}
+	// [FIX_TK_CAMP_PK 2026-09-04] Cờ PK Chiến Trường là việc ĐỘC LẬP với vị trí:
+	// cần gửi khi trận ACTIVE (bật CAMP) và sau khi trận đóng (trả PRACTICE).
+	// Đặt trước chốt map để kể cả khi đã rời 1638 mà cờ còn CAMP thì vẫn trả.
+	if _, due, reason := controller.battlefieldPKModeDue(context.Now); due {
+		return TaskEvaluation{Status: TaskStatusReady, TriggerReason: reason}
 	}
 	position := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
 
@@ -368,6 +397,12 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 			TriggerReason: "tong_kim_self_position_unknown"}
 	}
 	position := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+	// [FIX_TK_CAMP_PK 2026-09-04] Lượt READY từ battlefieldPKModeDue tới đây:
+	// gửi gói cờ và trả lượt ngay. Đặt TRƯỚC claimMovementLease để lượt gửi cờ
+	// không chiếm làn di chuyển của bot.
+	if want, due, reason := controller.battlefieldPKModeDue(context.Now); due {
+		return controller.stepBattlefieldPKMode(context.Now, want, reason)
+	}
 	bot.claimMovementLease(TaskIDFutureTKMove, context)
 	if bot.mover.Busy() {
 		bot.mover.Tick(context.Now)
@@ -703,6 +738,122 @@ func (controller *TongKimController) stepRearCampCreateTeam(now time.Time) TaskS
 		BlockReason:      "team_create_ack_pending",
 		NextEligibleAt:   now.Add(tongKimRearCampCreateGap),
 		PendingOperation: "tong_kim:rear_camp_team_create"}
+}
+
+// [FIX_TK_CAMP_PK 2026-09-04] battlefieldPKModeDue trả lời: cờ PK Chiến
+// Trường của nhân vật có cần gửi không, và muốn mode nào.
+//
+//   - ACTIVE: muốn CAMP, trừ khi server đã xác nhận CAMP (PKModeConfirmed đọc
+//     đúng cờ 3 bit thấp của PLAYER_SYNC — knpc.cpp:5637-5642) hoặc lượt đánh
+//     trả đang giữ cờ (hai bên cùng gửi là đá nhau — cùng luật với
+//     ensureBossPKMode của worldboss).
+//   - Hết trận (campPKConfirmedAt đã đặt từ lần ACTIVE, mode chưa về Practice):
+//     muốn PRACTICE, nhưng chỉ sau floor 185 giây vì server từ chối trả sớm hơn
+//     (kplayerpk.cpp:476, mặc định 180 s).
+//
+// Gọi ở CẢ reconcile lẫn step để hai bên không tự mâu thuẫn (một sự thật, một
+// hàm — bẫy số 2 trong CLAUDE.md §5).
+func (controller *TongKimController) battlefieldPKModeDue(now time.Time) (uint8, bool, string) {
+	if controller == nil || controller.bot == nil || controller.bot.send == nil ||
+		controller.bot.world == nil {
+		return 0, false, ""
+	}
+	self, known := controller.bot.world.Self()
+	if !known || self.ID == 0 {
+		return 0, false, ""
+	}
+	if controller.callback.Phase == "ACTIVE" {
+		if controller.bot.selfDefense != nil &&
+			controller.bot.selfDefense.PKModeConfirmed(gspk.StateCamp) {
+			if controller.campPKConfirmedAt.IsZero() {
+				controller.campPKConfirmedAt = now
+			}
+			return 0, false, ""
+		}
+		if controller.bot.selfDefense != nil && controller.bot.selfDefense.retaliationFresh(now) {
+			return 0, false, ""
+		}
+		mapID := controller.bot.world.MapTemplateID()
+		if mapID != controller.campPKMapID {
+			controller.campPKMapID = mapID
+			controller.campPKAttempts = 0
+			controller.campPKSentAt = time.Time{}
+		}
+		if controller.campPKAttempts >= tongKimPKModeAttempts {
+			return 0, false, ""
+		}
+		if !controller.campPKSentAt.IsZero() && now.Sub(controller.campPKSentAt) < tongKimPKModeRetry {
+			return 0, false, ""
+		}
+		return gspk.StateCamp, true, "tong_kim_pk_camp_due"
+	}
+	// Hết trận: chỉ lo trả cờ khi chính bot đã bật CAMP cho trận này.
+	if controller.campPKConfirmedAt.IsZero() {
+		return 0, false, ""
+	}
+	if !self.HasPKMode || self.PKMode == gspk.StatePractice {
+		// Đã về Luyện Công (server tự trả hoặc người khác gửi): xoá trạng thái
+		// để sự kiện kế tiếp mở vòng mới.
+		controller.campPKConfirmedAt = time.Time{}
+		controller.campPKAttempts = 0
+		controller.campPKSentAt = time.Time{}
+		controller.campPKRestoreAttempts = 0
+		controller.campPKRestoreSentAt = time.Time{}
+		return 0, false, ""
+	}
+	if controller.bot.selfDefense != nil && controller.bot.selfDefense.retaliationFresh(now) {
+		return 0, false, ""
+	}
+	if now.Sub(controller.campPKConfirmedAt) < tongKimPKRestoreFloor {
+		return 0, false, ""
+	}
+	if controller.campPKRestoreAttempts >= tongKimPKRestoreAttempt {
+		return 0, false, ""
+	}
+	if !controller.campPKRestoreSentAt.IsZero() &&
+		now.Sub(controller.campPKRestoreSentAt) < tongKimPKRestoreRetry {
+		return 0, false, ""
+	}
+	return gspk.StatePractice, true, "tong_kim_pk_restore_due"
+}
+
+// stepBattlefieldPKMode gửi đúng MỘT gói c2s_playerpk_extend cho lượt này.
+// Server trả lời mọi yêu cầu bằng PK_NORMAL_FLAG_SYNC (kplayerpk.cpp:508-518),
+// nên trạng thái xác nhận nằm ở PKModeConfirmed của nhịp sau, không phải ở đây.
+func (controller *TongKimController) stepBattlefieldPKMode(now time.Time, want uint8,
+	reason string) TaskStepResult {
+	packet := gspk.BuildFlag(want)
+	if packet == nil {
+		return TaskStepResult{Status: TaskStatusParked,
+			TriggerReason: "tong_kim_pk_mode_invalid"}
+	}
+	if err := controller.bot.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason:  "tong_kim_pk_mode_throttled",
+				NextEligibleAt: now.Add(tongKimPKModeRetry)}
+		}
+		if want == gspk.StateCamp {
+			controller.campPKAttempts++
+		} else {
+			controller.campPKRestoreAttempts++
+		}
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "tong_kim_pk_mode_failed", BlockReason: err.Error(),
+			NextEligibleAt: now.Add(tongKimPKModeRetry)}
+	}
+	if want == gspk.StateCamp {
+		controller.campPKSentAt = now
+		controller.campPKAttempts++
+	} else {
+		controller.campPKRestoreSentAt = now
+		controller.campPKRestoreAttempts++
+	}
+	controller.bot.log.Event("TONG_KIM_PK_MODE_SENT", "want", want, "reason", reason,
+		"outbound", true)
+	return TaskStepResult{Status: TaskStatusCooldown,
+		TriggerReason:  "tong_kim_pk_mode_sent",
+		NextEligibleAt: now.Add(tongKimPKModeRetry)}
 }
 
 func (controller *TongKimController) tongKimInParty() bool {

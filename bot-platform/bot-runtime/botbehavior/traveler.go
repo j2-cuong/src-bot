@@ -80,6 +80,9 @@ type Traveler struct {
 	lastEnvoyUnreachableLog time.Time
 	// slot quyết định chỗ đứng riêng quanh NPC để nhiều bot không chồng hình.
 	slot int
+	// [FIX_TRAVEL_BACKOFF 2026-09-04] Mốc không được niệm phù tiếp theo sau một
+	// cú ORG_TRAVEL_MAP_TIMEOUT. Xem tryUnlimitedTeleport.
+	nextTeleportAt time.Time
 }
 
 // NewTraveler tạo bộ điều khiển chuyến đi.
@@ -151,6 +154,9 @@ func (t *Traveler) TickTo(now time.Time, targetMapID int32) bool {
 	if t.targetMapID != targetMapID {
 		t.Reset(now, "destination_changed")
 		t.targetMapID = targetMapID
+		// [FIX_TRAVEL_BACKOFF 2026-09-04] Chuyến MỚI thì không mang theo phạt
+		// chờ của chuyến cũ — phạt chỉ áp cho việc niệm lại CÙNG một đích.
+		t.nextTeleportAt = time.Time{}
 	}
 	if t.flushPendingDestinationSelect(now) {
 		return true
@@ -213,6 +219,17 @@ func (t *Traveler) TickTo(now time.Time, targetMapID int32) bool {
 		t.log.Event("ORG_TRAVEL_MAP_TIMEOUT", "map_id", t.world.MapTemplateID(),
 			"target_map_id", t.targetMapID, "mode", t.waitMode)
 		t.attempts++
+		// [FIX_TRAVEL_BACKOFF 2026-09-04] Nhịp lùi nhân đôi theo số lần hụt
+		// (20 s → 40 → 80 → trần 120 s). Xem tryUnlimitedTeleport.
+		shift := t.attempts - 1
+		if shift > 3 {
+			shift = 3
+		}
+		backoff := t.config.OrganizationTravelStepTimeout << uint(shift)
+		if backoff <= 0 || backoff > 120*time.Second {
+			backoff = 120 * time.Second
+		}
+		t.nextTeleportAt = now.Add(backoff)
 		t.waitMode = ""
 		t.setPhase(now, travelIdle, "map_timeout")
 
@@ -274,6 +291,20 @@ func (t *Traveler) TickTo(now time.Time, targetMapID int32) bool {
 }
 
 func (t *Traveler) tryUnlimitedTeleport(now time.Time) bool {
+	// [FIX_TRAVEL_BACKOFF 2026-09-04] Vừa timeout thì nhịn một quãng nhân đôi
+	// theo số lần hụt (20 s → trần 120 s) trước khi niệm lại.
+	//
+	// Bản cũ: ORG_TRAVEL_MAP_TIMEOUT xong là setPhase(travelIdle) rồi nhịp kế
+	// tiếp niệm lại NGAY — với bot đứng trong trạng thái chiến đấu (script niệm
+	// 10 giây rồi huỷ) thì đó là một dòng gói phù + một dòng timeout lặp đều
+	// đặn không bao giờ đạt được gì. Đo 03/09/2026: 2 bot bị 12 và 6 lần
+	// TELEPORT_TIMEOUT, 1 bot lắc bãi↔thị trấn 10 lần/9 phút.
+	if !t.nextTeleportAt.IsZero() {
+		if now.Before(t.nextTeleportAt) {
+			return false
+		}
+		t.nextTeleportAt = time.Time{}
+	}
 	if t.inventory == nil {
 		return t.waitForTalisman(now)
 	}

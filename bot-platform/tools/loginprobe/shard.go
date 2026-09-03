@@ -399,11 +399,31 @@ func configureShardProcessRuntime(partition *shardPartition) error {
 	if memoryLimitMB > 0 {
 		debug.SetMemoryLimit(int64(memoryLimitMB) * 1024 * 1024)
 	}
+	// [FIX_GC_RUNTIME 2026-09-04] GOGC mặc định 100 là hóa đơn CPU lớn nhất của
+	// tiến trình: đo trên soak 03/09/2026 (SOAK_RUNTIME_SUMMARY, 28 mẫu trong 29
+	// phút) hạm đội 300 bot tạo rác ~2,3-3,4 triệu object/s (~1,3-1,7 GB/s) trên
+	// live heap ~350 MB, nên GC phải chạy 4,2-5,2 chu kỳ/GIÂY (mỗi chu kỳ mark
+	// 1,0-1,45 triệu object) — phần concurrent mark + write barrier + GC assist
+	// chiếm phần lớn 80% CPU owner thấy. GOGC=300 chỉ còn ~1,6 chu kỳ/s, đánh
+	// đổi bằng heap mục tiêu ~3 lần (vẫn dưới ~1,5 GB với live ~350 MB).
+	// BOT_GOGC cho chỉnh riêng (50-1000); nếu môi trường đã đặt GOGC chuẩn Go
+	// thì runtime tự áp và không đè.
+	gcPercent := 300
+	if strings.TrimSpace(os.Getenv("GOGC")) == "" {
+		if configured := strings.TrimSpace(os.Getenv("BOT_GOGC")); configured != "" {
+			value, err := parseShardInteger("BOT_GOGC", configured, 50, 1000)
+			if err != nil {
+				return err
+			}
+			gcPercent = value
+		}
+		debug.SetGCPercent(gcPercent)
+	}
 	if err := configureShardDiagnosticEnvironment(); err != nil {
 		return err
 	}
-	fmt.Printf("SHARD_RUNTIME_OK gomaxprocs=%d logical_cpus=%d active_shards=%d gomemlimit_mb=%d\n",
-		processors, goruntime.NumCPU(), active, memoryLimitMB)
+	fmt.Printf("SHARD_RUNTIME_OK gomaxprocs=%d logical_cpus=%d active_shards=%d gomemlimit_mb=%d gogc=%d\n",
+		processors, goruntime.NumCPU(), active, memoryLimitMB, gcPercent)
 	return nil
 }
 

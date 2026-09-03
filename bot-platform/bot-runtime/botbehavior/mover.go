@@ -111,6 +111,15 @@ const (
 	// nghĩa là server im lặng có hệ thống (thường là chưa mặc ngựa), và lúc đó
 	// đi bộ về đích còn hơn đứng yên.
 	moverRequiredMountAttemptCap = 3
+	// [FIX_MOUNT_RETRY_CAP 2026-09-04] Cú lên ngựa TÙY CHỌN (prepare_follow)
+	// dùng cùng trần 3 lần, rồi nghỉ 45 giây. Trước đây nó xin mỗi 5 giây vô
+	// hạn khi server im lặng (không có ngựa / server thấy đã cưỡi rồi) — vòng
+	// MOUNT_UNAVAILABLE của CôngTônChỉ trong 14 phút trên log 03/09/2026.
+	moverOptionalMountBackoff = 45 * time.Second
+	// [FIX_COMBAT_MOUNT_HOLD 2026-09-04] Quãng nhịn lên ngựa sau khi xuống vì
+	// chiến đấu. Client gốc không có AI lên ngựa tự động; người chơi thật sau
+	// một pha đánh cũng không nhảy lên ngựa ngay nhịp kế tiếp.
+	moverCombatRemountQuiet = 8 * time.Second
 	dismountAckHardTimeout  = 15 * time.Second
 	deferredLegHardTimeout  = 10 * time.Second
 	selfSnapshotHardTimeout = 15 * time.Second
@@ -281,10 +290,16 @@ type Mover struct {
 	// requireMounted is reserved for explicit GoToMounted journeys. Ordinary
 	// travel may fall back to running when the server does not acknowledge riding.
 	requireMounted bool
+	//	mountAttempts int
 	// mountAttempts đếm số lần đã xin lên ngựa cho CHUYẾN ĐI hiện tại. Reset ở
 	// mỗi hành trình mới và mỗi lần server xác nhận đã cưỡi. Xem
 	// moverRequiredMountAttemptCap.
 	mountAttempts int
+	// [FIX_MOUNT_RETRY_CAP 2026-09-04] Chốt khoá cú lên ngựa TÙY CHỌN theo
+	// thời gian, XUYÊN HÀNH TRÌNH — beginJourney xoá mountAttempts ở mỗi chuyến
+	// nên không giữ được "đã hụt 3 lần". Gỡ khi server xác nhận đã cưỡi hoặc
+	// khi Reset (đổi map).
+	optionalMountBlockedUntil time.Time
 	// shortJourney ghi rằng chuyến hiện tại ngắn hơn moverMountDistanceFloor,
 	// nên nó đi bộ và KHÔNG nhả ý định đứng dưới đất. Xem goTo.
 	shortJourney bool
@@ -292,6 +307,16 @@ type Mover struct {
 	// lúc server chưa kịp phản hồi.
 	dismountRequestedAt time.Time
 	dismountDeadline    time.Time
+	// [FIX_COMBAT_MOUNT_HOLD 2026-09-04] Mốc LẦN CUỐI xuống ngựa vì ĐÁNH
+	// (DismountOwnerCombat). Client gốc: người chơi vừa xuống ngựa để giao tranh
+	// thì không lên lại ngay khi chân rảnh — ENSURE_MOUNTED (prepare_follow) phải
+	// im lặng một quãng ngắn, nếu không mỗi khe giữa hai chặng follow lại sinh
+	// một cặp xuống->lên ngựa. Đo trên log 03/09/2026: CôngTônChỉ
+	// (d89fc8383840) COMBAT_DISMOUNT_FOR_CAST xen MOUNT_REQUEST/ENSURE_MOUNTED
+	// liên tục 20:34→20:49, kèm MOUNT_UNAVAILABLE no_confirm_from_server
+	// (kplayer.cpp:3001-3003: GetRideHorse()==bRide thì server IM LẶNG — bot
+	// tưởng chưa cưỡi trong khi server thấy đang cưỡi, và không gói nào quay về).
+	lastCombatDismountAt time.Time
 	// dismountHolds ghi những controller ĐANG CHỦ Ý cho bot đứng dưới đất
 	// (bám sát đội trưởng, đứng trước NPC tạp hoá, đang ra đòn...). Không có nó
 	// thì ENSURE_MOUNTED nhìn thấy "chưa cưỡi + có ngựa" là lên lại ngay, còn
@@ -429,6 +454,7 @@ func (m *Mover) ObservePlayerMountSync(protocol uint8, payload []byte, selfNPCID
 		m.waitingMountAck = false
 		m.mountSendPending = false
 		m.mountDeadline = time.Time{}
+		m.optionalMountBlockedUntil = time.Time{}
 		return true
 	}
 	if !m.dismountRequestedAt.IsZero() {
@@ -1116,6 +1142,36 @@ func (m *Mover) EnsureMounted(now time.Time) {
 	if held, _ := m.DismountHeld(); held {
 		return
 	}
+	// [FIX_COMBAT_MOUNT_HOLD 2026-09-04] Vừa xuống ngựa vì ĐÁNH thì nhịn lên
+	// lại một quãng ngắn. Client gốc: người chơi giao tranh xong mới lên ngựa,
+	// không nhảy lên ngay giữa hai pha chiến đấu. Không có chốt này thì mọi khe
+	// giữa hai chặng follow ngắn đều sinh một cặp xuống->lên ngựa.
+	if !m.lastCombatDismountAt.IsZero() && now.Sub(m.lastCombatDismountAt) < moverCombatRemountQuiet {
+		return
+	}
+	// [FIX_MOUNT_RETRY_CAP 2026-09-04] Trần thử lại cho cú lên ngựa TÙY CHỌN.
+	// ensureMounted (prepare_follow) trước đây xin vô hạn mỗi 5 giây khi server
+	// im lặng — KPlayer::DoRideHorse (kplayer.cpp:2987-3004) không gửi gì khi
+	// không có ngựa hoặc khi GetRideHorse()==bRide, nên bot không bao giờ tự
+	// hết vòng. Ba lần thất bại thì lùi 45 giây: hành vi của người chơi thật là
+	// đành chạy bộ, không đứng quẹt lệnh ngựa. Mốc này XUYÊN HÀNH TRÌNH (không
+	// bị beginJourney xoá như mountAttempts), chỉ gỡ khi server xác nhận đã
+	// cưỡi hoặc khi đổi map.
+	if !m.requireMounted && !m.optionalMountBlockedUntil.IsZero() {
+		if now.Before(m.optionalMountBlockedUntil) {
+			return
+		}
+		m.optionalMountBlockedUntil = time.Time{}
+	}
+	if !m.requireMounted && m.mountAttempts >= moverRequiredMountAttemptCap {
+		m.optionalMountBlockedUntil = now.Add(moverOptionalMountBackoff)
+		m.mountAttempts = 0
+		m.log.Event("MOUNT_UNAVAILABLE",
+			"reason", "optional_mount_attempts_exhausted",
+			"retry_ms", moverOptionalMountBackoff.Milliseconds(),
+			"required", false)
+		return
+	}
 	if m.waitingMountAck {
 		if now.Before(m.nextAction) {
 			return
@@ -1642,6 +1698,12 @@ func (m *Mover) DismountAndHold(now time.Time, owner DismountOwner, reason strin
 	if m == nil {
 		return
 	}
+	if owner == DismountOwnerCombat {
+		// [FIX_COMBAT_MOUNT_HOLD 2026-09-04] Ghi mốc để ENSURE_MOUNTED nhịn lên
+		// ngựa một quãng ngắn sau mỗi lần chiến đấu cho xuống — tránh vòng
+		// xuống/lên ngựa giữa các chặng follow ngắn.
+		m.lastCombatDismountAt = now
+	}
 	m.HoldDismounted(owner, reason)
 	m.Dismount(now, reason)
 }
@@ -1785,6 +1847,7 @@ func (m *Mover) Reset(now time.Time, reason string) {
 	m.mountSendPending = false
 	m.waitingMountAck = false
 	m.mountDeadline = time.Time{}
+	m.optionalMountBlockedUntil = time.Time{}
 	m.dismountRequestedAt = time.Time{}
 	m.dismountDeadline = time.Time{}
 }

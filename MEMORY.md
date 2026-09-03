@@ -245,24 +245,63 @@ thì nhân vật chạy ngược.
 
 ---
 
-## 11. Số đo nền — soak 03/09/2026 (20:15–21:05, 300 nhân vật)
+## 11. Số đo nền — soak 03/09/2026 (20:33–21:02, 300 nhân vật, 2 file 118 MB)
 
 | Chỉ số | Giá trị |
 |---|---|
-| `SKILL_ALLOC_GUARD_SUMMARY` | **182.503** (sự kiện đông nhất — đã sửa tiết chế) |
-| `COMBAT_CAST_SENT` / `_TERMINAL` | 104.229 / 104.140 |
-| `COMBAT_CAST_TERMINAL` `opcode_93` (thành công) | 86.621 (82,6 %) |
-| `COMBAT_CAST_TERMINAL` `target_invalid` | 17.077 (16,4 %) |
-| `COMBAT_CAST_TERMINAL` `opcode_89` (sai tầm) | 156 |
-| `PK_IDLE_NO_TARGET` | 11.583 — `rotation_target_unavailable` 4.791, `combat_mounted` 3.176, `safe_zone` 1.199, `onboarding_active` 779 |
-| Dòng có `scan_examined>0` nhưng `scan_eligible=0` | 5.400 (46,6 %), chủ yếu `reject_identity` 3.903 |
-| `PACKET_CIRCUIT_BREAKER_OPEN` | **4.871**, 4.869 ở `lane=combat`, protocol 77 |
-| `TONG_KIM_REAR_CAMP_GATE_BLOCKED` | 4.806 — 100 % `rear_camp_gate_needs_team`, `team_size=0` |
-| `ORG_CONFIG_TEAM_RELOCATED` `map_id=26` | 443 |
-| `TEAM_CREATED` | 488, số hiệu tổ đội của **một** nhân vật chạy từ 3 → 251 |
-| `in_team=true` ở dòng `BOT_STATS` cuối | **0 / 300** |
-| `phase7_phase=EVENT_ADMISSION` đứng yên | từ 20:54 → 21:03 |
-| Server `BattleJoin1` | 299 (20:50:22 → 20:54:02) |
-| `SELF_DEFENSE_RETALIATION_STARTED` | 6 (cả hạm đội), trễ tới đòn đầu 0,003 – 4,3 giây |
-| Số lượt trả PK về Luyện Công | **0** |
-| Nhân vật chưa từng bắn một chiêu nào | 19 / 300 |
+| `SOAK_RUNTIME_SUMMARY` mallocs | **137–202 triệu/phút ≈ 2,3–3,4 triệu malloc/s (~1,3–1,7 GB/s)** |
+| GC cycles | **250–313/phút ≈ 4,2–5,2 chu kỳ/s** (live heap ~285–370 MB, GOGC mặc định 100) |
+| `PACKET_CIRCUIT_BREAKER_OPEN` | protocol 77 (C2SNpcskill) lane=combat — cast bị ngân sách làn vứt |
+| `TONG_KIM_REAR_CAMP_GATE_BLOCKED` | 3.845, 295 char, **100% team_size=0** (bão relocate đội trước giờ G) |
+| Bão tổ đội khi vào trận | `TEAM_MEMBER_LEFT` 1.025 vs `TEAM_MEMBER_ADDED` 245; cuối phiên chỉ 195/726 `in_team=true` |
+| `PK_IDLE_WITH_TARGET stage=fresh_fence` | 3.512 dòng — **1.826 `movement_in_progress` + 1.130 `movement_transaction:FUTURE_COMBAT_APPROACH`** ≈ 96% "thấy địch không đánh" chỉ vì CHÂN ĐANG ĐI |
+| `MOVE_STUCK` | 50 (train) → 160 (sự kiện), 92,5% là `FUTURE_TK_MOVE`, 72,5% thuộc char có team |
+| `PK_QIANKUN_DIALOG_IGNORED` | 1.065 (`pk_event_transport_restricted` — hộp thoại cũ/trễ + `cancelTeleport` mỗi nhịp) |
+| Phù về thôn lặp | 1.126 `WORLD_MAP_CHANGED` / 297 char ≥2 lần/16 phút; `TELEPORT_TIMEOUT` ×20 (script niệm 10 s, huỷ nếu đang chiến đấu) |
+| `SELF_DEFENSE_*` | chỉ 104 event/18 char khi train; 73 event trong sự kiện — đường ghi kẻ đánh bị giới hạn ở gói nhắm-id (`MpsX==-1`) |
+
+## 12. Ngựa / FightMode / PK flag — byte `bySomeFlag` của PLAYER_SYNC
+
+| Sự thật | File:dòng | Nguồn |
+|---|---|---|
+| Encode: 3 bit thấp = `GetNormalPKState()`, `0x08` = FightMode, `0x20` = đang cưỡi ngựa | `framework/knpc.cpp:5637-5648` | ✔ |
+| Decode (client): `m_nPKFlag`, `SetFightMode(0/1)`, `SetRideHorse(bit 0x20)` — cho MỌI người chơi trong vùng | `protocol/kprotocolmgr.cpp:2438-2457` | ✔ |
+| `KPlayer::DoRideHorse` IM LẶNG khi: không mặc ngựa (`GetEquip(emEQUIPPOS_HORSE)<=0`) hoặc `GetRideHorse()==bRide` (trạng thái không đổi) — bot chờ ACK không bao giờ tới | `framework/kplayer.cpp:2987-3004` | ✔ |
+| gói tối giản người chơi `s2c_syncnpcminplayer` (81, 9 B) CHỈ mang toạ độ — cờ PK/FightMode/riding chỉ có ở gói sync đầy đủ 74/75/76/77 | `include/protocol/kprotocol.h:212-218`, `knpc.cpp:5692-5710` | ✔ |
+| Kích thước gói: `s2c_syncplayermin`(75)=7 B, `min2`(76)=11 B, `min3`(77)=22 B | `gsprotocol/sizes_generated.go` | ✔ |
+
+## 13. Client AI — đuổi mục tiêu, nhịp bắn, PK matrix, những thứ client KHÔNG tự làm
+
+| Sự thật | File:dòng | Nguồn |
+|---|---|---|
+| Client TỰ ĐUỔI mục tiêu ngoài tầm: `FollowPeople` chạy **mỗi frame**, đủ tầm thì `SendCommand(do_skill)`, thiếu tầm thì `ClientGotoNpc` — vừa chạy vừa bắn | `framework/knpcai.cpp:3660-3676`, `knpc.cpp:11506-11511` | ✔ |
+| Nhịp bắn thật = **CD của chiêu** (`GetDelayPerCast`), không có khoảng nghỉ nào khác; vòng 10 frame chỉ là nhịp re-target | `knpc.cpp:2772-2788`, `knpcskill.cpp:1677-1686`, `kfightskill.h:252` | ✔ |
+| PVP matrix (client): PRACTISE → FALSE luôn (466-469); CAMP vs CAMP qua `fnCamp` so `m_CurrentCamp` (476-486); CAMP vs TONG/UNION/BUTCHER → TRUE (487-490); BUTCHER → TRUE tuyệt đối (514-517). Server tương tự 599-654 | `logic/knpcrelation.cpp` | ✔ |
+| `ms_RelationTable` chỉ quyết nhánh npc-npc / player-vs-npc; **pvp do ma trận PK mode + camp quyết**, bảng không được dùng ở nhánh người-người | `knpcrelation.cpp:28, 841-876, 658` | ✔ |
+| KHÔNG đường nào tự bật PK khi bị đánh; `c2sPKApplyChangeNormalFlag`: không FightMode và không cấm → `bForce=TRUE`, ngược lại FALSE (về Practice cần đủ 180 s) | `protocol/kprotocolmgr.cpp:4588-4617`, `kplayerpk.cpp:467-519` | ✔ |
+| Client AI KHÔNG tự: nhảy (khinh công = skill 10 hoặc `c2s_npcjump`, `kprotocolmgr.cpp:4231-4238`), hồi sinh (`c2s_playerrevive` type REMOTE/LOCAL/ACCEPT_CURE), hay chọn người chơi làm mục tiêu (vòng `mpPlayerfound` bị comment) | `kautoai.cpp:999-1003`, `kplayer.cpp:3472-3534` | ✔ |
+| Chấp nhận cast khi đang chạy: `CanCastOutSkill` không hỏi tư thế; bảng `KE_FIGHTSKILL_USEFAILED` không có mã "đang di chuyển" | `knpcskill.cpp:466-560`, `kfightskillsetting.h:38-58` | ✔ |
+
+## 14. Chế độ PK do SCRIPT SERVER tự đặt — đã kiểm chứng nguyên văn (04/09/2026)
+
+| Sự thật | File:dòng | Nguồn |
+|---|---|---|
+| Tống Kim: `JoinPlayer` đặt `pPlayer.nPkModel = CAMP(1)` + `nForbidChangePK = 1` → bot KHÔNG đổi được PK trong trận (và không cần — đã là CAMP); rời trận server tự trả PRACTISE | `mission/mission.lua:307-310, 527-530` + `mission/battle/mission.lua:103` | ✔ |
+| BHD: `JoinGame` đặt `nForbidChangePK=1` (`_SetPKState`); khi trận bắt đầu `ProcessFightStart` đặt `nPkModel = UNION` (có liên minh, tầng >1) hoặc `TONG` cho TẤT CẢ người trên map tầng 1 + `SetFightState(1)`; các tầng trên không ghi đè | `pvp/baihutang_gs.lua:130-140, 252-255`; `pvp/baihutang_logic.lua:95` | ✔ |
+| BHD map HALL (225/274/333) OnEnter = PRACTISE; chết trong BHD → KickPlayer ra ngoài (không báo danh lại được); lối ra = xa phu template 2659 | `pvp/baihutang_def.lua:233-290`; `baihutang_logic.lua:44-66`; `npc/chefu.lua:104` | ✔ |
+| Báo danh BHD: 4 cổng template 2655-2658, MAX 50 người/cổng; 6 route bot = hall 225×3 cổng + hall 274×3 cổng = đúng 300 chỗ; cầu lua `BotBaiHuTangCmd` REGISTER_HALL/ENTER_GATE/ADVANCE/EXIT | `npc/baihutang_baoming.lua:4, 148-231`; `botai/bot_baihutang.lua:36-56` | ✔ |
+| Map luyện giờ boss (0200-0220/0930-0955/1530-1600/1930-2000/2230-2300): bản script repo ép `nPkModel = TONG` cho người có môn phái, `nForbidChangePK` đã bị comment (không cấm đổi). Owner xác nhận bản live GS ép ĐỒ SÁT ⇒ bot phải tự gửi `StateTong` (gói native đi được khi không có cờ cấm) | `map/map.lua:782-824` | ✔ |
+| Lua API duy nhất đặt PK mode = property `pPlayer.nPkModel`; KHÔNG tồn tại hàm SetNormalPKState/SetPKState trong script | `player/define.lua:118-122` | ✔ |
+| Thể lực theo PK mode: ExerciseRunSub=1, FightRunSub=1, **KillRunSub=9** — chạy ở Đồ Sát tốn 9× thể lực | `$GS\setting\playerattrib_jx1.txt` + `KNpc::OnRun` | ✔ |
+| Cầu lua bot: `BotSelfDefenseCmd` chỉ FIGHT_ON/OFF (rate 1 s/tên); `BotBaiHuTangCmd`/`BotTongKimCmd`/`BotWorldBossCmd` (QUERY-only); `bot_operations.lua` poll file 3 s | `botai/*.lua` | ✔ |
+
+## 15. Số đo — độ trễ nhận diện mục tiêu (soak 03/09)
+
+| Số đo | Giá trị |
+|---|---|
+| `in_range_latency_ms` (57.823 cast); lần bắn đầu vào mục tiêu mới (attempt_id=1, N=20.285) | **p50 = 1,82 s · p90 = 6,90 s · p99 = 47 s**; bucket ≥8 s chiếm 5.251 |
+| `sync_window` (PK_IDLE_NO_TARGET, vùng train đông) | p50 ≈ 2,9–3,9 s · **p90 = 13 s** |
+| `reject_stale*` trong PK_IDLE_NO_TARGET | 38–83% mẫu > 0; `reject_stale_position` = 829/897 (92,4%) tại map 108 |
+| Vòng đồng bộ region = 2×N khung (18 FPS) | 41–49 bot đồng thời/map + quái ⇒ chu kỳ 6,7–13 s — LỚN HƠN hạn tuổi 5–6,67 s cũ ⇒ ứng viên nhấp nháy trong/ngoài hạng |
+| `REQUEST_NPC_FAIL_RECEIVED` | 2.161 — tập trung map train (110: 619, 108: 498, 107: 401) |
+| Phản kháng | 18 lượt `RETALIATION_STARTED`/18 char; chỉ 6/18 ra đòn ≤20 s — nguyên nhân: AoE không được ghi (đã fix), cast bị cổng di chuyển chặn (đã fix), kẻ tấn công chưa sync (client cũng vậy) |

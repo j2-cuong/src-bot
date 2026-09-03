@@ -18,6 +18,16 @@ const (
 	bhdRetryInterval   = 2 * time.Second
 	bhdWatchdog        = 2 * time.Minute
 	bhdArriveRadius    = 2 * mapdata.CellSize
+
+	// [FIX_BHD_TK_GATE_OVERRIDE 2026-09-04] Đáy thời gian cho chốt "chờ Tống
+	// Kim nhả" — Tống Kim kẹt pha CLOSING (vd nhận thưởng bị REWARD_BLOCKED
+	// lặp vì túi đầy) không được giữ BHD đến hết cửa sổ: quá 5 phút thì BHD tự
+	// đi tiếp, hai cầu lua chạy song song không xung đột làn nào.
+	bhdTongKimGateOverride = 5 * time.Minute
+	// [FIX_BHD_APPLY_HEARTBEAT 2026-09-04] Nhịp hỏi lại tối đa khi server giữ
+	// ActionState=APPLY mà không chuyển pha — bản cũ trả WaitingExternal với
+	// NextEligibleAt đã quá khứ nên lặp vô hạn không một gói nào.
+	bhdApplyHeartbeat = 30 * time.Second
 )
 
 // Bai Hu Tang has several native hall families.  The standard event admits
@@ -119,6 +129,13 @@ type BaiHuTangController struct {
 	nextPoll    time.Time
 	retryAt     time.Time
 	travelling  bool
+	// [FIX_BHD_TK_GATE_OVERRIDE 2026-09-04] Mốc lần đầu thấy chốt "chờ Tống
+	// Kim nhả" trong lượt này + cờ đã ghi log vượt đáy một lần.
+	tongKimGateObservedAt time.Time
+	tongKimGateOverrideLogged bool
+	// [FIX_BHD_APPLY_HEARTBEAT 2026-09-04] Nhịp hỏi lại cuối cùng khi server
+	// giữ ActionState=APPLY.
+	applyRefreshAt time.Time
 	// Admission rejection is terminal for this occurrence.  Keep it latched so
 	// a later scheduler pass cannot retry REGISTER_HALL/ENTER_GATE, while the
 	// exit task can still release a bot stranded inside a native BHD map.
@@ -314,9 +331,27 @@ func (controller *BaiHuTangController) reconcile(id TaskID, context TaskContext)
 		(id == TaskIDFutureBHDCreateTeam || id == TaskIDFutureBHDRegister) &&
 		controller.bot.tongKim != nil {
 		if reason := controller.bot.tongKim.BaiHuTangBlockReason(); reason != "" {
-			return TaskEvaluation{Status: TaskStatusWaitingExternal,
-				TriggerReason: "bhd_waiting_tong_kim_release", BlockReason: reason,
-				NextEligibleAt: context.Now.Add(bhdPollInterval)}
+			// [FIX_BHD_TK_GATE_OVERRIDE 2026-09-04] Chốt chờ Tống Kim phải có
+			// đáy: Tống Kim kẹt CLOSING (nhận thưởng REWARD_BLOCKED lặp vì túi
+			// đầy, callback chậm) từng giữ BHD đến hết cửa sổ vì
+			// WAITING_EXTERNAL không được stall watchdog tính giờ
+			// (task_stall_watchdog.go:132-147). Quá 5 phút thì BHD tự đi tiếp.
+			if controller.tongKimGateObservedAt.IsZero() {
+				controller.tongKimGateObservedAt = context.Now
+			}
+			if context.Now.Sub(controller.tongKimGateObservedAt) < bhdTongKimGateOverride {
+				return TaskEvaluation{Status: TaskStatusWaitingExternal,
+					TriggerReason: "bhd_waiting_tong_kim_release", BlockReason: reason,
+					NextEligibleAt: context.Now.Add(bhdPollInterval)}
+			}
+			if !controller.tongKimGateOverrideLogged {
+				controller.tongKimGateOverrideLogged = true
+				controller.event("BHD_TK_GATE_OVERRIDE", "reason", reason,
+					"waited_seconds", int64(context.Now.Sub(controller.tongKimGateObservedAt).Seconds()))
+			}
+		} else {
+			controller.tongKimGateObservedAt = time.Time{}
+			controller.tongKimGateOverrideLogged = false
 		}
 	}
 	if controller.sacrificed() && id != TaskIDFutureBHDExit {
@@ -439,12 +474,40 @@ func (controller *BaiHuTangController) reconcileRegister(window gsactivity.Windo
 		return controller.readyAction(window, "bhd_guard_move_required", "MOVE_GUARD")
 	}
 	if callback.Phase == "ADMISSION" && baiHuTangHallMap(callback.MapID) {
+		// [FIX_BHD_GATE_UNKNOWN 2026-09-04] Server chưa trả số cổng (Gate=0)
+		// thì HỎI LẠI chứ đừng MOVE_GATE: step MOVE_GATE với Gate=0 trả
+		// FailedSafe "bhd_gate_move_target_missing" (bhd_controller.go:797-802),
+		// Register FAILED_SAFE làm Floor1→Exit parked vì dependency
+		// (future_tasks.go:91-108) — bot nằm lại hall không task nào lái.
+		if callback.Gate == 0 {
+			if controller.nextPollDue(context.Now) {
+				return controller.readyAction(window, "bhd_gate_unknown_refresh", "QUERY")
+			}
+			return TaskEvaluation{Status: TaskStatusWaitingExternal,
+				TriggerReason: "bhd_gate_unknown", NextEligibleAt: controller.nextPoll,
+				PeriodKey: window.OccurrenceID}
+		}
 		if controller.atGate(context.Snapshot, callback.MapID, callback.Gate) {
 			return controller.readyAction(window, "bhd_gate_entry_required", "ENTER_GATE")
 		}
 		return controller.readyAction(window, "bhd_gate_move_required", "MOVE_GATE")
 	}
 	if controller.nextPollDue(context.Now) {
+		// [FIX_BHD_APPLY_HEARTBEAT 2026-09-04] Server giữ ActionState=APPLY mà
+		// pha chưa đổi thì vẫn phải hỏi lại có nhịp (30 giây/lần) — bản cũ
+		// bỏ QUERY khi APPLY rồi trả WaitingExternal với NextEligibleAt đã quá
+		// khứ, lặp vô hạn không một gói nào, stall watchdog không nhìn thấy.
+		if callback.ActionState == "APPLY" {
+			if controller.applyRefreshAt.IsZero() ||
+				context.Now.Sub(controller.applyRefreshAt) >= bhdApplyHeartbeat {
+				controller.applyRefreshAt = context.Now
+				return controller.readyAction(window, "bhd_admission_apply_refresh", "QUERY")
+			}
+			return TaskEvaluation{Status: TaskStatusWaitingExternal,
+				TriggerReason: "bhd_admission_transition",
+				NextEligibleAt: controller.applyRefreshAt.Add(bhdApplyHeartbeat),
+				PeriodKey:      window.OccurrenceID}
+		}
 		return controller.readyAction(window, "bhd_register_state_refresh", "QUERY")
 	}
 	return TaskEvaluation{Status: TaskStatusWaitingExternal,
@@ -942,12 +1005,18 @@ func (controller *BaiHuTangController) ownsActiveOccurrence() bool {
 	}
 }
 
+// baiHuTangAdmissionRejected chỉ coi REJECTED là chung cuộc.
+//
+// [FIX_BHD_REJECT_SOFTEN 2026-09-04] Bản cũ latch chung cuộc cho cả
+// NOT_READY/WINDOW_CLOSED trên REGISTER_HALL/ENTER_GATE — nhưng đó là hai mã
+// TẠM THỜI: NOT_READY trả khi server chưa mở cửa sổ trong một nhịp dò,
+// WINDOW_CLOSED trả khi QUERY chạm mép cửa sổ. Latch chúng là bỏ trắng lượt
+// của bot (ledger SKIPPED giữ tới hết occurrence) dù cửa sổ còn dài. Server tự
+// chặn khi cửa sổ thật sự đóng (Phase → RELEASED, reconcileRegister:280-282),
+// nên các mã tạm về đúng nhịp retry 2 s của riêng nó là đủ.
 func baiHuTangAdmissionRejected(callback gsscript.BaiHuTangCallback) bool {
-	if callback.Status == "NOT_READY" || callback.Status == "REJECTED" ||
-		callback.Status == "WINDOW_CLOSED" {
-		return callback.Action == "REGISTER_HALL" || callback.Action == "ENTER_GATE"
-	}
-	return false
+	return callback.Status == "REJECTED" &&
+		(callback.Action == "REGISTER_HALL" || callback.Action == "ENTER_GATE")
 }
 
 func (controller *BaiHuTangController) sacrificed() bool {

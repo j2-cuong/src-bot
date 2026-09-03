@@ -196,6 +196,14 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	if b.world == nil || b.traveler == nil {
 		return taskParked("home_travel_unavailable")
 	}
+	// [FIX_TALISMAN_FIGHTMODE 2026-09-04] Đang chiến đấu thì chưa niệm phù:
+	// script Càn Khôn Phù niệm 10 giây và HUỸ khi nhân vật đang giao tranh —
+	// gửi trước là sinh ra TELEPORT_TIMEOUT rồi niệm lại. Đo 03/09/2026: 20
+	// TELEPORT_TIMEOUT task USE_QIANKUN_TALISMAN, 1.126 WORLD_MAP_CHANGED/16
+	// phút. Chốt có đáy 60 giây — xem fightStateBlocksTeleport.
+	if b.fightStateBlocksTeleport(context.Now) {
+		return taskParked("fight_state_blocks_talisman")
+	}
 	currentMapID := b.world.MapTemplateID()
 	if currentMapID <= 0 {
 		return taskWaitingData("current_map_unknown")

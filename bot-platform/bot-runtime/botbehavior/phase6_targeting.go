@@ -185,7 +185,20 @@ func (b *Bot) observePhase6LeaderHit(packet gsprotocol.Packet, now time.Time) {
 	}
 	// nMpsX == -1 là dấu hiệu "nMpsY mang id mục tiêu" chứ không phải toạ độ.
 	// Ngoài dạng này thì nMpsY là một con số toạ độ và đọc nó như id là sai.
-	if err != nil || cast.MpsX != -1 {
+	//
+	// [FIX_AOE_ATTACKER 2026-09-04] NHƯNG chiêu toạ độ (AoE) cũng là đòn đánh:
+	// bản cũ `return` ngay tại đây, nên kẻ dùng chiêu nhắm TOẠ ĐỘ vào đám mình
+	// đứng không bao giờ được ghi là kẻ tấn công — đúng dạng đánh của rất nhiều
+	// môn phái. Client gốc cũng bỏ lỡ chỗ này (kprotocolmgr.cpp:1046-1049 chỉ
+	// nhận diện từ gói nhắm-id), nhưng bù lại nó có đường damage-time
+	// (knpc.cpp:3488 SetLastDamageNpcIdx từ CalcDamage). Bot không có đường
+	// damage, nên chiêu toạ độ được nhận diện bằng khoảng cách tới đồng đội
+	// cộng lọc thù địch theo sync — xem phase6PartyMemberNearCast.
+	if err != nil {
+		return
+	}
+	b.observePhase6PartyAttacker(cast, now)
+	if cast.MpsX != -1 {
 		return
 	}
 	// PHÁT HIỆN BỊ TẤN CÔNG CHẠY TRƯỚC VÀ ĐỘC LẬP VỚI TỔ ĐỘI.
@@ -226,15 +239,27 @@ func (b *Bot) observePhase6LeaderHit(packet gsprotocol.Packet, now time.Time) {
 // observePhase6PartyAttacker ghi nhận đúng trường hợp PK phòng vệ trong spec
 // 04 §2.2: một người chơi vừa nhắm chiêu vào bot hoặc đồng đội đang thấy được.
 func (b *Bot) observePhase6PartyAttacker(cast gscombat.SkillCast, now time.Time) {
-	if cast.LauncherID == 0 || cast.MpsY <= 0 {
+	if cast.LauncherID == 0 {
 		return
 	}
-	// Most observed casts target an enemy. Resolve the party target first so
-	// the common path avoids a second member-by-member world scan.
-	if !b.phase6PartyMemberNpcID(uint32(cast.MpsY)) {
-		return
+	// [FIX_AOE_ATTACKER 2026-09-04] Hai dạng gói chiêu, hai cách tìm người bị
+	// đánh:
+	//   - MpsX == -1 (nhắm-id): MpsY CHÍNH là id mục tiêu — phải là self/đồng
+	//     đội, nếu không thì đó là đòn đánh người khác.
+	//   - MpsX != -1 (nhắm-toạ độ): tìm thành viên PT ĐỨNG GẦN điểm chiêu nhất,
+	//     kèm lọc thù địch theo sync (phase6PartyMemberNearCast).
+	var targetNPCID uint32
+	if cast.MpsX == -1 {
+		if cast.MpsY <= 0 || !b.phase6PartyMemberNpcID(uint32(cast.MpsY)) {
+			return
+		}
+		targetNPCID = uint32(cast.MpsY)
+	} else {
+		targetNPCID = b.phase6PartyMemberNearCast(cast)
+		if targetNPCID == 0 {
+			return
+		}
 	}
-	targetNPCID := uint32(cast.MpsY)
 	target, targetKnown := b.world.Entity(targetNPCID)
 	if !targetKnown {
 		if self, selfKnown := b.world.Self(); selfKnown && self.ID == targetNPCID {
@@ -427,6 +452,104 @@ func (b *Bot) phase6PartyMemberNpcID(npcID uint32) bool {
 		}
 	}
 	return b.world.IsSelfOrPlayerNPC(npcID, playerIDs[:count])
+}
+
+// phase6AoEAttributionRadiusMPS là vành coi một chiêu nhắm-toạ độ là "đánh vào
+// người mình": điểm nổ của chiêu cách thành viên PT gần nhất không quá 15 ô
+// (480 MPS) thì kẻ bắn được ghi là kẻ tấn công. Đủ rộng cho hầu hết vòng nổ
+// AoE, đủ hẹp để không quy chiêu của người đánh quái cách đó nửa màn hình cho
+// đám mình.
+const phase6AoEAttributionRadiusMPS = 480.0
+
+// [FIX_AOE_ATTACKER 2026-09-04] phase6PartyMemberNearCast trả id NPC của
+// thành viên PT (hoặc chính bot) ĐỨNG GẦN điểm chiêu toạ độ nhất, với các điều
+// kiện chặn dương giả:
+//
+//  1. Khoảng cách ≤ phase6AoEAttributionRadiusMPS.
+//  2. Kẻ bắn KHÔNG cùng tổ đội/bang/tộc/liên minh với người bị đánh — một đồng
+//     đội AoE gần mình là hình thái đánh quái bình thường, không phải bị đánh.
+//  3. Kẻ bắn đã sync là người chơi (Kind==1) thì phải thoả quan hệ địch của
+//     engine: đang m_FightMode (knpcrelation.cpp:275), PK mode != PRACTISE
+//     (466-469), và khác doanh trại khi hai bên đều đã biết camp (fnCamp,
+//     476-486). Người chơi chưa sync đủ thì để phần thân của
+//     observePhase6PartyAttacker quyết theo bằng chứng chiêu (môn phái/hại
+//     máu) — đúng tầng đó đã có sẵn.
+//
+// Trả 0 khi không có ai đủ điều kiện.
+func (b *Bot) phase6PartyMemberNearCast(cast gscombat.SkillCast) uint32 {
+	if b == nil || b.world == nil {
+		return 0
+	}
+	castPoint := gsworld.Position{X: cast.MpsX, Y: cast.MpsY}
+	limit := phase6DistanceSquaredLimit(uint32(phase6AoEAttributionRadiusMPS))
+	launcher, launcherKnown := b.world.Entity(cast.LauncherID)
+	var playerIDs [6]uint32
+	playerCount := 0
+	if b.team != nil {
+		for _, member := range b.team.members {
+			if member.PlayerID == 0 || playerCount == len(playerIDs) {
+				continue
+			}
+			dup := false
+			for _, seen := range playerIDs[:playerCount] {
+				if seen == member.PlayerID {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				playerIDs[playerCount] = member.PlayerID
+				playerCount++
+			}
+		}
+	}
+	self, selfKnown := b.world.Self()
+	bestNPCID := uint32(0)
+	bestDistSq := uint64(0)
+	consider := func(entity gsworld.Entity, known bool) {
+		if !known || entity.ID == 0 || entity.Kind != 1 {
+			return
+		}
+		distSq := phase6DistanceSquared(entity.Position, castPoint)
+		if distSq > limit {
+			return
+		}
+		if bestNPCID != 0 && distSq >= bestDistSq {
+			return
+		}
+		if launcherKnown && launcher.ID != 0 && launcher.Kind == 1 {
+			// Đồng bộ đủ thì chặn thẳng đồng minh ở đây, khỏi để sổ kẻ địch
+			// nhận nhầm người phe mình.
+			if launcher.TongID != 0 && launcher.TongID == entity.TongID {
+				return
+			}
+			if launcher.UnionID != 0 && launcher.UnionID == entity.UnionID {
+				return
+			}
+			if launcher.KinID != 0 && launcher.KinID == entity.KinID {
+				return
+			}
+			if launcher.HasFightMode && !launcher.FightMode {
+				return
+			}
+			if launcher.HasPKMode && launcher.PKMode == 0 {
+				return
+			}
+			if launcher.HasCurrentCamp && entity.HasCurrentCamp &&
+				launcher.CurrentCamp == entity.CurrentCamp {
+				return
+			}
+		}
+		bestNPCID = entity.ID
+		bestDistSq = distSq
+	}
+	consider(self, selfKnown)
+	for _, playerID := range playerIDs[:playerCount] {
+		if entity, known := b.world.EntityByPlayerID(playerID); known {
+			consider(entity, true)
+		}
+	}
+	return bestNPCID
 }
 
 // phase6ApplyHostilePlayerPolicy evaluates all visible player candidates under
@@ -867,12 +990,26 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 	//
 	// Chỉ xếp bậc khi người chơi ĐƯỢC PHÉP làm mục tiêu. Ngoài lúc đó, mọi ứng
 	// viên giữ nguyên bậc 0 và thứ tự cũ không đổi một li.
-	if b.phase6PlayerTargetsAllowed(now) {
+	if b.phase6PlayerTargetsAllowed(now) || allowActivityHostility {
 		// Bạch Hổ Đường: người chơi địch vẫn bậc cao nhất (luật "đi vòng quanh
 		// map tìm và tiêu diệt địch"), boss đài xếp ngay sau, quái lính sau
 		// cùng. Boss là chìa khoá mở cửa lên tầng, không phải quái lính.
 		bhdActive := snapshot.Event.ActivityKnown && snapshot.Event.ActivityType == ActivityBHD &&
 			snapshot.Event.ActivityBinding.Type == ActivityBHD
+		// [FIX_BOSS_TARGET_PRIORITY 2026-09-04] Săn boss Võ Lâm Cao Thủ: cùng
+		// luật — người chơi khác phe bậc cao nhất (owner chốt 04/09/2026: "gặp
+		// boss và bot AI bên phe khác thì ưu tiên đánh người chơi khác phe"),
+		// boss xếp ngay sau (nó là mục tiêu phải diệt mới có thưởng), quái lính
+		// sau cùng. Điều kiện cũ chỉ mở bảng xếp hạng khi
+		// phase6PlayerTargetsAllowed (đang bị đánh hoặc đã đứng xong chỗ train)
+		// — bot săn boss vừa tới nơi, chưa bị ai đánh thì bảng không chạy, bot
+		// cày boss trong khi kẻ địch đứng cạnh.
+		worldBossActive := snapshot.Event.ActivityKnown && snapshot.Event.ActivityType == ActivityWorldBoss &&
+			snapshot.Event.ActivityBinding.Type == ActivityWorldBoss
+		worldBossBossTemplate := uint16(0)
+		if worldBossActive && b.worldBoss != nil {
+			worldBossBossTemplate = b.worldBoss.HuntTemplateID()
+		}
 		for index := range input.Candidates {
 			candidate := &input.Candidates[index]
 			if candidate.Kind == 1 {
@@ -881,6 +1018,14 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 			}
 			if bhdActive {
 				if bhdBossTemplates[candidate.TemplateID] {
+					candidate.ActivityPolicyRank = 1
+				} else {
+					candidate.ActivityPolicyRank = 2
+				}
+				continue
+			}
+			if worldBossActive && worldBossBossTemplate != 0 {
+				if candidate.TemplateID == worldBossBossTemplate {
 					candidate.ActivityPolicyRank = 1
 				} else {
 					candidate.ActivityPolicyRank = 2

@@ -180,6 +180,21 @@ Toàn bộ đều đã xảy ra thật trên repo này.
 12. **Bot không tương tác NPC bằng hộp thoại** khi không cần: chỉ cần đứng gần
     rồi call server.
 13. **GS lệch và bậc cấp KHÔNG phải lỗi** — vận hành đã chốt. Sập là do spam gói.
+14. **Càn Khôn Phù chỉ được dùng cho hai luồng: luyện cấp và săn boss Võ Lâm
+    Cao Thủ.** Cấm tuyệt đối ở Tống Kim, Bạch Hổ Đường và mọi hoạt động khác
+    (chốt owner 04/09/2026). Thành viên chết ở bãi boss: hồi sinh ở thành →
+    Càn Khôn Phù hồi đội trưởng. Cấm mã hoá tại `pkTransportRestricted`
+    (`pk_transport.go`); Truyền Tống Phù vô hạn của Traveler là đường khác,
+    không thuộc lệnh cấm này.
+15. **Chế độ PK do server tự đặt khi vào sự kiện** (đã xác minh script):
+    vào Tống Kim → `JoinPlayer` ép CAMP + cấm đổi (`mission/mission.lua:308-309`);
+    trận BHD bắt đầu → `ProcessFightStart` ép TONG/UNION cho cả map
+    (`pvp/baihutang_gs.lua:130-140`); lên map luyện trong giờ boss → script ép
+    TONG (bản repo) hoặc Đồ Sát (bản live theo owner). Việc của bot: đảm bảo
+    cuối cùng mình ở đúng mode — Tống Kim đã có CAMP sẵn, BHD đã có TONG sẵn,
+    giờ boss phải tự gửi `StateTong` nếu chưa confirmed
+    (`ensureBossPKMode`), và trả về Luyện Công sau khi sự kiện đóng (mốc 180 s
+    của engine, `kplayerpk.cpp:476`).
 
 ---
 

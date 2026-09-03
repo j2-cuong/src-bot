@@ -131,6 +131,23 @@ type TongKimController struct {
 	// kế — đáy chống đứng im, xem chỗ gọi trong tongKimLaneStep.
 	laneRouteFails int
 
+	// [FIX_TK_CAMP_PK 2026-09-04] Trạng thái cờ PK Chiến Trường cho Tống Kim.
+	//
+	// Engine đòi CẢ HAI bên phải m_FightMode=1 (knpcrelation.cpp:275) VÀ theo
+	// ma trận PK mode: một người còn PRACTISE (mode 0) thì KHÔNG BAO GIỜ là địch
+	// (knpcrelation.cpp:466-469 client / 599-602 server); CAMP vs CAMP khác
+	// m_CurrentCamp mới là địch (476-486 / 609-618). Server chỉ bật FightMode
+	// (mission.lua:OnTimer_SignupEnd), KHÔNG ai đặt PK mode hộ — nên bot phải
+	// tự gửi c2s PK CAMP khi trận mở, và trả về LUYỆN CÔNG khi trận đóng
+	// (SetNormalPKState về Practice cần đủ PKStateChangeLimitTime 180 giây,
+	// kplayerpk.cpp:476 + kplayerpksetting.cpp:56-57).
+	campPKSentAt          time.Time
+	campPKConfirmedAt     time.Time
+	campPKAttempts        int
+	campPKMapID           int32
+	campPKRestoreAttempts int
+	campPKRestoreSentAt   time.Time
+
 	// rearCampGateLoggedAt giữ nhịp cho TONG_KIM_REAR_CAMP_GATE_BLOCKED, dòng
 	// duy nhất còn nói được vì sao nhân vật kẹt trong Hậu Doanh sau khi sổ ghi
 	// của bộ lập lịch chuyển sang lấy mẫu. Xem noteRearCampGateBlocked.
@@ -664,6 +681,17 @@ func (controller *TongKimController) step(id TaskID, context TaskStepContext) Ta
 			NextEligibleAt: context.Now.Add(tongKimPollInterval)}
 	}
 	action := context.State.Result
+	// [FIX_TK_CAMP_PK 2026-09-04] Pha CLOSING là lúc duy nhất task Tống Kim còn
+	// chạy đều (FUTURE_TK_MOVE đã parked vì reconcile chỉ mở cho
+	// ADMISSION/ACTIVE). Cờ PK CAMP bật trong trận phải trả về LUYỆN CÔNG sau
+	// trận — gắn lượt trả lên lượt nhận thưởng: nếu cờ chưa trả xong thì lượt
+	// này trả cờ trước, lượt nhận thưởng sang nhịp kế (nhịp hỏi thưởng có
+	// retryAt riêng nên không mất).
+	if id == TaskIDFutureTKReward {
+		if want, due, reason := controller.battlefieldPKModeDue(context.Now); due {
+			return controller.stepBattlefieldPKMode(context.Now, want, reason)
+		}
+	}
 	// FUTURE_TK_MOVE là task DI CHUYỂN, không gửi lệnh script nào. Nó phải rẽ
 	// trước khối dựng gói bên dưới, nếu không mọi lượt của nó lại biến thành một
 	// gói INSPECT — vừa vô nghĩa vừa ăn hết ngân sách gói của làn "other".

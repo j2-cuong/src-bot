@@ -274,32 +274,41 @@ func DefaultTargetFreshnessPolicy() TargetFreshnessPolicy {
 		// dùng: HoldNpcID được xếp trước trong proximityLess, và buông ngay khi
 		// một cổng GIÁ TRỊ hỏng (chết, ngoài tầm nhìn, sai quan hệ) hoặc khi sổ
 		// đen bắt nó — xem phase6BanTarget.
-		PositionMaxAge:       6667 * time.Millisecond,
-		LeaderPositionMaxAge: 6667 * time.Millisecond,
-		LifeMaxAge:           6667 * time.Millisecond,
-		// [FIX_CLIENT_NO_FRESHNESS_GATE 2026-09-03] HAI TRƯỜNG NÀY GIỮ LẠI LÀM
-		// NÚT VẶN, VÀ MẶC ĐẮC BẰNG ĐÚNG GIÁ TRỊ NỀN Ở TRÊN.
 		//
-		// Bản trước đặt riêng cho mục tiêu đang giữ một hạn DÀI HƠN hạn của
-		// ứng viên mới (6667 ms so với 2 giây). Đó là một phân biệt TỰ ĐẶT:
-		// client không hề có hai hạng ứng viên, và cũng không có hạn tuổi nào —
-		// AutoAi::PlayerFindAim đọc thẳng mảng Npc của region, AutoAi::PlayerCanAttack
-		// chỉ hỏi chết/tầm nhìn/quan hệ. Hệ quả của phân biệt đó: bot giữ được con
-		// đang đánh dở nhưng VẪN gạch con đứng ngay cạnh, tức bám một mục tiêu
-		// ngoài tầm trong khi bỏ qua mục tiêu trong tầm.
+		// [FIX_STALE_GATE_SYNC_CYCLE 2026-09-04] BỎ HẾT CỔNG TUỔI QUAN SÁT
+		// (0 = không hết hạn, observationFresh trả true khi maxAge <= 0) —
+		// đúng hành vi client: PlayerCanAttack (kautoai.cpp:1045-1057) chỉ hỏi
+		// còn sống / trong tầm nhìn / quan hệ địch, KHÔNG hỏi tuổi dữ liệu.
 		//
-		// Nay cả hai bằng hạn nền, tức phân biệt bị VÔ HIỆU HOÁ có chủ đích. Việc
-		// giữ mục tiêu chuyển sang đúng cơ chế của client: HoldNpcID được xếp
-		// trước trong proximityLess, và buông ngay khi một cổng GIÁ TRỊ hỏng hoặc
-		// khi sổ đen bắt nó.
+		// Vì sao cổng tuổi là sai lạc có đo đạc: vị trí/máu/camp/đánh-được của
+		// npc chỉ được làm mới theo vòng tròn 2×N khung hình của region
+		// (kregion.cpp:517-535). Ở vùng luyện cấp đông (đo 03/09/2026: 41-49 bot
+		// đồng thời một map, cộng quái) chu kỳ đó lên tới 10-13 giây
+		// (sync_window p90 = 13 s) trong khi hạn bot là 5-6,67 s ⇒ ứng viên
+		// nhấp nháy trong/ngoài hạng đủ điều kiện theo đúng chu kỳ đồng bộ.
+		// Số đo: reject_stale 38-83% mẫu PK_IDLE_NO_TARGET,
+		// reject_stale_position 829/897 (92,4%) map 108; in_range_latency_ms
+		// lần bắn đầu vào mục tiêu mới p50=1,82 s, p90=6,90 s, bucket ≥8 s chiếm
+		// 5.251/57.823 cast — đúng "npc đứng cạnh mà cả team nhìn 5-6 giây".
 		//
-		// KHÔNG xoá hẳn hai trường: chúng vẫn là nút vặn hợp lệ để thử nghiệm, và
-		// validTargetCandidate vẫn đọc chúng. ĐỪNG ĐẶT CHÚNG DÀI HƠN hạn nền lại
-		// một lần nữa mà không đo lại: đó chính là cái đã làm phản ứng chậm đi.
-		LockedPositionMaxAge: 6667 * time.Millisecond,
-		LockedLifeMaxAge:     6667 * time.Millisecond,
-		CampMaxAge:           5 * time.Second,
-		StatusMaxAge:         5 * time.Second,
+		// Vì sao an toàn: dữ liệu KHÔNG cần tuổi để đúng. (1) Vị trí: mọi cú đi/
+		// chạy/jump của npc đều broadcast TỨC THÌ (s2c_npcwalk/run —
+		// knpc.cpp:3231-3277) và tracker cập nhật ngay; quái đứng yên thì vị trí
+		// lần-known chính là vị trí hiện tại. (2) Chết: gói chết đi ngay
+		// (ProtocolNpcDeath). (3) Ra khỏi tầm nhìn: server gửi xoá
+		// (knpc.cpp:748-756). (4) Bắn nhầm con đã đổi trạng thái: server trả
+		// NOTARGET và sổ đen 30 giây tự dọn — đúng blacklist của client.
+		//
+		// Toàn bộ cổng GIÁ TRỊ giữ nguyên: chết, bảo hộ, đánh được, quan hệ,
+		// dây xích, tầm với. Bảy hạn dưới đây đồng loạt = 0, không còn phân biệt
+		// giữ-mục-têu-vs-ứng-viên-mới theo tuổi.
+		PositionMaxAge:       0,
+		LeaderPositionMaxAge: 0,
+		LifeMaxAge:           0,
+		LockedPositionMaxAge: 0,
+		LockedLifeMaxAge:     0,
+		CampMaxAge:           0,
+		StatusMaxAge:         0,
 		IdentityMaxAge:       0,
 		MantleMaxAge:         5 * time.Minute,
 		MatchupMaxAge:        5 * time.Minute,

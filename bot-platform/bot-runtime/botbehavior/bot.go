@@ -128,6 +128,17 @@ type Bot struct {
 	movementLease             TaskLease
 	normalTeamBinding         TeamBindingToken
 	homeReturnSuppressedUntil time.Time
+	// [FIX_TALISMAN_FIGHTMODE 2026-09-04] Mốc lần đầu thấy FightMode=1 của
+	// chính mình khi cân nhắc niệm phù. Xem fightStateBlocksTeleport.
+	teleportFightStateSince time.Time
+	// [FIX_QIANKUN_SPAM 2026-09-04] Nhịp in PK_QIANKUN_DIALOG_IGNORED: hộp
+	// thoại Càn Khôn Phù cũ/trễ tới là một dòng, và log 03/09/2026 ghi 1.065
+	// dòng chỉ vì Tống Kim sở hữu vai trong lúc recall cũ còn treo. Việc HUỶ
+	// teleport vẫn chạy mọi nhịp; chỉ có dòng LOG được tiết chế, kèm bộ đếm
+	// số dòng đã nuốt để không mất tín hiệu (bài học SKILL_ALLOC_GUARD_SUMMARY:
+	// tiết chế theo thời gian, đính kèm bộ đếm).
+	qiankunIgnoreLogAt        time.Time
+	qiankunIgnoreSuppressed   int
 	mapChangedAt              time.Time
 
 	lastStats                 time.Time
@@ -1473,8 +1484,17 @@ func (b *Bot) onDialog(payload []byte, now time.Time) {
 		if b.follower != nil {
 			b.follower.cancelTeleport(now, "pk_event_transport_restricted")
 		}
-		b.log.Event("PK_QIANKUN_DIALOG_IGNORED", "reason", "pk_event_transport_restricted",
-			"outbound", false)
+		// [FIX_QIANKUN_SPAM 2026-09-04] Tiết chế dòng log theo thời gian (30
+		// giây/lần) và giữ bộ đếm số dòng đã nuốt. Huỷ teleport vẫn chạy đầy đủ
+		// ở trên — chỉ tín hiệu log bị nhịp lại.
+		if b.qiankunIgnoreLogAt.IsZero() || now.Sub(b.qiankunIgnoreLogAt) >= 30*time.Second {
+			b.log.Event("PK_QIANKUN_DIALOG_IGNORED", "reason", "pk_event_transport_restricted",
+				"suppressed", b.qiankunIgnoreSuppressed, "outbound", false)
+			b.qiankunIgnoreLogAt = now
+			b.qiankunIgnoreSuppressed = 0
+		} else {
+			b.qiankunIgnoreSuppressed++
+		}
 		return
 	}
 	if (owner == TaskIDUseQianKunTalisman || owner == TaskIDFollowLeader) &&

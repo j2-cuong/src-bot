@@ -3247,6 +3247,13 @@ func (b *Bot) shouldTeleportToLeader(now time.Time) bool {
 	if b == nil || b.pkTransportRestricted(now) || !b.shouldFollowLeader() {
 		return false
 	}
+	// [FIX_TALISMAN_FIGHTMODE 2026-09-04] Đang chiến đấu thì hoãn cú hồi đội
+	// trưởng bằng phù: script niệm 10 giây và huỷ nếu nhân vật đang giao tranh
+	// (TELEPORT_TIMEOUT lặp trên log 03/09/2026). Đáy 60 giây trong
+	// fightStateBlocksTeleport.
+	if b.fightStateBlocksTeleport(now) {
+		return false
+	}
 	if b.baiHuTang != nil && b.baiHuTang.TransportRestricted() {
 		return false
 	}
