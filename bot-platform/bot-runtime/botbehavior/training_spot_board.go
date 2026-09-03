@@ -510,8 +510,51 @@ func replanTrainingBoardLocked(assignment *trainingAssignment) {
 		}
 	}
 
+	// [FIX_BOARD_REVISION_EDGE 2026-09-03] Chỉ tăng số hiệu khi BẢN CHIA THẬT SỰ
+	// ĐỔI, không phải mỗi lần chia lại.
+	//
+	// `revision` là tín hiệu phát cho toàn hạm đội: mỗi lần nó đổi, MỌI bot đọc
+	// bảng đều chạy applySpotPlan và ghi một dòng TRAINING_SPOT_PLAN
+	// (`training_controller.go:1661`). Tăng vô điều kiện biến nó thành cờ MỨC
+	// ("tôi vừa tính lại") trong khi nơi nhận cần một cờ SƯỜN ("câu trả lời đã
+	// đổi") — đúng bẫy §5.4 của CLAUDE.md.
+	//
+	// Chi phí là TÍCH: một lần chia lại × N bot đang đọc. Mà tập PT trên bãi
+	// churn liên tục vì bàn giao GameServer, nên số lần chia lại cũng tăng theo
+	// số bot ⇒ công việc tăng theo BÌNH PHƯƠNG số bot.
+	//
+	// Đo trên hạm đội đang chạy 03/09/2026 (pid 22836, 300 nhân vật):
+	//   20:33  17 dòng/phút     20:38  1.450
+	//   20:37  265              20:40  3.141      (185× trong 7 phút)
+	// và 8.148/9.125 dòng (89%) mang `kept_previous=true`, tức chỗ đứng KHÔNG
+	// đổi. Một nhân vật (b760c97cabba) đi qua revision 74→97 trong 85 giây với
+	// `count=2 idx=0 map=107` giữ nguyên suốt. Lúc đo, tiến trình dùng 7,2/12
+	// lõi = 60% toàn máy.
+	//
+	// Bản chia y hệt thì giữ nguyên cả số hiệu lẫn lát cắt cũ: không phát tín
+	// hiệu, và không giữ lại rác của lượt tính vừa rồi.
+	if sameTrainingBoardPlan(processTrainingBoard.spots, planned) {
+		return
+	}
 	processTrainingBoard.spots = planned
 	processTrainingBoard.revision++
+}
+
+// sameTrainingBoardPlan cho biết hai bản chia của bảng điều phối là một.
+//
+// So theo TỪNG PT: cùng tập số hiệu PT, và mỗi PT cùng danh sách chỗ đứng theo
+// đúng thứ tự — thứ tự có nghĩa, vì `spotCursor` đánh chỉ số vào chính nó.
+func sameTrainingBoardPlan(left, right map[uint16][]trainingSpotRef) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for number, leftSpots := range left {
+		rightSpots, found := right[number]
+		if !found || !sameTrainingSpots(leftSpots, rightSpots) {
+			return false
+		}
+	}
+	return true
 }
 
 // trainingBoardGroundFor chọn ĐÚNG MỘT bãi cho một PT, và đó là đơn vị chia

@@ -177,6 +177,33 @@ func (b *Bot) phase6MovementHaltAllowed(owner TaskID) bool {
 		b.scheduler.TaskRequiresLease(owner, LeaseDialog) {
 		return false
 	}
+	// [FIX_CAST_WHILE_PURSUING 2026-09-03] Một chuyến ĐUỔI/DẠO cùng bản đồ
+	// KHÔNG phải giao dịch: dừng nó là hoàn thành nó, không phải cắt ngang nó.
+	//
+	// Chốt PendingOperation ngay dưới sinh ra để bảo vệ những chuyến kết thúc
+	// bằng một cuộc trao đổi với server (Càn Khôn Phù, xa phu, quầy chế đồ).
+	// Nhưng nó chặn luôn FUTURE_COMBAT_APPROACH — chuyến đi mà mục đích duy
+	// nhất là đưa nhân vật vào tầm bắn của CHÍNH mục tiêu đang xét. Tới tầm rồi
+	// mà vẫn cấm dừng chân thì cổng ra đòn trả "movement_in_progress" mãi, đúng
+	// kiểu lối thoát tự phủ định điều kiện vào đã gặp nhiều lần trong mã này.
+	//
+	// Đo trên log 03/09/2026 (300 nhân vật, 20:24–20:47), PK_IDLE_WITH_TARGET
+	// stage=fresh_fence có 3.512 dòng, trong đó:
+	//   1.826 movement_in_progress
+	//   1.130 movement_transaction:FUTURE_COMBAT_APPROACH:combat_approach
+	//     357 movement_transaction:FUTURE_TRAIN_REPEAT:training_wander
+	//      60 movement_transaction:FOLLOW_LEADER:follow
+	// tức ~96% số lần "thấy địch mà không đánh" chỉ vì CHÂN ĐANG ĐI.
+	//
+	// Client gốc không có chốt nào như vậy: AutoAi::PlayerCanAttack
+	// (kautoai.cpp:1045-1057) chỉ xét do_death/do_revive, m_dwID, InEyeshot và
+	// quan hệ địch — không hỏi nhân vật có đang di chuyển không. Server cũng
+	// không: KNpcSkill::CanCastOutSkill (knpcskill.cpp:466-560) xét mục tiêu,
+	// vũ khí, hồi chiêu/nội lực, tầm; và bảng KE_FIGHTSKILL_USEFAILED
+	// (kfightskillsetting.h:38-58) không có mã nào cho tư thế.
+	if phase6PursuitMovementOwner(owner) {
+		return true
+	}
 	// Và không bao giờ cắt ngang một GIAO DỊCH DI CHUYỂN đang bay.
 	//
 	// Chốt này vốn nằm ở phase6FreshCastBlockReason, NGAY SAU chỗ gọi hàm dừng
@@ -187,6 +214,26 @@ func (b *Bot) phase6MovementHaltAllowed(owner TaskID) bool {
 		return false
 	}
 	return true
+}
+
+// phase6PursuitMovementOwner cho biết chủ làn di chuyển là một chuyến ĐUỔI hoặc
+// DẠO trong CÙNG một bản đồ — thứ sinh ra để đưa nhân vật tới chỗ đánh được.
+//
+// Đúng ba chủ làn, và chỉ ba:
+//   - FUTURE_COMBAT_APPROACH: tiến vào chính mục tiêu đang xét.
+//   - FUTURE_TRAIN_REPEAT:    dạo quanh bãi luyện tìm quái.
+//   - FOLLOW_LEADER:          bám đội trưởng trong cùng bản đồ.
+//
+// Dừng một trong ba cái này tại thời điểm mục tiêu đã vào tầm KHÔNG mất gì:
+// nhịp sau chúng tự tính lại đích. Mọi chủ làn khác — Càn Khôn Phù, xa phu, về
+// nhà, lò rèn, quầy chế đồ, báo danh — vẫn được chốt PendingOperation bảo vệ,
+// vì cắt ngang chúng là hỏng cả giao dịch.
+func phase6PursuitMovementOwner(owner TaskID) bool {
+	switch owner {
+	case TaskIDFutureCombatApproach, TaskIDFutureTrainRepeat, TaskIDFollowLeader:
+		return true
+	}
+	return false
 }
 
 // phase6StopApproachWithinCastRange trả lời đúng một câu: chân đang bận, nhưng
@@ -217,6 +264,16 @@ func (b *Bot) phase6StopApproachWithinCastRange(snapshot ServerSnapshot, now tim
 		return false
 	}
 	lease := b.scheduler.Leases().MovementLease
+	// [FIX_CAST_WHILE_PURSUING 2026-09-03] Không có gì để dừng thì ra ngay,
+	// TRƯỚC khi dựng kế hoạch chiêu.
+	//
+	// Hàm này nay chạy ở mọi lượt của cổng ra đòn chứ không chỉ khi chân đang
+	// đi, nên phải giữ nguyên chi phí của trường hợp thường gặp nhất: chân rảnh
+	// và không ai giữ làn. Nhân với 300 nhân vật × mỗi nhịp lập lịch thì một
+	// vòng duyệt vòng chiêu thừa ở đây là rác cấp phát thấy rõ trên hồ sơ GC.
+	if !lease.Held() && (b.mover == nil || !b.mover.FeetCommitted()) {
+		return false
+	}
 	if lease.Held() && !b.phase6MovementHaltAllowed(lease.Owner) {
 		return false
 	}
@@ -251,11 +308,20 @@ func (b *Bot) phase6StopApproachWithinCastRange(snapshot ServerSnapshot, now tim
 	}
 	// Dừng chân là một thao tác lên CHÍNH MÌNH tại đúng toạ độ đang đứng: nó
 	// không dịch chuyển nhân vật, không phá đội hình, và không cần xin làn.
+	//
+	// [FIX_CAST_WHILE_PURSUING 2026-09-03] Hàm này nay còn được gọi khi Mover
+	// ĐANG RỖI (khe giữa hai chặng của một làn chưa nhả). Lúc đó Stop() không
+	// làm gì cả, nên chỉ ghi sự kiện khi thật sự có chân đang đi bị dừng lại —
+	// nếu không thì 300 bot × mỗi nhịp lập lịch là một trận lụt log, đúng cái
+	// bẫy SKILL_ALLOC_GUARD_SUMMARY từng mắc.
+	feetHalted := b.mover.FeetCommitted()
 	b.mover.Stop(now, "combat_in_cast_range")
-	b.log.Event("COMBAT_APPROACH_HALTED_IN_RANGE",
-		"target_npc_id", plan.Target.ID, "range_mps", plan.RangeMPS,
-		"cast_range_mps", castRange, "movement_owner", string(lease.Owner),
-		"outbound", false)
+	if feetHalted {
+		b.log.Event("COMBAT_APPROACH_HALTED_IN_RANGE",
+			"target_npc_id", plan.Target.ID, "range_mps", plan.RangeMPS,
+			"cast_range_mps", castRange, "movement_owner", string(lease.Owner),
+			"outbound", false)
+	}
 	return true
 }
 
@@ -278,12 +344,24 @@ func (b *Bot) phase6FreshCastBlockReason(snapshot ServerSnapshot, now time.Time)
 	if reason := b.phase6RegroupCombatBlockReason(snapshot, now); reason != "" {
 		return reason
 	}
-	if b.mover != nil && b.mover.FeetCommitted() &&
-		!b.phase6StopApproachWithinCastRange(snapshot, now) {
-		return "movement_in_progress"
-	}
-	if reason := b.movementTransactionBlockReason(); reason != "" {
-		return reason
+	// [FIX_CAST_WHILE_PURSUING 2026-09-03] MỘT sự thật, MỘT hàm.
+	//
+	// Hai cổng dưới đây hỏi cùng một câu — "chân có đang bận không" — bằng hai
+	// thước đo khác nhau, và cái thứ hai vẫn phủ quyết SAU KHI cái thứ nhất đã
+	// dừng chân xong. Chuyến đi sở hữu LÀN chứ không phải chặng đi: giữa hai
+	// chặng Mover rỗi (FeetCommitted false) trong khi làn vẫn mang
+	// PendingOperation. Log 03/09/2026 có 1.130 dòng fresh_fence rơi đúng khe
+	// đó — mang movement_transaction:FUTURE_COMBAT_APPROACH:combat_approach
+	// trong khi nhân vật ĐỨNG YÊN và mục tiêu ĐÃ trong tầm.
+	//
+	// Hỏi một lần, dùng cho cả hai cổng.
+	if !b.phase6StopApproachWithinCastRange(snapshot, now) {
+		if b.mover != nil && b.mover.FeetCommitted() {
+			return "movement_in_progress"
+		}
+		if reason := b.movementTransactionBlockReason(); reason != "" {
+			return reason
+		}
 	}
 	// Tới đây nhân vật CHẮC CHẮN đang đứng yên: hai chốt ngay trên đã loại cả
 	// chân đang chạy lẫn giao dịch dịch chuyển đang bay. Vì vậy dùng biến thể

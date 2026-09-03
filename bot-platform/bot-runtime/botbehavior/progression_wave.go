@@ -531,9 +531,34 @@ func (b *Bot) progressionWavePersonalWorkSettled() bool {
 		b.progressionWaveStage >= progressionWaveYoulong
 }
 
+// onboardingProgressionBlocked là cổng khởi tạo dành cho CHIẾN ĐẤU và di
+// chuyển (phase6_cast, phase6_buff, phase6_combat_controller, home_return).
+//
+// [FIX_WAIT_READY_KHONG_CHAN_DANH 2026-09-03] Bước wait_ready KHÔNG được nằm
+// trong cổng này.
+//
+// wait_ready chỉ là quãng ĐANG CHỜ NHÌN ảnh chụp nhân vật: nó không gửi gói và
+// không quyết định gì (xem Onboarder.WaitingForSnapshot). Với một nhân vật mới
+// thì đúng là chưa đánh được — nhưng chặn nó là thừa, vì chính luật game đã
+// chặn: nhân vật chưa nhập môn không có chiêu để thi triển và không PK được.
+// Với một nhân vật ĐÃ chơi xong từ trước và chỉ vừa đăng nhập lại, đây là vài
+// giây chờ gói, mà bot lại đứng im suốt quãng đó.
+//
+// Vì sao nó quan trọng hơn vẻ ngoài: mỗi lần đổi phiên là một lần vào lại bước
+// này. Log 03/09/2026 (300 nhân vật, 23 phút) có 1.139 lần ONBOARD_ARMED —
+// gần 4 lần mỗi nhân vật — 299/300 nhân vật đổi phiên ít nhất một lần, và ở ảnh
+// chụp BOT_STATS cuối cùng có 232/300 nhân vật còn ở onboard_phase=wait_ready.
+// Hệ quả đo được: 781 dòng PK_IDLE mang block_reason=onboarding_active.
+//
+// Client gốc không có khái niệm khởi tạo nào cả: đăng nhập lại là đánh tiếp.
 func (b *Bot) onboardingProgressionBlocked() bool {
-	return b != nil && b.onboarder != nil && b.onboarder.BlocksProgression() &&
-		!b.progressionWavePersonalWorkSettled()
+	if b == nil || b.onboarder == nil || !b.onboarder.BlocksProgression() {
+		return false
+	}
+	if b.onboarder.WaitingForSnapshot() {
+		return false
+	}
+	return !b.progressionWavePersonalWorkSettled()
 }
 
 func (b *Bot) currentEquipmentCraftReadiness(snapshot ServerSnapshot) craftReadiness {

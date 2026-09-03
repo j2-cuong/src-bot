@@ -333,6 +333,11 @@ func (d *selfDefenseController) reconcileRetaliation(context TaskContext) (TaskE
 	// CẢ TỔ ĐỘI CÙNG VÀO THẾ, không chỉ người đọc được gói chiêu.
 	// Xem phase6PartyHostileAttacker.
 	d.adoptPartyAttacker(context.Now)
+	// [FIX_PK_RESTORE_SURVIVES_RECONNECT 2026-09-03] Nhặt lại việc mà PHIÊN
+	// TRƯỚC còn nợ. selfDefenseController sinh mới theo từng phiên, nên nếu chỉ
+	// đọc cờ trong bộ nhớ thì một lần đăng nhập lại là mất trắng việc trả chế
+	// độ PK. Xem processPKRestoreDebts.
+	d.adoptPKRestoreDebt(context.Now)
 	// Việc trả chế độ PK về Luyện Công sống lâu hơn lượt đánh trả sinh ra nó.
 	// Xem pkRestoreDue trong selfDefenseController.
 	if evaluation, owned := d.reconcilePKRestore(context); owned {
@@ -668,6 +673,10 @@ func (d *selfDefenseController) armPKRestore(now time.Time, reason string) {
 	d.pkRestoreDue = true
 	d.pkRestoreAttempts = 0
 	d.pkRestoreNextAt = now
+	// [FIX_PK_RESTORE_SURVIVES_RECONNECT 2026-09-03] Ghi vào sổ nợ mức tiến
+	// trình để một lần đăng nhập lại không xoá mất việc. Xem
+	// processPKRestoreDebts.
+	storePKRestoreDebt(d.bot.role, now)
 	d.bot.log.Event("SELF_DEFENSE_PK_RESTORE_ARMED", "reason", reason,
 		"pk_mode", d.pkMode, "pk_mode_known", d.pkModeKnown, "outbound", false)
 	if d.bot.scheduler != nil {
@@ -675,8 +684,39 @@ func (d *selfDefenseController) armPKRestore(now time.Time, reason string) {
 	}
 }
 
+// adoptPKRestoreDebt nhặt lại việc trả chế độ PK mà một PHIÊN TRƯỚC của chính
+// nhân vật này còn nợ.
+//
+// Idempotent và im lặng khi không có nợ: chạy mỗi nhịp reconcileRetaliation nên
+// không được sinh gói, không được ghi log theo nhịp. Sự kiện duy nhất phát ra là
+// SELF_DEFENSE_PK_RESTORE_ARMED của armPKRestore, và nó chỉ phát một lần vì
+// armPKRestore tự chặn khi pkRestoreDue đã true.
+func (d *selfDefenseController) adoptPKRestoreDebt(now time.Time) {
+	if d == nil || d.bot == nil || d.pkRestoreDue {
+		return
+	}
+	if !loadPKRestoreDebt(d.bot.role, now) {
+		return
+	}
+	// Server đã báo đang ở Luyện Công thì nợ này đã trả xong ở phiên trước.
+	if d.pkModeKnown && d.pkMode == gspk.StatePractice {
+		clearPKRestoreDebt(d.bot.role)
+		return
+	}
+	d.armPKRestore(now, "pk_restore_debt_from_previous_session")
+}
+
 func (d *selfDefenseController) clearPKRestore(now time.Time, reason string) {
-	if d == nil || !d.pkRestoreDue {
+	if d == nil {
+		return
+	}
+	// Xoá sổ nợ TRƯỚC chốt pkRestoreDue: khi phiên mới vừa nhặt nợ về mà server
+	// đã xác nhận Luyện Công, cờ trong bộ nhớ có thể còn false trong khi sổ vẫn
+	// mang nợ. Không xoá ở đây thì nợ sống tới hết TTL một cách vô ích.
+	if d.bot != nil {
+		clearPKRestoreDebt(d.bot.role)
+	}
+	if !d.pkRestoreDue {
 		return
 	}
 	d.pkRestoreDue = false

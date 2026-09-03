@@ -200,7 +200,9 @@ Trường chung: `bot_id` (lượt vào game), `char_id` (nhân vật), `group`,
 
 ## 6. Đối chiếu tên nhân vật
 
-`char_id = md5("<user>|<role>")[:12]`, băm lại từ
+`char_id = md5(lower("<user>") + "|" + lower("<role>"))[:12]` — **phải hạ chữ
+thường cả hai vế** (`tools/loginprobe/session.go:340`); bỏ `lower()` là khớp
+0/960. Băm lại từ
 `build\bot-platform-diagnostic\data_account.txt`. **Đừng tin
 `char_id_mapping.csv`** — nó lỗi thời.
 

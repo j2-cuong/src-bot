@@ -26,6 +26,75 @@ type selfDefenseDecision struct {
 	decided  time.Time
 }
 
+// processPKRestoreDebts là SỔ NỢ "còn phải trả chế độ PK về Luyện Công", sống ở
+// mức TIẾN TRÌNH chứ không ở mức phiên.
+//
+// [FIX_PK_RESTORE_SURVIVES_RECONNECT 2026-09-03] selfDefenseController được tạo
+// mới cho MỖI phiên (newSelfDefenseController trong Bot). Vì vậy cờ pkRestoreDue
+// — một việc BỀN, phải sống tới khi server thật sự nhận — chết theo mỗi lần
+// đăng nhập lại. Đó đúng là bẫy §5.8 của CLAUDE.md, chỉ ở một tầng cao hơn.
+//
+// Bằng chứng ngày 03/09/2026: char_id=460af0f38a1a (Scorpion) ghi
+// SELF_DEFENSE_PK_RESTORE_ARMED lúc 20:30:34 dưới bot_id p12668-s000590, rồi
+// đổi phiên sang s000665 lúc 20:30:47 và s000673 lúc 20:31:08 — tức cờ bị xoá
+// 13 giây sau khi đặt, TRƯỚC cả mốc 195 giây của server (hết hạn ~20:32:51).
+// Cả 5 đồng đội không đổi phiên trong khoảnh khắc đó đều _SENT rồi _DONE lúc
+// 20:32:49. Trên toàn hạm đội, 299/300 nhân vật đổi phiên ít nhất một lần trong
+// 23 phút (173 nhân vật 3 phiên, đuôi tới 15 phiên), nên đây KHÔNG phải ca hiếm.
+//
+// Khoá bằng role vì đó là danh tính bền duy nhất đi xuyên qua các phiên.
+var processPKRestoreDebts = struct {
+	sync.RWMutex
+	byRole map[string]time.Time
+}{byRole: make(map[string]time.Time)}
+
+// selfDefensePKRestoreDebtTTL là đáy thời gian của sổ nợ. Không có nó thì một
+// bản ghi hỏng nằm lại vĩnh viễn và bắt nhân vật gửi gói đổi PK mãi mãi — đúng
+// kiểu "cổng chờ không có đáy" ở §5.3. Rộng hơn mốc 195 giây của server vài
+// lần là đủ để đi qua một chuỗi đăng nhập lại, nhưng vẫn tự hết hạn.
+const selfDefensePKRestoreDebtTTL = 10 * time.Minute
+
+func loadPKRestoreDebt(role string, now time.Time) bool {
+	key := strings.ToLower(strings.TrimSpace(role))
+	if key == "" {
+		return false
+	}
+	processPKRestoreDebts.RLock()
+	armedAt, found := processPKRestoreDebts.byRole[key]
+	processPKRestoreDebts.RUnlock()
+	if !found {
+		return false
+	}
+	if now.Sub(armedAt) > selfDefensePKRestoreDebtTTL {
+		clearPKRestoreDebt(role)
+		return false
+	}
+	return true
+}
+
+func storePKRestoreDebt(role string, now time.Time) {
+	key := strings.ToLower(strings.TrimSpace(role))
+	if key == "" {
+		return
+	}
+	processPKRestoreDebts.Lock()
+	defer processPKRestoreDebts.Unlock()
+	if _, found := processPKRestoreDebts.byRole[key]; found {
+		return
+	}
+	processPKRestoreDebts.byRole[key] = now
+}
+
+func clearPKRestoreDebt(role string) {
+	key := strings.ToLower(strings.TrimSpace(role))
+	if key == "" {
+		return
+	}
+	processPKRestoreDebts.Lock()
+	defer processPKRestoreDebts.Unlock()
+	delete(processPKRestoreDebts.byRole, key)
+}
+
 const (
 	selfDefenseWatchdog       = 2 * time.Minute
 	selfDefenseTravelAttempt  = 90 * time.Second
@@ -298,6 +367,24 @@ func (d *selfDefenseController) reconcile(context TaskContext) TaskEvaluation {
 			if d.incident.Generation != 0 {
 				d.completedGeneration = d.incident.Generation
 				d.teardown(context.Now, "scheduled_activity_preempted")
+			}
+			// [FIX_DEFEND_DURING_ACTIVITY 2026-09-03] Hoạt động theo lịch giành
+			// quyền trên SỰ VỤ TOÀN HẠM ĐỘI — đi cứu đồng bang ở bản đồ khác —
+			// chứ KHÔNG giành quyền trên phản xạ "đang bị đánh thì đánh lại".
+			//
+			// Chốt vận hành §6.6: trên đường tham gia hoạt động mà gặp địch thì
+			// dừng tuyến, PK ngay. Client cũng đúng như thế: AutoAi::RunAutoAttack
+			// (kautoai.cpp:454-462) lấy GetLastDamageNpcIdx() làm mục tiêu TRƯỚC
+			// cả vòng quét, và không có nhánh nào hỏi "đang bận hoạt động không".
+			//
+			// Nhánh này còn giữ luôn việc TRẢ CHẾ ĐỘ PK (reconcilePKRestore nằm
+			// trong reconcileRetaliation). Bỏ qua nó nghĩa là một nhân vật đã bật
+			// PK Bang lúc bị đánh sẽ mang chế độ đó tới hết phiên khi cửa sổ Tống
+			// Kim mở — đúng lỗi đã thấy ngày 03/09/2026: char_id=460af0f38a1a
+			// SELF_DEFENSE_PK_RESTORE_ARMED lúc 20:30:34 rồi không bao giờ có
+			// _SENT, trong khi cả 5 đồng đội đã _DONE lúc 20:32:49.
+			if evaluation, handled := d.reconcileRetaliation(context); handled {
+				return evaluation
 			}
 			return taskNotApplicable("phase7_activity_has_priority")
 		}

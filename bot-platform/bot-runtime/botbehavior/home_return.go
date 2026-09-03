@@ -310,8 +310,10 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	//
 	// Xem Onboarder.WaitingForSnapshot. Các bước khởi tạo THẬT — đã mở hộp thoại,
 	// đã gửi gói — vẫn thắng cổng này như cũ.
-	if b.training != nil && b.training.OwnsDestination() &&
-		(!b.onboardingProgressionBlocked() || b.onboarder.WaitingForSnapshot()) {
+	// [FIX_WAIT_READY_KHONG_CHAN_DANH 2026-09-03] Vế "|| WaitingForSnapshot()"
+	// đã chuyển vào chính onboardingProgressionBlocked, nên bỏ ở đây để một sự
+	// thật chỉ còn một chỗ hỏi.
+	if b.training != nil && b.training.OwnsDestination() && !b.onboardingProgressionBlocked() {
 		return taskParked("training_route_owns_destination")
 	}
 	// Vừa tới map này thì chưa được đi ngay. Xem ghi chú ở homeReturnMapSettle.
@@ -340,7 +342,7 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	// Cùng một lý do với cổng ngay trên: bước wait_ready không được miễn khoảng
 	// lặng sau khi đổi map, nếu không mỗi lần bàn giao GameServer lại mở đúng cái
 	// van gây dao động mà khoảng lặng này sinh ra để đóng.
-	if (!b.onboardingProgressionBlocked() || b.onboarder.WaitingForSnapshot()) &&
+	if !b.onboardingProgressionBlocked() &&
 		!homeTransaction && !b.mapChangedAt.IsZero() &&
 		context.Now.Before(b.mapChangedAt.Add(homeReturnMapSettle)) {
 		return TaskEvaluation{Status: TaskStatusCooldown,

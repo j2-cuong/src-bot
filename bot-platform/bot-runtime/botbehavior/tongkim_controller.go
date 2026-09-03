@@ -139,6 +139,18 @@ type TongKimController struct {
 	// rearCampSince là lần đầu bot quan sát thấy mình đứng trong Hậu Doanh.
 	// Đó là mốc đo cho hạn nghỉ 5 giây của cổng; xem tongKimGateRestReady.
 	rearCampSince time.Time
+
+	// [FIX_REAR_CAMP_SELF_TEAM 2026-09-03] Mốc và bộ đếm cho đường TỰ LẬP ĐỘI
+	// trong Hậu Doanh. Xem rearCampTeamCreateDue.
+	//
+	// rearCampNoTeamSince là lần đầu bot thấy mình đứng trong Hậu Doanh mà
+	// KHÔNG có tổ đội. Đây là mốc của quãng nhường cho lời mời của đội trưởng
+	// cấu hình, không phải một hạn chung.
+	rearCampNoTeamSince time.Time
+	// rearCampCreateSentAt / rearCampCreateAttempts là nhịp lùi của gói lập đội.
+	// Server có thể im lặng, nên phải có trần chứ không gửi mãi.
+	rearCampCreateSentAt   time.Time
+	rearCampCreateAttempts int
 }
 
 func NewTongKimController(bot *Bot, send Sender) *TongKimController {

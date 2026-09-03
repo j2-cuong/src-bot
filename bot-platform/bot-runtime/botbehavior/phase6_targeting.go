@@ -432,6 +432,38 @@ func (b *Bot) phase6PartyMemberNpcID(npcID uint32) bool {
 // phase6ApplyHostilePlayerPolicy evaluates all visible player candidates under
 // one read lock. Combat target scans are frequent and a per-candidate RLock
 // causes needless contention when many bots share the same party registry.
+// phase6OnActivityBattleground cho biết nhân vật ĐANG ĐỨNG trên bản đồ chiến
+// trường của đúng hoạt động đang chạy.
+//
+// [FIX_ACTIVITY_HOSTILITY 2026-09-03] Đây là bằng chứng thay thế cho
+// ActivityBinding khi Director chưa kịp bind. Đứng trên map 1638 giữa giờ Tống
+// Kim là một sự thật không thể nhầm: chính server đã dịch chuyển nhân vật vào
+// đó. Bắt nó chờ thêm một cái binding của bộ điều phối phía bot mới cho đánh là
+// dựng một cổng mà server không hề có — và log 03/09/2026 cho thấy cái binding
+// đó KHÔNG BAO GIỜ tới: 320/320 dòng PHASE7_ACTIVITY_STATE mang
+// has_binding=false trong khi 298 nhân vật đã đứng sẵn trên map 1638.
+//
+// Săn boss chưa có mốc bản đồ tĩnh: map của boss do thông báo trong game quyết
+// định lúc chạy. Nó vẫn nằm trong họ hoạt động ở allowActivityHostility nên
+// đường bind thường vẫn mở cổng cho nó; chỉ là chưa có đường dự phòng theo bản
+// đồ. Ghi ra đây để lần sau không tưởng là đã phủ hết.
+func (b *Bot) phase6OnActivityBattleground(snapshot ServerSnapshot) bool {
+	if b == nil || b.world == nil {
+		return false
+	}
+	mapID := b.world.MapTemplateID()
+	if mapID == 0 {
+		return false
+	}
+	switch snapshot.Event.ActivityType {
+	case ActivityTongKim:
+		return mapID == tongKimBattleMapID
+	case ActivityBHD:
+		return baiHuTangMap(mapID)
+	}
+	return false
+}
+
 func (b *Bot) phase6ApplyHostilePlayerPolicy(candidates []gscombat.TargetCandidate,
 	leaderHit uint32, leaderHitValid bool, defenseTarget uint32, defenseTargetValid bool,
 	allowRelationHostility bool, now time.Time) {
@@ -658,13 +690,37 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 			}
 		}
 	}
+	// [FIX_ACTIVITY_HOSTILITY 2026-09-03] TRONG GIỜ HOẠT ĐỘNG THÌ KHÔNG CÒN
+	// LUYỆN CÔNG, nên cổng dưới đây là ĐƯỜNG DUY NHẤT mở quyền đánh người chơi.
+	//
+	// Hai chỗ hỏng, cả hai đều đo được trên log 03/09/2026:
+	//
+	// 1. THIẾU SĂN BOSS. Danh sách chỉ có Tống Kim và Bạch Hổ Đường, trong khi
+	//    vận hành chạy ba hoạt động. Giờ săn boss server ép cả map sang Đồ Sát
+	//    (map.lua, xem MEMORY §giờ boss), tức mọi bot khác bang là địch hợp lệ
+	//    của nhau — mà bot vẫn cấm nhau vì WORLD_BOSS không nằm trong cổng này.
+	//
+	// 2. ĐÒI BINDING HOÀN CHỈNH. Trong 320/320 dòng PHASE7_ACTIVITY_STATE của
+	//    lượt Tống Kim 03/09, has_binding=false và phase=IDLE — nên cả
+	//    ActivityGate==EventActive lẫn ActivityBinding.Complete() đều sai, cổng
+	//    không bao giờ mở, và 298 nhân vật cùng đứng trên map 1638 chạy xuyên
+	//    qua nhau. Chốt "đang ở bản đồ chiến trường của đúng hoạt động đang
+	//    chạy" là bằng chứng ĐỦ MẠNH và luôn có, không phụ thuộc vào việc
+	//    Director có kịp bind hay không.
+	//
+	// An toàn KHÔNG đổi: ba lưới lọc bên dưới vẫn nguyên vẹn —
+	// playerRelationAllowsTarget (cùng tộc/bang/liên minh/tổ đội, người luyện
+	// công, tân thủ), phase6CurrentCampHostility (cùng phe), và dây xích/tầm
+	// với. Cổng này chỉ thôi bắt bot đứng nhìn kẻ mà server đã xếp là địch.
+	activityHostilityFamily := snapshot.Event.ActivityType == ActivityTongKim ||
+		snapshot.Event.ActivityType == ActivityBHD ||
+		snapshot.Event.ActivityType == ActivityWorldBoss
 	allowActivityHostility := snapshot.Event.Active && snapshot.Event.ActivityKnown &&
-		snapshot.Event.ActivityGate == ActivityGateEventActive &&
-		snapshot.Event.ActivityBinding.Complete() &&
-		(snapshot.Event.ActivityType == ActivityTongKim &&
-			snapshot.Event.ActivityBinding.Type == ActivityTongKim ||
-			snapshot.Event.ActivityType == ActivityBHD &&
-				snapshot.Event.ActivityBinding.Type == ActivityBHD)
+		activityHostilityFamily &&
+		(snapshot.Event.ActivityGate == ActivityGateEventActive &&
+			snapshot.Event.ActivityBinding.Complete() &&
+			snapshot.Event.ActivityBinding.Type == snapshot.Event.ActivityType ||
+			b.phase6OnActivityBattleground(snapshot))
 	// CHÍNH MÌNH ĐANG BẬT PK thì bảng quan hệ được quyền quyết định, không cần
 	// đợi bị đánh trước.
 	//

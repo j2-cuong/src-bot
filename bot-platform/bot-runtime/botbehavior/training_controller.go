@@ -1658,8 +1658,25 @@ func (c *TrainingController) resolveDestination(level uint8, now time.Time,
 		return fallback, fallbackOK
 	}
 	c.fallbackSpotLogged = false
-	if revision != c.spotRevision || !sameTrainingSpots(c.spots, spots) {
+	// [FIX_BOARD_REVISION_EDGE 2026-09-03] Số hiệu bản chia là của CẢ BẢNG, còn
+	// applySpotPlan là việc của RIÊNG PT NÀY.
+	//
+	// Một PT khác vừa lên bãi làm số hiệu đổi, và trước đây điều đó kéo cả 300
+	// bot chạy lại applySpotPlan rồi ghi một dòng TRAINING_SPOT_PLAN — dù phần
+	// chỗ đứng của chính chúng không suy suyển. Đó là fan-out chéo PT: chi phí
+	// bằng TÍCH (số lần bảng đổi × số bot), nên tăng theo bình phương quy mô.
+	//
+	// Đo trên hạm đội đang chạy 03/09/2026 (pid 22836): 8.148/9.125 dòng (89%)
+	// mang `kept_previous=true`, và nhịp tăng 17 → 3.141 dòng/phút trong 7 phút.
+	//
+	// Phần chỗ đứng không đổi thì chỉ cần ghi nhận số hiệu mới và im lặng: mọi
+	// trạng thái khác (con trỏ chỗ đứng, đồng hồ đứng bãi) phải giữ nguyên,
+	// đúng như nhánh `kept_previous` của applySpotPlan vẫn làm.
+	switch {
+	case !sameTrainingSpots(c.spots, spots):
 		c.applySpotPlan(spots, revision, now)
+	case revision != c.spotRevision:
+		c.spotRevision = revision
 	}
 	cursor := c.spotCursor
 	// Follower dùng chung con trỏ do đội trưởng công bố, nếu không thì cả PT tản

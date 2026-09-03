@@ -78,7 +78,23 @@ func localEnvironmentKeyAllowed(key string) bool {
 		// được nó qua môi trường. Thiếu khoá này trong allowlist thì botlog luôn
 		// thấy 0 và không bao giờ hạ mức — xem ghi chú ở configureRuntimeShard.
 		"BOT_FLEET_MAX_ACTIVE_BOTS",
-		"BOT_GOMAXPROCS", "BOT_GOMEMLIMIT_MB":
+		"BOT_GOMAXPROCS", "BOT_GOMEMLIMIT_MB",
+		// [FIX_PPROF_ENV_ALLOWLIST 2026-09-03] Cổng pprof là khoá CHẨN ĐOÁN,
+		// đúng loại mà hàm này nhận ("Only deployment and diagnostics keys").
+		//
+		// Thiếu nó ở đây thì đặt BOT_PPROF_ADDR trong loginprobe.env KHÔNG BAO
+		// GIỜ có tác dụng: dòng bị đẩy sang nhánh `default` rồi vứt kèm
+		// ENV_FILE_IGNORED, và startPprofServer đọc os.Getenv ra chuỗi rỗng nên
+		// im lặng không mở cổng nào. Người vận hành làm đúng mọi thứ mà vẫn
+		// không có gì lắng nghe — không có triệu chứng nào ngoài một dòng
+		// stderr dễ trôi.
+		//
+		// Cả hai chỗ tài liệu đều chỉ sang đây: khối chú thích của chính
+		// loginprobe.env và tools/loginprobe/pprof.go:15. Đo 03/09/2026: tiến
+		// trình pid 22836 chạy với BOT_PPROF_ADDR=127.0.0.1:6170 đã bỏ comment
+		// mà chỉ lắng nghe cổng admin 18080; curl tới 6170 trả connection
+		// refused.
+		"BOT_PPROF_ADDR":
 		return true
 	default:
 		return false

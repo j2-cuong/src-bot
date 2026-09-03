@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"kiemthe/bot-platform/bot-runtime/gsteam"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
 
@@ -103,8 +104,39 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 		//
 		// Đây cũng là lý do bot đứng im lúc 21:00: cổng "chờ giờ mở PK" nằm
 		// PHÍA SAU cổng này, nên nó chưa bao giờ được chạm tới.
+		// [FIX_REAR_CAMP_SELF_TEAM 2026-09-03] KHÔNG CHỜ SUÔNG NỮA — TỰ LẬP ĐỘI.
+		//
+		// Khối chú thích ngay trên vẫn đúng về Ý ĐỊNH (giữ PT cấu hình), nhưng
+		// nó dựa trên một tiền đề SAI: rằng đội chỉ cần "chờ" là hiện lại. Vận
+		// hành đã chỉ ra sự thật: VÀO TỐNG KIM LÀ KHÔNG CÒN TỔ ĐỘI, server giải
+		// tán, nên phải LẬP LẠI. Chờ một thứ đã bị xoá thì chờ mãi.
+		//
+		// Đo trên log 03/09/2026: 3.845 dòng TONG_KIM_REAR_CAMP_GATE_BLOCKED,
+		// 295 nhân vật, và 3.845/3.845 mang team_size=0 — không phải "đồng đội
+		// chưa tới" mà là "chính mình không có đội nào". Chỉ 60 nhân vật ra nổi
+		// Hậu Doanh. waited_seconds p50=0 nên cổng chặn ngay từ nhịp đầu.
+		//
+		// CHỐT THẬT CỦA SERVER, đọc nguyên văn từ
+		// mission/battle/battle_trap.lua:68-93 (_BaseToOuter):
+		//   - dòng 69-73: chỉ đòi `me.GetTeamMemberList()` KHÁC NIL;
+		//   - dòng 76-85: cấm hai thành viên TRÙNG CẢ nFaction LẪN nRouteId;
+		//   - dòng 87-93: khối đòi tổ đội đông hơn ĐÃ BỊ COMMENT OUT.
+		// Nghĩa là MỘT TỔ ĐỘI MỘT NGƯỜI CŨNG QUA CỔNG, và PT cấu hình 6 người
+		// vốn đã khác môn phái/tuyến từng người nên vế thứ hai không bao giờ
+		// vướng.
+		//
+		// Vì vậy: đội trưởng cấu hình lập đội NGAY (để còn chỗ cho đồng đội vào
+		// bằng lời mời — đường đó vẫn chạy: 220 TEAM_JOINED trên chiến trường).
+		// Thành viên vẫn ưu tiên chờ lời mời, nhưng có ĐÁY: hết quãng chờ mà
+		// vẫn chưa ai mời thì tự lập đội của mình rồi ra trận. Đứng trong Hậu
+		// Doanh không ghi được điểm nào.
 		if !controller.tongKimInParty() {
 			controller.noteRearCampGateBlocked(context.Now)
+			if controller.rearCampTeamCreateDue(context.Now) {
+				return TaskEvaluation{Status: TaskStatusReady,
+					TriggerReason:  "tong_kim_rear_camp_create_team",
+					RequiredLeases: []LeaseKind{LeaseAction}}
+			}
 			return TaskEvaluation{Status: TaskStatusWaitingExternal,
 				TriggerReason:  "tong_kim_gate_requires_party",
 				BlockReason:    "rear_camp_gate_needs_team",
@@ -187,6 +219,29 @@ func (controller *TongKimController) tongKimFollowOwnsMovement(now time.Time) bo
 	if bot.team == nil || bot.world == nil {
 		return false
 	}
+	// [FIX_TK_FOLLOW_NOT_RUNNING 2026-09-03] KHÔNG NHƯỜNG LÀN CHO MỘT TASK
+	// KHÔNG CHẠY.
+	//
+	// Đây là hai thước đo lệch nhau (§5.2): nhánh này tuyên bố "hệ follow sở
+	// hữu việc di chuyển", trong khi bộ lập lịch KHÔNG chạy FOLLOW_LEADER trong
+	// giờ hoạt động. Thành viên buông tuyến của mình, không ai lái, nằm im.
+	//
+	// Đo trên log 03/09/2026, cửa sổ trận đã mở (21:00–21:02):
+	//   - FOLLOW_LEADER sinh ĐÚNG 0 dòng log;
+	//   - bot có đội trên map 1638 có 149 dòng BOT_STATS mang movement_owner
+	//     RỖNG (chỉ 46 dòng có FUTURE_TK_MOVE);
+	//   - và bảng chéo nói hết: không-đội thì 207/207 (100%) đi được tuyến,
+	//     có-đội thì 50/91 đứng im.
+	// Nghĩa là chính CÁI ĐỘI làm thành viên đứng im, không phải địa hình hay
+	// cổng giờ.
+	//
+	// Hỏi thẳng bộ lập lịch thay vì đoán: task không đăng ký, hoặc đang ở
+	// NOT_APPLICABLE/PARKED, thì nó sẽ không đưa ai đi đâu cả — lúc đó thành
+	// viên phải tự lái tuyến của mình. Còn khi follow thật sự chạy thì luật cũ
+	// giữ nguyên: bám đội trưởng, không xé đội hình.
+	if !controller.followLeaderTaskRunnable() {
+		return false
+	}
 	if leader, ok := visibleTeamLeader(bot.world, bot.team,
 		tongKimLeaderFallbackAfter, now); ok && leader.ID != 0 {
 		controller.followerLeaderLostSince = time.Time{}
@@ -197,6 +252,27 @@ func (controller *TongKimController) tongKimFollowOwnsMovement(now time.Time) bo
 		return true
 	}
 	return now.Sub(controller.followerLeaderLostSince) < tongKimLeaderLostGrace
+}
+
+// followLeaderTaskRunnable cho biết task FOLLOW_LEADER có thật sự đưa nhân vật
+// đi được trong nhịp này không.
+//
+// [FIX_TK_FOLLOW_NOT_RUNNING 2026-09-03] Chưa đăng ký thì chắc chắn không.
+// Đăng ký rồi mà đang NOT_APPLICABLE hoặc PARKED thì nó cũng không nhận lượt —
+// và nhường làn cho nó lúc đó là tự khoá chân mình.
+func (controller *TongKimController) followLeaderTaskRunnable() bool {
+	if controller == nil || controller.bot == nil || controller.bot.scheduler == nil {
+		return false
+	}
+	state, registered := controller.bot.scheduler.State(TaskIDFollowLeader)
+	if !registered {
+		return false
+	}
+	switch state.Status {
+	case TaskStatusNotApplicable, TaskStatusParked:
+		return false
+	}
+	return true
 }
 
 // tongKimIsTeamLeader cho biết nhân vật này có phải ĐỘI TRƯỞNG cấu hình không.
@@ -299,6 +375,17 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 	}
 
 	if tongKimInRearCamp(camp, position) {
+		// [FIX_REAR_CAMP_SELF_TEAM 2026-09-03] Chưa có đội thì lập đội TRƯỚC,
+		// đừng đi tới cổng: không có đội thì cổng chỉ trả một hộp thoại rồi thôi.
+		if !controller.tongKimInParty() {
+			if controller.rearCampTeamCreateDue(context.Now) {
+				return controller.stepRearCampCreateTeam(context.Now)
+			}
+			return TaskStepResult{Status: TaskStatusWaitingExternal,
+				TriggerReason:  "tong_kim_gate_requires_party",
+				BlockReason:    "rear_camp_gate_needs_team",
+				NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
+		}
 		// ĐÍCH LÀ Ô TRAP, KHÔNG PHẢI ĐẠI DOANH.
 		//
 		// Cổng chỉ mở khi nhân vật GIẪM LÊN một ô trap. Nhắm vào Đại Doanh rồi
@@ -524,6 +611,98 @@ func (controller *TongKimController) noteRearCampGateBlocked(now time.Time) {
 		"map_id", controller.bot.world.MapTemplateID(),
 		"hint", "battle_trap.lua:_BaseToOuter doi GetTeamMemberList() khong rong",
 		"outbound", false)
+}
+
+// [FIX_REAR_CAMP_SELF_TEAM 2026-09-03] Hằng số của đường tự lập đội.
+const (
+	// tongKimRearCampInviteGrace là quãng NHƯỜNG cho lời mời của đội trưởng
+	// cấu hình trước khi một thành viên tự lập đội riêng.
+	//
+	// Đường mời có chạy thật — 220 dòng TEAM_JOINED trên chiến trường
+	// 03/09/2026 — nên phải cho nó cơ hội trước, nếu không mỗi người một đội
+	// một mình và PT cấu hình tan luôn. Nhưng nó KHÔNG được là hạn vô hạn:
+	// 3.845 lần chặn / 295 nhân vật là cái giá của việc chờ mãi.
+	//
+	// 20 giây: dài hơn một vòng mời-đáp (lời mời sống 180-360 giây phía server,
+	// nhịp trả lời của bot tính bằng giây) và vẫn còn kịp trong một trận 45 phút.
+	tongKimRearCampInviteGrace = 20 * time.Second
+	// tongKimRearCampCreateGap là nhịp lùi giữa hai gói lập đội.
+	tongKimRearCampCreateGap = 8 * time.Second
+	// tongKimRearCampCreateAttempts là TRẦN số lần gửi. Server im lặng thì
+	// dừng, không quay vòng mãi — §4 checklist chống spam.
+	tongKimRearCampCreateAttempts = 3
+)
+
+// rearCampTeamCreateDue trả lời: đã tới lúc TỰ gửi gói lập tổ đội chưa?
+//
+// Đội trưởng cấu hình: NGAY. Nó là người phải dựng đội để đồng đội có chỗ vào,
+// nên không có lý do gì để nó chờ ai.
+//
+// Thành viên: nhường tongKimRearCampInviteGrace cho lời mời của đội trưởng
+// trước đã. Hết quãng đó mà vẫn chưa vào được đội nào thì tự lập — server chỉ
+// đòi GetTeamMemberList() khác nil (battle_trap.lua:69-73), và khối đòi đội
+// đông hơn ở dòng 87-93 đã bị comment out, nên một đội một người là hợp lệ.
+// Vào trận đánh được vẫn hơn đứng trong Hậu Doanh ghi 0 điểm.
+func (controller *TongKimController) rearCampTeamCreateDue(now time.Time) bool {
+	if controller == nil || controller.bot == nil || controller.bot.team == nil {
+		return false
+	}
+	// Chưa biết trạng thái đội thì CHƯA kết luận là không có đội. Đây đúng là
+	// bẫy "chưa biết ≠ không có": log 03/09 có 127 dòng
+	// TEAM_SNAPSHOT_ASSUMED_SOLO reason=apply_info_no_response.
+	if !controller.bot.team.SnapshotKnown() {
+		return false
+	}
+	if controller.rearCampNoTeamSince.IsZero() {
+		controller.rearCampNoTeamSince = now
+	}
+	if !controller.tongKimIsTeamLeader() &&
+		now.Sub(controller.rearCampNoTeamSince) < tongKimRearCampInviteGrace {
+		return false
+	}
+	if controller.rearCampCreateAttempts >= tongKimRearCampCreateAttempts {
+		return false
+	}
+	if !controller.rearCampCreateSentAt.IsZero() &&
+		now.Sub(controller.rearCampCreateSentAt) < tongKimRearCampCreateGap {
+		return false
+	}
+	return true
+}
+
+// stepRearCampCreateTeam gửi đúng MỘT gói lập tổ đội rồi lùi nhịp.
+func (controller *TongKimController) stepRearCampCreateTeam(now time.Time) TaskStepResult {
+	bot := controller.bot
+	if bot == nil || bot.send == nil {
+		return TaskStepResult{Status: TaskStatusParked,
+			TriggerReason: "tong_kim_rear_camp_no_sender"}
+	}
+	packet := gsteam.BuildCreate()
+	if err := bot.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason:  "tong_kim_rear_camp_create_throttled",
+				NextEligibleAt: now.Add(tongKimMovePollInterval)}
+		}
+		controller.rearCampCreateAttempts++
+		controller.rearCampCreateSentAt = now
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason:  "tong_kim_rear_camp_create_failed",
+			BlockReason:    err.Error(),
+			NextEligibleAt: now.Add(tongKimRearCampCreateGap)}
+	}
+	controller.rearCampCreateAttempts++
+	controller.rearCampCreateSentAt = now
+	controller.bot.log.Event("TONG_KIM_REAR_CAMP_TEAM_CREATE_SENT",
+		"attempt", controller.rearCampCreateAttempts,
+		"is_configured_leader", controller.tongKimIsTeamLeader(),
+		"waited_seconds", int64(now.Sub(controller.rearCampNoTeamSince).Seconds()),
+		"bytes", len(packet), "outbound", true)
+	return TaskStepResult{Status: TaskStatusWaitingReceipt,
+		TriggerReason:    "tong_kim_rear_camp_create_ack_pending",
+		BlockReason:      "team_create_ack_pending",
+		NextEligibleAt:   now.Add(tongKimRearCampCreateGap),
+		PendingOperation: "tong_kim:rear_camp_team_create"}
 }
 
 func (controller *TongKimController) tongKimInParty() bool {

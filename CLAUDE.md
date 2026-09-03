@@ -201,7 +201,9 @@ Toàn bộ đều đã xảy ra thật trên repo này.
   tin bất kỳ con số nào lấy từ nó. Luôn đếm trên **cả 4 file**.
 - `bot_id` là **lượt vào game**, không phải nhân vật. Đếm nhân vật bằng
   `char_id`.
-- `char_id = md5("<user>|<role>")[:12]`, băm lại từ `data_account.txt`.
+- `char_id = md5(lower("<user>") + "|" + lower("<role>"))[:12]` — **phải hạ chữ
+  thường cả hai vế** (`tools/loginprobe/session.go:340`). Bỏ `lower()` thì khớp
+  0/960. Băm lại từ `data_account.txt`.
 - Sự kiện `detail` bị lấy mẫu — đếm được 0 KHÔNG có nghĩa là không xảy ra.
 - Sự kiện `ORG_*` gắn `bot_id` của tiến trình Coordinator dùng chung → lọc theo
   `kin=` / `tong=`, đừng lọc theo `char_id`.
