@@ -79,6 +79,13 @@ func localEnvironmentKeyAllowed(key string) bool {
 		// thấy 0 và không bao giờ hạ mức — xem ghi chú ở configureRuntimeShard.
 		"BOT_FLEET_MAX_ACTIVE_BOTS",
 		"BOT_GOMAXPROCS", "BOT_GOMEMLIMIT_MB",
+		// [FIX_GOGC_ENV_ALLOWLIST 2026-09-04] BOT_GOGC là núm điều chỉnh đứng cạnh
+		// hai khóa trên trong cùng một hàm (configureShardProcessRuntime,
+		// shard.go:417) và được loginprobe.env tài liệu hóa, nhưng thiếu ở đây thì
+		// dòng trong env rơi sang nhánh default rồi bị vứt kèm ENV_FILE_IGNORED —
+		// đúng cái bẫy của [FIX_PPROF_ENV_ALLOWLIST] ngay bên dưới. Không có nó thì
+		// mỗi lần quét GOGC để đo CPU phải sửa code và build lại.
+		"BOT_GOGC",
 		// [FIX_PPROF_ENV_ALLOWLIST 2026-09-03] Cổng pprof là khoá CHẨN ĐOÁN,
 		// đúng loại mà hàm này nhận ("Only deployment and diagnostics keys").
 		//

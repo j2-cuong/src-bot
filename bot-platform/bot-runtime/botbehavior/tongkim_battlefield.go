@@ -172,7 +172,26 @@ type tongKimLane struct {
 }
 
 // tongKimLanes là ba cánh quân của mỗi phe, theo đúng thứ tự vận hành cung cấp.
-// Tổng Weight của mỗi phe là 4, tức 25% / 50% / 25%.
+//
+// [FIX_TK_LANE_EVEN 2026-09-04] BA CÁNH CHIA ĐỀU, KHÔNG CÒN DỒN CỬA GIỮA.
+//
+// Bản trước đặt Weight 1/2/1 (25% / 50% / 25%). Đo trên log 04/09/2026, cửa sổ
+// trận 21:00-21:03, đếm theo char_id RIÊNG BIỆT:
+//
+//	camp=1 (Tống)  cua_chinh 77   ngach_1 36   ngach_2 36
+//	camp=2 (Kim)   cua_chinh 76   ngach_1 36   ngach_2 36
+//
+// Tức cửa giữa gánh 52% quân còn mỗi cánh 24% — đúng con số mà tỉ lệ 1/2/1 sinh
+// ra, và đúng hiện tượng vận hành báo: "đi có 1 cổng giữa, 2 cánh lọt không ai
+// đi". (Bảng trên cũng cho thấy chỉ số cánh KHÔNG lệch giữa hai phe: bản sửa
+// FIX_TK_LANE_ALIAS bên dưới đã gỡ xong lỗi mỗi phe mất một cánh.)
+//
+// Dồn nửa quân vào một cửa còn kéo theo hai cái giá đo được: cùng một cụm điểm
+// đến nên nhân vật đứng chồng nhau (CLAUDE.md §6.11), và 77 người cùng đi một
+// hành lang thì hàng đợi di chuyển 16 ô của server phải xếp lốp — trong khi hai
+// cánh trống.
+//
+// Tổng Weight của mỗi phe nay là 3, tức 1/3 mỗi cánh.
 var tongKimLanes = map[uint8][]tongKimLane{
 	tongKimCampSong: {
 		{Name: "ngach_1", Weight: 1, Waypoints: []mapdata.Cell{
@@ -180,7 +199,7 @@ var tongKimLanes = map[uint8][]tongKimLane{
 			{X: 1793, Y: 2941}, {X: 1744, Y: 2939}, {X: 1697, Y: 2959}, {X: 1664, Y: 2991},
 			{X: 1631, Y: 3056}, {X: 1662, Y: 3096},
 		}},
-		{Name: "cua_chinh", Weight: 2, Waypoints: []mapdata.Cell{
+		{Name: "cua_chinh", Weight: 1, Waypoints: []mapdata.Cell{
 			{X: 1907, Y: 2852}, {X: 1873, Y: 2880}, {X: 1843, Y: 2923}, {X: 1808, Y: 2953},
 			{X: 1777, Y: 2983}, {X: 1737, Y: 3023}, {X: 1714, Y: 3054}, {X: 1691, Y: 3078},
 			{X: 1662, Y: 3096},
@@ -197,7 +216,7 @@ var tongKimLanes = map[uint8][]tongKimLane{
 			{X: 1782, Y: 2950}, {X: 1812, Y: 2915}, {X: 1800, Y: 2849}, {X: 1838, Y: 2803},
 			{X: 1873, Y: 2765}, {X: 1913, Y: 2775}, {X: 1950, Y: 2803},
 		}},
-		{Name: "cua_chinh", Weight: 2, Waypoints: []mapdata.Cell{
+		{Name: "cua_chinh", Weight: 1, Waypoints: []mapdata.Cell{
 			{X: 1700, Y: 3069}, {X: 1724, Y: 3041}, {X: 1751, Y: 3013}, {X: 1789, Y: 2971},
 			{X: 1819, Y: 2940}, {X: 1850, Y: 2912}, {X: 1884, Y: 2877}, {X: 1915, Y: 2845},
 			{X: 1946, Y: 2807},
@@ -240,6 +259,8 @@ func tongKimLaneForTeam(camp uint8, teamNumber uint16) (tongKimLane, bool) {
 	//	Nhóm%4=0 -> Kim   72 vai      Nhóm%4=1 -> Tống  78 vai
 	//	Nhóm%4=2 -> Kim   77 vai      Nhóm%4=3 -> Tống  72 vai
 	//
+	// (Trọng số hồi đó là 1+2+1 = 4; nay là 1+1+1 = 3, xem FIX_TK_LANE_EVEN.
+	// Lỗi dưới đây không phụ thuộc con số tổng, nên ghi lại nguyên văn số đo.)
 	// Tổng trọng số ba cánh là 4 (1+2+1). Lấy teamNumber%4 nghĩa là phe Tống —
 	// toàn số lẻ — chỉ chạm được slot 1 và 3, còn phe Kim — toàn số chẵn — chỉ
 	// chạm slot 0 và 2. MỖI PHE MẤT ĐÚNG MỘT CÁNH, vĩnh viễn, không phụ thuộc
@@ -248,8 +269,10 @@ func tongKimLaneForTeam(camp uint8, teamNumber uint16) (tongKimLane, bool) {
 	// cua_chinh 4.169 + ngach_1 3.991 và ngach_2 ĐÚNG 0 lần.
 	//
 	// Chia cho 2 trước là gỡ đúng chu kỳ gây trùng: các PT cùng một phe có số
-	// hiệu 1,3,5,7... nên teamNumber/2 chạy 0,1,2,3... liên tục và quét đủ cả
-	// bốn slot, giữ nguyên tỉ lệ 1/4-2/4-1/4 mà vành 4 sinh ra.
+	// hiệu 1,3,5,7... nên teamNumber/2 chạy 0,1,2,3... liên tục và quét đủ mọi
+	// slot. Với vành 3 hiện tại nó cho đúng 1/3 mỗi cánh, và nó vẫn phải giữ
+	// nguyên: bỏ phép chia đi thì phe toàn số chẵn và phe toàn số lẻ lại rơi
+	// vào hai tập slot khác nhau ngay khi tổng trọng số quay về số chẵn.
 	slot := int(teamNumber/2) % total
 	for _, lane := range lanes {
 		if slot < lane.Weight {

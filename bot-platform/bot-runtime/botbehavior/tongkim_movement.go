@@ -94,6 +94,47 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 		// Chưa vào chiến trường: nhiệm vụ gốc lo việc đưa vào, không phải bot.
 		return taskNotApplicable("tong_kim_not_on_battle_map")
 	}
+	// [FIX_TK_TEAM_REBUILD 2026-09-04] LẬP LẠI TỔ ĐỘI ĐI TRƯỚC CỔNG `Self()`.
+	//
+	// VÀO TỐNG KIM LÀ MẤT TỔ ĐỘI, và đó là luật của server chứ không phải lỗi
+	// đường truyền:
+	//
+	//	mission/battle/mission.lua:235  OnJoin  -> pPlayer.TeamApplyLeave()
+	//	mission/battle/mission.lua:255  OnLeave -> me.TeamApplyLeave()
+	//	api/kluaplayer.cpp:12095        -> g_PlayerTeamManager.ApplyTeamDelMember
+	//
+	// (Đối chiếu: Bạch Hổ Đường và bãi boss KHÔNG có lệnh này — `grep` toàn bộ
+	// script chỉ ra Tống Kim, wldh và eventplantform. Vì thế đội lập từ ngoài đi
+	// vào hai hoạt động kia thì còn nguyên, và bot KHÔNG được lập lại ở đó.)
+	//
+	// Nên việc bắt buộc là: ĐỨNG TRONG HẬU DOANH THÌ LẬP LẠI ĐỘI. Đường đó đã
+	// có sẵn ở khối tongKimInRearCamp bên dưới — nhưng nó nằm SAU cổng `Self()`
+	// này, và cổng đó là thứ đã nuốt trọn cả pha báo danh:
+	//
+	//	Đo trên log 04/09/2026, cửa sổ báo danh 20:51:00-20:59:59:
+	//	  FUTURE_TK_MOVE      ĐÚNG 0 dòng log     <- task đứng im cả 9 phút
+	//	  FUTURE_TK_COMBAT    32.136 dòng          <- cùng bot, vẫn chạy bình thường
+	//	  TONG_KIM_REAR_CAMP_GATE_BLOCKED  0 dòng  <- khối lập đội KHÔNG hề chạy
+	//	  in_team=true         299/300 -> 81/300
+	//
+	// `world.Self()` học từ vòng đồng bộ npc round-robin nên rất hay không tới —
+	// cùng bộ log có 10.885/11.136 dòng BOT_STATS mang fight_mode=-1. Thiếu nó
+	// thì hàm này trả WaitingData, một trạng thái ỔN ĐỊNH nên không sinh dòng
+	// log nào, và không ai lập lại đội. Đó là "sửa 8 lần vẫn đứng im ở hậu
+	// doanh".
+	//
+	// LẬP TỔ ĐỘI KHÔNG CẦN BIẾT MÌNH ĐANG ĐỨNG Ở ĐÂU. Nó cần đúng hai điều, và
+	// cả hai đều có sẵn mà không cần `Self()`: đang ở trong pha Tống Kim (chốt
+	// map ngay trên), và server nói mình không có đội (bot.team). Toạ độ chỉ cần
+	// cho việc ĐI TỚI CỔNG, mà việc đó nằm ở dưới.
+	if controller.tongKimInParty() {
+		controller.noteTeamPresent()
+	} else if controller.rearCampTeamCreateDue(context.Now) {
+		return TaskEvaluation{Status: TaskStatusReady,
+			TriggerReason:  "tong_kim_rebuild_team",
+			RequiredLeases: []LeaseKind{LeaseAction}}
+	}
+
 	self, known := bot.world.Self()
 	if !known || self.ID == 0 {
 		return taskWaitingData("tong_kim_self_position_unknown")
@@ -186,6 +227,7 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 	// cổng đúng lúc server còn đang đếm 5 giây của nó.
 	controller.rearCampSince = time.Time{}
 
+
 	// CỔNG GIỜ MỞ PK CHẶN MỌI BƯỚC RA TUYẾN, KHÔNG CHỈ CHẶN KHI ĐANG ĐỨNG TRONG
 	// VÀNH ĐẠI DOANH.
 	//
@@ -201,7 +243,7 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 	// Chốt đặt ở đây, TRƯỚC cả hai nhánh, nên nó là một điều kiện của việc ĐI
 	// chứ không phải một thuộc tính của chỗ đang đứng. Cổng Hậu Doanh nằm ở
 	// trên và không bị chặn: ra Đại Doanh để xếp chỗ là việc phải làm trước giờ.
-	if controller.callback.Phase != "ACTIVE" {
+	if controller.phase() != "ACTIVE" {
 		if bot.mover.Busy() {
 			bot.mover.Stop(context.Now, "tong_kim_pk_not_open")
 		}
@@ -391,6 +433,16 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 			TriggerReason: "tong_kim_move_runtime_unavailable"}
 	}
 	camp := controller.authoritativeCamp()
+	// [FIX_TK_TEAM_REBUILD 2026-09-04] Gửi gói lập đội TRƯỚC cổng `Self()`, đúng
+	// cặp với nhánh cùng nhãn trong tongKimMoveEvaluation. Hai tầng phải hỏi
+	// CÙNG một câu, nếu không reconcile bảo "có việc" mà step bảo "chưa biết
+	// mình ở đâu" và task quay vòng vĩnh viễn (CLAUDE.md §5.2).
+	//
+	// Gói tổ đội không cần toạ độ và không cần làn di chuyển, nên nó nằm trên cả
+	// claimMovementLease.
+	if !controller.tongKimInParty() && controller.rearCampTeamCreateDue(context.Now) {
+		return controller.stepRearCampCreateTeam(context.Now)
+	}
 	self, known := bot.world.Self()
 	if !known || self.ID == 0 {
 		return TaskStepResult{Status: TaskStatusWaitingData,
@@ -732,6 +784,34 @@ func (controller *TongKimController) rearCampTeamCreateDue(now time.Time) bool {
 	return true
 }
 
+// [FIX_TK_TEAM_REBUILD 2026-09-04] noteTeamPresent trả ngân sách lập đội về
+// nguyên vẹn mỗi khi bot THẬT SỰ có đội.
+//
+// MẤT ĐỘI LÀ MỘT SƯỜN, KHÔNG PHẢI MỘT MỨC. Bản trước đếm "đã gửi bao nhiêu gói
+// lập đội" trên toàn bộ trận: hết 3 lần là tụt xuống nhịp 60 giây một gói, và
+// nó không bao giờ hồi lại. Nhưng trong Tống Kim, mất đội KHÔNG phải một sự
+// việc — nó là một chuỗi sự việc riêng biệt, mỗi lần một đồng đội báo danh:
+//
+//	mission/battle/mission.lua:235  mỗi lượt OnJoin gọi TeamApplyLeave() cho
+//	                                CHÍNH người vừa vào
+//
+// Đo trên log 04/09/2026: 242 lượt REGISTER trả JOINED rải suốt 20:50-20:52, và
+// TEAM_MEMBER_LEFT trong ba phút đó là 305 / 404 / 210 dòng. Nghĩa là một PT
+// sáu người bị bào dần từng người, mỗi người một thời điểm khác nhau — và mỗi
+// lần như thế là một sự việc MỚI đáng được cấp lại ngân sách, chứ không phải
+// lần thử lại thứ tư của cùng một thất bại.
+//
+// Vì thế: có đội thì xoá sổ; mất đội lần sau là bắt đầu lại từ đầu, kèm cả
+// quãng nhường lời mời của đội trưởng.
+func (controller *TongKimController) noteTeamPresent() {
+	if controller == nil {
+		return
+	}
+	controller.rearCampNoTeamSince = time.Time{}
+	controller.rearCampCreateAttempts = 0
+	controller.rearCampCreateSentAt = time.Time{}
+}
+
 // [FIX_REAR_CAMP_RETRY_WINDOW 2026-09-04] rearCampCreateBatchExpired cho biết
 // lô gửi vừa rồi đã nghỉ đủ lâu để được cấp lại ngân sách chưa. Thuần đọc.
 func (controller *TongKimController) rearCampCreateBatchExpired(now time.Time) bool {
@@ -809,7 +889,7 @@ func (controller *TongKimController) battlefieldPKModeDue(now time.Time) (uint8,
 	if !known || self.ID == 0 {
 		return 0, false, ""
 	}
-	if controller.callback.Phase == "ACTIVE" {
+	if controller.phase() == "ACTIVE" {
 		if controller.bot.selfDefense != nil &&
 			controller.bot.selfDefense.PKModeConfirmed(gspk.StateCamp) {
 			if controller.campPKConfirmedAt.IsZero() {

@@ -1014,11 +1014,7 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 			X: leaderPosition.X, Y: leaderPosition.Y,
 			Meta: phase6ObservationMeta(true, leaderRevision, generation, leaderObservedAt),
 		},
-		LeaderCurrentCamp: gscombat.Uint8Observation{
-			Value: self.CurrentCamp,
-			Meta: phase6ObservationMeta(self.HasCurrentCamp, self.CurrentCampRevision,
-				generation, self.CurrentCampObservedAt),
-		},
+		LeaderCurrentCamp: b.phase6SelfCurrentCampObservation(self, generation, now),
 		// Cấp của CHÍNH bot lấy từ ảnh chụp nhân vật, không lấy từ entity thế
 		// giới: entity của bản thân học được từ gói đồng bộ npc nên thường
 		// thiếu, mà cổng IsFreshPlayer cần biết chắc cấp mới kết luận được.
@@ -1206,6 +1202,103 @@ func phase6ObservationMeta(known bool, revision, generation uint64, observedAt t
 	}
 }
 
+// Bảng doanh trại của engine, nguyên văn NPCCAMP trong
+// old_src/gameworld/include/api/gamedatadef.h:495-505. Giữ ở mức gói để cổng
+// quan hệ địch và đường lấp doanh trại của nhiệm vụ dùng CHUNG một sự thật.
+const (
+	phase6CampBegin   = uint8(0) // camp_begin  — chưa gia nhập doanh trại nào
+	phase6CampJustice = uint8(1) // camp_justice — phe Tống trong Tống Kim
+	phase6CampEvil    = uint8(2) // camp_evil    — phe Kim trong Tống Kim
+	phase6CampFree    = uint8(4) // camp_free    — đang bật Đồ Sát
+	phase6CampAnimal  = uint8(5) // camp_animal  — dã thú
+	phase6CampEvent   = uint8(6) // camp_event   — doanh trại sự kiện/GM
+)
+
+// [FIX_TK_CAMP_AUTHORITATIVE 2026-09-04] phase6SelfCurrentCampObservation trả
+// doanh trại HIỆN TẠI CỦA CHÍNH BOT cho cổng quan hệ địch.
+//
+// VÌ SAO KHÔNG ĐỌC THẲNG entity của chính mình được:
+//
+// `self.CurrentCamp` chỉ học được từ gói đồng bộ npc, mà server rải vòng tròn
+// mỗi khung hình MỘT npc cho mỗi region. Trên chiến trường Tống Kim với 300
+// người trong vài region, vòng đó rất chậm, và entity của CHÍNH bot thường
+// không bao giờ tới (xem ghi chú "PlayerID của chính bot có thể bằng 0"). Khi
+// thiếu, giá trị đọc ra là 0 = camp_begin.
+//
+// camp_begin KHÔNG phải "chưa biết" đối với bảng quan hệ — nó là một doanh trại
+// THẬT, và luật số 3 của KNpcRelation nói camp_begin ở một trong hai bên nghĩa
+// là ĐỒNG MINH:
+//
+//	knpcrelation.cpp:285 + phase6CurrentCampHostility luật 3
+//
+// Hậu quả đo được trên log 04/09/2026, cửa sổ trận ACTIVE 21:00–21:03 trên map
+// 1638: reject_hostility = 5.687 trên tổng ~10.4k lượt gạch ứng viên — lớn hơn
+// mọi ô khác cộng lại. Không có mục tiêu nào sống sót qua cổng này, nên
+// phase6RotationHaltPlan không bao giờ READY, nên phase6StopApproachWithinCastRange
+// trả inRange=false, nên cổng ra đòn trả "movement_in_progress" /
+// "self_not_stably_stationary" (745 + 217 + 163 dòng = 95% số lượt đứng nhìn).
+// Đó chính là "bot vẫn đi xuyên qua nhau không đánh".
+//
+// NGUỒN THẨM QUYỀN THAY THẾ, và vì sao nó ĐÚNG BẰNG con số server đặt:
+//
+//	mission/mission.lua:277-283  OnJoin -> pPlayer.SetCurCamp(tbCamp[nGroupId])
+//	                                      + DisableChangeCurCamp(1)
+//	mission/battle/mission.lua:100  tbCamp = Battle.NPCCAMP_MAP
+//	mission/battle/define.lua:52    Battle.NPCCAMP_MAP = {1, 2}
+//	gamedatadef.h:496-504           camp_justice = 1, camp_evil = 2
+//
+// Tức: người vào phe Tống (nGroupId 1) được server đặt camp_justice = 1, phe
+// Kim (nGroupId 2) được đặt camp_evil = 2 — ĐÚNG hai con số mà
+// tongKimCampSong/tongKimCampJin đang mang. Và server CẤM đổi sau đó, nên giá
+// trị này không thể lạc hậu trong suốt trận.
+//
+// Vì vậy: còn đứng trên bản đồ chiến trường và nhiệm vụ đã cho biết phe của
+// mình thì phe đó là câu trả lời. Ảnh chụp vẫn được ưu tiên khi nó nói một
+// doanh trại THẬT (khác camp_begin) — server mới là nguồn cuối cùng, đây chỉ
+// là đường lấp lúc gói đồng bộ chưa tới.
+func (b *Bot) phase6SelfCurrentCampObservation(self gsworld.Entity, generation uint64,
+	now time.Time) gscombat.Uint8Observation {
+	observed := gscombat.Uint8Observation{
+		Value: self.CurrentCamp,
+		Meta: phase6ObservationMeta(self.HasCurrentCamp, self.CurrentCampRevision,
+			generation, self.CurrentCampObservedAt),
+	}
+	if observed.Meta.Known && observed.Value != phase6CampBegin {
+		return observed
+	}
+	camp, ok := b.phase6MissionCurrentCamp()
+	if !ok {
+		return observed
+	}
+	return gscombat.Uint8Observation{
+		Value: camp,
+		Meta: gscombat.ObservationMeta{
+			Known: true, Revision: self.CurrentCampRevision,
+			Generation: generation, ObservedAt: now,
+		},
+	}
+}
+
+// phase6MissionCurrentCamp trả doanh trại mà NHIỆM VỤ đang chạy đã gán cho bot,
+// và chỉ trả khi bot còn đứng trên đúng bản đồ của nhiệm vụ đó.
+//
+// Chốt bản đồ là bắt buộc: rời chiến trường thì server gọi OnLeave, khôi phục
+// doanh trại cũ và cho phép đổi lại (mission/mission.lua:509), nên giữ con số
+// của trận sau khi đã ra ngoài là mang một sự thật đã hết hạn đi đánh người.
+func (b *Bot) phase6MissionCurrentCamp() (uint8, bool) {
+	if b == nil || b.tongKim == nil || b.world == nil {
+		return 0, false
+	}
+	if b.world.MapTemplateID() != tongKimBattleMapID {
+		return 0, false
+	}
+	camp := b.tongKim.authoritativeCamp()
+	if camp != tongKimCampSong && camp != tongKimCampJin {
+		return 0, false
+	}
+	return camp, true
+}
+
 // phase6CurrentCampHostility chép đúng KNpcRelation::GenOneRelation của server
 // (old_src/gameworld/coregroup/logic/knpcrelation.cpp:841). Đây là hàm quyết
 // định MÀU THANH MÁU trên giao diện và quyết định Ctrl+F có đánh được hay
@@ -1233,10 +1326,10 @@ func phase6ObservationMeta(known bool, revision, generation uint64, observedAt t
 // thoả sẵn và không cần truyền thêm Kind vào đây.
 func phase6CurrentCampHostility(leaderCurrentCamp, targetCurrentCamp uint8) (bool, bool) {
 	const (
-		campBegin   = uint8(0)
-		campFree    = uint8(4)
-		campAnimal  = uint8(5)
-		campEvent   = uint8(6)
+		campBegin   = phase6CampBegin
+		campFree    = phase6CampFree
+		campAnimal  = phase6CampAnimal
+		campEvent   = phase6CampEvent
 		campMaximum = campEvent
 	)
 	if leaderCurrentCamp > campMaximum || targetCurrentCamp > campMaximum {

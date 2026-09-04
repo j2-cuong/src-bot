@@ -312,6 +312,13 @@ type CraftController struct {
 	// on every bot tick.
 	snapshotRevision uint64
 
+	// [FIX_CRAFT_SNAPSHOT_PER_RECIPE 2026-09-04] Ảnh chụp túi đồ dùng chung cho
+	// mọi phép xét công thức, làm mới theo revision của Inventory chứ không theo
+	// nhịp gọi. Xem cachedItems bên dưới để biết số đo bắt buộc phải có ô nhớ này.
+	items         []gsitem.Item
+	itemsRevision uint64
+	itemsLoaded   bool
+
 	goal               *craftGoal
 	selected           CraftRecipe
 	hasSelected        bool
@@ -1492,6 +1499,42 @@ func isPrimaryEquipmentSlot(slot uint8) bool {
 	}
 }
 
+// cachedItems trả về ảnh chụp túi đồ của lượt hiện tại, chỉ chụp lại khi
+// Inventory thật sự đổi (so theo revision, không theo đồng hồ hay theo nhịp gọi).
+//
+// [FIX_CRAFT_SNAPSHOT_PER_RECIPE 2026-09-04] VÌ SAO PHẢI CÓ:
+// hasPreparedEquipmentSlot gọi `c.inventory.Snapshot()` NGAY TRONG ĐẦU VÒNG LẶP
+// của nó, mà bản thân nó lại bị gọi trong bốn vòng lặp duyệt TỪNG công thức
+// (bestEquipmentRecipe:1307, exhaustiveEquipmentRecipes, bestFutureEquipmentRecipe,
+// currentLevelMissingEquipment). Mỗi Snapshot là một lần chép TOÀN BỘ túi đồ rồi
+// sort.Slice lại từ đầu (inventory.go:685), nên chi phí một lần xét "đủ đồ chưa"
+// là O(số công thức × số món × log số món) — và readiness được hỏi lại mỗi nhịp
+// reconcile của mỗi nhân vật.
+//
+// Đo trên hạm đội 300 nhân vật đang chạy 04/09/2026 (pprof, cửa sổ 7 phút):
+// snapshotItemsLocked cấp phát 290,84 GB / tổng 372,29 GB = 78,12% toàn bộ rác
+// của tiến trình (~890 MB/giây), và chiếm 35,86% CPU trong profile 30 giây.
+// Đó là lời giải thích cho "CPU tăng mãi không xuống": số món trong túi chỉ tăng
+// (mở Càn Khôn Bảo Hạp, nhận đồ onboarding) và không bao giờ giảm, nên tích
+// công thức × món cũng chỉ tăng.
+//
+// gsitem đã có sẵn đúng công cụ cho việc này (SnapshotIfChanged/Revision) —
+// đường craft chỉ là chưa dùng.
+func (c *CraftController) cachedItems() []gsitem.Item {
+	if c == nil || c.inventory == nil {
+		return nil
+	}
+	if !c.itemsLoaded {
+		c.items, c.itemsRevision = c.inventory.SnapshotWithRevision()
+		c.itemsLoaded = true
+		return c.items
+	}
+	if items, revision, changed := c.inventory.SnapshotIfChanged(c.itemsRevision); changed {
+		c.items, c.itemsRevision = items, revision
+	}
+	return c.items
+}
+
 func (c *CraftController) hasPreparedEquipmentSlot(recipe CraftRecipe, state gschar.State, future bool) bool {
 	if c == nil || c.inventory == nil {
 		return false
@@ -1504,7 +1547,7 @@ func (c *CraftController) hasPreparedEquipmentSlot(recipe CraftRecipe, state gsc
 	if future {
 		who.Level = 0
 	}
-	for _, item := range c.inventory.Snapshot() {
+	for _, item := range c.cachedItems() {
 		if !gsitem.IsEquipGenre(item.Template.Genre) ||
 			!item.HasSyncFields(gsitem.SyncEquipmentFields) {
 			continue

@@ -405,10 +405,40 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 	// lúc Mover đã rảnh — cổng ra đòn trả đúng "combat_mounted" để nhánh xuống
 	// ngựa nhận việc.
 	if mode == phase6PlanCast {
-		if !character.MountedKnown {
-			return Phase6CastPlan{}, TaskStatusWaitingData, "mount_state_unknown"
-		}
-		if character.Mounted && !phase6CanFightMounted(character.Faction, character.Route, character.Level) {
+		// [FIX_MOUNT_UNKNOWN_NOT_A_GATE 2026-09-04] CHƯA BIẾT MÌNH CÓ CƯỠI NGỰA
+		// KHÔNG THÌ CỨ ĐÁNH.
+		//
+		// Bản trước trả WaitingData và không ra đòn nào. Nhưng "đang cưỡi ngựa"
+		// tự nó KHÔNG cấm thi triển: engine chốt theo TỪNG CHIÊU, bằng cột
+		// HorseLimit —
+		//
+		//	framework/fightskill/knpcskill.cpp:1613-1624
+		//	  case 0: break;                       // không ràng buộc
+		//	  case 1: đòi !GetRideHorse()          // phải xuống ngựa
+		//	  case 2: đòi  GetRideHorse()          // phải đang cưỡi
+		//	include/fightskill/kfightskilltemplate.h:50  m_nHorseLimited
+		//	framework/fightskill/kfightskilltemplate.cpp:67  mặc định 0
+		//
+		// Đếm trên chính bảng của server (gamedata/setting/fightskill/skill.txt,
+		// cột HorseLimit): 1.731 chiêu mang 0 và chỉ 144 chiêu mang 1. Nghĩa là
+		// 92% số chiêu không quan tâm con ngựa, và trạng thái ngựa KHÔNG PHẢI
+		// điều kiện để bắt đầu một vòng chiêu.
+		//
+		// Sai thì server nói ngay, có mã lỗi riêng:
+		// emFIGHTSKILL_USEFAILED_RIDESTATEERR (kfightskillsetting.h:38-58) — và
+		// nhánh xuống ngựa nhận việc ở nhịp sau. Đứng im chờ một gói đồng bộ thì
+		// không có gì nói cho bot biết cả.
+		//
+		// Đo trên log 04/09/2026: 616 lượt PK_IDLE_NO_TARGET mang
+		// block_reason=mount_state_unknown (602 lúc luyện công + 14 lúc báo danh
+		// Tống Kim). Cùng bộ log, ảnh chụp ngựa thiếu là chuyện thường xuyên:
+		// 10.885/11.136 dòng BOT_STATS mang fight_mode=-1, tức bot rất hay không
+		// biết trạng thái của chính mình.
+		//
+		// Cổng CHẮC CHẮN ĐANG CƯỠI giữ nguyên: biết chắc mình trên lưng ngựa và
+		// route có chiêu đòi xuống thì vẫn park để nhánh xuống ngựa chạy.
+		if character.MountedKnown && character.Mounted &&
+			!phase6CanFightMounted(character.Faction, character.Route, character.Level) {
 			return Phase6CastPlan{}, TaskStatusParked, "combat_mounted"
 		}
 	}

@@ -7,16 +7,51 @@ import (
 
 	"kiemthe/bot-platform/bot-runtime/gsactivity"
 	"kiemthe/bot-platform/bot-runtime/gsscript"
+	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
 
 const (
 	tongKimPollInterval    = 500 * time.Millisecond
 	tongKimInspectInterval = 2 * time.Second
-	// Admission and reward transitions stay on the short poll cadence. Once a
-	// role owns an ACTIVE native run, INSPECT is only a heartbeat and must not
-	// make every bot invoke the Lua bridge in the same two-second wave.
-	tongKimActiveInspectMin = 10 * time.Second
-	tongKimActiveInspectMax = 15 * time.Second
+	// [FIX_TK_NATIVE_ACTIVE 2026-09-04] NHỊP HỎI TRONG PHA BÁO DANH.
+	//
+	// Bản trước để 10-15 giây vì gói INSPECT là đường DUY NHẤT biết trận đã bắt
+	// đầu. Nay controller.phase() đọc được mốc mở trận từ hai dấu vết nguyên bản
+	// mà OnTimer_SignupEnd để lại trên chính nhân vật (bị dời ra Đại Doanh, và
+	// m_FightMode bật), nên gói INSPECT chỉ còn là đường dự phòng.
+	//
+	// Vì sao 10-15 giây là quá dày: đo trên log 04/09/2026, cửa sổ báo danh
+	// 20:51:00-20:59:59 với 297 nhân vật cùng chờ, nhịp đó sinh 11.436 lệnh
+	// INSPECT trong 539 giây = 21,2 lệnh/giây. Trần cầu ops của CLAUDE.md §3 là
+	// 8 lệnh mỗi 3 giây cho TOÀN HẠM ĐỘI = 2,67/giây, và mỗi lệnh chạy Lua
+	// trong luồng chính 18 FPS của GameServer.
+	//
+	// 90-150 giây, rải theo băm vai, cho 297 nhân vật ra 297/120 = 2,5 lệnh/giây
+	// — vừa dưới trần. Độ trễ nhận biết mở trận KHÔNG tăng theo: nó nay do hai
+	// dấu vết nguyên bản quyết định, chỉ mất đúng một nhịp lập lịch.
+	tongKimActiveInspectMin = 90 * time.Second
+	tongKimActiveInspectMax = 150 * time.Second
+
+	// [FIX_TK_NATIVE_ACTIVE 2026-09-04] CỬA SỔ SIẾT NHỊP QUANH MỐC MỞ TRẬN.
+	//
+	// Nhịp thưa 90-150 giây ở trên là an toàn CHỈ KHI bằng chứng nguyên bản tới
+	// nơi. Mà chính bộ log này cho thấy ảnh chụp của bản thân bot hay thiếu
+	// (10.885/11.136 dòng BOT_STATS mang fight_mode=-1). Không có lưới thứ hai
+	// thì trường hợp xấu là bot biết trận mở muộn 150 giây — TỆ HƠN bản cũ.
+	//
+	// Server mở trận đúng Battle.TIMER_SIGNUP = GAME_FPS*60*10 sau khi mở báo
+	// danh (mission/battle/define.lua:10), tức ReserveAt + 10 phút. Quanh mốc đó
+	// nhịp siết lại; ngoài nó thì thưa.
+	//
+	// Vì sao không siết về 10-15 giây như bản cũ: cửa sổ này rộng 4 phút chứ
+	// không phải 10, và 25-40 giây cho 297 nhân vật ra 297/32 = 9,3 lệnh/giây
+	// trong 4 phút = ~1.700 lệnh, so với 11.436 lệnh của bản cũ. Bằng chứng
+	// nguyên bản vẫn là đường chính; đây chỉ là lưới đỡ.
+	tongKimStartWatchBefore  = 1 * time.Minute
+	tongKimStartWatchAfter   = 3 * time.Minute
+	tongKimSignupDuration    = 10 * time.Minute
+	tongKimStartInspectMin   = 25 * time.Second
+	tongKimStartInspectMax   = 40 * time.Second
 
 	// tongKimBattleInspectMin/Max là nhịp hỏi lại KHI TRẬN ĐÃ ĐÁNH (pha ACTIVE).
 	// Việc duy nhất còn lại của nó là nhận ra trận đóng, nên nhịp phải thưa hơn
@@ -255,7 +290,7 @@ func (controller *TongKimController) HandleScriptCallback(event gsscript.Callbac
 func (controller *TongKimController) nextActiveInspectAt(callback gsscript.TongKimCallback,
 	window gsactivity.Window, now time.Time) time.Time {
 
-	next := now.Add(controller.activeInspectInterval(callback))
+	next := now.Add(controller.activeInspectInterval(callback, window, now))
 	if window.EndAt.IsZero() {
 		return next
 	}
@@ -291,7 +326,8 @@ func (controller *TongKimController) nextActiveInspectAt(callback gsscript.TongK
 // Nhịp ACTIVE 60-90 giây đưa con số đó về ~4 gói/giây mà vẫn nhận ra trận đóng
 // trong vòng một phút rưỡi, trong khi phần thưởng và lối ra còn được chốt thêm
 // bằng chính callback của server.
-func (controller *TongKimController) activeInspectInterval(callback gsscript.TongKimCallback) time.Duration {
+func (controller *TongKimController) activeInspectInterval(callback gsscript.TongKimCallback,
+	window gsactivity.Window, now time.Time) time.Duration {
 	role := ""
 	if controller != nil && controller.bot != nil {
 		role = controller.bot.role
@@ -299,6 +335,8 @@ func (controller *TongKimController) activeInspectInterval(callback gsscript.Ton
 	minimum, maximum := tongKimActiveInspectMin, tongKimActiveInspectMax
 	if callback.Phase == "ACTIVE" {
 		minimum, maximum = tongKimBattleInspectMin, tongKimBattleInspectMax
+	} else if tongKimNearBattleStart(window, now) {
+		minimum, maximum = tongKimStartInspectMin, tongKimStartInspectMax
 	}
 	hash := fnv.New32a()
 	_, _ = fmt.Fprintf(hash, "tong-kim-active-inspect-v1\x00%s\x00%s\x00%d",
@@ -309,6 +347,17 @@ func (controller *TongKimController) activeInspectInterval(callback gsscript.Ton
 	}
 	steps := uint64(span/time.Millisecond) + 1
 	return minimum + time.Duration(uint64(hash.Sum32())%steps)*time.Millisecond
+}
+
+// tongKimNearBattleStart cho biết bây giờ có đang quanh mốc server mở trận
+// không. Thuần đọc, không trạng thái.
+func tongKimNearBattleStart(window gsactivity.Window, now time.Time) bool {
+	if window.ReserveAt.IsZero() || now.IsZero() {
+		return false
+	}
+	start := window.ReserveAt.Add(tongKimSignupDuration)
+	return !now.Before(start.Add(-tongKimStartWatchBefore)) &&
+		now.Before(start.Add(tongKimStartWatchAfter))
 }
 
 func (controller *TongKimController) observeCallback(callback gsscript.TongKimCallback,
@@ -448,7 +497,7 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 	}
 	if (id == TaskIDFutureTKCombat || id == TaskIDFutureTKReward) && owned &&
 		!window.EndAt.IsZero() && !context.Now.Before(window.EndAt) &&
-		controller.callback.Phase != "CLOSING" && controller.callback.Phase != "RELEASED" &&
+		controller.phase() != "CLOSING" && controller.phase() != "RELEASED" &&
 		(controller.nextPoll.IsZero() || !context.Now.Before(controller.nextPoll)) {
 		return controller.readyAction(window, "tong_kim_owned_run_inspect_after_schedule", "INSPECT")
 	}
@@ -560,7 +609,7 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 				RequiredLeases: []LeaseKind{LeaseAction, LeaseItem},
 				PeriodKey:      window.OccurrenceID}
 		}
-		if controller.callback.Phase == "SELECTED" || controller.callback.Phase == "IDLE" {
+		if controller.phase() == "SELECTED" || controller.phase() == "IDLE" {
 			if controller.callback.Status == "MOVED" {
 				// Đã sang đúng GameServer: nhịp lùi của lượt ĐI đã xong việc.
 				// Trả nó về 0 để nếu sau này phải đi lần nữa (đổi trận, bị đá
@@ -590,14 +639,14 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 		if !controller.bindingOwned() {
 			return taskParked("tong_kim_binding_pending")
 		}
-		if controller.callback.Phase != "ADMISSION" && controller.callback.Phase != "ACTIVE" {
+		if controller.phase() != "ADMISSION" && controller.phase() != "ACTIVE" {
 			return taskParked("tong_kim_waiting_admission")
 		}
 		// Nhiệm vụ gốc KHÔNG đưa ai đi đâu cả — nó thả người chơi xuống Hậu
 		// Doanh rồi để đó. Xem tongkim_movement.go.
 		return controller.tongKimMoveEvaluation(context)
 	case TaskIDFutureTKCombat:
-		if controller.callback.Phase == "ACTIVE" {
+		if controller.phase() == "ACTIVE" {
 			if controller.nextPoll.IsZero() || !context.Now.Before(controller.nextPoll) {
 				return controller.readyAction(window, "tong_kim_active_inspect", "INSPECT")
 			}
@@ -605,7 +654,7 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 				TriggerReason: "tong_kim_combat_active", BlockReason: "phase6_combat_owns_actions",
 				NextEligibleAt: context.Now.Add(tongKimPollInterval), PeriodKey: window.OccurrenceID}
 		}
-		if controller.callback.Phase == "CLOSING" || controller.callback.Phase == "RELEASED" {
+		if controller.phase() == "CLOSING" || controller.phase() == "RELEASED" {
 			return taskDone(window.OccurrenceID, "tong_kim_combat_closed")
 		}
 		// [FIX_TK_ADMISSION_HEARTBEAT 2026-09-03] BÁO DANH XONG VẪN PHẢI HỎI
@@ -629,7 +678,7 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 		//
 		// Nhịp dùng lại nextActiveInspectAt (10-15 giây, rải theo vai) nên
 		// 300 bot không hỏi cùng một khung hình.
-		if controller.callback.Phase == "ADMISSION" && owned {
+		if controller.phase() == "ADMISSION" && owned {
 			if controller.nextPoll.IsZero() || !context.Now.Before(controller.nextPoll) {
 				return controller.readyAction(window, "tong_kim_admission_inspect", "INSPECT")
 			}
@@ -639,7 +688,7 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 		}
 		return taskParked("tong_kim_combat_not_active")
 	case TaskIDFutureTKReward:
-		if controller.callback.Phase == "CLOSING" {
+		if controller.phase() == "CLOSING" {
 			if controller.callback.Status == "REWARD_BLOCKED" &&
 				!controller.retryAt.IsZero() && context.Now.Before(controller.retryAt) {
 				return TaskEvaluation{Status: TaskStatusWaitingExternal,
@@ -649,7 +698,7 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 			}
 			return controller.readyAction(window, "tong_kim_reward_required", "REWARD")
 		}
-		if controller.callback.Phase == "RELEASED" {
+		if controller.phase() == "RELEASED" {
 			return taskDone(window.OccurrenceID, "tong_kim_released")
 		}
 		return taskParked("tong_kim_reward_not_ready")
@@ -768,6 +817,90 @@ func (controller *TongKimController) step(id TaskID, context TaskStepContext) Ta
 		TriggerReason: "tong_kim_request_sent", NextEligibleAt: context.Now.Add(tongKimPollInterval),
 		PeriodKey: window.OccurrenceID, PendingOperation: "tong_kim:" + action,
 		Receipt: action}
+}
+
+// [FIX_TK_NATIVE_ACTIVE 2026-09-04] phase trả pha Tống Kim SAU KHI đã đối chiếu
+// với bằng chứng NGUYÊN BẢN mà server để lại trên chính nhân vật.
+//
+// VẤN ĐỀ: pha chỉ đổi khi một gói INSPECT bay sang Lua rồi bay về.
+//
+// Trận chuyển từ báo danh sang đánh nhau bằng MỘT timer phía server —
+// mission/battle/mission.lua:OnTimer_SignupEnd. Server KHÔNG đẩy sự kiện nào
+// cho client, nên bản trước dựng một nhịp tim hỏi lại mỗi 10-15 giây.
+//
+// Cái giá của nhịp tim đó, đo trên log 04/09/2026 cửa sổ báo danh
+// 20:51:00-20:59:59 (539 giây, 297 nhân vật):
+//
+//	TONG_KIM_REQUEST_SENT action=INSPECT   11.436 lệnh  = 21,2 lệnh/giây
+//	FUTURE_TK_COMBAT READY->WAITING_RECEIPT 10.534 lượt
+//	FUTURE_TK_COMBAT WAITING_RECEIPT->WAITING_EXTERNAL 10.526 lượt
+//	                                       (block_reason=native_battle_not_started)
+//
+// Trần cầu ops ghi trong CLAUDE.md §3 là 8 lệnh mỗi 3 giây cho TOÀN HẠM ĐỘI,
+// tức 2,67 lệnh/giây. 21,2 là vượt 8 lần, và mỗi lệnh chạy Lua TRONG luồng
+// chính 18 FPS của GameServer. Đây là nguồn tải Tống Kim lớn nhất trong phiên,
+// và nó chạy suốt 10 phút chỉ để chờ một mốc giờ.
+//
+// LỜI GIẢI: KHÔNG HỎI NỮA — NHÌN. Cùng cái timer ấy để lại HAI dấu vết nguyên
+// bản trên chính nhân vật, và bot đã đọc được cả hai từ trước:
+//
+//	mission.lua:487  tbBattleInfo.tbCamp:TransTo(pPlayer, "OuterCamp1")
+//	                 -> nhân vật bị dịch chuyển từ Hậu Doanh ra Đại Doanh;
+//	                    tongKimInRearCamp đọc ra ngay ở nhịp kế.
+//	mission.lua:488  tbBattleInfo.pPlayer.SetFightState(1)
+//	                 -> m_FightMode bật, về client qua SyncPlayer
+//	                    (kprotocolmgr.cpp:2447, bySomeFlag & 0x08).
+//
+// Đây đúng là thứ client thật dùng: nó không hỏi server "trận bắt đầu chưa", nó
+// thấy mình vừa bị dời chỗ và vừa rút vũ khí.
+//
+// Gói INSPECT vẫn còn, nhưng tụt xuống vai trò dự phòng chậm: hai dấu vết trên
+// gánh phần độ trễ, nên nhịp hỏi không còn phải chạy dày.
+func (controller *TongKimController) phase() string {
+	if controller == nil {
+		return ""
+	}
+	reported := controller.callback.Phase
+	if reported != "ADMISSION" {
+		return reported
+	}
+	if controller.nativeBattleStarted() {
+		return "ACTIVE"
+	}
+	return reported
+}
+
+// nativeBattleStarted đọc hai dấu vết của OnTimer_SignupEnd. Chỉ cần MỘT là đủ:
+// hai việc đó server làm trong cùng một vòng lặp for, nhưng gói đồng bộ vị trí
+// và gói đồng bộ cờ chiến đấu về tới bot theo hai đường khác nhau.
+func (controller *TongKimController) nativeBattleStarted() bool {
+	bot := controller.bot
+	if bot == nil || bot.world == nil {
+		return false
+	}
+	if bot.world.MapTemplateID() != tongKimBattleMapID {
+		return false
+	}
+	camp := controller.authoritativeCamp()
+	if camp != tongKimCampSong && camp != tongKimCampJin {
+		return false
+	}
+	self, known := bot.world.Self()
+	if !known || self.ID == 0 {
+		return false
+	}
+	// Cờ rút vũ khí: server bật đúng lúc mở trận, và trong Hậu Doanh nó luôn 0
+	// (battle.lua:506 và battle/mission.lua:256 tắt khi tới điểm báo danh).
+	if self.HasFightMode && self.FightMode {
+		return true
+	}
+	if self.PositionRevision == 0 {
+		return false
+	}
+	// Bị dời ra Đại Doanh. Trong pha báo danh KHÔNG có đường nào khác đưa nhân
+	// vật ra khỏi Hậu Doanh: cổng _BaseToOuter chỉ mở khi trận đã bắt đầu
+	// (battle_trap.lua kiểm nBackTime do UpDateBackTime đặt lúc OnTimer_SignupEnd).
+	return !tongKimInRearCamp(camp, mapdata.Point{X: self.Position.X, Y: self.Position.Y})
 }
 
 func (controller *TongKimController) authoritativeCamp() uint8 {
@@ -1001,9 +1134,9 @@ func (controller *TongKimController) BaiHuTangBlockReason() string {
 	if !controller.hasReply {
 		return ""
 	}
-	switch controller.callback.Phase {
+	switch controller.phase() {
 	case "ADMISSION", "ACTIVE", "CLOSING":
-		return "tong_kim_phase:" + controller.callback.Phase
+		return "tong_kim_phase:" + controller.phase()
 	default:
 		return ""
 	}
@@ -1016,7 +1149,7 @@ func (controller *TongKimController) CombatMapID() (int32, bool) {
 	if controller == nil || !controller.hasReply || controller.callback.MapID <= 0 {
 		return 0, false
 	}
-	switch controller.callback.Phase {
+	switch controller.phase() {
 	case "ADMISSION", "ACTIVE", "CLOSING":
 		return controller.callback.MapID, true
 	default:
@@ -1029,7 +1162,7 @@ func (controller *TongKimController) roleBound() bool {
 		controller.callback.Epoch == 0 {
 		return false
 	}
-	switch controller.callback.Phase {
+	switch controller.phase() {
 	case "ADMISSION", "ACTIVE", "CLOSING", "RELEASED":
 		return true
 	default:
@@ -1038,7 +1171,7 @@ func (controller *TongKimController) roleBound() bool {
 }
 
 func (controller *TongKimController) bindingOwned() bool {
-	return controller.roleBound() && controller.callback.Phase != "RELEASED"
+	return controller.roleBound() && controller.phase() != "RELEASED"
 }
 
 func (controller *TongKimController) reset(window gsactivity.Window) {
