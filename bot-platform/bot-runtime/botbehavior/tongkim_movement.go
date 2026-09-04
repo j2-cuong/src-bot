@@ -443,6 +443,12 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 	if !controller.tongKimInParty() && controller.rearCampTeamCreateDue(context.Now) {
 		return controller.stepRearCampCreateTeam(context.Now)
 	}
+	// [FIX_TK_LEADER_ONLY_TEAM 2026-09-04] Đã có đội thì đội trưởng MỜI đồng
+	// đội. Đặt cạnh nhánh lập đội và trước claimMovementLease vì gói mời không
+	// cần toạ độ và không được chiếm làn di chuyển.
+	if controller.rearCampInviteDue(context.Now) {
+		return controller.stepRearCampInvite(context.Now)
+	}
 	self, known := bot.world.Self()
 	if !known || self.ID == 0 {
 		return TaskStepResult{Status: TaskStatusWaitingData,
@@ -493,8 +499,10 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 				BlockReason:    "next_eligible_at",
 				NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
 		}
-		bot.log.Event("TONG_KIM_LEAVE_REAR_CAMP", "camp", camp,
-			"x", gate.X, "y", gate.Y, "target", "gate_trap", "outbound", true)
+		bot.log.Event("TONG_KIM_LEAVE_REAR_CAMP", append([]any{
+			"camp", camp,
+			"x", gate.X, "y", gate.Y, "target", "gate_trap", "outbound", true,
+		}, append(enemySightFields(bot.world), pkTraceFields(bot.world)...)...)...)
 		return bot.movementStepResult("tong_kim_move", context.Now)
 	}
 
@@ -506,6 +514,28 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 		return TaskStepResult{Status: TaskStatusWaitingExternal,
 			TriggerReason:  "tong_kim_follower_follows_leader",
 			BlockReason:    "follow_leader_owns_movement",
+			NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
+	}
+	// [FIX_TK_LANE_WAIT_BATTLE 2026-09-04] RA ĐẠI DOANH RỒI DỪNG. TUYẾN TIẾN
+	// QUÂN CHỈ CHẠY KHI TRẬN ĐÃ MỞ.
+	//
+	// Chốt của vận hành: chưa tới giờ đánh thì chỉ cần rời Hậu Doanh ra Đại
+	// Doanh, không chạy toạ độ chiến đấu. Bản trước không có điều kiện nào về
+	// thời gian trên đường này — hễ ra khỏi Hậu Doanh là lao thẳng vào tuyến,
+	// nên bot đâm ra ngoài vành Đại Doanh rồi bị server kéo lại.
+	//
+	// Đo trên log 04/09/2026 (cửa sổ 20:50:03-20:53:28): 1.838 dòng
+	// TONG_KIM_LANE_ADVANCE trong khi TONG_KIM_CALLBACK chỉ từng báo ba trạng
+	// thái ADMISSION/SELECTED/IDLE — KHÔNG một lần nào trận thật sự bắt đầu.
+	// Kèm theo là 1.806 MOVE_STUCK trên 762 MOVE_ARRIVED (kẹt 70%).
+	//
+	// Dùng lại đúng nativeBattleStarted() mà phase() đã dùng để đổi ADMISSION
+	// thành ACTIVE — một sự thật một hàm (CLAUDE.md §5.2), không dựng thêm
+	// thước đo thứ hai cho cùng câu hỏi "trận mở chưa".
+	if !controller.nativeBattleStarted() {
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "tong_kim_outer_camp_wait_battle",
+			BlockReason:    "battle_not_started",
 			NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
 	}
 	lane, ok := tongKimLaneForTeam(camp, bot.config.TeamNumber)
@@ -558,9 +588,15 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 	if controller.laneReverse {
 		sweep = "sweep_back"
 	}
-	bot.log.Event("TONG_KIM_LANE_ADVANCE", "camp", camp, "lane", lane.Name,
+	// [FIX_WORLD_SCAN_TRACE 2026-09-04] Đính tầm nhìn địch vào chính dòng tiến
+	// quân: 1.838 dòng LANE_ADVANCE của log 04/09 không cho biết quanh đó có ai,
+	// nên không phân biệt được "đi qua chỗ trống" với "chạy ngang qua địch mà
+	// không đánh". Thêm cột, không thêm dòng.
+	bot.log.Event("TONG_KIM_LANE_ADVANCE", append([]any{
+		"camp", camp, "lane", lane.Name,
 		"waypoint_index", index, "waypoint_total", len(lane.Waypoints),
-		"direction", sweep, "x", waypoint.X, "y", waypoint.Y, "outbound", true)
+		"direction", sweep, "x", waypoint.X, "y", waypoint.Y, "outbound", true,
+	}, append(enemySightFields(bot.world), pkTraceFields(bot.world)...)...)...)
 	return bot.movementStepResult("tong_kim_move", context.Now)
 }
 
@@ -702,17 +738,21 @@ func (controller *TongKimController) noteRearCampGateBlocked(now time.Time) {
 
 // [FIX_REAR_CAMP_SELF_TEAM 2026-09-03] Hằng số của đường tự lập đội.
 const (
-	// tongKimRearCampInviteGrace là quãng NHƯỜNG cho lời mời của đội trưởng
-	// cấu hình trước khi một thành viên tự lập đội riêng.
+	// [FIX_TK_LEADER_ONLY_TEAM 2026-09-04] tongKimRearCampInviteGrace là quãng
+	// giữa hai VÒNG mời của đội trưởng.
 	//
-	// Đường mời có chạy thật — 220 dòng TEAM_JOINED trên chiến trường
-	// 03/09/2026 — nên phải cho nó cơ hội trước, nếu không mỗi người một đội
-	// một mình và PT cấu hình tan luôn. Nhưng nó KHÔNG được là hạn vô hạn:
-	// 3.845 lần chặn / 295 nhân vật là cái giá của việc chờ mãi.
+	// Trước bản này nó là quãng nhường trước khi thành viên TỰ lập đội riêng;
+	// đường tự lập đó đã bị bỏ (xem rearCampTeamCreateDue), nên hằng số giữ
+	// nguyên giá trị nhưng đổi vai: chờ 20 giây rồi mới mời lại người chưa vào.
 	//
-	// 20 giây: dài hơn một vòng mời-đáp (lời mời sống 180-360 giây phía server,
-	// nhịp trả lời của bot tính bằng giây) và vẫn còn kịp trong một trận 45 phút.
+	// 20 giây dài hơn một vòng mời-đáp: lời mời sống 180-360 giây phía server
+	// (tập m_setInvite xoay hai ngăn, đổi ngăn mỗi 180 giây) còn nhịp trả lời
+	// của bot tính bằng giây.
 	tongKimRearCampInviteGrace = 20 * time.Second
+	// tongKimRearCampInviteRounds là trần số vòng mời. Hết trần thì thôi, tránh
+	// một dòng gói đều đặn không bao giờ dừng khi đồng đội không tới được
+	// chiến trường (§4 checklist chống spam).
+	tongKimRearCampInviteRounds = 6
 	// tongKimRearCampCreateGap là nhịp lùi giữa hai gói lập đội.
 	tongKimRearCampCreateGap = 8 * time.Second
 	// tongKimRearCampCreateAttempts là số lần gửi tối đa trong MỘT LÔ. Server im
@@ -764,8 +804,24 @@ func (controller *TongKimController) rearCampTeamCreateDue(now time.Time) bool {
 	if controller.rearCampNoTeamSince.IsZero() {
 		controller.rearCampNoTeamSince = now
 	}
-	if !controller.tongKimIsTeamLeader() &&
-		now.Sub(controller.rearCampNoTeamSince) < tongKimRearCampInviteGrace {
+	// [FIX_TK_LEADER_ONLY_TEAM 2026-09-04] CHỈ ĐỘI TRƯỞNG ĐƯỢC LẬP ĐỘI.
+	//
+	// Chốt của vận hành: đội trưởng lập nhóm rồi mời thành viên vào; KHÔNG phải
+	// mỗi bot tự lập một nhóm. Bản trước nhường 20 giây cho lời mời rồi cho
+	// thành viên tự lập đội một mình, với lý do "một đội một người vẫn qua được
+	// cổng battle_trap.lua:69-73". Qua được cổng thật, nhưng phá vỡ tổ đội PT:
+	// đã tự lập đội riêng thì không còn nhận lời mời của đội trưởng nữa.
+	//
+	// Đo trên log 04/09/2026 (cửa sổ Tống Kim 20:50:03-20:53:28): 221 dòng
+	// TEAM_CREATED trên 184 nhân vật khác nhau — đáng lẽ chỉ 50 đội trưởng —
+	// số hiệu tổ đội chạy từ 52 tới 274, và KHÔNG một lời mời nào được gửi
+	// (trong tongkim_*.go trước bản này không tồn tại đường mời).
+	//
+	// Đáy chống kẹt cho thành viên KHÔNG nằm ở đây mà ở phía server: watchdog
+	// mission/battle/mission.lua:619-626 đẩy người còn kẹt ra sau
+	// Battle.TIME_PLAYER_STAY = 180 giây (define.lua:18). Thành viên không có
+	// đội thì đứng chờ mời, đúng như người chơi thật.
+	if !controller.tongKimIsTeamLeader() {
 		return false
 	}
 	// [FIX_REAR_CAMP_RETRY_WINDOW 2026-09-04] Hết lô thì NGHỈ, không phải BỎ.
@@ -822,6 +878,90 @@ func (controller *TongKimController) rearCampCreateBatchExpired(now time.Time) b
 }
 
 // stepRearCampCreateTeam gửi đúng MỘT gói lập tổ đội rồi lùi nhịp.
+// [FIX_TK_LEADER_ONLY_TEAM 2026-09-04] rearCampInviteDue trả lời: đội trưởng
+// đã tới lúc mời đồng đội vào tổ đội Hậu Doanh chưa?
+//
+// Chỉ đội trưởng, chỉ khi ĐÃ có đội (mời mà chưa có đội thì server bỏ gói), và
+// chỉ khi đội còn thiếu người. Không có đáy nào ở đây ngoài trần số vòng: mời
+// là việc phải làm tới khi đủ đội, giống hệt người chơi thật bấm mời lại.
+func (controller *TongKimController) rearCampInviteDue(now time.Time) bool {
+	if controller == nil || controller.bot == nil || controller.bot.team == nil {
+		return false
+	}
+	if !controller.tongKimIsTeamLeader() || !controller.tongKimInParty() {
+		return false
+	}
+	if controller.rearCampInviteRounds >= tongKimRearCampInviteRounds {
+		return false
+	}
+	if !controller.rearCampInviteAt.IsZero() &&
+		now.Sub(controller.rearCampInviteAt) < tongKimRearCampInviteGrace {
+		return false
+	}
+	roster, known := controller.bot.organizer.ConfiguredTeamMembers()
+	if !known {
+		return false
+	}
+	// Đủ người rồi thì thôi: đếm theo danh sách cấu hình, không theo con số cứng.
+	return len(controller.bot.team.Members()) < len(roster)+1
+}
+
+// stepRearCampInvite gửi MỘT VÒNG mời: mỗi đồng đội PT chưa có trong tổ đội
+// nhận đúng một gói.
+//
+// Mời theo TÊN (gsteam.BuildInviteByName) chứ không theo PlayerID: id của đồng
+// đội chỉ học được qua gói đồng bộ theo vùng và thường bằng 0 ngay sau khi cả
+// PT bị server thả xuống chiến trường, còn tên thì luôn có trong bảng tài khoản.
+//
+// Tải: một vòng tối đa 5 gói cho mỗi đội trưởng, giãn 20 giây, trần 6 vòng.
+// Với 50 đội trưởng là tối đa 250 gói mỗi 20 giây ở tình huống xấu nhất, và chỉ
+// trong lúc đội còn thiếu người — gói native, không qua cầu Lua.
+func (controller *TongKimController) stepRearCampInvite(now time.Time) TaskStepResult {
+	bot := controller.bot
+	if bot == nil || bot.send == nil {
+		return TaskStepResult{Status: TaskStatusParked,
+			TriggerReason: "tong_kim_rear_camp_no_sender"}
+	}
+	roster, known := bot.organizer.ConfiguredTeamMembers()
+	if !known {
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "tong_kim_rear_camp_no_roster"}
+	}
+	present := make(map[string]struct{}, len(roster))
+	for _, member := range bot.team.Members() {
+		present[strings.ToLower(strings.TrimSpace(member.Name))] = struct{}{}
+	}
+	controller.rearCampInviteAt = now
+	controller.rearCampInviteRounds++
+	sent, skipped := 0, 0
+	for _, name := range roster {
+		if _, joined := present[strings.ToLower(strings.TrimSpace(name))]; joined {
+			skipped++
+			continue
+		}
+		packet := gsteam.BuildInviteByName(name)
+		if packet == nil {
+			continue
+		}
+		if err := bot.send.Send(packet); err != nil {
+			if SendThrottled(err) {
+				break
+			}
+			bot.log.Error("TONG_KIM_REAR_CAMP_INVITE_FAIL", "member", name, "error", err)
+			break
+		}
+		sent++
+	}
+	bot.log.Event("TONG_KIM_REAR_CAMP_INVITE_SENT",
+		"round", controller.rearCampInviteRounds, "invited", sent,
+		"already_in_team", skipped, "roster", len(roster),
+		"team_size", len(bot.team.Members()),
+		"map_id", bot.world.MapTemplateID(), "outbound", true)
+	return TaskStepResult{Status: TaskStatusCooldown,
+		TriggerReason:  "tong_kim_rear_camp_invite_sent",
+		NextEligibleAt: now.Add(tongKimRearCampInviteGrace)}
+}
+
 func (controller *TongKimController) stepRearCampCreateTeam(now time.Time) TaskStepResult {
 	bot := controller.bot
 	// [FIX_REAR_CAMP_RETRY_WINDOW 2026-09-04] Đây là nơi DUY NHẤT cấp lại ngân

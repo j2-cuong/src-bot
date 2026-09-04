@@ -437,10 +437,25 @@ func (b *Bot) phase6FreshCastBlockReason(snapshot ServerSnapshot, now time.Time)
 	return ""
 }
 
-// phase6PKIdleLogInterval giới hạn nhịp ghi PK_IDLE_WITH_TARGET. Một dòng mỗi
-// 15 giây cho mỗi nhân vật là đủ để dựng lại bức tranh, mà 400 bot cũng chỉ
-// thêm khoảng 27 dòng mỗi giây cho cả hạm đội.
-const phase6PKIdleLogInterval = 15 * time.Second
+// [FIX_WORLD_SCAN_TRACE 2026-09-04] phase6PKIdleLogInterval hạ từ 15 giây
+// xuống 3 giây theo yêu cầu vận hành về một bộ log đủ dày để KHỎI PHẢI ĐOÁN.
+//
+// Vì sao đổi: 15 giây là nhịp của một bản tóm tắt, không phải của một bản ghi
+// chẩn đoán. Một pha giao tranh hỏng chỉ kéo dài vài giây, nên ở nhịp cũ nó lọt
+// hoàn toàn giữa hai dòng log và bốn vòng điều tra liên tiếp phải suy luận thay
+// vì đọc.
+//
+// Giá phải trả, tính thẳng theo §4 (nhân với 300, không nhân với 1): xấu nhất
+// 300 bot × 1 dòng / 3 giây = 100 dòng/giây cho PK_IDLE_WITH_TARGET, và
+// 30 dòng/giây cho PK_IDLE_NO_TARGET ở nhịp gấp 3,3 lần bên dưới. Đây là bản
+// diagnostic và vận hành đã chấp nhận đánh đổi này; BOT_LOG_MAX_FILE_MB vẫn
+// xoay file nên đĩa không vỡ.
+const phase6PKIdleLogInterval = 3 * time.Second
+
+// phase6PKNoTargetLogInterval là nhịp của dòng KHÔNG có mục tiêu. Thưa hơn
+// dòng CÓ mục tiêu vì mỗi nhân vật rảnh đều sinh ra nó, còn PK_IDLE_WITH_TARGET
+// chỉ sinh khi đã chọn được địch.
+const phase6PKNoTargetLogInterval = 10 * time.Second
 
 // phase6LogPKIdle ghi lại đúng một câu hỏi: ĐANG CÓ mục tiêu trong tay mà vì
 // sao chưa ra đòn.
@@ -470,10 +485,11 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 		// "đứng im vì bộ chọn mục tiêu gạch hết ứng viên" cho ra CÙNG một thứ
 		// trong log, là không có gì cả. Không có gì cả thì không suy luận được.
 		//
-		// Nhịp thưa hơn bốn lần vì dòng này đông hơn hẳn: mỗi nhân vật rảnh đều
-		// sinh ra nó, còn PK_IDLE_WITH_TARGET chỉ sinh khi đã có địch.
+		// Nhịp thưa hơn vì dòng này đông hơn hẳn: mỗi nhân vật rảnh đều sinh ra
+		// nó, còn PK_IDLE_WITH_TARGET chỉ sinh khi đã có địch. Xem
+		// phase6PKNoTargetLogInterval.
 		if !b.phase6PKNoTargetLogAt.IsZero() &&
-			now.Sub(b.phase6PKNoTargetLogAt) < 4*phase6PKIdleLogInterval {
+			now.Sub(b.phase6PKNoTargetLogAt) < phase6PKNoTargetLogInterval {
 			return
 		}
 		b.phase6PKNoTargetLogAt = now
@@ -485,7 +501,7 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 		if !b.phase6LastSelectionAt.IsZero() {
 			selectionAge = now.Sub(b.phase6LastSelectionAt).Milliseconds()
 		}
-		b.log.Event("PK_IDLE_NO_TARGET",
+		noTargetFields := []any{
 			"stage", stage,
 			"block_reason", reason,
 			"training_detail", b.phase6TrainingDetail(),
@@ -540,7 +556,15 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 			"training_owns_admission", b.training != nil &&
 				b.training.OwnsCombatAdmission(snapshot),
 			"survival_mode", b.phase6Survival.mode.String(),
-			"outbound", false)
+			"outbound", false,
+		}
+		// [FIX_WORLD_SCAN_TRACE 2026-09-04] "Không chọn được ai" phải nói luôn
+		// QUANH ĐÂY CÓ AI. Bảng gạch ứng viên cho biết bị loại ở cổng nào, nhưng
+		// nếu quanh đó thật sự trống thì mọi ô đều bằng 0 và hai tình huống lại
+		// trùng nhau — đúng chỗ đã bế tắc bốn vòng điều tra.
+		noTargetFields = append(noTargetFields, enemySightFields(b.world)...)
+		noTargetFields = append(noTargetFields, pkTraceFields(b.world)...)
+		b.log.Event("PK_IDLE_NO_TARGET", noTargetFields...)
 		return
 	}
 	moverBusy := b.mover != nil && b.mover.Busy()
@@ -582,6 +606,19 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 		"cast_pending", b.phase6CombatAttemptPending(),
 		"survival_mode", b.phase6Survival.mode.String(),
 		"aura_confirmed", b.phase6AuraConfirmedPeriod != "",
+		// [FIX_WORLD_SCAN_TRACE 2026-09-04] Cờ của CẢ HAI bên tại đúng lượt
+		// "có địch mà chưa đánh". fnEnemy đòi m_FightMode != 0 ở cả hai
+		// (knpcrelation.cpp:275), nên chỉ ghi cờ của mình là thiếu một nửa.
+		"target_pk", phase6EntityPKMode(target),
+		"target_fight", phase6EntityFightMode(target),
+		"target_camp", target.CurrentCamp,
+		"target_prot", target.Protected,
+		"target_kind", target.Kind,
+		// [FIX_SIGHTING_LATENCY 2026-09-04] Đã thấy nó bao lâu rồi mà vẫn chưa
+		// đánh. Đây là dòng "có địch mà đứng im", nên tuổi của lần nhìn thấy
+		// đầu tiên chính là thước đo mức độ nghiêm trọng.
+		"target_sighted_ms", ageMilliseconds(now, target.FirstObservedAt),
+		"target_last_sync_ms", ageMilliseconds(now, target.ObservedAt),
 		"outbound", false)
 }
 

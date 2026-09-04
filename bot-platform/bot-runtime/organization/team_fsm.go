@@ -368,6 +368,38 @@ func (c *Coordinator) ConfiguredTeamLeader(role string) (string, bool) {
 	return team.spec.LeaderName, true
 }
 
+// [FIX_TK_LEADER_ONLY_TEAM 2026-09-04] ConfiguredTeamMembers trả danh sách
+// đồng đội PT của một vai, KHÔNG kể chính nó.
+//
+// Vì sao cần: cổng Hậu Doanh của Tống Kim đòi tổ đội (battle_trap.lua:69-73),
+// và luật của vận hành là ĐỘI TRƯỞNG lập đội rồi MỜI thành viên — không phải
+// mỗi bot tự lập một đội. Muốn mời thì phải biết mời AI, mà trước đây tầng
+// botbehavior chỉ hỏi được mỗi tên đội trưởng.
+//
+// Trả về tên chứ không phải PlayerID: PlayerID chỉ học được qua gói đồng bộ
+// theo vùng và thường bằng 0 lúc vừa vào chiến trường, còn tên thì có sẵn
+// trong bảng tài khoản. gsteam.BuildInviteByName nhận đúng tên.
+func (c *Coordinator) ConfiguredTeamMembers(role string) ([]string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	state := c.roles[strings.ToLower(strings.TrimSpace(role))]
+	if state == nil {
+		return nil, false
+	}
+	team := c.configuredTeamFor(state)
+	if team == nil || len(team.spec.MemberNames) == 0 {
+		return nil, false
+	}
+	members := make([]string, 0, len(team.spec.MemberNames))
+	for _, name := range team.spec.MemberNames {
+		if name == "" || strings.EqualFold(name, role) {
+			continue
+		}
+		members = append(members, name)
+	}
+	return members, len(members) > 0
+}
+
 func (c *Coordinator) planConfiguredTeam(state *roleState, now time.Time) Plan {
 	if c.config.RequireTeamSnapshot && !state.snapshot.TeamKnown {
 		return Plan{}

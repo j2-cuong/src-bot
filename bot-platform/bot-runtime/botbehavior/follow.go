@@ -146,6 +146,10 @@ type Follower struct {
 	// Bộ đếm phục vụ log định kỳ.
 	teleports    int
 	teleportFail int
+	// [FIX_TALISMAN_GIVEUP 2026-09-04] teleportGaveUp là chốt một-chiều cho MỘT
+	// chuỗi hỏng: dedup dòng TELEPORT_GIVEUP để 300 bot kẹt không sinh một dòng
+	// mỗi nhịp. Xoá cùng lúc với teleportFail khi có bằng chứng đã đi được.
+	teleportGaveUp bool
 	repaths      int
 	recalls      int
 }
@@ -778,11 +782,12 @@ func (f *Follower) advanceTeleport(now time.Time) bool {
 		}
 		if now.Sub(f.phaseSince) > f.config.TeleportTimeout {
 			f.teleportFail++
-			f.log.Event("TELEPORT_TIMEOUT",
+			f.log.Event("TELEPORT_TIMEOUT", append([]any{
 				"leader", f.dialogLeader,
 				"waited_ms", now.Sub(f.phaseSince).Milliseconds(),
-				"hint", "server không dịch chuyển; nếu nhân vật đang ở trạng thái "+
-					"chiến đấu thì script niệm 10 giây và bị huỷ nếu bot nhúc nhích")
+				"hint", "server không dịch chuyển; nếu nhân vật đang ở trạng thái " +
+					"chiến đấu thì script niệm 10 giây và bị huỷ nếu bot nhúc nhích",
+			}, pkTraceFields(f.world)...)...)
 			f.setPhase(now, phaseIdle, "teleport_timeout")
 			return false
 		}
@@ -814,6 +819,7 @@ func (f *Follower) arrivedAfterTeleport(now time.Time) bool {
 	// Tới nơi là bằng chứng chuỗi thao tác lành lặn; xoá lịch sử trượt để lần
 	// sau không phải chịu thời gian chờ dài dành cho việc thử lại.
 	f.teleportFail = 0
+	f.teleportGaveUp = false
 	if f.team.InTeam() {
 		f.mover.EnsureMounted(now)
 	}
@@ -848,6 +854,38 @@ func (f *Follower) recall(now time.Time, leaderName, reason string, fields ...an
 		// đều huỷ tiến trình niệm phù của script.
 		f.mover.Stop(now, "recall")
 	}
+	// [FIX_TALISMAN_GIVEUP 2026-09-04] ĐÁY CHO CHUỖI NIỆM PHÙ HỎNG.
+	//
+	// Bản trước chỉ có nhịp lùi, KHÔNG có trần: hỏng bao nhiêu lần cũng thử
+	// tiếp, mà mỗi lần thử giữ nguyên ba quyền sở hữu (action/movement/item)
+	// của USE_QIANKUN_TALISMAN. Đó là một vòng chờ kín không đáy —
+	// CLAUDE.md §5.3 — và nó khoá chết nhân vật tại chỗ.
+	//
+	// Đo trên log 04/09/2026: 2.674 dòng TELEPORT_TIMEOUT, TẤT CẢ mang
+	// task_id=USE_QIANKUN_TALISMAN; HưTrúc và VươngNgữYên mỗi người 29 lần
+	// liên tiếp, regions_visited=1, và cả hai chưa từng rời map đăng nhập 182.
+	// Trên toàn hạm đội 139/300 nhân vật chưa bao giờ đặt chân lên bãi luyện
+	// (map 107-113) — trong khi 159/159 nhân vật CÓ ra đòn đều đã tới bãi.
+	//
+	// Bỏ cuộc là an toàn: đích đến vẫn tới được bằng đường đi bộ/xa phu, chỉ
+	// lâu hơn. Còn giữ phù thì không tới được bằng đường nào cả.
+	//
+	// Trần đếm VIỆC (số lần hỏng liên tiếp), không đếm thời gian, nên nó không
+	// tự mở lại giữa chừng (CLAUDE.md §5.6). Nó được xoá về 0 ở đúng hai chỗ
+	// có bằng chứng chuỗi thao tác lành lặn: tới nơi cùng map
+	// (arrivedAfterTeleport) và đổi map (OnMapChanged).
+	if f.teleportFail >= followTeleportFailCap {
+		if !f.teleportGaveUp {
+			f.teleportGaveUp = true
+			f.log.Event("TELEPORT_GIVEUP",
+				"leader", leaderName, "reason", reason,
+				"failures", f.teleportFail,
+				"map_id", f.world.MapTemplateID(),
+				"hint", "nha ba quyen so huu, di bang duong bo/xa phu",
+				"outbound", false)
+		}
+		return false
+	}
 	cooldown := f.config.TeleportCooldown
 	if f.teleportFail > 0 && f.phase == phaseIdle {
 		cooldown = max(cooldown, f.config.TeleportRetryCooldown)
@@ -876,6 +914,15 @@ func (f *Follower) recall(now time.Time, leaderName, reason string, fields ...an
 	return true
 }
 
+// [FIX_TALISMAN_GIVEUP 2026-09-04] followTeleportFailCap là số lần niệm phù
+// hỏng LIÊN TIẾP trước khi bỏ đường phù cho chuyến này.
+//
+// 3 lần: đủ để vượt qua một cú trượt lẻ do gói tổ đội tới trễ, và đủ ngắn để
+// không đốt hơn ~50 giây (mỗi lần chờ TeleportTimeout rồi còn TeleportRetryCooldown)
+// trước khi chuyển sang đường đi bộ. Log 04/09/2026 cho thấy để mở là 29 lần
+// một người mà vẫn không thoát.
+const followTeleportFailCap = 3
+
 // teleportItem tìm Càn Khôn Phù trong túi, không phân biệt loại 10 hay 100 lần.
 func (f *Follower) teleportItem() (gsitem.Item, bool) {
 	return f.inventory.Find(gsitem.QianKunFu10, gsitem.QianKunFu100)
@@ -899,10 +946,17 @@ func (f *Follower) useTeleport(now time.Time, item gsitem.Item, leaderName strin
 	f.lastTeleport = now
 	f.dialogLeader = leaderName
 	f.setPhase(now, phaseUsedItem, "item_used")
-	f.log.Event("TELEPORT_ITEM_USED",
+	// [FIX_PK_TRACE 2026-09-04] Ghi kèm trạng thái PK lúc NIỆM PHÙ.
+	//
+	// qiankunfu.lua:80-83 rẽ nhánh theo đúng cờ này: nFightState == 0 thì đi
+	// TỨC THÌ, còn khác 0 thì niệm 10 giây (:11 nTime=10) và bị huỷ bởi
+	// emEVENT_MOVE/emEVENT_ATTACKED (:65-79). Không ghi cờ ở đây thì không thể
+	// phân biệt "phù hỏng" với "đang trong trạng thái chiến đấu nên phải niệm".
+	f.log.Event("TELEPORT_ITEM_USED", append([]any{
 		"leader", leaderName,
 		"item_id", item.ID, "room", item.Room, "x", item.X, "y", item.Y,
-		"particular", item.Template.Particular)
+		"particular", item.Template.Particular,
+	}, pkTraceFields(f.world)...)...)
 	return true
 }
 
@@ -986,14 +1040,18 @@ func dialogMemberName(option string) string {
 func (f *Follower) OnMapChanged(now time.Time) {
 	arriving := f.phase == phaseUsedItem || f.phase == phaseDialogAnswered
 	if arriving {
-		f.log.Event("TELEPORT_ARRIVED",
+		// [FIX_PK_TRACE 2026-09-04] Cờ PK NGAY SAU khi tới nơi: đây là mẫu đối
+		// chứng của mẫu chụp lúc niệm phù ở useTeleport. Hai mẫu cạnh nhau trả
+		// lời được câu "chuyến dịch chuyển có làm đổi cờ chiến đấu không".
+		f.log.Event("TELEPORT_ARRIVED", append([]any{
 			"leader", f.dialogLeader,
-			"map_id", f.world.MapTemplateID(),
 			"sub_world", f.world.MapIndex(),
-			"waited_ms", now.Sub(f.phaseSince).Milliseconds())
+			"waited_ms", now.Sub(f.phaseSince).Milliseconds(),
+		}, pkTraceFields(f.world)...)...)
 		// Tới nơi là bằng chứng chuỗi thao tác lành lặn; xoá lịch sử trượt để
 		// lần sau không phải chịu thời gian chờ dài dành cho việc thử lại.
 		f.teleportFail = 0
+	f.teleportGaveUp = false
 	}
 	f.setPhase(now, phaseIdle, "map_changed")
 	f.hasLeaderPos = false

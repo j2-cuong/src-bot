@@ -107,6 +107,18 @@ type Entity struct {
 	DeltaY int16
 	Doing  uint8
 
+	// [FIX_SIGHTING_LATENCY 2026-09-04] FirstObservedAt là lần ĐẦU TIÊN thực
+	// thể này xuất hiện trong bảng thế giới của bot, và KHÔNG BAO GIỜ bị ghi đè
+	// bởi các lần đồng bộ sau.
+	//
+	// Vì sao cần một mốc riêng: ObservedAt là lần đồng bộ GẦN NHẤT, nên nó luôn
+	// mới và không trả lời được câu "từ lúc quét thấy tới lúc phản ứng là bao
+	// lâu". Đó là nửa đầu của độ trễ ra đòn, mà log cũ chỉ có nửa sau
+	// (in_range_latency_ms — từ lúc vào tầm chiêu tới lúc bắn).
+	//
+	// Mốc bị xoá cùng thực thể khi thực thể rời bảng, nên một npc hồi sinh /
+	// vào lại region được tính là một lần nhìn thấy mới — đúng ý nghĩa cần đo.
+	FirstObservedAt       time.Time
 	Revision              uint64
 	FullSyncRevision      uint64
 	PositionRevision      uint64
@@ -335,6 +347,9 @@ func (w *World) applyPlayerSync(payload []byte, observedAt time.Time) bool {
 	defer w.mu.Unlock()
 	revision := w.nextRevisionLocked()
 	entity := w.entities[sync.NpcID]
+	if entity.FirstObservedAt.IsZero() {
+		entity.FirstObservedAt = observedAt
+	}
 	entity.ID = sync.NpcID
 	entity.PlayerID = w.owners[sync.NpcID]
 	entity.Kind = 1
@@ -383,6 +398,9 @@ func (w *World) applyMoveSync(protocol uint8, payload []byte, observedAt time.Ti
 	defer w.mu.Unlock()
 	revision := w.nextRevisionLocked()
 	entity := w.entities[move.NpcID]
+	if entity.FirstObservedAt.IsZero() {
+		entity.FirstObservedAt = observedAt
+	}
 	entity.ID = move.NpcID
 	entity.PlayerID = w.owners[move.NpcID]
 	w.markEntityRegionVisibleLocked(move.NpcID, &entity)
@@ -532,6 +550,9 @@ func (w *World) applyNpcSync(payload []byte, observedAt time.Time) bool {
 	defer w.mu.Unlock()
 	revision := w.nextRevisionLocked()
 	entity := w.entities[id]
+	if entity.FirstObservedAt.IsZero() {
+		entity.FirstObservedAt = observedAt
+	}
 	previousKind := entity.Kind
 	previousPlayerID := entity.PlayerID
 	samePlayerIdentity := kind == 1 && previousKind == 1 &&
@@ -672,6 +693,9 @@ func (w *World) applyNpcMini(payload []byte, observedAt time.Time) {
 	defer w.mu.Unlock()
 	revision := w.nextRevisionLocked()
 	entity := w.entities[id]
+	if entity.FirstObservedAt.IsZero() {
+		entity.FirstObservedAt = observedAt
+	}
 	w.applyMiniPrefixLocked(&entity, id, first, second, payload, revision, observedAt, ProtocolSyncNpcMin)
 	// Packet 79 carries no HP/MP tail. A newer 79 therefore invalidates the
 	// combat confidence established by an older 80 instead of retaining it.
@@ -708,6 +732,9 @@ func (w *World) applyNpcNormal(payload []byte, observedAt time.Time) {
 	defer w.mu.Unlock()
 	revision := w.nextRevisionLocked()
 	entity := w.entities[id]
+	if entity.FirstObservedAt.IsZero() {
+		entity.FirstObservedAt = observedAt
+	}
 	w.applyMiniPrefixLocked(&entity, id, first, second, payload, revision, observedAt, ProtocolSyncNpcMin2)
 	w.markEntityRegionVisibleLocked(id, &entity)
 	entity.LifePermille = uint16(gsprotocol.Bits(combat, 12, 10))
@@ -803,6 +830,9 @@ func (w *World) applyNpcDeath(payload []byte, observedAt time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	entity := w.entities[id]
+	if entity.FirstObservedAt.IsZero() {
+		entity.FirstObservedAt = observedAt
+	}
 	w.markEntityRegionVisibleLocked(id, &entity)
 	wasReviving := entity.Reviving
 	lifecycleChanged := !entity.DeathEpochActive || wasReviving
@@ -848,6 +878,9 @@ func (w *World) applyPlayerRevive(payload []byte, observedAt time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	entity := w.entities[id]
+	if entity.FirstObservedAt.IsZero() {
+		entity.FirstObservedAt = observedAt
+	}
 	w.markEntityRegionVisibleLocked(id, &entity)
 	wasReviving := entity.Reviving
 	lifecycleChanged := !wasReviving
@@ -951,6 +984,9 @@ func (w *World) applyNpcPos(payload []byte, observedAt time.Time) {
 	defer w.mu.Unlock()
 	revision := w.nextRevisionLocked()
 	entity := w.entities[id]
+	if entity.FirstObservedAt.IsZero() {
+		entity.FirstObservedAt = observedAt
+	}
 	entity.ID = id
 	entity.PlayerID = w.owners[id]
 	w.markEntityRegionVisibleLocked(id, &entity)

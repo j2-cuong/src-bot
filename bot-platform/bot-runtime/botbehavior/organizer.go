@@ -250,6 +250,16 @@ func (o *Organizer) ConfiguredTeamLeader() (string, bool) {
 	return o.coordinator.ConfiguredTeamLeader(o.role)
 }
 
+// [FIX_TK_LEADER_ONLY_TEAM 2026-09-04] ConfiguredTeamMembers trả đồng đội PT
+// của vai này (không kể chính nó), để đội trưởng biết phải mời ai vào tổ đội
+// ở Hậu Doanh Tống Kim.
+func (o *Organizer) ConfiguredTeamMembers() ([]string, bool) {
+	if o == nil || o.coordinator == nil {
+		return nil, false
+	}
+	return o.coordinator.ConfiguredTeamMembers(o.role)
+}
+
 // RitualActive is deliberately narrower than Active: it is true only while
 // the coordinator has frozen this role into a Kin/Tong founding party.
 func (o *Organizer) RitualActive() bool {

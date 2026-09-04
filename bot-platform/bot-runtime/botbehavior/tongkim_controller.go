@@ -203,6 +203,12 @@ type TongKimController struct {
 	// Server có thể im lặng, nên phải có trần chứ không gửi mãi.
 	rearCampCreateSentAt   time.Time
 	rearCampCreateAttempts int
+	// [FIX_TK_LEADER_ONLY_TEAM 2026-09-04] Nhịp mời đồng đội của ĐỘI TRƯỞNG sau
+	// khi đã lập đội trong Hậu Doanh. rearCampInviteRounds đếm số VÒNG mời đã
+	// gửi (mỗi vòng một lượt qua danh sách PT), không đếm số gói — nhờ vậy trần
+	// không phụ thuộc quy mô PT.
+	rearCampInviteAt     time.Time
+	rearCampInviteRounds int
 }
 
 func NewTongKimController(bot *Bot, send Sender) *TongKimController {

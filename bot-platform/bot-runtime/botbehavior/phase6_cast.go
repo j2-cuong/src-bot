@@ -330,7 +330,32 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 		"target_npc_id", attempt.Signature.TargetNpcID, "combat_generation", attempt.Signature.Generation,
 		"range_mps", plan.RangeMPS, "distance_sq", phase6DistanceSquared(snapshot.Character.Position, plan.Target.Position),
 		"in_range_latency_ms", inRangeLatencyMS,
+		// [FIX_SIGHTING_LATENCY 2026-09-04] NỬA ĐẦU của độ trễ ra đòn.
+		//
+		// in_range_latency_ms chỉ đo từ lúc mục tiêu VÀO TẦM CHIÊU tới lúc bắn.
+		// Nó không trả lời được "từ lúc quét thấy npc, bao lâu thì phản ứng" —
+		// mà phần lớn thời gian chết nằm đúng ở nửa đầu đó: nhận ra, chọn, tiến
+		// vào tầm. sighted_ms lấy mốc FirstObservedAt của chính thực thể, tức
+		// lần đầu nó xuất hiện trong bảng thế giới của bot.
+		//
+		// last_sync_ms đi kèm để phân biệt "phản ứng chậm" với "quan sát cũ":
+		// server đồng bộ npc theo vòng region nên một mục tiêu có thể đã cũ
+		// vài giây ngay lúc bot quyết định.
+		"target_sighted_ms", ageMilliseconds(context.Now, plan.Target.FirstObservedAt),
+		"target_last_sync_ms", ageMilliseconds(context.Now, plan.Target.ObservedAt),
+		// [FIX_WORLD_SCAN_TRACE 2026-09-04] Trạng thái PK của CHÍNH bot và của
+		// mục tiêu tại đúng lượt gửi. in_range_latency_ms trả lời "bao lâu thì
+		// ra chiêu"; hai bộ cột này trả lời "lúc ra chiêu thì hai bên đang ở
+		// trạng thái nào" — fnEnemy đòi cờ ở CẢ HAI bên (knpcrelation.cpp:275)
+		// nên thiếu vế mục tiêu là thiếu một nửa câu trả lời.
+		"target_pk", phase6EntityPKMode(plan.Target),
+		"target_fight", phase6EntityFightMode(plan.Target),
+		"target_camp", plan.Target.CurrentCamp,
+		"target_prot", plan.Target.Protected,
+		"target_kind", plan.Target.Kind,
+		"target_life", plan.Target.LifePermille,
 		"anti_bot_key_zero", true, "outbound", true)
+	b.logFirstReaction(plan, inRangeLatencyMS, context.Now)
 	return TaskStepResult{
 		Status: TaskStatusWaitingReceipt, TriggerReason: "cast_packet_sent",
 		NextEligibleAt:   phase6CastPollAt(context.Now, attempt.Deadline),
@@ -483,6 +508,19 @@ func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerm
 		"failure", terminal.Failure,
 		"outbound", true,
 	}
+	// [FIX_PK_TRACE 2026-09-04] Trạng thái PK tại ĐÚNG lượt ra đòn.
+	//
+	// Đây là cặp số quyết định của cả cuộc điều tra: receipt_timeout với
+	// failure=0 là dấu hiệu server NUỐT gói trong im lặng, mà nhánh nuốt im
+	// lặng duy nhất trên đường ra chiêu là knpc.cpp:2666 DoSkill —
+	// `!m_FightMode && !spSkill->PeaceCanUse()` return thẳng, không phát
+	// s2c_skillcast và cũng không gửi mã lỗi (macro bản _SERVER,
+	// kfightskillsetting.h:26-33). Có fight_mode trên cùng dòng thì kiểm được
+	// giả thuyết đó bằng số thay vì bằng suy luận.
+	//
+	// Không thêm dòng log mới: chỉ thêm cột vào dòng đã có, nên khối lượng log
+	// không đổi (CLAUDE.md §4).
+	fields = append(fields, pkTraceFields(b.world)...)
 	if level == "error" {
 		b.log.Error("COMBAT_CAST_TERMINAL", fields...)
 	} else {
@@ -878,4 +916,75 @@ func (b *Bot) abortPhase6Buff(now time.Time, reason string) {
 		return
 	}
 	b.log.Error("BUFF_CAST_ABORTED", "attempt_id", attempt.ID, "reason", reason, "outbound", true)
+}
+
+// [FIX_WORLD_SCAN_TRACE 2026-09-04] Hai hàm đọc cờ của MỘT thực thể cho log.
+// -1 nghĩa là bot chưa nhận được gói mang cờ đó, khác hẳn 0.
+func phase6EntityPKMode(entity gsworld.Entity) int {
+	if !entity.HasPKMode {
+		return -1
+	}
+	return int(entity.PKMode)
+}
+
+func phase6EntityFightMode(entity gsworld.Entity) int {
+	if !entity.HasFightMode {
+		return -1
+	}
+	if entity.FightMode {
+		return 1
+	}
+	return 0
+}
+
+// [FIX_SIGHTING_LATENCY 2026-09-04] phase6ReactionLedgerCap là trần của sổ ghi
+// "đã phản ứng với npc nào". Vượt trần thì xoá sạch, để bảng không lớn vô hạn
+// theo số npc đã gặp trong cả phiên — cùng khuôn với tbLastCall của
+// bot_selfdefense.lua.
+const phase6ReactionLedgerCap = 512
+
+// logFirstReaction ghi ĐÚNG MỘT DÒNG cho mỗi npc, vào lần đầu bot ra đòn với
+// nó, và đó là dòng trả lời câu "quét thấy npc rồi bao lâu mới phản ứng".
+//
+// Vì sao phải là sự kiện riêng chứ không chỉ là cột trên COMBAT_CAST_SENT: một
+// mục tiêu bị đánh hàng chục lần, nên cột sighted_ms trên mọi dòng cast sẽ lớn
+// dần và trung bình của nó vô nghĩa. Cái cần đo là ĐỘ TRỄ PHẢN ỨNG — chỉ tồn
+// tại ở lần đầu tiên.
+//
+// Ba mốc trên cùng một dòng, để thấy thời gian chết nằm ở khúc nào:
+//
+//	sighted_ms   quét thấy    -> ra đòn   (tổng)
+//	in_range_ms  vào tầm      -> ra đòn   (nửa sau)
+//	approach_ms  quét thấy    -> vào tầm  (nửa đầu, suy ra từ hai số trên)
+func (b *Bot) logFirstReaction(plan Phase6CastPlan, inRangeLatencyMS int64, now time.Time) {
+	if b == nil || b.log == nil || plan.Target.ID == 0 {
+		return
+	}
+	if b.phase6Reacted == nil {
+		b.phase6Reacted = make(map[uint32]struct{}, phase6ReactionLedgerCap)
+	}
+	if _, seen := b.phase6Reacted[plan.Target.ID]; seen {
+		return
+	}
+	if len(b.phase6Reacted) >= phase6ReactionLedgerCap {
+		b.phase6Reacted = make(map[uint32]struct{}, phase6ReactionLedgerCap)
+	}
+	b.phase6Reacted[plan.Target.ID] = struct{}{}
+	sightedMS := ageMilliseconds(now, plan.Target.FirstObservedAt)
+	approachMS := int64(-1)
+	if sightedMS >= 0 && inRangeLatencyMS >= 0 && sightedMS >= inRangeLatencyMS {
+		approachMS = sightedMS - inRangeLatencyMS
+	}
+	b.log.Event("COMBAT_FIRST_REACTION",
+		"target_npc_id", plan.Target.ID,
+		"target_kind", plan.Target.Kind,
+		"target_camp", plan.Target.CurrentCamp,
+		"target_pk", phase6EntityPKMode(plan.Target),
+		"target_fight", phase6EntityFightMode(plan.Target),
+		"skill_id", plan.SkillID,
+		"sighted_ms", sightedMS,
+		"in_range_ms", inRangeLatencyMS,
+		"approach_ms", approachMS,
+		"last_sync_ms", ageMilliseconds(now, plan.Target.ObservedAt),
+		"outbound", false)
 }

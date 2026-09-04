@@ -918,7 +918,17 @@ func alwaysSummaryEvent(upper string) bool {
 		//
 		// Cả hai đều thưa: xin ảnh chụp tối đa mỗi 2 giây cho một nhân vật đang
 		// mắc chốt hồi sinh, còn xuống ngựa thì mỗi lần vào trận đúng một dòng.
-		"COMBAT_REVIVE_SELF_SNAPSHOT", "COMBAT_DISMOUNT_FOR_CAST":
+		"COMBAT_REVIVE_SELF_SNAPSHOT", "COMBAT_DISMOUNT_FOR_CAST",
+		// [FIX_PK_TRACE 2026-09-04] Lượt NIỆM PHÙ phải đếm được trên toàn hạm đội.
+		//
+		// TELEPORT_ITEM_USED rơi vào groupMovement, mà nhóm này chỉ giữ ở mức
+		// summary các hậu tố _ARRIVED/_TIMEOUT/_STUCK/_UNAVAILABLE — nên nó bị
+		// hạ xuống detail và chỉ ghi cho bot được lấy mẫu. Hậu quả đo được trên
+		// log 04/09/2026: TELEPORT_ITEM_USED đếm ra 0 trong khi TELEPORT_TIMEOUT
+		// của CÙNG máy trạng thái đếm ra 2.674. Không có vế "đã dùng phù" thì
+		// không dựng được cặp trước/sau để biết chuyến dịch chuyển làm gì với
+		// trạng thái chiến đấu.
+		"TELEPORT_ITEM_USED":
 		return true
 	default:
 		return false

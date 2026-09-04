@@ -133,6 +133,18 @@ type Bot struct {
 	// NGỒI CHỜ cờ tự tắt rồi bỏ chặn sau 60 giây bằng đồng hồ, mà engine không
 	// có đường nào tự tắt m_FightMode của người chơi. Xem fightStateBlocksTeleport.
 	teleportFightState teleportFightStateGate
+	// [FIX_PK_TRACE 2026-09-04] Sườn của trạng thái PK: chữ ký gần nhất đã ghi
+	// và số lần đã đổi. Ghi theo sườn nên 300 bot đứng yên không tốn dòng nào;
+	// bộ đếm changes đi kèm để một chuỗi nhấp nháy không bị đọc nhầm thành
+	// "chỉ đổi một lần" (bài học SKILL_ALLOC_GUARD_SUMMARY, CLAUDE.md §4).
+	pkTraceSignature [4]int
+	pkTraceKnown     bool
+	pkTraceChanges   int
+	pkTraceAt        time.Time
+	worldScanAt      time.Time
+	// [FIX_SIGHTING_LATENCY 2026-09-04] Sổ ghi npc đã từng ra đòn, để
+	// COMBAT_FIRST_REACTION chỉ ghi một dòng cho mỗi mục tiêu.
+	phase6Reacted map[uint32]struct{}
 	// [FIX_QIANKUN_SPAM 2026-09-04] Nhịp in PK_QIANKUN_DIALOG_IGNORED: hộp
 	// thoại Càn Khôn Phù cũ/trễ tới là một dòng, và log 03/09/2026 ghi 1.065
 	// dòng chỉ vì Tống Kim sở hữu vai trong lúc recall cũ còn treo. Việc HUỶ
@@ -1821,6 +1833,8 @@ func (b *Bot) Tick(now time.Time) {
 		return
 	}
 	b.observePhase6Lifecycle(now)
+	b.tracePKState(now)
+	b.traceWorldScan(now)
 	b.escapeStrandedCell(now)
 	b.refreshPhase7Activity(now)
 	if b.pkTransportRestricted(now) && b.follower != nil {
