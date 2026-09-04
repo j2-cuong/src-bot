@@ -210,18 +210,33 @@ func (b *Bot) phase6MovementHaltAllowed(owner TaskID) bool {
 // phase6PursuitMovementOwner cho biết chủ làn di chuyển là một chuyến ĐUỔI hoặc
 // DẠO trong CÙNG một bản đồ — thứ sinh ra để đưa nhân vật tới chỗ đánh được.
 //
-// Đúng ba chủ làn, và chỉ ba:
+// Đúng bốn chủ làn, và chỉ bốn:
 //   - FUTURE_COMBAT_APPROACH: tiến vào chính mục tiêu đang xét.
 //   - FUTURE_TRAIN_REPEAT:    dạo quanh bãi luyện tìm quái.
 //   - FOLLOW_LEADER:          bám đội trưởng trong cùng bản đồ.
+//   - FUTURE_TK_MOVE:         đi tuyến tiến quân Tống Kim trong cùng bản đồ.
 //
-// Dừng một trong ba cái này tại thời điểm mục tiêu đã vào tầm KHÔNG mất gì:
+// Dừng một trong bốn cái này tại thời điểm mục tiêu đã vào tầm KHÔNG mất gì:
 // nhịp sau chúng tự tính lại đích. Mọi chủ làn khác — Càn Khôn Phù, xa phu, về
 // nhà, lò rèn, quầy chế đồ, báo danh — vẫn được chốt PendingOperation bảo vệ,
 // vì cắt ngang chúng là hỏng cả giao dịch.
+//
+// [FIX_TK_LANE_ENGAGE 2026-09-05] FUTURE_TK_MOVE được thêm vào vì nó đúng
+// TÍNH CHẤT đã mô tả ở phase6MovementHaltAllowed: một chuyến đi thuần tuý
+// trong CÙNG một bản đồ, kết thúc bằng việc tới nơi chứ không bằng một cuộc
+// trao đổi với server. Điểm tới kế tiếp do tongKimLaneWaypoint tính lại từ
+// VỊ TRÍ ĐANG ĐỨNG mỗi nhịp, nên dừng giữa chừng không mất tiến độ nào.
+//
+// Vì sao bắt buộc: trong trận, tuyến này giữ làn gần như liên tục — 10.517
+// trong 10.797 dòng PK_IDLE_WITH_TARGET của cửa sổ 21:00-21:11 ngày
+// 04/09/2026 mang movement_owner=FUTURE_TK_MOVE. Không cho nó dừng thì
+// phase6StopApproachWithinCastRange trả halted=false cho gần như mọi lượt
+// giao tranh của cả chiến trường, và luật vận hành "trên đường chạy tới toạ độ
+// kế tiếp, địch vào tầm là dừng lại đánh luôn" không bao giờ thực hiện được.
 func phase6PursuitMovementOwner(owner TaskID) bool {
 	switch owner {
-	case TaskIDFutureCombatApproach, TaskIDFutureTrainRepeat, TaskIDFollowLeader:
+	case TaskIDFutureCombatApproach, TaskIDFutureTrainRepeat, TaskIDFollowLeader,
+		TaskIDFutureTKMove:
 		return true
 	}
 	return false
@@ -356,9 +371,11 @@ func (b *Bot) phase6FreshCastBlockReason(snapshot ServerSnapshot, now time.Time)
 	if b.phase6SurvivalBlocksCombat(snapshot, now) {
 		return "combat_survival_active"
 	}
-	if reason := b.phase6RegroupCombatBlockReason(snapshot, now); reason != "" {
-		return reason
-	}
+	// [FIX_REGROUP_BLOCKS_CAST 2026-09-05] Cổng tập hợp PK chuyển XUỐNG DƯỚI
+	// phép đo tầm — xem khối gọi phase6RegroupCombatBlockReasonAt sau khi đã
+	// biết targetInCastRange. Ở vị trí cũ (ngay đây) nó chặn cả những lượt mà
+	// mục tiêu ĐÃ nằm trong tầm bắn của một nhân vật đang đứng yên, tức biến
+	// một điều kiện của việc ĐI thành một lệnh cấm ĐÁNH.
 	// [FIX_CAST_WHILE_PURSUING 2026-09-03] MỘT sự thật, MỘT hàm.
 	//
 	// Hai cổng dưới đây hỏi cùng một câu — "chân có đang bận không" — bằng hai
@@ -390,6 +407,15 @@ func (b *Bot) phase6FreshCastBlockReason(snapshot ServerSnapshot, now time.Time)
 	// đường thừa và giữ đội hình. Chỉ khác ở chỗ nó không còn là ĐIỀU KIỆN để
 	// ra đòn.
 	halted, targetInCastRange := b.phase6StopApproachWithinCastRange(snapshot, now)
+	// [FIX_REGROUP_BLOCKS_CAST 2026-09-05] Cổng tập hợp PK, hỏi ở ĐÚNG chỗ:
+	// sau khi đã biết mục tiêu có trong tầm bắn thật hay không.
+	//
+	// targetInCastRange chính là vị ngữ "đánh con này KHÔNG phải là rời đội
+	// hình" — cùng một ý với `engaged` ở phase6ContextBlockReasonAt. Trong tầm
+	// thì bắn, ngoài tầm thì cổng tập hợp vẫn cấm chạy đi đuổi.
+	if reason := b.phase6RegroupCombatBlockReasonAt(snapshot, now, targetInCastRange); reason != "" {
+		return reason
+	}
 	if !halted && !targetInCastRange {
 		if b.mover != nil && b.mover.FeetCommitted() {
 			return "movement_in_progress"

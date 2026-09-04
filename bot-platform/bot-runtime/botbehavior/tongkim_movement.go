@@ -134,6 +134,38 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 			TriggerReason:  "tong_kim_rebuild_team",
 			RequiredLeases: []LeaseKind{LeaseAction}}
 	}
+	// [FIX_TK_INVITE_UNREACHABLE 2026-09-05] VÒNG MỜI PHẢI CÓ MẶT Ở CẢ HAI
+	// TẦNG, KHÔNG CHỈ Ở step.
+	//
+	// rearCampInviteDue chỉ được hỏi trong tongKimMoveStep (dòng ~449). Nhưng
+	// bộ lập lịch chỉ gọi step khi reconcile đã trả READY — nên vòng mời chỉ
+	// chạy GHÉ khi task tình cờ READY vì một việc KHÁC (lập đội, gửi cờ PK,
+	// bước một chặng tuyến).
+	//
+	// Đúng lúc cần mời nhất thì reconcile lại trả WaitingExternal:
+	// "rear_camp_gate_needs_team" hoặc "pk_not_open" — hai trạng thái ỔN ĐỊNH,
+	// không sinh lượt step nào. Đội trưởng đứng trong Hậu Doanh chờ đồng đội,
+	// và chính lúc đó nó KHÔNG gửi được lời mời nào.
+	//
+	// Đo trên log 04/09/2026, cửa sổ Tống Kim 20:50-21:02:
+	//   TEAM_INVITE_RECEIVED           978
+	//   TEAM_MEMBER_LEFT               331
+	//   TEAM_SNAPSHOT_ASSUMED_SOLO     141
+	//   TEAM_LEFT                       93
+	//   TONG_KIM_REAR_CAMP_INVITE_SENT  90   <- chỉ 90 VÒNG cho cả hạm đội
+	//   TEAM_CREATED                    26
+	// và 144/144 nhân vật vào phiên với in_team=false. Đúng báo cáo vận hành
+	// "rất nhiều bot mắc kẹt vì chưa trong đội của mình nó không ra được Đại
+	// Doanh" — cổng _BaseToOuter (battle_trap.lua:69-73) đòi tổ đội khác nil.
+	//
+	// Đặt TRƯỚC cổng `Self()` vì gói mời đi theo TÊN (gsteam.BuildInviteByName)
+	// nên nó không cần biết mình đang đứng ở đâu — cùng lý do đã áp cho nhánh
+	// lập đội ngay trên.
+	if controller.rearCampInviteDue(context.Now) {
+		return TaskEvaluation{Status: TaskStatusReady,
+			TriggerReason:  "tong_kim_rear_camp_invite",
+			RequiredLeases: []LeaseKind{LeaseAction}}
+	}
 
 	self, known := bot.world.Self()
 	if !known || self.ID == 0 {
@@ -1162,7 +1194,35 @@ func (controller *TongKimController) tongKimEngageableTargetNearby(now time.Time
 	if bot == nil || bot.world == nil {
 		return false
 	}
-	plan, status, _ := bot.phase6CombatCastPlan(bot.snapshots.Capture(bot, now, bot.generation), now)
+	// [FIX_TK_LANE_ENGAGE 2026-09-05] HỎI BẰNG phase6RotationHaltPlan, KHÔNG
+	// BẰNG phase6CombatCastPlan.
+	//
+	// Đây đúng vòng khoá chết đã ghi ở CLAUDE.md §5.1, và nó đã được gỡ ở
+	// phase6StopApproachWithinCastRange nhưng KHÔNG được gỡ ở đây:
+	// phase6CombatCastPlan đi qua phase6RotationCastPlan, hàm đó gọi
+	// phase6SelfAtRest, mà phase6SelfAtRest trả false ngay khi mover.Busy().
+	//
+	// Nghĩa là: muốn DỪNG tuyến tiến quân thì phải có kế hoạch chiêu READY, mà
+	// kế hoạch chiêu chỉ READY khi tuyến ĐÃ dừng. Điều kiện thoát tự phủ định
+	// điều kiện vào, nên nhánh "địch trước mặt thì dừng lại đánh" ngay dưới
+	// KHÔNG BAO GIỜ chạy được trong lúc nhân vật đang đi — tức là đúng lúc duy
+	// nhất nó cần chạy.
+	//
+	// Đo trên log 04/09/2026, cửa sổ trận 21:00-21:11:
+	//   TONG_KIM_LANE_ADVANCE   39.859 dòng
+	//   COMBAT_CAST_SENT           642 dòng      (tỷ lệ 62:1)
+	//   PK_IDLE_WITH_TARGET     10.797 dòng, trong đó
+	//     6.692 block_reason=self_not_stably_stationary
+	//     3.012 block_reason=movement_in_progress
+	//       484 movement_transaction:FUTURE_TK_MOVE:tong_kim_move
+	//   và 10.517/10.797 (97%) mang movement_owner=FUTURE_TK_MOVE.
+	// Tức 93% số lần "thấy địch mà không bắn" chỉ vì tuyến đang kéo chân đi.
+	// Đúng báo cáo vận hành: "bot chỉ chạy xuyên qua nhau không làm gì khác".
+	//
+	// phase6PlanHalt hỏi ĐÚNG câu cần hỏi ở đây — "chân đang chạy, dừng lại
+	// ngay tại đây thì bắn được chưa?" — nên nó bỏ cổng đứng yên mà vẫn giữ
+	// nguyên cổng tầm, cổng ngựa và cổng mục tiêu.
+	plan, status, _ := bot.phase6RotationHaltPlan(bot.snapshots.Capture(bot, now, bot.generation), now)
 	if status != TaskStatusReady || plan.Target.ID == 0 {
 		return false
 	}

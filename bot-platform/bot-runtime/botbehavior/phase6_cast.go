@@ -226,6 +226,23 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "combat_pre_send_blocked",
 			BlockReason: reason}
 	}
+	// [FIX_COMBAT_FIGHT_STATE 2026-09-05] ĐÚNG BIÊN GỬI, không sớm hơn một dòng
+	// nào.
+	//
+	// Tới đây kế hoạch chiêu ĐÃ Ready (mục tiêu hợp lệ, trong tầm, hết hồi
+	// chiêu, không ở khu an toàn) và cổng ra đòn vừa được kiểm lại lần hai. Đây
+	// là điểm duy nhất trong cả bộ mã mà câu "một đòn sắp được gửi đi" là chắc
+	// chắn đúng.
+	//
+	// Vì sao không đặt trong phase6FreshCastBlockReason: hàm đó còn được gọi ở
+	// hai chỗ khác và chạy TRƯỚC khi dựng kế hoạch, nên nó mở cả trong những
+	// lượt rốt cuộc không bắn gì (không có mục tiêu, đang trong khu an toàn,
+	// chưa hết hồi chiêu). Đặt ở đó là trả tiền gói cho những lượt không có đòn
+	// nào — đúng cái bẫy nhân-với-300 của CLAUDE.md §4.
+	//
+	// Xem ensureCombatFightState: luật engine knpc.cpp:2666, và số đo 85,2%
+	// vào đòn khi cờ đã bật so với 60,4% khi bot chưa biết cờ.
+	b.ensureCombatFightState(context.Now)
 	signature := gscombat.CastSignature{
 		Generation: snapshot.Character.CombatGeneration, LauncherID: snapshot.Character.NpcID,
 		SkillID: plan.SkillID, TargetNpcID: plan.Target.ID, MpsX: -1, MpsY: int32(plan.Target.ID),
@@ -419,6 +436,9 @@ func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerm
 		// Gói 93 xác nhận cast — mốc khởi động đồng hồ hồi chiêu cục bộ
 		// (spec 05 §2.2).
 		b.phase6RotationMarkCooldown(int32(terminal.Attempt.Signature.SkillID), now)
+		// [FIX_CAST_SILENT_DROP 2026-09-05] Server đã nhận đòn vào mục tiêu
+		// này, nên chuỗi im lặng đứt tại đây. Xem phase6ClearCastTimeouts.
+		b.phase6ClearCastTimeouts(terminal.Attempt.Signature.TargetNpcID)
 		// Không bao giờ RÚT NGẮN mốc đã có: cách ly chữ ký (RetryAt ở trên) là
 		// chốt của lớp vận chuyển và nó phải thắng.
 		if floorAt := b.phase6CastFloorFrom(terminal.Attempt.SentAt, now); floorAt.After(next) {
@@ -492,6 +512,23 @@ func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerm
 		trigger = "cast_receipt_timeout"
 		result = "timeout_not_success"
 		level = "error"
+		// [FIX_CAST_SILENT_DROP 2026-09-05] IM LẶNG CŨNG LÀ MỘT CÂU TRẢ LỜI.
+		//
+		// Nhánh này trước đây không làm gì cả: không hoãn chiêu, không bỏ mục
+		// tiêu, không lùi nhịp. Nên khi server nuốt gói (bốn nhánh im lặng của
+		// engine, liệt kê ở phase6CastSilentDropLimit), bộ chọn mục tiêu chọn
+		// lại ĐÚNG con đó ở nhịp sau và vòng lặp không có đáy.
+		//
+		// Đây đúng cái bẫy CLAUDE.md §5.6: đừng đo "đã quá bao lâu", hãy đo
+		// "không có tiến triển". Bộ đếm dưới đây đo đúng thứ đó — số lượt liên
+		// tiếp không nhận được hồi báo cho CÙNG một mục tiêu — và nó tự xoá
+		// ngay khi có một đòn được nhận.
+		if b.phase6NoteCastTimeout(terminal.Attempt.Signature.TargetNpcID, now) {
+			result = "timeout_target_banned"
+			// Mục tiêu vừa bị loại thì đừng đợi hết nhịp lùi mới chọn lại: cả
+			// quãng đó là quãng đứng nhìn địch.
+			next = now
+		}
 	case gscombat.CastTerminalAborted:
 		trigger = "cast_aborted"
 		result = "invalidated"

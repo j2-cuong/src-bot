@@ -55,7 +55,11 @@ func (b *Bot) phase6ContextBlockReasonAt(snapshot ServerSnapshot, now time.Time,
 	}
 	// Formation recovery is stronger than the activity-owner/visible-target
 	// fast path: regroup movement must finish before normal PK casting resumes.
-	if reason := b.phase6RegroupCombatBlockReason(snapshot, now); reason != "" {
+	// [FIX_REGROUP_BLOCKS_CAST 2026-09-05] stationary đi xuyên qua tới cổng tập
+	// hợp PK, đúng như nó đã đi xuyên tới cổng tập hợp của tuyến luyện cấp ở
+	// dưới. Nhánh RA ĐÒN của một nhân vật đứng yên không còn bị hoãn vì đồng
+	// đội chưa về; nhánh TIẾN VÀO (stationary=false) vẫn bị cấm rời đội hình.
+	if reason := b.phase6RegroupCombatBlockReasonAt(snapshot, now, stationary); reason != "" {
 		return reason
 	}
 	// engaged = "việc đánh con này KHÔNG phải là rời đội hình".

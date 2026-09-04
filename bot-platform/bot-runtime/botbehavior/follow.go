@@ -102,6 +102,13 @@ type Follower struct {
 	formationHeadingY    float64
 	formationHeadingSet  bool
 	mountedCombatAllowed bool
+	// [FIX_TK_FOLLOW_LEADER 2026-09-05] transportRestricted = "sự kiện này cấm
+	// Càn Khôn Phù". Cập nhật mỗi nhịp từ pkTransportRestricted, đúng kiểu
+	// mountedCombatAllowed ngay trên, vì Follower không thấy được Bot.
+	//
+	// Nó CHỈ đóng nhánh vượt map (recall/niệm phù). Nhánh cùng map vẫn chạy:
+	// đó là hành vi vận hành yêu cầu trong Tống Kim và Bạch Hổ Đường.
+	transportRestricted bool
 	// leaderNear tạo hysteresis cho việc lên/xuống ngựa: sau khi đã tới gần, đội
 	// trưởng phải ra khỏi một vòng rộng hơn mới khiến bot lên ngựa đuổi tiếp.
 	leaderNear bool
@@ -273,6 +280,15 @@ func (f *Follower) SetMountedCombatAllowed(allowed bool) {
 	}
 }
 
+// [FIX_TK_FOLLOW_LEADER 2026-09-05] SetTransportRestricted đóng riêng nhánh
+// vượt map của việc bám đội trưởng, để nhánh đi bộ cùng map vẫn chạy trong các
+// sự kiện cấm Càn Khôn Phù (Tống Kim, Bạch Hổ Đường — CLAUDE.md §6.14).
+func (f *Follower) SetTransportRestricted(restricted bool) {
+	if f != nil {
+		f.transportRestricted = restricted
+	}
+}
+
 // Tick chạy một nhịp quyết định của việc bám theo đội trưởng.
 //
 // Trả về true khi Follower đang nắm quyền điều khiển di chuyển, để nơi gọi
@@ -356,6 +372,16 @@ func (f *Follower) Tick(now time.Time) bool {
 		return true
 	}
 	if leaderMapID != selfMapID {
+		// [FIX_TK_FOLLOW_LEADER 2026-09-05] Sự kiện cấm phù thì buông hẳn quyền
+		// điều khiển, đừng niệm và cũng đừng giữ làn. Đội trưởng ở map khác
+		// giữa Tống Kim nghĩa là nó vừa chết hoặc vừa ra khỏi trận; lối về đúng
+		// là đường của chính bộ điều khiển sự kiện, không phải Càn Khôn Phù.
+		if f.transportRestricted {
+			if f.phase != phaseIdle {
+				f.setPhase(now, phaseIdle, "pk_event_transport_restricted")
+			}
+			return false
+		}
 		if strings.TrimSpace(leaderName) == "" {
 			// Không có tên thì không thể chọn đúng dòng trong hộp thoại của phù.
 			f.refreshTeamInfo(now, "leader_name_unknown")

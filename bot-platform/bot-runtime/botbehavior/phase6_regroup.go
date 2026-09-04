@@ -302,7 +302,37 @@ func (b *Bot) phase6RegroupSupported(now time.Time) bool {
 // enemy must not pull a revived/member bot away while it is returning to the
 // team. Đội trưởng luôn là mốc, kể cả khi đã ngã xuống — xem phase6RegroupPlan.
 func (b *Bot) phase6RegroupCombatBlockReason(snapshot ServerSnapshot, now time.Time) string {
+	return b.phase6RegroupCombatBlockReasonAt(snapshot, now, false)
+}
+
+// [FIX_REGROUP_BLOCKS_CAST 2026-09-05] phase6RegroupCombatBlockReasonAt tách
+// CẤM ĐI khỏi CẤM ĐÁNH.
+//
+// Cổng tập hợp đội hình sinh ra để không ai rời đội chạy đi đuổi địch. Đó là
+// một điều kiện của việc ĐI. Nhưng nó đang được hỏi ở CẢ cổng ra đòn
+// (phase6FreshCastBlockReason:374), nên một nhân vật ĐANG ĐỨNG YÊN, có địch
+// trong tầm bắn, vẫn bị cấm nổ súng vì đồng đội chưa về đủ.
+//
+// Luật vận hành đã chốt và cũng là luật người chơi thật dùng: ĐỨNG TẠI VỊ TRÍ,
+// CÓ ĐỊCH TRONG TẦM THÌ ĐÁNH. Đây đúng cùng một lập luận đã viết sẵn ở
+// phase6CastContextBlockReason cho cổng tập hợp của tuyến luyện cấp — chỉ là
+// cổng tập hợp của PK chưa được áp dụng.
+//
+// Số đo trên log 04/09/2026, cửa sổ trận Tống Kim 21:00-21:11: 351 dòng
+// PK_IDLE_WITH_TARGET mang block_reason=pk_regroup_pending:
+// pk_regroup_member_to_leader và 18 dòng pk_regroup_hold — tất cả là "thấy
+// địch, không bắn, chạy về phía đội trưởng". HoắcĐô (ae97a334633a) mang đúng
+// chuỗi đó lúc 21:03:39 và 21:03:45, ngay sau khi bị giết.
+//
+// stationary = nhân vật đã đứng tại chỗ (cổng ra đòn). Nhánh tiến vào vẫn hỏi
+// stationary=false nên nó KHÔNG được rời đội hình đuổi theo ai — hành vi cũ
+// giữ nguyên ở đúng chỗ nó có nghĩa.
+func (b *Bot) phase6RegroupCombatBlockReasonAt(snapshot ServerSnapshot, now time.Time,
+	stationary bool) string {
 	if b == nil || !b.phase6RegroupSupported(now) {
+		return ""
+	}
+	if stationary {
 		return ""
 	}
 	plan := b.phase6RegroupPlan(snapshot, now)

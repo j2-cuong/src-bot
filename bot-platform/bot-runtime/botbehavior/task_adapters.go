@@ -1002,11 +1002,33 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		return taskReady("formation_step_due")
 	case TaskIDFollowLeader:
-		if b.pkTransportRestricted(context.Now) {
-			if b.follower != nil {
-				b.follower.cancelTeleport(context.Now, "pk_event_transport_restricted")
-			}
-			return taskNotApplicable("pk_event_transport_restricted")
+		// [FIX_TK_FOLLOW_LEADER 2026-09-05] CẤM NIỆM PHÙ KHÁC CẤM ĐI BỘ THEO
+		// ĐỘI TRƯỞNG. Bản trước gộp hai việc đó vào một vị ngữ.
+		//
+		// pkTransportRestricted trả true suốt Tống Kim và Bạch Hổ Đường (chốt
+		// owner CLAUDE.md §6.14 về Càn Khôn Phù). Đặt nó ở đây, TRƯỚC mọi nhánh
+		// khác, làm cả task FOLLOW_LEADER rơi NOT_APPLICABLE trong toàn bộ sự
+		// kiện — không chỉ đường dịch chuyển mà cả đường ĐI BỘ CÙNG MAP.
+		//
+		// Dây chuyền hỏng nối tiếp: tongKimFollowOwnsMovement hỏi
+		// followLeaderTaskRunnable, hàm đó thấy NOT_APPLICABLE nên trả false,
+		// nên tongKimLaneEvaluation cho MỌI thành viên tự lái lane của mình.
+		// Đúng báo cáo vận hành: "mỗi con chạy 1 hướng", "leader không dẫn
+		// đường". Đo trên log 04/09/2026, cửa sổ trận 21:00-21:11:
+		// 10.517/10.797 dòng PK_IDLE_WITH_TARGET mang
+		// movement_owner=FUTURE_TK_MOVE (97%) và 0 dòng nào mang FOLLOW_LEADER.
+		//
+		// Luật đúng: chốt vận chuyển chỉ được chặn ĐƯỜNG DỊCH CHUYỂN. Việc bám
+		// đội trưởng trong CÙNG một bản đồ là đi bộ thuần tuý, không tiêu phù,
+		// không mở hộp thoại — và nó chính là hành vi mà vận hành yêu cầu trong
+		// Tống Kim, Bạch Hổ Đường và săn boss.
+		//
+		// An toàn: shouldTeleportToLeader và shouldPrefetchTalisman đều tự gọi
+		// pkTransportRestricted, nên đường phù vẫn đóng đúng như trước. Ở đây
+		// chỉ huỷ ý định dịch chuyển đang dở rồi ĐI TIẾP bằng chân.
+		transportRestricted := b.pkTransportRestricted(context.Now)
+		if transportRestricted && b.follower != nil && b.follower.phase != phaseIdle {
+			b.follower.cancelTeleport(context.Now, "pk_event_transport_restricted")
 		}
 		// Trên chiến trường KHÔNG bám đội trưởng.
 		//
@@ -1025,11 +1047,17 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if !b.shouldFollowLeader() {
 			return taskNotApplicable("no_remote_team_leader")
 		}
-		if b.follower.phase != phaseIdle || b.shouldTeleportToLeader(context.Now) {
-			return taskNotApplicable("teleport_task_has_priority")
-		}
-		if b.shouldPrefetchTalisman(context.Now) {
-			return taskNotApplicable("talisman_prefetch_due")
+		// [FIX_TK_FOLLOW_LEADER 2026-09-05] Ba cổng "nhường cho đường phù" chỉ
+		// có nghĩa khi đường phù CÒN MỞ. Trong sự kiện cấm Càn Khôn Phù thì
+		// không có cú dịch chuyển nào để mà nhường, và giữ chúng ở đây là dựng
+		// lại đúng cái bế tắc vừa gỡ: task rơi NOT_APPLICABLE, không ai đi bộ.
+		if !transportRestricted {
+			if b.follower.phase != phaseIdle || b.shouldTeleportToLeader(context.Now) {
+				return taskNotApplicable("teleport_task_has_priority")
+			}
+			if b.shouldPrefetchTalisman(context.Now) {
+				return taskNotApplicable("talisman_prefetch_due")
+			}
 		}
 		// Hai cổng dưới đây phải nằm ở CẢ hai bên, đúng như đã làm cho
 		// USE_QIANKUN_TALISMAN ở nhánh bên dưới.
@@ -1779,15 +1807,15 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		return b.movementStepResult("formation", context.Now)
 	case TaskIDFollowLeader:
-		if b.pkTransportRestricted(context.Now) {
-			if b.follower != nil {
-				b.follower.cancelTeleport(context.Now, "pk_event_transport_restricted")
-			}
-			if b.mover != nil && b.mover.Busy() {
-				b.mover.Stop(context.Now, "pk_event_transport_restricted")
-			}
-			return TaskStepResult{Status: TaskStatusNotApplicable,
-				TriggerReason: "pk_event_transport_restricted", Result: "movement_released"}
+		// [FIX_TK_FOLLOW_LEADER 2026-09-05] Cùng vị ngữ với nhánh reconcile ở
+		// trên — hai tầng phải hỏi CÙNG một câu, nếu không reconcile bảo "có
+		// việc" mà step bảo "không làm được" và task quay vòng vĩnh viễn
+		// (CLAUDE.md §5.2). Chỉ HUỶ Ý ĐỊNH DỊCH CHUYỂN, KHÔNG buông làn và
+		// KHÔNG dừng chân: đi bộ bám đội trưởng vẫn là việc phải làm trong Tống
+		// Kim và Bạch Hổ Đường.
+		if b.pkTransportRestricted(context.Now) && b.follower != nil &&
+			b.follower.phase != phaseIdle {
+			b.follower.cancelTeleport(context.Now, "pk_event_transport_restricted")
 		}
 		if b.training != nil && b.training.RouteOwnsMovement() &&
 			!b.followLeaderOutranksTrainingRoute(context.Now) {
@@ -1803,6 +1831,7 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				TriggerReason: "profile_not_ready:" + reason, Result: "movement_released"}
 		}
 		combatRadius := phase6SafeCastMax
+		b.follower.SetTransportRestricted(b.pkTransportRestricted(context.Now))
 		if snapshot, ok := taskServerSnapshot(context.Snapshot); ok {
 			// Đã đứng trong tầm đánh thì không ai được kéo chân đi. Xem
 			// followLeaderYieldsToEngagedCombat.

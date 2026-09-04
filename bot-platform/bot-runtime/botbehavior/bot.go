@@ -251,6 +251,12 @@ type Bot struct {
 	phase6TargetPlanWorldRevision uint64
 	phase6CastFSM                 *gscombat.CastFSM
 	phase6CastNextAt              time.Time
+	// [FIX_COMBAT_FIGHT_STATE 2026-09-05] Ngân sách xin bật cờ rút vũ khí để ra
+	// đòn: lần gửi gần nhất, số lần đã gửi trong lượt sống này, và lượt sống mà
+	// bộ đếm đang thuộc về. Xem ensureCombatFightState.
+	combatFightStateAt            time.Time
+	combatFightStateAttempts      int
+	combatFightStateGeneration    uint64
 	phase6CastGeneration          uint64
 	phase6CastDrivers             []phase6CastDriver
 	phase6BuffFSM                 *gscombat.CastFSM
@@ -260,6 +266,10 @@ type Bot struct {
 	phase6BuffNextAt              time.Time
 	phase6BuffHoldLogAt           time.Time
 	phase6Banned                  map[uint32]time.Time
+	// [FIX_CAST_SILENT_DROP 2026-09-05] Đếm số lượt LIÊN TIẾP mà server nuốt
+	// gói ra chiêu trong im lặng, theo TỪNG mục tiêu. Xem
+	// phase6NoteCastTimeout.
+	phase6CastTimeouts            map[uint32]int
 	phase6LeaderHitNpcID          uint32
 	phase6LeaderHitAt             time.Time
 	phase6RotationReadyAt         map[int32]time.Time
@@ -3403,11 +3413,44 @@ func (b *Bot) CharacterLifeState() CharacterLifeState {
 	if state.Reviving {
 		return CharacterLifeReviving
 	}
+	if state.HasLife && state.CurrentLife == 0 {
+		return CharacterLifeDead
+	}
+	// [FIX_SELF_DEATH_UNSEEN 2026-09-05] CÁI CHẾT CỦA CHÍNH MÌNH CÓ HAI ĐƯỜNG
+	// VỀ, VÀ BOT CHỈ ĐANG NGHE MỘT.
+	//
+	// Đường đang nghe là ảnh chụp máu của gschar. Trên chiến trường đông người
+	// nó tới muộn hoặc không tới — cùng lý do đã ghi ở MEMORY.md về vòng đồng bộ
+	// round-robin của region. Khi nó chưa tới, hàm này trả UNKNOWN, và mọi cổng
+	// hồi sinh đòi đúng CharacterLifeDead (phase6_shadow.go:153, :280) nên
+	// KHÔNG AI xin hồi sinh. Đó là một vòng chờ kín không có đáy, đúng CLAUDE.md
+	// §5.3: cổng đóng vì thiếu gói tin, mà thiếu gói tin thì không có mốc nào mở
+	// nó ra.
+	//
+	// Đường thứ hai đã có sẵn trong World và là gói ĐẨY, không phải gói hỏi:
+	// applyNpcDeath (gsworld/tracker.go:847) đặt Dead=true từ gói chết của
+	// server cho BẤT KỲ thực thể nào trong tầm nhìn, kể cả chính mình. Chính bộ
+	// mã này đã tin cờ đó cho người khác — phase6TeamGathered đọc `leader.Dead`
+	// để biết đội trưởng đã nằm xuống. Không có lý do gì tin nó cho đội trưởng
+	// mà không tin cho chính mình.
+	//
+	// Hiện tượng vận hành: "Nhân vật ThiênNhận chết mà nằm im tại chỗ một lúc,
+	// không thấy về hậu doanh". Log 04/09/2026 khớp: char_id d5908245ecf8 không
+	// có một dòng SELF_REVIVE_REQUESTED nào trong cả trận, mà vẫn sinh 315 dòng
+	// TONG_KIM_LANE_ADVANCE và 79 dòng MOVE_ARRIVED — bot đang lái một cái xác
+	// vì nó không biết mình đã chết. Toàn hạm đội chỉ có 88 lượt hồi sinh trong
+	// 11 phút Tống Kim.
+	//
+	// Chỉ nhận thêm hướng UNKNOWN -> DEAD. Không có chiều ngược lại: cờ Dead của
+	// World không bao giờ được dùng để tuyên bố một nhân vật còn sống, vì ảnh
+	// chụp máu mới là nguồn chính xác cho việc đó.
+	if b.world != nil {
+		if self, known := b.world.Self(); known && self.ID != 0 && self.Dead {
+			return CharacterLifeDead
+		}
+	}
 	if !state.HasLife {
 		return CharacterLifeUnknown
-	}
-	if state.CurrentLife == 0 {
-		return CharacterLifeDead
 	}
 	return CharacterLifeAlive
 }

@@ -148,6 +148,69 @@ func (b *Bot) phase6BanTarget(targetNpcID uint32, now time.Time) {
 		"until_ms", int(phase6BannedDuration.Milliseconds()), "outbound", false)
 }
 
+// [FIX_CAST_SILENT_DROP 2026-09-05] phase6CastSilentDropLimit là số lượt LIÊN
+// TIẾP bị server nuốt im lặng trước khi bot bỏ mục tiêu đó.
+//
+// Vì sao cần một cổng riêng cho TIMEOUT: nhánh CastTerminalFailure đã hoãn
+// theo mã lỗi của server, nhưng nhánh CastTerminalTimeout không hoãn gì cả —
+// không mục tiêu, không chiêu, không nhịp lùi. Server im lặng thì bot chọn lại
+// đúng mục tiêu ấy, đúng chiêu ấy, mãi mãi.
+//
+// Server nuốt im lặng ở đâu, đọc nguyên văn từ engine (bốn nhánh, không nhánh
+// nào phát gói trả lời):
+//
+//	kprotocolmgr.cpp:4196  NpcSkillCommand -> FindAroundNpc(ParamZ) == 0
+//	                       (mục tiêu không nằm trong vùng 3x3 region quanh
+//	                       người bắn; SearchAroundID, knpc.cpp) -> không đẩy
+//	                       lệnh nào vào hàng đợi
+//	knpccmdlist.cpp:48-52  CmdListPushCmd -> GetSkillLevel(nParam1) == 0 hoặc
+//	                       hàng đợi đầy (defMAX_NPC_CMD = 5) -> return FALSE
+//	knpc.cpp:2666          DoSkill -> !m_FightMode && !PeaceCanUse()
+//	knpc.cpp:2670          DoSkill -> PKValue >= m_nPkValueForbidSkill
+//
+// Đo trên log 04/09/2026: 4.581/13.361 lượt ra chiêu (34%) kết thúc bằng
+// receipt_timeout với failure=0. Trường hợp cực đoan là DươngQuá
+// (char_id 666a33e1d3fa): 121 lượt LIÊN TIẾP vào ĐÚNG một mục tiêu (npc 8884)
+// từ 20:39:33 tới 20:53, không một lượt nào được nhận, không một lần đổi mục
+// tiêu — trong khi WORLD_ENEMY_SCAN cùng lúc cho thấy npc 8882 đứng cách 67
+// MPS. Đúng báo cáo vận hành "lên tới bãi train mà không đánh quái".
+//
+// Ba là con số nhỏ nhất còn phân biệt được nhiễu (một gói lạc, một khung hình
+// server bỏ lỡ) với một mục tiêu thật sự không bắn được.
+const phase6CastSilentDropLimit = 3
+
+// [FIX_CAST_SILENT_DROP 2026-09-05] phase6NoteCastTimeout ghi nhận một lượt bị
+// nuốt im lặng và trả về true khi đã đủ ngưỡng để bỏ mục tiêu.
+func (b *Bot) phase6NoteCastTimeout(targetNpcID uint32, now time.Time) bool {
+	if b == nil || targetNpcID == 0 {
+		return false
+	}
+	if b.phase6CastTimeouts == nil {
+		b.phase6CastTimeouts = make(map[uint32]int)
+	}
+	b.phase6CastTimeouts[targetNpcID]++
+	if b.phase6CastTimeouts[targetNpcID] < phase6CastSilentDropLimit {
+		return false
+	}
+	delete(b.phase6CastTimeouts, targetNpcID)
+	b.phase6BanTarget(targetNpcID, now)
+	return true
+}
+
+// [FIX_CAST_SILENT_DROP 2026-09-05] phase6ClearCastTimeouts xoá bộ đếm khi
+// server đã nhận một đòn vào mục tiêu này.
+//
+// Bộ đếm phải đếm LIÊN TIẾP, không đếm cộng dồn: một mục tiêu bị lỡ vài lượt
+// rải rác giữa hàng trăm lượt trúng là bình thường (round-robin đồng bộ npc
+// của server, xem MEMORY.md), và cấm nó thì bot bỏ mất con quái mình đang đánh
+// dở.
+func (b *Bot) phase6ClearCastTimeouts(targetNpcID uint32) {
+	if b == nil || targetNpcID == 0 || b.phase6CastTimeouts == nil {
+		return
+	}
+	delete(b.phase6CastTimeouts, targetNpcID)
+}
+
 // phase6BannedNpcIDs trả danh sách mục tiêu đang bị loại trừ, dọn các mục đã
 // hết hạn trên đường đi.
 func (b *Bot) phase6BannedNpcIDs(now time.Time) []uint32 {

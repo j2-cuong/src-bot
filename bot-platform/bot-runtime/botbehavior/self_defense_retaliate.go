@@ -561,6 +561,27 @@ func (d *selfDefenseController) retaliationPKState() uint8 {
 	if d == nil {
 		return gspk.StateTong
 	}
+	// [FIX_EVENT_OWNS_PK_MODE 2026-09-05] TRONG SỰ KIỆN, CHẾ ĐỘ SERVER ĐÃ ÉP
+	// CHÍNH LÀ CHẾ ĐỘ MUỐN.
+	//
+	// Server ép chế độ khi vào sự kiện rồi CẤM đổi (CLAUDE.md §6.15:
+	// mission/battle/mission.lua:308-309 ép CAMP; pvp/baihutang_gs.lua:130-140
+	// ép TONG/UNION). Mọi gói đổi chế độ gửi sau đó đều bị
+	// m_bForbidClientChangePKFlag nuốt — chúng không sai, chúng VÔ NGHĨA.
+	//
+	// Đòi PK Bang giữa Tống Kim làm hai việc, cả hai đều xấu:
+	//   - `d.pkMode == d.retaliationPKState()` không bao giờ đúng, nên nhánh
+	//     "chế độ đã đúng, đi bật cờ chiến đấu rồi buông làn cho combat" KHÔNG
+	//     BAO GIỜ CHẠY: lượt đánh trả cứ giữ lease gửi PK thay vì đánh;
+	//   - và nó đốt ngân sách gói: 1.852 SELF_DEFENSE_RETALIATION_PK_SENT cho
+	//     631 lượt đánh trả trong 11 phút trên log 04/09/2026.
+	//
+	// Trả về chế độ HIỆN TẠI của server làm cả hai vế khớp ngay: không gói nào
+	// được gửi, và lượt đánh trả đi thẳng tới việc bật cờ chiến đấu — thứ duy
+	// nhất còn thật sự cần cho fnEnemy (knpcrelation.cpp:275).
+	if d.bot != nil && d.pkModeKnown && d.pkMode != 0 && d.bot.pkModeOwnedByEvent() {
+		return d.pkMode
+	}
 	if d.retaliation.pkWantState != 0 {
 		return d.retaliation.pkWantState
 	}
@@ -762,6 +783,23 @@ func (d *selfDefenseController) reconcilePKRestore(context TaskContext) (TaskEva
 	if d.retaliationFresh(context.Now) {
 		return TaskEvaluation{}, false
 	}
+	// [FIX_EVENT_OWNS_PK_MODE 2026-09-05] TRONG SỰ KIỆN, CHẾ ĐỘ PK KHÔNG PHẢI
+	// VIỆC CỦA TỰ VỆ.
+	//
+	// Nhánh này gửi PK Luyện Công và, ở stepPKRestore, HẠ LUÔN CỜ CHIẾN ĐẤU.
+	// Giữa Tống Kim hay Bạch Hổ Đường đó là tự loại mình khỏi trận: engine coi
+	// PRACTISE và FightMode == 0 là "không phải địch" ở cả hai chiều
+	// (knpcrelation.cpp:464 và :275). Xem pkModeOwnedByEvent để biết số đo.
+	//
+	// KHÔNG xoá món nợ trả chế độ ở đây — chỉ HOÃN. Việc trả PK về Luyện Công
+	// là một việc BỀN phải sống tới khi server nhận (CLAUDE.md §5.8), nên nó
+	// phải còn nguyên để chạy khi sự kiện đóng.
+	if d.bot.pkModeOwnedByEvent() {
+		return TaskEvaluation{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "self_defense_pk_restore_event_owns_mode",
+			BlockReason:    "event_owns_pk_mode",
+			NextEligibleAt: context.Now.Add(selfDefensePollInterval)}, true
+	}
 	if !d.pkModeKnown {
 		return TaskEvaluation{Status: TaskStatusWaitingData,
 			TriggerReason:  "self_defense_pk_restore_mode_unknown",
@@ -805,6 +843,15 @@ func (d *selfDefenseController) stepPKRestore(context TaskStepContext) (TaskStep
 	}
 	if d.retaliationFresh(context.Now) {
 		return TaskStepResult{}, false
+	}
+	// [FIX_EVENT_OWNS_PK_MODE 2026-09-05] Cùng vị ngữ với reconcilePKRestore.
+	// Hai tầng phải hỏi CÙNG một câu, nếu không reconcile hoãn còn step vẫn gửi
+	// (CLAUDE.md §5.2).
+	if d.bot.pkModeOwnedByEvent() {
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "self_defense_pk_restore_event_owns_mode",
+			BlockReason:    "event_owns_pk_mode",
+			NextEligibleAt: context.Now.Add(selfDefensePollInterval)}, true
 	}
 	if d.pkModeKnown && d.pkMode == gspk.StatePractice {
 		d.clearPKRestore(context.Now, "server_confirmed_practice")

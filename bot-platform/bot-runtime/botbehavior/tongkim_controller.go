@@ -879,9 +879,42 @@ func (controller *TongKimController) phase() string {
 // nativeBattleStarted đọc hai dấu vết của OnTimer_SignupEnd. Chỉ cần MỘT là đủ:
 // hai việc đó server làm trong cùng một vòng lặp for, nhưng gói đồng bộ vị trí
 // và gói đồng bộ cờ chiến đấu về tới bot theo hai đường khác nhau.
+//
+// [FIX_TK_ADMISSION_PHASE 2026-09-05] NHƯNG CẢ HAI DẤU VẾT ĐỀU XẢY RA TRONG PHA
+// BÁO DANH, nên tự chúng KHÔNG chứng minh được trận đã mở.
+//
+// Tiền đề của bản trước — "trong pha báo danh KHÔNG có đường nào khác đưa nhân
+// vật ra khỏi Hậu Doanh" — là SAI. Đọc nguyên văn cổng ra
+// (mission/battle/battle_trap.lua:68-104 `_BaseToOuter`), nó chỉ kiểm ba thứ:
+//
+//	:69-73  GetTeamMemberList() khác nil
+//	:76-85  cấm hai thành viên trùng cả nFaction lẫn nRouteId
+//	:95-99  TIME_DEATHWAIT (5 giây) kể từ nBackTime
+//
+// KHÔNG có một dòng nào hỏi mission đã sang nState 2 hay chưa. Nghĩa là ngay
+// trong pha báo danh, hết 5 giây là nhân vật ra được Đại Doanh — và tệ hơn,
+// dòng :102 `SetFightState(1)` BẬT LUÔN cờ rút vũ khí tại cổng đó.
+//
+// Nên cả hai dấu vết cũ đều bật lên giữa pha báo danh:
+//   - `self.FightMode`        <- battle_trap.lua:102
+//   - `!tongKimInRearCamp(…)` <- battle_trap.lua:103 TransTo(szPosName)
+//
+// Hậu quả đo được trên log 04/09/2026: phase ACTIVE thật sự tới lúc 21:00:01,
+// nhưng TONG_KIM_LANE_ADVANCE sớm nhất là 20:50:19 và có 122 nhân vật đã đi
+// tuyến tiến quân TRƯỚC 21:00:01 — đúng báo cáo "chưa đến giờ bắt đầu mà bot
+// chạy từ Đại Doanh ra khu PK".
+//
+// Chốt đúng là ĐỒNG HỒ CỦA SERVER: Battle.TIMER_SIGNUP = GAME_FPS*60*10
+// (mission/battle/define.lua:10) nên trận không thể mở trước
+// ReserveAt + 10 phút. Trước mốc đó, không dấu vết cục bộ nào được quyền nói
+// ACTIVE; sau mốc đó chúng vẫn giữ nguyên tác dụng cũ là rút ngắn quãng chờ
+// giữa hai lần INSPECT (25-40 giây quanh giờ mở, xem activeInspectInterval).
 func (controller *TongKimController) nativeBattleStarted() bool {
 	bot := controller.bot
 	if bot == nil || bot.world == nil {
+		return false
+	}
+	if !controller.nativeBattleClockReached() {
 		return false
 	}
 	if bot.world.MapTemplateID() != tongKimBattleMapID {
@@ -907,6 +940,38 @@ func (controller *TongKimController) nativeBattleStarted() bool {
 	// vật ra khỏi Hậu Doanh: cổng _BaseToOuter chỉ mở khi trận đã bắt đầu
 	// (battle_trap.lua kiểm nBackTime do UpDateBackTime đặt lúc OnTimer_SignupEnd).
 	return !tongKimInRearCamp(camp, mapdata.Point{X: self.Position.X, Y: self.Position.Y})
+}
+
+// [FIX_TK_ADMISSION_PHASE 2026-09-05] nativeBattleClockReached trả lời một câu
+// duy nhất: theo ĐỒNG HỒ CỦA SERVER, pha báo danh đã hết chưa.
+//
+// Đây là cái đáy mà hai dấu vết cục bộ của nativeBattleStarted không có. Nó
+// đọc mốc từ chính lịch hoạt động (window.ReserveAt là lúc mission mở) cộng
+// tongKimSignupDuration — hằng số này lấy đúng từ Battle.TIMER_SIGNUP
+// (mission/battle/define.lua:10, GAME_FPS*60*10 = 10 phút).
+//
+// Fail-CLOSED có chủ đích: không biết đồng hồ server, hoặc không có cửa sổ
+// lịch, thì KHÔNG được suy ra ACTIVE. Bỏ lỡ vài chục giây đầu trận chỉ tốn
+// quãng đó; đoán sớm 10 phút thì cả hạm đội rời Đại Doanh giữa pha báo danh,
+// bỏ trống đội hình và không ai lập lại được tổ đội.
+//
+// Không có vòng chờ kín (CLAUDE.md §5.3): callback INSPECT của server vẫn là
+// đường chính công nhận ACTIVE, và quanh giờ mở nó chạy mỗi 25-40 giây
+// (tongKimStartInspectMin/Max), nên kể cả khi hàm này trả false mãi thì phase
+// vẫn tự sang ACTIVE bằng mission_state == 2 của Lua.
+func (controller *TongKimController) nativeBattleClockReached() bool {
+	if controller == nil {
+		return false
+	}
+	window, known := controller.occurrenceWindow()
+	if !known || window.ReserveAt.IsZero() {
+		return false
+	}
+	serverNow, reason := controller.authoritativeServerNow(time.Now())
+	if reason != "" || serverNow.IsZero() {
+		return false
+	}
+	return !serverNow.Before(window.ReserveAt.Add(tongKimSignupDuration))
 }
 
 func (controller *TongKimController) authoritativeCamp() uint8 {
