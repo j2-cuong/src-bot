@@ -1029,16 +1029,19 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 		LeaderLockNpcID: lockedNpcID, CandidateCap: b.config.CombatCandidateCap,
 		HPTieBand: phase6HPTieBand, MantleTieBand: phase6MantleTieBand,
 		LifeAbsTieBand: phase6LifeAbsTieBand, ApproachTieBand: phase6ApproachTieBand,
-		Freshness: b.phase6TargetFreshness(), ResolveHostility: phase6CurrentCampHostility,
+		// [FIX_FRESHNESS_SINGLE_SOURCE 2026-09-04] Một nguồn duy nhất cho chính
+		// sách tươi mới. Trước đây có HAI tầng: DefaultTargetFreshnessPolicy đặt
+		// bảy hạn = 0 (không hết hạn), rồi phase6TargetFreshness nâng chúng lên
+		// `window` và khối LeaderMemory dưới đây nâng thêm lần nữa — nên hạn thật
+		// chạy không phải hạn nào ai đọc trong mã cũng thấy.
+		//
+		// Khối LeaderMemory cũ (`maxDuration(input.Freshness.LeaderPositionMaxAge,
+		// b.config.LeaderMemory)`) cũng bị xoá cùng lý do: nó viết ra để CHỈ NỚI,
+		// nhưng khi sàn đã là 0 = không hết hạn thì nó chỉ còn tác dụng SIẾT về
+		// 45 giây. LeaderMemory vẫn giữ nguyên vai trò cũ ở follow.go và
+		// visibleTeamLeader — chỉ riêng cổng chọn mục tiêu là không hỏi nó nữa.
+		Freshness: gscombat.DefaultTargetFreshnessPolicy(), ResolveHostility: phase6CurrentCampHostility,
 		Workspace: &b.phase6TargetWork,
-	}
-	if b.config.LeaderMemory > 0 {
-		// Cấu hình chỉ được NỚI thêm trí nhớ về đội trưởng, không được siết lại
-		// dưới nhịp đồng bộ đo được: vị trí đội trưởng cũng chỉ được server làm
-		// mới theo vòng round-robin của region, nên một LeaderMemory nhỏ hơn nhịp
-		// đó làm validSelectionInput gạch sạch mọi lần chọn mục tiêu.
-		input.Freshness.LeaderPositionMaxAge = maxDuration(
-			input.Freshness.LeaderPositionMaxAge, b.config.LeaderMemory)
 	}
 	fullSyncGuaranteed := entities == nil
 	if entities == nil {

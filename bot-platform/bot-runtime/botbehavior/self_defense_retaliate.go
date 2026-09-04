@@ -584,16 +584,25 @@ func (d *selfDefenseController) retaliationFightStateDue(now time.Time) bool {
 	if d == nil || d.bot == nil {
 		return false
 	}
-	if d.retaliation.fightStateArmed {
-		return false
-	}
+	// [FIX_TALISMAN_FIGHT_OFF 2026-09-04] SỰ THẬT CỦA SERVER THẮNG CỜ DEDUP CỤC
+	// BỘ. Bản cũ hỏi fightStateArmed TRƯỚC rồi mới hỏi ảnh chụp, nên một khi cờ
+	// cục bộ đã bật thì không gói sync nào gỡ được nó xuống nữa.
+	//
+	// Điều đó vô hại khi chỉ có đường đánh trả tự bật cờ, nhưng từ vòng này cổng
+	// niệm phù (teleportFightStateGate) cũng GỬI FIGHT_OFF — tức có hai nơi đổi
+	// cùng một cờ. Giữ nguyên thứ tự cũ thì sau một lần về nhà, nhân vật mang
+	// fightStateArmed=true trong khi server đã hạ cờ, và lần bị đánh kế tiếp
+	// KHÔNG ai bật lại: bot đứng chịu đòn đúng như hiện tượng vận hành báo
+	// ("đánh chết 2/5 thành viên mà đứng cạnh cả phút không thấy làm gì").
+	//
+	// Thứ tự đúng: ảnh chụp trước, cờ cục bộ chỉ là dedup cho quãng CHƯA có ảnh.
 	self, known := d.bot.world.Self()
 	if known && self.HasFightMode {
-		if self.FightMode {
-			d.retaliation.fightStateArmed = true
-			return false
-		}
-		return true
+		d.retaliation.fightStateArmed = self.FightMode
+		return !self.FightMode
+	}
+	if d.retaliation.fightStateArmed {
+		return false
 	}
 	// Chưa sync được cờ của mình: hỏi một lần theo lượt (dedup + cổng hạm đội
 	// giữ nhịp); nếu thực ra đã bật thì engine bỏ qua và sync xác nhận.

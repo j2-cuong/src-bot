@@ -305,3 +305,55 @@ thì nhân vật chạy ngược.
 | Vòng đồng bộ region = 2×N khung (18 FPS) | 41–49 bot đồng thời/map + quái ⇒ chu kỳ 6,7–13 s — LỚN HƠN hạn tuổi 5–6,67 s cũ ⇒ ứng viên nhấp nháy trong/ngoài hạng |
 | `REQUEST_NPC_FAIL_RECEIVED` | 2.161 — tập trung map train (110: 619, 108: 498, 107: 401) |
 | Phản kháng | 18 lượt `RETALIATION_STARTED`/18 char; chỉ 6/18 ra đòn ≤20 s — nguyên nhân: AoE không được ghi (đã fix), cast bị cổng di chuyển chặn (đã fix), kẻ tấn công chưa sync (client cũng vậy) |
+
+## 16. Hai cửa sổ giờ của `map/map.lua` — KHÁC NHAU (kiểm nguyên văn 04/09/2026)
+
+Đây là chỗ cả hai bản thẩm định phase 12 đều suýt kết luận sai. `Map:OnEnter`
+có **hai khối độc lập**, hai khung giờ **không trùng nhau**:
+
+| Khối | Khung giờ | Làm gì | Điều kiện |
+|---|---|---|---|
+| `map.lua:707-731` (`CheckMapChoPhep`) | `0145-0230`, `0915-0950`, `1515-1550`, `1915-1950`, `2215-2250` | `me.SetFightState(1)` — **bật cờ chiến đấu**. Nhánh `else` chỉ gỡ `nForbidChangePK = 0` | chỉ cần map nằm trong `CheckMapChoPhep` |
+| `map.lua:781-807` | `0200-0220`, `0930-0955`, `1530-1600`, `1930-2000`, `2230-2300` | `me.nPkModel = TONG` — **ép PK Bang** | map trong danh sách 26 id **VÀ** `me.nFaction > 0` **VÀ** có `KTong` hoặc `KKin` |
+
+Ba hệ quả bắt buộc phải nhớ:
+
+1. **Vào map lúc `0145-0159`: CÓ FightMode, KHÔNG có TONG.** Cửa sổ cờ chiến đấu
+   rộng hơn cửa sổ ép PK ở cả hai đầu.
+2. **`OnEnter` chạy cho MỌI lần vào map**, kể cả cú `NewWorld` do Càn Khôn Phù.
+   Nên "chết → hồi sinh ở thành → phù lên theo đội trưởng" **trong khung giờ**
+   thì server tự bật lại cờ hộ. Nhóm THẬT SỰ thiếu cờ hẹp hơn nhiều: bot **đã
+   đứng sẵn trên map từ trước khung giờ** — `OnEnter` của nó chạy ngoài khung
+   nên không bật, và nó không rời map nên `OnEnter` không chạy lại. Đó là nhóm
+   duy nhất `ensureBossFightMode` phục vụ.
+3. **Ép TONG còn đòi có bang hoặc tộc.** Nhân vật `nFaction > 0` mà không
+   `KTong`/`KKin` nào thì rơi xuống nhánh dưới (vẫn `nPkModel = TONG`), nhưng
+   `nFaction == 0` thì cả khối không chạm tới.
+
+## 17. Tống Kim — cổng Hậu Doanh `_BaseToOuter` (kiểm nguyên văn 04/09/2026)
+
+`mission/battle/battle_trap.lua`, `tbCampBase:_BaseToOuter` (dòng 68-107):
+
+| Dòng | Chốt | Ghi chú |
+|---|---|---|
+| `:69-73` | `me.GetTeamMemberList()` khác `nil` | **Một đội MỘT NGƯỜI là hợp lệ** — khối đòi đội đông hơn ở `:87-93` đã bị comment out |
+| `:76-85` | Không được có **2 thành viên cùng `nFaction` VÀ cùng `nRouteId`** | Chốt này CHƯA được ghi ở bản thẩm định nào. Đội tự lập 1 người không dính |
+| `:94-99` | `Battle.TIME_DEATHWAIT` sau khi chết | |
+| `:102` | `SetFightState(1)` | **Qua cổng là server tự bật cờ chiến đấu** — bot không cần gửi gì thêm |
+| `:199` (`OnTrap_OuterToBase`) | `SetFightState(0)` | Vào lại Hậu Doanh là cờ tắt |
+
+Đáy phía server nếu bot không tự ra được: watchdog `mission/battle/mission.lua:619-626`
+đẩy người ở state 2 + `nFightState == 0` ra `OuterCamp1` sau `TIME_PLAYER_STAY = 180`
+giây (`define.lua:18`).
+
+## 18. Đính chính trích dẫn BHD (04/09/2026)
+
+- `MAX_NUMBER = 50` nằm ở **`npc/baihutang_baoming.lua:4`**, KHÔNG phải
+  `botai/bot_baihutang.lua:4` (dòng đó là `local tb = Item.tbBotBaiHuTang`).
+- Cổng template `2655-2658` ở `botai/bot_baihutang.lua:32-37`; `nCoachTemplate = 2659`
+  ở `:23`.
+- `npc/chefu.lua:104` là `OnTrans` (không chứa 2659), và `OnTrans` của xa phu đặt
+  `SetFightState(0)` tại `:110` — **chiều RA khỏi BHD về thành thì server tự tắt cờ**.
+- BHD kết thúc: `ProcessFightStop` (`pvp/baihutang_gs.lua:89-98`) **KHÔNG** reset
+  PK/fight-state; đường khôi phục thật là `OnLeave` của từng map trong
+  `baihutang_def.lua`.

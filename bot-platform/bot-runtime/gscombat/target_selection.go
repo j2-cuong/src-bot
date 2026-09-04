@@ -432,6 +432,60 @@ type TargetRejectTally struct {
 	Leash int
 	// Approach: xa hơn quãng nhân vật được phép tiến vào.
 	Approach int
+
+	// [FIX_REJECT_TALLY_SPLIT 2026-09-04] BA Ô CẮT NGANG: cùng một lần gạch
+	// được ghi hai chiều — TRƯỜNG nào (sáu ô trên) và LÝ DO nào (ba ô dưới).
+	//
+	// Vì sao cần: observationFresh trả false vì bốn nguyên nhân khác hẳn nhau
+	// nhưng tại cổng vị trí tất cả đổ chung vào StalePosition. Đo trên log
+	// 03/09/2026: reject_stale_position = 9.372 — không ai biết bao nhiêu phần
+	// trong đó là "quá tuổi" (sửa bằng hạn tuổi) và bao nhiêu là "sai thế hệ"
+	// (sửa bằng cách bớt đăng nhập lại: 1.275 LOGIN_OK/29 phút, mỗi lượt là một
+	// thế hệ mới). Hai con số đó đòi hai cách sửa hoàn toàn khác nhau, nên gộp
+	// chúng lại là tự bịt mắt mình.
+	//
+	// StaleUnknown + StaleGeneration + StaleAge = tổng số lần gạch VÌ TUỔI/ĐỘ
+	// TIN CẬY của quan sát. Nó KHÔNG bằng Stale: Stale còn gồm cả những lần
+	// gạch vì GIÁ TRỊ (đã chết, được bảo hộ, MaxLife == 0, không đánh được).
+
+	// StaleUnknown: chưa từng nhận quan sát này (Known=false, Revision=0,
+	// ObservedAt rỗng), hoặc quan sát mang mốc thời gian SAU lúc dựng ảnh chụp.
+	// Cách sửa: xin lại gói đồng bộ, không phải nới hạn tuổi.
+	StaleUnknown int
+	// StaleGeneration: quan sát thuộc thế hệ giao tranh khác — bot vừa đổi map
+	// hoặc vừa đăng nhập lại nên tracker đã cuộn Generation. Cách sửa: bớt số
+	// lần phiên bị dựng lại, không phải nới hạn tuổi.
+	StaleGeneration int
+	// StaleAge: quan sát hợp lệ nhưng đã quá maxAge. ĐÂY là ô duy nhất mà việc
+	// chỉnh hạn tuổi có tác dụng. Sau [FIX_FRESHNESS_SINGLE_SOURCE 2026-09-04]
+	// bảy hạn đều là 0 (không hết hạn) nên ô này phải về 0; còn khác 0 nghĩa là
+	// có một chính sách khác đang được truyền vào từ nơi khác.
+	StaleAge int
+}
+
+// [FIX_REJECT_TALLY_SPLIT 2026-09-04] staleReason phân loại VÌ SAO một quan sát
+// không dùng được. Bốn nhánh của observationFresh nay có tên.
+type staleReason uint8
+
+const (
+	staleReasonNone staleReason = iota
+	staleReasonUnknown
+	staleReasonGeneration
+	staleReasonAge
+)
+
+// noteStale ghi chiều LÝ DO của một lần gạch. Gọi kèm ô TRƯỜNG tương ứng.
+// staleReasonNone nghĩa là ứng viên bị gạch vì GIÁ TRỊ chứ không vì tuổi —
+// không ô nào tăng, và đó là câu trả lời đúng.
+func (t *TargetRejectTally) noteStale(reason staleReason) {
+	switch reason {
+	case staleReasonUnknown:
+		t.StaleUnknown++
+	case staleReasonGeneration:
+		t.StaleGeneration++
+	case staleReasonAge:
+		t.StaleAge++
+	}
 }
 
 type rankedTarget struct {
@@ -691,33 +745,44 @@ func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPoli
 	// lệ, chưa chết, không được bảo hộ, đánh được. Vị trí cũ vẫn là ước lượng
 	// tốt nhất đang có, và Mover sẽ vẽ lại tuyến khi gói mới về.
 	ageGated := !candidate.ForceHostile
+	// [FIX_REJECT_TALLY_SPLIT 2026-09-04] reason gom lý do trượt của cổng vừa
+	// gạch ứng viên. Vẫn giữ nguyên thứ tự sáu cổng nên một ứng viên chỉ được
+	// tính đúng một lần, ở cổng đầu tiên gạch nó.
+	reason := staleReasonNone
 	switch {
-	case ageGated && !observationFresh(candidate.Position.Meta, input.Generation, input.BuiltAt, positionMaxAge):
+	case ageGated && !observationFreshInto(candidate.Position.Meta, input.Generation, input.BuiltAt, positionMaxAge, &reason):
 		tally.Stale++
 		tally.StalePosition++
+		tally.noteStale(reason)
 		return 0, 0, false
-	case ageGated && !observationFresh(candidate.CurrentCamp.Meta, input.Generation, input.BuiltAt, policy.CampMaxAge):
+	case ageGated && !observationFreshInto(candidate.CurrentCamp.Meta, input.Generation, input.BuiltAt, policy.CampMaxAge, &reason):
 		tally.Stale++
 		tally.StaleCamp++
+		tally.noteStale(reason)
 		return 0, 0, false
-	case ageGated && !observationFresh(candidate.Vitals.Meta, input.Generation, input.BuiltAt, lifeMaxAge),
-		ageGated && !observationFresh(candidate.Dead.Meta, input.Generation, input.BuiltAt, policy.StatusMaxAge),
+	case ageGated && !observationFreshInto(candidate.Vitals.Meta, input.Generation, input.BuiltAt, lifeMaxAge, &reason),
+		ageGated && !observationFreshInto(candidate.Dead.Meta, input.Generation, input.BuiltAt, policy.StatusMaxAge, &reason),
 		candidate.Vitals.MaxLife == 0, candidate.Vitals.LifePermille > 1000:
 		tally.Stale++
 		tally.StaleVitals++
+		// MaxLife == 0 và LifePermille > 1000 là cổng GIÁ TRỊ: reason còn
+		// staleReasonNone và noteStale không tăng ô nào — đúng như vậy.
+		tally.noteStale(reason)
 		return 0, 0, false
-	case ageGated && !observationFresh(candidate.Protected.Meta, input.Generation, input.BuiltAt, policy.IdentityMaxAge):
+	case ageGated && !observationFreshInto(candidate.Protected.Meta, input.Generation, input.BuiltAt, policy.IdentityMaxAge, &reason):
 		tally.Stale++
 		tally.StaleIdentity++
+		tally.noteStale(reason)
 		return 0, 0, false
 	case candidate.Dead.Value, candidate.Protected.Value:
 		tally.Stale++
 		tally.DeadOrProtected++
 		return 0, 0, false
-	case ageGated && !observationFresh(candidate.Attackable.Meta, input.Generation, input.BuiltAt, policy.StatusMaxAge),
+	case ageGated && !observationFreshInto(candidate.Attackable.Meta, input.Generation, input.BuiltAt, policy.StatusMaxAge, &reason),
 		!candidate.Attackable.Value:
 		tally.Stale++
 		tally.Unattackable++
+		tally.noteStale(reason)
 		return 0, 0, false
 	}
 	if !candidate.ForceHostile {
@@ -1085,14 +1150,46 @@ func normalizeFreshnessPolicy(policy TargetFreshnessPolicy) TargetFreshnessPolic
 // Ba chốt còn lại giữ nguyên và chúng mới là chốt thật: phải BIẾT, phải thuộc
 // đúng thế hệ giao tranh, và phải quan sát trước thời điểm dựng ảnh chụp.
 func observationFresh(meta ObservationMeta, generation uint64, builtAt time.Time, maxAge time.Duration) bool {
-	if !meta.Known || meta.Generation != generation || meta.Revision == 0 ||
-		meta.ObservedAt.IsZero() || meta.ObservedAt.After(builtAt) {
-		return false
+	return observationStaleReason(meta, generation, builtAt, maxAge) == staleReasonNone
+}
+
+// [FIX_REJECT_TALLY_SPLIT 2026-09-04] observationStaleReason là bản có tên của
+// observationFresh. Cùng một phép kiểm, cùng một thứ tự — chỉ khác ở chỗ nó nói
+// ra ứng viên trượt ở nhánh nào. observationFresh gọi thẳng vào đây nên không
+// có chuyện hai tầng lệch nhau (CLAUDE.md §5.2).
+func observationStaleReason(meta ObservationMeta, generation uint64, builtAt time.Time, maxAge time.Duration) staleReason {
+	if !meta.Known || meta.Revision == 0 || meta.ObservedAt.IsZero() {
+		return staleReasonUnknown
+	}
+	if meta.Generation != generation {
+		return staleReasonGeneration
+	}
+	// Quan sát mang mốc SAU lúc dựng ảnh chụp là dữ liệu chưa thuộc về vòng này,
+	// không phải dữ liệu cũ — xếp cùng nhóm "chưa biết".
+	if meta.ObservedAt.After(builtAt) {
+		return staleReasonUnknown
 	}
 	if maxAge <= 0 {
-		return true
+		return staleReasonNone
 	}
-	return builtAt.Sub(meta.ObservedAt) <= maxAge
+	if builtAt.Sub(meta.ObservedAt) > maxAge {
+		return staleReasonAge
+	}
+	return staleReasonNone
+}
+
+// observationFreshInto trả lời hệt observationFresh nhưng ghi lý do trượt vào
+// *reason. Nhận con trỏ thay vì trả thêm giá trị để giữ nguyên hình dạng câu
+// switch ở validTargetCandidate — đây là đường chạy nóng (mỗi nhịp, mỗi ứng
+// viên, 300 nhân vật) nên không được sinh rác.
+func observationFreshInto(meta ObservationMeta, generation uint64, builtAt time.Time,
+	maxAge time.Duration, reason *staleReason) bool {
+
+	got := observationStaleReason(meta, generation, builtAt, maxAge)
+	if got != staleReasonNone {
+		*reason = got
+	}
+	return got == staleReasonNone
 }
 
 func memberNpcID(memberIDs []uint32, npcID uint32) bool {

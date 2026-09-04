@@ -663,9 +663,30 @@ const (
 	tongKimRearCampInviteGrace = 20 * time.Second
 	// tongKimRearCampCreateGap là nhịp lùi giữa hai gói lập đội.
 	tongKimRearCampCreateGap = 8 * time.Second
-	// tongKimRearCampCreateAttempts là TRẦN số lần gửi. Server im lặng thì
-	// dừng, không quay vòng mãi — §4 checklist chống spam.
+	// tongKimRearCampCreateAttempts là số lần gửi tối đa trong MỘT LÔ. Server im
+	// lặng thì dừng lô, không quay vòng mãi — §4 checklist chống spam.
 	tongKimRearCampCreateAttempts = 3
+	// [FIX_REAR_CAMP_RETRY_WINDOW 2026-09-04] tongKimRearCampCreateBatchGap là
+	// quãng nghỉ giữa hai LÔ. Hết lô thì nghỉ, rồi được thử lại — thay cho trần
+	// TUYỆT ĐỐI của bản trước.
+	//
+	// Vì sao trần tuyệt đối là sai: hết 3 lần là rearCampTeamCreateDue trả false
+	// VĨNH VIỄN, và từ đó phía bot không còn đường nào ra khỏi Hậu Doanh. Đáy
+	// duy nhất còn lại nằm ở server — watchdog mission/battle/mission.lua:619-626
+	// đẩy người chơi ra sau Battle.TIME_PLAYER_STAY = 180 giây (define.lua:18),
+	// và nó chỉ chạy cho người ở state 2 với nFightState == 0. Đo trên log
+	// 03/09/2026: 3.845 lần tự chặn ở cổng trên 295 nhân vật, 100% team_size=0.
+	//
+	// Vì sao lô 60 giây là an toàn về tải: 3 gói mỗi 60 giây cho mỗi nhân vật,
+	// nhân 300 = 15 gói/giây ở tình huống xấu nhất, và chỉ trong lúc còn kẹt —
+	// gói lập đội là gói native (gsteam.BuildCreate), KHÔNG đi qua cầu Lua.
+	// Ngay khi có đội thì rearCampTeamCreateDue tắt ở nhánh SnapshotKnown phía
+	// trên và cả lô dừng hẳn.
+	//
+	// Đây KHÔNG phải "cổng đo bằng đồng hồ" của CLAUDE.md §5.6: đồng hồ ở đây
+	// không MỞ một cổng đang đóng để cho qua một việc nguy hiểm, nó chỉ cấp lại
+	// ngân sách cho một việc vốn phải làm cho tới khi thành công.
+	tongKimRearCampCreateBatchGap = 60 * time.Second
 )
 
 // rearCampTeamCreateDue trả lời: đã tới lúc TỰ gửi gói lập tổ đội chưa?
@@ -695,8 +716,14 @@ func (controller *TongKimController) rearCampTeamCreateDue(now time.Time) bool {
 		now.Sub(controller.rearCampNoTeamSince) < tongKimRearCampInviteGrace {
 		return false
 	}
+	// [FIX_REAR_CAMP_RETRY_WINDOW 2026-09-04] Hết lô thì NGHỈ, không phải BỎ.
+	//
+	// HÀM NÀY KHÔNG ĐƯỢC CÓ TÁC DỤNG PHỤ. Nó được gọi từ CẢ reconcile (dòng
+	// ~164) lẫn step (~417); một bộ đếm bị đặt lại ở đây sẽ làm hai tầng nhìn
+	// thấy hai sự thật khác nhau — đúng cái bẫy CLAUDE.md §5.2 đã gây livelock ở
+	// vòng trước. Việc đặt lại bộ đếm nằm trong stepRearCampCreateTeam.
 	if controller.rearCampCreateAttempts >= tongKimRearCampCreateAttempts {
-		return false
+		return controller.rearCampCreateBatchExpired(now)
 	}
 	if !controller.rearCampCreateSentAt.IsZero() &&
 		now.Sub(controller.rearCampCreateSentAt) < tongKimRearCampCreateGap {
@@ -705,9 +732,29 @@ func (controller *TongKimController) rearCampTeamCreateDue(now time.Time) bool {
 	return true
 }
 
+// [FIX_REAR_CAMP_RETRY_WINDOW 2026-09-04] rearCampCreateBatchExpired cho biết
+// lô gửi vừa rồi đã nghỉ đủ lâu để được cấp lại ngân sách chưa. Thuần đọc.
+func (controller *TongKimController) rearCampCreateBatchExpired(now time.Time) bool {
+	if controller == nil || controller.rearCampCreateSentAt.IsZero() {
+		return false
+	}
+	return now.Sub(controller.rearCampCreateSentAt) >= tongKimRearCampCreateBatchGap
+}
+
 // stepRearCampCreateTeam gửi đúng MỘT gói lập tổ đội rồi lùi nhịp.
 func (controller *TongKimController) stepRearCampCreateTeam(now time.Time) TaskStepResult {
 	bot := controller.bot
+	// [FIX_REAR_CAMP_RETRY_WINDOW 2026-09-04] Đây là nơi DUY NHẤT cấp lại ngân
+	// sách cho lô mới — cùng một hàm với nơi tiêu ngân sách đó.
+	if controller.rearCampCreateAttempts >= tongKimRearCampCreateAttempts &&
+		controller.rearCampCreateBatchExpired(now) {
+		controller.rearCampCreateAttempts = 0
+		if bot != nil && bot.log != nil {
+			bot.log.Event("TONG_KIM_REAR_CAMP_CREATE_BATCH_RESET",
+				"batch_gap_seconds", int64(tongKimRearCampCreateBatchGap.Seconds()),
+				"waited_seconds", int64(now.Sub(controller.rearCampNoTeamSince).Seconds()))
+		}
+	}
 	if bot == nil || bot.send == nil {
 		return TaskStepResult{Status: TaskStatusParked,
 			TriggerReason: "tong_kim_rear_camp_no_sender"}

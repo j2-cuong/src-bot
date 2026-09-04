@@ -2,8 +2,6 @@ package botbehavior
 
 import (
 	"time"
-
-	"kiemthe/bot-platform/bot-runtime/gscombat"
 )
 
 // Chính sách tươi mới của việc chọn mục tiêu phải bám theo nhịp thật của
@@ -58,31 +56,24 @@ func (b *Bot) phase6SyncWindow() time.Duration {
 	return window
 }
 
-// phase6TargetFreshness dựng chính sách tươi mới theo nhịp đo được.
+// [FIX_FRESHNESS_SINGLE_SOURCE 2026-09-04] phase6TargetFreshness ĐÃ BỊ XOÁ.
 //
-// Chỉ NỚI, không bao giờ siết: mặc định của gscombat vẫn là sàn, nên một region
-// vắng npc (nhịp nhanh) giữ nguyên chính sách chặt như cũ.
-func (b *Bot) phase6TargetFreshness() gscombat.TargetFreshnessPolicy {
-	policy := gscombat.DefaultTargetFreshnessPolicy()
-	window := b.phase6SyncWindow()
-	// Mục tiêu đã khoá được thêm một vòng nhịp: đổi mục tiêu giữa chừng tốn hơn
-	// nhiều so với việc bắn thêm một đòn vào ứng viên vừa mất dấu.
-	locked := window + window/2
-	if locked > phase6SyncWindowCeiling {
-		locked = phase6SyncWindowCeiling
-	}
-	policy.PositionMaxAge = maxDuration(policy.PositionMaxAge, window)
-	policy.LeaderPositionMaxAge = maxDuration(policy.LeaderPositionMaxAge, window)
-	policy.LifeMaxAge = maxDuration(policy.LifeMaxAge, window)
-	policy.LockedPositionMaxAge = maxDuration(policy.LockedPositionMaxAge, locked)
-	policy.LockedLifeMaxAge = maxDuration(policy.LockedLifeMaxAge, locked)
-	policy.CampMaxAge = maxDuration(policy.CampMaxAge, locked)
-	// Dead/Protected/Attackable đi cùng nhịp máu. Bắn nhầm vào xác thì server
-	// trả NOTARGET và phase6BanTarget loại nó 30 giây — sai lầm này tự sửa
-	// được, còn đứng im thì không.
-	policy.StatusMaxAge = maxDuration(policy.StatusMaxAge, locked)
-	return policy
-}
+// Nó là tầng thứ hai nói về cùng một sự thật với DefaultTargetFreshnessPolicy,
+// và sau khi tầng thứ nhất đặt bảy hạn về 0 (= không hết hạn, đúng hành vi
+// client) thì tầng thứ hai làm `maxDuration(0, window)` = window, tức DỰNG LẠI
+// nguyên cái cổng tuổi vừa gỡ:
+//
+//	bãi đông (cadence ≈ 13 s ⇒ window ≈ 27 s): 27 s — y như trước, fix vô hiệu;
+//	bãi vắng (cadence ≈ 1 s ⇒ window = 3 s):   3 s — CHẶT HƠN cả mức 6,667 s cũ.
+//
+// Đúng luật CLAUDE.md §5.2: một sự thật = một hàm. Chính sách tươi mới giờ chỉ
+// có một nguồn duy nhất là gscombat.DefaultTargetFreshnessPolicy(), nơi đã ghi
+// đầy đủ bằng chứng engine (kautoai.cpp:1045-1057 PlayerCanAttack không hỏi
+// tuổi dữ liệu; kregion.h:23 MAX_SYNC_TIMES = 120 khung ĐÃ LÀ phép kiểm độ
+// tươi vì quá hạn là npc bị xoá hẳn khỏi thế giới của client).
+//
+// phase6SyncWindow vẫn còn vì nhiều đường khác dùng nó (phase6_survival,
+// phase6_rotation, forge_controller) — chỉ đường chọn mục tiêu là bỏ.
 
 func maxDuration(left, right time.Duration) time.Duration {
 	if left > right {
@@ -259,9 +250,19 @@ func phase6PursuitMovementOwner(owner TaskID) bool {
 // là tiến vào trong cùng một map), chỉ mở khi kế hoạch chiêu đã READY nên
 // tầm bắn là tầm THẬT của chiêu sắp bắn, và dùng đúng phase6ClientCastRangeMPS
 // như nhánh tiến vào nên hai bên không thể kết luận ngược nhau.
-func (b *Bot) phase6StopApproachWithinCastRange(snapshot ServerSnapshot, now time.Time) bool {
+// [FIX_CAST_WHILE_MOVING 2026-09-04] Trả về HAI câu trả lời, không một:
+//
+//	halted  — vừa có dừng chân lại không;
+//	inRange — mục tiêu đã nằm trong tầm bắn thật chưa.
+//
+// Trước đây hai câu này bị gộp làm một giá trị bool, nên "không dừng được chân"
+// bị đọc thành "chưa được bắn". Client thì tách hẳn: KNpcAi::FollowPeople
+// (knpcai.cpp:3661-3675) hỏi ĐÚNG MỘT câu — `nAttackDistance <=
+// m_CurrentAttackRadius` — rồi SendCommand(do_skill) NGAY, không dừng chân,
+// không đợi khung hình nào. Ngoài tầm thì ClientGotoNpc. Hết.
+func (b *Bot) phase6StopApproachWithinCastRange(snapshot ServerSnapshot, now time.Time) (bool, bool) {
 	if b == nil || b.mover == nil || b.scheduler == nil || !snapshot.Character.PositionKnown {
-		return false
+		return false, false
 	}
 	lease := b.scheduler.Leases().MovementLease
 	// [FIX_CAST_WHILE_PURSUING 2026-09-03] Không có gì để dừng thì ra ngay,
@@ -272,10 +273,7 @@ func (b *Bot) phase6StopApproachWithinCastRange(snapshot ServerSnapshot, now tim
 	// và không ai giữ làn. Nhân với 300 nhân vật × mỗi nhịp lập lịch thì một
 	// vòng duyệt vòng chiêu thừa ở đây là rác cấp phát thấy rõ trên hồ sơ GC.
 	if !lease.Held() && (b.mover == nil || !b.mover.FeetCommitted()) {
-		return false
-	}
-	if lease.Held() && !b.phase6MovementHaltAllowed(lease.Owner) {
-		return false
+		return false, false
 	}
 	// Hỏi bằng phase6PlanHalt, KHÔNG bằng phase6CombatCastPlan.
 	//
@@ -296,15 +294,32 @@ func (b *Bot) phase6StopApproachWithinCastRange(snapshot ServerSnapshot, now tim
 	// Đó là "quái sinh ra tại chân không thấy đánh" và "cả đội đứng nhìn".
 	plan, status, _ := b.phase6RotationHaltPlan(snapshot, now)
 	if status != TaskStatusReady || plan.Target.ID == 0 || plan.RangeMPS == 0 {
-		return false
+		return false, false
 	}
 	castRange := phase6ClientCastRangeMPS(plan.RangeMPS)
 	if castRange == 0 {
-		return false
+		return false, false
 	}
 	if phase6DistanceSquared(snapshot.Character.Position, plan.Target.Position) >
 		phase6DistanceSquaredLimit(castRange) {
-		return false
+		return false, false
+	}
+	// [FIX_CAST_WHILE_MOVING 2026-09-04] Từ đây mục tiêu ĐÃ trong tầm bắn thật.
+	//
+	// Chốt "chủ làn này có được phép dừng không" chuyển xuống ĐÂY, sau phép đo
+	// tầm. Trước đây nó nằm trên và `return false` — mà cùng một giá trị false
+	// đó lại được người gọi đọc thành "chưa được bắn", nên một chuyến không được
+	// phép dừng (tuyến săn boss, tuyến Bạch Hổ Đường, hành quân) làm bot chạy
+	// xuyên qua mặt địch trong tầm bắn mà không nổ một đòn.
+	//
+	// Client không có chốt tương ứng: nó bắn khi đang chạy. Và server cũng
+	// không: KNpcSkill::CanCastOutSkill (knpcskill.cpp:466-573) xét mục tiêu,
+	// vũ khí, nội lực, hồi chiêu, TRẠNG THÁI NGỰA và tầm — không xét tư thế;
+	// bảng KE_FIGHTSKILL_USEFAILED (kfightskillsetting.h:38-59) có 18 mã lỗi,
+	// gồm cả RIDESTATEERR và RADIUSERR, nhưng KHÔNG có mã nào cho "đang di
+	// chuyển". Chốt dừng-chân là quy ước của bot, không phải luật của game.
+	if lease.Held() && !b.phase6MovementHaltAllowed(lease.Owner) {
+		return false, true
 	}
 	// Dừng chân là một thao tác lên CHÍNH MÌNH tại đúng toạ độ đang đứng: nó
 	// không dịch chuyển nhân vật, không phá đội hình, và không cần xin làn.
@@ -322,7 +337,7 @@ func (b *Bot) phase6StopApproachWithinCastRange(snapshot ServerSnapshot, now tim
 			"cast_range_mps", castRange, "movement_owner", string(lease.Owner),
 			"outbound", false)
 	}
-	return true
+	return true, true
 }
 
 // phase6FreshCastBlockReason is the final admission fence immediately before
@@ -355,7 +370,27 @@ func (b *Bot) phase6FreshCastBlockReason(snapshot ServerSnapshot, now time.Time)
 	// trong khi nhân vật ĐỨNG YÊN và mục tiêu ĐÃ trong tầm.
 	//
 	// Hỏi một lần, dùng cho cả hai cổng.
-	if !b.phase6StopApproachWithinCastRange(snapshot, now) {
+	//
+	// [FIX_CAST_WHILE_MOVING 2026-09-04] VÀ CHÂN ĐANG BẬN KHÔNG CÒN LÀ LÝ DO
+	// KHÔNG BẮN, một khi mục tiêu đã trong tầm.
+	//
+	// Client: KNpcAi::FollowPeople chạy mỗi khung hình, đủ tầm thì
+	// SendCommand(do_skill) ngay giữa lúc đang chạy (knpcai.cpp:3661-3675);
+	// AutoAi::PlayerCanAttack (kautoai.cpp:1045-1057) chỉ hỏi còn sống / trong
+	// tầm nhìn / quan hệ địch. Server: bảng KE_FIGHTSKILL_USEFAILED không có mã
+	// lỗi nào cho tư thế. Đây là khác biệt lớn nhất còn lại giữa bot và client,
+	// và là câu trả lời cho "client PK quá mượt mà bot đần đần".
+	//
+	// Số đo trên log 03/09/2026: 1.423 dòng PK_IDLE_WITH_TARGET stage=fresh_fence
+	// ("thấy địch mà không bắn"), trong đó 1.012 mang movement_in_progress và
+	// 139 mang movement_transaction:FUTURE_COMBAT_APPROACH — 81% là vì chân
+	// đang đi.
+	//
+	// Dừng chân VẪN được giữ nguyên khi chủ làn cho phép: nó tiết kiệm quãng
+	// đường thừa và giữ đội hình. Chỉ khác ở chỗ nó không còn là ĐIỀU KIỆN để
+	// ra đòn.
+	halted, targetInCastRange := b.phase6StopApproachWithinCastRange(snapshot, now)
+	if !halted && !targetInCastRange {
 		if b.mover != nil && b.mover.FeetCommitted() {
 			return "movement_in_progress"
 		}
@@ -374,7 +409,18 @@ func (b *Bot) phase6FreshCastBlockReason(snapshot ServerSnapshot, now time.Time)
 		return "self_position_unknown"
 	}
 	if !b.phase6SelfAtRest(snapshot, now) {
-		return "self_not_stably_stationary"
+		// [FIX_CAST_WHILE_MOVING 2026-09-04] Mục tiêu đã trong tầm thì tư thế
+		// không còn là cổng — nhưng ĐÒN ĐANG CHỜ BIÊN NHẬN thì vẫn là.
+		//
+		// phase6SelfAtRest gộp hai câu hỏi khác hẳn nhau: "chân có đang đi
+		// không" (quy ước của bot, engine không có) và "còn đòn nào chưa nhận
+		// hồi báo không" (chống gửi trùng, phải giữ). Chỉ gỡ vế thứ nhất.
+		if !targetInCastRange {
+			return "self_not_stably_stationary"
+		}
+		if b.phase6CombatAttemptPending() {
+			return "combat_attempt_pending"
+		}
 	}
 	// Aura KHÔNG được là điều kiện để đánh.
 	//
@@ -469,6 +515,14 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 			"reject_stale_camp", selection.Reject.StaleCamp,
 			"reject_stale_identity", selection.Reject.StaleIdentity,
 			"reject_stale_vitals", selection.Reject.StaleVitals,
+			// [FIX_REJECT_TALLY_SPLIT 2026-09-04] Ba ô CẮT NGANG sáu ô trên: cùng
+			// một lần gạch, chiều thứ hai là LÝ DO. reject_stale_position = 9.372
+			// (log 03/09) không nói được bao nhiêu là "quá tuổi" và bao nhiêu là
+			// "sai thế hệ" — hai con số đòi hai cách sửa khác hẳn nhau.
+			// Không thêm dòng log nào, chỉ thêm cột vào dòng đã có.
+			"reject_stale_unknown", selection.Reject.StaleUnknown,
+			"reject_stale_generation", selection.Reject.StaleGeneration,
+			"reject_stale_age", selection.Reject.StaleAge,
 			"reject_dead_protected", selection.Reject.DeadOrProtected,
 			"reject_unattackable", selection.Reject.Unattackable,
 			"reject_hostility", selection.Reject.Hostility,

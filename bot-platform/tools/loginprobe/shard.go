@@ -392,7 +392,21 @@ func configureShardProcessRuntime(partition *shardPartition) error {
 		processors = 1
 	}
 	goruntime.GOMAXPROCS(processors)
-	memoryLimitMB, err := configuredInt("BOT_GOMEMLIMIT_MB", 0, 0, 1048576)
+	// [FIX_GOMEMLIMIT_DEFAULT 2026-09-04] TRẦN BỘ NHỚ PHẢI ĐI KÈM GOGC=300.
+	//
+	// Mặc định cũ là 0, tức SetMemoryLimit KHÔNG BAO GIỜ được gọi — GOGC=300 của
+	// [FIX_GC_RUNTIME] chạy hoàn toàn không trần. Nâng GOGC lên gấp ba nghĩa là
+	// cho phép heap phình gấp ba trước mỗi chu kỳ, nên bỏ trần là đổi một vấn đề
+	// CPU lấy một vấn đề bộ nhớ.
+	//
+	// Số đo trên soak 03/09/2026 (SOAK_RUNTIME_SUMMARY, 28 mẫu/29 phút, một
+	// process_id 22836): heap_inuse 94,5-716,1 MB, heap_alloc 79-657 MB. Với
+	// GOGC=300 mức đỉnh đó có thể lên quanh 2 GB. Trần 2048 MB là mềm (Go co GC
+	// lại khi tới gần chứ không OOM), nên nó chỉ giới hạn phần phình chứ không
+	// làm hỏng gì khi hạm đội chạy bình thường.
+	//
+	// Vẫn chỉnh được bằng BOT_GOMEMLIMIT_MB; đặt 0 là tắt hẳn trần như trước.
+	memoryLimitMB, err := configuredInt("BOT_GOMEMLIMIT_MB", 2048, 0, 1048576)
 	if err != nil {
 		return err
 	}

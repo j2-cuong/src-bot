@@ -141,6 +141,13 @@ type BaiHuTangController struct {
 	// exit task can still release a bot stranded inside a native BHD map.
 	admissionRejected     bool
 	admissionRejectReason string
+	// [FIX_BHD_PROGRESS_EVENTS 2026-09-04] Mốc tiến độ ĐÃ GHI gần nhất. Xem
+	// noteBaiHuTangProgress.
+	progressFloor    uint8
+	progressPhase    string
+	progressExitOpen bool
+	progressPlace    string
+	progressKnown    bool
 	// diedInRun latch lại việc CHÍNH NHÂN VẬT NÀY đã chết trong lượt Bạch Hổ
 	// Đường đang sở hữu. Xem NoteSelfDeath.
 	diedInRun bool
@@ -272,6 +279,7 @@ func (controller *BaiHuTangController) HandleScriptCallback(event gsscript.Callb
 		return true
 	}
 	controller.observeCallback(callback, now)
+	controller.noteBaiHuTangProgress()
 	return true
 }
 
@@ -1099,6 +1107,81 @@ func (controller *BaiHuTangController) reset(window gsactivity.Window) {
 	controller.admissionRejected = false
 	controller.admissionRejectReason = ""
 	controller.diedInRun = false
+}
+
+// [FIX_BHD_PROGRESS_EVENTS 2026-09-04] noteBaiHuTangProgress ghi bốn mốc tiến
+// độ mà vận hành hỏi và log HIỆN KHÔNG TRẢ LỜI ĐƯỢC:
+//
+//	tầng đã sạch địch  → exit_open chuyển false → true (server mở lối ra khi
+//	                     tầng đã xong: đó là tín hiệu THẬT, không phải suy đoán
+//	                     của bot về "đã hạ boss");
+//	đã lên tầng        → floor tăng;
+//	trận đóng          → phase chuyển sang CLOSING/RELEASED;
+//	đã ra tới thành    → place chuyển từ hall/floor sang outside.
+//
+// Bốn câu hỏi của owner ("nó có quét sạch tầng không", "có lên tầng không",
+// "ra ngoài có về được thành không") hiện chỉ trả lời được bằng suy luận từ
+// BHD_CALLBACK — dòng đó bắn ở MỌI hồi báo, kể cả hàng chục lần QUERY không
+// đổi gì, nên không lọc ra được mốc nào.
+//
+// TIẾT CHẾ THEO SỰ ĐỔI, KHÔNG THEO THỜI GIAN — và đây là chỗ khác với bài học
+// SKILL_ALLOC_GUARD_SUMMARY (182.503 dòng/45 phút): cái đó tiết chế theo "lý do
+// có đổi không" trong khi HAI lý do thay nhau nhấp nháy mỗi nhịp. Bộ bốn ở đây
+// KHÔNG nhấp nháy được: floor và place chỉ tăng/đổi một chiều trong một lượt,
+// exit_open chỉ mở một lần cho mỗi tầng, phase đi theo một chuỗi. Trần thật của
+// nó là 3 tầng × 2 lần đổi + 2 mốc phase + 2 mốc place ≈ 10 dòng cho mỗi nhân
+// vật mỗi lượt BHD, tức ~3.000 dòng cho cả 300 bot — cho toàn bộ sự kiện, không
+// phải mỗi phút.
+func (controller *BaiHuTangController) noteBaiHuTangProgress() {
+	if controller == nil || controller.bot == nil {
+		return
+	}
+	callback := controller.callback
+	place := "outside"
+	mapID := controller.bot.world.MapTemplateID()
+	switch {
+	case baiHuTangHallMap(mapID):
+		place = "hall"
+	case baiHuTangMap(mapID):
+		place = "floor"
+	}
+	if controller.progressKnown &&
+		controller.progressFloor == callback.Floor &&
+		controller.progressPhase == callback.Phase &&
+		controller.progressExitOpen == callback.ExitOpen &&
+		controller.progressPlace == place {
+		return
+	}
+	previousFloor := controller.progressFloor
+	previousPlace := controller.progressPlace
+	previousExit := controller.progressExitOpen
+	known := controller.progressKnown
+	controller.progressFloor = callback.Floor
+	controller.progressPhase = callback.Phase
+	controller.progressExitOpen = callback.ExitOpen
+	controller.progressPlace = place
+	controller.progressKnown = true
+	// milestone nói MỐC NÀO vừa đạt, để đếm log không phải suy từ bốn cột.
+	milestone := "state_changed"
+	switch {
+	case known && callback.ExitOpen && !previousExit:
+		milestone = "floor_cleared"
+	case known && callback.Floor > previousFloor:
+		milestone = "floor_advanced"
+	case known && place == "outside" && previousPlace != "outside" && previousPlace != "":
+		milestone = "returned_to_city"
+	case callback.Phase == "RELEASED" || callback.Status == "EXITED":
+		milestone = "released"
+	}
+	controller.event("BHD_PROGRESS",
+		"milestone", milestone,
+		"floor", callback.Floor, "from_floor", previousFloor,
+		"phase", callback.Phase, "exit_open", callback.ExitOpen,
+		"place", place, "from_place", previousPlace,
+		"map_id", mapID, "gate", callback.Gate,
+		"status", callback.Status,
+		"occurrence_id", callback.Occurrence,
+		"outbound", false)
 }
 
 func (controller *BaiHuTangController) event(name string, fields ...any) {

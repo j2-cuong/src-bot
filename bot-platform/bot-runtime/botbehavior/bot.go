@@ -128,9 +128,11 @@ type Bot struct {
 	movementLease             TaskLease
 	normalTeamBinding         TeamBindingToken
 	homeReturnSuppressedUntil time.Time
-	// [FIX_TALISMAN_FIGHTMODE 2026-09-04] Mốc lần đầu thấy FightMode=1 của
-	// chính mình khi cân nhắc niệm phù. Xem fightStateBlocksTeleport.
-	teleportFightStateSince time.Time
+	// [FIX_TALISMAN_FIGHT_OFF 2026-09-04] Tiến độ cổng hạ cờ chiến đấu trước khi
+	// niệm phù. Thay cho teleportFightStateSince của lượt trước — mốc đó chỉ
+	// NGỒI CHỜ cờ tự tắt rồi bỏ chặn sau 60 giây bằng đồng hồ, mà engine không
+	// có đường nào tự tắt m_FightMode của người chơi. Xem fightStateBlocksTeleport.
+	teleportFightState teleportFightStateGate
 	// [FIX_QIANKUN_SPAM 2026-09-04] Nhịp in PK_QIANKUN_DIALOG_IGNORED: hộp
 	// thoại Càn Khôn Phù cũ/trễ tới là một dòng, và log 03/09/2026 ghi 1.065
 	// dòng chỉ vì Tống Kim sở hữu vai trong lúc recall cũ còn treo. Việc HUỶ
@@ -1391,6 +1393,9 @@ func (b *Bot) onWorldSync(now time.Time) {
 	b.lastMapID = mapID
 	b.lastSubWorldID = subWorldID
 	b.seenMapID = true
+	// [FIX_MAP_DESTINATION_OWNER 2026-09-04] Hỏi sổ TRƯỚC khi ghi vào nó: sau
+	// rememberRoleMap thì `prior` đã cuộn sang map vừa rời, và phép so sẽ hỏng.
+	reversal := roleMapReversal(b.role, mapID)
 	rememberRoleMap(b.role, mapID)
 
 	b.mapChangedAt = now
@@ -1408,9 +1413,23 @@ func (b *Bot) onWorldSync(now time.Time) {
 	// observeShadowLifeState). Một chuyến về thôn do bot tự quyết thì nhân vật
 	// đang sống bình thường.
 	forcedByDeath := b.lifecycleBlocked || b.postRevivePending
-	if mapID == b.config.HomeMapID && previous != b.config.HomeMapID && previous != 0 &&
-		!forcedByDeath {
-		b.noteHomeMapArrival(now)
+	// [FIX_MAP_DESTINATION_OWNER 2026-09-04] ĐẾM CÚ QUAY ĐẦU, KHÔNG ĐẾM CHUYẾN
+	// VỀ NHÀ.
+	//
+	// Điều kiện cũ (`mapID == HomeMapID && previous != HomeMapID`) chỉ nhìn thấy
+	// nửa "về thôn" của mỗi vòng dao động, nên trần 4 lần/10 phút thật ra phải
+	// đợi TÁM lần đổi map. Nhân vật ThiênNhận về thị trấn 20:45:14 rồi lên bãi
+	// lại 20:45:15, mà HOME_RETURN_THRASH_SUPPRESSED tới 20:50 mới bắn.
+	//
+	// Nay đếm A → B → A: bắt được cả hai nửa, và bắt được cả những vòng KHÔNG đi
+	// qua thôn nhà (bãi luyện ↔ bãi luyện, bãi ↔ map sự kiện) — những vòng mà
+	// phép đếm cũ hoàn toàn mù.
+	//
+	// Vế forcedByDeath giữ nguyên và vẫn cần: thua trận trong Tống Kim là bị
+	// server cho hồi sinh ở thôn rồi bot tự lên lại, đúng hình dạng A → B → A
+	// nhưng không phải dao động do hai chủ ra lệnh.
+	if reversal && previous != 0 && !forcedByDeath {
+		b.noteMapOscillation(now, mapID, previous)
 	}
 
 	b.log.Event("WORLD_MAP_CHANGED",
@@ -2028,8 +2047,45 @@ func (b *Bot) Tick(now time.Time) {
 		if b.activityDirector != nil {
 			activityState = b.activityDirector.Snapshot()
 		}
+		// [FIX_STATS_PK_FIGHT_MOUNT 2026-09-04] Ba cột trạng thái CHIẾN ĐẤU của
+		// chính nhân vật. Thêm cột vào dòng đã có — 0 dòng log mới, nên không có
+		// nguy cơ lụt log (CLAUDE.md §4).
+		//
+		// Vì sao cần: trên bộ log 03/09/2026 `grep "fight_state=" *.log` trả về
+		// 0 dòng. Không một câu hỏi nào của vận hành về chế độ chiến đấu trả lời
+		// được — "Scorpion mãi ở PK khác không phải luyện công à" là một khẳng
+		// định KHÔNG kiểm chứng được, và mọi kết luận về FightMode trong hai bản
+		// thẩm định đều phải suy ra từ script server thay vì đọc thẳng.
+		//
+		// pk_mode/fight_mode lấy từ ảnh chụp của CHÍNH bot (cờ 0x07 và 0x08 của
+		// PLAYER_SYNC), không lấy từ cờ nội bộ — cờ nội bộ là thứ cần đối chiếu,
+		// không phải thứ để tự xác nhận. -1 nghĩa là chưa nhận được gói.
+		selfPKMode, selfFightMode := -1, -1
+		if self, selfKnown := b.world.Self(); selfKnown {
+			if self.HasPKMode {
+				selfPKMode = int(self.PKMode)
+			}
+			if self.HasFightMode {
+				selfFightMode = 0
+				if self.FightMode {
+					selfFightMode = 1
+				}
+			}
+		}
+		selfMounted := -1
+		if b.mover != nil {
+			if b.mover.MountedKnown() {
+				selfMounted = 0
+				if b.mover.Mounted() {
+					selfMounted = 1
+				}
+			}
+		}
 		b.log.Event("BOT_STATS",
 			"stats_window_ms", statsWindow.Milliseconds(),
+			"pk_mode", selfPKMode,
+			"fight_mode", selfFightMode,
+			"mounted", selfMounted,
 			"graph_ok", b.scheduler.GraphOK(),
 			"map_id", b.world.MapTemplateID(),
 			"map", b.world.MapName(),

@@ -116,6 +116,27 @@ const (
 	// hạn khi server im lặng (không có ngựa / server thấy đã cưỡi rồi) — vòng
 	// MOUNT_UNAVAILABLE của CôngTônChỉ trong 14 phút trên log 03/09/2026.
 	moverOptionalMountBackoff = 45 * time.Second
+
+	// [FIX_MOUNT_RETRY_WINDOW 2026-09-04] CỬA SỔ TRƯỢT cho lệnh lên ngựa, tính
+	// theo THỜI GIAN chứ không theo chuyến đi.
+	//
+	// Vì sao trần cũ không bao giờ chạm: mountAttempts thuộc về CHUYẾN ĐI và bị
+	// beginJourney xoá ở mỗi chuyến (mover.go, beginJourney). Một nhân vật bám
+	// đội trưởng đi một chuỗi chặng ngắn — mỗi lần leader nhích là một chuyến
+	// mới — nên bộ đếm về 0 trước khi kịp tới 3. Đo trên log 03/09/2026, nhân
+	// vật CôngTônChỉ (d89fc8383840): 3 dòng MOUNT_UNAVAILABLE (20:45:16,
+	// 20:45:47, 20:49:05) và CẢ BA đều `required=true` — tức thuộc nhánh mà
+	// trần cũ (`!m.requireMounted && ...`) không hề áp.
+	//
+	// Cửa sổ trượt vá cả hai lỗ: nó sống xuyên chuyến, và nó áp cho CẢ nhánh
+	// requireMounted (nhánh trước đây xin vô hạn trong chuyến, mover.go
+	// mountStillRequired). Trần vẫn không phải là đồng hồ đếm ngược (CLAUDE.md
+	// §5.6) — nó đếm VIỆC ĐÃ LÀM trong một quãng, nên một nhân vật thật sự lên
+	// được ngựa sẽ tự xoá nó qua ObserveMountAck/ObservePlayerMountSync.
+	moverMountWindow = 60 * time.Second
+	// moverMountWindowCap là số lệnh lên ngựa tối đa trong một cửa sổ. Ba lần
+	// trong một phút là đã đủ kết luận "nhân vật này không có ngựa để cưỡi".
+	moverMountWindowCap = 3
 	// [FIX_COMBAT_MOUNT_HOLD 2026-09-04] Quãng nhịn lên ngựa sau khi xuống vì
 	// chiến đấu. Client gốc không có AI lên ngựa tự động; người chơi thật sau
 	// một pha đánh cũng không nhảy lên ngựa ngay nhịp kế tiếp.
@@ -300,6 +321,10 @@ type Mover struct {
 	// nên không giữ được "đã hụt 3 lần". Gỡ khi server xác nhận đã cưỡi hoặc
 	// khi Reset (đổi map).
 	optionalMountBlockedUntil time.Time
+	// [FIX_MOUNT_RETRY_WINDOW 2026-09-04] Cửa sổ trượt đếm lệnh lên ngựa. Sống
+	// XUYÊN CHUYẾN (beginJourney không đụng tới) và áp cho cả hai nhánh.
+	mountWindowCount int
+	mountWindowStart time.Time
 	// shortJourney ghi rằng chuyến hiện tại ngắn hơn moverMountDistanceFloor,
 	// nên nó đi bộ và KHÔNG nhả ý định đứng dưới đất. Xem goTo.
 	shortJourney bool
@@ -406,6 +431,9 @@ func (m *Mover) Handle(protocol uint8, payload []byte) bool {
 		// Server đã xác nhận nên lần lỗi trước không còn ý nghĩa. Nếu ACK tới muộn
 		// trong lúc đang chờ retry thì Tick kế tiếp vẫn xuất phát ngay.
 		m.mountAttempts = 0
+		// [FIX_MOUNT_RETRY_WINDOW 2026-09-04] Cưỡi được rồi thì cửa sổ trượt hết
+		// ý nghĩa: nó đo "nhân vật này có ngựa không", và câu trả lời vừa là có.
+		m.clearMountWindow()
 		m.mountRetryAt = time.Time{}
 		m.dismountRequestedAt = time.Time{}
 		m.mountDeadline = time.Time{}
@@ -455,6 +483,8 @@ func (m *Mover) ObservePlayerMountSync(protocol uint8, payload []byte, selfNPCID
 		m.mountSendPending = false
 		m.mountDeadline = time.Time{}
 		m.optionalMountBlockedUntil = time.Time{}
+		// [FIX_MOUNT_RETRY_WINDOW 2026-09-04] Xem ghi chú ở ObserveMountAck.
+		m.clearMountWindow()
 		return true
 	}
 	if !m.dismountRequestedAt.IsZero() {
@@ -978,8 +1008,48 @@ func (m *Mover) goDirect(now time.Time, from, destination mapdata.Point, reason 
 // này muốn cưỡi", còn hàm này nói "đã thử đủ chưa". Hết ngân sách thì đi bộ —
 // xem moverRequiredMountAttemptCap để biết vì sao chờ vô hạn lại chặn cả việc
 // đánh.
-func (m *Mover) mountStillRequired() bool {
-	return m != nil && m.requireMounted && m.mountAttempts < moverRequiredMountAttemptCap
+func (m *Mover) mountStillRequired(now time.Time) bool {
+	return m != nil && m.requireMounted &&
+		m.mountAttempts < moverRequiredMountAttemptCap &&
+		!m.mountWindowExhausted(now)
+}
+
+// [FIX_MOUNT_RETRY_WINDOW 2026-09-04] mountWindowExhausted cho biết nhân vật đã
+// xin lên ngựa đủ moverMountWindowCap lần trong moverMountWindow vừa qua chưa.
+//
+// Cửa sổ chỉ cuộn khi nó ĐÃ HẾT HẠN, nên hai lệnh cách nhau 59 giây vẫn nằm
+// chung một cửa sổ — đúng ý "đếm việc trong một quãng", không phải "đếm từ lần
+// gần nhất".
+func (m *Mover) mountWindowExhausted(now time.Time) bool {
+	if m == nil {
+		return false
+	}
+	if m.mountWindowStart.IsZero() || now.Sub(m.mountWindowStart) >= moverMountWindow {
+		return false
+	}
+	return m.mountWindowCount >= moverMountWindowCap
+}
+
+// noteMountWindowAttempt ghi một lệnh lên ngựa vừa được gửi đi.
+func (m *Mover) noteMountWindowAttempt(now time.Time) {
+	if m == nil {
+		return
+	}
+	if m.mountWindowStart.IsZero() || now.Sub(m.mountWindowStart) >= moverMountWindow {
+		m.mountWindowStart = now
+		m.mountWindowCount = 0
+	}
+	m.mountWindowCount++
+}
+
+// clearMountWindow xoá cửa sổ. Chỉ gọi khi có BẰNG CHỨNG nhân vật cưỡi được
+// (server xác nhận đã lên ngựa) hoặc khi ngữ cảnh đổi hẳn (Reset/đổi map).
+func (m *Mover) clearMountWindow() {
+	if m == nil {
+		return
+	}
+	m.mountWindowCount = 0
+	m.mountWindowStart = time.Time{}
 }
 
 // beginJourney lên ngựa trước khi xuất phát.
@@ -1028,7 +1098,7 @@ func (m *Mover) beginJourney(now time.Time) {
 			m.nextAction = m.mountRetryAt
 			return
 		}
-		if m.mountStillRequired() {
+		if m.mountStillRequired(now) {
 			m.startMountDeadline(now, now)
 			m.setState(now, stateMounting, "mount_retry_backoff")
 			m.nextAction = m.mountRetryAt
@@ -1043,7 +1113,7 @@ func (m *Mover) beginJourney(now time.Time) {
 		if m.mountSendPending {
 			return
 		}
-		if m.mountStillRequired() {
+		if m.mountStillRequired(now) {
 			m.nextAction = now.Add(m.mountRetryDelay())
 			m.mountRetryAt = m.nextAction
 			return
@@ -1094,7 +1164,7 @@ func (m *Mover) continueAfterMount(now time.Time) {
 			"attempts", m.mountAttempts,
 			"attempt_cap", moverRequiredMountAttemptCap,
 			"hint", "nhân vật có thể chưa mặc ngựa")
-		if !m.mountStillRequired() {
+		if !m.mountStillRequired(now) {
 			// Hết ngân sách xin ngựa (hoặc chuyến này vốn không đòi cưỡi): đi bộ.
 			// Đứng chờ tiếp là giữ lease MOVEMENT, mà giữ lease MOVEMENT là chặn
 			// luôn cả làn đánh — xem moverRequiredMountAttemptCap.
@@ -1163,13 +1233,25 @@ func (m *Mover) EnsureMounted(now time.Time) {
 		}
 		m.optionalMountBlockedUntil = time.Time{}
 	}
-	if !m.requireMounted && m.mountAttempts >= moverRequiredMountAttemptCap {
-		m.optionalMountBlockedUntil = now.Add(moverOptionalMountBackoff)
-		m.mountAttempts = 0
+	// [FIX_MOUNT_RETRY_WINDOW 2026-09-04] Trần đếm theo CỬA SỔ THỜI GIAN, và áp
+	// cho CẢ hai nhánh.
+	//
+	// Bản trước hỏi `m.mountAttempts >= cap` — bộ đếm theo chuyến, bị
+	// beginJourney xoá mỗi lần leader nhích một bước, nên chuỗi chuyến ngắn của
+	// một thành viên bám đội trưởng không bao giờ chạm trần. Và nó chỉ áp cho
+	// nhánh tuỳ chọn, trong khi 3/3 dòng MOUNT_UNAVAILABLE đo được trên log
+	// 03/09/2026 đều mang `required=true`.
+	if m.mountWindowExhausted(now) {
+		if !m.requireMounted && m.optionalMountBlockedUntil.IsZero() {
+			m.optionalMountBlockedUntil = now.Add(moverOptionalMountBackoff)
+		}
 		m.log.Event("MOUNT_UNAVAILABLE",
-			"reason", "optional_mount_attempts_exhausted",
+			"reason", "mount_window_exhausted",
 			"retry_ms", moverOptionalMountBackoff.Milliseconds(),
-			"required", false)
+			"required", m.requireMounted,
+			"window_count", m.mountWindowCount,
+			"window_cap", moverMountWindowCap,
+			"window_ms", moverMountWindow.Milliseconds())
 		return
 	}
 	if m.waitingMountAck {
@@ -1222,6 +1304,9 @@ func (m *Mover) requestMount(now time.Time, reason string) bool {
 	m.mountRequestedAt = now
 	m.waitingMountAck = true
 	m.mountAttempts++
+	// [FIX_MOUNT_RETRY_WINDOW 2026-09-04] Đây là nơi DUY NHẤT gói lên ngựa rời
+	// tiến trình, nên đây là nơi duy nhất được ghi vào cửa sổ trượt.
+	m.noteMountWindowAttempt(now)
 	// The ACK watchdog starts only after bytes were accepted by the sender.
 	// Admission throttling is not an in-flight mount operation.
 	m.startMountDeadline(now, now)
@@ -1848,6 +1933,11 @@ func (m *Mover) Reset(now time.Time, reason string) {
 	m.waitingMountAck = false
 	m.mountDeadline = time.Time{}
 	m.optionalMountBlockedUntil = time.Time{}
+	// [FIX_MOUNT_RETRY_WINDOW 2026-09-04] Đổi map là đổi ngữ cảnh: bản đồ mới có
+	// thể cho cưỡi trong khi bản đồ cũ thì không (Bạch Hổ Đường, sảnh sự kiện).
+	// Xoá cửa sổ ở đây, KHÔNG xoá ở beginJourney — chuyến mới không phải bằng
+	// chứng gì về việc nhân vật có ngựa hay không.
+	m.clearMountWindow()
 	m.dismountRequestedAt = time.Time{}
 	m.dismountDeadline = time.Time{}
 }

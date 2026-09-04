@@ -76,10 +76,16 @@ type homeReturnThrashRecord struct {
 // trên GS4": không phải lỗi mạng, mà là nhân vật tự bay đi bay về.
 //
 // Khoá theo TÊN VAI, đúng như homeReturnThrashMemory ngay trên.
+//
+// [FIX_MAP_DESTINATION_OWNER 2026-09-04] Sổ này nay nhớ HAI map cuối, không một.
+// Xem noteRoleMapChange để biết vì sao một map là không đủ.
 var roleMapMemory = struct {
 	mu   sync.Mutex
 	maps map[string]int32
-}{maps: make(map[string]int32)}
+	// prior là map TRƯỚC map cuối. Hai mốc là số tối thiểu để nhận ra một vòng
+	// dao động A → B → A.
+	prior map[string]int32
+}{maps: make(map[string]int32), prior: make(map[string]int32)}
 
 // rememberRoleMap ghi map hiện tại của một nhân vật.
 func rememberRoleMap(role string, mapID int32) {
@@ -89,7 +95,41 @@ func rememberRoleMap(role string, mapID int32) {
 	}
 	roleMapMemory.mu.Lock()
 	defer roleMapMemory.mu.Unlock()
+	if last, known := roleMapMemory.maps[role]; known && last != mapID {
+		roleMapMemory.prior[role] = last
+	}
 	roleMapMemory.maps[role] = mapID
+}
+
+// [FIX_MAP_DESTINATION_OWNER 2026-09-04] roleMapReversal cho biết cú đổi map vừa
+// rồi có phải một cú QUAY ĐẦU không: nhân vật vừa quay lại đúng map nó đứng hai
+// lần đổi trước (A → B → A).
+//
+// VÌ SAO PHẢI ĐỔI CÁCH ĐẾM. Phanh chống dao động cũ chỉ đếm CHUYẾN VỀ NHÀ
+// (noteHomeMapArrival, gọi khi `mapID == HomeMapID`). Nhưng một vòng dao động
+// có HAI nửa — về thôn rồi lại lên bãi — và nửa thứ hai không được đếm. Với
+// homeReturnThrashLimit = 4 trong 10 phút, phanh chỉ bóp sau TÁM lần đổi map,
+// tức muộn gấp đôi mức người đọc mã tưởng.
+//
+// Đó đúng là điều đã xảy ra: nhân vật ThiênNhận về thị trấn lúc 20:45:14 rồi
+// lên bãi lại lúc 20:45:15 — một giây — trong khi
+// HOME_RETURN_THRASH_SUPPRESSED mãi 20:50 mới bắn, muộn hơn năm phút và sau
+// hàng chục vòng.
+//
+// Đếm CÚ QUAY ĐẦU thì bắt được cả hai nửa bằng MỘT phép đo duy nhất, và nó
+// không cần biết map nào là "nhà": chỗ nào có hai chủ cùng ra lệnh thì chỗ đó
+// hiện ra. Một sự thật, một hàm (CLAUDE.md §5.2).
+//
+// Chỉ ĐỌC, không ghi — gọi được từ cả hai phía mà không sinh tác dụng phụ.
+func roleMapReversal(role string, mapID int32) bool {
+	role = strings.TrimSpace(role)
+	if role == "" || mapID <= 0 {
+		return false
+	}
+	roleMapMemory.mu.Lock()
+	defer roleMapMemory.mu.Unlock()
+	prior, known := roleMapMemory.prior[role]
+	return known && prior == mapID
 }
 
 // recallRoleMap trả về map mà nhân vật này đứng lần cuối, kể cả khi lần đó
@@ -155,11 +195,15 @@ func homeReturnSuppressedFor(role string, now time.Time) time.Time {
 	return record.suppressedTill
 }
 
-// noteHomeMapArrival đếm một chuyến về nhà đã hoàn tất.
+// noteMapOscillation đếm một CÚ QUAY ĐẦU đã hoàn tất.
+//
+// [FIX_MAP_DESTINATION_OWNER 2026-09-04] Trước đây tên nó là noteHomeMapArrival
+// và nó chỉ đếm nửa "về nhà" của mỗi vòng — xem roleMapReversal để biết vì sao
+// nửa kia cũng phải đếm.
 //
 // Đếm ở chỗ ĐỔI MAP chứ không ở bước gửi phù: một chuyến bị cắt giữa chừng vì
 // đổi GameServer vẫn phải tính, và chỉ có tín hiệu đổi map là chắc chắn tới nơi.
-func (b *Bot) noteHomeMapArrival(now time.Time) {
+func (b *Bot) noteMapOscillation(now time.Time, mapID, previous int32) {
 	if b == nil || b.config.HomeMapID <= 0 {
 		return
 	}
@@ -172,6 +216,8 @@ func (b *Bot) noteHomeMapArrival(now time.Time) {
 		b.log.Event("HOME_RETURN_THRASH_SUPPRESSED",
 			"trips", homeReturnThrashLimit,
 			"window_seconds", int(homeReturnThrashWindow.Seconds()),
+			"map_id", mapID, "from_map_id", previous,
+			"home_map_id", b.config.HomeMapID,
 			"until", until.Format(time.RFC3339),
 			"outbound", false)
 	}
@@ -196,11 +242,12 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	if b.world == nil || b.traveler == nil {
 		return taskParked("home_travel_unavailable")
 	}
-	// [FIX_TALISMAN_FIGHTMODE 2026-09-04] Đang chiến đấu thì chưa niệm phù:
-	// script Càn Khôn Phù niệm 10 giây và HUỸ khi nhân vật đang giao tranh —
-	// gửi trước là sinh ra TELEPORT_TIMEOUT rồi niệm lại. Đo 03/09/2026: 20
+	// [FIX_TALISMAN_FIGHT_OFF 2026-09-04] Đang chiến đấu thì HẠ CỜ TRƯỚC rồi mới
+	// niệm phù: qiankunfu.lua:80-83 cho đi TỨC THÌ khi nFightState == 0, còn khi
+	// còn cờ thì niệm 10 giây và bị emEVENT_MOVE/ATTACKED huỷ. Đo 03/09/2026: 20
 	// TELEPORT_TIMEOUT task USE_QIANKUN_TALISMAN, 1.126 WORLD_MAP_CHANGED/16
-	// phút. Chốt có đáy 60 giây — xem fightStateBlocksTeleport.
+	// phút. Đáy là SỐ LẦN đã gửi FIGHT_OFF, không phải đồng hồ — xem
+	// fightStateBlocksTeleport.
 	if b.fightStateBlocksTeleport(context.Now) {
 		return taskParked("fight_state_blocks_talisman")
 	}

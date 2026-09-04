@@ -461,6 +461,61 @@ func (b *Bot) phase6PartyMemberNpcID(npcID uint32) bool {
 // đám mình.
 const phase6AoEAttributionRadiusMPS = 480.0
 
+// [FIX_AOE_ATTACKER_RADIUS 2026-09-04] Vành 480 MPS cố định là NGUỒN DƯƠNG GIẢ
+// trên bãi luyện công, và dương giả ở đây đắt hơn âm giả: nó làm bot tự rời chế
+// độ Luyện Công — đúng điều chủ quyền cấm.
+//
+// Hình thái đo được: bãi luyện 41-49 bot cùng map, một người chơi khác dùng
+// chiêu môn phái nhắm-toạ-độ để đánh QUÁI, điểm nổ rơi trong 15 ô quanh một
+// thành viên PT (15 ô là gần nửa màn hình — trên bãi đông thì gần như luôn
+// đúng). Kẻ bắn chưa kịp sync (gói 78 đi vòng tròn mỗi khung một npc) nên nhánh
+// phase6PlayerOnlySkill arm NGAY. Hai điều kiện "có người phe mình trong 15 ô"
+// + "chiêu là chiêu môn phái" là quá dễ thoả.
+//
+// Hai chốt siết:
+//
+//  1. phase6CastAttributionRadiusMPS lấy vành theo CHÍNH CHIÊU ĐÓ thay vì một
+//     hằng số. LƯU Ý VỀ ĐƠN VỊ, đừng đọc nhầm: gsfightplan.AttackRadiusMPS là
+//     TẦM THI TRIỂN (khoảng cách người bắn → mục tiêu, chốt ở
+//     knpcskill.cpp:559 `nDistance <= GetAttackRadius()`), KHÔNG phải bán kính
+//     vùng nổ — bán kính vùng nổ là `missile_range`, mà bảng chiêu của bot
+//     không mang (skilltable.go:55-58 nói rõ). Vì vậy nó chỉ được dùng làm
+//     TRẦN TRÊN và chỉ để SIẾT: vành = min(480, tầm thi triển). Một chiêu tầm
+//     140 MPS thì điểm nổ cách người mình 15 ô không thể là đòn nhắm vào người
+//     mình. Vì chỉ siết nên chốt này không thể sinh dương giả MỚI.
+//
+//  2. Kẻ bắn CHƯA sync (Kind==0) phải qua vành hẹp hơn: bằng chứng duy nhất khi
+//     đó là "chiêu môn phái", quá mỏng để dựa vào một mình. Xem
+//     phase6UnsyncedCastAttributionRatio.
+const (
+	// phase6UnsyncedCastAttributionRatioNum/Den là phần vành còn lại khi CHƯA
+	// định danh được kẻ bắn: một nửa. "Nổ cách người mình nửa tầm chiêu" mới đủ
+	// giống "đang nhắm vào người mình" để tự rời Luyện Công.
+	phase6UnsyncedCastAttributionRatioNum = 1
+	phase6UnsyncedCastAttributionRatioDen = 2
+	// phase6CastRadiusProbeLevel là cấp dùng để tra tầm chiêu. Bot không quan
+	// sát được cấp chiêu của người khác, nên tra ở cấp trần để lấy giá trị LỚN
+	// NHẤT — lệch về phía vành rộng, tức về phía KHÔNG siết nhầm.
+	phase6CastRadiusProbeLevel = 20
+)
+
+// phase6CastAttributionRadiusMPS trả vành quy trách nhiệm cho một chiêu nhắm-
+// toạ-độ. launcherIdentified=false thì thu về một nửa (chốt 2 ở trên).
+func phase6CastAttributionRadiusMPS(skillID uint32, launcherIdentified bool) uint32 {
+	radius := uint32(phase6AoEAttributionRadiusMPS)
+	if skill, found := gsfightplan.Skill(int32(skillID)); found {
+		if attack := skill.AttackRadiusMPS(phase6CastRadiusProbeLevel); attack > 0 &&
+			uint32(attack) < radius {
+			radius = uint32(attack)
+		}
+	}
+	if !launcherIdentified {
+		radius = radius * phase6UnsyncedCastAttributionRatioNum /
+			phase6UnsyncedCastAttributionRatioDen
+	}
+	return radius
+}
+
 // [FIX_AOE_ATTACKER 2026-09-04] phase6PartyMemberNearCast trả id NPC của
 // thành viên PT (hoặc chính bot) ĐỨNG GẦN điểm chiêu toạ độ nhất, với các điều
 // kiện chặn dương giả:
@@ -481,8 +536,14 @@ func (b *Bot) phase6PartyMemberNearCast(cast gscombat.SkillCast) uint32 {
 		return 0
 	}
 	castPoint := gsworld.Position{X: cast.MpsX, Y: cast.MpsY}
-	limit := phase6DistanceSquaredLimit(uint32(phase6AoEAttributionRadiusMPS))
 	launcher, launcherKnown := b.world.Entity(cast.LauncherID)
+	// [FIX_AOE_ATTACKER_RADIUS 2026-09-04] Vành theo chính chiêu đó, và thu một
+	// nửa khi kẻ bắn chưa được định danh. "Định danh" ở đây đúng bằng điều kiện
+	// mà observePhase6PartyAttacker dùng để chọn nhánh arm-ngay
+	// (phase6PlayerOnlySkill) — một sự thật, một phép đo (CLAUDE.md §5.2).
+	launcherIdentified := launcherKnown && launcher.ID != 0 && launcher.Kind != 0
+	limit := phase6DistanceSquaredLimit(
+		phase6CastAttributionRadiusMPS(cast.SkillID, launcherIdentified))
 	var playerIDs [6]uint32
 	playerCount := 0
 	if b.team != nil {

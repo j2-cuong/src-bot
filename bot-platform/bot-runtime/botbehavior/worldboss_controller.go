@@ -616,6 +616,11 @@ type WorldBossController struct {
 	// bossPKModeMapID là bản đồ mà bộ đếm ấy thuộc về. Xem ensureBossPKMode.
 	bossPKModeAttempts int
 	bossPKModeMapID    int32
+	// [FIX_BOSS_FIGHT_MODE 2026-09-04] Cùng bộ máy, cho việc BẬT CỜ CHIẾN ĐẤU.
+	// Đặt lại theo bossPKModeMapID (đổi bản đồ), không theo đồng hồ.
+	// Xem ensureBossFightMode.
+	bossFightModeAttempts int
+	bossFightModeSentAt   time.Time
 
 	// provisional đánh dấu rằng chỗ đứng hiện tại đến từ CATALOG chứ không từ
 	// thông báo spawn của server. Nó chỉ đủ để ĐI TRƯỚC, không đủ để kết luận
@@ -1830,9 +1835,23 @@ func (c *WorldBossController) ensureBossPKMode(now time.Time) (TaskStepResult, b
 	// Công. Nhánh nào của script mà bật lại nForbidChangePK=1 thì gói bị server
 	// nuốt (kplayerpk.cpp:469-470) — trần thử bên dưới tự dừng, và lúc đó phải
 	// sửa lua chứ không phải gửi thêm gói.
+	// Bộ đếm của CẢ HAI việc (đổi PK, bật cờ chiến đấu) thuộc về BẢN ĐỒ hiện
+	// tại. Đặt lại ở đây, TRƯỚC mọi nhánh, để nhánh "đã có TONG" cũng được reset
+	// khi bot vừa đổi map.
+	mapID := c.bot.world.MapTemplateID()
+	if mapID != c.bossPKModeMapID {
+		c.bossPKModeMapID = mapID
+		c.bossPKModeAttempts = 0
+		c.bossPKModeSentAt = time.Time{}
+		c.bossFightModeAttempts = 0
+		c.bossFightModeSentAt = time.Time{}
+	}
 	if c.bot.selfDefense.PKModeConfirmed(gspk.StateTong) {
 		c.bossPKModeAttempts = 0
-		return TaskStepResult{}, false
+		// [FIX_BOSS_FIGHT_MODE 2026-09-04] MẮT XÍCH CÒN THIẾU: có PK Bang mà
+		// không có m_FightMode thì bot vẫn KHÔNG đánh được ai và cũng không ai
+		// đánh được nó — đúng hiện tượng "cả team đứng nhìn nhau" ở bãi boss.
+		return c.ensureBossFightMode(now, mapID)
 	}
 	// TRẦN THỬ LẠI, ĐẶT LẠI THEO BẢN ĐỒ CHỨ KHÔNG THEO ĐỒNG HỒ.
 	//
@@ -1852,12 +1871,6 @@ func (c *WorldBossController) ensureBossPKMode(now time.Time) (TaskStepResult, b
 	// Đặt lại bộ đếm khi ĐỔI BẢN ĐỒ hoặc khi server báo một chế độ khác — hai
 	// sự kiện thật, không phải một hạn chờ. Hạn chờ ở đây sẽ chỉ biến thành
 	// chính cái vòng gửi lại vừa bỏ đi.
-	mapID := c.bot.world.MapTemplateID()
-	if mapID != c.bossPKModeMapID {
-		c.bossPKModeMapID = mapID
-		c.bossPKModeAttempts = 0
-		c.bossPKModeSentAt = time.Time{}
-	}
 	if c.bossPKModeAttempts >= worldBossPKModeAttempts {
 		return TaskStepResult{}, false
 	}
@@ -1893,4 +1906,97 @@ func (c *WorldBossController) ensureBossPKMode(now time.Time) (TaskStepResult, b
 		"map_id", mapID, "outbound", true)
 	return TaskStepResult{Status: TaskStatusCooldown,
 		TriggerReason: "world_boss_pk_mode_sent", NextEligibleAt: now.Add(worldBossPKModeRetry)}, true
+}
+
+// [FIX_BOSS_FIGHT_MODE 2026-09-04] ensureBossFightMode bật m_FightMode cho bot
+// ở bãi săn boss, sau khi chế độ PK đã là PK Bang.
+//
+// VÌ SAO ĐÂY LÀ MẮT XÍCH CÒN THIẾU. Quan hệ địch giữa hai người chơi đòi CẢ HAI
+// BÊN đang ở trạng thái chiến đấu — knpcrelation.cpp:275-278 chốt m_FightMode
+// của cả hai npc trước khi xét tới doanh trại hay chế độ PK. Và chính việc THI
+// TRIỂN cũng bị chặn: knpc.cpp:2666-2667 đòi `m_FightMode || PeaceCanUse`. Nên
+// một bot đã có PK Bang mà cờ chiến đấu bằng 0 thì vừa không đánh được ai, vừa
+// không ai đánh được nó — bảng xếp bậc mục tiêu của FIX_BOSS_TARGET_PRIORITY
+// không có ứng viên nào để mà xếp.
+//
+// KHÔNG có protocol C2S nào bật cờ này: census toàn old_src cho KNpc::SetFightMode
+// ra đúng 5 đường phía server (Lua me.SetFightState — kluaplayer.cpp:11530; hồi
+// sinh — kplayer.cpp:3487; Hồi Thành — kplayer.cpp:3463; nạp DB —
+// kplayerdbfuns.cpp:1328; khôi phục bàn giao GS — kplayer.cpp:4288), còn
+// kprotocolmgr.cpp:2447 và :2510 là handler PHÍA CLIENT đọc cờ 0x08 của gói
+// PLAYER_SYNC. Vì thế đường duy nhất là cầu Lua bot_selfdefense.lua.
+//
+// PHẠM VI HẸP — chỉ một nhóm bot thật sự thiếu cờ. server/Gameserver/script/map/
+// map.lua:707-731 (Map:OnEnter) gọi me.SetFightState(1) cho mọi người VÀO map
+// trong khung 0145-0230 / 0915-0950 / 1515-1550 / 1915-1950 / 2215-2250. Ai đáp
+// xuống map trong khung đó — kể cả người chết rồi được Càn Khôn Phù kéo lên —
+// đều được server bật hộ. Nhóm thiếu là bot ĐÃ ĐỨNG SẴN trên map từ TRƯỚC khung
+// giờ: OnEnter của nó chạy ngoài khung nên không bật, và nó không rời map nên
+// OnEnter không chạy lại. Hàm này chỉ phục vụ nhóm đó, và vì hỏi
+// `HasFightMode && !FightMode` nên với mọi nhóm khác nó không gửi gói nào.
+//
+// AN TOÀN — GỬI SAU KHI ĐÃ CÓ TONG THÌ KHÔNG MẤT TONG. KNpc::SetFightMode
+// (knpc.cpp:9997-10009) gọi Player[..].m_cPlayerPk.CloseAll() khi cờ ĐỔI, và
+// KPlayerPk::CloseAll (logic/kplayerpk.cpp:946-950) chỉ có đúng hai dòng:
+// ExercisePKClose + EnmityPKClose — hai trạng thái đấu riêng, KHÔNG đụng cờ PK
+// thường. Vì thế thứ tự TONG trước, FIGHT_ON sau là thứ tự đúng.
+func (c *WorldBossController) ensureBossFightMode(now time.Time, mapID int32) (TaskStepResult, bool) {
+	if c == nil || c.bot == nil || c.bot.send == nil || c.bot.world == nil {
+		return TaskStepResult{}, false
+	}
+	self, known := c.bot.world.Self()
+	if !known || !self.HasFightMode {
+		// Chưa đọc được cờ của chính mình thì KHÔNG đoán. Khác với cổng niệm phù
+		// (fail-closed vì ở đó "chưa biết" mà đi luôn là hỏng chuyến), ở đây gửi
+		// thừa một gói scriptcall cho 300 bot mới là cái đắt — và gói PLAYER_SYNC
+		// tiếp theo tự trả lời hộ.
+		return TaskStepResult{}, false
+	}
+	if self.FightMode {
+		c.bossFightModeAttempts = 0
+		return TaskStepResult{}, false
+	}
+	if c.bossFightModeAttempts >= worldBossPKModeAttempts {
+		return TaskStepResult{}, false
+	}
+	// Đang có lượt đánh trả tại chỗ thì nhường: nó cũng gửi FIGHT_ON qua đúng
+	// cầu này, và hai bên cùng gửi là hai thước đo cho một sự thật.
+	if c.bot.selfDefense != nil && c.bot.selfDefense.retaliationFresh(now) {
+		return TaskStepResult{}, false
+	}
+	if !c.bossFightModeSentAt.IsZero() && now.Sub(c.bossFightModeSentAt) < worldBossPKModeRetry {
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason:  "world_boss_fight_mode_pending",
+			NextEligibleAt: c.bossFightModeSentAt.Add(worldBossPKModeRetry)}, true
+	}
+	// Cổng 200 ms của TOÀN TIẾN TRÌNH: 300 bot cùng vào giờ boss là 300 lượt
+	// scriptcall, và Lua chạy trong luồng chính 18 FPS của GameServer.
+	if !fightStateSendSlotAvailable(now) {
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason:  "world_boss_fight_mode_gated",
+			NextEligibleAt: now.Add(worldBossPKModeRetry)}, true
+	}
+	packet, err := gsscript.BuildSelfDefenseFightState(true, "world_boss")
+	if err != nil {
+		return TaskStepResult{}, false
+	}
+	if err := c.bot.send.Send(packet); err != nil {
+		if SendThrottled(err) {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason:  "world_boss_fight_mode_throttled",
+				NextEligibleAt: now.Add(worldBossPKModeRetry)}, true
+		}
+		return TaskStepResult{Status: TaskStatusFailedRetryable,
+			TriggerReason: "world_boss_fight_mode_failed", BlockReason: err.Error(),
+			NextEligibleAt: now.Add(worldBossPKModeRetry)}, true
+	}
+	c.bossFightModeSentAt = now
+	c.bossFightModeAttempts++
+	c.bot.log.Event("WORLD_BOSS_FIGHT_MODE_SENT",
+		"reason", "pk_tong_confirmed_but_fight_mode_off",
+		"attempt", c.bossFightModeAttempts, "attempt_limit", worldBossPKModeAttempts,
+		"map_id", mapID, "outbound", true)
+	return TaskStepResult{Status: TaskStatusCooldown,
+		TriggerReason:  "world_boss_fight_mode_sent",
+		NextEligibleAt: now.Add(worldBossPKModeRetry)}, true
 }

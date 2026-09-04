@@ -83,6 +83,10 @@ type Traveler struct {
 	// [FIX_TRAVEL_BACKOFF 2026-09-04] Mốc không được niệm phù tiếp theo sau một
 	// cú ORG_TRAVEL_MAP_TIMEOUT. Xem tryUnlimitedTeleport.
 	nextTeleportAt time.Time
+
+	// [FIX_TALISMAN_FIGHT_OFF 2026-09-04] Cổng hạ cờ chiến đấu trước khi niệm
+	// Truyền Tống Phù. Xem teleportFightStateGate ở pk_transport.go.
+	fightState teleportFightStateGate
 }
 
 // NewTraveler tạo bộ điều khiển chuyến đi.
@@ -304,6 +308,16 @@ func (t *Traveler) tryUnlimitedTeleport(now time.Time) bool {
 			return false
 		}
 		t.nextTeleportAt = time.Time{}
+	}
+	// [FIX_TALISMAN_FIGHT_OFF 2026-09-04] Truyền Tống Phù vô hạn đi qua đúng cơ
+	// chế của Càn Khôn Phù: item/class/chuansongfu.lua nTime = 5 giây, cùng bảng
+	// tbEvent huỷ (emEVENT_MOVE/ATTACK/ATTACKED/CHANGEFIGHTSTATE…), và cũng đi
+	// TỨC THÌ khi nFightState == 0. Vòng trước chỉ gắn cổng cho home_return và
+	// task_adapters nên đường này vẫn niệm giữa lúc đang đánh rồi ăn
+	// ORG_TRAVEL_MAP_TIMEOUT — 2 bot bị 12 và 6 lần TELEPORT_TIMEOUT trên log
+	// 03/09/2026. Cùng một hàm quyết định với Bot, không phải bản sao.
+	if t.fightState.blocks(now, t.world, t.send, t.log, true, "org_travel") {
+		return true
 	}
 	if t.inventory == nil {
 		return t.waitForTalisman(now)

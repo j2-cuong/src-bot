@@ -70,5 +70,12 @@ func MaybeRuntimeSummary(log *Logger, now time.Time) {
 		"mallocs_window", mallocWindow,
 		"frees_window", freeWindow,
 		"gc_cycles_window", gcWindow,
-		"gc_pause_ns_window", pauseWindow)
+		"gc_pause_ns_window", pauseWindow,
+		// [FIX_STATS_PK_FIGHT_MOUNT 2026-09-04] Phần CPU của tiến trình mà GC
+		// tiêu, tính từ lúc khởi động (runtime.MemStats.GCCPUFraction). Không có
+		// cột này thì câu hỏi "GC có phải thủ phạm ăn 80% CPU không" chỉ trả lời
+		// được bằng suy đoán — gc_pause_ns_window chỉ đo pha STOP-THE-WORLD, còn
+		// phần đắt nhất của GC là pha mark chạy SONG SONG và không xuất hiện ở
+		// đó. Thêm cột vào dòng đã có, không thêm dòng log nào.
+		"gc_cpu_fraction", memory.GCCPUFraction)
 }
