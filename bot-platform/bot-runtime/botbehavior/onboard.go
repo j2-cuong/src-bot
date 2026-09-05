@@ -293,8 +293,9 @@ type Onboarder struct {
 	team         *TeamState
 	craftCatalog *CraftCatalog
 	// granter / role là kênh xin đồ dùng cho Ngũ Hành Ấn. Xem tickSignet.
-	granter ItemGranter
-	role    string
+	granter      ItemGranter
+	role         string
+	fenceBlocked bool
 	// signetRequested / signetRequestedAt nhớ một lần xin duy nhất cho mỗi phiên.
 	signetRequested   bool
 	signetRequestedAt time.Time
@@ -663,6 +664,13 @@ func (o *Onboarder) NextStepAt(now time.Time) (time.Time, bool) {
 	// Hộp thoại đã gửi đi thì hạn của nó là hạn của pendingUI.
 	if o.pendingUI.active() {
 		return now.Add(onboardExternalPoll), false
+	}
+	if o.fenceBlocked {
+		if o.beginPermanentFence(o.state) {
+			o.fenceBlocked = false
+		} else {
+			return now.Add(onboardExternalPoll), false
+		}
 	}
 	switch o.state {
 	case onboardExtBags:
@@ -3186,6 +3194,16 @@ func (o *Onboarder) advance(now time.Time, next onboardState) {
 	o.throttleAt = time.Time{}
 	o.state = next
 	o.resetStateClock(now)
+	// [FIX_FENCE_BEGIN 2026-09-05] Hàng rào PENDING phải ĐƯỢC GHI TRƯỚC khi bước
+	// một-lần gửi hành động vào game, không chỉ hoàn tất ở bước sau. Bước vào
+	// đúng các state sẽ gửi hành động một-lần thì dựng hàng rào (best-effort:
+	// không có DB thì bot vẫn chạy, mất mỗi lớp đối soát crash). Đồng bộ với
+	// notePermanentStage bên dưới: begin ở state GỬI, complete ở state XÁC NHẬN.
+	o.fenceBlocked = gameStateStore() != nil && !o.beginPermanentFence(next)
+	// [GAMESTATE 2026-09-05] Server đã phản ánh kết quả bước này (packet xác
+	// nhận) — ghi state vĩnh viễn vào wsjx_botstate và hoàn tất hàng rào
+	// PENDING. Nhờ vậy restart tiến trình không bao giờ làm lại bước đã xong.
+	o.notePermanentStage(previous, next)
 	logFSMTransition(o.log, "onboard", previous.name(), next.name(), "advance",
 		now, enteredAt,
 		"deadline", formatTaskTime(o.stateDeadline),
@@ -3193,6 +3211,75 @@ func (o *Onboarder) advance(now time.Time, next onboardState) {
 		"equip_total", len(o.equipQueue),
 		"bag_retries", o.bagRetries,
 		"route_tries", o.routeTries)
+}
+
+// beginPermanentFence dựng hàng rào PENDING (pending_op) cho bước một-lần mà
+// state `next` sắp thực hiện. Cặp begin/complete:
+//
+//	onboardJoinOpen  (gửi nhập môn)  → perm.faction  (complete tại JoinVerify)
+//	onboardGearOpen  (gửi cấp đồ)    → perm.gear     (complete tại rời Equip)
+//	onboardSignet    (gửi xin ấn)    → perm.signet   (complete tại rời Signet)
+//	onboardHorseStart (gửi đổi ngựa) → perm.horse    (complete tại HorseWait)
+//
+// Gọi lại nhiều lần là an toàn (BeginOp idempotent theo dedup key; bản ghi đã
+// COMPLETED không bị kéo về PENDING lại). Ghi lỗi thì chỉ log — không có DB vẫn
+// phải chạy onboarding như cũ.
+func (o *Onboarder) beginPermanentFence(next onboardState) bool {
+	if o == nil || o.role == "" {
+		return false
+	}
+	kind := ""
+	switch next {
+	case onboardJoinOpen:
+		kind = gameStateFenceFaction
+	case onboardGearOpen:
+		kind = gameStateFenceGear
+	case onboardSignet:
+		kind = gameStateFenceSignet
+	case onboardHorseStart:
+		kind = gameStateFenceHorse
+	default:
+		return true
+	}
+	if !o.beginFenceBestEffort(kind) {
+		return false
+	}
+	o.log.Event("ONBOARD_FENCE_BEGIN", "fence", kind, "state", next.name())
+	return true
+}
+
+// beginFenceBestEffort bọc gameStateBeginFence cho chỗ không được phép chặn
+// chuyển state: false = chưa có hàng rào (không có store hoặc ghi lỗi).
+func (o *Onboarder) beginFenceBestEffort(kind string) bool {
+	return gameStateBeginFenceRole(o.role, kind)
+}
+
+// notePermanentStage map chuyển tiếp FSM onboarding sang cột state_permanent.
+// next == onboardFailed KHÔNG bao giờ được tính là hoàn thành.
+func (o *Onboarder) notePermanentStage(previous, next onboardState) {
+	if o == nil || o.role == "" || next == onboardFailed {
+		return
+	}
+	switch previous {
+	case onboardExtBags:
+		gameStateMarkPermanent(o.role, "ext_bags_done")
+	case onboardJoinVerify:
+		// Rời JoinVerify về phía trước nghĩa là packet 124 đã báo nFaction đổi.
+		gameStateMarkPermanent(o.role, "faction_done")
+		gameStateCompleteFenceRole(o.role, gameStateFenceFaction)
+	case onboardRouteVerify:
+		// Cộng điểm hệ phái đã được server nhận (nRouteId đổi).
+		gameStateMarkPermanent(o.role, "skill_alloc_done")
+	case onboardSignet:
+		gameStateMarkPermanent(o.role, "signet_done")
+		gameStateCompleteFenceRole(o.role, gameStateFenceSignet)
+	case onboardHorseWait:
+		gameStateMarkPermanent(o.role, "horse_done")
+		gameStateCompleteFenceRole(o.role, gameStateFenceHorse)
+	case onboardEquip:
+		gameStateMarkPermanent(o.role, "newbie_gear_done")
+		gameStateCompleteFenceRole(o.role, gameStateFenceGear)
+	}
 }
 
 func (o *Onboarder) pauseThrottleClock(now time.Time) {

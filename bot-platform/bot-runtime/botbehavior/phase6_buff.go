@@ -309,6 +309,8 @@ func (b *Bot) stepPhase6Aura(context TaskStepContext) TaskStepResult {
 	b.phase6AuraPendingPeriod = period
 	b.phase6AuraPendingDeadline = context.Now.Add(b.phase6AuraRequestWait())
 	b.phase6AuraPendingLifecycle = snapshot.Character.LifecycleGeneration
+	// [FLOW_LOG 2026-09-05] Aura là luồng per-PT: bật sau khi cộng điểm xong.
+	b.flowLogAuraSent(rule.SkillID, rule.SkillName, context.Now)
 	b.log.Event("AURA_SELECT_SENT", "skill_id", rule.SkillID, "skill_name", rule.SkillName,
 		"request_id", requestID,
 		"combat_generation", snapshot.Character.CombatGeneration,

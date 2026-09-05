@@ -309,6 +309,9 @@ func (b *Bot) reconcileBuyMantle(snapshot ServerSnapshot, context TaskContext) T
 		}
 	}
 	if equipped {
+		if gameStateMonthlyValid(b.role, "mantle", context.Now) {
+			return taskNotApplicable("mantle_monthly_valid")
+		}
 		// Đã mặc KHÔNG có nghĩa là xong. Yêu cầu: đập cường hoá / chế đồ xong thì
 		// kiểm lại tài phú, mua được cấp cao hơn thì đổi luôn — không để tài phú
 		// mức Hỗn Thiên mà vẫn đeo phi phong Ngự Không.

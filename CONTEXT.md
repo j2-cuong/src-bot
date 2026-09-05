@@ -1,258 +1,331 @@
-# CONTEXT.md — Bản đồ mã nguồn, dữ liệu và hệ thống
+# context.md — Bản đồ kiến trúc bot-platform
 
-> Luật làm việc: [CLAUDE.md](CLAUDE.md). Tri thức engine: [MEMORY.md](MEMORY.md).
+Cập nhật 2026-09-05 sau đợt refactor "luật core 2.0". Luật ở `Agent.md`, cách
+làm ở `claude.md`, log Lua ở `Lua.md`.
 
----
+## 1. Bản đồ package (`src-bot/bot-platform`)
 
-## 1. Cây thư mục cấp cao
+| Package | Vai trò |
+|---|---|
+| `tools/loginprobe` | Tiến trình fleet (entry point). `application.go` = vòng đời; `gamestate.go` = DB state + poller lịch 30s (MỚI) |
+| `botbehavior` | Bộ não: `bot.go Tick` → scheduler → controllers. Các file MỚI: `state_store.go`, `login_sequence.go`, `party_session.go`, `party_flow_log.go`, `activity_traffic.go`, `phase6_no_effect.go` |
+| `gamestate` (MỚI) | State MySQL: ini parser, schema, RAM cache, persistence queue, nameserver purge, calendar |
+| `gsactivity` | Director pha sự kiện (IDLE→RESERVED→ADMISSION→ACTIVE→CLOSING→SETTLE), build window từ JSON |
+| `gscombat`/`gspk`/`gsteam`/`gskin`/`gstong`/`gsfriend` | Giải mã protocol: chiến đấu, PK, tổ đội, tộc, bang, hảo hữu |
+| `organization` | Coordinator fleet: lập tộc/bang, mời, bổ nhiệm, ghép PT theo catalog |
+| `registration`, `accountvault`, `controlqueue`, `adminapi`… | Hạ tầng: DB account, catalog mã hoá, hàng đợi lệnh GM/Lua, API quản trị |
 
-| Đường dẫn | Là gì | Sửa được? |
+Vòng Tick chính: `botbehavior/bot.go Tick` — chạy mỗi ≥150ms:
+lifecycle → trace PK → `refreshPhase7Activity` → **`loginSeq.Observe` (MỚI:
+trình tự check online)** → **`partySessionTick` (MỚI: session luồng THEO TỪNG
+PT)** → snapshot → progression → scheduler.Reconcile → làn chiến đấu
+(`RunCombatLane`, TRƯỚC mọi việc vặt) → `RunOnePrepared` → chat → stats 60s.
+
+## 2. gamestate — state MySQL lâu dài (MỚI)
+
+**Nguồn connection:** `GS1servercfg.ini → [WebjxDatabase]` (Server/Port/
+UserName/Password/Database) — cùng port, cùng user/pass với DB server.
+Env `BOT_GS_INI` khai báo đường dẫn ini (thiếu thì tự quét thư mục Gameserver).
+
+**DB tự tạo:** `wsjx_botstate` (utf8mb4) + 12 bảng, idempotent:
+`bot_config`, `kin`, `kin_member`, `kin_friend`, `tong`, `tong_kin`,
+`state_permanent`, `state_monthly`, `state_daily`, `state_hourly`,
+`pending_op`, `activity_schedule`.
+
+**Nguyên tắc vận hành:**
+- ĐỌC luôn đi qua RAM cache nạp lúc `Open` (permanent/monthly/hourly/kin/tong/
+  activity/config toàn bộ; daily theo role hydrate lúc login). Đường nóng của
+  Tick không chạm MySQL.
+- GHI cập nhật cache NGAY rồi đẩy `writeQueue` (một goroutine, FIFO, retry
+  backoff, KHÔNG drop). Mọi câu lệnh là upsert theo khóa chính/dedup key →
+  retry không trùng.
+- **[FIX 2026-09-05] Op lỗi CỐ ĐỊNH không khóa writer nữa**: quá 8 lần thử
+  liên tiếp op được PARK sang danh sách riêng, writer phục vụ op mới; op đã
+  park vẫn được retry xoay vòng mỗi 30s (không drop). Log
+  `GAMESTATE_QUEUE_OP_PARKED`; stats có cột `parked` trong
+  `GAMESTATE_QUEUE_STATS`.
+- State không được kích hoạt lại trong session hiện tại khi bản ghi còn chờ:
+  cache đã cập nhật tức thì nên các gate nhìn thấy "done" ngay.
+- Hàng rào một lần: `Store.BeginOp` ghi PENDING **đồng bộ** trước khi gửi hành
+  động; `CompleteOp` đánh dấu COMPLETED khi server ACK. **[FIX 2026-09-05]
+  BeginOp đã được wire thật** (bản trước là dead code — CompleteOp luôn UPDATE
+  0 dòng): onboarding begin khi BƯỚC VÀO state gửi hành động
+  (`onboardJoinOpen→perm.faction`, `onboardGearOpen→perm.gear`,
+  `onboardSignet→perm.signet`, `onboardHorseStart→perm.horse`) — log
+  `ONBOARD_FENCE_BEGIN`; organizer begin trước gói ĐẦU TIÊN của plan
+  lập-tộc/vào-bang — log `ORG_FENCE_BEGIN`; complete tại callback
+  `Kin:CreateKin_C2`/`Tong:CreateTong_C2` và tại mirror snapshot 5 phút
+  (đường đóng thứ hai cho thành viên được mời). Crash → `PendingOps()` được
+  đọc lúc start, đối soát bằng bằng chứng hồ sơ (`login_sequence.
+  reconcilePermanent`) — không chạy lại từ đầu.
+- Tắt app: `Store.Flush(ctx)` trong defer của `runApplication` chạy TRƯỚC
+  `Close()` (queue cạn mới ngắt connection).
+- Đối soát nhân vật đã xóa: shard 0 gọi `PurgeDeletedRoles` — dò
+  `information_schema` của `wsjx_nameserver`, tìm bảng/cột tên nhân vật,
+  role nào không còn thì xóa state mọi bảng. Dò không được → bỏ qua an toàn
+  (không bao giờ xóa nhầm). **[FIX 2026-09-05] Thêm ratio guard**: orphan quá
+  50% danh sách tracked = dò NHẦM bảng/cột (vd bắt nhầm `accName`) → ABORT,
+  không xóa gì, trả WARN — chống xóa sạch state cả hạm đội trong một lần chạy.
+
+**Định dạng ngày:** DB + cache store dùng `2006-01-02`; bộ nhớ daily cũ của
+controller dùng `20060102`. Chuẩn hóa một lần ở biên giới botbehavior
+(`gameStateNormalizeDay` / `compactDay` trong `state_store.go`).
+**[FIX 2026-09-05]** `gameStatePersistDailyValue` (đường mirror của
+daily_memory) trước đây KHÔNG normalize → RAM cache bị hai entry cùng ngày
+("20060102" vs "2006-01-02") và hydration không thấy counter vừa ghi. Đã
+normalize tại hook.
+
+## 3. Trình tự check khi online (MỚI — `botbehavior/login_sequence.go`)
+
+`loginSeq.Observe` chạy mỗi nhịp sau khi snapshot Known, chỉ đọc bằng chứng +
+ghi DB + log, không gửi gói game:
+
+1. Hydrate daily của role từ DB đúng 1 lần mỗi ngày (`gameStateHydrateDaily`).
+2. Đối soát state vĩnh viễn vs hồ sơ (faction≠0 → `faction_done`; thiếu đồ
+   combat → chưa xong gear) + hoàn tất fence PENDING khi có bằng chứng, còn
+   lại để onboarder/organizer tự xử (không chạy lại từ đầu). Log
+   `LOGIN_SEQUENCE_FENCE_PENDING` khi còn nợ.
+3. Phản chiếu tộc/bang/hảo hữu vào DB mỗi 5 phút
+   (`gameStateSyncOrganizationFromSnapshot`): `kin`/`kin_member`/`kin_friend`,
+   `tong`/`tong_kin`, cờ `kin_created_done`/`tong_joined_done`.
+4. Dữ liệu ngày: gate bởi cột `state_daily` — chỉ ghi tại điểm HOÀN THÀNH
+   (hook ở §4).
+5. Dữ liệu giờ: level seen (`LOGIN_SEQUENCE_LEVEL_UP` khi lên cấp) +
+   `last_inventory_check_at` theo chu kỳ 3h, tự nhường khi gần/đang sự kiện
+   (`Bot.activityWindowNear`).
+
+## 4. Điểm ghi state (hook hoàn thành)
+
+| Việc | Bảng/cột | Điểm ghi (file) |
 |---|---|---|
-| `D:\Soucre\dev_kiemthe\src-bot\bot-platform` | **Mã nguồn bot** (Go) | ✅ |
-| `D:\Soucre\dev_kiemthe\src-bot\old_src` | **Engine C++ gốc** của game (client + server chung một cây) | ❌ chỉ đọc |
-| `D:\Soucre\dev_kiemthe\src-bot\build\bot-platform-diagnostic` | Bản build đang chạy + `logs\` | build sinh ra |
-| `D:\Soucre\dev_kiemthe\src-bot\gamedata` | Dữ liệu game để sinh bảng (skill.txt, faction lua…) | ❌ chỉ đọc |
-| `D:\Soucre\dev_kiemthe\server` | **Server đang chạy**: Gameserver, Bishop, Gamecenter, Goddess, Logserver | Lua ✅ / binary ❌ |
-| `D:\Soucre\dev_kiemthe\analyze` | Báo cáo, patch, script phân tích | ✅ |
-| `D:\Soucre\dev_kiemthe\src-bot\phase10` | Tài liệu spec Phase 10 | ✅ |
+| Túi mở rộng / nhập môn / cộng điểm / ngũ hành ấn / ngựa / đồ tân thủ | `state_permanent.*` + fence | `onboard.go advance→notePermanentStage` |
+| Lập tộc / vào tộc / hảo hữu / bang | `kin*`, `tong*` | `login_sequence.go` (sync từ snapshot) |
+| Chế đồ xong | `state_daily.craft_done` | `craft_controller.go finish(true)` — **[FIX 2026-09-05]** finish nhận cờ `completed`; abort/CRAFT_NO_CANDIDATE gọi `finish(false)` KHÔNG ghi (bản trước latches cả ngày cho việc chưa xong) |
+| Đổi ngũ hành hồn thạch xong | `state_daily.shell_swapped` | `craft_controller.go finish(true)` (goal kind shell, cùng cờ completed) |
+| Chúc phúc | `state_daily.blessing_done` | `daily_memory.go` hook (key `boon.blessing`) |
+| Ngọc trúc mai hoa | `state_monthly.jade` (30 ngày) | `daily_boon.go finishDay` |
+| Mua lại hoạt động | `state_daily.buyback_done` | `activity_buyback_controller.go beginRelease(success)` |
+| Du long (số lượt hôm nay) | `state_daily.youlong_done` | `daily_memory.go` hook (key `youlong.credited`) |
+| Du long (lượt tích còn lại) | `state_daily.youlong_carry` | `youlong_controller.go` sau INSPECT — **[REQ16 2026-09-05]** carry = remaining − runs hôm nay |
+| Cường hóa | `state_hourly.last_enhance_at` | `forge_enhance.go FORGE_ENHANCE_OK` |
+| Sửa đồ | `state_hourly.last_repair_at` | `repair_controller.go completeCurrent(repaired)` |
+| Tẩy pk | `state_hourly.last_pkreset_at` | `self_defense.go SELF_DEFENSE_PK_RESET_OK` |
+| Check hành trang / lên cấp | `state_hourly.last_inventory_check_at`, `last_level_seen` | `login_sequence.go observeHourly` |
 
----
+## 5. Luồng theo TỪNG PT (party session) — MỚI 2026-09-05 (viết lại lần 2)
 
-## 2. `bot-platform` — kiến trúc bot
+**Nguyên tắc chốt:** luồng là SESSION CỦA TỪNG PT, không phải công tắc cho cả
+fleet. PT nào tham gia sự kiện gì thì session của PT đó tự mở bộ luồng của sự
+kiện đó; các PT khác (đang train, đang đi boss khác) giữ plan riêng của mình.
+Định danh PT = `Config.TeamNumber` (cột PT trong bảng tài khoản); PT không cấu
+hình chạy session key 0 (solo).
 
-```
-bot-platform/
-  bot-runtime/          ← toàn bộ logic
-  tools/loginprobe/     ← tiến trình chạy cả hạm đội (300 phiên trong 1 process)
-  tools/*gen/           ← sinh bảng dữ liệu từ gamedata
-  data_account/         ← danh sách account/vai
-```
+### 5.1 Kiến trúc
 
-### 2.1 Các gói `gs*` — tầng protocol (giả lập client)
+- `botbehavior/party_session.go` (MỚI, thay `activity_flows.go` cũ):
+  - `partySession` registry toàn tiến trình, key = TeamNumber; mỗi nhịp Tick,
+    bot đại diện PT của mình cập nhật session (leader, roster, activity,
+    plan). Session không ai cập nhật 20 phút thì đóng. **[FIX
+    FLOW_SESSION_WIRING 2026-09-05]** `partySessionTick` trước đây là DEAD CODE
+    — không được gọi ở đâu trong `Bot.Tick`, nên flowPlan mãi là plan idle:
+    cổng cấm phù Tống Kim/BHD thành trang trí, giải tán PT không bao giờ chạy,
+    không PT nào được miễn sự kiện đúng luật. Nay được gọi mỗi nhịp NGAY SAU
+    `loginSeq.Observe`, TRƯỚC mọi lane (đúng thứ tự đã mô tả ở §1). Dọn
+    session quá hạn được tiết chế 30s/lần (trước đây quét map mỗi nhịp × 300
+    bot).
+  - **LUẬT THAM GIA (chốt 2026-09-05): đến giờ sự kiện thì TOÀN BỘ PT online
+    PHẢI tham gia — không có PT nào được đi train trong giờ Tống Kim.** Ngoại
+    lệ duy nhất: PT chưa hoàn thành info theo bước 3. Chọn plan: DB traffic
+    đang chạy → DB sắp tới (≤10 phút) → director → idle/train; event plan áp
+    cho mọi PT đủ điều kiện, PT thiếu info được miễn (`FLOW_EVENT_EXEMPT`)
+    và tiếp tục hoàn thiện hồ sơ. "Đủ điều kiện" đo bằng đúng state machine
+    cũ: `onboardingProgressionBlocked()` và
+    `progressionWavePersonalWorkSettled()` (cùng mốc mà activity_readiness
+    dùng để chặn claim từ trước). Đây là logic GẮN KÈM các luồng PT/PK và đi
+    liền sự kiện.
+  - **Session KHÔNG tự lái nhân vật**: chỉ chọn plan + mở cổng chính sách mà
+    code cũ hỏi (`flowTeleportAllowed`, `flowQiankunAllowed`,
+    `flowCarriageAllowed`, `flowHas`, `SetMountedCombatAllowed` AND
+    `AllowMountCombat`) + ghi log. Lái vẫn thuộc FSM cũ: organization/team_fsm
+    (lập PT, mời), Follower (bám leader), selfDefenseController (tự vệ),
+    phase6 (quét/đánh), phase6 buff (buff thời hạn), scheduler (lease).
+  - **[FIX PK_SINGLE_VS_TEAM 2026-09-05] PK đơn vs PK team là LUỒNG của
+    session**: khoá theo mục tiêu đội trưởng (`LeaderLockNpcID = leaderHit`)
+    chỉ áp khi plan PT đang gắn luồng `pk_team` (Tống Kim, Săn Boss, BHD) hoặc
+    rally đang làm chủ (`rallyOwnsMovement` — rally không nằm trong lịch nên
+    plan vẫn idle). Đi train/idle plan gắn `pk_single` — từng thành viên TỰ
+    chọn mục tiêu, vẫn trong đội và vẫn bám leader (đúng mục 4/15 của luật).
+    Kẻ đang tấn công mình/đồng đội thì luôn thắng cả hai.
+  - **Giải tán PT (per-PT)** `partyDissolveTick`: khi session ở sự kiện CẤM PT
+    (`PartyRequired=false`), TOÀN BỘ thành viên TỰ gửi
+    `gsteam.BuildLeave()` (C2S_APPLY_LEAVE_TEAM — đúng thao tác client),
+    thành viên rời trước, leader rời CUỐI (key không tự chuyển); throttle 5s,
+    tối đa 12 lần, xác nhận qua TEAM state (`FLOW_PARTY_DISSOLVED`), log từng
+    bước. **[FIX 2026-09-05] Thêm guard**: session recovery / checkpoint
+    phase8 đang giữ bot thì dissolve CHỜ nhịp sau — một chủ tại một thời
+    điểm. Mechanism sẵn sàng cho Thi đấu loạn phái/môn phái.
 
-Mỗi gói bọc đúng một mảng protocol của engine. Chúng **chỉ dựng/parse gói**,
-không quyết định hành vi.
+### 5.2 Catalogue luồng + bộ luồng theo hoạt động
 
-| Gói | Phụ trách |
-|---|---|
-| `gsprotocol` | Bảng số hiệu gói + kích thước, **sinh tự động** (`sizes_generated.go`). Đếm enum bằng mắt sẽ lệch — luôn dùng bảng này. |
-| `gsworld` | Ảnh chụp thế giới: thực thể, vị trí, máu, `Kind`, `FightMode`, `PKMode`. Nguồn của mọi quyết định chiến đấu. |
-| `gscombat` | Gói thi triển chiêu, FSM cast, **chọn mục tiêu** (`target_selection.go`), bảng chi phí |
-| `gsmove` | Đi/chạy, hàng đợi di chuyển |
-| `gspk` | Đổi chế độ PK (gói cờ) |
-| `gsteam` `gskin` `gstong` | Tổ đội / gia tộc / bang hội |
-| `gsskill` `gsfightplan` | Kỹ năng: bảng thông số (`skilltable_generated.go` — SỰ THẬT của game) và quyết định vận hành (`data_generated.go` — cộng điểm, vòng chiêu) |
-| `gsscript` | Cầu `c2s_scriptcall` — kênh đẩy lệnh thẳng vào Lua |
-| `gsactivity` | Bộ điều khiển hoạt động (Phase 7): lịch, cửa sổ, pha, cổng |
-| `gsitem` `gsequip` `gsshop` `gsrepair` `gsenhance` `gsforge`… | Vật phẩm, trang bị, chế tạo |
-
-### 2.2 `botbehavior` — tầng hành vi
-
-Trung tâm là **bộ lập lịch tác vụ** (`task_scheduler.go`) chạy các FSM
-`reconcile` → `step`, tranh nhau **lease** (Action / Movement / Item).
-
-Nhóm chính:
-
-| Nhóm | File chính | Ghi chú |
+| Luồng | ID | Base (không viết lại ruột) |
 |---|---|---|
-| Chiến đấu | `phase6_*.go` | `_admission` (ai được đánh), `_targeting` (chọn mục tiêu), `_rotation` (chọn chiêu), `_cast` (bắn), `_freshness` (cổng ra đòn), `_survival` (máu/chạy), `_buff`, `_aura_visual`, `_regroup` |
-| Tự vệ / phản kháng | `self_defense*.go` | `_retaliate` = đánh trả tại chỗ; `_rescue` = gọi cứu; `_revive_pill` |
-| Luyện cấp | `training_controller.go`, `training_grounds.go`, `training_spot_board.go` | |
-| Di chuyển | `mover.go`, `traveler.go`, `follow.go`, `formation.go` | |
-| Hoạt động | `tongkim_*.go`, `bhd_controller.go`, `worldboss_controller.go`, `youlong_controller.go`, `rally*.go` | |
-| Tổ chức | `organizer.go`, `org_*.go`, `team.go` | cầu tới gói `organization` |
-| Vòng đời | `bot.go`, `onboard.go`, `phase7_*.go`, `phase8_*.go`, `task_*.go` | |
+| Aura | `aura` | TaskIDFutureAuraSelect + SkillPlanner |
+| PT + Follow leader | `follow_leader` | organization team FSM + Follower |
+| Giải tán PT | `dissolve_party` | party_session (một luồng tự gửi gói) |
+| Quét đối thủ | `scan_enemies` | gscombat target selection + witness 5 đòn |
+| PK Team | `pk_team` | LeaderLockNpcID (ưu tiên mục tiêu leader PT) |
+| PK đơn | `pk_single` | target selection độc lập mỗi bot |
+| Tự vệ | `self_defense` | selfDefenseController |
+| Buff thời hạn | `timed_buff` | phase6 buff (refresh theo ExpiresAt) |
 
-### 2.3 `organization` — bộ điều phối dùng chung
+Bộ luồng theo hoạt động: Tống Kim = aura+follow+pk_team+scan+timed_buff,
+KHÔNG phù nào, cấm đánh trên ngựa. Săn Boss = bộ trên + càn khôn phù lên cùng
+leader, đi tới boss không PK, tới nơi ưu tiên người rồi boss. BHD = bộ trên,
+cấm truyền tống/càn khôn, chỉ xa phu về thôn. Train/idle = aura+follow+
+pk_single+self_defense+scan+timed_buff, thoáng mọi loại di chuyển.
 
-Một `Coordinator` cho **cả tiến trình**, thấy trạng thái của mọi phiên. Mỗi bot
-gọi `Coordinator.Plan` trong `Tick` của mình rồi **tự gửi gói** — Coordinator
-không bao giờ giữ socket.
+### 5.3 Log flow — debug được toàn bộ bằng log
 
-| File | Phụ trách |
+Mọi dòng FLOW_*/PARTY_SESSION_* tự mang bối cảnh: `party` (số PT), `role`,
+`leader` (leader trực tiếp của PT), `activity`, `occurrence`. Logger:
+`botbehavior/party_flow_log.go`.
+
+| Event | Ý nghĩa |
 |---|---|
-| `coordinator.go` | điểm vào `Plan`, ghép các FSM |
-| `team_fsm.go` | tổ đội cấu hình: lập, mời, dời, giải tán |
-| `kin_fsm.go` / `tong_fsm.go` | nghi lễ lập tộc / lập bang ở Dương Châu |
-| `registry.go` `catalog.go` `config.go` | danh mục vai, hằng số |
+| `PARTY_SESSION_OPEN` | PT mở session (đủ leader/members/flows/travel/source) |
+| `FLOW_PLAN_SWITCH` | PT đổi plan (from/to/flows/travel/source/notes) |
+| `FLOW_PARTY_MEMBER_JOINED/LEFT` | roster PT thay đổi (từng người) |
+| `FLOW_PARTY_DISSOLVE_START/SENT/SEND_FAIL/STUCK/CANCEL/DISSOLVED` | vòng đời giải tán PT |
+| `FLOW_SCAN_ENGAGE` | nhắm mục tiêu MỚI sau quét: target/kind (player/npc)/skill/distance/**seen_to_engage_ms** (quét thấy → đánh)/leader_lock |
+| `FLOW_SCAN_BLOCKED` | đang MUỐN đánh mà bị chặn (status/reason, throttle 5s, lọc idle thuần) |
+| `FLOW_SCAN_NO_EFFECT_SWITCH` | 5 đòn không mất máu → cấm 15s chuyển mục tiêu |
+| `FLOW_FOLLOW_PHASE` | chuyển pha bám leader của Follower (phase/from/reason) |
+| `FLOW_BUFF_SENT` | gửi buff (skill/team_buff) — đọc cặp với `BUFF_CAST_SENT` |
+| `FLOW_AURA_SENT` | bật aura — đọc cặp với `AURA_SELECT_SENT` |
+| `FLOW_SELF_DEFENSE_ATTACKED` | kẻ tấn công MỚI nhắm vào bot/đồng đội PT |
+| `FLOW_DEATH` | nhân vật chết trong session |
+| `FLOW_EVENT_EXEMPT` | PT được MIỄN khỏi sự kiện + lý do (onboarding_active:<phase> / profile_work_pending:<stage>), throttle 60s |
 
-**Cạm bẫy đã biết:** sự kiện `ORG_*` mang `bot_id` của tiến trình dùng chung →
-lọc theo `kin=` / `tong=`, không lọc theo `char_id`.
+Các log nền của engine (COMBAT_CAST_SENT kèm `sighted_ms`/`in_range_latency_ms`,
+TELEPORT_*, TEAM_*, SELF_DEFENSE_*) vẫn giữ nguyên — lọc theo `role`/charID để
+nối với dòng FLOW_*.
 
-### 2.4 `tools/loginprobe` — tiến trình hạm đội
+## 5.5 Chuỗi theo giờ bất biến — mục 16 (MỚI 2026-09-05, `botbehavior/hourly_chain.go`)
 
-Chạy tất cả phiên trong **một process**. Vì vậy mọi "khoá toàn cục" chỉ cần một
-`mutex`, và mọi sổ dùng chung (`phase6HostilePlayers`, party registry) là
-`sync.Map` trong bộ nhớ — không tốn gói mạng.
+**ĐI DU LONG XONG → CHECK HÀNH TRANG → CƯỜNG HÓA.** Luật bất biến, không được
+đảo; đây là cổng chống lại đúng lỗi "hành trang bị spam → CPU tăng vọt" từng
+xảy ra ở các commit trước (check hành trang + cường hóa chen ngang Du Long,
+mỗi thay đổi hành trang sinh thêm vòng xin ảnh chụp).
 
-- `session.go` — vòng đọc/ghi socket của một phiên
-- `packet_budget.go`, `combat_budget.go` — ngân sách gói theo làn
-- `pprof.go` — đặt `BOT_PPROF_ADDR=127.0.0.1:6170` trong `loginprobe.env` để mở
-  pprof (mặc định TẮT), rồi
-  `go tool pprof http://127.0.0.1:6170/debug/pprof/profile?seconds=30`
+- `Bot.hourlyChainBlocked(now)` trả lý do chuỗi chưa mở: `youlong_active:<pha>`
+  (đang có lượt dở), `youlong_day_pending` (hôm nay chưa đi/chưa INSPECT),
+  `server_clock_unknown` (giờ server chưa tin được — rơi về cổng mức phiên),
+  `inventory_check_stale` (chưa có lượt check hành trang trong chu kỳ 3h).
+- Điểm gắn cổng:
+  - **Check hành trang** — `login_sequence.go observeHourly`: bị chặn thì
+    KHÔNG ghi `last_inventory_check_at`, log tiết chế
+    `LOGIN_SEQUENCE_HOURLY_CHAIN_BLOCKED` (5 phút/lần).
+  - **Cường hóa** — `bot.go tryStartForge`: bị chặn trả `taskDefer` với lý do
+    `hourly_chain_blocked:<lý do>` — lượt được thử lại ngay khi chuỗi mở
+    (không trôi sang chu kỳ 3 tiếng kế), không spam log (deferTask tự tiết
+    chế theo cặp kind+reason). Lượt cường hóa ĐANG DỞ không bị đá (một món đã
+    đập là phải làm cho xong).
+- Thứ tự trong chu kỳ được đảm bảo CẤU TRÚC: `loginSeq.Observe` chạy trước
+  lane item workflow trong cùng một nhịp Tick, nên lượt check hành trang đến
+  hạn luôn ghi mốc TRƯỚC khi forge đọc `inventoryCheckFresh`.
+- Van an toàn: Du Long retry vô hạn không có nhánh bỏ cuộc — nếu bị từ chối
+  lì quá 8 giờ trong cùng một ngày server thì chuỗi MỞ có chủ đích kèm log
+  `HOURLY_CHAIN_YOULONG_WAIT_TIMEOUT` (một dòng/ngày) để vận hành điều tra Du
+  Long, thay vì đông cứng hành trang + cường hóa của bot đó cả ngày.
+- Không có DB: cổng state không tồn tại → chuỗi không khoá (đồng bộ với mọi
+  cổng state khác — chất lượng giảm nhưng không vỡ).
 
----
+## 6. Env triển khai
 
-## 3. `old_src` — engine gốc
+- `BOT_GS_INI` — đường dẫn `GS1servercfg.ini` (MỚI, đã vào allowlist
+  `main.go` + `loginprobe.env.example`).
+- Các khoá DB/shard/fleet cũ giữ nguyên; chỉ khoá trong allowlist
+  `localEnvironmentKeyAllowed` mới có hiệu lực từ `loginprobe.env`.
 
-```
-old_src/gameworld/coregroup/
-  framework/     kautoai.cpp  knpcai.cpp  knpc.cpp  kregion.cpp  kplayer.cpp
-                 kfightpartner.cpp  fightskill/*.cpp
-  logic/         knpcrelation.cpp  kplayerpk.cpp  kplayerpksetting.cpp
-  protocol/      kprotocolmgr.cpp        ← toàn bộ handler c2s/s2c
-  api/           kluaplayer.cpp  kluanpc.cpp  kglobalscript.cpp  libscriptfuns_ai.cpp
-  include/       *.h  (kautoai.h  knpc.h  kregion.h  kplayerpksetting.h …)
-  community/     kplayerteam.cpp
-old_src/gameworld/include/protocol/kprotocoldef.h   ← enum số hiệu gói
-```
+Log liên quan: `GAMESTATE_DB_SOURCE`, `GAMESTATE_SCHEDULE_IMPORT_OK|SKIP`,
+`GAMESTATE_NAMESERVER_SYNC_OK|WARN`, `GAMESTATE_PENDING_RECOVERED`,
+`GAMESTATE_QUEUE_STATS`, `GAMESTATE_QUEUE_OP_PARKED`,
+`GAMESTATE_FLUSH_INCOMPLETE`,
+`LOGIN_SEQUENCE_*`, `LOGIN_SEQUENCE_HOURLY_CHAIN_BLOCKED`,
+`HOURLY_CHAIN_YOULONG_WAIT_TIMEOUT`, `ONBOARD_FENCE_BEGIN`, `ORG_FENCE_BEGIN`,
+`FLOW_PLAN_SWITCH`, `ACTIVITY_TRAFFIC_NEXT`,
+`COMBAT_TARGET_NO_EFFECT_SWITCH`.
 
-**Quan trọng:** cùng một file build cho **cả client lẫn server**.
-`#ifdef _SERVER` = chỉ server, `#ifndef _SERVER` = chỉ client. Khi hỏi "client
-làm gì", phải đọc nhánh `#ifndef _SERVER`.
+## 7. Các mục còn bỏ ngỏ — CẦN VẬN HÀNH CHỐT SAU (note theo yêu cầu)
 
-Comment trong file là tiếng Trung mã GBK → hiện ra như rác. Bỏ qua comment, đọc
-code.
+1. **Mốc nạp**: cột DB có sẵn (`milestone_claimed`, `milestone_value`) nhưng
+   CHƯA có luồng nhận — đề bài "để mô tả sau". Khi có mô tả: thêm gate trong
+   login_sequence + task riêng.
+2. **Thi đấu loạn phái / Thi đấu môn phái** (sự kiện CẤM PT trong tương lai):
+   chưa làm sự kiện. `flow_dissolve` đã định nghĩa VÀ đã được wire (gọi mỗi
+   nhịp từ `partySessionTick`); bảng `activity_schedule.party_required` sẵn
+   sàng; server Lua `factionbattle_base.lua:600,631` ĐÃ cấm PT sẵn. Khi làm:
+   chỉ cần thêm nhánh `PartyRequired=false` vào `partyPlanForActivity` + gate
+   trong admission.
+3. **SIEGE / TERRITORY / QIN**: chưa có kế hoạch luồng riêng —
+   `DefaultActivityTravelRules` trả về "mixed, có PT" tạm thời.
+4. **`youlong_carry`**: ĐÃ wire (informational = remaining − runs hôm nay, ghi
+   sau INSPECT); bộ đếm chính thức vẫn là counter server `2106:14` (cơ chế cộng
+   dồn cũ giữ nguyên).
+5. **Bạch Hổ Đường "kết thúc mất tổ đội"**: đã grep TOÀN BỘ script Lua —
+   KHÔNG có lệnh out đội nào cho BHD (chi tiết ở `Lua.md`). Nếu vẫn thấy mất
+   đội sau sự kiện thì nguyên nhân ở bot-side, cần log điều tra thêm.
+6. **Đối soát `wsjx_nameserver`**: dò heuristic bảng/cột tên (schema Goddess
+   nội bộ, không có .sql). Nếu server khác schema hoàn toàn, dọn state sẽ
+   WARN và bỏ qua — không bao giờ xóa nhầm. **[FIX 2026-09-05]** Thêm ratio
+   guard 50%: dò nhầm bảng (vd cột `accName`) trước đây có thể xóa sạch state
+   mọi role trong một lần chạy — nay ABORT + WARN khi orphan vượt nửa danh
+   sách tracked.
+7. **Fence signet/horse sau crash**: đã wire begin (`ONBOARD_FENCE_BEGIN` khi
+   bước vào state gửi hành động) + complete khi server xác nhận; crash giữa
+   chừng thì PENDING nằm lại, lần chạy sau đối soát bằng bước kế tiếp hoàn tất
+   — onboarding vẫn chạy lại ĐÚNG bước đang dở (không từ đầu).
+8. **Giờ chiến trường Tống Kim**: đề bài nêu 11h/21h/23h = mốc RỜI HẬU DOANH,
+   khớp lịch `activity-schedule.json` 10:50/20:50/22:50 + admission 10–13
+   phút. Server đổi giờ thì sửa JSON (revision mới sẽ tự import lại DB).
+   **[FIX 2026-09-05]** Poller 30s trước đây cắt ranh giới NGÀY theo giờ máy —
+   nay dùng đúng timezone của `activity-schedule.json`
+   (`GAMESTATE_POLLER_TZ_WARN` nếu load location lỗi, fallback giờ máy).
+9. **"Không PT" cho Tống Kim sau khi bỏ out đội**: luật server cũ cấm PT bằng
+   `TeamApplyLeave` đã được comment — nếu vận hành muốn GIỮ luật cấm cho một
+   số khung giờ thì bật lại khối `TeamDisable(1)` đang comment sẵn tại chỗ.
+10. **Luồng PK đơn theo plan**: khoá mục tiêu đội trưởng giờ CHỈ áp khi plan
+    gắn `pk_team` (sự kiện) hoặc rally làm chủ. Khi thêm sự kiện mới muốn PK
+    team: nhớ gắn `partyFlowPKTeam` vào plan của sự kiện đó trong
+    `partyPlanForActivity`, nếu không cả PT sẽ đánh rải rác theo pk_single.
+11. **[FIX_CAST_RECURSION 2026-09-05]** FSM combat không còn tự gọi lại
+    `phase6SelfAtRest` khi snapshot cũ còn cờ đang chạy; Mover cục bộ là nguồn
+    quyết định chân đã rảnh. Điều này giảm trễ quét → đòn và loại nguy cơ đệ
+    quy vô hạn trong vòng đồng bộ chậm.
+12. **[FIX_TK_COMBAT_PREEMPT 2026-09-05]** Tống Kim kiểm tra mục tiêu thêm một
+    lần ngay trước `GoToWithin`. Nếu NPC/người chơi vừa lọt vào tầm giữa
+    reconcile và step, lane di chuyển nhường ngay cho `phase6` thay vì gửi
+    MOVE xuyên qua mục tiêu.
+13. **[FIX_PURGE_TRACKED_ROLES 2026-09-05]** Nameserver purge lấy role từ
+    toàn bộ bảng state và `pending_op`, không chỉ `state_permanent`; nhân vật
+    chỉ mới có state ngày/giờ/tháng cũng được dọn đồng bộ khi bị xóa.
+14. **Lịch đa shard**: shard mở trước lần import của shard 0 có thể cache lịch
+    rỗng. Poller 30s tự reload `activity_schedule` khi cache rỗng; cần kiểm tra
+    log `GAMESTATE_SCHEDULE_RELOAD_WARN` nếu DB không đồng bộ.
 
-Bảng hàm/dòng đã kiểm chứng: xem [MEMORY.md](MEMORY.md).
+15. [FIX_TK_MOUNT_COMBAT_GUARD 2026-09-05]: FollowLeader now applies activity_schedule.allow_mount_combat after route capability, so Tong Kim cannot re-enable mounted combat.
+16. [FIX_PENDING_COMPLETED_GUARD 2026-09-05]: BeginOp rejects a fence already marked COMPLETED; recovery must reconcile server evidence before any one-shot action.
+17. [GAMESTATE_KIN_FRIEND_CACHE 2026-09-05]: Kin cache hydrates kin_friend rows and Kin returns defensive copies, preserving friendship state across restart without map races.
+18. [FIX_PURGE_KIN_FRIEND 2026-09-05]: Nameserver purge removes deleted roles from both kin_friend.role_name and kin_friend.friend_role, including the in-memory friend sets.
 
----
+## 2026-09-05 - Follow-up verification after GLM core rewrite
 
-## 4. Server đang chạy
-
-```
-server/
-  Gameserver/
-    script/                  ← LUA, sửa được
-      botai/                 ← cầu nối riêng cho bot (bot_operations.lua, bot_tongkim.lua,
-                               bot_baihutang.lua, bot_selfdefense.lua, bot_youlong.lua…)
-      mission/battle/        ← Tống Kim: mission.lua, battle_trap.lua, define.lua, camp.lua,
-                               npc/mubingxiaowei.lua (NPC báo danh)
-      map/map.lua            ← luật PK theo map + khung giờ
-      tong/  kin/            ← bang hội, gia tộc
-      fightskill/faction/    ← bảng chiêu thức từng môn phái
-    log/YYYY_MM_DD/          ← login_logout_*, money_*, net_event_*, script_*
-    DataLog/Log_TongKim/     ← Log.txt: bảng điểm Tống Kim
-  Bishop/logs/               ← relay; lỗi socket 10054 xuất hiện ở đây
-  Gamecenter/log/
-  Goddess/                   ← tạo nhân vật (WinCharCode phải = 65001)
-```
-
-`GS.exe` đóng gói Enigma Protector → **không** grep / hook / Ghidra được. Muốn
-dò API lúc chạy thì duyệt `_G` bằng Lua.
-
-### Bản đồ quan trọng
-
-| Map ID | Tên | Ghi chú |
-|---|---|---|
-| 26 | Dương Châu | nơi lập tộc/bang; **phải phân tán sau nghi lễ** |
-| 1638 | Gia Dụ Quan C | **chiến trường Tống Kim** (cả Hậu Doanh và Đại Doanh) |
-| 60-75, 100-108, 114-121, 130 | các bãi luyện cấp | `map.lua` có khung giờ PK |
-| 112 | (bãi luyện, xuất hiện nhiều trong log PK) | |
-
----
-
-## 5. Log bot
-
-`build\bot-platform-diagnostic\logs\`
-
-- `bots.log` — file đang ghi
-- `bots-<ts>-NNN.log` — file đã xoay (64 MB/file); **xoay rất nhanh khi tải cao**
-
-Định dạng mỗi dòng:
-
-```
-ts=2026-09-03T20:51:23.943+07:00 EVENT_NAME key=value key=value ...
-```
-
-Trường chung: `bot_id` (lượt vào game), `char_id` (nhân vật), `group`, `level`,
-`task_id`, `outbound`.
-
-### Sự kiện hay dùng nhất khi chẩn đoán
-
-| Sự kiện | Đọc để biết |
-|---|---|
-| `BOT_STATS` | ảnh chụp mỗi 60 s: map, tổ đội, pha hoạt động, chủ lease, mounted, steps |
-| `PK_IDLE_NO_TARGET` / `PK_IDLE_WITH_TARGET` | **vì sao bot không đánh** — `block_reason`, `training_detail`, các `reject_*` |
-| `COMBAT_CAST_SENT` / `COMBAT_CAST_TERMINAL` | đã bắn gì, server trả gì (`opcode_93` = ok, `opcode_89` = sai tầm, `target_invalid`) |
-| `TONG_KIM_*` | báo danh, callback, cổng Hậu Doanh |
-| `ORG_*`, `TEAM_*` | tổ chức và tổ đội |
-| `MOVE_ARRIVED`, `MOVE_STUCK`, `MOVE_LEASE_STALLED` | di chuyển |
-| `SELF_DEFENSE_*` | phản kháng |
-| `PACKET_CIRCUIT_BREAKER_OPEN` | gói bị **vứt** vì hết ngân sách làn |
-
-### Ý nghĩa các ô `reject_*` trong `PK_IDLE_NO_TARGET`
-
-Đếm ứng viên bị gạch ở từng cổng của `gscombat.validTargetCandidate`:
-
-| Ô | Nghĩa |
-|---|---|
-| `reject_identity` | id rỗng / là đội trưởng hoặc đồng đội / **`Denied`** / sai map / bị loại trừ. **`Denied` là ô hay gặp nhất**: người chơi bị cấm làm mục tiêu vì đang ở tuyến luyện cấp hoặc hoạt động chưa mở PK |
-| `reject_stale_position` / `_camp` / `_vitals` / `_identity` | quan sát quá hạn tươi mới |
-| `reject_dead_protected` | đã chết hoặc đang được bảo hộ |
-| `reject_unattackable` | `m_FightMode` = 0 hoặc chưa biết máu |
-| `reject_hostility` | bảng quan hệ nói không phải địch |
-| `reject_relation` | cùng tộc/bang/liên minh/tổ đội, hoặc tân thủ |
-| `reject_leash` | ngoài dây xích quanh mốc đội hình |
-| `reject_approach` | quá xa tầm với + ngân sách tiến vào |
-
----
-
-## 6. Đối chiếu tên nhân vật
-
-`char_id = md5(lower("<user>") + "|" + lower("<role>"))[:12]` — **phải hạ chữ
-thường cả hai vế** (`tools/loginprobe/session.go:340`); bỏ `lower()` là khớp
-0/960. Băm lại từ
-`build\bot-platform-diagnostic\data_account.txt`. **Đừng tin
-`char_id_mapping.csv`** — nó lỗi thời.
-
-`data_account.txt` là bảng markdown: STT | PT | tên PT | đội trưởng | phe | bang
-| tộc | user | pass | **tên nhân vật** | giới tính | **môn phái** | **tuyến** |
-… | map nhà.
-
----
-
-## 7. Hoạt động theo lịch
-
-`build\bot-platform-diagnostic\activity-schedule.json` và
-`world-boss-schedule.json` định nghĩa cửa sổ. `gsactivity.Director` là bộ giảm
-thuần: **lịch chỉ chọn ứng viên**, chỉ **bằng chứng từ server** (callback Lua)
-mới đặt được pha `EVENT_ADMISSION` / `EVENT_ACTIVE`.
-
-Chuỗi pha: `IDLE → PRE_EVENT_DRAIN → EVENT_RESERVED → EVENT_ADMISSION →
-EVENT_ACTIVE → EVENT_CLOSING → POST_EVENT_SETTLE`.
-
-**Bài học 03/09/2026:** pha chỉ tiến khi có callback. Nếu không có nhánh nào
-HỎI LẠI server trong một pha, pha đó đứng vĩnh viễn. Mọi pha chờ phải có nhịp
-tim.
-
-### Tống Kim — mốc thời gian của server
-
-| Mốc | Nguồn |
-|---|---|
-| Mở báo danh → `nState = 1` | `mission.lua:OnOpen` |
-| Chờ báo danh **10 phút** | `Battle.TIMER_SIGNUP = GAME_FPS*60*10` (`define.lua:10`) |
-| Hết giờ → `nState = 2`, **dịch chuyển toàn bộ ra Đại Doanh** + `SetFightState(1)` | `mission.lua:OnTimer_SignupEnd` (471-...) |
-| Đánh **45 phút** | `Battle.TIMER_GAME = GAME_FPS*60*45` (`define.lua:12`) |
-| Kết thúc → `nState = 3` | `mission.lua:OnClose` |
-| Số người tối thiểu mỗi phe | `Battle.tbBTPLNUM_LOWBOUND = {0,0,0}` → **không chặn** |
-| Lệch quân số cho phép | `Battle.BTPLNUM_NUMDIF = 6` |
-| Nghỉ sau khi chết | `Battle.TIME_DEATHWAIT = 5` giây |
-
-Bot đọc `nState` qua `bot_tongkim.lua:Snapshot` → `szPhase`:
-`nState==3` → `CLOSING`; `nGroup>=1 && nState==2` → `ACTIVE`; `nGroup>=1` →
-`ADMISSION`; còn lại → `SELECTED`.
-
-**Cổng Hậu Doanh → Đại Doanh** (`battle_trap.lua:_BaseToOuter`) đòi:
-1. `me.GetTeamMemberList()` **khác rỗng** — phải có tổ đội;
-2. trong tổ đội **không có 2 người trùng cả môn phái lẫn tuyến**;
-3. đã nghỉ đủ `TIME_DEATHWAIT` = 5 giây.
-
----
-
-## 8. Thư mục scratch / báo cáo
-
-- Báo cáo giao owner: `D:\Soucre\dev_kiemthe\analyze\BAO-CAO-*.md` + một trang
-  HTML publish thành Artifact.
-- `analyze\collect-logs.bat` gom log.
-- File tạm: dùng thư mục scratchpad của phiên, không ghi vào repo.
+- **[FIX_BHD_TWO_SWEEPS 2026-09-05]** `patrolTarget` hunts a boss only after `patrolLaps >= 2`; an early boss spawn no longer skips the two required floor sweeps.
+- **[FIX_TK_RECONNECT_INVITE 2026-09-05]** The configured team leader invites the roster by name for at most 3 rounds, 30 seconds apart, and stops when the party reaches 6 members. This is static verification; reconnect UAT on GameServer is still pending.
+- **[FIX_PARTY_SESSION_ROSTER 2026-09-05]** Party sessions retain the previous roster before upsert so JOINED/LEFT transitions are logged correctly; session counters update under the registry lock.
+- **[FIX_BHD_LEADER_DEATH_REGROUP 2026-09-05]** When a BHD member sees the party leader dead/reviving, it heads to the existing floor-exit coordinate used by `MOVE_EXIT`, retries on a 10-second cadence, and lets `reconcileFloor` issue `ADVANCE` once `ExitOpen` is confirmed. In-game UAT must still confirm that this coordinate is the intended final door on every floor.
+- **Open gap:** no direct UAT yet covers Tong Kim reconnect, per-guild boss allocation, or selecting the next live boss after a kill; current verification is static against Go, Lua, and `old_src`.
+- **[FIX_DB_CREDENTIAL_LOG 2026-09-05]** `GAMESTATE_DB_SOURCE` logs only the ini path and destination schema; it does not log host, user, database, or password.
+- **[FIX_HOURLY_EVENT_GATE 2026-09-06]** `gameStateHourlyMaintenanceDue` checks the activity window before both the DB lookup and the first-run zero timestamp, so inventory/repair/enhance maintenance cannot enter an event lane even when the state store is unavailable.
+- **[FIX_HOURLY_CHAIN_NIL 2026-09-06]** The hourly chain tolerates a missing/disabled Youlong controller; this is required for safe initialization and non-Youlong profiles.
+- **[FIX_PENDING_RECOVERY_GUARD 2026-09-06]** `gamestate.Store` tracks PENDING fences loaded at startup separately from fences created in the current session. `BeginOp` rejects recovered PENDING operations until server evidence calls `CompleteOp`, while same-session send retries remain possible.

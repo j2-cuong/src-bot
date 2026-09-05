@@ -1842,8 +1842,12 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 				return TaskStepResult{Status: TaskStatusNotApplicable,
 					TriggerReason: "combat_engaged_in_position", Result: "movement_released"}
 			}
+			// [FIX_TK_MOUNT_COMBAT_GUARD 2026-09-05] Quyền đánh trên ngựa phải
+			// chịu cả luật của session sự kiện. Trước đây nhánh FollowLeader ghi
+			// đè cờ Tống Kim do Tick đã đặt, khiến thành viên vẫn đánh trên ngựa.
 			b.follower.SetMountedCombatAllowed(
-				phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level))
+				phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) &&
+					b.currentFlowPlan().Travel.AllowMountCombat)
 			combatRadius = phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level)
 		}
 		b.follower.Observe(context.Now, b.phase6FollowerCombatActive(context.Now), combatRadius)
@@ -3276,6 +3280,13 @@ func (b *Bot) shouldTeleportToLeader(now time.Time) bool {
 	if b == nil || b.pkTransportRestricted(now) || !b.shouldFollowLeader() {
 		return false
 	}
+	// [FLOW_POLICY 2026-09-05] Luật di chuyển của hoạt động đang chạy (bảng
+	// activity_schedule trong DB + party_session.go) chặn phù khi hoạt động
+	// cấm: Tống Kim thuần chạy bộ/ngựa, Bạch Hổ Đường cấm cả truyền tống lẫn
+	// càn khôn. Ngoài sự kiện policy thoáng nên hành vi giữ nguyên.
+	if !b.flowTeleportAllowed() {
+		return false
+	}
 	// [FIX_TALISMAN_FIGHT_OFF 2026-09-04] Đang chiến đấu thì hạ cờ trước rồi mới
 	// niệm phù hồi đội trưởng: script niệm 10 giây và huỷ nếu nhân vật đang giao
 	// tranh (TELEPORT_TIMEOUT lặp trên log 03/09/2026), còn nFightState == 0 thì
@@ -3297,6 +3308,11 @@ func (b *Bot) shouldTeleportToLeader(now time.Time) bool {
 func (b *Bot) shouldPrefetchTalisman(now time.Time) bool {
 	if b == nil || b.pkTransportRestricted(now) || b.follower == nil || !b.shouldFollowLeader() ||
 		!b.follower.canPrefetchTeleportItem(now) {
+		return false
+	}
+	// [FLOW_POLICY 2026-09-05] Không xin/prefetch Càn Khôn Phù khi hoạt động
+	// đang cấm (Tống Kim, Bạch Hổ Đường).
+	if !b.flowQiankunAllowed() {
 		return false
 	}
 	if b.baiHuTang != nil && b.baiHuTang.TransportRestricted() {

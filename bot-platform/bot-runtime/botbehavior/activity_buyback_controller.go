@@ -426,6 +426,13 @@ func (controller *ActivityBuybackController) reconcileReceipt(now time.Time) Tas
 }
 
 func (controller *ActivityBuybackController) beginRelease(success bool, reason string) {
+	// [GAMESTATE 2026-09-05] Mua lại hoạt động chỉ được ghi khi server đã xác
+	// nhận thành công (success=true); ngày lấy theo server clock của controller.
+	if success && controller.config.Role != "" {
+		if day := gameStateServerDay(time.Now()); day != "" {
+			gameStateMarkDailyDone(controller.config.Role, day, "buyback_done")
+		}
+	}
 	controller.terminalSuccess = success
 	controller.terminalReason = reason
 	controller.unknownSince = time.Time{}

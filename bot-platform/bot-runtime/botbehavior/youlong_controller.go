@@ -285,6 +285,45 @@ func (controller *YoulongController) InsideRoom() bool {
 		youlongPhaseInsideRoom(controller.phase))
 }
 
+// SettledForDay trả lời: Du Long của NGÀY `day` (định dạng "20060102") đã xong
+// chưa, theo đúng luật vận hành mục 16 — check hành trang và cường hóa chỉ
+// được chạy SAU khi đi Du Long xong.
+//
+//	day rỗng        → giờ server chưa tin được: rơi về cổng mức PHIÊN
+//	                  (đang có lượt dở dang là chưa xong), không khoá vĩnh viễn
+//	doneFor == day  → đã chốt xong hôm nay (finishDay đã chạy)
+//	còn lại         → hôm nay còn phải đi (chưa INSPECT, giữa hai đợt, ...)
+//
+// [REQ16_HOURLY_CHAIN 2026-09-05]
+func (controller *YoulongController) SettledForDay(day string) bool {
+	if controller == nil {
+		return true
+	}
+	if day == "" {
+		return !controller.Active()
+	}
+	return !controller.Active() && controller.doneFor == day
+}
+
+// HourlyChainPendingReason trả lời vì sao chuỗi theo giờ CHƯA được mở cho ngày
+// `day` ("20060102"); rỗng nghĩa là đã mở. Đưa vào log để vận hành nhìn thấy
+// chính xác bot đang chờ Du Long ở pha nào.
+func (controller *YoulongController) HourlyChainPendingReason(day string) string {
+	if controller == nil {
+		return ""
+	}
+	if controller.Active() {
+		return "youlong_active:" + controller.phase.String()
+	}
+	if day == "" {
+		return "server_clock_unknown"
+	}
+	if controller.doneFor != day {
+		return "youlong_day_pending"
+	}
+	return ""
+}
+
 func (controller *YoulongController) HandleScriptCallback(event gsscript.CallbackEvent,
 	now time.Time) bool {
 
@@ -620,6 +659,9 @@ func (controller *YoulongController) stepInspectWait(now time.Time, day string) 
 	remaining := receipt.Remaining()
 	if remaining < 1 {
 		controller.finishDay(day, "quota_exhausted")
+		// [GAMESTATE 2026-09-05] cột youlong_carry = lượt tích luỹ CHƯA dùng sau
+		// ngân sách hôm nay (thông tin đối soát; bộ đếm chính thức vẫn là 2106:14).
+		gameStateSetDailyCounter(controller.config.Role, day, "youlong_carry", 0)
 		return youlongStep(TaskStatusDoneForPeriod, "youlong_quota_exhausted", "",
 			time.Time{}, day, nil)
 	}
@@ -629,12 +671,15 @@ func (controller *YoulongController) stepInspectWait(now time.Time, day string) 
 		// Ngân sách của hôm nay đã tiêu hết ở một phiên trước. Sổ server vẫn còn
 		// lượt, nhưng đó là kho tích luỹ của những ngày chưa đi — để dành cho mai.
 		controller.finishDay(day, "daily_budget_spent")
+		gameStateSetDailyCounter(controller.config.Role, day, "youlong_carry", remaining)
 		controller.event("YOULONG_DAY_BUDGET_SPENT", "day", day,
 			"credited_today", creditedToday, "remaining", remaining, "outbound", false)
 		return youlongStep(TaskStatusDoneForPeriod, "youlong_daily_budget_spent", "",
 			time.Time{}, day, nil)
 	}
 	runs := min(remaining, budget)
+	// [GAMESTATE 2026-09-05] mirror lượt còn tích sau hôm nay vào state_daily.
+	gameStateSetDailyCounter(controller.config.Role, day, "youlong_carry", remaining-runs)
 	controller.batch = rollYoulongBatch(controller.random, runs)
 	controller.batchIndex = 0
 	controller.batchTarget = runs

@@ -1155,6 +1155,11 @@ func (controller *MantleController) completeTerminal(now time.Time, reason strin
 	controller.terminal = true
 	controller.lastTerminalAt = now
 	controller.lastTerminalReason = strings.TrimSpace(reason)
+	if mantleTerminalSuccessful(reason) && controller.role != "" {
+		// [GAMESTATE 2026-09-05] Phi phong được tính theo lần mua cuối và có hạn
+		// 30 ngày; chỉ ghi sau terminal thành công/đã mặc, không ghi khi timeout.
+		gameStateMarkMonthly(controller.role, "mantle", now, 30*24*time.Hour)
+	}
 	controller.station.release()
 	controller.releaseEgressReservation()
 	controller.releaseItemLease()

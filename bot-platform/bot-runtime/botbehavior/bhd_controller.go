@@ -16,8 +16,11 @@ const (
 	bhdInspectInterval = 2 * time.Second
 	bhdSendTimeout     = 8 * time.Second
 	bhdRetryInterval   = 2 * time.Second
-	bhdWatchdog        = 2 * time.Minute
-	bhdArriveRadius    = 2 * mapdata.CellSize
+	// [FIX_BHD_LEADER_DEATH_REGROUP 2026-09-05] Thành viên thử lại cửa cuối
+	// tầng theo nhịp 10 giây sau khi thấy leader đã chết, tránh spam di chuyển.
+	bhdLeaderDeathRetryInterval = 10 * time.Second
+	bhdWatchdog                 = 2 * time.Minute
+	bhdArriveRadius             = 2 * mapdata.CellSize
 
 	// [FIX_BHD_TK_GATE_OVERRIDE 2026-09-04] Đáy thời gian cho chốt "chờ Tống
 	// Kim nhả" — Tống Kim kẹt pha CLOSING (vd nhận thưởng bị REWARD_BLOCKED
@@ -92,6 +95,10 @@ var bhdPatrolPoints = []mapdata.Point{
 	{X: 48000, Y: 104000},
 }
 
+// baihutang_gs.lua spawn boss tại (1578,3146) cell, cũng là tâm đài để
+// phase6 tiếp quản sau khi hoàn tất hai vòng quét.
+var bhdPatrolCenter = mapdata.Point{X: 1578 * mapdata.CellSize, Y: 3146 * mapdata.CellSize}
+
 var bhdCombatTemplates = map[uint16]bool{
 	2660: true, 2661: true,
 	2681: true, 2682: true,
@@ -131,7 +138,7 @@ type BaiHuTangController struct {
 	travelling  bool
 	// [FIX_BHD_TK_GATE_OVERRIDE 2026-09-04] Mốc lần đầu thấy chốt "chờ Tống
 	// Kim nhả" trong lượt này + cờ đã ghi log vượt đáy một lần.
-	tongKimGateObservedAt time.Time
+	tongKimGateObservedAt     time.Time
 	tongKimGateOverrideLogged bool
 	// [FIX_BHD_APPLY_HEARTBEAT 2026-09-04] Nhịp hỏi lại cuối cùng khi server
 	// giữ ActionState=APPLY.
@@ -151,6 +158,17 @@ type BaiHuTangController struct {
 	// diedInRun latch lại việc CHÍNH NHÂN VẬT NÀY đã chết trong lượt Bạch Hổ
 	// Đường đang sở hữu. Xem NoteSelfDeath.
 	diedInRun bool
+	// [FIX_BHD_TWO_SWEEPS 2026-09-05] Tiến độ tuần tra chỉ tiến khi đã tới
+	// waypoint. Đổi điểm theo đồng hồ làm đội hình nhảy ngẫu nhiên và không
+	// thể chứng minh đã quét đủ hai vòng.
+	patrolMapID        int32
+	patrolOccurrence   string
+	patrolFloor        uint8
+	patrolIndex        int
+	patrolLaps         uint8
+	patrolCenterReady  bool
+	leaderDeathRetryAt time.Time
+	leaderDeathLogged  bool
 }
 
 func NewBaiHuTangController(bot *Bot, send Sender) *BaiHuTangController {
@@ -512,7 +530,7 @@ func (controller *BaiHuTangController) reconcileRegister(window gsactivity.Windo
 				return controller.readyAction(window, "bhd_admission_apply_refresh", "QUERY")
 			}
 			return TaskEvaluation{Status: TaskStatusWaitingExternal,
-				TriggerReason: "bhd_admission_transition",
+				TriggerReason:  "bhd_admission_transition",
 				NextEligibleAt: controller.applyRefreshAt.Add(bhdApplyHeartbeat),
 				PeriodKey:      window.OccurrenceID}
 		}
@@ -723,6 +741,11 @@ func (controller *BaiHuTangController) movePatrol(context TaskStepContext) TaskS
 	}
 	target := controller.patrolTarget(snapshot, context.Now)
 	if target.X == 0 || target.Y == 0 {
+		if controller.patrolCenterReady {
+			return TaskStepResult{Status: TaskStatusCooldown,
+				TriggerReason:  "bhd_center_hold_after_two_sweeps",
+				NextEligibleAt: context.Now.Add(bhdPollInterval), Result: "center_ready"}
+		}
 		if controller.bot.mover != nil && controller.bot.mover.Busy() {
 			controller.bot.mover.Stop(context.Now, "bhd_member_hold_for_leader")
 		}
@@ -737,37 +760,81 @@ func (controller *BaiHuTangController) patrolTarget(snapshot ServerSnapshot, now
 	self, selfKnown := controller.bot.world.Self()
 	if snapshot.Organization.Team.InTeam && snapshot.Organization.Team.LeaderID != 0 &&
 		(!selfKnown || self.PlayerID != snapshot.Organization.Team.LeaderID) {
-		if leader, known := controller.bot.world.EntityByPlayerID(snapshot.Organization.Team.LeaderID); known &&
-			!leader.Dead && !leader.Reviving && (!leader.HasVitals || leader.CurrentLife > 0) {
-			forwardX, forwardY := float64(leader.DeltaX), float64(leader.DeltaY)
-			if forwardX == 0 && forwardY == 0 {
-				if anchor, found := selectGuildFormationLeader(controller.tongName(),
-					controller.bot.world.MapTemplateID(), now); found {
-					forwardX = float64(anchor.position.X - leader.Position.X)
-					forwardY = float64(anchor.position.Y - leader.Position.Y)
+		if leader, known := controller.bot.world.EntityByPlayerID(snapshot.Organization.Team.LeaderID); known {
+			leaderDead := leader.Dead || leader.Reviving || leader.HasVitals && leader.CurrentLife <= 0
+			if leaderDead {
+				if !controller.leaderDeathLogged {
+					controller.leaderDeathLogged = true
+					controller.event("BHD_LEADER_DEATH_REGROUP", "floor", controller.callback.Floor,
+						"retry_seconds", int(bhdLeaderDeathRetryInterval/time.Second), "outbound", false)
 				}
+				if !controller.leaderDeathRetryAt.IsZero() && now.Before(controller.leaderDeathRetryAt) {
+					return mapdata.Point{}
+				}
+				controller.leaderDeathRetryAt = now.Add(bhdLeaderDeathRetryInterval)
+				// MOVE_EXIT là cửa cuối tầng đã dùng bởi FSM BHD; khi ExitOpen,
+				// reconcileFloor sẽ chuyển sang ADVANCE thay vì tiếp tục quét.
+				return mapdata.Point{X: 52000, Y: 99392}
 			}
-			if forwardX == 0 && forwardY == 0 {
-				forwardX = float64(leader.Position.X - self.Position.X)
-				forwardY = float64(leader.Position.Y - self.Position.Y)
+			controller.leaderDeathRetryAt = time.Time{}
+			controller.leaderDeathLogged = false
+			if !leader.Dead && !leader.Reviving && (!leader.HasVitals || leader.CurrentLife > 0) {
+				forwardX, forwardY := float64(leader.DeltaX), float64(leader.DeltaY)
+				if forwardX == 0 && forwardY == 0 {
+					if anchor, found := selectGuildFormationLeader(controller.tongName(),
+						controller.bot.world.MapTemplateID(), now); found {
+						forwardX = float64(anchor.position.X - leader.Position.X)
+						forwardY = float64(anchor.position.Y - leader.Position.Y)
+					}
+				}
+				if forwardX == 0 && forwardY == 0 {
+					forwardX = float64(leader.Position.X - self.Position.X)
+					forwardY = float64(leader.Position.Y - self.Position.Y)
+				}
+				point := partyFormationPoint(
+					mapdata.Point{X: leader.Position.X, Y: leader.Position.Y}, forwardX, forwardY,
+					controller.bot.config.TeamPosition, controller.bot.config.FollowDistance,
+					controller.bot.config.FollowSpacing,
+					snapshot.Character.Faction == formationTankerFaction)
+				if controller.bot.follower != nil {
+					point = controller.bot.follower.formationPointAtDistance(
+						mapdata.Point{X: self.Position.X, Y: self.Position.Y},
+						mapdata.Point{X: leader.Position.X, Y: leader.Position.Y},
+						mapdata.Point{X: int32(leader.DeltaX), Y: int32(leader.DeltaY)},
+						mapdata.Point{X: int32(forwardX), Y: int32(forwardY)},
+						leader.Moving(), controller.bot.config.FollowDistance,
+						snapshot.Character.Faction)
+				}
+				return point
 			}
-			point := partyFormationPoint(
-				mapdata.Point{X: leader.Position.X, Y: leader.Position.Y}, forwardX, forwardY,
-				controller.bot.config.TeamPosition, controller.bot.config.FollowDistance,
-				controller.bot.config.FollowSpacing,
-				snapshot.Character.Faction == formationTankerFaction)
-			if controller.bot.follower != nil {
-				point = controller.bot.follower.formationPointAtDistance(
-					mapdata.Point{X: self.Position.X, Y: self.Position.Y},
-					mapdata.Point{X: leader.Position.X, Y: leader.Position.Y},
-					mapdata.Point{X: int32(leader.DeltaX), Y: int32(leader.DeltaY)},
-					mapdata.Point{X: int32(forwardX), Y: int32(forwardY)},
-					leader.Moving(), controller.bot.config.FollowDistance,
-					snapshot.Character.Faction)
-			}
-			return point
 		}
 		return mapdata.Point{}
+	}
+	if controller.patrolMapID != controller.bot.world.MapTemplateID() ||
+		controller.patrolOccurrence != controller.window.OccurrenceID ||
+		controller.patrolFloor != controller.callback.Floor {
+		controller.patrolMapID = controller.bot.world.MapTemplateID()
+		controller.patrolOccurrence = controller.window.OccurrenceID
+		controller.patrolFloor = controller.callback.Floor
+		controller.patrolIndex = 0
+		controller.patrolLaps = 0
+		controller.patrolCenterReady = false
+		controller.event("BHD_PATROL_RESET", "map_id", controller.patrolMapID,
+			"floor", controller.patrolFloor, "occurrence_id", controller.patrolOccurrence,
+			"reason", "map_or_floor_changed", "outbound", false)
+	}
+	if controller.patrolCenterReady {
+		return mapdata.Point{}
+	}
+	if controller.patrolIndex == -1 {
+		if selfKnown && bhdNear(self.Position, bhdPatrolCenter) {
+			controller.patrolCenterReady = true
+			controller.event("BHD_PATROL_CENTER_REACHED", "map_id", controller.patrolMapID,
+				"floor", controller.patrolFloor, "laps", controller.patrolLaps,
+				"outbound", false)
+			return mapdata.Point{}
+		}
+		return bhdPatrolCenter
 	}
 	// [FIX_BHD_BOSS_HUNT 2026-09-03] CLEAR NGƯỜI XONG THÌ ĐI TIÊU DIỆT BOSS
 	// TẦNG, không quay vòng 5 điểm tuần tra nữa. Đường này CHỈ chạy tới với
@@ -778,11 +845,34 @@ func (controller *BaiHuTangController) patrolTarget(snapshot ServerSnapshot, now
 	// đặt trong phase6TargetingInput. Boss chết server mới mở cửa lên tầng
 	// (baihutang_gs.lua CallBoss/OnDeath_Boss), nên "đi tìm boss" chính là
 	// điều kiện tiên quyết của việc qua tầng.
-	if bossPoint, found := controller.floorBossHuntTarget(); found {
-		return bossPoint
+	// [FIX_BHD_TWO_SWEEPS 2026-09-05] Boss chỉ được săn sau khi leader hoàn tất
+	// đủ hai vòng quét của tầng. Trước đây nhánh này đứng trước patrol nên boss
+	// vừa spawn là cả PT bỏ qua yêu cầu quét hai vòng.
+	if controller.patrolLaps >= 2 {
+		if bossPoint, found := controller.floorBossHuntTarget(); found {
+			return bossPoint
+		}
 	}
-	index := int(now.Unix()/6) % len(bhdPatrolPoints)
-	target := bhdPatrolPoints[index]
+	if len(bhdPatrolPoints) == 0 {
+		return mapdata.Point{}
+	}
+	if selfKnown && bhdNear(self.Position, bhdPatrolPoints[controller.patrolIndex]) {
+		controller.patrolIndex++
+		if controller.patrolIndex >= len(bhdPatrolPoints) {
+			controller.patrolIndex = 0
+			controller.patrolLaps++
+			controller.event("BHD_PATROL_LAP", "map_id", controller.patrolMapID,
+				"floor", controller.patrolFloor, "laps", controller.patrolLaps,
+				"required_laps", 2, "outbound", false)
+			if controller.patrolLaps >= 2 {
+				// Bosses are spawned at this central platform; phase6 owns the
+				// actual NPC/player attack once the leader reaches it.
+				controller.patrolIndex = -1
+				return bhdPatrolCenter
+			}
+		}
+	}
+	target := bhdPatrolPoints[controller.patrolIndex]
 	if !selfKnown || self.PlayerID == 0 {
 		return target
 	}
@@ -1107,6 +1197,14 @@ func (controller *BaiHuTangController) reset(window gsactivity.Window) {
 	controller.admissionRejected = false
 	controller.admissionRejectReason = ""
 	controller.diedInRun = false
+	controller.patrolMapID = 0
+	controller.patrolOccurrence = ""
+	controller.patrolFloor = 0
+	controller.patrolIndex = 0
+	controller.patrolLaps = 0
+	controller.patrolCenterReady = false
+	controller.leaderDeathRetryAt = time.Time{}
+	controller.leaderDeathLogged = false
 }
 
 // [FIX_BHD_PROGRESS_EVENTS 2026-09-04] noteBaiHuTangProgress ghi bốn mốc tiến

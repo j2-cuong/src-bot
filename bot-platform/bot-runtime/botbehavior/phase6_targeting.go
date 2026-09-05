@@ -921,10 +921,19 @@ func (b *Bot) phase6TargetSelectionInputWithHold(snapshot ServerSnapshot, now ti
 	// Đây cũng là điều người vận hành mô tả: "quét thấy thanh máu có màu sắc
 	// khác khi các tổ đội đang train thì tự động ưu tiên đánh nhân vật đó, bỏ
 	// qua npc". Ưu tiên nghĩa là GIÀNH mục tiêu, không phải chờ trống chỗ.
+	//
+	// [FIX_PK_SINGLE_VS_TEAM 2026-09-05] Khoá theo mục tiêu đội trưởng (PK Team)
+	// là LUỒNG của session PT, không phải hành vi mặc định: chỉ áp khi plan của
+	// PT đang gắn luồng pk_team (Tống Kim, Săn Boss, BHD). Đi train/idle plan
+	// gắn pk_single — từng thành viên TỰ chọn mục tiêu (vẫn trong đội, vẫn bám
+	// leader) đúng mục 4/15 của luật vận hành. Kẻ đang tấn công mình/đồng đội
+	// thì luôn thắng cả hai (nhánh đầu), không phụ thuộc luồng.
 	switch {
 	case defenseTargetValid:
 		input.LeaderLockNpcID = defenseTarget
-	case lockedNpcID == 0 && leaderHitValid:
+	case lockedNpcID == 0 && leaderHitValid && (b.flowHas(partyFlowPKTeam) || b.rallyOwnsMovement()):
+		// rally ("gọi PT cùng bang lên PK giúp") không nằm trong activity_schedule
+		// nên plan session vẫn idle — coi rally là chủ quyền PK Team tương đương.
 		input.LeaderLockNpcID = leaderHit
 	}
 	if scanAll {

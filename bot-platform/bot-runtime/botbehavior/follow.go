@@ -84,6 +84,9 @@ type Follower struct {
 	mover     *Mover
 	granter   ItemGranter
 	role      string
+	// flowEvent (tùy chọn) do Bot cắm vào: mọi chuyển pha bám leader được
+	// chuyển tiếp thành log flow mang bối cảnh PT. Xem party_flow_log.go.
+	flowEvent func(name string, fields ...any)
 
 	phase      followPhase
 	phaseSince time.Time
@@ -157,8 +160,8 @@ type Follower struct {
 	// chuỗi hỏng: dedup dòng TELEPORT_GIVEUP để 300 bot kẹt không sinh một dòng
 	// mỗi nhịp. Xoá cùng lúc với teleportFail khi có bằng chứng đã đi được.
 	teleportGaveUp bool
-	repaths      int
-	recalls      int
+	repaths        int
+	recalls        int
 }
 
 // NewFollower tạo bộ bám theo đội trưởng.
@@ -1077,7 +1080,7 @@ func (f *Follower) OnMapChanged(now time.Time) {
 		// Tới nơi là bằng chứng chuỗi thao tác lành lặn; xoá lịch sử trượt để
 		// lần sau không phải chịu thời gian chờ dài dành cho việc thử lại.
 		f.teleportFail = 0
-	f.teleportGaveUp = false
+		f.teleportGaveUp = false
 	}
 	f.setPhase(now, phaseIdle, "map_changed")
 	f.hasLeaderPos = false
@@ -1239,6 +1242,14 @@ func (f *Follower) cancelTeleport(now time.Time, reason string) bool {
 }
 
 // setPhase đổi bước và ghi lại thời điểm, để mọi thời gian chờ đều đo từ một chỗ.
+// SetFlowEvent cắm callback log flow (Bot gọi một lần lúc dựng Follower).
+func (f *Follower) SetFlowEvent(fn func(name string, fields ...any)) {
+	if f == nil {
+		return
+	}
+	f.flowEvent = fn
+}
+
 func (f *Follower) setPhase(now time.Time, phase followPhase, reason string) {
 	if phase != phaseUsedItem || f.phase != phaseUsedItem {
 		f.clearTeleportDialogSelect()
@@ -1251,6 +1262,9 @@ func (f *Follower) setPhase(now time.Time, phase followPhase, reason string) {
 	enteredAt := f.phaseSince
 	f.phase = phase
 	f.phaseSince = now
+	if f.flowEvent != nil {
+		f.flowEvent("FLOW_FOLLOW_PHASE", "phase", phase.name(), "from", previous.name(), "reason", reason)
+	}
 	logFSMTransition(f.log, "follow", previous.name(), phase.name(), reason,
 		now, enteredAt,
 		"grant_request", f.grantRequestID,

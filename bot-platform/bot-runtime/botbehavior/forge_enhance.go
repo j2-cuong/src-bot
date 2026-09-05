@@ -769,6 +769,12 @@ func (c *ForgeController) reconcileEnhanceInventory(now time.Time) bool {
 	if applied {
 		c.logEvent("FORGE_ENHANCE_OK", "equipment_id", equipment.ID,
 			"enhance", equipment.Enhance)
+		// [GAMESTATE 2026-09-05] Server đã phản ánh mức cường hóa mới — ghi dấu
+		// theo GIỜ để chu kỳ 3 tiếng tính từ đây; phi phong được đổi SAU cường
+		// hóa theo luồng mantle.
+		if c.config.Role != "" {
+			gameStateMarkHourly(c.config.Role, "last_enhance_at", now)
+		}
 		c.enhanceReceiptFence = nil
 		c.enhanceSuppressed = nil
 		c.enhanceSuppressedUntil = time.Time{}

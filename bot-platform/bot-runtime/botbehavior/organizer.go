@@ -768,6 +768,13 @@ func (o *Organizer) HandleScriptCallback(event gsscript.CallbackEvent, now time.
 	return true
 }
 
+// beginFenceBestEffort dựng hàng rào PENDING cho hành động một-lần của tộc/bang
+// (lập tộc, vào bang). Best-effort: không có store hoặc ghi lỗi thì trả false —
+// caller chỉ bỏ qua log, KHÔNG chặn gửi gói (hành vi thiếu DB giữ nguyên).
+func (o *Organizer) beginFenceBestEffort(kind string) bool {
+	return gameStateBeginFenceRole(o.role, kind)
+}
+
 // onCallback định tuyến một lời gọi script từ server.
 //
 // Callback chỉ là GỢI Ý để đánh thức FSM; postcondition thật luôn là gói đồng bộ
@@ -839,6 +846,11 @@ func (o *Organizer) onCallback(callback gsscript.CallbackEvent, source string, n
 			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", name, "args", debug)
 			return
 		}
+		// [FIX_FENCE_BEGIN 2026-09-05] Server xác nhận tộc đã lập: chốt state
+		// vĩnh viễn + hoàn tất hàng rào ngay tại đây (đừng chờ vòng sync 5 phút
+		// — crash trong khoảng đó là mất bằng chứng tức thời).
+		gameStateMarkPermanent(o.role, "kin_created_done")
+		gameStateCompleteFenceRole(o.role, gameStateFenceKinCreate)
 		o.coordinator.OnKinCreated(o.role, o.generation, kinName, now)
 
 	case "Tong:CreateTong_C2":
@@ -847,6 +859,8 @@ func (o *Organizer) onCallback(callback gsscript.CallbackEvent, source string, n
 			o.log.Error("ORG_CALLBACK_ARGS_BAD", "name", name, "args", debug)
 			return
 		}
+		gameStateMarkPermanent(o.role, "tong_joined_done")
+		gameStateCompleteFenceRole(o.role, gameStateFenceTongJoin)
 		o.coordinator.OnTongCreated(o.role, o.generation, tongName, now)
 
 	case "Kin:InviteAdd_C2":
@@ -904,8 +918,7 @@ func (o *Organizer) onCallback(callback gsscript.CallbackEvent, source string, n
 	}
 }
 
-// DiscardTaskPlan forces the coordinator to re-plan after team state changes
-// that are not reflected in the local snapshot revision until a later ACK.
+// DiscardTaskPlan forces the coordinator to re-plan after team state changes// that are not reflected in the local snapshot revision until a later ACK.
 // DiscardTaskPlan bỏ kế hoạch đang giữ để coordinator lập lại.
 //
 // KHÔNG lọc theo taskID nữa, cùng lý do đã ghi ở validFor: ô kế hoạch thuộc về
@@ -981,6 +994,35 @@ func (o *Organizer) TickForTask(taskID TaskID, now time.Time) bool {
 	}
 	if len(plan.Packets) > 0 {
 		packet := plan.Packets[0]
+		// [FIX_FENCE_BEGIN 2026-09-05] Lập tộc / vào bang là hành động một-lần:
+		// dựng hàng rào PENDING TRƯỚC GÓI ĐẦU TIÊN của plan (pendingPlan.started
+		// còn false), để crash giữa chừng thì lần start sau thấy PENDING trong
+		// pending_op và đối soát bằng bằng chứng thay vì gửi lại từ đầu.
+		// BeginOp idempotent nên gọi lại không sinh bản ghi trùng.
+		if !o.pendingPlan.started {
+			fenceKind := ""
+			switch {
+			case plan.KinMutation.Kind == organization.KinMutationCreate:
+				fenceKind = gameStateFenceKinCreate
+				if o.beginFenceBestEffort(gameStateFenceKinCreate) {
+					o.log.Event("ORG_FENCE_BEGIN", "fence", gameStateFenceKinCreate,
+						"plan_state", plan.State)
+				}
+			case plan.TongMutation.Kind == organization.TongMutationCreate ||
+				plan.TongMutation.Kind == organization.TongMutationInvite:
+				fenceKind = gameStateFenceTongJoin
+				if o.beginFenceBestEffort(gameStateFenceTongJoin) {
+					o.log.Event("ORG_FENCE_BEGIN", "fence", gameStateFenceTongJoin,
+						"plan_state", plan.State)
+				}
+			}
+			if fenceKind != "" && gameStateStore() != nil {
+				// DB lỗi thì giữ plan, không phát gói một-lần khi chưa có PENDING.
+				if !o.beginFenceBestEffort(fenceKind) {
+					return true
+				}
+			}
+		}
 		if err := o.send.Send(packet); err != nil {
 			if SendThrottled(err) {
 				return true

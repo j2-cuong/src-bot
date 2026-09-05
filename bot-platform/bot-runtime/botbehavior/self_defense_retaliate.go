@@ -135,6 +135,9 @@ func (d *selfDefenseController) noteLocalAttack(attackerNpcID, attackerPlayerID 
 		d.retaliation.pkAckDeadline = time.Time{}
 		d.retaliation.pkWantState = 0
 		d.retaliation.announced = false
+		// [FLOW_LOG 2026-09-05] Kẻ tấn công MỚI nhắm vào bot/đồng đội PT: log
+		// kèm bối cảnh PT để debug chuỗi tự vệ.
+		d.bot.flowLogSelfDefenseAttacked(attackerNpcID, attackerPlayerID, mapID, identityProven, now)
 	}
 	if d.bot.scheduler != nil {
 		d.bot.scheduler.RearmTask(TaskIDSelfDefense, "self_defense_local_attack")

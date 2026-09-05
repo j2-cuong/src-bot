@@ -1284,7 +1284,7 @@ func (c *CraftController) selectRecipe(now time.Time) bool {
 		c.noCandidateFence = c.planFingerprint()
 		c.event("CRAFT_NO_CANDIDATE", "reason", reason, "goal", kind,
 			"retry_seconds", int(craftRetryBackoff.Seconds()))
-		c.finish()
+		c.finish(false)
 		return false
 	}
 	c.clearNoCandidateBackoff()
@@ -2235,7 +2235,7 @@ func (c *CraftController) completeRecipe(product CraftProduct, inferred bool, no
 				// observed in an individual result packet before visiting the bank.
 				c.queueEligibleCraftRecycleItems(snapshot)
 				if !c.startCraftRecycleIfNeeded(now, true) {
-					c.finish()
+					c.finish(true)
 				}
 				return
 			}
@@ -2266,7 +2266,7 @@ func (c *CraftController) completeRecipe(product CraftProduct, inferred bool, no
 			"particular", product.Template.Particular, "level", product.Template.Level,
 			"remaining", c.goal.remaining, "inventory_inferred", inferred)
 		if c.goal.remaining <= 0 {
-			c.finish()
+			c.finish(true)
 		}
 		return
 	}
@@ -2624,7 +2624,7 @@ func (c *CraftController) reconcileRecycleStation(now time.Time) bool {
 		c.recycleIndex = 0
 		c.releaseRecycleStation()
 		if c.recycleAfterGoal {
-			c.finish()
+			c.finish(true)
 		} else {
 			c.recycleAfterGoal = false
 			c.clearWait("recycle_complete")
@@ -2924,7 +2924,25 @@ func (c *CraftController) release() {
 	c.acquired = false
 }
 
-func (c *CraftController) finish() {
+// finish kết thúc goal hiện thời. [FIX_CRAFT_DAILY_EVIDENCE 2026-09-05] chỉ
+// `completed == true` (goal đã chế đủ — đi qua CRAFT_OK với remaining <= 0, hoặc
+// recycle sau goal kết thúc) mới được ghi state_daily — nguyên tắc "xong hẳn mới
+// update DB". abort(), CRAFT_NO_CANDIDATE hay recycle-station không sẵn sàng đều
+// là CHƯA XONG: ghi ở những đường đó là khoá cả ngày cho một việc chưa làm xong.
+func (c *CraftController) finish(completed bool) {
+	if completed && c.goal != nil && c.role != "" {
+		day := gameStateServerDay(time.Now())
+		switch c.goal.kind {
+		case craftGoalEquipment, craftGoalFutureEquipment:
+			if day != "" {
+				gameStateMarkDailyDone(c.role, day, "craft_done")
+			}
+		case craftGoalShell:
+			if day != "" {
+				gameStateMarkDailyDone(c.role, day, "shell_swapped")
+			}
+		}
+	}
 	c.releaseRecycleStation()
 	c.goal = nil
 	c.hasSelected = false
@@ -2967,7 +2985,7 @@ func (c *CraftController) abort(now time.Time, reason string) {
 			return
 		}
 	}
-	c.finish()
+	c.finish(false)
 }
 
 func (c *CraftController) block(now time.Time, reason string) {

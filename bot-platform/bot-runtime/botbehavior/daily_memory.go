@@ -65,10 +65,25 @@ func recallDailyRoleValue(role, key, day string) int32 {
 
 // addDailyRoleValue cộng dồn trong ngày và trả về tổng mới. Dùng cho bộ đếm
 // tiến độ như số lượt Du Long đã ghi nhận hôm nay.
+//
+// Mỗi lần thay đổi đều được mirror sang DB state (wsjx_botstate) qua
+// gameStatePersistDailyValue — bộ nhớ trong là lớp che nhanh, DB là nơi lưu
+// lâu dài để restart tiến trình không làm lại việc đã làm trong ngày.
 func addDailyRoleValue(role, key, day string, delta int32) int32 {
 	if strings.TrimSpace(role) == "" || key == "" || day == "" {
 		return 0
 	}
+	value := addDailyRoleValueNoPersist(role, key, day, delta)
+	if delta > 0 {
+		gameStatePersistDailyValue(role, key, day, value)
+	}
+	return value
+}
+
+// addDailyRoleValueNoPersist là phần nhân của addDailyRoleValue KHÔNG ghi DB.
+// Duy nhất gameStateHydrateDaily được phép gọi hàm này (nạp từ DB về RAM,
+// chiều ngược lại thì không được ghi đè DB).
+func addDailyRoleValueNoPersist(role, key, day string, delta int32) int32 {
 	mapKey := dailyRoleKey(role, key)
 	dailyRoleMemory.mu.Lock()
 	defer dailyRoleMemory.mu.Unlock()
@@ -121,6 +136,9 @@ func reconcileDailyRoleCounter(role, totalKey, watermarkKey, day string,
 	}
 	dailyRoleMemory.entries[totalMapKey] = totalEntry
 	dailyRoleMemory.entries[watermarkMapKey] = watermark
+	if delta > 0 {
+		gameStatePersistDailyValue(role, totalKey, day, totalEntry.value)
+	}
 	return totalEntry.value, delta
 }
 

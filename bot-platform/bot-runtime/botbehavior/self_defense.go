@@ -925,6 +925,11 @@ func (d *selfDefenseController) pollPKReset(now time.Time) bool {
 			if status == "OK" {
 				d.bot.log.Event("SELF_DEFENSE_PK_RESET_OK", "request", requestID,
 					"detail", detail, "generation", d.pkResetGeneration)
+				// [GAMESTATE 2026-09-05] Tẩy pk đã được server xác nhận — dấu
+				// vết theo GIỜ để chu kỳ check kế tiếp tính từ đây.
+				if d.bot.role != "" {
+					gameStateMarkHourly(d.bot.role, "last_pkreset_at", now)
+				}
 			} else {
 				rejectedGeneration := d.pkResetGeneration
 				reported, floor, stale := resetPKStaleGeneration(detail)

@@ -142,6 +142,30 @@ type Bot struct {
 	pkTraceChanges   int
 	pkTraceAt        time.Time
 	worldScanAt      time.Time
+	// loginSeq giữ trạng thái trình tự kiểm tra khi nhân vật online
+	// (state vĩnh viễn → tộc → bang → ngày → giờ). Xem login_sequence.go.
+	loginSeq loginSequenceState
+	// phase6NoEffect là sổ witness "đánh N phát không mất máu" theo mục tiêu.
+	// Xem phase6_no_effect.go.
+	phase6NoEffect map[uint32]*phase6NoEffectWitness
+	// Session luồng của TỪNG PT: plan hiện thời, leader trực tiếp, mốc engage
+	// cuối, và trạng thái luồng giải tán. Xem party_session.go.
+	flowPlan                 partyFlowPlan
+	flowPlanAt               time.Time
+	flowPartyLeader          string
+	flowLastEngageTarget     uint32
+	flowScanBlockedLogAt     time.Time
+	flowDissolveRequestAt    time.Time
+	flowDissolveNextAt       time.Time
+	flowDissolveLastSentAt   time.Time
+	flowDissolveStuckLogged  time.Time
+	flowDissolveAttempts     int
+	flowDissolvedForActivity string
+	flowEventExemptLogAt     time.Time
+	// [REQ16_HOURLY_CHAIN 2026-09-05] Van chờ Du Long của chuỗi theo giờ: mốc
+	// bắt đầu chờ và ngày đã log hết hạn. Xem hourly_chain.go.
+	hourlyChainWaitSince        time.Time
+	hourlyChainTimeoutLoggedFor string
 	// [FIX_SIGHTING_LATENCY 2026-09-04] Sổ ghi npc đã từng ra đòn, để
 	// COMBAT_FIRST_REACTION chỉ ghi một dòng cho mỗi mục tiêu.
 	phase6Reacted map[uint32]struct{}
@@ -151,9 +175,9 @@ type Bot struct {
 	// teleport vẫn chạy mọi nhịp; chỉ có dòng LOG được tiết chế, kèm bộ đếm
 	// số dòng đã nuốt để không mất tín hiệu (bài học SKILL_ALLOC_GUARD_SUMMARY:
 	// tiết chế theo thời gian, đính kèm bộ đếm).
-	qiankunIgnoreLogAt        time.Time
-	qiankunIgnoreSuppressed   int
-	mapChangedAt              time.Time
+	qiankunIgnoreLogAt      time.Time
+	qiankunIgnoreSuppressed int
+	mapChangedAt            time.Time
 
 	lastStats                 time.Time
 	lastSentPackets           uint64
@@ -254,18 +278,18 @@ type Bot struct {
 	// [FIX_COMBAT_FIGHT_STATE 2026-09-05] Ngân sách xin bật cờ rút vũ khí để ra
 	// đòn: lần gửi gần nhất, số lần đã gửi trong lượt sống này, và lượt sống mà
 	// bộ đếm đang thuộc về. Xem ensureCombatFightState.
-	combatFightStateAt            time.Time
-	combatFightStateAttempts      int
-	combatFightStateGeneration    uint64
-	phase6CastGeneration          uint64
-	phase6CastDrivers             []phase6CastDriver
-	phase6BuffFSM                 *gscombat.CastFSM
-	phase6BuffReadyAt             map[int32]time.Time
-	phase6BuffPendingSkillID      int32
-	phase6BuffPendingCooldown     time.Duration
-	phase6BuffNextAt              time.Time
-	phase6BuffHoldLogAt           time.Time
-	phase6Banned                  map[uint32]time.Time
+	combatFightStateAt         time.Time
+	combatFightStateAttempts   int
+	combatFightStateGeneration uint64
+	phase6CastGeneration       uint64
+	phase6CastDrivers          []phase6CastDriver
+	phase6BuffFSM              *gscombat.CastFSM
+	phase6BuffReadyAt          map[int32]time.Time
+	phase6BuffPendingSkillID   int32
+	phase6BuffPendingCooldown  time.Duration
+	phase6BuffNextAt           time.Time
+	phase6BuffHoldLogAt        time.Time
+	phase6Banned               map[uint32]time.Time
 	// [FIX_CAST_SILENT_DROP 2026-09-05] Đếm số lượt LIÊN TIẾP mà server nuốt
 	// gói ra chiêu trong im lặng, theo TỪNG mục tiêu. Xem
 	// phase6NoteCastTimeout.
@@ -368,9 +392,9 @@ type Bot struct {
 }
 
 const (
-	protocolRequestNpc           uint8 = 73
-	protocolNpcRequestFail       uint8 = 138
-	protocolPlayerLoginEnd       uint8 = 165
+	protocolRequestNpc     uint8 = 73
+	protocolNpcRequestFail uint8 = 138
+	protocolPlayerLoginEnd uint8 = 165
 	// npcRequestRetry/maxNpcRequestAttempts: nhịp hỏi lại định danh npc (gói
 	// 73/78). Bản cũ 5s × 2 lần = kẻ tấn công có thể ẩn danh tới 10 giây, trong
 	// khi tự vệ và chọn mục tiêu đều phải chờ định danh đó. 1.2s × 3 lần rút
@@ -378,16 +402,16 @@ const (
 	// chưa định danh (gói 73 đi qua GovernorSnapshot nên vẫn bị tiết chế, và
 	// 73 kéo theo fan-out gói 78 của server) — đổi này phải đo trước/sau bằng
 	// pprof BOT_PPROF_ADDR, xem F5 của bản thẩm định 03/09.
-	npcRequestRetry                    = 1200 * time.Millisecond
-	npcSnapshotBudgetMaxBackoff        = 15 * time.Second
-	maxNpcRequestAttempts              = 3
-	maxTrackedNpcRequests              = 64
-	moveSnapshotStaleAfter             = 3 * time.Second
-	moveSnapshotRequestInterval        = 5 * time.Second
-	teamSnapshotRetry                  = 5 * time.Second
-	teamSnapshotMaxAttempts            = 3
-	teamSnapshotForcedMinBackoff       = 10 * time.Second
-	teamSnapshotForcedMaxBackoff       = 30 * time.Second
+	npcRequestRetry              = 1200 * time.Millisecond
+	npcSnapshotBudgetMaxBackoff  = 15 * time.Second
+	maxNpcRequestAttempts        = 3
+	maxTrackedNpcRequests        = 64
+	moveSnapshotStaleAfter       = 3 * time.Second
+	moveSnapshotRequestInterval  = 5 * time.Second
+	teamSnapshotRetry            = 5 * time.Second
+	teamSnapshotMaxAttempts      = 3
+	teamSnapshotForcedMinBackoff = 10 * time.Second
+	teamSnapshotForcedMaxBackoff = 30 * time.Second
 	// teamSnapshotForcedGiveUp là số lần XIN LẠI LIÊN TIẾP không nhận được gói
 	// đội nào trước khi ngừng ép, và teamSnapshotForcedCooloff là thời gian nghỉ
 	// sau đó.
@@ -639,6 +663,9 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 		}
 		return !bot.itemWorkflowInFlight()
 	})
+	// [FLOW_LOG 2026-09-05] Mọi chuyển pha bám leader của Follower chuyển tiếp
+	// thành log flow mang bối cảnh PT (party/leader/role/activity).
+	bot.follower.SetFlowEvent(bot.flowFollowPhaseEvent)
 	return bot
 }
 
@@ -1900,6 +1927,19 @@ func (b *Bot) Tick(now time.Time) {
 		}
 	}
 	b.auditLoginTaskState(snapshot, now)
+	// Trình tự kiểm tra khi nhân vật online (state vĩnh viễn → tộc → bang →
+	// ngày → giờ): chỉ đọc bằng chứng + ghi DB, không gửi gói game. Xem
+	// login_sequence.go.
+	b.loginSeq.Observe(b, snapshot, now)
+	// [FIX_FLOW_SESSION_WIRING 2026-09-05] Session luồng THEO TỪNG PT phải được
+	// cập nhật TRƯỚC mọi làn chạy: nó chọn plan (sự kiện nào, bộ luồng nào, luật
+	// di chuyển nào) và áp bối cảnh cho mọi cổng chính sách phía dưới
+	// (flowTeleportAllowed, SetMountedCombatAllowed, FLOW_* log). Bỏ dòng này
+	// thì flowPlan mãi là plan idle — cổng chính sách của Tống Kim/BHD thành
+	// trang trí và không PT nào được miễn sự kiện đúng luật. Chỉ chọn plan +
+	// mở cổng, KHÔNG lái nhân vật ở đây; giải tán PT là ngoại lệ duy nhất tự
+	// gửi gói và đã tự chặn khi session recovery đang giữ bot.
+	b.partySessionTick(snapshot, now)
 	if b.onboarder != nil {
 		b.onboarder.ReconcileProfileSnapshot(snapshot, now, !b.itemWorkflowInFlight())
 	}
@@ -1931,12 +1971,15 @@ func (b *Bot) Tick(now time.Time) {
 	b.settlePhase6CombatAttempts(snapshot, now)
 	b.observePhase6SurvivalEmergency(snapshot, now)
 	if b.follower != nil {
-		// Đánh được trên ngựa hay không là THUỘC TÍNH CỦA ROUTE, không phải của
-		// hoạt động đang chạy. Điều kiện pkTransportRestricted cũ khiến ngoài
+		// Chính sách ngựa = thuộc tính route AND plan của session PT đang chạy
+		// (Tống Kim cấm đánh trên ngựa kể cả route cho phép; ngoài sự kiện giữ
+		// nguyên thuộc tính route). Session đã chọn ở partySessionTick phía trên.
+		// Điều kiện pkTransportRestricted cũ khiến ngoài
 		// chiến trường mọi nhân vật đều bị lùa xuống ngựa mỗi lần đứng cạnh đội
 		// trưởng trong lúc giao tranh, kể cả Ngũ Độc Đao và Minh Giáo Chùy.
 		b.follower.SetMountedCombatAllowed(
-			phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level))
+			phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) &&
+				b.currentFlowPlan().Travel.AllowMountCombat)
 		b.follower.Observe(now, b.phase6FollowerCombatActive(now),
 			phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level))
 	}
@@ -2868,6 +2911,18 @@ func (b *Bot) tryStartCraftEquipment(snapshot botTaskSnapshot, now time.Time) (t
 func (b *Bot) tryStartForge(snapshot botTaskSnapshot, now time.Time) (taskDisposition, string) {
 	if !snapshot.Inventory.Known {
 		return taskDefer, "inventory_snapshot_unknown"
+	}
+	// [REQ16_HOURLY_CHAIN 2026-09-05] Luật bất biến: DU LONG XONG → CHECK HÀNH
+	// TRANG → CƯỜNG HÓA. Forge (cường hóa + đổi phi phong sau cường hóa) không
+	// được bắt đầu khi (1) Du Long của ngày chưa xong, hoặc (2) chưa có lượt
+	// check hành trang còn hạn trong chu kỳ 3 tiếng. Trả defer để lượt được thử
+	// lại ngay khi chuỗi mở (không nhảy sang chu kỳ 3 tiếng kế tiếp); lý do
+	// không đổi thì deferTask tự tiết chế, không spam log.
+	//
+	// Lượt cường hóa ĐANG DỞ không đi qua đây (active workflow) nên "một món đã
+	// đập là phải làm cho xong" vẫn nguyên vẹn.
+	if reason := b.hourlyChainBlocked(now); reason != "" {
+		return taskDefer, "hourly_chain_blocked:" + reason
 	}
 	if b.forge == nil || !b.forge.CanStart(now) {
 		if !snapshot.Character.HasLevel {

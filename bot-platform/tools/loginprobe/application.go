@@ -112,6 +112,27 @@ func runApplication() error {
 		return err
 	}
 	defer closeRuntime()
+	// State lâu dài của bot vào MySQL đọc connection từ GS1servercfg.ini
+	// ([WebjxDatabase] — cùng cụm DB với server). Auto-create DB + bảng, nạp
+	// RAM cache, khôi phục op PENDING; shard 0 import lịch hoạt động và dọn
+	// state nhân vật đã bị client xóa. Xem gamestate.go.
+	stateStore, err := openGameStateStore(runtimeShardConfig.Index)
+	if err != nil {
+		return fmt.Errorf("open game state store: %w", err)
+	}
+	defer func() {
+		// Flush persistence queue TRƯỚC khi đóng connection DB: mọi cập nhật
+		// tiến trình đang chờ phải xuống đích khi tắt app bình thường.
+		flushCtx, flushCancel := context.WithTimeout(context.Background(), gameStateFlushTimeout)
+		completed := stateStore.Flush(flushCtx)
+		flushCancel()
+		if !completed {
+			fmt.Fprintf(os.Stderr, "GAMESTATE_FLUSH_INCOMPLETE hint=một phần queue chưa kịp ghi, sẽ đối soát ở lần chạy sau\n")
+		}
+		if err := stateStore.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "GAMESTATE_CLOSE_ERROR error=%q\n", err)
+		}
+	}()
 	if err := reconcilePasswordChanges(registrar, vault); err != nil {
 		return err
 	}
@@ -278,6 +299,8 @@ func runApplication() error {
 	}()
 	go runTeamStatusWriter(ctx, queueDirectory)
 	go runDesiredReconciler(ctx, controller)
+	// Poller 30 giây: hỏi DB (cache RAM) sắp tới hoạt động gì để các lane nhường.
+	go runGameStateCalendarPoller(ctx, stateStore)
 	if bridgeClient != nil {
 		go bridgeClient.Run(ctx)
 	}

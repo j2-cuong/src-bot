@@ -259,7 +259,6 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 	// cổng đúng lúc server còn đang đếm 5 giây của nó.
 	controller.rearCampSince = time.Time{}
 
-
 	// CỔNG GIỜ MỞ PK CHẶN MỌI BƯỚC RA TUYẾN, KHÔNG CHỈ CHẶN KHI ĐANG ĐỨNG TRONG
 	// VÀNH ĐẠI DOANH.
 	//
@@ -492,6 +491,21 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 	// không chiếm làn di chuyển của bot.
 	if want, due, reason := controller.battlefieldPKModeDue(context.Now); due {
 		return controller.stepBattlefieldPKMode(context.Now, want, reason)
+	}
+	// [FIX_TK_COMBAT_PREEMPT 2026-09-05] Recheck ngay trước khi phát lệnh
+	// di chuyển. Reconcile và Step cách nhau một lượt scheduler; mục tiêu có
+	// thể vừa xuất hiện trong khoảng đó. Nếu vẫn giữ movement lease rồi gửi
+	// MOVE, lane Tống Kim sẽ chạy xuyên qua NPC/người chơi trong khi lane PK
+	// đang chuẩn bị đòn. Client cũng kiểm tra mục tiêu ở biên phát lệnh, nên
+	// chốt này phải nằm trước claimMovementLease và GoToWithin.
+	if controller.tongKimEngageableTargetNearby(context.Now) {
+		if bot.mover.Busy() {
+			bot.mover.Stop(context.Now, "tong_kim_enemy_in_lane")
+		}
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "tong_kim_lane_engage",
+			BlockReason:    "phase6_combat_owns_actions",
+			NextEligibleAt: context.Now.Add(100 * time.Millisecond)}
 	}
 	bot.claimMovementLease(TaskIDFutureTKMove, context)
 	if bot.mover.Busy() {
@@ -780,11 +794,13 @@ const (
 	// 20 giây dài hơn một vòng mời-đáp: lời mời sống 180-360 giây phía server
 	// (tập m_setInvite xoay hai ngăn, đổi ngăn mỗi 180 giây) còn nhịp trả lời
 	// của bot tính bằng giây.
-	tongKimRearCampInviteGrace = 20 * time.Second
+	// [FIX_TK_RECONNECT_INVITE 2026-09-05] Reconnect chỉ được phát tối đa ba
+	// vòng, cách nhau 30 giây, đúng cửa sổ vận hành và có đáy chống bơm gói.
+	tongKimRearCampInviteGrace = 30 * time.Second
 	// tongKimRearCampInviteRounds là trần số vòng mời. Hết trần thì thôi, tránh
 	// một dòng gói đều đặn không bao giờ dừng khi đồng đội không tới được
 	// chiến trường (§4 checklist chống spam).
-	tongKimRearCampInviteRounds = 6
+	tongKimRearCampInviteRounds = 3
 	// tongKimRearCampCreateGap là nhịp lùi giữa hai gói lập đội.
 	tongKimRearCampCreateGap = 8 * time.Second
 	// tongKimRearCampCreateAttempts là số lần gửi tối đa trong MỘT LÔ. Server im
@@ -921,6 +937,12 @@ func (controller *TongKimController) rearCampInviteDue(now time.Time) bool {
 		return false
 	}
 	if !controller.tongKimIsTeamLeader() || !controller.tongKimInParty() {
+		return false
+	}
+	if len(controller.bot.team.Members()) >= formationTeamSize {
+		// Server đã đủ sáu người thì mọi lời mời còn lại đều bị từ chối;
+		// chốt lô ngay để reconnect không tiếp tục gửi gói vô ích.
+		controller.rearCampInviteRounds = tongKimRearCampInviteRounds
 		return false
 	}
 	if controller.rearCampInviteRounds >= tongKimRearCampInviteRounds {

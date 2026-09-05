@@ -71,6 +71,10 @@ func localEnvironmentKeyAllowed(key string) bool {
 	}
 	switch key {
 	case "BOT_DB_HOST", "BOT_DB_PORT", "BOT_DB_USER", "BOT_DB_PASSWORD", "BOT_DB_NAME",
+		// [GAMESTATE 2026-09-05] Đường dẫn GS1servercfg.ini chứa [WebjxDatabase]
+		// — nguồn connection MySQL cho state lâu dài của bot. Đây là khóa TRIỂN
+		// KHAI (đường dẫn file), không phải hành vi FSM, đúng phạm vi allowlist.
+		"BOT_GS_INI",
 		"BOT_GAMESERVER_DIR", "BOT_LICENSE_DIR",
 		"BOT_SHARD_COUNT", "BOT_SHARD_INDEX", "BOT_ADMIN_BASE_PORT",
 		// Số nhân vật là ĐẦU VÀO CHẨN ĐOÁN của botlog, không phải hành vi FSM:

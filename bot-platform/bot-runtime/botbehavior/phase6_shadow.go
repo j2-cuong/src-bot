@@ -437,6 +437,9 @@ func (b *Bot) observePhase6Lifecycle(now time.Time) {
 	b.lastShadowLifeState = state
 	switch state {
 	case CharacterLifeDead:
+		// [FLOW_LOG 2026-09-05] Chết là action quan trọng nhất của session PT:
+		// log kèm bối cảnh để debug đúng luật hồi sinh từng sự kiện.
+		b.flowLogDeath(now, "state_transition_to_dead")
 		// Mỗi cái chết là một lượt xin hồi sinh mới: xoá mốc của lượt trước để
 		// gói đầu tiên đi ngay chứ không phải chờ hết giãn nhịp cũ.
 		b.reviveSentAt = time.Time{}

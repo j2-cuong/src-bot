@@ -1984,6 +1984,12 @@ func (p *SkillPlanner) enterFormationEnsure(now time.Time) {
 		p.finishCycle(now)
 		return
 	}
+	// [GAMESTATE 2026-09-05] Trận pháp có hiệu lực 30 ngày; đọc state bền trước
+	// khi dựng lượt xin mới để reconnect không xin lại cùng vật phẩm.
+	if gameStateMonthlyValid(p.role, "formation", now) {
+		p.finishCycle(now)
+		return
+	}
 	p.setState(now, SkillPlannerFormationEnsure)
 	p.formationStage = formationStageNone
 	p.formationRetries = 0
@@ -2111,6 +2117,9 @@ func (p *SkillPlanner) finishFormation(now time.Time, done bool, reason string) 
 	p.releaseArbiter()
 	p.log.Event("SKILL_FORMATION_FINISH", "done", done, "reason", reason, "outbound", false)
 	if done {
+		if p.role != "" {
+			gameStateMarkMonthly(p.role, "formation", now, 30*24*time.Hour)
+		}
 		p.formationLevel = p.level
 		p.formationRetryLevel = 0
 		p.formationRetryAt = time.Time{}

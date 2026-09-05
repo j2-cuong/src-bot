@@ -617,6 +617,10 @@ func (r *RepairController) completeCurrent(repaired bool, reason string, durabil
 	}
 	if repaired {
 		r.repaired++
+		// [GAMESTATE 2026-09-05] Server ACK sửa đồ — ghi dấu theo GIỜ.
+		if r.role != "" {
+			gameStateMarkHourly(r.role, "last_repair_at", time.Now().UTC())
+		}
 	} else {
 		r.skipped++
 		r.event("REPAIR_ITEM_SKIPPED", "equipment", target.equipmentID, "reason", reason)

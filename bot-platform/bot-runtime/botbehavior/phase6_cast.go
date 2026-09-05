@@ -218,8 +218,16 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 		if b.phase6CastNeedsDismount(snapshot, context.Now, reason) {
 			return b.stepPhase6CastDismount(snapshot, context.Now)
 		}
+		// [FLOW_LOG 2026-09-05] Đang MUỐN đánh mà bị chặn: lý do đưa vào log
+		// flow (throttle 5s) để debug "thấy mà sao không đánh". Riêng
+		// NotApplicable+no_driver là idle thuần (không có gì quanh bot) — bỏ
+		// để không nhấn chìm tín hiệu thật.
+		b.flowLogScanBlocked(context.Now, status, reason)
 		return TaskStepResult{Status: status, TriggerReason: "combat_cast_guard", BlockReason: reason}
 	}
+	// [FLOW_LOG 2026-09-05] Kế hoạch chiêu đã Ready: log mốc NHẮM MỤC TIÊU MỚI
+	// kèm seen_to_engage_ms (quét thấy → quyết định đánh mất bao lâu).
+	b.flowLogScanEngage(snapshot, plan, context.Now)
 	// Recheck at the mutation boundary. A higher-priority movement/survival task
 	// may have changed ownership after reconcile selected this cast task.
 	if reason := b.phase6FreshCastBlockReason(snapshot, context.Now); reason != "" {
@@ -334,6 +342,10 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 			BlockReason: "packet_sent_without_trackable_attempt", Result: "failed_safe"}
 	}
 	attempt = updated
+	// [FLOW_SCAN_NO_EFFECT 2026-09-05] Đòn vừa chắc chắn RỜI NÒNG: ghi witness
+	// máu của mục tiêu. Đủ 5 đòn mà máu không nhích -> cấm mục tiêu 15s để bộ
+	// chọn chuyển đối thủ khác ngay nhịp sau (luật vận hành luồng quét).
+	b.notePhase6CastEffect(attempt.Signature.TargetNpcID, context.Now)
 	// in_range_latency_ms là nửa sau của phép đo Task 1: khoảng cách từ mốc
 	// COMBAT_TARGET_IN_RANGE tới gói chiêu này. Chỉ ghi khi mốc thuộc ĐÚNG mục
 	// tiêu vừa bắn — mốc lệch mục tiêu thì bỏ mẫu, không suy đoán.

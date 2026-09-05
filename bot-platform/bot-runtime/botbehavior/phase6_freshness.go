@@ -434,19 +434,15 @@ func (b *Bot) phase6FreshCastBlockReason(snapshot ServerSnapshot, now time.Time)
 	if !snapshot.Character.PositionKnown {
 		return "self_position_unknown"
 	}
-	if !b.phase6SelfAtRest(snapshot, now) {
-		// [FIX_CAST_WHILE_MOVING 2026-09-04] Mục tiêu đã trong tầm thì tư thế
-		// không còn là cổng — nhưng ĐÒN ĐANG CHỜ BIÊN NHẬN thì vẫn là.
-		//
-		// phase6SelfAtRest gộp hai câu hỏi khác hẳn nhau: "chân có đang đi
-		// không" (quy ước của bot, engine không có) và "còn đòn nào chưa nhận
-		// hồi báo không" (chống gửi trùng, phải giữ). Chỉ gỡ vế thứ nhất.
-		if !targetInCastRange {
-			return "self_not_stably_stationary"
-		}
-		if b.phase6CombatAttemptPending() {
-			return "combat_attempt_pending"
-		}
+	// [FIX_CAST_RECURSION 2026-09-05] Không gọi lại phase6SelfAtRest ở đây.
+	// Trước kia nhánh này tự gọi lại chính nó khi snapshot còn đọng cờ
+	// `do_run`, dù Mover đã xác nhận chân rảnh. Một vòng đồng bộ chậm vì thế
+	// biến thành đệ quy (và làm mất thêm nhiều nhịp trước khi ra đòn). Mover là
+	// nguồn sự thật cục bộ cho việc đang chạy; các chốt FeetCommitted và
+	// movementTransactionBlockReason ở trên đã xử lý trường hợp còn hành trình.
+	// Chỉ hàng rào biên nhận chiến đấu còn dở mới cần giữ ở đây.
+	if b.phase6CombatAttemptPending() {
+		return "combat_attempt_pending"
 	}
 	// Aura KHÔNG được là điều kiện để đánh.
 	//

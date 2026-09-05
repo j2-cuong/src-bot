@@ -1,0 +1,96 @@
+package botbehavior
+
+// ==================================================================================
+// CHUỖI THEO GIỜ (mục 16 của luật vận hành, chốt 2026-09-05)
+//
+//	ĐI DU LONG XONG  →  CHECK HÀNH TRANG  →  CƯỜNG HÓA
+//
+// Luật bất biến, KHÔNG được đảo:
+//   1. Check hành trang (state_hourly.last_inventory_check_at) chỉ được chạy sau
+//      khi Du Long của ngày đó XONG (doneFor == ngày server, không có lượt dở).
+//   2. Cường hóa (forge workflow) không được bắt đầu trước khi Du Long xong.
+//   3. Cường hóa phải đứng SAU một lượt check hành trang còn hạn (trong chu kỳ
+//      3 tiếng) — hành trang phải được soi trước khi đập đồ, không được ngược.
+//
+// Vì sao phải có cổng này: bộ trước từng để check hành trang và cường hóa chạy
+// chen ngang Du Long — mỗi thay đổi hành trang trong lúc Du Long đang giữ item
+// lane sinh thêm vòng xin ảnh chụp hành trang, spam gói tới mức CPU tăng vọt.
+// Cổng này đóng chuỗi lại theo đúng thứ tự; các bước đang DỞ của lượt cường hóa
+// trước cổng không bị đá (một món đã đập là phải làm cho xong — luật riêng đã
+// có ở forge slice).
+// ==================================================================================
+
+import (
+	"strings"
+	"time"
+)
+
+// hourlyChainYoulongWaitTimeout là hạn chờ TỐI ĐA của cổng Du Long trong một
+// ngày server. Du Long retry vô hạn với backoff có trần — nếu server từ chối lì
+// cả ngày (phòng đầy, cửa đóng) thì không có finishDay nào chốt, và không có
+// van này thì cả chuỗi hành trang + cường hóa của bot đó đông cứng tới hết
+// ngày. Hết hạn: chuỗi MỞ có chủ đích kèm log lớn để vận hành biết luật đã bị
+// bỏ qua vì lỗi Du Long, chứ không phải luật bị phá ngầm.
+const hourlyChainYoulongWaitTimeout = 8 * time.Hour
+
+// hourlyChainBlocked trả về lý do chuỗi theo giờ CHƯA được mở; rỗng = mở.
+//
+// Thứ tự đánh giá cố ý: Du Long trước, check hành trang sau — để log luôn chỉ
+// ra viên đá bị chặn ĐẦU TIÊN trong chuỗi, không phải cả danh sách.
+func (b *Bot) hourlyChainBlocked(now time.Time) string {
+	if b == nil {
+		return ""
+	}
+	// (1) Du Long của ngày server phải xong.
+	day := compactDay(b.gameStateDay(now))
+	// Controller có thể chưa được gán trong test hoặc profile tắt Du Long;
+	// khi đó không có cổng Du Long để chặn chuỗi.
+	if b.youlong != nil {
+		if reason := b.youlong.HourlyChainPendingReason(day); reason != "" {
+			// Van an toàn: chờ Du Long quá hạn trong ngày thì nhường chuỗi, log
+			// đúng MỘT dòng mỗi ngày server để không lụt mà không mất tín hiệu.
+			if strings.HasPrefix(reason, "youlong") {
+				if b.hourlyChainWaitSince.IsZero() {
+					b.hourlyChainWaitSince = now
+				} else if now.Sub(b.hourlyChainWaitSince) >= hourlyChainYoulongWaitTimeout {
+					if b.hourlyChainTimeoutLoggedFor != day {
+						b.hourlyChainTimeoutLoggedFor = day
+						b.log.Event("HOURLY_CHAIN_YOULONG_WAIT_TIMEOUT",
+							"reason", reason, "day", day,
+							"waited_hours", int(now.Sub(b.hourlyChainWaitSince).Hours()),
+							"policy", "open_chain_after_timeout_expect_youlong_investigation")
+					}
+					b.hourlyChainWaitSince = time.Time{}
+					return ""
+				}
+			}
+			return reason
+		}
+	}
+	b.hourlyChainWaitSince = time.Time{}
+	// (2) Check hành trang phải còn hạn trong chu kỳ 3 tiếng. Không có DB thì
+	// không có mốc nào để so — giữ hành vi cũ (không khoá).
+	if !b.inventoryCheckFresh(now) {
+		return "inventory_check_stale"
+	}
+	return ""
+}
+
+// inventoryCheckFresh báo lượt check hành trang gần nhất còn trong chu kỳ hiện
+// hành (3 tiếng). Chưa từng check (mốc zero) là chưa fresh — cường hóa chờ.
+func (b *Bot) inventoryCheckFresh(now time.Time) bool {
+	if b == nil {
+		return false
+	}
+	store := gameStateStore()
+	if store == nil || b.role == "" {
+		// Không có DB: chuỗi state không tồn tại, không ai bị khoá (chất lượng
+		// giảm như mọi cổng state khác — xem state_store.go).
+		return true
+	}
+	last := store.HourlyState(b.role).LastInventoryCheck
+	if last.IsZero() || last.Before(time.Unix(0, 0).Add(48*time.Hour)) {
+		return false
+	}
+	return now.Sub(last) < hourlyMaintenanceInterval
+}

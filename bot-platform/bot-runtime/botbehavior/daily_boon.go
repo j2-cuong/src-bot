@@ -1018,6 +1018,13 @@ func (c *DailyBoonController) finishDay(day, reason string) {
 	if day != "" && c.bot != nil {
 		clearDailyGrant(c.bot.role, c.memoryKey, day, c.requestID)
 		markDailyRoleDone(c.bot.role, c.memoryKey, day)
+		// [GAMESTATE 2026-09-05] Ngọc Trúc Mai Hoa hiệu lực MỘT THÁNG (đã chốt
+		// lại so với quy tắc xin theo ngày trước đây) — ghi dấu monthly vào DB
+		// để 30 ngày tới không xin nữa. Chúc phúc đã được daily_memory mirror
+		// sang cột blessing_done.
+		if c.memoryKey == dailyBoonMemoryKeyJade {
+			gameStateMarkMonthly(c.bot.role, "jade", time.Now().UTC(), 30*24*time.Hour)
+		}
 	}
 	c.reset(reason)
 	c.nextTry = time.Time{}
