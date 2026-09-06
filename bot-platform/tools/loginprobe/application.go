@@ -40,11 +40,15 @@ func runApplication() error {
 	gameVersion := runtimeGameProtocol
 	nativePlace := runtimeNativePlace
 
-	databaseConfig, err := registrationConfigFromEnvironment()
-	if err != nil {
-		return err
-	}
-	registrar, err := registration.New(databaseConfig)
+	// [FIX_DB_AUTOPROVISION 2026-09-06] Kết nối DB tài khoản tự xoay xở: env
+	// BOT_DB_* nếu vào được → tự tạo user của bot bằng credential quản trị
+	// trong GS1servercfg.ini nếu MySQL từ chối → cuối cùng dùng thẳng tài khoản
+	// trong config của server. Không còn cảnh cài server mới xong bot chết vì
+	// chưa ai gõ CREATE USER. Xem db_bootstrap.go.
+	// databaseConfig là credential ĐANG THỰC SỰ DÙNG (env hay của server) — các
+	// tầng dưới (lease triển khai, xác thực admin HTTP, bridge giữa shard) dùng
+	// lại đúng cặp user/pass này nên phải lấy từ đây, đừng đọc lại env.
+	registrar, databaseConfig, err := openAccountRegistrar()
 	if err != nil {
 		return err
 	}
@@ -108,14 +112,15 @@ func runApplication() error {
 	if err := configureShardProcessRuntime(partition); err != nil {
 		return err
 	}
-	if err := initRuntime(); err != nil {
-		return err
-	}
-	defer closeRuntime()
+	// [FIX_SCHEDULE_FROM_DB 2026-09-06] DB state phải mở TRƯỚC initRuntime:
+	// lịch hoạt động nay lấy từ bảng activity_schedule, mà initRuntime chính là
+	// chỗ nạp lịch (loadActivitySchedule → runtime.go). Mở sau thì lịch luôn
+	// rơi về hạt giống nhúng trong exe, mọi chỉnh sửa trong DB thành vô nghĩa.
+	//
 	// State lâu dài của bot vào MySQL đọc connection từ GS1servercfg.ini
 	// ([WebjxDatabase] — cùng cụm DB với server). Auto-create DB + bảng, nạp
-	// RAM cache, khôi phục op PENDING; shard 0 import lịch hoạt động và dọn
-	// state nhân vật đã bị client xóa. Xem gamestate.go.
+	// RAM cache, khôi phục op PENDING; shard 0 dọn state nhân vật đã bị client
+	// xóa. Xem gamestate.go.
 	stateStore, err := openGameStateStore(runtimeShardConfig.Index)
 	if err != nil {
 		// [FIX_GAMESTATE_OPTIONAL 2026-09-06] Mặc định vẫn là LỖI CHẾT: luật core
@@ -145,6 +150,18 @@ func runApplication() error {
 			fmt.Fprintf(os.Stderr, "GAMESTATE_CLOSE_ERROR error=%q\n", err)
 		}
 	}()
+	// initRuntime nạp lịch hoạt động từ chính store vừa mở (gieo hạt nếu bảng
+	// còn trống) rồi chốt hồ sơ hành vi. Chạy KHÔNG có DB state thì lịch rơi về
+	// hạt giống nhúng trong exe — chấp nhận được vì đó là chế độ suy giảm.
+	if err := initRuntime(); err != nil {
+		return err
+	}
+	defer closeRuntime()
+	// [FIX_SERVER_TIMER_CHECK 2026-09-06] Giờ hoạt động trong DB chỉ đúng khi
+	// script server còn nguyên: mốc gọi trận trong tasklist.ini và TIMER_SIGNUP/
+	// TIMER_GAME trong define.lua. Đối chiếu ngay lúc khởi động và nói rõ cái
+	// nào lệch — xem server_timers.go.
+	verifyServerActivityTimers(stateStore)
 	if err := reconcilePasswordChanges(registrar, vault); err != nil {
 		return err
 	}

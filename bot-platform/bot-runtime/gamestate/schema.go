@@ -188,6 +188,13 @@ var schemaDDL = []string{
 		"`enabled` TINYINT(1) NOT NULL DEFAULT 1, " +
 		"`priority` INT NOT NULL DEFAULT 0, " +
 		"`days` VARCHAR(128) NOT NULL, " +
+		// [FIX_SCHEDULE_FROM_DB 2026-09-06] Ba cột dưới đây để bảng chứa ĐỦ một
+		// mốc lịch, không mất mát so với activity-schedule.json: ngày dương lịch
+		// cố định (dates) và hai mốc dẫn trước (drain_lead/reserve_lead). Thiếu
+		// chúng thì không thể dựng lại lịch từ DB, và DB không thể là nguồn chính.
+		"`dates` VARCHAR(255) NOT NULL DEFAULT '', " +
+		"`drain_lead` VARCHAR(16) NOT NULL DEFAULT '', " +
+		"`reserve_lead` VARCHAR(16) NOT NULL DEFAULT '', " +
 		"`start_time` VARCHAR(8) NOT NULL, " +
 		"`duration_minutes` INT NOT NULL, " +
 		"`transition_json` TEXT NOT NULL, " +
@@ -197,10 +204,53 @@ var schemaDDL = []string{
 		"`allow_carriage` TINYINT(1) NOT NULL DEFAULT 0, " +
 		"`allow_mount` TINYINT(1) NOT NULL DEFAULT 0, " +
 		"`allow_mount_combat` TINYINT(1) NOT NULL DEFAULT 0, " +
-		"`travel_mode` VARCHAR(16) NOT NULL DEFAULT 'onfoot', " +
+		// [FIX_TRAVEL_MODE_WIDTH 2026-09-06] VARCHAR(16) là quá hẹp: nhãn dài
+		// nhất mà partyTravelModeLabel sinh ra là "onfoot_or_mount_no_combat"
+		// (25 ký tự, đúng luật đi bộ/cưỡi ngựa của TONG_KIM). Hẹp thì MySQL trả
+		// Error 1406 ngay ở lượt import lịch hoạt động, và cả tiến trình chết
+		// trước khi có con bot nào lên.
+		"`travel_mode` VARCHAR(32) NOT NULL DEFAULT 'onfoot', " +
+		// [FIX_ACTIVITY_JOIN_MARK 2026-09-06] Ngày gần nhất bot đã báo danh mốc
+		// này. Sang ngày mới là tự "chưa tham gia" — không cần job reset.
+		"`joined_date` DATE NULL, " +
+		"`joined_at` DATETIME NULL, " +
 		"`updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, " +
 		"PRIMARY KEY (`activity`, `occurrence_id`)" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+}
+
+// schemaAlterDDL là các thay đổi KIỂU CỘT cho DB đã tạo từ bản trước. Chạy sau
+// schemaDDL (bảng chắc chắn đã tồn tại). Mỗi câu MODIFY về đúng kiểu đích nên
+// idempotent — chạy lại không đổi dữ liệu, không cần bảng đánh dấu phiên bản.
+var schemaAlterDDL = []string{
+	// [FIX_TRAVEL_MODE_WIDTH 2026-09-06] DB tạo trước bản này có travel_mode
+	// VARCHAR(16); nhãn "onfoot_or_mount_no_combat" (25 ký tự) của TONG_KIM
+	// ném Error 1406 và giết luôn tiến trình lúc import lịch hoạt động.
+	"ALTER TABLE `activity_schedule` MODIFY `travel_mode` VARCHAR(32) NOT NULL DEFAULT 'onfoot'",
+}
+
+// schemaColumns là các CỘT phải có trên bảng đã tạo từ bản trước. MySQL 5.5
+// không có "ADD COLUMN IF NOT EXISTS" nên migrate() hỏi information_schema
+// trước rồi mới thêm — vẫn idempotent, chạy lại không lỗi.
+var schemaColumns = []struct {
+	Table  string
+	Column string
+	DDL    string
+}{
+	// [FIX_SCHEDULE_FROM_DB 2026-09-06] Bổ sung cho DB tạo trước bản này.
+	{"activity_schedule", "dates",
+		"ALTER TABLE `activity_schedule` ADD COLUMN `dates` VARCHAR(255) NOT NULL DEFAULT '' AFTER `days`"},
+	{"activity_schedule", "drain_lead",
+		"ALTER TABLE `activity_schedule` ADD COLUMN `drain_lead` VARCHAR(16) NOT NULL DEFAULT '' AFTER `dates`"},
+	{"activity_schedule", "reserve_lead",
+		"ALTER TABLE `activity_schedule` ADD COLUMN `reserve_lead` VARCHAR(16) NOT NULL DEFAULT '' AFTER `drain_lead`"},
+	// [FIX_ACTIVITY_JOIN_MARK 2026-09-06] Dấu "đã báo danh" của NGÀY nào. So
+	// joined_date với hôm nay là biết mốc này hôm nay đã vào chưa — sang ngày
+	// mới ngày lệch nên tự coi là chưa tham gia, không cần job reset nửa đêm.
+	{"activity_schedule", "joined_date",
+		"ALTER TABLE `activity_schedule` ADD COLUMN `joined_date` DATE NULL"},
+	{"activity_schedule", "joined_at",
+		"ALTER TABLE `activity_schedule` ADD COLUMN `joined_at` DATETIME NULL"},
 }
 
 // openServerDB mở connection tới MySQL server (chưa chọn schema) với thông số

@@ -265,10 +265,56 @@ mỗi thay đổi hành trang sinh thêm vòng xin ảnh chụp).
   Lỗi khởi động nay đi kèm `STARTUP_ERROR_HINT` nói rõ phải sửa gì
   (`tools/loginprobe/startup_hint.go`) — vì mở bằng double-click thì cửa sổ
   đóng ngay, không ai đọc kịp lỗi driver MySQL nguyên văn.
-- Các khoá DB/shard/fleet cũ giữ nguyên; chỉ khoá trong allowlist
+- **`BOT_DB_*` ĐÃ BỎ KHỎI ENV** — **[FIX_DB_AUTOPROVISION 2026-09-06]**.
+  Connection DB tài khoản nay lấy từ chính config server (`[WebjxDatabase]` của
+  `GS<n>servercfg.ini`) — cùng nguồn với DB state, không còn mật khẩu DB nào
+  trong gói phát hành. Thứ tự phân giải (`tools/loginprobe/db_bootstrap.go`):
+  1. env `BOT_DB_*` nếu ai đó vẫn đặt qua biến môi trường tiến trình;
+  2. env khai user riêng mà MySQL từ chối (1045) ⇒ **tự tạo user + GRANT** bằng
+     credential quản trị trong ini rồi thử lại (không đụng root/user quản trị,
+     chỉ chạy khi DB nội bộ và cùng một MySQL với ini);
+  3. dùng thẳng tài khoản trong config server.
+  Log: `ACCOUNT_DB_SOURCE source="env"|"server_ini"`, `DB_AUTOPROVISION_OK`,
+  `DB_AUTOPROVISION_SKIPPED` + `DB_AUTOPROVISION_HINT`.
+- **Cờ dòng lệnh `--gs-ini <đường dẫn>`** (alias `--server-config`) — ưu tiên
+  CAO NHẤT cho nguồn ini, trên cả `BOT_GS_INI`. AutoStart tự truyền
+  `GS<serverId>servercfg.ini` khi khởi động bot.
+- Các khoá shard/fleet cũ giữ nguyên; chỉ khoá trong allowlist
   `localEnvironmentKeyAllowed` mới có hiệu lực từ `loginprobe.env`.
 
-Log liên quan: `GAMESTATE_DB_SOURCE`, `GAMESTATE_SCHEDULE_IMPORT_OK|SKIP`,
+### 6.1 Lịch hoạt động — DB là nguồn chính (2026-09-06)
+
+**[FIX_SCHEDULE_FROM_DB]** `activity-schedule.json` KHÔNG còn nằm trong gói
+build. Bảng `activity_schedule` (DB `wsjx_botstate`) là nguồn chính:
+
+- bảng trống ⇒ gieo hạt từ lịch mặc định **nhúng trong exe**
+  (`tools/loginprobe/activity-schedule.default.json`, `//go:embed`) — hoặc từ
+  `activity-schedule.json` nếu ai đó cố tình đặt cạnh exe (đường dev);
+- bảng có dữ liệu ⇒ đọc thẳng, **không ghi đè** (trước đây revision đổi là
+  DELETE sạch bảng — mọi chỉnh sửa của vận hành bị mất);
+- lịch dựng từ DB vẫn qua đúng bộ kiểm tra fail-closed (timezone, đủ 3 hoạt
+  động bắt buộc, `gsactivity.Validate`): sửa hỏng trong DB ⇒ bot TỪ CHỐI chạy;
+- cột thêm để không mất mát so với JSON: `dates`, `drain_lead`, `reserve_lead`;
+  cột `joined_date`/`joined_at` là dấu "đã báo danh HÔM NAY" (lưu ngày nên tự
+  reset sang ngày mới, không cần job nửa đêm);
+- DB state phải mở TRƯỚC `initRuntime` (application.go) vì lịch nạp trong đó.
+- Sửa lịch bằng **AutoStart > LỊCH HOẠT ĐỘNG** (đọc/ghi MySQL qua `mysql.exe`).
+
+**[FIX_SERVER_TIMER_CHECK]** Lúc khởi động, bot đối chiếu lịch trong DB với
+script server: mốc gọi `ScheduleSongJin`/`PKStart` trong
+`Gamecenter\setting\scheduletask\tasklist.ini` và `Battle.TIMER_SIGNUP` (10p) /
+`Battle.TIMER_GAME` (45p) trong `Gameserver\script\mission\battle\define.lua`.
+Lệch ⇒ `SERVER_TIMER_MISMATCH` + `SERVER_TIMER_MISMATCH_ITEM` (không chặn khởi
+động — server là của vận hành). AutoStart có nút **KHÔI PHỤC SCRIPT SERVER** sửa
+đúng mấy khoá đó (backup `.bak-<thời gian>` trước khi ghi).
+
+**[FIX_POLLER_PAUSE_IN_EVENT]** Poller 30s ngủ trong lúc sự kiện đang diễn ra
+(`ACTIVITY_TRAFFIC_PAUSED`) và hỏi lại ngay khi sự kiện kết thúc
+(`ACTIVITY_TRAFFIC_RESUMED`).
+
+Log liên quan: `GAMESTATE_DB_SOURCE`, `GAMESTATE_SCHEDULE_SEED_OK`, `PHASE7_SCHEDULE_OK`,
+`ACCOUNT_DB_SOURCE`, `SERVER_TIMER_OK|MISMATCH`, `ACTIVITY_JOIN_MARK`,
+`ACTIVITY_TRAFFIC_PAUSED|RESUMED`,
 `GAMESTATE_NAMESERVER_SYNC_OK|WARN`, `GAMESTATE_PENDING_RECOVERED`,
 `GAMESTATE_QUEUE_STATS`, `GAMESTATE_QUEUE_OP_PARKED`,
 `GAMESTATE_FLUSH_INCOMPLETE`,

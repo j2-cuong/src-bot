@@ -70,6 +70,7 @@ func handleLicenseCommand(arguments []string) (bool, error) {
 	case "--help", "-h", "/?":
 		fmt.Println("Usage:")
 		fmt.Println("  loginprobe.exe [--shard-count N --shard-index I --admin-base-port P --fleet-max-active-bots N]")
+		fmt.Println("  loginprobe.exe --gs-ini <đường dẫn GS1servercfg.ini>   lấy connection MySQL từ [WebjxDatabase]")
 		if releaseBuild {
 			fmt.Println("  loginprobe.exe --machine-request   write activation-request.ktact for the issuer")
 		} else {

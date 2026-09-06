@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,10 +37,20 @@ func gameStateOptional() bool {
 	}
 }
 
-// resolveGameStateIniPath tìm file ini chứa [WebjxDatabase]:
-// 1) env BOT_GS_INI (đường dẫn khai báo trực tiếp, theo yêu cầu vận hành);
-// 2) quét các thư mục Gameserver đã biết (cùng logic với resolveLuaCommandDirectory).
+// runtimeServerConfigPath là file config của server do người gọi truyền vào
+// bằng cờ --gs-ini (AutoStart biết thư mục server nên truyền thẳng). Ưu tiên
+// CAO NHẤT: đã chỉ tận tay thì không được để env hay phép quét đè lên.
+var runtimeServerConfigPath string
+
+// resolveGameStateIniPath tìm file ini chứa [WebjxDatabase] — nguồn connection
+// MySQL dùng cho CẢ DB state lẫn DB tài khoản (xem db_bootstrap.go):
+// 1) cờ --gs-ini (AutoStart truyền đường dẫn file config của server vào);
+// 2) env BOT_GS_INI (khai báo trực tiếp trong loginprobe.env);
+// 3) quét các thư mục Gameserver đã biết (cùng logic với resolveLuaCommandDirectory).
 func resolveGameStateIniPath() (string, error) {
+	if runtimeServerConfigPath != "" {
+		return runtimeServerConfigPath, nil
+	}
 	if configured := strings.TrimSpace(os.Getenv("BOT_GS_INI")); configured != "" {
 		absolute, err := filepath.Abs(configured)
 		if err != nil {
@@ -116,69 +125,12 @@ func openGameStateStore(shardIndex int) (*gamestate.Store, error) {
 			}
 		}
 
-		if err := importActivityScheduleToStore(store); err != nil {
-			_ = store.Close()
-			gameStateStoreVar = nil
-			return nil, err
-		}
+		// [FIX_SCHEDULE_FROM_DB 2026-09-06] Không import lịch ở đây nữa. Trước
+		// đây mỗi lần revision của activity-schedule.json đổi là XÓA SẠCH bảng
+		// rồi ghi lại — sửa giờ giấc trong DB bao nhiêu cũng mất. Nay việc gieo
+		// hạt (chỉ khi bảng TRỐNG) nằm ở loadActivitySchedule, xem schedule_db.go.
 	}
 	return store, nil
-}
-
-// importActivityScheduleToStore ném TOÀN BỘ config activity-schedule.json vào
-// bảng activity_schedule kèm các cột LUẬT di chuyển mặc định theo code
-// (botbehavior.DefaultActivityTravelRules). Chỉ shard 0 gọi, và chỉ khi
-// revision của file khác revision đã lưu trong DB.
-func importActivityScheduleToStore(store *gamestate.Store) error {
-	schedule := runtimeBehavior.Phase7Schedule
-	revision := fmt.Sprintf("%d", schedule.Revision)
-	if store.ConfigValue("activity_schedule_revision") == revision {
-		fmt.Printf("GAMESTATE_SCHEDULE_SKIP revision=%s reason=unchanged\n", revision)
-		return nil
-	}
-	rows := make([]gamestate.ActivityRuleRow, 0, 16)
-	for _, activity := range schedule.Activities {
-		rule := botbehavior.DefaultActivityTravelRules(string(activity.Activity))
-		for _, occurrence := range activity.Occurrences {
-			durationMinutes, err := durationToMinutes(occurrence.Duration)
-			if err != nil {
-				return fmt.Errorf("activity %s/%s duration %q: %w",
-					activity.Activity, occurrence.ID, occurrence.Duration, err)
-			}
-			transitionJSON := "{}"
-			if occurrence.Transition != nil {
-				if data, marshalErr := json.Marshal(occurrence.Transition); marshalErr == nil {
-					transitionJSON = string(data)
-				}
-			}
-			days := append([]string(nil), occurrence.Days...)
-			rows = append(rows, gamestate.ActivityRuleRow{
-				Activity:         string(activity.Activity),
-				OccurrenceID:     occurrence.ID,
-				Enabled:          activity.Enabled,
-				Priority:         activity.Priority,
-				Days:             days,
-				StartTime:        occurrence.Start,
-				DurationMinutes:  durationMinutes,
-				TransitionJSON:   transitionJSON,
-				PartyRequired:    rule.PartyRequired,
-				AllowQiankun:     rule.AllowQiankun,
-				AllowTeleport:    rule.AllowTeleport,
-				AllowCarriage:    rule.AllowCarriage,
-				AllowMount:       rule.AllowMount,
-				AllowMountCombat: rule.AllowMountCombat,
-				TravelMode:       rule.TravelMode,
-			})
-		}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := store.ImportActivityRules(ctx, rows); err != nil {
-		return err
-	}
-	store.SetConfig("activity_schedule_revision", revision)
-	fmt.Printf("GAMESTATE_SCHEDULE_IMPORT_OK revision=%s rows=%d\n", revision, len(rows))
-	return nil
 }
 
 // durationToMinutes parse "55m"/"2h"/"1h30m" thành số phút.
@@ -262,6 +214,27 @@ func runGameStateCalendarPoller(ctx context.Context, store *gamestate.Store) {
 		}
 		botbehavior.PublishActivityTraffic(entries, "db_activity_schedule", now)
 
+		// [FIX_ACTIVITY_JOIN_MARK 2026-09-06] Mốc nào đã tới giờ (đang trong cửa
+		// sổ diễn ra) thì đánh dấu "đã báo danh HÔM NAY" vào bảng. Dấu này là
+		// chỗ DUY NHẤT vận hành nhìn ra hôm nay bot đã đi hoạt động nào, và nó
+		// tự hết hiệu lực khi sang ngày mới (lưu ngày, không lưu cờ).
+		var running *gamestate.UpcomingActivity
+		for index := range upcoming {
+			item := upcoming[index]
+			if item.StartsAt.After(now) || !item.EndsAt.After(now) {
+				continue
+			}
+			if running == nil {
+				running = &upcoming[index]
+			}
+			if !store.ActivityJoinedOn(item.Row.Activity, item.Row.OccurrenceID, now) {
+				store.MarkActivityJoined(item.Row.Activity, item.Row.OccurrenceID, now)
+				fmt.Printf("ACTIVITY_JOIN_MARK activity=%s occurrence=%s day=%s started_at=%s\n",
+					item.Row.Activity, item.Row.OccurrenceID,
+					now.Format("2006-01-02"), item.StartsAt.Format("15:04"))
+			}
+		}
+
 		key := ""
 		if len(entries) > 0 {
 			first := entries[0]
@@ -284,6 +257,31 @@ func runGameStateCalendarPoller(ctx context.Context, store *gamestate.Store) {
 					retried, parked, clean(lastErr))
 			}
 			nextStatsLog = now.Add(5 * time.Minute)
+		}
+
+		// [FIX_POLLER_PAUSE_IN_EVENT 2026-09-06] ĐANG TRONG SỰ KIỆN thì NGỦ, hết
+		// sự kiện mới hỏi tiếp. Trong lúc bot đang đánh Tống Kim/BHD thì lịch
+		// không còn gì để quyết định — mỗi 30 giây vẫn đọc cache, publish lại
+		// đúng một tập entry và ghi cùng một dòng log là công vô ích × 300 bot.
+		// Thức dậy ngay sau khi mốc kết thúc (+2s cho lệch đồng hồ) để lượt hỏi
+		// kế tiếp thấy đúng mốc tiếp theo.
+		if running != nil {
+			wait := running.EndsAt.Sub(now) + 2*time.Second
+			if wait > activityTrafficPollInterval {
+				fmt.Printf("ACTIVITY_TRAFFIC_PAUSED activity=%s occurrence=%s until=%s reason=in_event\n",
+					running.Row.Activity, running.Row.OccurrenceID, running.EndsAt.Format("15:04"))
+				timer := time.NewTimer(wait)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				fmt.Printf("ACTIVITY_TRAFFIC_RESUMED activity=%s occurrence=%s\n",
+					running.Row.Activity, running.Row.OccurrenceID)
+				// Bỏ qua một nhịp chờ ticker: hỏi lại NGAY sau khi sự kiện kết thúc.
+				firstPoll = true
+			}
 		}
 	}
 }

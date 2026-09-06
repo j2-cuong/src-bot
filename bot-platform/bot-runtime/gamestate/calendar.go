@@ -2,6 +2,7 @@ package gamestate
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"sort"
 	"strings"
@@ -19,11 +20,18 @@ import (
 //
 // Tống Kim = thuần chạy bộ hoặc lên ngựa, KHÔNG đánh trên ngựa, KHÔNG phù.
 type ActivityRuleRow struct {
-	Activity        string
-	OccurrenceID    string
-	Enabled         bool
-	Priority        int
-	Days            []string
+	Activity     string
+	OccurrenceID string
+	Enabled      bool
+	Priority     int
+	Days         []string
+	// Dates là các ngày dương lịch cố định ("2026-09-06"), dùng cho mốc không
+	// lặp theo thứ. Rỗng nghĩa là mốc chạy theo Days.
+	Dates []string
+	// DrainLead/ReserveLead giữ nguyên chuỗi thời lượng của lịch ("10m"): đây
+	// là hai mốc dẫn trước giờ diễn ra, phải đi qua DB không mất mát.
+	DrainLead       string
+	ReserveLead     string
 	StartTime       string // "HH:MM"
 	DurationMinutes int
 	TransitionJSON  string
@@ -35,6 +43,10 @@ type ActivityRuleRow struct {
 	AllowMount       bool
 	AllowMountCombat bool
 	TravelMode       string
+
+	// JoinedDate là ngày ("2006-01-02") bot đã báo danh mốc này gần nhất. Rỗng
+	// hoặc khác hôm nay nghĩa là hôm nay CHƯA tham gia — xem MarkActivityJoined.
+	JoinedDate string
 }
 
 // UpcomingActivity là một lần diễn ra sắp tới hoặc đang diễn ra của hoạt động.
@@ -145,6 +157,73 @@ func (store *Store) ActivityRules() []ActivityRuleRow {
 	return append([]ActivityRuleRow(nil), store.activities...)
 }
 
+// [FIX_ACTIVITY_JOIN_MARK 2026-09-06] Dấu "đã báo danh trong ngày".
+//
+// Vì sao cần: mốc hoạt động lặp lại mỗi ngày, và poller 30 giây có thể chạy qua
+// cửa sổ báo danh nhiều lần. Không có dấu này thì không phân biệt được "chưa
+// vào" với "vào rồi", mà cũng không có chỗ nào cho vận hành nhìn ra hôm nay bot
+// đã đi Tống Kim chưa. Lưu NGÀY chứ không lưu cờ true/false: sang ngày mới là
+// ngày lệch nên tự động coi như chưa tham gia — không cần job reset nửa đêm,
+// không sợ máy tắt qua đêm rồi cờ kẹt ở "đã tham gia".
+
+// ActivityJoinedOn cho biết mốc này đã được đánh dấu tham gia trong ngày `day`
+// hay chưa (đọc RAM cache, không chạm DB).
+func (store *Store) ActivityJoinedOn(activity, occurrenceID string, day time.Time) bool {
+	if store == nil {
+		return false
+	}
+	target := day.Format("2006-01-02")
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	for _, row := range store.activities {
+		if row.Activity == activity && row.OccurrenceID == occurrenceID {
+			return row.JoinedDate == target
+		}
+	}
+	return false
+}
+
+// MarkActivityJoined đánh dấu bot đã vào mốc này trong ngày `at`. Idempotent:
+// gọi lại trong cùng ngày không sinh thêm gì (luật core §3).
+func (store *Store) MarkActivityJoined(activity, occurrenceID string, at time.Time) {
+	if store == nil || store.closed.Load() || activity == "" || occurrenceID == "" {
+		return
+	}
+	day := at.Format("2006-01-02")
+	store.mu.Lock()
+	already := false
+	for index := range store.activities {
+		if store.activities[index].Activity != activity ||
+			store.activities[index].OccurrenceID != occurrenceID {
+			continue
+		}
+		if store.activities[index].JoinedDate == day {
+			already = true
+			break
+		}
+		store.activities[index].JoinedDate = day
+	}
+	store.mu.Unlock()
+	if already {
+		return
+	}
+
+	timestamp := sqlSecond(at)
+	store.queue.enqueue(writeOp{
+		desc: "activity_join:" + activity + "/" + occurrenceID + "@" + day,
+		apply: func(ctx context.Context, db *sql.DB) error {
+			_, err := db.ExecContext(ctx,
+				"UPDATE `activity_schedule` SET `joined_date` = ?, `joined_at` = ? "+
+					"WHERE `activity` = ? AND `occurrence_id` = ?",
+				day, timestamp, activity, occurrenceID)
+			if err != nil {
+				return fmt.Errorf("mark activity joined %s/%s: %w", activity, occurrenceID, err)
+			}
+			return nil
+		},
+	})
+}
+
 // ReloadActivityRules đọc lại lịch từ DB vào cache. Mỗi shard có một Store
 // riêng; shard 0 có thể import lịch sau khi shard khác đã mở connection, nên
 // poller dùng hook này để không giữ cache rỗng suốt cả phiên.
@@ -157,10 +236,12 @@ func (store *Store) ReloadActivityRules(ctx context.Context) error {
 
 func (store *Store) loadActivities(ctx context.Context) error {
 	rows, err := store.db.QueryContext(ctx,
-		"SELECT `activity`, `occurrence_id`, `enabled`, `priority`, `days`, `start_time`, "+
+		"SELECT `activity`, `occurrence_id`, `enabled`, `priority`, `days`, `dates`, "+
+			"`drain_lead`, `reserve_lead`, `start_time`, "+
 			"`duration_minutes`, `transition_json`, `party_required`, `allow_qiankun`, "+
-			"`allow_teleport`, `allow_carriage`, `allow_mount`, `allow_mount_combat`, `travel_mode` "+
-			"FROM `activity_schedule`")
+			"`allow_teleport`, `allow_carriage`, `allow_mount`, `allow_mount_combat`, `travel_mode`, "+
+			"`joined_date` "+
+			"FROM `activity_schedule` ORDER BY `activity`, `occurrence_id`")
 	if err != nil {
 		return fmt.Errorf("cache activity rules: %w", err)
 	}
@@ -168,12 +249,14 @@ func (store *Store) loadActivities(ctx context.Context) error {
 	parsed := make([]ActivityRuleRow, 0, 16)
 	for rows.Next() {
 		var row ActivityRuleRow
-		var days string
+		var days, dates string
+		var joinedDate sql.NullString
 		var enabled, partyRequired, allowQiankun, allowTeleport, allowCarriage, allowMount, allowMountCombat bool
-		if err := rows.Scan(&row.Activity, &row.OccurrenceID, &enabled, &row.Priority, &days,
+		if err := rows.Scan(&row.Activity, &row.OccurrenceID, &enabled, &row.Priority, &days, &dates,
+			&row.DrainLead, &row.ReserveLead,
 			&row.StartTime, &row.DurationMinutes, &row.TransitionJSON, &partyRequired,
 			&allowQiankun, &allowTeleport, &allowCarriage, &allowMount, &allowMountCombat,
-			&row.TravelMode); err != nil {
+			&row.TravelMode, &joinedDate); err != nil {
 			return fmt.Errorf("scan activity rule: %w", err)
 		}
 		row.Enabled = enabled
@@ -184,6 +267,12 @@ func (store *Store) loadActivities(ctx context.Context) error {
 		row.AllowMount = allowMount
 		row.AllowMountCombat = allowMountCombat
 		row.Days = parseDaysCSV(days)
+		row.Dates = parseDaysCSV(dates)
+		if joinedDate.Valid && len(joinedDate.String) >= 10 {
+			// MySQL trả DATE dạng "2026-09-06" (hoặc kèm giờ tùy driver): chỉ
+			// giữ phần ngày để so khớp với hôm nay.
+			row.JoinedDate = joinedDate.String[:10]
+		}
 		parsed = append(parsed, row)
 	}
 	if err := rows.Err(); err != nil {
@@ -227,9 +316,10 @@ func (store *Store) ImportActivityRules(ctx context.Context, rows []ActivityRule
 	}
 	statement, err := tx.PrepareContext(ctx,
 		"INSERT INTO `activity_schedule` (`activity`, `occurrence_id`, `enabled`, `priority`, `days`, "+
+			"`dates`, `drain_lead`, `reserve_lead`, "+
 			"`start_time`, `duration_minutes`, `transition_json`, `party_required`, `allow_qiankun`, "+
 			"`allow_teleport`, `allow_carriage`, `allow_mount`, `allow_mount_combat`, `travel_mode`) "+
-			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+			"VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
 	if err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("import activity rules prepare: %w", err)
@@ -238,6 +328,7 @@ func (store *Store) ImportActivityRules(ctx context.Context, rows []ActivityRule
 	for _, row := range rows {
 		if _, err := statement.ExecContext(ctx,
 			row.Activity, row.OccurrenceID, row.Enabled, row.Priority, strings.Join(row.Days, ","),
+			strings.Join(row.Dates, ","), row.DrainLead, row.ReserveLead,
 			row.StartTime, row.DurationMinutes, row.TransitionJSON, row.PartyRequired,
 			row.AllowQiankun, row.AllowTeleport, row.AllowCarriage, row.AllowMount,
 			row.AllowMountCombat, row.TravelMode); err != nil {

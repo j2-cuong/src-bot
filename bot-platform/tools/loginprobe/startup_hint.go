@@ -23,12 +23,14 @@ func startupHintFor(err error) string {
 	lower := strings.ToLower(message)
 	switch {
 	case strings.Contains(lower, "connect account database") && strings.Contains(message, "1045"):
-		// Ca đã gặp: MySQL của server mới chỉ có sẵn user root, chưa tạo user
-		// BOT_DB_USER cho bot.
-		return "DB tài khoản từ chối đăng nhập (sai user/mật khẩu). " +
-			"Kiểm tra BOT_DB_USER/BOT_DB_PASSWORD trong loginprobe.env; " +
-			"nếu server mới cài thì user đó CHƯA ĐƯỢC TẠO trong MySQL — " +
-			"tạo user và cấp quyền trên DB BOT_DB_NAME rồi chạy lại."
+		// [FIX_DB_AUTOPROVISION 2026-09-06] Tới được đây nghĩa là CẢ BA đường
+		// đều hỏng: env sai, không tự tạo được user, và tài khoản trong config
+		// của server cũng không vào được (xem db_bootstrap.go). Gần như chắc
+		// chắn [WebjxDatabase] trong GS1servercfg.ini đang sai mật khẩu.
+		return "DB tài khoản từ chối đăng nhập, và bot cũng KHÔNG tự tạo được user. " +
+			"Kiểm tra [WebjxDatabase] trong GS1servercfg.ini (UserName/Password) — " +
+			"đó là tài khoản bot mượn để tạo user cho mình; " +
+			"hoặc sửa BOT_DB_USER/BOT_DB_PASSWORD trong loginprobe.env cho đúng."
 	case strings.Contains(lower, "connect account database"),
 		strings.Contains(lower, "open account database"):
 		return "Không kết nối được DB tài khoản. Kiểm tra MySQL đang chạy, " +

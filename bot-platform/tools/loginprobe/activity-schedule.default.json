@@ -1,0 +1,60 @@
+{
+  "revision": 13,
+  "timezone": "Asia/Bangkok",
+  "activities": [
+    {
+      "activity": "TONG_KIM",
+      "enabled": true,
+      "priority": 120,
+      "occurrences": [
+        {"id": "morning", "days": ["DAILY"], "start": "10:50", "duration": "55m", "transition": {"settle": "1m", "prepare": "10m", "handoff_prepare": "2m", "admission": "0m", "travel": "0m", "max_delay": "12m", "admission_window": "13m"}},
+        {"id": "evening", "days": ["DAILY"], "start": "20:50", "duration": "55m", "transition": {"settle": "1m", "prepare": "10m", "handoff_prepare": "2m", "admission": "0m", "travel": "0m", "max_delay": "12m", "admission_window": "13m"}},
+        {"id": "late", "days": ["DAILY"], "start": "22:50", "duration": "55m", "transition": {"settle": "0m", "prepare": "0m", "handoff_prepare": "0m", "admission": "0m", "travel": "0m", "max_delay": "12m", "admission_window": "15m", "regroup": "3m"}}
+      ]
+    },
+    {
+      "activity": "SIEGE",
+      "enabled": false,
+      "priority": 140,
+      "occurrences": [
+        {"id": "thursday-20", "days": ["THU"], "start": "20:00", "duration": "2h", "transition": {"settle": "2m", "prepare": "10m", "handoff_prepare": "5m", "admission": "5m", "travel": "5m", "max_delay": "0m", "admission_window": "10m"}}
+      ]
+    },
+    {
+      "activity": "TERRITORY",
+      "enabled": false,
+      "priority": 135,
+      "occurrences": [
+        {"id": "weekend-20", "days": ["SAT", "SUN"], "start": "20:00", "duration": "2h", "transition": {"settle": "2m", "prepare": "10m", "handoff_prepare": "5m", "admission": "5m", "travel": "5m", "max_delay": "0m", "admission_window": "10m"}}
+      ]
+    },
+    {
+      "activity": "WORLD_BOSS",
+      "enabled": true,
+      "priority": 110,
+      "occurrences": [
+        {"id": "02-00", "days": ["DAILY"], "start": "02:00", "duration": "30m", "transition": {"settle": "2m", "prepare": "3m", "handoff_prepare": "4m", "admission": "0m", "travel": "5m", "max_delay": "9m", "admission_window": "15m"}},
+        {"id": "09-30", "days": ["DAILY"], "start": "09:30", "duration": "30m", "transition": {"settle": "2m", "prepare": "3m", "handoff_prepare": "4m", "admission": "0m", "travel": "5m", "max_delay": "9m", "admission_window": "15m"}},
+        {"id": "15-30", "days": ["DAILY"], "start": "15:30", "duration": "30m", "transition": {"settle": "2m", "prepare": "3m", "handoff_prepare": "4m", "admission": "0m", "travel": "5m", "max_delay": "9m", "admission_window": "15m"}},
+        {"id": "19-30", "days": ["DAILY"], "start": "19:30", "duration": "30m", "transition": {"settle": "2m", "prepare": "3m", "handoff_prepare": "4m", "admission": "0m", "travel": "5m", "max_delay": "9m", "admission_window": "15m"}},
+        {"id": "22-30", "days": ["DAILY"], "start": "22:30", "duration": "30m", "transition": {"settle": "1m", "prepare": "0m", "handoff_prepare": "1m", "admission": "0m", "travel": "0m", "max_delay": "2m", "admission_window": "2m"}}
+      ]
+    },
+    {
+      "activity": "QIN",
+      "enabled": false,
+      "priority": 80,
+      "occurrences": [
+        {"id": "daily", "days": ["DAILY"], "start": "14:15", "duration": "90m", "transition": {"settle": "2m", "prepare": "5m", "handoff_prepare": "3m", "admission": "2m", "travel": "3m", "max_delay": "5m", "admission_window": "10m"}}
+      ]
+    },
+    {
+      "activity": "BHD",
+      "enabled": true,
+      "priority": 130,
+      "occurrences": [
+        {"id": "night", "days": ["DAILY"], "start": "22:00", "duration": "30m", "transition": {"settle": "2m", "prepare": "5m", "handoff_prepare": "5m", "admission": "3m", "travel": "5m", "max_delay": "0m", "admission_window": "8m"}}
+      ]
+    }
+  ]
+}

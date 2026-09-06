@@ -60,3 +60,24 @@ Nếu sau đó vận hành vẫn thấy đội bị tan sau BHD → nguyên nhâ
 2. Thêm dòng vào file này ngay trong cùng commit thay đổi.
 3. Thư mục `server/` không phải git — diff tự lưu bằng cách giữ khối code cũ
    dạng comment trong chính file.
+
+## 2026-09-06 — Khóa thời gian của server bị đối soát tự động
+
+Không sửa Lua trong lần này, nhưng có hai công cụ mới ĐỌC (và có thể GHI) các
+khóa thời gian dưới đây, nên ghi lại để lần sau không ai sửa mà không biết:
+
+| File | Khóa | Giá trị chuẩn |
+|---|---|---|
+| `Gameserver\script\mission\battle\define.lua` | `Battle.TIMER_SIGNUP` | `Env.GAME_FPS * 60 * 10` (báo danh 10 phút) |
+| `Gameserver\script\mission\battle\define.lua` | `Battle.TIMER_GAME` | `Env.GAME_FPS * 60 * 45` (đánh 45 phút) |
+| `Gamecenter\setting\scheduletask\tasklist.ini` | block `ScriptFun=ScheduleSongJin` | `TaskTime_*` = giờ Tống Kim trong bảng `activity_schedule` (1050/2050/2250) |
+| `Gamecenter\setting\scheduletask\tasklist.ini` | block `ScriptFun=PKStart` | phải chứa giờ BHD trong bảng `activity_schedule` (2200) |
+
+- **Bot (chỉ đọc)**: `tools/loginprobe/server_timers.go` đối chiếu lúc khởi
+  động; lệch thì in `SERVER_TIMER_MISMATCH` + từng dòng
+  `SERVER_TIMER_MISMATCH_ITEM`. KHÔNG chặn khởi động.
+- **AutoStart (có thể ghi)**: `src/ServerScriptFix.cs` — nút *LỊCH HOẠT ĐỘNG >
+  KHÔI PHỤC SCRIPT SERVER* sửa hai khóa trong `define.lua` và bổ sung mốc thiếu
+  trong `tasklist.ini`, backup `<file>.bak-yyyyMMdd-HHmmss` trước khi ghi.
+  Tổng `TIMER_SIGNUP + TIMER_GAME` phải bằng `duration_minutes` của Tống Kim
+  trong bảng `activity_schedule` (55 phút) — đó là ràng buộc được kiểm tra.

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	goruntime "runtime"
 	"runtime/debug"
 	"sort"
@@ -119,6 +120,28 @@ func configureRuntimeShard(arguments []string) error {
 			if valueErr != nil {
 				return valueErr
 			}
+		// [FIX_DB_AUTOPROVISION 2026-09-06] Đường dẫn file config của server
+		// (GS<n>servercfg.ini). Trong đó có [WebjxDatabase] — connection MySQL
+		// mà chính server đang dùng, và cũng là nguồn DB tài khoản + DB state
+		// của bot. AutoStart biết thư mục server nên truyền thẳng vào đây;
+		// người vận hành không phải khai lại connection ở env nữa.
+		case "--gs-ini", "--server-config":
+			if _, duplicate := seenArguments["--gs-ini"]; duplicate {
+				return errors.New("--gs-ini may only be specified once")
+			}
+			seenArguments["--gs-ini"] = struct{}{}
+			raw, valueErr := readValue()
+			if valueErr != nil {
+				return valueErr
+			}
+			absolute, pathErr := filepath.Abs(strings.TrimSpace(raw))
+			if pathErr != nil {
+				return fmt.Errorf("%s: %w", name, pathErr)
+			}
+			if _, statErr := os.Stat(absolute); statErr != nil {
+				return fmt.Errorf("%s %q: %w", name, absolute, statErr)
+			}
+			runtimeServerConfigPath = absolute
 		default:
 			return fmt.Errorf("unknown argument %q", arguments[position])
 		}

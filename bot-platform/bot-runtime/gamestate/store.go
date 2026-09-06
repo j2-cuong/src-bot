@@ -194,6 +194,31 @@ func migrate(db *sql.DB, config Config, timeout time.Duration) error {
 			return fmt.Errorf("migrate state schema: %w", err)
 		}
 	}
+	// CREATE TABLE IF NOT EXISTS không sửa bảng đã tồn tại, nên mọi thay đổi
+	// KIỂU CỘT phải đi qua đây. Các câu lệnh dưới đây idempotent (MODIFY về
+	// đúng kiểu đích), chạy lại bao nhiêu lần cũng không đổi dữ liệu.
+	for _, statement := range schemaAlterDDL {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		_, err := db.ExecContext(ctx, statement)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("migrate state schema (alter): %w", err)
+		}
+	}
+	for _, column := range schemaColumns {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		var present int
+		err := db.QueryRowContext(ctx,
+			"SELECT COUNT(*) FROM `information_schema`.`COLUMNS` WHERE `TABLE_SCHEMA` = DATABASE() "+
+				"AND `TABLE_NAME` = ? AND `COLUMN_NAME` = ?", column.Table, column.Column).Scan(&present)
+		if err == nil && present == 0 {
+			_, err = db.ExecContext(ctx, column.DDL)
+		}
+		cancel()
+		if err != nil {
+			return fmt.Errorf("migrate state schema (column %s.%s): %w", column.Table, column.Column, err)
+		}
+	}
 	return nil
 }
 

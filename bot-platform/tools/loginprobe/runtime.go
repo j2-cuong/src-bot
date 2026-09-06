@@ -566,43 +566,108 @@ func behaviorConfigFromCode() botbehavior.Config {
 	return botbehavior.EventRolloutConfig()
 }
 
-// loadActivitySchedule loads the only mutable event calendar from beside the
-// executable. Missing, malformed, or widened schedules abort startup.
+// loadActivitySchedule nạp lịch hoạt động — nguồn CHÍNH là bảng
+// activity_schedule trong DB state (xem schedule_db.go). Bảng trống thì gieo
+// hạt từ lịch mặc định nhúng sẵn trong exe, hoặc từ activity-schedule.json nếu
+// ai đó cố tình đặt cạnh exe (đường dành cho dev). Lịch thiếu, sai timezone hay
+// thiếu hoạt động bắt buộc đều CHẶN khởi động — sửa hỏng trong DB thì bot từ
+// chối chạy chứ không chạy với lịch sai.
 func loadActivitySchedule(config *botbehavior.Config) error {
 	if config == nil {
 		return fmt.Errorf("activity schedule: behavior config is nil")
-	}
-	executable, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("activity schedule: resolve executable: %w", err)
 	}
 	fileName := strings.TrimSpace(config.Phase7ScheduleFile)
 	if fileName == "" || filepath.Base(fileName) != fileName {
 		return fmt.Errorf("activity schedule: invalid code-controlled file name %q", fileName)
 	}
+
+	seed, seedSource, err := activityScheduleSeed(fileName)
+	if err != nil {
+		return err
+	}
+
+	store := gameStateStoreVar
+	schedule := seed
+	source := seedSource
+	if store != nil {
+		if _, seedErr := seedScheduleIfEmpty(store, seed, seedSource); seedErr != nil {
+			return fmt.Errorf("activity schedule: gieo hạt vào DB: %w", seedErr)
+		}
+		rows := store.ActivityRules()
+		if len(rows) == 0 {
+			return fmt.Errorf("activity schedule: bảng activity_schedule vẫn trống sau khi gieo hạt")
+		}
+		revision := seed.Revision
+		if stored := strings.TrimSpace(store.ConfigValue(scheduleRevisionConfigKey)); stored != "" {
+			if parsed, parseErr := strconv.ParseUint(stored, 10, 64); parseErr == nil && parsed > 0 {
+				revision = parsed
+			}
+		}
+		timezone := strings.TrimSpace(store.ConfigValue(scheduleTimezoneConfigKey))
+		if timezone == "" {
+			// DB tạo trước bản này chưa lưu timezone: ghi lại một lần cho các
+			// lần sau đọc thẳng từ DB, khỏi phụ thuộc hạt giống.
+			timezone = seed.Timezone
+			store.SetConfig(scheduleTimezoneConfigKey, timezone)
+		}
+		schedule, err = scheduleFromRows(rows, revision, timezone)
+		if err != nil {
+			return fmt.Errorf("activity schedule: dựng lịch từ DB: %w", err)
+		}
+		source = "db:activity_schedule"
+	}
+
+	if err := validateActivitySchedule(schedule, config.Phase7ScheduleTimezone, source); err != nil {
+		return err
+	}
+
+	config.Phase7ScheduleRevision = strconv.FormatUint(schedule.Revision, 10)
+	config.Phase7Schedule = schedule
+	fmt.Printf("PHASE7_SCHEDULE_OK source=%q revision=%d timezone=%q activities=%d sha256=%s\n",
+		source, schedule.Revision, schedule.Timezone, len(schedule.Activities), scheduleDigest(schedule))
+	return nil
+}
+
+// activityScheduleSeed lấy lịch dùng để gieo hạt: file cạnh exe nếu có (dev),
+// còn lại là lịch mặc định nhúng trong exe. Gói phát hành KHÔNG còn kèm file
+// json nữa — dữ liệu đã nằm trong DB.
+func activityScheduleSeed(fileName string) (gsactivity.ScheduleConfig, string, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return gsactivity.ScheduleConfig{}, "", fmt.Errorf("activity schedule: resolve executable: %w", err)
+	}
 	path := filepath.Join(filepath.Dir(executable), fileName)
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("activity schedule %q: %w", path, err)
+	info, statErr := os.Stat(path)
+	if statErr == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= 1<<20 {
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return gsactivity.ScheduleConfig{}, "", fmt.Errorf("read activity schedule %q: %w", path, readErr)
+		}
+		schedule, parseErr := gsactivity.ParseScheduleJSON(data)
+		if parseErr != nil {
+			return gsactivity.ScheduleConfig{}, "", fmt.Errorf("parse activity schedule %q: %w", path, parseErr)
+		}
+		return schedule, path, nil
 	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("activity schedule %q is not a regular file", path)
+	schedule, embedErr := embeddedScheduleSeed()
+	if embedErr != nil {
+		return gsactivity.ScheduleConfig{}, "", embedErr
 	}
-	if info.Size() <= 0 || info.Size() > 1<<20 {
-		return fmt.Errorf("activity schedule %q has invalid size %d", path, info.Size())
+	return schedule, "embedded", nil
+}
+
+// validateActivitySchedule giữ nguyên bộ kiểm tra fail-closed của bản đọc file:
+// đúng timezone, chỉ bật các hoạt động được hỗ trợ, và đủ ba hoạt động bắt buộc.
+func validateActivitySchedule(schedule gsactivity.ScheduleConfig, requiredTimezone, source string) error {
+	if schedule.Revision == 0 {
+		return fmt.Errorf("activity schedule %q has no revision", source)
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return fmt.Errorf("read activity schedule %q: %w", path, err)
-	}
-	schedule, err := gsactivity.ParseScheduleJSON(data)
-	if err != nil {
-		return fmt.Errorf("parse activity schedule %q: %w", path, err)
-	}
-	if strings.TrimSpace(schedule.Timezone) == "" ||
-		schedule.Timezone != config.Phase7ScheduleTimezone {
+	if strings.TrimSpace(schedule.Timezone) == "" || schedule.Timezone != requiredTimezone {
 		return fmt.Errorf("activity schedule %q timezone %q does not match required %q",
-			path, schedule.Timezone, config.Phase7ScheduleTimezone)
+			source, schedule.Timezone, requiredTimezone)
+	}
+	if err := schedule.Validate(); err != nil {
+		return fmt.Errorf("activity schedule %q: %w", source, err)
 	}
 	required := map[gsactivity.ActivityID]bool{
 		gsactivity.ActivityWorldBoss:   false,
@@ -620,21 +685,15 @@ func loadActivitySchedule(config *botbehavior.Config) error {
 			continue
 		}
 		if _, allowed := required[group]; !allowed {
-			return fmt.Errorf("activity schedule %q enables unsupported activity %q", path, activity.Activity)
+			return fmt.Errorf("activity schedule %q enables unsupported activity %q", source, activity.Activity)
 		}
 		required[group] = true
 	}
 	for activity, enabled := range required {
 		if !enabled {
-			return fmt.Errorf("activity schedule %q does not enable required activity %q", path, activity)
+			return fmt.Errorf("activity schedule %q does not enable required activity %q", source, activity)
 		}
 	}
-	config.Phase7ScheduleFile = path
-	config.Phase7ScheduleRevision = strconv.FormatUint(schedule.Revision, 10)
-	config.Phase7Schedule = schedule
-	digest := sha256.Sum256(data)
-	fmt.Printf("PHASE7_SCHEDULE_OK file=%q revision=%d timezone=%q sha256=%x\n",
-		path, schedule.Revision, schedule.Timezone, digest[:])
 	return nil
 }
 

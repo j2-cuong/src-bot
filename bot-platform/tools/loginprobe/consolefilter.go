@@ -95,6 +95,23 @@ func consoleLineAllowed(line string) bool {
 	// nhịp Tick) nên không tính là "spam" mà bản lọc này được lập ra để chặn.
 	case "ACCOUNT_CONNECT_START", "RECONNECT_SCHEDULED":
 		return true
+	// [FIX_DB_AUTOPROVISION 2026-09-06] Mỗi dòng chỉ in MỘT LẦN lúc khởi động và
+	// trả lời đúng câu hỏi "bot đang vào DB bằng tài khoản nào" — thiếu nó thì
+	// lúc DB trục trặc phải đoán. Không phải log theo nhịp Tick nên không spam.
+	case "ACCOUNT_DB_SOURCE", "DB_AUTOPROVISION_OK":
+		return true
+	// [FIX_SCHEDULE_FROM_DB 2026-09-06] Lịch hoạt động nay lấy từ DB: hai dòng
+	// một-lần này là bằng chứng DUY NHẤT cho biết bot đang chạy theo lịch nào
+	// (nguồn, revision, chữ ký) — thiếu thì sửa giờ trong AutoStart xong không
+	// có cách nào biết bot đã nhận hay chưa.
+	case "PHASE7_SCHEDULE_OK", "GAMESTATE_SCHEDULE_SEED_OK":
+		return true
+	// [FIX_SERVER_TIMER_CHECK 2026-09-06] Một dòng lúc khởi động, và
+	// [FIX_ACTIVITY_JOIN_MARK] một dòng mỗi lần vào/nghỉ hoạt động — thưa, và
+	// đúng cái vận hành cần thấy để biết bot có đi hoạt động hay không.
+	case "SERVER_TIMER_OK", "ACTIVITY_JOIN_MARK",
+		"ACTIVITY_TRAFFIC_PAUSED", "ACTIVITY_TRAFFIC_RESUMED":
+		return true
 	}
 	return false
 }
