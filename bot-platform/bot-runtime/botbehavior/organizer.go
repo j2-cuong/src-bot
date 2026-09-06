@@ -1004,21 +1004,31 @@ func (o *Organizer) TickForTask(taskID TaskID, now time.Time) bool {
 			switch {
 			case plan.KinMutation.Kind == organization.KinMutationCreate:
 				fenceKind = gameStateFenceKinCreate
-				if o.beginFenceBestEffort(gameStateFenceKinCreate) {
-					o.log.Event("ORG_FENCE_BEGIN", "fence", gameStateFenceKinCreate,
-						"plan_state", plan.State)
-				}
 			case plan.TongMutation.Kind == organization.TongMutationCreate ||
 				plan.TongMutation.Kind == organization.TongMutationInvite:
 				fenceKind = gameStateFenceTongJoin
-				if o.beginFenceBestEffort(gameStateFenceTongJoin) {
-					o.log.Event("ORG_FENCE_BEGIN", "fence", gameStateFenceTongJoin,
-						"plan_state", plan.State)
-				}
 			}
 			if fenceKind != "" && gameStateStore() != nil {
-				// DB lỗi thì giữ plan, không phát gói một-lần khi chưa có PENDING.
-				if !o.beginFenceBestEffort(fenceKind) {
+				// [FIX_FENCE_LIVENESS 2026-09-06] Một lượt BeginOp duy nhất.
+				// Bản cũ gọi beginFenceBestEffort HAI lần cho cùng một fence
+				// (một lần để log, một lần để gate) — hai round-trip MySQL đồng
+				// bộ trên đường phát gói.
+				//
+				// recordBlocked = DB đã có fence cũ (COMPLETED/PENDING). Điểm
+				// gọi này chỉ tới được khi organization plan nói tộc/bang CHƯA
+				// tồn tại theo ảnh chụp server, nên bằng chứng thắng bản ghi:
+				// đi tiếp, đừng treo nghi thức lập tộc/bang vĩnh viễn.
+				ok, recordBlocked := gameStateBeginFenceRoleDetailed(o.role, fenceKind)
+				switch {
+				case ok:
+					o.log.Event("ORG_FENCE_BEGIN", "fence", fenceKind,
+						"plan_state", plan.State)
+				case recordBlocked:
+					o.log.Event("ORG_FENCE_EVIDENCE_OVERRIDE", "fence", fenceKind,
+						"plan_state", plan.State,
+						"reason", "db_record_says_done_but_server_evidence_says_pending")
+				default:
+					// DB lỗi thì giữ plan, không phát gói một-lần khi chưa có PENDING.
 					return true
 				}
 			}

@@ -32,6 +32,21 @@ Env `BOT_GS_INI` khai báo đường dẫn ini (thiếu thì tự quét thư m�
 `state_permanent`, `state_monthly`, `state_daily`, `state_hourly`,
 `pending_op`, `activity_schedule`.
 
+### ⚠️ 2.0 MySQL của server là 5.5.15 — bốn ràng buộc BẮT BUỘC
+
+Đo trực tiếp trên DB server ngày 2026-09-06 (`SELECT VERSION()` → `5.5.15`).
+Cả bốn điều dưới đây đã LÀM CHẾT code thật, không phải lo xa:
+
+| Ràng buộc | Hậu quả nếu vi phạm | Cách làm đúng |
+|---|---|---|
+| Mỗi bảng chỉ **MỘT** cột `TIMESTAMP` có `DEFAULT CURRENT_TIMESTAMP` / `ON UPDATE CURRENT_TIMESTAMP` | `Error 1293` → `CREATE TABLE` fail → `Open` fail → **cả tiến trình fleet chết lúc khởi động** | Cột thời gian thứ hai là `DATETIME NULL`, INSERT tự ghi `NOW()`. `ON DUPLICATE KEY UPDATE` không đụng vào ⇒ vẫn idempotent |
+| **Không có kiểu `JSON`** (từ 5.7.8) | `Error 1064` khi tạo `state_daily` | Dùng `TEXT`, encode/decode bằng `encoding/json` trong Go |
+| **Không có `JSON_SET()`** | Mọi ghi `state_daily.extra` lỗi vĩnh viễn, queue park op | Merge map trong Go (`SetDailyExtra`) rồi ghi trọn cột |
+| **Không nhận phần lẻ giây** (fractional seconds từ 5.6.4) | `Error 1292 Incorrect datetime value` cho MỌI ghi `state_hourly`/`state_monthly` ⇒ cường hóa / sửa đồ / tẩy pk / check hành trang / trận pháp / phi phong **không bao giờ được lưu**, chu kỳ 3 tiếng đếm lại từ đầu sau mỗi restart | `sqlSecond()` (`store.go`) cắt `Truncate(time.Second)` trước khi ghi, cắt cả ở cache RAM để hai bên khớp |
+
+**Cách kiểm chứng trước khi tin:** chạy toàn bộ `schemaDDL` vào một schema tạm
+trên DB THẬT rồi `DROP DATABASE`. Đừng suy luận "SQL chuẩn thì chạy được".
+
 **Nguyên tắc vận hành:**
 - ĐỌC luôn đi qua RAM cache nạp lúc `Open` (permanent/monthly/hourly/kin/tong/
   activity/config toàn bộ; daily theo role hydrate lúc login). Đường nóng của
@@ -244,6 +259,12 @@ mỗi thay đổi hành trang sinh thêm vòng xin ảnh chụp).
 
 - `BOT_GS_INI` — đường dẫn `GS1servercfg.ini` (MỚI, đã vào allowlist
   `main.go` + `loginprobe.env.example`).
+- `BOT_GS_STATE_OPTIONAL` — **[FIX_GAMESTATE_OPTIONAL 2026-09-06]** mặc định
+  `false`. `true` cho phép chạy KHI DB state hỏng (log `GAMESTATE_DEGRADED`,
+  tiến độ KHÔNG được lưu). Chỉ dùng lúc sự cố, không phải cấu hình thường trực.
+  Lỗi khởi động nay đi kèm `STARTUP_ERROR_HINT` nói rõ phải sửa gì
+  (`tools/loginprobe/startup_hint.go`) — vì mở bằng double-click thì cửa sổ
+  đóng ngay, không ai đọc kịp lỗi driver MySQL nguyên văn.
 - Các khoá DB/shard/fleet cũ giữ nguyên; chỉ khoá trong allowlist
   `localEnvironmentKeyAllowed` mới có hiệu lực từ `loginprobe.env`.
 

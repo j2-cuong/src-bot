@@ -78,14 +78,31 @@ func (b *Bot) gameStateBeginFence(kind string) bool {
 // không cầm *Bot (Onboarder, Organizer). Ghi lỗi trả false; best-effort caller
 // chỉ log, caller bắt buộc hàng rào thì phải bỏ lượt gửi.
 func gameStateBeginFenceRole(role, kind string) bool {
+	ok, _ := gameStateBeginFenceRoleDetailed(role, kind)
+	return ok
+}
+
+// gameStateBeginFenceRoleDetailed dựng hàng rào và nói rõ VÌ SAO thất bại.
+//
+// [FIX_FENCE_LIVENESS 2026-09-06] Trả thêm `recordBlocked`:
+//   - true  → DB đã có bản ghi fence (COMPLETED, hoặc PENDING sót của lần chạy
+//     trước). Đây KHÔNG phải lỗi hạ tầng. Caller nào chỉ tới được đây nhờ bằng
+//     chứng server (snapshot nói bước đó chưa xong) thì được đi tiếp — nếu
+//     không, một bản ghi cũ sẽ khóa cứng FSM vĩnh viễn.
+//   - false → không có store, hoặc MySQL đang lỗi. Caller bắt buộc hàng rào
+//     phải bỏ lượt gửi và thử lại nhịp sau.
+func gameStateBeginFenceRoleDetailed(role, kind string) (ok bool, recordBlocked bool) {
 	store := gameStateStore()
 	if store == nil || role == "" {
-		return false
+		return false, false
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	_, err := store.BeginOp(ctx, role, kind, "")
-	return err == nil
+	if err == nil {
+		return true, false
+	}
+	return false, gamestate.OpBlockedByRecord(err)
 }
 
 // gameStateCompleteFence đánh dấu hàng rào đã ACK thành công (nền).

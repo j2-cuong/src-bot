@@ -25,6 +25,19 @@ const activityTrafficPollInterval = 30 * time.Second
 // gameStateFlushTimeout là hạn chờ flush persistence queue khi tắt app.
 const gameStateFlushTimeout = 10 * time.Second
 
+// gameStateOptional cho phép chạy KHÔNG có DB state. Mặc định tắt: luật core
+// §4 bắt state lâu dài phải nằm trong MySQL, và chạy không DB thì các bước
+// một-lần (nhập môn, ngũ hành ấn, lập tộc) có thể bị làm lại sau restart.
+// Chỉ bật khi DB đang hỏng mà vận hành vẫn cần bot online.
+func gameStateOptional() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("BOT_GS_STATE_OPTIONAL"))) {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
+
 // resolveGameStateIniPath tìm file ini chứa [WebjxDatabase]:
 // 1) env BOT_GS_INI (đường dẫn khai báo trực tiếp, theo yêu cầu vận hành);
 // 2) quét các thư mục Gameserver đã biết (cùng logic với resolveLuaCommandDirectory).

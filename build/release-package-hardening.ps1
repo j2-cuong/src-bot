@@ -27,6 +27,9 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+# [FIX_BUILD 2026-09-06] Windows PowerShell có thể chỉ auto-load binary cmdlet của
+# Utility trước các script function; import tường minh để checksum luôn tồn tại.
+Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop
 $script:SensitiveSettingNamePattern = '(?i)(?:PASSWORD|PASSPHRASE|PASS|SECRET|TOKEN|PRIVATE_KEY|API_KEY|AUTH|CREDENTIAL|COOKIE|DSN)'
 $script:ArchiveNamePattern = '^(?:runtime-backup|stale-package|failed-package)-(?<stamp>\d{8}-\d{6}-\d{7})$'
 

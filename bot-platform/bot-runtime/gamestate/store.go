@@ -282,10 +282,16 @@ func (store *Store) loadMonthly(ctx context.Context) error {
 }
 
 func (store *Store) loadHourly(ctx context.Context) error {
+	// [FIX_MYSQL55_SCAN 2026-09-06] LỖI ĐÃ SỬA: bản cũ dùng
+	// COALESCE(`cột`, '1970-01-01'). MySQL gộp TIMESTAMP với chuỗi thành kiểu
+	// CHUỖI, driver trả []byte, Scan vào time.Time nổ
+	// "unsupported Scan, storing driver.Value type []uint8 into type *time.Time"
+	// → loadCacheAll fail → Open fail → cả tiến trình fleet chết lúc khởi động.
+	// Đọc thẳng cột NULL và quy đổi trong Go: đúng ở mọi phiên bản MySQL.
 	rows, err := store.db.QueryContext(ctx,
-		"SELECT `role_name`, COALESCE(`last_enhance_at`, '1970-01-01'), COALESCE(`last_level_check_at`, '1970-01-01'), "+
-			"`last_level_seen`, COALESCE(`last_repair_at`, '1970-01-01'), COALESCE(`last_pkreset_at`, '1970-01-01'), "+
-			"COALESCE(`last_inventory_check_at`, '1970-01-01') FROM `state_hourly`")
+		"SELECT `role_name`, `last_enhance_at`, `last_level_check_at`, "+
+			"`last_level_seen`, `last_repair_at`, `last_pkreset_at`, "+
+			"`last_inventory_check_at` FROM `state_hourly`")
 	if err != nil {
 		return fmt.Errorf("cache hourly states: %w", err)
 	}
@@ -295,13 +301,44 @@ func (store *Store) loadHourly(ctx context.Context) error {
 	for rows.Next() {
 		var role string
 		var state HourlyState
-		if err := rows.Scan(&role, &state.LastEnhance, &state.LastLevelCheck, &state.LastLevelSeen,
-			&state.LastRepair, &state.LastPKReset, &state.LastInventoryCheck); err != nil {
+		var enhance, levelCheck, repair, pkReset, inventory sql.NullTime
+		if err := rows.Scan(&role, &enhance, &levelCheck, &state.LastLevelSeen,
+			&repair, &pkReset, &inventory); err != nil {
 			return fmt.Errorf("scan hourly state: %w", err)
 		}
+		state.LastEnhance = nullTimeValue(enhance)
+		state.LastLevelCheck = nullTimeValue(levelCheck)
+		state.LastRepair = nullTimeValue(repair)
+		state.LastPKReset = nullTimeValue(pkReset)
+		state.LastInventoryCheck = nullTimeValue(inventory)
 		store.hourly[strings.ToLower(role)] = state
 	}
 	return rows.Err()
+}
+
+// nullTimeValue quy đổi cột NULL thành time.Time zero — mọi chỗ so sánh
+// "đã làm chưa" trong botbehavior đều dùng IsZero()/Before() nên zero là
+// đúng ngữ nghĩa "chưa từng làm".
+func nullTimeValue(value sql.NullTime) time.Time {
+	if !value.Valid {
+		return time.Time{}
+	}
+	return value.Time
+}
+
+// sqlSecond cắt phần lẻ giây trước khi ghi thời gian xuống MySQL.
+//
+// [FIX_MYSQL55_FRACTIONAL 2026-09-06] LỖI ĐÃ SỬA: driver serialize time.Time
+// kèm nanosecond ("2026-09-06 03:21:31.7278502"), còn MySQL 5.5 chỉ hỗ trợ
+// giây nguyên (fractional seconds vào từ 5.6.4). Kết quả trên DB thật là
+// Error 1292 "Incorrect datetime value" cho MỌI lượt ghi state_hourly và
+// state_monthly — queue retry 8 lần rồi park op lại, tức cường hóa / sửa đồ /
+// tẩy pk / check hành trang / trận pháp / phi phong KHÔNG BAO GIỜ được lưu, và
+// chu kỳ 3 tiếng đếm lại từ đầu sau mỗi lần restart tiến trình.
+//
+// Cắt luôn ở cả cache RAM để so sánh trong phiên khớp đúng giá trị đã ghi.
+func sqlSecond(value time.Time) time.Time {
+	return value.Truncate(time.Second)
 }
 
 func (store *Store) loadKinTong(ctx context.Context) error {
@@ -828,6 +865,13 @@ func (store *Store) SetDailyExtra(role, day, key string, value int32) {
 	}
 	state.Extra[key] = value
 	store.daily[role][day] = state
+	// [FIX_MYSQL55_JSON 2026-09-06] LỖI ĐÃ SỬA: bản cũ merge bằng JSON_SET() —
+	// hàm này chỉ có từ MySQL 5.7, còn DB của server là 5.5 nên mọi lượt ghi
+	// daily extra đều lỗi và bị queue retry vô hạn. Nay merge NGAY TRONG Go
+	// rồi ghi trọn cột: cache đã là nguồn đầy đủ của (role, day) trong tiến
+	// trình này, và mỗi role chỉ do một shard sở hữu nên không có ghi đè chéo.
+	// Vẫn idempotent: retry ghi lại đúng cùng một snapshot.
+	snapshot := encodeExtraJSON(state.Extra)
 	store.mu.Unlock()
 
 	store.queue.enqueue(writeOp{
@@ -835,9 +879,8 @@ func (store *Store) SetDailyExtra(role, day, key string, value int32) {
 		apply: func(ctx context.Context, db *sql.DB) error {
 			_, err := db.ExecContext(ctx,
 				"INSERT INTO `state_daily` (`role_name`, `day`, `extra`) VALUES (?, ?, ?) "+
-					"ON DUPLICATE KEY UPDATE `extra` = JSON_SET(COALESCE(`extra`, '{}'), ?, ?)",
-				role, day, encodeExtraJSON(map[string]int32{key: value}),
-				"$."+jsonEscapeKey(key), value)
+					"ON DUPLICATE KEY UPDATE `extra` = VALUES(`extra`)",
+				role, day, snapshot)
 			if err != nil {
 				return fmt.Errorf("set daily extra %s/%s/%s: %w", role, day, key, err)
 			}
@@ -852,7 +895,8 @@ func (store *Store) MarkMonthly(role, item string, at time.Time, validity time.D
 		return
 	}
 	role = strings.ToLower(strings.TrimSpace(role))
-	expires := at.Add(validity)
+	at = sqlSecond(at)
+	expires := sqlSecond(at.Add(validity))
 	store.mu.Lock()
 	if store.monthly[role] == nil {
 		store.monthly[role] = make(map[string]MonthlyRecord)
@@ -882,6 +926,7 @@ func (store *Store) MarkHourly(role, column string, at time.Time) {
 		return
 	}
 	role = strings.ToLower(strings.TrimSpace(role))
+	at = sqlSecond(at)
 	store.mu.Lock()
 	state := store.hourly[role]
 	switch column {
@@ -928,6 +973,7 @@ func (store *Store) SetHourlyLevel(role string, level int32, at time.Time) {
 		return
 	}
 	role = strings.ToLower(strings.TrimSpace(role))
+	at = sqlSecond(at)
 	store.mu.Lock()
 	state := store.hourly[role]
 	state.LastLevelSeen = level
@@ -971,7 +1017,11 @@ func (store *Store) UpsertKin(name, leader string) {
 		desc: "kin:" + name,
 		apply: func(ctx context.Context, db *sql.DB) error {
 			_, err := db.ExecContext(ctx,
-				"INSERT INTO `kin` (`kin_name`, `leader_role`) VALUES (?, ?) "+
+				// [FIX_MYSQL55_SCHEMA 2026-09-06] created_at là DATETIME (MySQL 5.5 chỉ
+				// cho MỘT cột TIMESTAMP tự động mỗi bảng) nên phải tự ghi NOW() lúc
+				// INSERT; ON DUPLICATE KEY UPDATE không đụng vào nên giá trị lập tộc
+				// lần đầu được giữ nguyên và câu lệnh vẫn idempotent.
+				"INSERT INTO `kin` (`kin_name`, `leader_role`, `created_at`) VALUES (?, ?, NOW()) "+
 					"ON DUPLICATE KEY UPDATE `leader_role` = VALUES(`leader_role`)", name, leader)
 			if err != nil {
 				return fmt.Errorf("upsert kin %s: %w", name, err)
@@ -1007,7 +1057,7 @@ func (store *Store) UpsertKinMember(kin, role, office string) {
 		desc: "kin_member:" + kin + ":" + role,
 		apply: func(ctx context.Context, db *sql.DB) error {
 			_, err := db.ExecContext(ctx,
-				"INSERT INTO `kin_member` (`kin_name`, `role_name`, `office`) VALUES (?, ?, ?) "+
+				"INSERT INTO `kin_member` (`kin_name`, `role_name`, `office`, `joined_at`) VALUES (?, ?, ?, NOW()) "+
 					"ON DUPLICATE KEY UPDATE `office` = VALUES(`office`)", kin, role, office)
 			if err != nil {
 				return fmt.Errorf("upsert kin member %s/%s: %w", kin, role, err)
@@ -1073,7 +1123,7 @@ func (store *Store) UpsertTong(name, leader string) {
 		desc: "tong:" + name,
 		apply: func(ctx context.Context, db *sql.DB) error {
 			_, err := db.ExecContext(ctx,
-				"INSERT INTO `tong` (`tong_name`, `leader_role`) VALUES (?, ?) "+
+				"INSERT INTO `tong` (`tong_name`, `leader_role`, `created_at`) VALUES (?, ?, NOW()) "+
 					"ON DUPLICATE KEY UPDATE `leader_role` = VALUES(`leader_role`)", name, leader)
 			if err != nil {
 				return fmt.Errorf("upsert tong %s: %w", name, err)
@@ -1106,7 +1156,7 @@ func (store *Store) UpsertTongKin(tong, kin, office string) {
 		desc: "tong_kin:" + tong + ":" + kin,
 		apply: func(ctx context.Context, db *sql.DB) error {
 			_, err := db.ExecContext(ctx,
-				"INSERT INTO `tong_kin` (`tong_name`, `kin_name`, `office`) VALUES (?, ?, ?) "+
+				"INSERT INTO `tong_kin` (`tong_name`, `kin_name`, `office`, `joined_at`) VALUES (?, ?, ?, NOW()) "+
 					"ON DUPLICATE KEY UPDATE `office` = VALUES(`office`)", tong, kin, office)
 			if err != nil {
 				return fmt.Errorf("upsert tong kin %s/%s: %w", tong, kin, err)

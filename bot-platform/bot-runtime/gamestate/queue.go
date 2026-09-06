@@ -239,13 +239,35 @@ func (q *writeQueue) lastErrSnapshot() error {
 // xây dựng truy vấn sai, không phải lỗi vận hành.
 var errOpDiscarded = errors.New("gamestate: op will never succeed")
 
-// [FIX_PENDING_COMPLETED_GUARD 2026-09-05] errOpAlreadyCompleted chặn việc gửi lại hành động một-lần sau khi fence đã
+// [FIX_PENDING_COMPLETED_GUARD 2026-09-05] ErrOpAlreadyCompleted chặn việc gửi lại hành động một-lần sau khi fence đã
 // nhận ACK nhưng process chết trước khi mirror state nghiệp vụ.
-var errOpAlreadyCompleted = errors.New("gamestate: op already completed")
+//
+// [FIX_FENCE_LIVENESS 2026-09-06] Hai sentinel này được XUẤT ra ngoài package:
+// caller cần phân biệt "DB nói đã xong" với "DB đang hỏng". Trước đây cả hai
+// đều rơi về một `false` duy nhất, và FSM onboarding coi mọi false là chặn —
+// một fence COMPLETED trong DB nhưng bằng chứng server nói CHƯA làm được thì
+// bot kẹt vĩnh viễn ở state đó, không có log, không có đường thoát.
+var ErrOpAlreadyCompleted = errors.New("gamestate: op already completed")
 
-// errOpPendingRecovery chặn việc gửi lại hành động một-lần khi fence PENDING
+// ErrOpPendingRecovery chặn việc gửi lại hành động một-lần khi fence PENDING
 // đã tồn tại từ lần chạy trước; caller phải đối soát bằng chứng server.
-var errOpPendingRecovery = errors.New("gamestate: op pending recovery")
+var ErrOpPendingRecovery = errors.New("gamestate: op pending recovery")
+
+// errOpAlreadyCompleted/errOpPendingRecovery giữ tên cũ cho code trong package.
+var (
+	errOpAlreadyCompleted = ErrOpAlreadyCompleted
+	errOpPendingRecovery  = ErrOpPendingRecovery
+)
+
+// OpBlockedByRecord báo lỗi của BeginOp có phải là "bản ghi fence đã tồn tại"
+// (đã COMPLETED hoặc PENDING sót lại) hay không — khác hẳn lỗi hạ tầng như
+// MySQL sập. Caller nào chỉ tới được điểm gọi nhờ BẰNG CHỨNG server (ví dụ
+// snapshot báo nFaction == 0 nên chắc chắn chưa nhập môn) thì được phép đi
+// tiếp khi hàm này trả true: bằng chứng thắng bản ghi cũ, đúng luật core §5
+// "đối soát bằng bằng chứng hồ sơ từ game server".
+func OpBlockedByRecord(err error) bool {
+	return errors.Is(err, ErrOpAlreadyCompleted) || errors.Is(err, ErrOpPendingRecovery)
+}
 
 // Flush đóng hàng đợi nhận op mới và chờ mọi op đã nhận được ghi xong (hoặc
 // hết giờ). Gọi đúng một lần khi tắt app, TRƯỚC khi đóng connection DB.
@@ -311,8 +333,10 @@ const (
 // lại từ đầu.
 func insertPendingOpSync(ctx context.Context, db *sql.DB, dedupKey, role, kind, payload string) error {
 	_, err := db.ExecContext(ctx,
-		"INSERT INTO `pending_op` (`dedup_key`, `role_name`, `op_kind`, `payload`, `status`) "+
-			"VALUES (?, ?, ?, ?, ?) "+
+		// [FIX_MYSQL55_SCHEMA 2026-09-06] created_at đổi sang DATETIME nên phải tự
+		// ghi NOW(); loadPendingOps ORDER BY created_at dựa vào cột này.
+		"INSERT INTO `pending_op` (`dedup_key`, `role_name`, `op_kind`, `payload`, `status`, `created_at`) "+
+			"VALUES (?, ?, ?, ?, ?, NOW()) "+
 			"ON DUPLICATE KEY UPDATE `status` = IF(`status` = 'COMPLETED', `status`, VALUES(`status`)), "+
 			"`updated_at` = CURRENT_TIMESTAMP",
 		dedupKey, role, kind, payload, pendingStatusPending)

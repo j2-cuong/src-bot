@@ -75,6 +75,9 @@ func localEnvironmentKeyAllowed(key string) bool {
 		// — nguồn connection MySQL cho state lâu dài của bot. Đây là khóa TRIỂN
 		// KHAI (đường dẫn file), không phải hành vi FSM, đúng phạm vi allowlist.
 		"BOT_GS_INI",
+		// [FIX_GAMESTATE_OPTIONAL 2026-09-06] Công tắc chạy suy giảm khi DB
+		// state hỏng. Khóa TRIỂN KHAI (có/không dùng DB), không phải hành vi FSM.
+		"BOT_GS_STATE_OPTIONAL",
 		"BOT_GAMESERVER_DIR", "BOT_LICENSE_DIR",
 		"BOT_SHARD_COUNT", "BOT_SHARD_INDEX", "BOT_ADMIN_BASE_PORT",
 		// Số nhân vật là ĐẦU VÀO CHẨN ĐOÁN của botlog, không phải hành vi FSM:
@@ -127,7 +130,7 @@ func main() {
 			return
 		}
 		if err := configureRuntimeShard(os.Args[1:]); err != nil {
-			fmt.Fprintf(os.Stderr, "STARTUP_ERROR error=%q\n", clean(err))
+			reportStartupError(err)
 			os.Exit(2)
 		}
 		shardConfigured = true
@@ -136,24 +139,24 @@ func main() {
 	loadLocalEnvironment()
 	if !shardConfigured {
 		if err := configureRuntimeShard(nil); err != nil {
-			fmt.Fprintf(os.Stderr, "STARTUP_ERROR error=%q\n", clean(err))
+			reportStartupError(err)
 			os.Exit(2)
 		}
 	}
 	if err := openRuntimeLicense(); err != nil {
-		fmt.Fprintf(os.Stderr, "STARTUP_ERROR error=%q\n", clean(err))
+		reportStartupError(err)
 		os.Exit(2)
 	}
 	defer closeRuntimeLicense()
 	defer closeMachineBotCap()
 	stopPprof, err := startPprofListener()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "STARTUP_ERROR error=%q\n", clean(err))
+		reportStartupError(err)
 		os.Exit(2)
 	}
 	defer stopPprof()
 	if err := runApplication(); err != nil {
-		fmt.Fprintf(os.Stderr, "STARTUP_ERROR error=%q\n", clean(err))
+		reportStartupError(err)
 		os.Exit(2)
 	}
 }

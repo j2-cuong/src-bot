@@ -118,9 +118,21 @@ func runApplication() error {
 	// state nhân vật đã bị client xóa. Xem gamestate.go.
 	stateStore, err := openGameStateStore(runtimeShardConfig.Index)
 	if err != nil {
-		return fmt.Errorf("open game state store: %w", err)
+		// [FIX_GAMESTATE_OPTIONAL 2026-09-06] Mặc định vẫn là LỖI CHẾT: luật core
+		// §4 nói state lâu dài phải nằm trong MySQL, chạy không DB thì các bước
+		// một-lần có thể bị làm lại. Nhưng phải nói rõ phải sửa gì (xem
+		// startup_hint.go) và phải có đường thoát cho vận hành khi DB đang hỏng
+		// mà vẫn cần bot chạy — BOT_GS_STATE_OPTIONAL=true.
+		if !gameStateOptional() {
+			return fmt.Errorf("open game state store: %w", err)
+		}
+		fmt.Fprintf(os.Stderr, "GAMESTATE_DEGRADED error=%q hint=%q\n", clean(err),
+			"BOT_GS_STATE_OPTIONAL=true — chạy KHÔNG có DB state: tiến độ ngày/giờ/vĩnh viễn KHÔNG được lưu")
 	}
 	defer func() {
+		if stateStore == nil {
+			return
+		}
 		// Flush persistence queue TRƯỚC khi đóng connection DB: mọi cập nhật
 		// tiến trình đang chờ phải xuống đích khi tắt app bình thường.
 		flushCtx, flushCancel := context.WithTimeout(context.Background(), gameStateFlushTimeout)
@@ -300,7 +312,10 @@ func runApplication() error {
 	go runTeamStatusWriter(ctx, queueDirectory)
 	go runDesiredReconciler(ctx, controller)
 	// Poller 30 giây: hỏi DB (cache RAM) sắp tới hoạt động gì để các lane nhường.
-	go runGameStateCalendarPoller(ctx, stateStore)
+	// Chạy chế độ suy giảm (không DB state) thì không có gì để hỏi.
+	if stateStore != nil {
+		go runGameStateCalendarPoller(ctx, stateStore)
+	}
 	if bridgeClient != nil {
 		go bridgeClient.Run(ctx)
 	}

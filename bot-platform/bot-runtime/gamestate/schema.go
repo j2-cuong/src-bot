@@ -80,7 +80,7 @@ var schemaDDL = []string{
 	"CREATE TABLE IF NOT EXISTS `kin` (" +
 		"`kin_name` VARCHAR(32) NOT NULL, " +
 		"`leader_role` VARCHAR(32) NOT NULL DEFAULT '', " +
-		"`created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, " +
+		"`created_at` DATETIME NULL DEFAULT NULL, " +
 		"`updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, " +
 		"PRIMARY KEY (`kin_name`)" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
@@ -89,7 +89,7 @@ var schemaDDL = []string{
 		"`kin_name` VARCHAR(32) NOT NULL, " +
 		"`role_name` VARCHAR(32) NOT NULL, " +
 		"`office` VARCHAR(16) NOT NULL DEFAULT 'member', " +
-		"`joined_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, " +
+		"`joined_at` DATETIME NULL DEFAULT NULL, " +
 		"`updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, " +
 		"PRIMARY KEY (`kin_name`, `role_name`)" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
@@ -105,7 +105,7 @@ var schemaDDL = []string{
 	"CREATE TABLE IF NOT EXISTS `tong` (" +
 		"`tong_name` VARCHAR(32) NOT NULL, " +
 		"`leader_role` VARCHAR(32) NOT NULL DEFAULT '', " +
-		"`created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, " +
+		"`created_at` DATETIME NULL DEFAULT NULL, " +
 		"`updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, " +
 		"PRIMARY KEY (`tong_name`)" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
@@ -114,7 +114,7 @@ var schemaDDL = []string{
 		"`tong_name` VARCHAR(32) NOT NULL, " +
 		"`kin_name` VARCHAR(32) NOT NULL, " +
 		"`office` VARCHAR(16) NOT NULL DEFAULT 'kin', " +
-		"`joined_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, " +
+		"`joined_at` DATETIME NULL DEFAULT NULL, " +
 		"`updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, " +
 		"PRIMARY KEY (`tong_name`, `kin_name`)" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
@@ -153,7 +153,7 @@ var schemaDDL = []string{
 		"`milestone_value` INT NOT NULL DEFAULT 0," +
 		"`youlong_done` INT NOT NULL DEFAULT 0," +
 		"`youlong_carry` INT NOT NULL DEFAULT 0," +
-		"`extra` JSON NULL," +
+		"`extra` TEXT NULL," +
 		"`updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, " +
 		"PRIMARY KEY (`role_name`, `day`)" +
 		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
@@ -176,7 +176,7 @@ var schemaDDL = []string{
 		"`op_kind` VARCHAR(64) NOT NULL, " +
 		"`payload` TEXT NULL, " +
 		"`status` VARCHAR(16) NOT NULL DEFAULT 'PENDING', " +
-		"`created_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, " +
+		"`created_at` DATETIME NULL DEFAULT NULL, " +
 		"`updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, " +
 		"PRIMARY KEY (`dedup_key`), " +
 		"KEY `idx_pending_role_status` (`role_name`, `status`)" +

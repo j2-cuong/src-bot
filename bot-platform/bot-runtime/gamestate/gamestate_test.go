@@ -98,9 +98,6 @@ func TestExtraJSONRoundTrip(t *testing.T) {
 	if decodeExtraJSON("") == nil || decodeExtraJSON("null") == nil {
 		t.Fatal("empty/null must decode to empty map, never nil")
 	}
-	if key := jsonEscapeKey(`a"b\c`); key != `"a\"b\\c"` {
-		t.Fatalf("unexpected escaped key %q", key)
-	}
 }
 
 func TestPermanentColumnValid(t *testing.T) {

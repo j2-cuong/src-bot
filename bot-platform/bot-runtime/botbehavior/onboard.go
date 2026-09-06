@@ -296,6 +296,10 @@ type Onboarder struct {
 	granter      ItemGranter
 	role         string
 	fenceBlocked bool
+	// fenceBlockedSince là lúc hàng rào bắt đầu bị chặn vì LỖI HẠ TẦNG (MySQL
+	// sập). Có mốc này thì onboarding không đứng im vô hạn khi DB hỏng lâu:
+	// quá fenceBlockTimeout là đi tiếp kèm log lớn. Xem waitFence.
+	fenceBlockedSince time.Time
 	// signetRequested / signetRequestedAt nhớ một lần xin duy nhất cho mỗi phiên.
 	signetRequested   bool
 	signetRequestedAt time.Time
@@ -631,6 +635,11 @@ const (
 	// khác được.
 	onboardExternalPoll = taskPollInterval
 
+	// fenceBlockTimeout là hạn chịu đựng khi hàng rào PENDING không ghi được vì
+	// LỖI HẠ TẦNG (MySQL sập). Quá hạn thì onboarding đi tiếp không hàng rào:
+	// mất một lớp đối soát crash còn hơn cả dàn nhân vật đứng im vô thời hạn.
+	fenceBlockTimeout = 5 * time.Minute
+
 	// onboardThrottleJitter giãn các lần thử lại sau khi bị trần gói chặn.
 	//
 	// Cần jitter vì ở quy mô vài trăm nhân vật, một mốc lùi CỐ ĐỊNH khiến mọi
@@ -666,9 +675,21 @@ func (o *Onboarder) NextStepAt(now time.Time) (time.Time, bool) {
 		return now.Add(onboardExternalPoll), false
 	}
 	if o.fenceBlocked {
-		if o.beginPermanentFence(o.state) {
+		switch {
+		case o.beginPermanentFence(o.state):
 			o.fenceBlocked = false
-		} else {
+			o.fenceBlockedSince = time.Time{}
+		case !o.fenceBlockedSince.IsZero() && now.Sub(o.fenceBlockedSince) >= fenceBlockTimeout:
+			// [FIX_FENCE_LIVENESS 2026-09-06] MySQL sập lâu thì cả dàn nhân vật
+			// đứng im ở bước onboarding — tệ hơn nhiều so với việc mất một lớp
+			// đối soát crash. Quá hạn thì đi tiếp và ghi log LỚN để vận hành
+			// biết chính xác nhân vật nào chạy mà chưa có hàng rào.
+			o.log.Event("ONBOARD_FENCE_BLOCK_TIMEOUT", "state", o.state.name(),
+				"blocked_for", now.Sub(o.fenceBlockedSince).Round(time.Second).String(),
+				"policy", "proceed_without_fence_db_unavailable")
+			o.fenceBlocked = false
+			o.fenceBlockedSince = time.Time{}
+		default:
 			return now.Add(onboardExternalPoll), false
 		}
 	}
@@ -3200,6 +3221,13 @@ func (o *Onboarder) advance(now time.Time, next onboardState) {
 	// không có DB thì bot vẫn chạy, mất mỗi lớp đối soát crash). Đồng bộ với
 	// notePermanentStage bên dưới: begin ở state GỬI, complete ở state XÁC NHẬN.
 	o.fenceBlocked = gameStateStore() != nil && !o.beginPermanentFence(next)
+	if o.fenceBlocked {
+		if o.fenceBlockedSince.IsZero() {
+			o.fenceBlockedSince = now
+		}
+	} else {
+		o.fenceBlockedSince = time.Time{}
+	}
 	// [GAMESTATE 2026-09-05] Server đã phản ánh kết quả bước này (packet xác
 	// nhận) — ghi state vĩnh viễn vào wsjx_botstate và hoàn tất hàng rào
 	// PENDING. Nhờ vậy restart tiến trình không bao giờ làm lại bước đã xong.
@@ -3241,7 +3269,22 @@ func (o *Onboarder) beginPermanentFence(next onboardState) bool {
 	default:
 		return true
 	}
-	if !o.beginFenceBestEffort(kind) {
+	ok, recordBlocked := gameStateBeginFenceRoleDetailed(o.role, kind)
+	if !ok {
+		// [FIX_FENCE_LIVENESS 2026-09-06] LỖ HỔNG ĐÃ SỬA: trước đây mọi thất bại
+		// đều chặn chuyển state, kể cả khi DB đã có fence COMPLETED/PENDING. Mà
+		// FSM chỉ tới được state này khi BẰNG CHỨNG SERVER nói bước đó CHƯA
+		// xong (nFaction == 0, thiếu món đồ, chưa có ngựa...). Kết quả: một bản
+		// ghi cũ trong pending_op khóa cứng onboarding của nhân vật đó vĩnh
+		// viễn — cứ onboardExternalPoll lại thử, không bao giờ thoát, không log.
+		// Nay bản ghi cũ nhường cho bằng chứng (luật core §5), chỉ lỗi hạ tầng
+		// mới được chặn — và chặn thì có log để vận hành thấy.
+		if recordBlocked {
+			o.log.Event("ONBOARD_FENCE_EVIDENCE_OVERRIDE", "fence", kind,
+				"state", next.name(),
+				"reason", "db_record_says_done_but_server_evidence_says_pending")
+			return true
+		}
 		return false
 	}
 	o.log.Event("ONBOARD_FENCE_BEGIN", "fence", kind, "state", next.name())

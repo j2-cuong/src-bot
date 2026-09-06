@@ -35,11 +35,3 @@ func decodeExtraJSON(raw string) map[string]int32 {
 	}
 	return values
 }
-
-// jsonEscapeKey escape một key JSONPath ($.key) cho JSON_SET. MySQL chấp nhận
-// key có ký tự đặc biệt nếu bọc trong nháy kép.
-func jsonEscapeKey(key string) string {
-	replaced := strings.ReplaceAll(key, "\\", "\\\\")
-	replaced = strings.ReplaceAll(replaced, "\"", "\\\"")
-	return "\"" + replaced + "\""
-}
