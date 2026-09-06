@@ -302,8 +302,9 @@ func (c *Coordinator) Unregister(role string, generation uint64) {
 	state.pendingTeamDismissID = 0
 	// Nhân vật rớt mạng giữa lúc đang lập tộc thì đội hình đã đóng băng không
 	// còn đủ người; huỷ để lượt sau chọn lại thay vì chờ hết deadline.
-	c.dropIntentsFor(strings.ToLower(role))
-	c.finalizeReleasedRitualParties(time.Now())
+	now := time.Now()
+	c.dropIntentsFor(strings.ToLower(role), now)
+	c.finalizeReleasedRitualParties(now)
 }
 
 // Observe cập nhật snapshot đồng bộ nhưng không dựng hoặc làm rơi một plan.

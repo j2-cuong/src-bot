@@ -113,16 +113,25 @@ func openGameStateStore(shardIndex int) (*gamestate.Store, error) {
 		purgeCtx, purgeCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		purged, checked, purgeErr := store.PurgeDeletedRoles(purgeCtx)
 		purgeCancel()
+		// [FIX_PURGE_VISIBILITY 2026-09-06] Vận hành dựa vào ĐÚNG bước này ở mỗi
+		// lần khởi động để biết "chạy lại từ đầu hay chạy tiếp, và nhân vật nào
+		// đã bị xóa thì state có được dọn theo không". Một dòng phải trả lời
+		// được cả ba câu, nếu không thì lượt đối soát vô hình: bản trước chỉ in
+		// purged_roles và không ai biết nó có so khớp được gì hay không.
+		summary := store.LastPurge()
+		mode := "continue"
+		if summary.Tracked == 0 {
+			mode = "fresh_start"
+		}
 		switch {
 		case purgeErr != nil:
-			fmt.Fprintf(os.Stderr, "GAMESTATE_NAMESERVER_SYNC_WARN error=%q (giữ nguyên state, thử lại lần chạy sau)\n",
-				purgeErr)
+			fmt.Fprintf(os.Stderr,
+				"GAMESTATE_NAMESERVER_SYNC_WARN mode=%s tracked_roles=%d error=%q (giữ nguyên state, thử lại lần chạy sau)\n",
+				mode, summary.Tracked, purgeErr)
 		case checked:
-			if purged > 0 {
-				fmt.Printf("GAMESTATE_NAMESERVER_SYNC_OK purged_roles=%d (client đã xóa nhân vật)\n", purged)
-			} else {
-				fmt.Printf("GAMESTATE_NAMESERVER_SYNC_OK purged_roles=0\n")
-			}
+			fmt.Printf("GAMESTATE_NAMESERVER_SYNC_OK mode=%s tracked_roles=%d nameserver_roles=%d purged_roles=%d kept_roles=%d trusted_probe=%v\n",
+				mode, summary.Tracked, summary.Known, purged,
+				summary.Tracked-purged, summary.Trusted)
 		}
 
 		// [FIX_SCHEDULE_FROM_DB 2026-09-06] Không import lịch ở đây nữa. Trước
@@ -270,18 +279,74 @@ func runGameStateCalendarPoller(ctx context.Context, store *gamestate.Store) {
 			if wait > activityTrafficPollInterval {
 				fmt.Printf("ACTIVITY_TRAFFIC_PAUSED activity=%s occurrence=%s until=%s reason=in_event\n",
 					running.Row.Activity, running.Row.OccurrenceID, running.EndsAt.Format("15:04"))
-				timer := time.NewTimer(wait)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
+				// [FIX_TRAFFIC_PAUSE_STALENESS 2026-09-06] NGỦ nhưng vẫn phải
+				// GIA HẠN dữ liệu đã publish.
+				//
+				// botbehavior coi bảng lưu thông là CŨ sau
+				// activityTrafficStaleAfter (1 phút) — cái van đó tồn tại để
+				// goroutine poller chết thì lane sự kiện không bị giữ vĩnh viễn.
+				// Nhưng đợt tạm dừng này CHÍNH LÀ "poller im lặng", nên hai cơ
+				// chế triệt tiêu nhau: publish lúc vào sự kiện, im 50 phút, và
+				// đúng 60 giây sau thì ActivityTrafficActive trả false — CẢ hạm
+				// đội rơi khỏi kế hoạch sự kiện khi sự kiện mới bắt đầu được
+				// một phút.
+				//
+				// Bằng chứng phiên 06/09/2026: 36 dòng FLOW_PLAN_SWITCH
+				// to=tong_kim/late source=db_traffic_active lúc 23:00:02, rồi
+				// 36 dòng to=train_idle source=idle lúc 23:01:02 — cách nhau
+				// 60,005 giây, đúng bằng activityTrafficStaleAfter, trong khi
+				// cửa sổ Tống Kim còn tới 23:45.
+				//
+				// Cách sửa giữ nguyên ý định ban đầu (không hỏi DB, không ghi
+				// log lặp trong lúc sự kiện chạy): ngủ thành từng chặng bằng
+				// nhịp poll và mỗi chặng publish LẠI đúng tập entry đang có.
+				// Van "poller chết" vẫn nguyên vẹn — goroutine chết là hết gia
+				// hạn, dữ liệu vẫn cũ đi sau một phút.
+				resumed := republishWhilePaused(ctx, entries, wait)
+				if !resumed {
 					return
-				case <-timer.C:
 				}
 				fmt.Printf("ACTIVITY_TRAFFIC_RESUMED activity=%s occurrence=%s\n",
 					running.Row.Activity, running.Row.OccurrenceID)
 				// Bỏ qua một nhịp chờ ticker: hỏi lại NGAY sau khi sự kiện kết thúc.
 				firstPoll = true
 			}
+		}
+	}
+}
+
+// republishWhilePaused ngủ hết `wait` nhưng cứ mỗi nhịp poll lại publish LẠI
+// đúng tập entry đang có, để bảng lưu thông trong botbehavior không bị coi là
+// cũ trong lúc poller cố ý im lặng giữa sự kiện.
+//
+// [FIX_TRAFFIC_PAUSE_STALENESS 2026-09-06] Không hỏi DB, không ghi log ở đây:
+// đó là hai thứ mà FIX_POLLER_PAUSE_IN_EVENT muốn cắt. Cái duy nhất được làm là
+// đóng dấu thời gian mới lên dữ liệu KHÔNG ĐỔI — rẻ hơn một lần đọc cache và là
+// điều kiện để ActivityTrafficActive còn trả true suốt cửa sổ sự kiện.
+//
+// Trả false khi context đã hủy (người gọi phải thoát vòng lặp).
+func republishWhilePaused(ctx context.Context, entries []botbehavior.ActivityTrafficEntry,
+	wait time.Duration) bool {
+
+	deadline := time.Now().Add(wait)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return true
+		}
+		step := activityTrafficPollInterval
+		if remaining < step {
+			step = remaining
+		}
+		timer := time.NewTimer(step)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false
+		case <-timer.C:
+		}
+		if time.Now().Before(deadline) {
+			botbehavior.PublishActivityTraffic(entries, "db_activity_schedule_paused", time.Now())
 		}
 	}
 }

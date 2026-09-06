@@ -78,7 +78,27 @@ func (store *Store) knownRoleNames(ctx context.Context) (map[string]struct{}, bo
 			strings.EqualFold(candidate.column, nameserverPreferredColumn)
 		// Tên bảng/cột đến từ information_schema của chính server, không phải
 		// đầu vào người dùng; backquote để an toàn với ký tự đặc biệt.
-		query := fmt.Sprintf("SELECT `%s`.`%s` FROM `%s`.`%s` LIMIT %d",
+		//
+		// [FIX_NAMESERVER_CHARSET 2026-09-06] ĐỌC BẰNG BYTE THÔ, không để MySQL
+		// chuyển bảng mã.
+		//
+		// `wsjx_nameserver`.`rolename` khai báo CHARSET=latin1 nhưng BÊN TRONG
+		// chứa byte UTF-8 (Goddess ghi thẳng byte tên tiếng Việt). Client Go nối
+		// bằng utf8/utf8mb4, nên MySQL "chuyển" latin1→utf8: mỗi byte thành một
+		// ký tự Latin-1 rồi mã hóa lại. "CôngTônChỉ" (43 C3B4 6E67 …) về tới Go
+		// thành "CÃ´ngTÃ´nChá»‰" (43 C383C2B4 6E67 …) — không bao giờ khớp với
+		// `wsjx_botstate` (utf8mb4, byte đúng).
+		//
+		// Hậu quả đo được ngày 06/09/2026: 13/13 nhân vật tên tiếng Việt ĐANG
+		// SỐNG bị coi là "đã xóa" (orphan 276/300 thay vì 263/300), mà nhánh
+		// `trusted` lại bỏ qua rào tỉ lệ → một lần chạy shard 0 là xóa sạch state
+		// của chính những nhân vật đang chơi. Nhân vật tên thuần ASCII
+		// (DioBrando, Kitana…) khớp bình thường, nên lỗi này ẩn kỹ.
+		//
+		// CAST(... AS BINARY) trả VARBINARY: MySQL không đụng bảng mã, Go nhận
+		// đúng byte đang nằm trên đĩa. Cột utf8 thật cũng trả về đúng byte UTF-8
+		// của nó, nên cách đọc này ĐÚNG cho mọi schema, không riêng Goddess.
+		query := fmt.Sprintf("SELECT CAST(`%s`.`%s` AS BINARY) FROM `%s`.`%s` LIMIT %d",
 			candidate.table, candidate.column, store.cfg.NameserverDatabase,
 			candidate.table, nameserverReadCap+1)
 		nameRows, err := store.db.QueryContext(ctx, query)
@@ -88,10 +108,12 @@ func (store *Store) knownRoleNames(ctx context.Context) (map[string]struct{}, bo
 		names := map[string]struct{}{}
 		scanned := 0
 		for nameRows.Next() {
-			var name string
+			var raw []byte
 			scanned++
-			if err := nameRows.Scan(&name); err == nil && strings.TrimSpace(name) != "" {
-				names[strings.ToLower(strings.TrimSpace(name))] = struct{}{}
+			if err := nameRows.Scan(&raw); err == nil {
+				if name := strings.ToLower(strings.TrimSpace(string(raw))); name != "" {
+					names[name] = struct{}{}
+				}
 			}
 		}
 		nameRows.Close()
@@ -158,6 +180,13 @@ func (store *Store) trackedRoleNames(ctx context.Context) ([]string, error) {
 //
 // Trả về (số role đã dọn, đã-đối-soát-được, lỗi). nameserver không đọc được →
 // (0, false, err) và KHÔNG dọn gì (fail-open để không bao giờ xóa nhầm).
+// notePurge ghi lại kết quả lượt đối soát để LastPurge() đọc được.
+func (store *Store) notePurge(summary PurgeSummary) {
+	store.mu.Lock()
+	store.lastPurge = summary
+	store.mu.Unlock()
+}
+
 func (store *Store) PurgeDeletedRoles(ctx context.Context) (int, bool, error) {
 	if store == nil || store.closed.Load() || store.cfg.DisableNameserverSync {
 		return 0, false, nil
@@ -172,11 +201,13 @@ func (store *Store) PurgeDeletedRoles(ctx context.Context) (int, bool, error) {
 	if len(tracked) == 0 {
 		// DB state của bot chưa có nhân vật nào: không có gì để đối soát và
 		// cũng không có gì để mất. Coi như đã đối soát xong sạch sẽ.
+		store.notePurge(PurgeSummary{Checked: true})
 		return 0, true, nil
 	}
 
 	known, trusted, err := store.knownRoleNames(purgeCtx)
 	if err != nil || len(known) == 0 {
+		store.notePurge(PurgeSummary{Tracked: len(tracked)})
 		return 0, false, err
 	}
 
@@ -187,6 +218,8 @@ func (store *Store) PurgeDeletedRoles(ctx context.Context) (int, bool, error) {
 		}
 	}
 	if len(orphaned) == 0 {
+		store.notePurge(PurgeSummary{Tracked: len(tracked), Known: len(known),
+			Trusted: trusted, Checked: true})
 		return 0, true, nil
 	}
 	// [FIX_PURGE_RATIO_GUARD 2026-09-05] LỖ HỔNG ĐÃ SỬA: heuristic dò (table,
@@ -208,6 +241,24 @@ func (store *Store) PurgeDeletedRoles(ctx context.Context) (int, bool, error) {
 			"nameserver purge aborted: %d/%d tracked roles missing from probe set — "+
 				"probed nameserver table/column looks wrong (fail-safe, nothing deleted)",
 			len(orphaned), len(tracked))
+	}
+	// [FIX_NAMESERVER_CHARSET 2026-09-06] Rào CHỐNG LỆCH BẢNG MÃ — độc lập với
+	// rào tỉ lệ ở trên và áp cho CẢ tập dò tin cậy.
+	//
+	// Chữ ký của lỗi bảng mã rất riêng: tên thuần ASCII vẫn khớp bình thường
+	// (chuyển mã không đụng byte < 0x80) trong khi tên có dấu khớp ĐÚNG 0 dòng.
+	// Một đợt xóa nhân vật thật không bao giờ có hình dạng đó — vận hành xóa
+	// theo lô account, không xóa theo "có dấu hay không".
+	//
+	// Rào này bắt đúng ca đã xảy ra ngày 06/09/2026 (13 nhân vật tiếng Việt còn
+	// sống bị tính là orphan) và mọi ca tương tự trong tương lai: DB đổi
+	// collation, đổi driver, thêm shard đọc bằng charset khác. Xóa nhầm state là
+	// không phục hồi được, còn hoãn một đợt dọn thì lần chạy sau vẫn dọn được.
+	if nonASCII, matched := nameserverNonASCIIMatch(tracked, known); nonASCII > 0 && matched == 0 {
+		return 0, false, fmt.Errorf(
+			"nameserver purge aborted: %d tracked roles contain non-ASCII characters and NONE "+
+				"matched the probe set while ASCII roles did — nameserver column charset mismatch "+
+				"(fail-safe, nothing deleted)", nonASCII)
 	}
 
 	tx, err := store.db.BeginTx(purgeCtx, nil)
@@ -263,6 +314,37 @@ func (store *Store) PurgeDeletedRoles(ctx context.Context) (int, bool, error) {
 			store.kin[key] = info
 		}
 	}
+	store.lastPurge = PurgeSummary{Tracked: len(tracked), Known: len(known),
+		Purged: len(orphaned), Trusted: trusted, Checked: true}
 	store.mu.Unlock()
 	return len(orphaned), true, nil
+}
+
+// nameserverNonASCIIMatch đếm (số role tracked có ký tự ngoài ASCII, số role
+// trong đó CÓ mặt trong tập dò được).
+//
+// [FIX_NAMESERVER_CHARSET 2026-09-06] Dùng làm chữ ký nhận diện lệch bảng mã:
+// khi MySQL chuyển latin1→utf8 cho client, phần ASCII đi qua nguyên vẹn còn mọi
+// tên có dấu bị mã hóa hai lần. Vì vậy "có tên-có-dấu nhưng khớp 0" là dấu hiệu
+// của lỗi ĐỌC, không phải của một đợt xóa nhân vật.
+func nameserverNonASCIIMatch(tracked []string, known map[string]struct{}) (nonASCII, matched int) {
+	for _, role := range tracked {
+		if !hasNonASCII(role) {
+			continue
+		}
+		nonASCII++
+		if _, exists := known[role]; exists {
+			matched++
+		}
+	}
+	return nonASCII, matched
+}
+
+func hasNonASCII(value string) bool {
+	for index := 0; index < len(value); index++ {
+		if value[index] >= 0x80 {
+			return true
+		}
+	}
+	return false
 }

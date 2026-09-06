@@ -130,7 +130,12 @@ func (state *loginSequenceState) observeHourly(b *Bot, snapshot ServerSnapshot, 
 		// đúng luật và tránh lặp vòng xin ảnh chụp hành trang từng gây CPU tăng
 		// vọt ở các commit trước. Log tiết chế để vận hành nhìn thấy bot đang
 		// chờ ở pha nào.
-		if reason := b.hourlyChainBlocked(now); reason != "" {
+		// [FIX_HOURLY_CHAIN_SELF_LOCK 2026-09-06] Hỏi ĐÚNG mắt xích đứng trước
+		// (Du Long), không hỏi cả chuỗi. hourlyChainBlocked có thêm vế
+		// inventoryCheckFresh — chính mốc mà khối này sinh ra — nên gọi nó ở đây
+		// là tự khoá vĩnh viễn: 300/300 dòng state_hourly.last_inventory_check_at
+		// còn NULL ngày 06/09/2026 là hậu quả trực tiếp.
+		if reason := b.hourlyChainYoulongBlocked(now); reason != "" {
 			if state.lastChainBlockLog.IsZero() || now.Sub(state.lastChainBlockLog) >= 5*time.Minute {
 				state.lastChainBlockLog = now
 				b.log.Event("LOGIN_SEQUENCE_HOURLY_CHAIN_BLOCKED", "reason", reason,

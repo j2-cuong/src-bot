@@ -312,6 +312,13 @@ func (controller *YoulongController) HourlyChainPendingReason(day string) string
 	if controller == nil {
 		return ""
 	}
+	// [FIX_YOULONG_DAY_LATCH 2026-09-06] Du Long tắt bằng cấu hình thì KHÔNG có
+	// mắt xích nào để chờ. Reconcile trả NOT_APPLICABLE cho ca này, còn hàm này
+	// trước đây vẫn trả "youlong_day_pending" — tức profile nào tắt Du Long là
+	// tự khoá vĩnh viễn check hành trang + cường hóa. Hai câu trả lời phải khớp.
+	if !controller.config.Enabled {
+		return ""
+	}
 	if controller.Active() {
 		return "youlong_active:" + controller.phase.String()
 	}
@@ -456,8 +463,34 @@ func (controller *YoulongController) Reconcile(context TaskContext) TaskEvaluati
 		}
 		// Ngân sách ngày do dailyRoleMemory giữ nên nó sống qua mọi lần vào lại.
 		// Chặn ở đây để một phiên mới không tốn lệnh INSPECT chỉ để biết là hết.
+		//
+		// [FIX_YOULONG_DAY_LATCH 2026-09-06] Trả DONE_FOR_PERIOD thì PHẢI chốt
+		// doneFor. Đây là chỗ hai thước đo "Du Long xong chưa" lệch nhau và
+		// khoá chết nhân vật giữa thôn:
+		//
+		//   - task/làn sóng tiến trình hỏi STATUS  → hết ngân sách = XONG;
+		//   - chuỗi theo giờ (mục 16) hỏi doneFor  → vẫn "youlong_day_pending".
+		//
+		// Nhánh này không đụng doneFor, nên chuỗi Du Long → check hành trang →
+		// cường hóa KHÔNG BAO GIỜ mở, trong khi progression wave đã bước qua
+		// youlong sang complete. Nhân vật thành ra "xong hết việc" theo một bên
+		// và "chưa đi Du Long" theo bên kia: 0 tác vụ chạy, đứng im ở Long Môn
+		// Trấn.
+		//
+		// Bằng chứng phiên 22:43–23:20 ngày 06/09/2026: state_daily hôm đó có
+		// youlong_done=50 (= youlongDailyRunBudget) cho 297 role — do 300 nhân
+		// vật CŨ ghi lúc 21:13–21:19 rồi bị xóa, nhân vật mới trùng tên hydrate
+		// lại đúng con số ấy. 5 bot còn ở map 2 lúc cuối log đều mang cặp
+		// `active_tasks=0` + `LOGIN_SEQUENCE_HOURLY_CHAIN_BLOCKED
+		// reason=youlong_day_pending`, và PROGRESSION_STAGE ghi stage=youlong với
+		// stage=complete TRÙNG mốc thời gian tới từng phần triệu giây.
+		//
+		// finishDay là đúng ngữ nghĩa "ngày này khỏi đi nữa": nó chốt doneFor,
+		// reset phase và xoá nextTry — cùng đường mà lượt đi thật dùng khi tiêu
+		// hết lượt.
 		if recallDailyRoleValue(controller.config.Role, youlongMemoryKeyCredited, day) >=
 			youlongDailyRunBudget {
+			controller.finishDay(day, "daily_budget_spent")
 			return youlongEvaluation(TaskStatusDoneForPeriod, "youlong_daily_budget_spent", "",
 				time.Time{}, day)
 		}
@@ -493,6 +526,12 @@ func (controller *YoulongController) Reconcile(context TaskContext) TaskEvaluati
 		// lại từ đầu.
 		if name, dead := youlongTownHasNoRooms(controller.homeTownMapID()); dead {
 			controller.markDeadEndTown(day, name)
+			// [FIX_YOULONG_DAY_LATCH 2026-09-06] Cùng lý do như nhánh hết ngân
+			// sách: thành phố không có cửa Du Long là câu trả lời CUỐI cho ngày
+			// hôm nay, nên chuỗi theo giờ phải được mở. Không chốt doneFor ở đây
+			// thì nhân vật trú ở map 8/22 vĩnh viễn không check hành trang và
+			// không cường hóa được — đúng lỗi cũ, chỉ đổi nguyên nhân.
+			controller.finishDay(day, "home_town_has_no_rooms")
 			return youlongEvaluation(TaskStatusDoneForPeriod, "youlong_home_town_has_no_rooms",
 				"", time.Time{}, day)
 		}

@@ -309,13 +309,32 @@ func (b *Bot) reconcileBuyMantle(snapshot ServerSnapshot, context TaskContext) T
 		}
 	}
 	if equipped {
-		if gameStateMonthlyValid(b.role, "mantle", context.Now) {
-			return taskNotApplicable("mantle_monthly_valid")
-		}
 		// Đã mặc KHÔNG có nghĩa là xong. Yêu cầu: đập cường hoá / chế đồ xong thì
 		// kiểm lại tài phú, mua được cấp cao hơn thì đổi luôn — không để tài phú
 		// mức Hỗn Thiên mà vẫn đeo phi phong Ngự Không.
-		if !forcedSecond && !b.mantleUpgradeDue(snapshot) {
+		//
+		// [FIX_MANTLE_MONTHLY_LATCH 2026-09-06] Câu hỏi "đổi lên bậc cao hơn
+		// chưa" phải đứng TRƯỚC chốt 30 ngày.
+		//
+		// state_monthly item='mantle' trả lời đúng một việc: "chiếc đang mặc còn
+		// hạn dùng, khỏi MUA LẠI". Nó không nói gì về BẬC. Bản trước đặt nó ở
+		// nhánh đầu nên ngay sau chuyến phi phong ĐẦU TIÊN của mỗi nhân vật, mọi
+		// lượt kiểm lại tài phú bị trả NOT_APPLICABLE suốt 30 ngày — đúng lỗi
+		// vận hành báo: "Du Long -> Cường Hóa không thấy đổi lại phi phong".
+		//
+		// Đo ngày 06/09/2026: DB có 292/300 dòng state_monthly item='mantle'
+		// hạn tới 06/10/2026, log có ~293 lượt BOT_MANTLE_* (đúng một lượt mỗi
+		// nhân vật) đối lại 2.756 dòng FORGE_ENHANCE_OK — tài phú tăng suốt mà
+		// không một lượt đổi phi phong nào được mở.
+		//
+		// mantleUpgradeDue vẫn là cổng thật và nó KHÔNG dao động: nó đòi điểm
+		// tài phú TĂNG so với mốc đã ghim VÀ dây chuyền đồ đã lặng, nên một lần
+		// tài phú tăng sinh đúng một chuyến.
+		upgradeDue := forcedSecond || b.mantleUpgradeDue(snapshot)
+		if !upgradeDue {
+			if gameStateMonthlyValid(b.role, "mantle", context.Now) {
+				return taskNotApplicable("mantle_monthly_valid")
+			}
 			return taskNotApplicable("mantle_already_equipped")
 		}
 		if forcedSecond {

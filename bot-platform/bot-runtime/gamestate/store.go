@@ -114,6 +114,35 @@ type Store struct {
 	// gọi BeginOp để chạy lại hành động sau crash.
 	recoveredPending map[string]struct{}
 	hydrated         map[string]string // role -> day đã hydrate
+
+	// lastPurge là kết quả lượt đối soát nameserver gần nhất, để tiến trình
+	// ghi ĐÚNG MỘT dòng log trả lời được "lần chạy này bắt đầu lại từ đầu hay
+	// chạy tiếp, và đã dọn mấy nhân vật". Xem PurgeDeletedRoles / LastPurge.
+	lastPurge PurgeSummary
+}
+
+// PurgeSummary là kết quả một lượt đối soát state bot với wsjx_nameserver.
+//
+// [FIX_PURGE_VISIBILITY 2026-09-06] Đây là cơ chế vận hành dựa vào mỗi lần khởi
+// động ("chạy lại từ đầu hay chạy tiếp"), nên nó phải NÓI RA con số, không chỉ
+// trả về mỗi số role đã xóa: Tracked=0 nghĩa là DB state trắng (bắt đầu từ số
+// 0), Tracked>0 và Purged=0 nghĩa là chạy tiếp và không ai bị xóa.
+type PurgeSummary struct {
+	Tracked int  // số role đang có dấu vết trong DB state của bot
+	Known   int  // số role nameserver đang quản lý (đọc byte thô)
+	Purged  int  // số role đã dọn trong lượt này
+	Trusted bool // đã đọc đúng cặp bảng/cột chuẩn của Goddess
+	Checked bool // lượt đối soát có kết luận được hay không
+}
+
+// LastPurge trả về kết quả lượt đối soát gần nhất (zero value nếu chưa chạy).
+func (store *Store) LastPurge() PurgeSummary {
+	if store == nil {
+		return PurgeSummary{}
+	}
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	return store.lastPurge
 }
 
 // Open kết nối MySQL server đọc từ config, tạo DB + bảng nếu thiếu, nạp cache

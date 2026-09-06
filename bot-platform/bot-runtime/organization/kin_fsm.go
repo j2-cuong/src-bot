@@ -410,7 +410,16 @@ func clearKinParty(kin *kinRuntime) {
 }
 
 // dropIntentsFor huỷ mọi đội hình đã đóng băng có chứa nhân vật vừa rớt mạng.
-func (c *Coordinator) dropIntentsFor(roleKey string) {
+//
+// [FIX_ORG_ZERO_SINCE 2026-09-06] `now` là THAM SỐ, không còn là time.Time{}.
+// setKinState/setTongState ghi thẳng `now` vào kin.since/tong.since, mà mọi
+// hạn giờ của nghi thức đều tính bằng `now.Sub(since)` (PartyAssembleTimeout,
+// TravelTimeout, CashTimeout). Đưa mốc zero vào đó thì hiệu số là hơn hai nghìn
+// năm: nhịp đầu tiên sau khi quay lại wait_party đã coi như quá hạn và tự phá
+// đội hình vừa dựng, nên tộc quay vòng wait_party -> travel -> wait_party mà
+// không lần nào đi hết chuyến. Đo 06/09/2026: 7/24 tộc kẹt ở FSM `travel` với
+// lý do nhịp cuối `solo_party_ready` và 0 dòng travel_timeout trong toàn bộ log.
+func (c *Coordinator) dropIntentsFor(roleKey string, now time.Time) {
 	for _, kin := range c.kins {
 		if kin.state < kinBuildParty || kin.state == kinDone || len(kin.party) == 0 {
 			continue
@@ -425,7 +434,7 @@ func (c *Coordinator) dropIntentsFor(roleKey string) {
 		}
 		c.log("ORG_PARTY_RELEASED", "kind", "kin", "kin", kin.spec.Name, "reason", "member_offline")
 		c.queueRitualTeamTeardown(kin.party, "kin", kin.spec.Name)
-		c.setKinState(kin, kinWaitParty, time.Time{}, "member_offline")
+		c.setKinState(kin, kinWaitParty, now, "member_offline")
 	}
 	for _, tong := range c.tongs {
 		if tong.state < tongBuildParty || tong.state == tongDone || len(tong.party) == 0 {
@@ -439,7 +448,7 @@ func (c *Coordinator) dropIntentsFor(roleKey string) {
 		}
 		c.log("ORG_PARTY_RELEASED", "kind", "tong", "tong", tong.spec.Name, "reason", "member_offline")
 		c.queueRitualTeamTeardown(tong.party, "tong", tong.spec.Name)
-		c.setTongState(tong, tongWaitKins, time.Time{}, "member_offline")
+		c.setTongState(tong, tongWaitKins, now, "member_offline")
 	}
 }
 

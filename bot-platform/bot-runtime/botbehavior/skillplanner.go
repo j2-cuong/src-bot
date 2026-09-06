@@ -80,6 +80,10 @@ const (
 	skillPlannerSnapshotTimeout = 15 * time.Second
 	skillPlannerItemTimeout     = 8 * time.Second
 	skillPlannerBagTimeout      = 30 * time.Second
+	// [FIX_FORMATION_EVIDENCE_OVER_LATCH 2026-09-06] Nhịp hỏi lại khi chốt
+	// state_monthly nói "trận pháp còn hạn" mà ảnh chụp hành trang CHƯA về:
+	// đủ dài để không quay vòng mỗi Tick, đủ ngắn để không trễ một lượt trang bị.
+	skillPlannerFormationLatchProbeDelay = 5 * time.Second
 	// SKILLBOOK_TRAIN is deliberately spread over GameServer polls (the
 	// process-wide work budget is 32 AddBookKarma calls per poll), so its
 	// receipt can take about two minutes for a level-100 book.
@@ -1986,9 +1990,70 @@ func (p *SkillPlanner) enterFormationEnsure(now time.Time) {
 	}
 	// [GAMESTATE 2026-09-05] Trận pháp có hiệu lực 30 ngày; đọc state bền trước
 	// khi dựng lượt xin mới để reconnect không xin lại cùng vật phẩm.
+	//
+	// [FIX_SKILL_ALLOC_SPIN 2026-09-06] Nhánh "còn hạn" PHẢI chốt mốc y hệt
+	// finishFormation(done=true), nếu không nó là một vòng quay vô tận.
+	//
+	// Vì sao: cổng gọi vào đây là tickStandaloneProgression, và cổng đó hỏi
+	// `p.formationLevel < state.Level && formationRetryDue(...)`. Bản trước
+	// finishCycle thẳng mà KHÔNG đụng formationLevel/formationRetryLevel, nên
+	// nhịp Tick kế tiếp cổng lại mở, lại vào đây, lại finishCycle — mỗi nhịp
+	// một vòng SolveSkillPlan đầy đủ, một lần nhả/khoá allocation admission và
+	// HAI dòng log (SKILL_ALLOC_DONE + SKILL_ALLOC_RESULT).
+	//
+	// Đo trên log 06/09/2026: 26.449 dòng SKILL_ALLOC_RESULT status=completed
+	// plan_hash= steps=0 trong MỘT tệp 64MB, và riêng DươngQuá (bot
+	// p13620-s000208) sinh 8.847 dòng — 93% toàn bộ log của nhân vật đó — với
+	// nhịp ~220ms, đúng nhịp Tick. Cùng lúc DB `state_monthly` có 299/300 dòng
+	// item='formation' còn hạn tới 06/10/2026, tức gần như CẢ hạm đội rơi vào
+	// nhánh này. Đó là nguồn thật của "nhân vật treo mãi": làn tổ chức
+	// (stepKin/stepTong) và làn vật phẩm chỉ còn được ghé thăm vài lần mỗi phút.
+	//
+	// [FIX_FORMATION_EVIDENCE_OVER_LATCH 2026-09-06] Chốt 30 ngày CHỈ được tin
+	// khi ô trận pháp THẬT SỰ đang có món đó. Hàng state_monthly trả lời đúng
+	// một việc: "chiếc đang mặc còn hạn, khỏi XIN LẠI". Nó không phải bằng
+	// chứng rằng nhân vật ĐANG mặc.
+	//
+	// Vì sao phải sửa: khoá chính của state_monthly là (role_name, item), mà
+	// role_name là TÊN nhân vật. Xóa nhân vật rồi tạo lại trùng tên là thừa kế
+	// nguyên hàng của người cũ. Đo ngày 06/09/2026: state_monthly có 299 hàng
+	// item='formation' hạn tới 06/10/2026, ghi lúc ~13:58 bởi lứa 300 nhân vật
+	// đã bị xóa; 36 nhân vật mới hydrate lại đúng những hàng ấy, nên nhánh này
+	// nuốt trọn mọi lượt và KHÔNG nhân vật nào đi xin trận pháp. Log phiên
+	// 22:43–23:20 khớp chính xác: 0 dòng SKILL_FORMATION_* trên toàn bộ log,
+	// trong khi 2.433 dòng PK_IDLE_NO_TARGET mang
+	// training_admission_invalid:event_formation_missing — tức luyện cấp bị
+	// chặn bởi đúng ô trang bị mà chốt DB nói là đã xong.
+	//
+	// Nguyên tắc chung (đã áp cho phi phong ở FIX_MANTLE_MONTHLY_LATCH): BẰNG
+	// CHỨNG SERVER thắng chốt DB. Server nói ô trống thì chốt là RÁC — đi xin
+	// lại, và lượt trang bị thành công sẽ tự ghi đè hàng monthly.
 	if gameStateMonthlyValid(p.role, "formation", now) {
-		p.finishCycle(now)
-		return
+		_, _, formationWorn, _ := p.findItem(formationTemplate)
+		switch {
+		case formationWorn:
+			// Chốt DB khớp bằng chứng server: đúng là còn hạn, khỏi xin lại.
+			p.formationLevel = p.formationLatchLevel()
+			p.formationRetryLevel = 0
+			p.formationRetryAt = time.Time{}
+			p.finishCycle(now)
+			return
+		case !p.inventoryKnown():
+			// Chưa có ảnh chụp hành trang thì CHƯA kết luận được ô trận pháp
+			// trống hay đầy. Không chốt vĩnh viễn (sẽ bỏ lỡ chốt rác) và cũng
+			// không xin ngay (sẽ xin thừa). Hẹn lại vài giây — formationRetryDue
+			// giữ nhịp nên đây không phải vòng quay mỗi Tick của
+			// FIX_SKILL_ALLOC_SPIN.
+			p.formationRetryLevel = p.formationLatchLevel()
+			p.formationRetryAt = now.Add(skillPlannerFormationLatchProbeDelay)
+			p.finishCycle(now)
+			return
+		default:
+			// Chốt rác: ghi MỘT dòng rồi đi xin lại như chưa từng có chốt.
+			p.log.Event("SKILL_FORMATION_LATCH_STALE",
+				"reason", "monthly_record_valid_but_slot_empty",
+				"policy", "server_evidence_wins", "outbound", false)
+		}
 	}
 	p.setState(now, SkillPlannerFormationEnsure)
 	p.formationStage = formationStageNone
@@ -2140,6 +2205,35 @@ func (p *SkillPlanner) finishFormationDeferred(now time.Time, reason string) {
 
 func (p *SkillPlanner) formationRetryDue(level byte, now time.Time) bool {
 	return p.formationRetryLevel != level || p.formationRetryAt.IsZero() || !now.Before(p.formationRetryAt)
+}
+
+// formationLatchLevel trả cấp dùng để chốt "trận pháp cấp này xong rồi".
+//
+// [FIX_SKILL_ALLOC_SPIN 2026-09-06] Chốt phải là cấp THẬT của nhân vật. p.level
+// là bản sao được ghim lúc mở lượt; mọi đường vào enterFormationEnsure hiện đều
+// ghim nó trước, nhưng nếu một đường tương lai quên ghim thì p.level = 0 sẽ để
+// cổng tickStandaloneProgression mở lại ngay nhịp sau — đúng vòng quay mà bản
+// sửa này dẹp. Đọc thẳng tracker là đáy an toàn cho cả hai trường hợp.
+// inventoryKnown báo đã nhận được ít nhất MỘT ảnh chụp hành trang hay chưa.
+//
+// [FIX_FORMATION_EVIDENCE_OVER_LATCH 2026-09-06] Revision 0 = chưa có gói nào,
+// nên "không tìm thấy món" lúc đó KHÔNG phải bằng chứng ô trống. Phân biệt hai
+// ca này là điều kiện để bằng chứng server được phép lật chốt DB mà không sinh
+// lượt xin thừa ngay sau khi đăng nhập.
+func (p *SkillPlanner) inventoryKnown() bool {
+	return p != nil && p.inventory != nil && p.inventory.Revision() > 0
+}
+
+func (p *SkillPlanner) formationLatchLevel() byte {
+	if p == nil {
+		return 0
+	}
+	if p.character != nil {
+		if state := p.character.State(); state.HasLevel && state.Level > p.level {
+			return state.Level
+		}
+	}
+	return p.level
 }
 
 // ---------------------------------------------------------------------------

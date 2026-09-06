@@ -396,3 +396,259 @@ Log liên quan: `GAMESTATE_DB_SOURCE`, `GAMESTATE_SCHEDULE_SEED_OK`, `PHASE7_SCH
 - **[FIX_HOURLY_EVENT_GATE 2026-09-06]** `gameStateHourlyMaintenanceDue` checks the activity window before both the DB lookup and the first-run zero timestamp, so inventory/repair/enhance maintenance cannot enter an event lane even when the state store is unavailable.
 - **[FIX_HOURLY_CHAIN_NIL 2026-09-06]** The hourly chain tolerates a missing/disabled Youlong controller; this is required for safe initialization and non-Youlong profiles.
 - **[FIX_PENDING_RECOVERY_GUARD 2026-09-06]** `gamestate.Store` tracks PENDING fences loaded at startup separately from fences created in the current session. `BeginOp` rejects recovered PENDING operations until server evidence calls `CompleteOp`, while same-session send retries remain possible.
+
+## 2026-09-06 — Đợt sửa theo log phiên 20:56–21:33 (300 bot)
+
+Nguồn bằng chứng: `build/bot-platform-diagnostic/logs/bots-20260906-*.log`
+(5×64MB + tail) và DB thật `wsjx_botstate` (MySQL 5.5.15, đọc qua
+`[WebjxDatabase]` của `GS1servercfg.ini`).
+
+### FIX_SKILL_ALLOC_SPIN — `skillplanner.go enterFormationEnsure`
+
+Nhánh "trận pháp còn hạn 30 ngày" trả `finishCycle` mà KHÔNG chốt
+`formationLevel`/`formationRetryLevel`, trong khi cổng gọi vào nó
+(`tickStandaloneProgression`) hỏi đúng hai biến đó. Kết quả: mỗi nhịp Tick một
+vòng `SolveSkillPlan` đầy đủ + một lần nhả/khoá allocation admission + 2 dòng
+log. **Đây là gốc của "nhân vật treo mãi".**
+
+Bằng chứng: một tệp log 64MB có 26.449 dòng `SKILL_ALLOC_RESULT status=completed
+plan_hash= steps=0` và **0** dòng `SKILL_FORMATION_FINISH` / `SKILL_BOOK_FINISH`
+/ `SKILL_ALLOC_DIGEST_OK` — tức 100% số vòng đi qua đúng nhánh này. DB có
+299/300 dòng `state_monthly` item='formation' còn hạn tới 06/10/2026. Riêng
+DươngQuá (`p13620-s000208`) sinh 8.847 dòng trong 32 phút = 93% toàn bộ log của
+nhân vật đó.
+
+Hệ quả dây chuyền đã sửa cùng lúc: vòng quay này gọi
+`latchStandaloneIdentity` → `resolvedKey = ""` mỗi nhịp, nên
+`MandatoryPending`/`BlocksNewItemWork` true VĨNH VIỄN. Theo đúng chú thích sẵn
+có ở nhánh `route_unsupported`, điều đó làm `runOneReconciled` bỏ qua MỌI tác vụ
+READY khai báo `LeaseItem` — giải thích `AUTO_ACCEPT_NORMAL_TEAM` không chạy
+(follow_phase=idle 100%, "không thấy tổ đội nào") và `tickItemWorkflowCycle`
+không mở vòng nào (0 dòng `ITEM_WORKFLOW_CYCLE_STARTED`/`_SKIPPED`/`_DEFERRED`
+trên toàn bộ log) — tức phi phong cũng không bao giờ tới lượt.
+
+### FIX_HOURLY_CHAIN_SELF_LOCK — `hourly_chain.go` + `login_sequence.go`
+
+`observeHourly` gọi `hourlyChainBlocked`, mà vế thứ hai của hàm đó là
+`inventoryCheckFresh` — CHÍNH mốc do khối này sinh ra. Vòng khoá tự nuôi: chưa
+có mốc ⇒ "inventory_check_stale" ⇒ return, không ghi mốc ⇒ mãi mãi không có mốc.
+
+Bằng chứng: `state_hourly` có **300/300** dòng `last_inventory_check_at` NULL
+trong khi 288/300 dòng có `last_enhance_at`; log có 739 dòng
+`LOGIN_SEQUENCE_HOURLY_CHAIN_BLOCKED reason=inventory_check_stale`.
+
+Tách thành `hourlyChainYoulongBlocked` (cổng của mắt xích GIỮA — chỉ hỏi Du
+Long, dùng cho lượt check hành trang) và `hourlyChainBlocked` (cổng của mắt xích
+CUỐI — Du Long + mốc hành trang, dùng cho `tryStartForge`). Luật mục 16 giữ
+nguyên: mỗi mắt xích hỏi mắt xích ĐỨNG TRƯỚC nó, không hỏi cả chuỗi kể cả chính
+mình.
+
+### FIX_MANTLE_MONTHLY_LATCH — `mantle_auto.go reconcileBuyMantle`
+
+Chốt `state_monthly` item='mantle' (30 ngày) đứng TRƯỚC `mantleUpgradeDue`, nên
+sau chuyến phi phong đầu tiên của mỗi nhân vật thì mọi lượt kiểm lại tài phú bị
+trả `NOT_APPLICABLE` suốt một tháng — đúng lỗi "Du Long → Cường Hóa không đổi
+lại phi phong". Nay hỏi `mantleUpgradeDue`/`forcedSecond` TRƯỚC; chốt tháng chỉ
+còn là LÝ DO khi không có gì để nâng.
+
+Bằng chứng: 292/300 dòng `state_monthly` item='mantle' hạn tới 06/10/2026;
+~293 lượt `BOT_MANTLE_*` (đúng một lượt/nhân vật) đối lại 2.756 dòng
+`FORGE_ENHANCE_OK`.
+
+### FIX_AURA_LIFECYCLE — `server_snapshot.go buildCharacterSnapshot`
+
+`LifecycleGeneration` của thực thể self chỉ khác 0 sau
+`applyVitalsLifecycleLocked`, mà hàm đó đòi máu của CHÍNH MÌNH trong gói 78
+(chỉ tới khi vào region) hoặc gói 80 (chỉ gửi cho người chơi đang chiến đấu).
+Nhân vật sống, đứng trong thành, không đánh nhau thì thế hệ nằm ở 0 vĩnh viễn và
+aura trả `WAITING_DATA aura_lifecycle_generation_unknown`. Nay: sống ⇒ sàn 1
+(bằng đúng giá trị thật đầu tiên, nên không sinh chu kỳ aura thừa).
+
+Bằng chứng: 2.501/9.532 mẫu `BOT_STATS` (26,2%) mang lý do đó; bot
+`p13620-s000003` nằm ở trạng thái này trọn 37 phút không tự thoát.
+
+### FIX_PARTY_ROSTER_STORM — `party_session.go`
+
+Registry session dùng chung theo `TeamNumber` bị MỌI thành viên ghi đè roster
+bằng cách nhìn riêng, mà các cách nhìn lệch nhau từng nhịp. Nay chỉ MỘT chủ
+roster được ghi (`partySessionClaimRosterLocked`): đội trưởng ưu tiên; roster
+rỗng không bao giờ giành quyền; chủ rời đội thì NHẢ quyền chứ không xoá trắng;
+chủ im quá 30s thì nhường.
+
+Bằng chứng: 173.828 `FLOW_PARTY_MEMBER_JOINED` + 173.625 `FLOW_PARTY_MEMBER_LEFT`
+= 47% toàn bộ log. PT 9 có 48 bot cùng ghi; `p13620-s000115` ghi size=0 1.289
+lần trong 60 giây. Roster phía server thì ổn định (505 `TEAM_MEMBER_ADDED`, 0
+`TEAM_MEMBER_REMOVED`/`TEAM_LEFT`) — dao động nằm trọn ở tầng session.
+
+### FIX_ORG_ZERO_SINCE — `kin_fsm.go dropIntentsFor`
+
+Hàm nhận thêm tham số `now`; trước đây truyền `time.Time{}` vào
+`setKinState`/`setTongState`, làm `kin.since`/`tong.since` = mốc zero và mọi hạn
+giờ nghi thức (`PartyAssembleTimeout`, `TravelTimeout`, `CashTimeout`) tính bằng
+`now.Sub(since)` thành hơn hai nghìn năm.
+
+### Còn bỏ ngỏ sau đợt này (cần một phiên chạy mới để chốt)
+
+1. **7/24 tộc kẹt FSM `travel`, lý do nhịp cuối `solo_party_ready`, và 0 dòng
+   `travel_timeout` trên toàn bộ log** — `stepKin` không được gọi lại sau khi
+   vào `kinTravel`. Giả thuyết đang mạnh nhất: làn tổ chức bị đói vì
+   FIX_SKILL_ALLOC_SPIN (BlocksNewItemWork true vĩnh viễn). Chạy lại sau đợt sửa
+   này rồi đối chiếu: nếu vẫn 0 dòng `travel_timeout` thì phải thêm watchdog
+   độc lập cho `kinTravel`/`kinReturnTravel`.
+2. **8/24 tộc `blocked: leader_not_in_fleet:<tên>`** (Naraku, Gilgamesh,
+   EzioAuditore, Inuyasha, HồngTuyết, ThượngPhi, CesareBorgia, ShirouEmiya) —
+   KHÔNG phải lỗi code. `sweepAbsentKinLeaders` cố ý không đôn người khác lên
+   làm tộc trưởng (server ghi người gửi CreateKin làm tộc trưởng thật, và chức
+   vụ bang buộc theo tộc trưởng cấu hình). Việc cần làm là mở rộng lô account
+   để phủ hết 24 tộc trưởng.
+3. **`aura_skill_unallocated`** (473 mẫu: skill 61, 109, 25, 78, 201, 228, 116,
+   164) — kỹ năng aura có trong bảng cộng điểm, nhân vật đủ cấp, mà bảng vẫn
+   trả `steps=0`. Cần soát dữ liệu `gsfightplan` cho các nhánh đó.
+   `route_has_no_aura` (2.660 mẫu) và `aura_below_skill_level/manual_level`
+   (338 mẫu) là ĐÚNG theo dữ liệu server — xem chú thích
+   `phase6AuraUnavailableReason`.
+4. **`kin_friend` 0 dòng dù có 530 `ORG_FRIEND_ADD_CONFIRMED`** — không phải mất
+   state: `gameStateSyncOrganizationFromSnapshot` chỉ ghi hảo hữu TRONG khối
+   `kin.HasKin` (khoá chính của bảng gồm `kin_name`). Có tộc rồi thì mirror 5
+   phút tự ghi lại đủ. Nếu vận hành muốn lưu hảo hữu độc lập với tộc thì phải
+   đổi schema — chờ chốt.
+5. **`LongVân` có trên game (kin_id=1615870905) nhưng thiếu trong
+   `wsjx_botstate.kin`** — cần kiểm lại ở phiên sau khi tộc trưởng TiêuPhong có
+   `Kin.HasKin` trong snapshot.
+6. **`state_hourly.last_enhance_at` ghi theo UTC còn `updated_at` theo giờ máy**
+   (14:32:54 vs 21:32:54 cùng một hàng). Đọc/ghi nhất quán qua cache RAM nên
+   chưa gây lỗi, nhưng mọi truy vấn tay phải nhớ lệch 7 tiếng.
+
+## 2026-09-06 (khuya) — Đợt sửa theo log phiên 22:43–23:20 + DB thật
+
+Nguồn bằng chứng: `build/bot-platform-diagnostic/logs/bots.log` (75.071 dòng,
+36 nhân vật) và DB `wsjx_botstate` / `wsjx_nameserver` đọc trực tiếp.
+
+### MỘT GỐC — bốn triệu chứng: state cũ của nhân vật ĐÃ XÓA bị nhân vật MỚI TRÙNG TÊN thừa kế
+
+Vận hành xóa `wsjx_nameserver` rồi tạo lại 36 nhân vật, nhưng `wsjx_botstate`
+khoá mọi bảng theo **tên nhân vật** — tên trùng là thừa kế nguyên state. Đo được:
+
+| Bảng | Dữ liệu rác | Ghi lúc | Hậu quả |
+|---|---|---|---|
+| `state_monthly` item='formation' | 299 hàng, hạn 06/10 | ~13:58 (lứa cũ) | `enterFormationEnsure` cắt lượt → **0 nhân vật có trận pháp** |
+| `state_daily.youlong_done` | 297 hàng = 50 (= trần ngày) | 21:13–21:19 (lứa cũ) | task Du Long trả DONE_FOR_PERIOD mà không đi |
+| `pending_op perm.horse` | 300 hàng PENDING | 20:56–21:03 | fence sót (đã có `ONBOARD_FENCE_EVIDENCE_OVERRIDE` xử lý) |
+
+Chuỗi dây chuyền đo được trong log: thiếu trận pháp →
+`requiredEventEquipmentBlockReason = event_formation_missing` → **vừa** chặn
+`training_admission` (2.433 dòng `PK_IDLE_NO_TARGET`) **vừa** chặn
+`FOLLOW_LEADER` (0 dòng `FLOW_FOLLOW_PHASE` trên TOÀN BỘ log) → PT lập xong 6
+người mà thành viên không bám được leader đi train.
+
+### FIX_NAMESERVER_CHARSET — `gamestate/nameserver.go`
+
+`wsjx_nameserver.rolename` khai CHARSET=latin1 nhưng chứa byte UTF-8. Client Go
+nối utf8mb4 nên MySQL mã hoá lại hai lần: `CôngTônChỉ` (43 C3B4…) về tới Go
+thành `CÃ´ngTÃ´nChá»‰` (43 C383C2B4…). Hậu quả **hai chiều**:
+- 13 nhân vật tên tiếng Việt ĐANG SỐNG bị tính là orphan (276/300 thay vì
+  264/300), mà nhánh `trusted` lại BỎ QUA rào tỉ lệ 50% ⇒ một lần chạy shard 0
+  là xoá sạch state của chính nhân vật đang chơi;
+- tên thuần ASCII (DioBrando, Kitana…) vẫn khớp nên lỗi ẩn kỹ.
+
+Sửa: đọc `CAST(col AS BINARY)` → Go nhận đúng byte trên đĩa (đúng cho cả cột
+utf8 thật). Thêm **rào chữ ký lệch bảng mã** (`nameserverNonASCIIMatch`): có tên
+non-ASCII mà khớp ĐÚNG 0 trong khi ASCII vẫn khớp ⇒ ABORT, không xoá gì. Đối
+soát lại trên DB thật sau khi sửa: orphan **264/300**, danh sách "xoá nhầm nhân
+vật sống" **rỗng**.
+
+### FIX_FORMATION_EVIDENCE_OVER_LATCH — `skillplanner.go enterFormationEnsure`
+
+Chốt `state_monthly` chỉ được tin khi ô `SlotZhen` THẬT SỰ có món. Ô trống ⇒ chốt
+là RÁC ⇒ đi xin lại (`SKILL_FORMATION_LATCH_STALE`). Chưa có ảnh chụp hành trang
+(`inventoryKnown()` false) thì hoãn `skillPlannerFormationLatchProbeDelay` (5s)
+chứ không kết luận — không tái sinh vòng quay của FIX_SKILL_ALLOC_SPIN. Cùng
+nguyên tắc đã áp cho phi phong ở FIX_MANTLE_MONTHLY_LATCH; đây là hai chỗ DUY
+NHẤT gọi `gameStateMonthlyValid`.
+
+### FIX_YOULONG_DAY_LATCH — `youlong_controller.go`
+
+Hai thước đo "Du Long xong chưa" lệch nhau và khoá chết nhân vật:
+- task/làn sóng hỏi STATUS → hết ngân sách = xong;
+- chuỗi mục 16 hỏi `doneFor` → vẫn `youlong_day_pending`.
+
+Nhánh `youlong_daily_budget_spent` và `youlong_home_town_has_no_rooms` trả
+DONE_FOR_PERIOD mà KHÔNG chốt `doneFor`, nên chuỗi Du Long → check hành trang →
+cường hóa không bao giờ mở. Bằng chứng: 5 bot còn ở map 2 lúc cuối log đều mang
+`active_tasks=0` + `LOGIN_SEQUENCE_HOURLY_CHAIN_BLOCKED reason=youlong_day_pending`,
+và `PROGRESSION_STAGE` ghi `stage=youlong` với `stage=complete` TRÙNG mốc thời
+gian tới từng phần triệu giây. Nay cả hai nhánh gọi `finishDay`.
+`HourlyChainPendingReason` cũng trả "" khi Du Long tắt bằng cấu hình (trước đây
+profile tắt Du Long là tự khoá cường hóa vĩnh viễn).
+
+### FIX_TRAFFIC_PAUSE_STALENESS — `tools/loginprobe/gamestate.go`
+
+`FIX_POLLER_PAUSE_IN_EVENT` cho poller ngủ TRỌN sự kiện (~50 phút), trong khi
+`activityTrafficStaleAfter` = 1 phút coi dữ liệu là cũ. Hai cơ chế triệt tiêu
+nhau: **cả hạm đội rơi khỏi kế hoạch sự kiện đúng 60 giây sau khi sự kiện bắt
+đầu**. Bằng chứng: 36 dòng `FLOW_PLAN_SWITCH to=tong_kim/late source=db_traffic_active`
+lúc 23:00:02, rồi 36 dòng `to=train_idle source=idle` lúc 23:01:02 — cách nhau
+60,005 giây, trong khi cửa sổ Tống Kim còn tới 23:45.
+
+Sửa bằng `republishWhilePaused`: vẫn ngủ, vẫn không hỏi DB và không ghi log lặp,
+nhưng mỗi nhịp poll publish LẠI đúng tập entry cũ để gia hạn dấu thời gian. Van
+"poller chết thì hết giữ lane" còn nguyên.
+
+### FIX_EVENT_ELIGIBLE_DAILY_INFO — `party_session.go partyEventEligible`
+
+Theo yêu cầu vận hành "chưa hoàn thành info ngày thì đừng vào PT". Mốc cũ
+`progressionWavePersonalWorkSettled()` chỉ đòi `>= youlong`, tức vừa BƯỚC VÀO Du
+Long đã bị kéo vào sự kiện. Nay thêm hai vế: làn sóng phải tới
+`progressionWaveComplete` và `hourlyChainBlocked` phải MỞ (Du Long → check hành
+trang → cường hóa/phi phong). Log lý do qua `FLOW_EVENT_EXEMPT`
+(`daily_info_pending:*`, `hourly_chain_pending:*`) — phiên trước có **0** dòng
+exempt trong khi 36/36 nhân vật nhảy vào Tống Kim mà không ai có trận pháp.
+
+### FIX_HOURLY_CHAIN_VAN_LATCH — `hourly_chain.go`
+
+Van 8 giờ trước đây xoá `hourlyChainWaitSince` rồi return "" ⇒ lượt hỏi kế tiếp
+lại khoá thêm 8 giờ; van gần như vô dụng, và từ khi có người gọi thứ hai
+(`partyEventEligible`) thì hai lượt trong cùng một nhịp chia nhau một lần mở. Nay
+chốt theo ngày server bằng `hourlyChainTimeoutLoggedFor`.
+
+### FIX_PACKAGE_DROP_SUPERVISOR — `build/build-loginprobe.bat`
+
+`loginprobe-supervisor.ps1` (102 KB) KHÔNG còn được đóng gói: AutoStart chạy
+thẳng `loginprobe.exe` qua `BotController.StartDirectExe` (`AutoStart/src/AppConfig.cs`
+ghi rõ "khong con supervisor script"), không còn đường nào gọi file đó. Đã bỏ ở
+cả 4 chỗ: biến template, bước kiểm cú pháp, lệnh copy, và HAI danh sách artifact
+(stage + published). Các file còn lại trong gói đều CÓ người đọc:
+`data_account.txt` (`account_catalog_diagnostic.go`, chỉ profile diagnostic),
+`mapdata.db`, `world-boss-schedule.json` (`worldboss_controller.go`),
+`loginprobe.env`, `Sever/` (`config.go` appendCandidate), `release-manifest.json`
+(bản ghi toàn vẹn lúc build, không đọc lúc chạy). Bản gốc
+`build/loginprobe-supervisor.ps1` đã `git rm`.
+
+### FIX_PURGE_VISIBILITY — `gamestate/store.go` + `nameserver.go` + `loginprobe/gamestate.go`
+
+Cơ chế vận hành dựa vào: MỖI LẦN chạy bot phải trả lời được "chạy lại từ đầu hay
+chạy tiếp, nhân vật nào đã bị xóa thì state có dọn theo không". `PurgeDeletedRoles`
+nay ghi `PurgeSummary` (Tracked/Known/Purged/Trusted/Checked), đọc qua
+`Store.LastPurge()`, và shard 0 in MỘT dòng đủ ý:
+
+    GAMESTATE_NAMESERVER_SYNC_OK mode=fresh_start|continue tracked_roles=N
+      nameserver_roles=N purged_roles=N kept_roles=N trusted_probe=true|false
+
+`mode=fresh_start` = DB state trắng (bắt đầu từ số 0, không chạm nameserver);
+`mode=continue` = có state cũ, đã đối soát. Bản trước chỉ in `purged_roles` nên
+lượt đối soát gần như vô hình — không ai biết nó có so khớp được gì hay không.
+
+### Còn bỏ ngỏ sau đợt này
+
+1. **Nhân vật xóa rồi tạo lại TRÙNG TÊN vẫn thừa kế state ngày/tháng.** Purge chỉ
+   dọn được tên KHÔNG còn trong nameserver. `char_id` trong log là
+   `md5(account|role)` nên không phân biệt được hai lần tạo. Muốn chặn tận gốc
+   phải lấy role id thật của server và ghim vào `state_permanent` — cần soát
+   protocol trước. Hiện tại đường chống đỡ là "bằng chứng server thắng chốt DB"
+   (đã áp cho trận pháp + phi phong) và purge đã chạy đúng.
+2. **`FORGE_STATION_WAIT evidence=snapshot_outside_band travelling=true` đứng
+   yên 75 giây cùng một toạ độ** (npc_distance=362, band=256). Mover báo Busy mà
+   chân không đi; controller không có watchdog nên chờ vô hạn. Cần một phiên
+   chạy nữa để xác nhận đây là pathing bị chặn hay Mover kẹt cờ.
+3. **`TRAINING_SPOT_HOLD reason=roster_not_gathered_at_spot`** — sẽ tự đỡ khi
+   FOLLOW_LEADER hết bị `event_formation_missing` chặn; cần đo lại sau đợt này.

@@ -998,6 +998,31 @@ func buildCharacterSnapshot(bot *Bot, loginReady bool) CharacterSnapshot {
 			}
 		}
 	}
+	// [FIX_AURA_LIFECYCLE 2026-09-06] Nhân vật SỐNG thì thế hệ vòng đời tối
+	// thiểu là 1, kể cả khi gsworld chưa kịp đóng dấu.
+	//
+	// Vì sao cần: LifecycleGeneration của thực thể self chỉ khác 0 sau khi
+	// applyVitalsLifecycleLocked chạy, mà hàm đó đòi self CÓ MÁU trong gói 78
+	// (KNPC_SYNC) hoặc gói 80 (NPC_NORMAL_SYNC — chỉ gửi cho người chơi đang ở
+	// chế độ chiến đấu). Một nhân vật sống, đứng trong thành, không đánh nhau và
+	// chưa bước qua ranh giới region nào kể từ lúc đăng nhập thì KHÔNG nhận cái
+	// nào trong hai gói đó — thế hệ nằm ở 0 vĩnh viễn.
+	//
+	// Hậu quả nằm trọn ở aura: reconcilePhase6Aura đã qua hết các cổng sống
+	// (LifeState lấy từ nguồn nghe nhiều gói hơn — sửa ngay bên trên) rồi mới
+	// vấp `LifecycleGeneration == 0` và trả WAITING_DATA
+	// aura_lifecycle_generation_unknown. Đo trên log 06/09/2026: 2.501/9.532 mẫu
+	// BOT_STATS (26,2%) mang đúng lý do đó, và bot p13620-s000003 nằm ở trạng
+	// thái này trọn 37 phút không một lần tự thoát.
+	//
+	// Sàn 1 là AN TOÀN cho khoá chu kỳ aura (phase6AuraPeriod): giá trị thật đầu
+	// tiên mà applyVitalsLifecycleLocked ghi cũng là 1, nên khi máu thật tới,
+	// chu kỳ KHÔNG đổi và aura đang bật không bị đắp lại thừa. Chết rồi hồi sinh
+	// luôn đẩy bộ đếm lên >= 2, nên chu kỳ mới vẫn sinh ra đúng lúc cần.
+	if snapshot.LifecycleGeneration == 0 && snapshot.LifeStateKnown &&
+		snapshot.LifeState == CharacterLifeAlive {
+		snapshot.LifecycleGeneration = 1
+	}
 	if bot.mover != nil {
 		snapshot.Mounted = bot.mover.Mounted()
 		snapshot.MountedKnown = bot.mover.MountedKnown()

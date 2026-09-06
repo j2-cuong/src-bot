@@ -233,6 +233,10 @@ type partySession struct {
 	Plan         partyFlowPlan
 	OpenedAt     time.Time
 	UpdatedAt    time.Time
+	// RosterOwner là role DUY NHẤT được ghi LiveMembers/LeaderRole của session
+	// này. Xem partySessionClaimRosterLocked.
+	RosterOwner   string
+	RosterOwnerAt time.Time
 	// Bộ đếm debug của session (cộng dồn bởi các thành viên).
 	MembershipChanges int
 	DissolveSents     int
@@ -261,9 +265,13 @@ const partySessionPruneInterval = 30 * time.Second
 
 var partySessionLastPrune time.Time
 
-// upsertPartySession tạo/cập nhật session của một PT. Trả về (session, mở mới?).
+// upsertPartySession tạo/cập nhật session của một PT.
+//
+// Trả về (session, mở mới?, roster trước đó, writer này có sở hữu roster
+// không). Chỉ chủ roster mới được so sánh/ghi nhật ký vào-rời — xem
+// partySessionClaimRosterLocked.
 func upsertPartySession(team uint16, leader string, members []string,
-	activity, occurrence string, plan partyFlowPlan, writer string, now time.Time) (*partySession, bool, []string) {
+	activity, occurrence string, plan partyFlowPlan, writer string, now time.Time) (*partySession, bool, []string, bool) {
 	partySessions.mu.Lock()
 	defer partySessions.mu.Unlock()
 	session, ok := partySessions.byTeam[team]
@@ -273,16 +281,38 @@ func upsertPartySession(team uint16, leader string, members []string,
 		session = &partySession{TeamNumber: team, OpenedAt: now}
 		partySessions.byTeam[team] = session
 		opened = true
-	} else {
-		previousMembers = append(previousMembers, session.LiveMembers...)
 	}
-	session.LeaderRole = leader
-	session.LiveMembers = append(session.LiveMembers[:0], members...)
 	session.Writer = writer
 	session.Activity = activity
 	session.OccurrenceID = occurrence
 	session.Plan = plan
 	session.UpdatedAt = now
+
+	// [FIX_PARTY_ROSTER_STORM 2026-09-06] Roster của session CHỈ có MỘT người
+	// ghi. Trước đây MỌI thành viên PT ghi đè LiveMembers bằng cách nhìn của
+	// riêng mình, mà các cách nhìn đó lệch nhau từng nhịp — một bot chưa đồng bộ
+	// TEAM state ghi roster rỗng, bot kế ghi lại đủ 5 người, và cứ thế.
+	//
+	// Đo trên log 06/09/2026: 173.828 dòng FLOW_PARTY_MEMBER_JOINED và 173.625
+	// dòng FLOW_PARTY_MEMBER_LEFT — 47% TOÀN BỘ log của hạm đội. Riêng PT 9 có
+	// 48 bot cùng ghi, trong đó p13620-s000115 ghi size=0 cả 1.289 lần trong
+	// một cửa sổ 60 giây, còn p13620-s000110 ghi size=5 320 lần trong cùng cửa
+	// sổ; bộ đếm `changes` chạy tới 82.695. Đây đúng là "một dòng log × 300 bot
+	// = lụt" mà claude.md §3 cấm, và nó còn ngốn CPU của mọi nhịp Tick.
+	//
+	// Roster phía SERVER thì ổn định: 505 TEAM_MEMBER_ADDED, 169 TEAM_JOINED và
+	// 0 TEAM_MEMBER_REMOVED/TEAM_LEFT trong cùng quãng. Nghĩa là dao động nằm
+	// trọn ở tầng session dùng chung, không phải ở đội thật.
+	ownsRoster := partySessionClaimRosterLocked(session, writer, leader, members, now)
+	if ownsRoster {
+		if !opened {
+			previousMembers = append(previousMembers, session.LiveMembers...)
+		}
+		session.LeaderRole = leader
+		session.LiveMembers = append(session.LiveMembers[:0], members...)
+		session.RosterOwner = writer
+		session.RosterOwnerAt = now
+	}
 
 	// Dọn session của các PT khác đã quá hạn — tiết chế theo thời gian, không
 	// quét map mỗi nhịp của từng bot.
@@ -294,7 +324,48 @@ func upsertPartySession(team uint16, leader string, members []string,
 			}
 		}
 	}
-	return session, opened, previousMembers
+	return session, opened, previousMembers, ownsRoster
+}
+
+// partySessionRosterOwnerTTL là hạn im lặng của chủ roster. Chủ rớt mạng hoặc
+// đổi GameServer thì sau hạn này người còn nói được phép nhận quyền, nếu không
+// session sẽ đông cứng ở roster của một nhân vật đã biến mất.
+const partySessionRosterOwnerTTL = 30 * time.Second
+
+// partySessionClaimRosterLocked trả lời: writer NÀY có được ghi roster của
+// session không? Người gọi phải đang giữ partySessions.mu.
+//
+// Luật, theo đúng thứ tự:
+//  1. Đội trưởng PT luôn thắng — nó là nguồn DUY NHẤT nhìn thấy roster đầy đủ.
+//  2. Chủ hiện tại giữ quyền, trừ khi chính nó đã rời đội (roster rỗng) thì nó
+//     NHẢ quyền thay vì xoá trắng roster của cả PT.
+//  3. Không có chủ, hoặc chủ im quá partySessionRosterOwnerTTL, thì người có
+//     roster THẬT được nhận quyền.
+//  4. Roster rỗng KHÔNG BAO GIỜ giành được quyền. Đây là vế chặn đúng con
+//     p13620-s000115 của PT 9: nó báo size=0 suốt phiên và một mình sinh ra
+//     41.136 dòng FLOW_PARTY_MEMBER_*.
+func partySessionClaimRosterLocked(session *partySession, writer, leader string,
+	members []string, now time.Time) bool {
+
+	if session == nil || strings.TrimSpace(writer) == "" {
+		return false
+	}
+	isLeader := leader != "" && strings.EqualFold(leader, writer)
+	switch {
+	case session.RosterOwner == "":
+	case strings.EqualFold(session.RosterOwner, writer):
+		if len(members) == 0 {
+			session.RosterOwner = ""
+			session.RosterOwnerAt = time.Time{}
+			return false
+		}
+		return true
+	case isLeader:
+	case now.Sub(session.RosterOwnerAt) > partySessionRosterOwnerTTL:
+	default:
+		return false
+	}
+	return len(members) != 0
 }
 
 // PartySessionSnapshot trả về bản sao session của một PT (debug/API).
@@ -331,7 +402,7 @@ func (b *Bot) partySessionTick(snapshot ServerSnapshot, now time.Time) {
 	// thiện hồ sơ.
 	activity, occurrence := "", ""
 	plan := idlePartyPlan()
-	eligible, exemptReason := b.partyEventEligible()
+	eligible, exemptReason := b.partyEventEligible(now)
 	if entry, active := ActivityTrafficActive(now); active {
 		if fromDB, ok := partyPlanFromTraffic(entry, true); ok {
 			if eligible {
@@ -395,7 +466,8 @@ func (b *Bot) partySessionTick(snapshot ServerSnapshot, now time.Time) {
 	}
 
 	// 4) Upsert session PT + log vòng đời.
-	session, opened, previousMembers := upsertPartySession(team, leader, members, activity, occurrence, plan, b.role, now)
+	session, opened, previousMembers, ownsRoster := upsertPartySession(
+		team, leader, members, activity, occurrence, plan, b.role, now)
 	if opened {
 		b.flowLogAt(now, "PARTY_SESSION_OPEN",
 			"leader", leader, "members", strings.Join(members, ","),
@@ -404,8 +476,13 @@ func (b *Bot) partySessionTick(snapshot ServerSnapshot, now time.Time) {
 	}
 
 	// 5) Log thay đổi roster PT (vào/rời) — evidence-based từ TEAM state.
-	b.notePartyMembership(session, previousMembers, members, now)
-
+	//
+	// [FIX_PARTY_ROSTER_STORM 2026-09-06] CHỈ chủ roster được so sánh. Bot không
+	// sở hữu roster mà vẫn vào đây thì previousMembers rỗng và cả danh sách của
+	// nó bị ghi là JOINED — đúng cơn lụt log mà bản sửa này dẹp, chỉ đổi chỗ.
+	if ownsRoster {
+		b.notePartyMembership(session, previousMembers, members, now)
+	}
 }
 
 // partyEventEligible trả lời: PT này có ĐỦ ĐIỀU KIỆN tham gia sự kiện không?
@@ -423,7 +500,7 @@ func (b *Bot) partySessionTick(snapshot ServerSnapshot, now time.Time) {
 // điều kiện nhận event plan (follow + pk_team + scan + timed_buff + aura,
 // kèm luật di chuyển của sự kiện) — việc báo danh/di chuyển ra trận do
 // readiness và controller sự kiện sẵn có điều khiển.
-func (b *Bot) partyEventEligible() (bool, string) {
+func (b *Bot) partyEventEligible(now time.Time) (bool, string) {
 	if b == nil {
 		return false, "bot_nil"
 	}
@@ -436,6 +513,32 @@ func (b *Bot) partyEventEligible() (bool, string) {
 	}
 	if !b.progressionWavePersonalWorkSettled() {
 		return false, "profile_work_pending:" + b.progressionWaveStage.String()
+	}
+	// [FIX_EVENT_ELIGIBLE_DAILY_INFO 2026-09-06] HỒ SƠ NGÀY PHẢI XONG HẲN, không
+	// phải "đã bước tới mắt xích cuối".
+	//
+	// Yêu cầu vận hành: "chưa hoàn thành info ngày thì đừng vào PT nữa — phải đi
+	// Du Long, cường hóa đồ, đổi phi phong xong mới đi". Hai vế dưới đây đo đúng
+	// hai việc đó bằng state machine sẵn có, không chế tín hiệu mới:
+	//
+	//   - progressionWaveComplete: làn sóng đã đi hết mantle_first → book →
+	//     formation → craft_equip → forge → mantle_second → youlong. Mốc
+	//     progressionWavePersonalWorkSettled cũ chỉ đòi ">= youlong", tức nhân
+	//     vật VỪA BƯỚC VÀO Du Long đã được tính là xong việc riêng và bị kéo
+	//     thẳng vào sự kiện;
+	//   - hourlyChainBlocked: chuỗi bất biến mục 16 (Du Long → check hành trang
+	//     → cường hóa) phải đang MỞ. Đây là thước đo duy nhất biết cường hóa và
+	//     đổi phi phong đã tới lượt hay chưa.
+	//
+	// Bằng chứng phiên 22:43–23:20 ngày 06/09/2026: 0 dòng FLOW_EVENT_EXEMPT
+	// trên toàn bộ log, 36/36 nhân vật nhảy vào tong_kim/late lúc 23:00:02 trong
+	// khi 0 nhân vật có trận pháp và 5 nhân vật của PT2 vẫn kẹt
+	// `youlong_day_pending`. Không PT nào lẽ ra đủ điều kiện.
+	if b.progressionWaveStage < progressionWaveComplete {
+		return false, "daily_info_pending:" + b.progressionWaveStage.String()
+	}
+	if reason := b.hourlyChainBlocked(now); reason != "" {
+		return false, "hourly_chain_pending:" + reason
 	}
 	return true, ""
 }
