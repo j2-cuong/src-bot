@@ -81,3 +81,89 @@ khóa thời gian dưới đây, nên ghi lại để lần sau không ai sửa 
   trong `tasklist.ini`, backup `<file>.bak-yyyyMMdd-HHmmss` trước khi ghi.
   Tổng `TIMER_SIGNUP + TIMER_GAME` phải bằng `duration_minutes` của Tống Kim
   trong bảng `activity_schedule` (55 phút) — đó là ràng buộc được kiểm tra.
+
+## 2026-09-07 — Bạch Hổ Đường: báo danh bị phán "hụt" oan vì đọc map đồng bộ
+
+### `server/Gameserver/script/botai/bot_baihutang.lua`
+
+**Triệu chứng vận hành:** "bot chỉ mới báo danh vào tới đại điện, còn thiếu
+chọn cổng đông tây nam bắc"; sau đó bot đứng lì trong đại điện tới hết phiên.
+
+**Bằng chứng (log bot 2026-09-07, bản đông lạnh):**
+
+- 54/54 lượt `action=REGISTER_HALL` nhận `status=REJECTED phase=RELEASED
+  reason=guard_transfer_not_observed`, ví dụ bot `p2056-s000109` lúc
+  `21:52:19.203`.
+- Nhưng chính nhân vật đó ghi `WORLD_MAP_CHANGED from_map_id=24 map_id=225
+  map="Đại điện"` lúc `21:52:19.506` — tức chuyến chuyển map THÀNH CÔNG,
+  chỉ đến muộn hơn callback 303 ms.
+- Hệ quả: `0` lượt `ENTER_GATE` trong cả phiên, `0` dòng
+  `WORLD_MAP_CHANGED from_map_id=225` trong cả phiên (54 nhân vật kẹt lại).
+
+**Nguyên nhân:** `tb:RegisterHall` gọi `baihutangchuansong:OnTrans(nHallMap)`
+rồi đọc NGAY `pPlayer.nMapId` để phán "đã vào đại điện chưa". Engine dời nhân
+vật ở nhịp SAU, nên map đọc được vẫn là map thành → trả `REJECTED`. Tệ hơn:
+`tb:Snapshot` chạy cùng lúc rơi vào nhánh cuối (`không ở đại điện, nFloor=0`)
+và latch binding thành `nTerminal=1 szTerminalReason="outside_bai_hu_tang"` —
+mọi QUERY sau đó đều trả terminal, không cứu lại được.
+
+**Sửa (4 chỗ, đều đánh dấu `[BOT_LUA_EDIT 2026-09-07]`):**
+
+1. Thêm hằng `tb.nGuardTransferGrace = 20` (giây) — cửa sổ ân hạn của một
+   chuyến chuyển map do NPC thực hiện.
+2. Thêm `tb:GuardTransferPending(tbBinding)` — trả 1 khi đã gửi `OnTrans`
+   và còn trong cửa sổ ân hạn.
+3. `tb:RememberBinding` khởi tạo `tbBinding.nGuardTransferAt = ... or 0`.
+4. `tb:Snapshot`:
+   - nhánh `nMapId == nHallMap`: đặt `tbBinding.nGuardTransferAt = 0` (đã thấy
+     đại điện thì chuyến coi như xong);
+   - nhánh cuối (ngoài Bạch Hổ Đường): nếu `GuardTransferPending == 1` thì trả
+     `szPhase="ADMISSION" szStatus="OK" szReason="native_guard_transfer_pending"`
+     kèm `nMapId = tbBinding.nHallMap`, **không latch terminal**.
+5. `tb:RegisterHall`: đóng dấu `tbBinding.nGuardTransferAt = GetTime()` TRƯỚC
+   khi chụp `Snapshot`, và trả `status="MOVED"` với `reason` là
+   `native_guard_transferred` (đã thấy đại điện) hoặc
+   `native_guard_transfer_pending` (chưa thấy) — bỏ hẳn nhánh `REJECTED`
+   dựa trên map đọc đồng bộ.
+
+**Thất bại THẬT vẫn được chốt:** hết 20 giây ân hạn mà QUERY vẫn không thấy
+đại điện thì `tb:Snapshot` rơi lại đúng nhánh cũ và latch
+`outside_bai_hu_tang` như trước.
+
+**Backup — hai đường, dùng đường nào cũng được:**
+
+*Đường 1 — khôi phục toàn bộ:* chép đè `bot_baihutang.lua.bak-20260907` (nằm
+cạnh file, là bản nguyên vẹn trước khi sửa).
+
+*Đường 2 — khôi phục tại chỗ, theo đúng quy ước "comment chứ không xóa".* Khối
+code cũ VẪN NẰM TRONG FILE dạng comment, không mất đi đâu:
+
+| Nơi | Trạng thái | Cách trả về bản cũ |
+|---|---|---|
+| `tb:RegisterHall`, cuối hàm | 3 dòng `return` cũ được **comment giữ lại NGUYÊN VĂN** ngay phía trên khối mới (chỉ thêm tiền tố `--`) | xoá khối `return` 4 dòng đang chạy, rồi bỏ 2 ký tự `--` ở đầu 3 dòng phía trên nó |
+| `tb:Snapshot`, nhánh `else` cuối | **chỉ THÊM** khối `if GuardTransferPending ... end`, không xoá dòng nào | comment nguyên khối `if ... end` 6 dòng đó |
+| `tb:Snapshot`, nhánh `nMapId == nHallMap` | **chỉ THÊM** một dòng `tbBinding.nGuardTransferAt = 0;` | comment đúng một dòng đó |
+| `tb:RememberBinding` | **chỉ THÊM** một dòng khởi tạo `nGuardTransferAt` | comment đúng một dòng đó (vô hại nếu để nguyên) |
+| đầu file | **chỉ THÊM** hằng `tb.nGuardTransferGrace` và hàm `tb:GuardTransferPending` | để nguyên cũng được — không ai gọi nữa thì nó là code chết vô hại |
+
+Mỗi chỗ đều có chỉ dẫn khôi phục viết ngay tại dòng code, không cần mở lại file
+này để tra.
+
+Đây là **chỗ duy nhất có dòng bị thay**; bốn chỗ còn lại chỉ THÊM, không xoá
+dòng nào của bản gốc. Kiểm chứng: `diff bot_baihutang.lua.bak-20260907
+bot_baihutang.lua | grep '^<'` chỉ ra đúng 2 dòng, và cả hai đang nằm trong
+khối comment nói trên.
+
+*Muốn TẮT bản vá mà không sửa code:* đặt `tb.nGuardTransferGrace = 0` —
+`GuardTransferPending` có nhánh `nGrace <= 0 → return 0` đặt TRƯỚC phép trừ nên
+tắt được thật (nếu xét sau phép trừ thì trong cùng một giây `GetTime() - nAt`
+bằng 0 và `0 > 0` là sai, cửa sổ ân hạn vẫn mở — bẫy đã tránh sẵn).
+`tb:Snapshot` khi đó rơi lại đúng nhánh latch terminal cũ. Chỉ còn khác một
+điểm: `tb:RegisterHall` vẫn trả `status="MOVED"` chứ không trả `REJECTED`; muốn
+giống hệt bản cũ thì phải bỏ comment theo bảng trên.
+
+**Phía bot (Go) sửa kèm, không phụ thuộc nhau:**
+`bhd_controller.go` `[FIX_BHD_TRANSFER_RACE 2026-09-07]` không còn latch chung
+cuộc khi `reason` là `guard_transfer_not_observed` /
+`native_guard_transfer_pending` — để một GameServer chưa nạp bản Lua mới cũng
+không khoá được cả hạm đội.

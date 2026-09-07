@@ -248,9 +248,37 @@ var processTrainingBoard = struct {
 	teams    map[uint16]trainingBoardTeam
 	spots    map[uint16][]trainingSpotRef
 	revision uint64
+	// [FIX_TRAIN_ONE_MAP 2026-09-07] Bãi mà mỗi PT ĐÃ ĐỨNG gần nhất, nhớ RIÊNG
+	// và KHÔNG xoá theo hạn đập nhịp. Xem trainingBoardStickyGround.
+	lastGround map[uint16]trainingGroundRef
 }{
-	teams: make(map[uint16]trainingBoardTeam),
-	spots: make(map[uint16][]trainingSpotRef),
+	teams:      make(map[uint16]trainingBoardTeam),
+	spots:      make(map[uint16][]trainingSpotRef),
+	lastGround: make(map[uint16]trainingGroundRef),
+}
+
+// trainingBoardStickyGround là bãi cũ của một PT, giữ qua cả những quãng PT
+// không đập nhịp.
+//
+// Vì sao phải nhớ riêng: `spots` bị xoá cùng lúc với `teams` khi PT hết hạn đập
+// nhịp, mà PT hết hạn đập nhịp là chuyện THƯỜNG — mỗi lần đổi map là một lần bàn
+// giao GameServer, tức một Bot mới và một quãng im lặng. Khi PT quay lại,
+// nhánh "giữ chỗ cũ" của replanTrainingBoardLocked không còn ứng viên nào nên
+// rơi xuống trainingSpotPreference và lấy bãi đầu tiên còn trống — rất thường là
+// bãi trên MAP KHÁC. Đổi map lại sinh bàn giao GameServer, và vòng lặp tự nuôi
+// nó: đo trên log 2026-09-07, PT 44 đi map 109 -> 108 -> 110 trong 20 phút, mỗi
+// chặng kèm một LOGIN_OK mới cho đội trưởng (9 lượt vào game trong 50 phút) và
+// một lần PT tan ra vì "member_offline".
+//
+// Yêu cầu vận hành là "một PT chỉ luyện ở MỘT map, kể cả ba bãi cũng phải cùng
+// map". Bãi đã khoá trong một map (xem trainingBoardGroundFor), nên giữ nguyên
+// BÃI qua các lần chia lại chính là giữ nguyên MAP.
+func trainingBoardStickyGround(number uint16) []trainingSpotRef {
+	ground, known := processTrainingBoard.lastGround[number]
+	if !known || !ground.valid() {
+		return nil
+	}
+	return trainingGroundSpotRefs(ground)
 }
 
 // trainingBoardClaim đăng ký PT vào bảng điều phối và trả về phần chỗ đứng của
@@ -277,6 +305,12 @@ func trainingBoardClaim(catalog *organization.Catalog, bracket trainingLevelBrac
 	processTrainingBoard.Lock()
 	defer processTrainingBoard.Unlock()
 	if processTrainingBoard.catalog != catalog || processTrainingBoard.bracket != bracket {
+		// [FIX_TRAIN_ONE_MAP 2026-09-07] Đổi khung cấp thì bãi cũ vô nghĩa (ref
+		// mang theo bracket); đổi riêng danh mục thì bãi cũ vẫn đúng và phải giữ,
+		// nếu không mỗi lần nạp lại danh mục là một lần cả hạm đội đổi map.
+		if processTrainingBoard.bracket != bracket {
+			processTrainingBoard.lastGround = make(map[uint16]trainingGroundRef)
+		}
 		processTrainingBoard.catalog = catalog
 		processTrainingBoard.bracket = bracket
 		processTrainingBoard.teams = make(map[uint16]trainingBoardTeam)
@@ -472,6 +506,13 @@ func replanTrainingBoardLocked(assignment *trainingAssignment) {
 				continue
 			}
 			candidates := processTrainingBoard.spots[number]
+			if len(candidates) == 0 {
+				// [FIX_TRAIN_ONE_MAP 2026-09-07] PT vừa quay lại sau một quãng
+				// im lặng (bàn giao GameServer) không còn `spots`, nhưng bãi cũ
+				// của nó vẫn còn trong sổ nhớ riêng. Ưu tiên bãi đó TRƯỚC khi
+				// rơi xuống danh sách ưu tiên chung.
+				candidates = trainingBoardStickyGround(number)
+			}
 			if !phase {
 				candidates = trainingSpotPreference(assignment, bracket, team.rank)
 			}
@@ -533,6 +574,13 @@ func replanTrainingBoardLocked(assignment *trainingAssignment) {
 	//
 	// Bản chia y hệt thì giữ nguyên cả số hiệu lẫn lát cắt cũ: không phát tín
 	// hiệu, và không giữ lại rác của lượt tính vừa rồi.
+	// [FIX_TRAIN_ONE_MAP 2026-09-07] Ghi bãi vừa chia vào sổ nhớ riêng — sổ này
+	// sống lâu hơn `spots` nên PT quay lại sau bàn giao GameServer còn chỗ bám.
+	for number, refs := range planned {
+		if len(refs) > 0 {
+			processTrainingBoard.lastGround[number] = refs[0].groundRef()
+		}
+	}
 	if sameTrainingBoardPlan(processTrainingBoard.spots, planned) {
 		return
 	}
@@ -664,6 +712,10 @@ func trainingSpotPreference(assignment *trainingAssignment, bracket trainingLeve
 		seen[ref] = struct{}{}
 		preference = append(preference, trainingGroundSpotRefs(ref)...)
 	}
+	// [FIX_TRAIN_ONE_MAP 2026-09-07] Bãi ĐÃ ĐỨNG đứng trước cả bãi nhà: yêu cầu
+	// vận hành là một PT chỉ luyện ở một map, nên "quay lại chỗ cũ" thắng "về
+	// đúng bãi được chia". Bãi nhà vẫn là đáy khi chưa từng đứng ở đâu.
+	push(processTrainingBoard.lastGround[rank.number])
 	push(assignment.home[rank.number])
 	for _, group := range [][]trainingGroundRef{ownTong, all} {
 		for _, tier := range order {

@@ -31,6 +31,10 @@ const (
 	// ActionState=APPLY mà không chuyển pha — bản cũ trả WaitingExternal với
 	// NextEligibleAt đã quá khứ nên lặp vô hạn không một gói nào.
 	bhdApplyHeartbeat = 30 * time.Second
+	// [FIX_BHD_TRANSFER_RACE 2026-09-07] Quãng chờ ảnh chụp map lắng lại sau một
+	// chuyến chuyển map do NPC thực hiện. Gói đổi map về sau callback của chính
+	// lệnh gây ra nó, nên mọi kết luận "đang ở ngoài" phải đợi hết quãng này.
+	bhdTransferSettle = 10 * time.Second
 )
 
 // Bai Hu Tang has several native hall families.  The standard event admits
@@ -276,7 +280,10 @@ func (controller *BaiHuTangController) HandleScriptCallback(event gsscript.Callb
 	controller.waitingTask = ""
 	controller.deadline = time.Time{}
 	controller.nextPoll = now.Add(bhdInspectInterval)
-	if callback.Status == "NOT_NEAR" || callback.Status == "WAIT_BOSS" {
+	if callback.Status == "NOT_NEAR" || callback.Status == "WAIT_BOSS" ||
+		baiHuTangTransferPendingReason(callback.Reason) {
+		// [FIX_BHD_TRANSFER_RACE 2026-09-07] Chuyến chuyển map chưa quan sát
+		// được là câu "chưa biết", nên phải HỎI LẠI theo nhịp chứ không chốt.
 		controller.retryAt = now.Add(bhdRetryInterval)
 	} else if callback.Action == "QUERY" && callback.Status == "WINDOW_CLOSED" {
 		controller.retryAt = now.Add(bhdRetryInterval)
@@ -390,7 +397,12 @@ func (controller *BaiHuTangController) reconcile(id TaskID, context TaskContext)
 		return taskNotApplicable("bhd_admission_rejected:" + controller.admissionRejectReason)
 	}
 	if !controller.admissionRejected &&
-		!controller.activityReady(window, context.Now) && !controller.ownsOccurrence() {
+		!controller.activityReady(window, context.Now) && !controller.ownsOccurrence() &&
+		!controller.strandedInsideBaiHuTang(id) {
+		// [FIX_BHD_STRANDED_EXIT 2026-09-07] Cổng readiness trả lời câu "có được
+		// đi đánh không". Nhân vật đang đứng trong bản đồ sự kiện thì câu hỏi
+		// đang cần là "làm sao ra", và readiness SKIPPED trả NOT_APPLICABLE cho
+		// cả task thoát chính là cái đã giam nó lại — xem occurrenceWindow.
 		serverNow, reason := controller.bot.authoritativeActivityServerNow(context.Now)
 		if reason != "" {
 			return taskWaitingData("bhd_" + reason)
@@ -421,6 +433,15 @@ func (controller *BaiHuTangController) reconcile(id TaskID, context TaskContext)
 	if !controller.hasReply {
 		if id == TaskIDFutureBHDRegister {
 			return controller.readyAction(window, "bhd_query_required", "QUERY")
+		}
+		// [FIX_BHD_STRANDED_EXIT 2026-09-07] Task thoát cũng phải được hỏi.
+		// Nhân vật còn sót trong bản đồ Bạch Hổ Đường sau một lượt vào game mới
+		// KHÔNG có hồi đáp nào để mà dựa vào, và nhánh cũ đỗ nó lại vĩnh viễn ở
+		// bhd_server_state_pending. Cầu Lua trả sẵn RELEASED /
+		// stale_bai_hu_map_requires_coach cho đúng tình huống này.
+		if id == TaskIDFutureBHDExit && controller.bot.world != nil &&
+			baiHuTangMap(controller.bot.world.MapTemplateID()) {
+			return controller.readyAction(window, "bhd_stranded_state_query", "QUERY")
 		}
 		return taskParked("bhd_server_state_pending")
 	}
@@ -472,6 +493,18 @@ func (controller *BaiHuTangController) reconcileRegister(window gsactivity.Windo
 		return taskDone(window.OccurrenceID, "bhd_native_gate_joined")
 	}
 	if callback.Phase == "RELEASED" {
+		// [FIX_BHD_TRANSFER_RACE 2026-09-07] Một GameServer chưa nạp bản Lua mới
+		// vẫn trả RELEASED kèm guard_transfer_not_observed cho nhân vật ĐÃ vào
+		// đại điện. Đó là câu "chưa biết", không phải "cửa đã đóng": hỏi lại
+		// theo nhịp cho tới khi ảnh chụp map nói thật.
+		if baiHuTangTransferPendingReason(callback.Reason) {
+			if controller.nextPollDue(context.Now) {
+				return controller.readyAction(window, "bhd_transfer_recheck", "QUERY")
+			}
+			return TaskEvaluation{Status: TaskStatusWaitingExternal,
+				TriggerReason: "bhd_guard_transfer_pending", NextEligibleAt: controller.nextPoll,
+				PeriodKey: window.OccurrenceID}
+		}
 		return taskNotApplicable("bhd_admission_closed:" + callback.Reason)
 	}
 	if callback.Status == "WINDOW_CLOSED" {
@@ -589,6 +622,20 @@ func (controller *BaiHuTangController) reconcileExit(window gsactivity.Window,
 	if controller.admissionRejected {
 		mapID := controller.bot.world.MapTemplateID()
 		if !baiHuTangMap(mapID) {
+			// [FIX_BHD_TRANSFER_RACE 2026-09-07] "Chưa thấy mình trong bản đồ
+			// sự kiện" KHÁC "chắc chắn đang ở ngoài" khi vệ sĩ vừa đẩy đi.
+			//
+			// Bản cũ chốt DoneForPeriod ngay tại nhịp nhận REJECTED, mà nhịp đó
+			// đi TRƯỚC gói đổi map: đo trên log 2026-09-07, callback REJECTED
+			// lúc 21:52:19,203 còn WORLD_MAP_CHANGED map_id=225 lúc 21:52:19,506
+			// — 303 ms sau. Chốt xong thì task thoát không chạy lại trong cả
+			// lượt, nên nhân vật nằm lại đại điện tới hết phiên.
+			if context.Now.Sub(controller.callbackAt) < bhdTransferSettle {
+				return TaskEvaluation{Status: TaskStatusCooldown,
+					TriggerReason:  "bhd_rejected_transfer_settling",
+					NextEligibleAt: controller.callbackAt.Add(bhdTransferSettle),
+					PeriodKey:      window.OccurrenceID}
+			}
 			return taskDone(window.OccurrenceID, "bhd_rejected_admission_outside")
 		}
 		if callback.Phase == "RELEASED" && baiHuTangHallMap(mapID) {
@@ -1066,6 +1113,13 @@ func (controller *BaiHuTangController) combatVisible() bool {
 	return false
 }
 
+// strandedInsideBaiHuTang cho biết task ĐANG XÉT là task thoát và nhân vật đang
+// thật sự đứng trong một bản đồ Bạch Hổ Đường. Xem occurrenceWindow.
+func (controller *BaiHuTangController) strandedInsideBaiHuTang(id TaskID) bool {
+	return id == TaskIDFutureBHDExit && controller != nil && controller.bot != nil &&
+		controller.bot.world != nil && baiHuTangMap(controller.bot.world.MapTemplateID())
+}
+
 func (controller *BaiHuTangController) nextPollDue(now time.Time) bool {
 	return controller.nextPoll.IsZero() || !now.Before(controller.nextPoll)
 }
@@ -1112,9 +1166,37 @@ func (controller *BaiHuTangController) ownsActiveOccurrence() bool {
 // của bot (ledger SKIPPED giữ tới hết occurrence) dù cửa sổ còn dài. Server tự
 // chặn khi cửa sổ thật sự đóng (Phase → RELEASED, reconcileRegister:280-282),
 // nên các mã tạm về đúng nhịp retry 2 s của riêng nó là đủ.
+//
+// [FIX_BHD_TRANSFER_RACE 2026-09-07] Trừ ra các lý do thuộc về CHUYẾN CHUYỂN MAP
+// chưa quan sát được. Cầu Lua bản cũ phán "vào đại điện chưa" bằng pPlayer.nMapId
+// đọc NGAY sau baihutangchuansong:OnTrans, mà engine dời nhân vật ở nhịp sau —
+// nên 54/54 lượt REGISTER_HALL đêm 2026-09-07 nhận REJECTED
+// guard_transfer_not_observed trong khi WORLD_MAP_CHANGED map_id=225 "Đại điện"
+// xuất hiện 0,3 giây sau đó cho đúng các nhân vật ấy. Latch chung cuộc ở đây là
+// bỏ trắng lượt của cả hạm đội vì một phép đo sai nhịp: 0 lượt ENTER_GATE, tức
+// không ai chọn được cổng đông/tây/nam/bắc.
+//
+// Cầu Lua đã sửa để không phán vội (xem Lua.md), nhưng cổng này vẫn phải chừa:
+// một GameServer chưa nạp bản Lua mới không được quyền khoá cả hạm đội.
 func baiHuTangAdmissionRejected(callback gsscript.BaiHuTangCallback) bool {
-	return callback.Status == "REJECTED" &&
-		(callback.Action == "REGISTER_HALL" || callback.Action == "ENTER_GATE")
+	if callback.Status != "REJECTED" {
+		return false
+	}
+	if callback.Action != "REGISTER_HALL" && callback.Action != "ENTER_GATE" {
+		return false
+	}
+	return !baiHuTangTransferPendingReason(callback.Reason)
+}
+
+// baiHuTangTransferPendingReason nhận diện các lý do "chưa kết luận được", tức
+// phải HỎI LẠI chứ không phải chốt lượt.
+func baiHuTangTransferPendingReason(reason string) bool {
+	switch reason {
+	case "guard_transfer_not_observed", "native_guard_transfer_pending":
+		return true
+	default:
+		return false
+	}
 }
 
 func (controller *BaiHuTangController) sacrificed() bool {
@@ -1161,6 +1243,27 @@ func (controller *BaiHuTangController) occurrenceWindow() (gsactivity.Window, bo
 		controller.window.ScheduleRevision == controller.callback.ScheduleRevision &&
 		controller.ownsOccurrence() {
 		return controller.window, true
+	}
+	// [FIX_BHD_STRANDED_EXIT 2026-09-07] Đáy cuối: nhân vật đang ĐỨNG TRONG bản
+	// đồ Bạch Hổ Đường thì luôn có cửa sổ để mà đi xa phu ra.
+	//
+	// Vì sao cần: hai đường trên đều hỏi "lượt này còn là của tôi không". Khi
+	// lượt bị đánh dấu bỏ qua (readiness SKIPPED, ví dụ vì server từ chối báo
+	// danh) thì director xoá candidate, và một lượt vào game mới sau bàn giao
+	// GameServer khôi phục đúng quyết định đó từ sổ chung — controller mới không
+	// có hasReply, không có window, nên MỌI task Bạch Hổ Đường kể cả
+	// FUTURE_BHD_EXIT trả bhd_occurrence_inactive. Đo trên log 2026-09-07: 54
+	// nhân vật ở map 225 "Đại điện" từ 21:52 tới cuối log 22:11, 0 dòng
+	// task_id=FUTURE_BHD_EXIT, 0 dòng WORLD_MAP_CHANGED from_map_id=225.
+	//
+	// Đứng trong bản đồ sự kiện là một SỰ KIỆN QUAN SÁT ĐƯỢC, không phải một
+	// quyền lợi phải xin: nó tự nó đủ để mở đường thoát. Chỉ task thoát được
+	// dùng đáy này — báo danh và leo tầng vẫn phải qua cổng readiness.
+	if controller.bot.world != nil && baiHuTangMap(controller.bot.world.MapTemplateID()) {
+		if window, found := controller.bot.scheduledActivityWindow(
+			gsactivity.ActivityBachHoDuong); found {
+			return window, true
+		}
 	}
 	return gsactivity.Window{}, false
 }

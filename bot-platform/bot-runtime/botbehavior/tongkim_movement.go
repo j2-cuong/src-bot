@@ -73,8 +73,24 @@ const (
 	// 180 s, kplayerpksetting.cpp:56-57). Gói gửi sớm hơn bị server từ chối bằng
 	// msgshow enumMSG_ID_PK_ERROR_8 (kplayerpk.cpp:483-490), nên tính từ lúc cờ
 	// CAMP được XÁC NHẬN. Bật PK thì không có mốc này (kplayerpk.cpp:496-503).
-	tongKimPKModeRetry      = 8 * time.Second
-	tongKimPKModeAttempts   = 5
+	tongKimPKModeRetry    = 8 * time.Second
+	tongKimPKModeAttempts = 5
+	// [FIX_TK_CAMP_PK_NO_CAP 2026-09-08] tongKimPKModeSlowRetry là nhịp gửi SAU
+	// khi đã hết tongKimPKModeAttempts lượt nhanh, dùng CHỈ khi nhân vật còn
+	// đứng trên chính bản đồ chiến trường.
+	//
+	// Vì sao bỏ trần tuyệt đối: trần cũ biến "chưa xác nhận được cờ" thành "cấm
+	// PK tới hết trận". Đo trên log 2026-09-07 (19:32–21:47, một tiến trình
+	// p22592): TONG_KIM_PK_MODE_SENT chỉ 238 dòng cho cả hạm đội ~272 nhân vật
+	// — đúng bằng vài chục nhân vật × trần 5 — trong khi TONG_KIM_LANE_ADVANCE
+	// có 233.205 dòng. Hệ quả đọc thẳng trên dòng lane: `enemy_pk=0`
+	// (emKPK_STATE_PRACTISE) ở mọi mục tiêu, mà knpcrelation.cpp:464 trả FALSE
+	// ngay khi MỘT trong hai bên còn ở Luyện Công. Cả hai phe đứng cạnh nhau và
+	// không ai là địch của ai — đúng "bot đi xuyên qua nhau, không thấy PK".
+	//
+	// Trần vẫn còn ý nghĩa ngoài chiến trường (script bản đồ có quyền nuốt yêu
+	// cầu đổi PK), nên nó chỉ được nới ở đúng map 1638 và đúng lúc trận mở.
+	tongKimPKModeSlowRetry  = 30 * time.Second
 	tongKimPKRestoreFloor   = 185 * time.Second
 	tongKimPKRestoreRetry   = 20 * time.Second
 	tongKimPKRestoreAttempt = 15
@@ -169,6 +185,22 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 
 	self, known := bot.world.Self()
 	if !known || self.ID == 0 {
+		// [FIX_TK_SELF_SNAPSHOT_SILENT 2026-09-08] TỰ XIN LẠI ẢNH CHỤP, ĐỪNG
+		// CHỜ SUÔNG.
+		//
+		// `world.Self()` học từ vòng đồng bộ npc round-robin của server; trên
+		// chiến trường 300 người nó rất hay không tới. WaitingData là trạng thái
+		// ỔN ĐỊNH nên nhánh này không sinh dòng log nào — nhân vật đứng trong
+		// Hậu Doanh cho tới hết trận mà cả bot lẫn người đọc log đều không thấy
+		// gì. Đo trên log 2026-09-07: TONG_KIM_LEAVE_REAR_CAMP và
+		// TONG_KIM_REAR_CAMP_GATE_BLOCKED ĐỀU 0 dòng cho cả hạm đội, tức khối
+		// cổng Hậu Doanh (nằm ngay dưới cổng này) chưa từng chạy một lần.
+		//
+		// repairMissingSelfSnapshot gửi request_npc cho chính mình — đúng đường
+		// mà login đã dùng — và có sẵn hạn ngạch lẫn giãn cách riêng, nên nó
+		// không thể biến thành một dòng gói đều đặn.
+		bot.repairMissingSelfSnapshot(context.Now)
+		controller.noteRearCampGateBlocked(context.Now, "tong_kim_self_position_unknown")
 		return taskWaitingData("tong_kim_self_position_unknown")
 	}
 	// [FIX_TK_CAMP_PK 2026-09-04] Cờ PK Chiến Trường là việc ĐỘC LẬP với vị trí:
@@ -233,7 +265,7 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 		// vẫn chưa ai mời thì tự lập đội của mình rồi ra trận. Đứng trong Hậu
 		// Doanh không ghi được điểm nào.
 		if !controller.tongKimInParty() {
-			controller.noteRearCampGateBlocked(context.Now)
+			controller.noteRearCampGateBlocked(context.Now, "rear_camp_gate_needs_team")
 			if controller.rearCampTeamCreateDue(context.Now) {
 				return TaskEvaluation{Status: TaskStatusReady,
 					TriggerReason:  "tong_kim_rear_camp_create_team",
@@ -745,7 +777,7 @@ func (controller *TongKimController) tongKimResetLaneProgress() {
 //
 // Ghi mỗi tongKimGateLogInterval một dòng cho mỗi nhân vật: cổng được hỏi lại
 // mỗi tongKimMovePollInterval, mà một trận kéo dài hàng chục phút.
-func (controller *TongKimController) noteRearCampGateBlocked(now time.Time) {
+func (controller *TongKimController) noteRearCampGateBlocked(now time.Time, reason string) {
 	if controller == nil || controller.bot == nil {
 		return
 	}
@@ -774,7 +806,7 @@ func (controller *TongKimController) noteRearCampGateBlocked(now time.Time) {
 		waited = now.Sub(controller.rearCampSince)
 	}
 	controller.bot.log.Event("TONG_KIM_REAR_CAMP_GATE_BLOCKED",
-		"reason", "rear_camp_gate_needs_team",
+		"reason", reason,
 		"team_size", teamSize, "members_here", membersHere,
 		"waited_seconds", int64(waited.Seconds()),
 		"map_id", controller.bot.world.MapTemplateID(),
@@ -1083,7 +1115,16 @@ func (controller *TongKimController) battlefieldPKModeDue(now time.Time) (uint8,
 	if !known || self.ID == 0 {
 		return 0, false, ""
 	}
-	if controller.phase() == "ACTIVE" {
+	// [FIX_TK_CAMP_PK_MAP_AUTHORITY 2026-09-08] ĐỨNG TRÊN BẢN ĐỒ CHIẾN TRƯỜNG
+	// LÀ BẰNG CHỨNG ĐỦ, không cần chờ callback nói ACTIVE.
+	//
+	// Chỉ có đúng một đường vào map 1638 và nó đi qua Battle:SignUp, nên vị trí
+	// là sự thật MẠNH HƠN pha do script trả về — pha đó tới theo gói callback,
+	// trễ và có lúc không tới. Bản cũ chốt cứng `phase() == "ACTIVE"`: nhân vật
+	// đã đứng giữa chiến trường mà callback còn kẹt ở ADMISSION/SELECTED thì
+	// không gửi cờ Doanh Trại lần nào, và cả trận không đánh được ai.
+	if controller.phase() == "ACTIVE" ||
+		controller.bot.world.MapTemplateID() == tongKimBattleMapID {
 		if controller.bot.selfDefense != nil &&
 			controller.bot.selfDefense.PKModeConfirmed(gspk.StateCamp) {
 			if controller.campPKConfirmedAt.IsZero() {
@@ -1100,10 +1141,26 @@ func (controller *TongKimController) battlefieldPKModeDue(now time.Time) (uint8,
 			controller.campPKAttempts = 0
 			controller.campPKSentAt = time.Time{}
 		}
+		// [FIX_TK_CAMP_PK_NO_CAP 2026-09-08] ĐỨNG TRÊN CHIẾN TRƯỜNG THÌ KHÔNG
+		// CÓ TRẦN, CHỈ CÓ NHỊP CHẬM LẠI.
+		//
+		// Cờ Doanh Trại không phải một việc "thử vài lần rồi thôi": chừng nào
+		// nó chưa bật thì bảng quan hệ của engine xếp mọi người chơi là ĐỒNG
+		// MINH (knpcrelation.cpp:464 — một bên còn Luyện Công là hết địch), tức
+		// nhân vật không đánh được ai suốt trận. Hết trần mà bỏ cuộc là tự khoá
+		// mình.
+		//
+		// Vẫn giữ trần ở NGOÀI map chiến trường: ở đó script bản đồ có quyền
+		// nuốt yêu cầu đổi PK và gửi lại vô hạn chỉ tốn gói.
+		retry := tongKimPKModeRetry
+		onBattleMap := controller.bot.world.MapTemplateID() == tongKimBattleMapID
 		if controller.campPKAttempts >= tongKimPKModeAttempts {
-			return 0, false, ""
+			if !onBattleMap {
+				return 0, false, ""
+			}
+			retry = tongKimPKModeSlowRetry
 		}
-		if !controller.campPKSentAt.IsZero() && now.Sub(controller.campPKSentAt) < tongKimPKModeRetry {
+		if !controller.campPKSentAt.IsZero() && now.Sub(controller.campPKSentAt) < retry {
 			return 0, false, ""
 		}
 		return gspk.StateCamp, true, "tong_kim_pk_camp_due"

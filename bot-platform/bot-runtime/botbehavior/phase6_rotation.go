@@ -520,18 +520,51 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 	// Luật đúng: chỉ rơi xuống lưới đỡ khi mọi luật CHÍNH bị loại vì lý do
 	// KHÔNG TỰ HẾT (chưa học, bị cấm, sai vũ khí). Còn một lý do tạm nào thì
 	// chờ nó hết, và trả về đúng tên lý do đó thay vì hạ cấp chiêu.
-	tierFallbackBlocked := false
+	// [FIX_ROTATION_TIER_SCOPE 2026-09-08] KHOÁ LƯỚI ĐỠ THEO ĐÚNG BẬC ƯU TIÊN
+	// CỦA NÓ, KHÔNG KHOÁ CẢ BẢNG.
+	//
+	// Bản 07/09 dùng MỘT cờ dùng chung: bất kỳ luật CHÍNH nào bị loại vì lý do
+	// tạm là mọi lưới đỡ tắt hết. Nhưng một lưới đỡ chỉ thay thế đúng luật CÙNG
+	// BẬC ƯU TIÊN với nó (xem phase6RotationRules: `rule.Priority ==
+	// fallback.Priority` mới cho phép nối vào), nên một chiêu ở bậc khác đang
+	// hồi thì không liên quan gì tới nó.
+	//
+	// Chỗ hỏng đo được, Chùy Minh (11:1) cấp 90+, vòng chiêu giải ra là
+	// 198@p10/cd10s, 199@p20/cd3s, 202@p30 và lưới đỡ 194@p30:
+	// 198 hồi 10 giây nên gần như lúc nào cũng đang hồi, mà chính nó bật cờ
+	// dùng chung — nên khi 202 CHƯA HỌC (SkillPlanner cấp điểm theo lượt riêng)
+	// thì 194 cũng bị tắt theo, và nhân vật không còn chiêu chính nào để đánh.
+	// Đúng "Minh Giáo Chùy có mix skill 50 mà sao không thấy nó đánh".
+	//
+	// Mảng cố định thay cho map: số luật một route luôn dưới 8, và vòng này
+	// chạy mỗi nhịp Tick cho từng nhân vật nên không được cấp phát heap.
+	var blockedPriorities [16]uint32
+	blockedCount := 0
+	tierFallbackBlocked := func(priority uint32) bool {
+		for index := 0; index < blockedCount; index++ {
+			if blockedPriorities[index] == priority {
+				return true
+			}
+		}
+		return false
+	}
+	blockTierFallback := func(priority uint32) {
+		if blockedCount >= len(blockedPriorities) || tierFallbackBlocked(priority) {
+			return
+		}
+		blockedPriorities[blockedCount] = priority
+		blockedCount++
+	}
 	for index, rule := range rules {
 		fallbackRule := index >= primaryRules
-		if fallbackRule && tierFallbackBlocked {
+		if fallbackRule && tierFallbackBlocked(uint32(rule.Priority)) {
 			continue
 		}
 		// primaryRule = "luật này có ai ở dưới để mà chặn không". Mỗi lần một
-		// luật CHÍNH bị loại vì lý do TẠM, gán tierFallbackBlocked = primaryRule
-		// ngay tại chỗ loại. Không dùng closure: vòng này chạy mỗi nhịp Tick
-		// cho từng nhân vật, và một closure bắt biến theo vòng lặp là một cấp
-		// phát heap mỗi luật mỗi nhịp.
+		// luật CHÍNH bị loại vì lý do TẠM, khoá lưới đỡ CÙNG BẬC ngay tại chỗ
+		// loại.
 		primaryRule := !fallbackRule
+		rulePriority := uint32(rule.Priority)
 		skillLevel, learned := b.phase6RotationSkillLevel(snapshot, rule.SkillID)
 		if !learned {
 			continue
@@ -576,7 +609,9 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 				blockedReason = "rotation_cooldown"
 			}
 			// Hồi chiêu TỰ HẾT: không phải lý do để hạ cấp chiêu.
-			tierFallbackBlocked = tierFallbackBlocked || primaryRule
+			if primaryRule {
+				blockTierFallback(rulePriority)
+			}
 			continue
 		}
 		profile, valid := data.Profile(rule.SkillID)
@@ -603,7 +638,9 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 				// đánh được ngay. Nhưng chiêu đời trước rẻ vì nó YẾU, và hạ cấp
 				// chiêu để tiêu nốt chỗ nội lực cuối cùng đổi lại một vòng chiêu
 				// vĩnh viễn ở đáy. Chờ hồi rồi bắn chiêu thật là hơn.
-				tierFallbackBlocked = tierFallbackBlocked || primaryRule
+				if primaryRule {
+					blockTierFallback(rulePriority)
+				}
 				continue
 			}
 		}
@@ -642,7 +679,9 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 			// Ngoài tầm là chuyện của ĐÔI CHÂN, không phải của bảng chiêu: chiêu
 			// đời trước ở đây cùng tầm 520 nên hạ cấp cũng chẳng với tới. Để làn
 			// tiếp cận làm việc của nó.
-			tierFallbackBlocked = tierFallbackBlocked || primaryRule
+			if primaryRule {
+				blockTierFallback(rulePriority)
+			}
 			continue
 		}
 		if target.ID > 0x7fffffff {
@@ -693,7 +732,9 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 				// Rơi xuống một LUẬT KHÁC vẫn đúng và vẫn cần (Chùy Minh: 198
 				// bị cách ly thì còn 199) — nhưng rơi xuống chiêu ĐỜI TRƯỚC của
 				// chính mình là hạ cấp vòng chiêu, không phải đổi chiêu.
-				tierFallbackBlocked = tierFallbackBlocked || primaryRule
+				if primaryRule {
+					blockTierFallback(rulePriority)
+				}
 				continue
 			}
 		}

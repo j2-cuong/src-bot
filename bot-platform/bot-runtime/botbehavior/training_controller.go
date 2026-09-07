@@ -1526,6 +1526,23 @@ func (c *TrainingController) taskBlockReason(now time.Time) string {
 			return "runtime_context_owned_by:" + string(state.Owner)
 		}
 	}
+	// [FIX_TRAIN_BHD_LEASE_TRAP 2026-09-07] Đứng trong bản đồ Bạch Hổ Đường thì
+	// tuyến luyện cấp phải NHẢ LÀN, không được giữ.
+	//
+	// Traveler.TickTo chặn cứng mọi chuyến khi map hiện tại là bản đồ Bạch Hổ
+	// Đường (traveler.go:148-153) và trả true KHÔNG kèm lỗi. stepMoveRoute đọc
+	// "không lỗi, chưa tới map đích" thành WAITING_RECEIPT + RetainLeases và lặp
+	// mãi: đo trên log 2026-09-07 bot p11880-s000002 ở map 225 "Đại điện" từ
+	// 22:01 tới cuối log 22:11 với action/movement/item lease đều thuộc
+	// FUTURE_TRAIN_MOVE_ROUTE, steps_top FUTURE_TRAIN_MOVE_ROUTE:233 mà
+	// legs_sent=0, paths=0, teleports=0. RETURN_TO_HOME_MAP nằm cạnh ở trạng
+	// thái READY suốt 300 giây (TASK_BUSINESS_STUCK) vì không giành nổi làn.
+	//
+	// Đường ra khỏi bản đồ sự kiện là xa phu của chính hoạt động
+	// (FUTURE_BHD_EXIT), không phải tuyến luyện cấp. Nhả làn để nó chạy được.
+	if c.bot.world != nil && baiHuTangMap(c.bot.world.MapTemplateID()) {
+		return "inside_bai_hu_tang_map"
+	}
 	return ""
 }
 
@@ -1865,9 +1882,21 @@ func (c *TrainingController) applySpotPlan(spots []trainingSpotRef, revision uin
 	}
 	if c.bot != nil && c.bot.log != nil {
 		mapID, point, _ := trainingSpotPoint(spots[c.spotCursor])
+		// [FIX_TRAIN_ONE_MAP 2026-09-07] Thêm cột map CŨ vào chính dòng này.
+		//
+		// Yêu cầu vận hành là "một PT chỉ luyện ở MỘT map". Bản chia cũ chỉ ghi
+		// map MỚI, nên muốn biết một PT có nhảy map hay không phải ghép tay
+		// nhiều dòng theo thời gian — và đó đúng là chỗ đã tốn công nhất khi
+		// truy lỗi PT 44 đi 109 -> 108 -> 110 đêm 2026-09-07. Có cột này thì
+		// một lệnh grep `from_map_id!=map_id` là ra ngay số lần nhảy map.
+		fromMapID := int32(0)
+		if previous != (trainingSpotRef{}) {
+			fromMapID, _, _ = trainingSpotPoint(previous)
+		}
 		c.bot.log.Event("TRAINING_SPOT_PLAN", "team_number", c.bot.config.TeamNumber,
 			"spot_revision", revision, "spot_count", len(spots), "spot_index", c.spotCursor,
-			"map_id", mapID, "x", point.X, "y", point.Y,
+			"from_map_id", fromMapID, "map_id", mapID, "x", point.X, "y", point.Y,
+			"map_changed", fromMapID != 0 && fromMapID != mapID,
 			"kept_previous", previous != trainingSpotRef{} && spots[c.spotCursor] == previous,
 			"outbound", false)
 	}
@@ -2419,7 +2448,19 @@ func (c *TrainingController) stepMoveRoute(context TaskStepContext) TaskStepResu
 		}
 		c.publishRally(context.Now)
 		c.setPhase(trainingPhaseActive, context.Now, "training_rally_reached")
-		c.ready = c.configuredRosterWithinLeaderLeash()
+		// [FIX_LEADER_FIGHTS_ON_ARRIVAL 2026-09-08] TỚI CHỖ LÀ ĐÁNH, KHÔNG CHỜ
+		// ĐỦ QUÂN.
+		//
+		// Observe() đã chuyển sang `c.ready = c.selfAtTrainingAnchor()` cho pha
+		// active và ghi rõ lý do ở đó: cổng TẬP HỢP ĐỘI quyết định việc ĐI, không
+		// quyết định việc ĐÁNH. Dòng này là chỗ CÒN SÓT của luật cũ, và nó nằm
+		// đúng trên biên đội trưởng vừa tới nơi — tức đúng lúc vận hành quan sát
+		// thấy "đội trưởng đến toạ độ train mà phải chờ team mới phát sinh PK".
+		//
+		// Hai tầng phải trả cùng một câu trả lời cho cùng một câu hỏi, nếu không
+		// mỗi nhịp Tick lại lật cờ một lần (CLAUDE.md §5.2).
+		c.rosterGatheredForAdvance = c.configuredRosterWithinLeaderLeash()
+		c.ready = c.selfAtTrainingAnchor()
 		result := "waiting_for_roster"
 		if c.ready {
 			result = "combat_active"

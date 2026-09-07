@@ -11,6 +11,14 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsitem"
 )
 
+// [FIX_TONGKIM_BOSS_DOOR 2026-09-07] Độ dài PHÒNG CHỜ của một trận Tống Kim,
+// bằng Battle.TIMER_SIGNUP trong mission/battle/define.lua.
+//
+// Đây là hằng số ĐƯỢC ĐỐI SOÁT chứ không phải con số chép tay bỏ đó:
+// tools/loginprobe/server_timers.go đọc thẳng define.lua lúc khởi động và in
+// SERVER_TIMER_MISMATCH nếu ai đó sửa Lua mà quên chỗ này.
+const tongKimNativeSignupWindow = 10 * time.Minute
+
 const (
 	activityMinimumEnhance                     uint8 = 8
 	activityReadinessBoundaryObservationMaxAge       = 5 * time.Second
@@ -371,7 +379,6 @@ func activityLateHandoffReadinessAllowed(window gsactivity.Window, serverNow tim
 		!serverNow.IsZero() && !serverNow.Before(window.ReserveAt) && !serverNow.After(deadline)
 }
 
-
 func (b *Bot) activityReadinessWaitsForWorldBoss(window gsactivity.Window,
 	serverNow time.Time) bool {
 
@@ -401,11 +408,50 @@ func (b *Bot) activityReadinessWaitsForWorldBoss(window gsactivity.Window,
 	// 23:02. Cửa sổ boss tự kết thúc lúc 23:00, nên thực tế bot đánh trọn boss
 	// tới 23:00 rồi mới về; chốt này là lưới an toàn cho trường hợp boss bị kéo
 	// dài, chứ không cắt ngang trận đang đánh.
-	if leaveBy := window.SignupLeaveBy(); !leaveBy.IsZero() && !serverNow.Before(leaveBy) {
+	// [FIX_TONGKIM_BOSS_DOOR 2026-09-07] Hai cửa thả, xét theo thứ tự.
+	//
+	// CỬA 2 — mốc cứng: muộn nhất là lúc server ĐÓNG PHÒNG CHỜ, tức
+	// ReserveAt + TIMER_SIGNUP. Bản cũ chỉ có SignupLeaveBy (hạn báo danh trừ
+	// ngân sách gom quân = 23:02 với lịch hiện tại), muộn hơn mốc đóng phòng
+	// chờ 23:00 hai phút. Vào được sau khi đóng phòng chờ thì vẫn vào được
+	// (mission.lua tbMSBase:OnJoin không xét trạng thái trận), nhưng nhắm vào
+	// mốc muộn hơn thì không còn biên nào cho việc gom quân.
+	if deadline := tongKimBossWaitDeadline(window); !deadline.IsZero() &&
+		!serverNow.Before(deadline) {
 		return false
 	}
-	_, retained := b.worldBoss.retainedActivityWindow(serverNow)
-	return retained
+	bossWindow, retained := b.worldBoss.retainedActivityWindow(serverNow)
+	if !retained {
+		return false
+	}
+	// CỬA 1 — hết boss thì thả NGAY, không đợi hết cửa sổ.
+	//
+	// Đây là cửa quan trọng hơn: cửa sổ boss chạy tới EndAt bất kể boss đã chết
+	// từ lúc nào, nên bản cũ giữ hạm đội đứng không suốt quãng còn lại. Sổ boss
+	// đã ghi sẵn DEFEATED/EXHAUSTED cho từng con — xem worldBossOccurrenceSettled.
+	if settled, known := worldBossOccurrenceSettled(serverNow,
+		bossWindow.OccurrenceID); known && settled {
+		b.worldBoss.noteHandoffReleased(bossWindow.OccurrenceID, window.OccurrenceID, serverNow)
+		return false
+	}
+	return true
+}
+
+// tongKimBossWaitDeadline là mốc MUỘN NHẤT còn được phép nán lại chỗ boss.
+//
+// Bằng cái SỚM HƠN giữa hai mốc: hạn báo danh trừ ngân sách gom quân
+// (SignupLeaveBy, cấu hình trong bảng activity_schedule), và mốc server đóng
+// phòng chờ Tống Kim (ReserveAt + TIMER_SIGNUP).
+func tongKimBossWaitDeadline(window gsactivity.Window) time.Time {
+	deadline := window.SignupLeaveBy()
+	if window.ReserveAt.IsZero() {
+		return deadline
+	}
+	native := window.ReserveAt.Add(tongKimNativeSignupWindow)
+	if deadline.IsZero() || native.Before(deadline) {
+		return native
+	}
+	return deadline
 }
 
 func activityReadinessTemporaryAdmissionBlock(reason string) bool {
@@ -862,6 +908,62 @@ func (b *Bot) selectedActivityWindow(activity gsactivity.ActivityID) (gsactivity
 		}, true
 	}
 	return gsactivity.Window{}, false
+}
+
+// scheduledActivityWindow trả cửa sổ lịch của một hoạt động mà KHÔNG hỏi
+// readiness và KHÔNG hỏi director.
+//
+// selectedActivityWindow là "lượt mà nhân vật này được nhận"; hàm này là "mốc
+// lịch đang/vừa chạy của cả máy chủ". Hai câu hỏi khác nhau, và chỗ cần câu thứ
+// hai là đường THOÁT: một nhân vật bị bỏ lại trong bản đồ sự kiện sau khi lượt
+// của nó bị đánh dấu bỏ qua thì không còn candidate nào, nên mọi task Bạch Hổ
+// Đường — kể cả task đi xa phu ra ngoài — đều trả NOT_APPLICABLE và nhân vật
+// đứng đó tới hết phiên. Đo trên log 2026-09-07: 54 nhân vật ở map 225 "Đại
+// điện" từ 21:52 tới cuối log 22:11, 0 dòng WORLD_MAP_CHANGED from_map_id=225.
+//
+// Lấy cửa sổ ĐANG chạy trước; không có thì lấy mốc GẦN NHẤT ĐÃ QUA trong ngày,
+// vì gói EXIT chỉ cần một occurrence hợp lệ của hôm nay để cầu Lua nhận
+// (bot_baihutang.lua ParseOccurrence khoá theo GetLocalDate) — cầu Lua tự trả
+// RELEASED/stale_bai_hu_map_requires_coach cho một nhân vật còn sót trong bản đồ.
+func (b *Bot) scheduledActivityWindow(activity gsactivity.ActivityID) (gsactivity.Window, bool) {
+	if b == nil || b.serverClock == nil {
+		return gsactivity.Window{}, false
+	}
+	clock := b.serverClock.Snapshot(time.Now())
+	if !clock.Known || clock.ServerTime.IsZero() {
+		return gsactivity.Window{}, false
+	}
+	windows, err := b.phase7ScheduleWindows(clock.ServerTime)
+	if err != nil || len(windows) == 0 {
+		return gsactivity.Window{}, false
+	}
+	if window, found := gsactivity.SelectWindow(windows, clock.ServerTime); found &&
+		window.Activity == activity {
+		return window, true
+	}
+	var latest gsactivity.Window
+	found := false
+	serverDay := clock.ServerTime.YearDay()
+	serverYear := clock.ServerTime.Year()
+	for _, window := range windows {
+		if window.Activity != activity || window.Validate() != nil {
+			continue
+		}
+		if window.DrainAt.After(clock.ServerTime) {
+			continue
+		}
+		// Chỉ mốc của CHÍNH NGÀY HÔM NAY theo giờ máy chủ. Cầu Lua khoá
+		// occurrence theo GetLocalDate (bot_baihutang.lua ParseOccurrence), nên
+		// một mốc của hôm qua bị từ chối thẳng và nhân vật vẫn kẹt — đưa một
+		// occurrence chắc chắn hỏng cho task thoát còn tệ hơn là không đưa gì.
+		if window.DrainAt.Year() != serverYear || window.DrainAt.YearDay() != serverDay {
+			continue
+		}
+		if !found || window.DrainAt.After(latest.DrainAt) {
+			latest, found = window, true
+		}
+	}
+	return latest, found
 }
 
 // personalItemWorkActionable trả về việc CÁ NHÂN còn làm được NGAY: kế hoạch đã

@@ -569,6 +569,11 @@ func newBot(config Config, log *botlog.Logger, send Sender, router Router, grant
 	bot.selfDefense = newSelfDefenseController(bot)
 	bot.tongKim = NewTongKimController(bot, governedSend)
 	bot.baiHuTang = NewBaiHuTangController(bot, governedSend)
+	// [FIX_BHD_TRANSPORT_TRAP 2026-09-07] Nối câu hỏi "lượt Bạch Hổ Đường có
+	// đang chạy không" vào Traveler. Cấm phương tiện trong Bạch Hổ Đường chỉ
+	// đúng khi lượt còn chạy; hết lượt mà vẫn cấm là giam nhân vật lại trong
+	// đại điện — xem Traveler.TickTo.
+	traveler.SetBaiHuTangRunActive(bot.baiHuTang.ownsActiveOccurrence)
 	bot.worldBoss = NewWorldBossController(bot)
 	bot.scheduler.SetFatalHandler(bot.requestTaskFatalRecovery)
 	bot.scheduler.SetAdmissionGate(bot.profileTaskAdmission)

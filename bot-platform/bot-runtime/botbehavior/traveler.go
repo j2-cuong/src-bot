@@ -87,6 +87,18 @@ type Traveler struct {
 	// [FIX_TALISMAN_FIGHT_OFF 2026-09-04] Cổng hạ cờ chiến đấu trước khi niệm
 	// Truyền Tống Phù. Xem teleportFightStateGate ở pk_transport.go.
 	fightState teleportFightStateGate
+
+	// [FIX_BHD_TRANSPORT_TRAP 2026-09-07] "Lượt Bạch Hổ Đường có đang chạy
+	// không". Nil nghĩa là chưa nối — coi như KHÔNG chạy. Xem TickTo.
+	baiHuTangRunActive func() bool
+}
+
+// SetBaiHuTangRunActive nối câu hỏi "lượt Bạch Hổ Đường có đang chạy không" vào
+// Traveler. Bot gọi một lần lúc dựng, sau khi cả hai đã có.
+func (t *Traveler) SetBaiHuTangRunActive(active func() bool) {
+	if t != nil {
+		t.baiHuTangRunActive = active
+	}
 }
 
 // NewTraveler tạo bộ điều khiển chuyến đi.
@@ -145,7 +157,26 @@ func (t *Traveler) Tick(now time.Time) bool {
 // TickTo travels to organization maps through the unlimited teleport talisman.
 // A timeout retries the talisman; it never sends these bots back to Xa Phu.
 func (t *Traveler) TickTo(now time.Time, targetMapID int32) bool {
-	if t.world != nil && baiHuTangMap(t.world.MapTemplateID()) {
+	// [FIX_BHD_TRANSPORT_TRAP 2026-09-07] Cấm phương tiện trong Bạch Hổ Đường
+	// CHỈ áp khi lượt còn đang chạy — hết lượt mà vẫn cấm là giam người.
+	//
+	// Bản cũ chặn theo MAP: đứng trên bản đồ Bạch Hổ Đường là mọi chuyến đều bị
+	// nuốt, và nuốt IM LẶNG (trả true, không đặt lastSendError). Nơi gọi đọc
+	// "không lỗi, chưa tới đích" thành WAITING_RECEIPT rồi giữ làn vô hạn.
+	//
+	// Đo trên log 2026-09-07 (bot dừng lúc 22:31): 54 nhân vật ở map 225 "Đại
+	// điện" từ 21:52 tới hết phiên, 0 dòng WORLD_MAP_CHANGED from_map_id=225.
+	// RETURN_TO_HOME_MAP của 8 nhân vật đứng READY với progress_age_ms
+	// 1.698.332 (28 phút) và steps_top RETURN_TO_HOME_MAP:54 — tức CÓ chạy,
+	// chỉ là mỗi bước đều bị nuốt ở đây. USE_QIANKUN_TALISMAN cũng kẹt READY
+	// 18 phút với task_wake_reason=team_leader_on_different_map.
+	//
+	// Đường ra đúng đắn vẫn là xa phu của hoạt động (FUTURE_BHD_EXIT, ưu tiên
+	// 2350) và nó không đi qua Traveler. Nới cổng này là ĐÁY: khi lượt đã hết
+	// mà xa phu vì lý do nào đó không đưa được ra, các làn thường ít nhất còn
+	// được thử và còn báo lỗi để watchdog nhìn thấy.
+	if t.world != nil && baiHuTangMap(t.world.MapTemplateID()) &&
+		t.baiHuTangRunActive != nil && t.baiHuTangRunActive() {
 		if t.phase != travelIdle || t.targetMapID != 0 || len(t.pendingSelectPacket) != 0 {
 			t.Reset(now, "bhd_transport_restricted")
 		}

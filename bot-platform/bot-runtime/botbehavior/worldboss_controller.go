@@ -121,6 +121,19 @@ var processWorldBossTiers = struct {
 	items map[worldBossTierKey]worldBossTierState
 }{items: make(map[worldBossTierKey]worldBossTierState)}
 
+// [FIX_TONGKIM_BOSS_DOOR 2026-09-07] Đệm câu trả lời "lượt boss đã xong chưa"
+// cho cả tiến trình. Xem worldBossOccurrenceSettled.
+const worldBossSettledCacheTTL = 5 * time.Second
+
+var processWorldBossSettled = struct {
+	sync.Mutex
+	occurrence string
+	day        string
+	settled    bool
+	known      bool
+	readAt     time.Time
+}{}
+
 func worldBossLedgerPath() string {
 	if executable, err := os.Executable(); err == nil {
 		return filepath.Join(filepath.Dir(executable), worldBossLedgerFile)
@@ -513,6 +526,116 @@ func readWorldBossLedger(now time.Time, occurrence, name, mapName string, level 
 	return latest, !latest.ObservedAt.IsZero()
 }
 
+// [FIX_TONGKIM_BOSS_DOOR 2026-09-07] worldBossOccurrenceSettled trả lời một câu
+// DUY NHẤT: "lượt boss này còn việc để làm không".
+//
+// Vì sao phải có: cổng bàn giao boss → Tống Kim
+// (activityReadinessWaitsForWorldBoss) hỏi retainedActivityWindow, mà hàm đó chỉ
+// xét ĐỒNG HỒ — cửa sổ boss giữ tới EndAt kể cả khi cả sáu con boss đã chết từ
+// lâu. Hạm đội vì thế đứng không cho hết cửa sổ rồi mới về báo danh Tống Kim.
+// Yêu cầu vận hành: hết boss là gom quân đi báo danh ngay, không đợi.
+//
+// Sổ boss (world-boss.tsv) ĐÃ có sẵn tín hiệu ấy và mọi bot đều đọc chung —
+// readWorldBossLedger dùng nó để không cử người tới một con boss đã bị hạ. Chỗ
+// này chỉ tổng hợp lên mức CẢ LƯỢT thay vì từng con.
+//
+// EXHAUSTED cũng tính là xong, khác với readWorldBossLedger. Ở đó EXHAUSTED là
+// phủ định TẠM (quét không thấy, một dòng DISCOVERED sau có quyền mở lại), nên
+// không được coi là chung cuộc khi đang chọn mục tiêu. Ở đây câu hỏi khác:
+// "còn lý do nào để GIỮ hạm đội lại không". Một con boss quét mãi không ra thì
+// giữ người lại cũng không đánh được nó, mà cái mất là cả lượt Tống Kim. Cổng
+// này được xét lại mỗi nhịp chứ không chốt, nên một dòng DISCOVERED tới sau vẫn
+// đóng cổng lại được.
+//
+// known=false nghĩa là "chưa biết" (không có dòng nào của lượt này) — nơi gọi
+// phải giữ nguyên hành vi cũ, không được coi là đã xong.
+func worldBossOccurrenceSettled(now time.Time, occurrence string) (settled, known bool) {
+	if occurrence == "" || now.IsZero() {
+		return false, false
+	}
+	day := worldBossLedgerDay(now)
+	if day == "" {
+		return false, false
+	}
+	// Nhịp readiness chạy dày và có tới vài trăm bot trong một tiến trình; đọc
+	// thẳng tệp mỗi lần là vài trăm lượt mở/parse mỗi giây cho cùng một câu trả
+	// lời. Đệm theo ĐỒNG HỒ MÁY (không phải đồng hồ server) để một cú nhảy đồng
+	// hồ server không làm đệm dính.
+	readAt := time.Now()
+	processWorldBossSettled.Lock()
+	defer processWorldBossSettled.Unlock()
+	if processWorldBossSettled.occurrence == occurrence && processWorldBossSettled.day == day &&
+		!processWorldBossSettled.readAt.IsZero() &&
+		readAt.Sub(processWorldBossSettled.readAt) < worldBossSettledCacheTTL {
+		return processWorldBossSettled.settled, processWorldBossSettled.known
+	}
+	settled, known = scanWorldBossOccurrenceLedger(day, occurrence)
+	processWorldBossSettled.occurrence, processWorldBossSettled.day = occurrence, day
+	processWorldBossSettled.settled, processWorldBossSettled.known = settled, known
+	processWorldBossSettled.readAt = readAt
+	return settled, known
+}
+
+// scanWorldBossOccurrenceLedger gom sổ boss theo TỪNG CON, lấy trạng thái mới
+// nhất của mỗi con, rồi kết luận cho cả lượt.
+func scanWorldBossOccurrenceLedger(day, occurrence string) (settled, known bool) {
+	file, err := os.Open(worldBossLedgerPath())
+	if err != nil {
+		return false, false
+	}
+	defer file.Close()
+	reader := csv.NewReader(file)
+	reader.Comma = '	'
+	reader.FieldsPerRecord = -1
+	terminalRank := worldBossStatusRank(worldBossDefeated)
+	settledRank := worldBossStatusRank(worldBossExhausted)
+	bestRank := make(map[string]int)
+	bestAt := make(map[string]time.Time)
+	for {
+		row, readErr := reader.Read()
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil || len(row) != 12 || row[0] != day || row[1] != occurrence {
+			continue
+		}
+		rank := worldBossStatusRank(row[2])
+		if rank == 0 {
+			continue
+		}
+		at, parseErr := time.Parse(time.RFC3339, row[3])
+		if parseErr != nil {
+			continue
+		}
+		key := normalizeWorldBossText(row[6])
+		if key == "" {
+			continue
+		}
+		current, seen := bestRank[key]
+		switch {
+		case !seen, rank == terminalRank:
+			// Chưa thấy con này, hoặc dòng này là chung cuộc: nhận.
+		case current == terminalRank:
+			// Đã chung cuộc rồi thì không hạ xuống nữa.
+			continue
+		case at.After(bestAt[key]), at.Equal(bestAt[key]) && rank > current:
+			// Dòng mới hơn, hoặc cùng mốc nhưng trạng thái tiến xa hơn.
+		default:
+			continue
+		}
+		bestRank[key], bestAt[key] = rank, at
+	}
+	if len(bestRank) == 0 {
+		return false, false
+	}
+	for _, rank := range bestRank {
+		if rank < settledRank {
+			return false, true
+		}
+	}
+	return true, true
+}
+
 func worldBossLedgerDay(at time.Time) string {
 	_, location := loadWorldBossSchedule()
 	if location == nil {
@@ -622,6 +745,11 @@ type WorldBossController struct {
 	bossFightModeAttempts int
 	bossFightModeSentAt   time.Time
 
+	// [FIX_TONGKIM_BOSS_DOOR 2026-09-07] Lượt boss đã ghi log "thả sớm để đi báo
+	// danh Tống Kim". Ghi ĐÚNG MỘT LẦN cho mỗi lượt: cổng bàn giao được hỏi ở
+	// mọi nhịp readiness, ghi vô điều kiện là vài trăm dòng mỗi giây.
+	handoffReleasedFor string
+
 	// provisional đánh dấu rằng chỗ đứng hiện tại đến từ CATALOG chứ không từ
 	// thông báo spawn của server. Nó chỉ đủ để ĐI TRƯỚC, không đủ để kết luận
 	// đã tới nơi hay để mở nhánh đánh. Một thông báo thật luôn ghi đè nó, nên
@@ -729,6 +857,26 @@ func (c *WorldBossController) retainedActivityWindowAt(localNow time.Time) (gsac
 		serverNow = time.Time{}
 	}
 	return c.retainedActivityWindow(serverNow)
+}
+
+// noteHandoffReleased ghi lại việc cổng bàn giao boss → Tống Kim đã mở SỚM vì
+// hết boss, chứ không phải vì hết cửa sổ. Đây là bằng chứng để đo: không có dòng
+// này thì không phân biệt được "thả sớm" với "chờ tới hết giờ như cũ".
+func (c *WorldBossController) noteHandoffReleased(bossOccurrence, tongKimOccurrence string,
+	serverNow time.Time) {
+	if c == nil || c.bot == nil || c.bot.log == nil || bossOccurrence == "" ||
+		c.handoffReleasedFor == bossOccurrence {
+		return
+	}
+	c.handoffReleasedFor = bossOccurrence
+	remaining := int64(0)
+	if window, retained := c.retainedActivityWindow(serverNow); retained {
+		remaining = int64(window.EndAt.Sub(serverNow).Seconds())
+	}
+	c.bot.log.Event("WORLD_BOSS_HANDOFF_RELEASED",
+		"boss_occurrence", bossOccurrence, "tong_kim_occurrence", tongKimOccurrence,
+		"reason", "world_boss_occurrence_settled",
+		"window_remaining_seconds", remaining, "outbound", false)
 }
 
 func (c *WorldBossController) releaseRetainedWindow(window gsactivity.Window) {
