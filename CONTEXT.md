@@ -720,6 +720,53 @@ KHÔNG có một dòng nào trả lời "sao state cũ vẫn còn" — đã mấ
 `stage=startup|deferred_after_fleet_online`, `purged_sample` (12 tên đầu) và
 `GAMESTATE_NAMESERVER_SYNC_WAIT` khi đang chờ nameserver có dữ liệu.
 
+### FIX_PURGE_EMPTY_NAMESERVER — "rolename rỗng" là KẾT LUẬN, không phải lỗi
+
+Vận hành báo lần thứ ba: xoá `wsjx_nameserver` tạo lại mà `wsjx_botstate` vẫn y
+nguyên. Đo trên log phiên 12:34–12:47 ngày 07/09 thì cơ chế CÓ chạy, chỉ là chạy
+MUỘN:
+
+| Mốc | Dòng log |
+|---|---|
+| 12:34:06 khởi động | `GAMESTATE_NAMESERVER_SYNC_WARN stage=startup tracked_roles=300 nameserver_roles=0 error="no readable role names"` |
+| 12:37:48 | `GAMESTATE_NAMESERVER_SYNC_WAIT reason="no readable role names"` |
+| 12:43:18 | `GAMESTATE_NAMESERVER_SYNC_OK stage=deferred_after_fleet_online tracked_roles=300 nameserver_roles=37 purged_roles=264 kept_roles=36` |
+
+DB thật lúc kiểm lại: `state_permanent` 36, `state_hourly` 36, `state_daily` 72,
+`state_monthly` 108, `pending_op` 152, `kin` 6, `kin_member` 36 — đúng lứa mới.
+Nghĩa là cửa sổ "nhìn vào DB thấy y nguyên" dài ~9 phút, và vận hành nhìn trong
+cửa sổ đó.
+
+Gốc: `knownRoleNames` gộp **"bảng rỗng"** với **"không đọc được"** thành cùng một
+lỗi (`has no readable role names`), nên lượt khởi động — đúng lúc nameserver vừa
+bị xoá sạch — luôn fail-open, phải chờ chính hạm đội tạo lại nhân vật rồi mới có
+lượt hoãn dọn được. Nhưng "rolename rỗng" chính là câu trả lời vận hành cần:
+không còn nhân vật nào ⇒ mọi role trong state là của lứa đã chết.
+
+Sửa:
+- `knownRoleNames` trả `(tập rỗng, trusted=true, nil)` khi câu lệnh trên bảng
+  chuẩn `rolename`.`RoleName` CHẠY XONG mà không có dòng nào (`preferredQueried`).
+  Rỗng từ bảng dò bằng heuristic vẫn là lỗi — ở đó "rỗng" có thể là dò nhầm bảng.
+- `PurgeDeletedRoles` tách `err != nil` khỏi `len(known) == 0`; tập rỗng + trusted
+  ⇒ mọi role tracked là mồ côi ⇒ dọn hết trong một transaction.
+- `trackedRoleNames` gộp thêm `kin_member`: role chỉ còn dấu vết ở đó cũng phải
+  bị dọn.
+- Poller chỉ CHỜ khi chưa đọc được (`probe_empty_untrusted`, nhịp 1 phút thay vì
+  5); rỗng-mà-đọc-được đi thẳng vào luật đứng-yên-hai-nhịp rồi dọn.
+- Dòng log mới `mode=nameserver_empty` để phân biệt với `fresh_start`/`continue`.
+
+**Kiểm chứng** (clone `wsjx_botstate` → `wsjx_botstate_dryrun`, chạy chính
+`gamestate.PurgeDeletedRoles`, schema thử đã DROP):
+
+| Ca | Kết quả |
+|---|---|
+| nameserver chỉ có bảng lạ `accountname`, rỗng | `purged=0 checked=false err="no readable role names"` — TỪ CHỐI, không xoá gì |
+| `rolename` rỗng (đúng ca vận hành) | `purged=36 checked=true trusted=true`; cả 7 bảng về 0 |
+| `rolename` còn 10 tên | `purged=27 kept=9 trusted=true` (tên thứ 10 không có trong state) |
+
+Từ nay lượt KHỞI ĐỘNG tự kết luận được ngay ở ca "xoá sạch nameserver rồi chạy
+lại bot" — không còn cửa sổ 9 phút.
+
 ### FIX_CAST_QUARANTINE_SCOPE — nguyên nhân "npc ngay chân mà 2–5 giây mới đánh"
 
 `CombatCastQuarantine` (4 giây) là cách ly của MỘT chữ ký dây

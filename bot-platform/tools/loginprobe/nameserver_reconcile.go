@@ -29,12 +29,19 @@ import (
 // Nay lượt đối soát được thử lại từ poller 30 giây cho tới khi nó THẬT SỰ kết
 // luận được một lần, rồi dừng hẳn (dọn là idempotent nhưng không cần lặp).
 //
-// Điều kiện chạy lượt hoãn — cả ba phải đủ, vì lúc này fleet đang online:
-//   - tập dò không rỗng và đọc được;
-//   - tập dò TIN CẬY (đúng `rolename`.`RoleName` của Goddess);
+// Điều kiện chạy lượt hoãn — cả hai phải đủ, vì lúc này fleet đang online:
+//   - tập dò ĐỌC ĐƯỢC từ bảng chuẩn `rolename`.`RoleName` của Goddess (rỗng
+//     vẫn tính là đọc được — xem FIX_PURGE_EMPTY_NAMESERVER);
 //   - kích thước tập dò ĐỨNG YÊN qua hai lần đo liên tiếp — fleet còn đang tạo
 //     nhân vật thì con số còn nhảy, và dọn giữa chừng là xoá nhầm nhân vật
 //     chưa kịp đăng ký.
+//
+// [FIX_PURGE_EMPTY_NAMESERVER 2026-09-07] Lượt KHỞI ĐỘNG nay tự kết luận được
+// trong ca vận hành hay gặp nhất ("xoá sạch wsjx_nameserver rồi chạy lại bot"):
+// bảng rỗng mà đọc được = không còn nhân vật nào = dọn hết state. Bản trước coi
+// "rỗng" là lỗi nên phải chờ tới lượt hoãn — đo trên log 07/09/2026 là 12:34:06
+// khởi động, mãi 12:43:18 mới dọn (264 role), và vận hành nhìn DB trong khoảng
+// giữa thì thấy y nguyên.
 var (
 	nameserverReconcileOwner bool
 	nameserverReconcileMutex sync.Mutex
@@ -67,8 +74,13 @@ func reconcileNameserverOnce(store *gamestate.Store, stage string) bool {
 
 	summary := store.LastPurge()
 	mode := "continue"
-	if summary.Tracked == 0 {
+	switch {
+	case summary.Tracked == 0:
 		mode = "fresh_start"
+	case summary.Known == 0:
+		// [FIX_PURGE_EMPTY_NAMESERVER 2026-09-07] Vận hành vừa xoá sạch
+		// nameserver: mọi role trong state là của lứa đã chết, dọn hết.
+		mode = "nameserver_empty"
 	}
 	log := botlog.New()
 	switch {
@@ -115,12 +127,12 @@ func pollNameserverReconcile(ctx context.Context, store *gamestate.Store, now ti
 	probeCtx, probeCancel := context.WithTimeout(ctx, 10*time.Second)
 	size, trusted, err := store.KnownRoleCount(probeCtx)
 	probeCancel()
-	if err != nil || size == 0 {
-		// Nameserver còn rỗng / chưa đọc được: đây là trạng thái BÌNH THƯỜNG
-		// ngay sau khi vận hành tạo lại DB. Không log mỗi 30 giây — chỉ nhắc
-		// 5 phút một lần để không lụt log mà vẫn thấy được là đang chờ.
-		nameserverReconcileNext = now.Add(5 * time.Minute)
-		reason := "probe_empty"
+	if err != nil || (size == 0 && !trusted) {
+		// [FIX_PURGE_EMPTY_NAMESERVER 2026-09-07] Chỉ CHƯA ĐỌC ĐƯỢC mới là lý
+		// do chờ. "Đọc được bảng chuẩn, và nó rỗng" là một kết luận hợp lệ —
+		// nó đi tiếp xuống dưới và dọn, chứ không nằm chờ 5 phút như bản trước.
+		nameserverReconcileNext = now.Add(time.Minute)
+		reason := "probe_empty_untrusted"
 		if err != nil {
 			reason = clean(err)
 		}

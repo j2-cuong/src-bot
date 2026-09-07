@@ -75,6 +75,11 @@ func (store *Store) knownRoleNames(ctx context.Context) (map[string]struct{}, bo
 	// 2) thử từng ứng viên, bảng nào đọc được nhiều dòng nhất thắng.
 	var best map[string]struct{}
 	trusted := false
+	// [FIX_PURGE_EMPTY_NAMESERVER 2026-09-07] preferredQueried = đã HỎI ĐƯỢC
+	// bảng chuẩn `rolename`.`RoleName` (câu lệnh chạy xong, không lỗi) — kể cả
+	// khi nó trả về 0 dòng. Phân biệt được "bảng rỗng" với "không đọc được" là
+	// điều kiện để dọn state khi vận hành vừa xoá sạch nameserver.
+	preferredQueried := false
 	for _, candidate := range candidates {
 		preferred := strings.EqualFold(candidate.table, nameserverPreferredTable) &&
 			strings.EqualFold(candidate.column, nameserverPreferredColumn)
@@ -107,6 +112,9 @@ func (store *Store) knownRoleNames(ctx context.Context) (map[string]struct{}, bo
 		if err != nil {
 			continue
 		}
+		if preferred {
+			preferredQueried = true
+		}
 		names := map[string]struct{}{}
 		scanned := 0
 		for nameRows.Next() {
@@ -132,6 +140,15 @@ func (store *Store) knownRoleNames(ctx context.Context) (map[string]struct{}, bo
 		}
 	}
 	if len(best) == 0 {
+		// [FIX_PURGE_EMPTY_NAMESERVER 2026-09-07] Bảng chuẩn đọc được nhưng
+		// KHÔNG có dòng nào là một câu trả lời HỢP LỆ, không phải lỗi: vận hành
+		// vừa xoá và tạo lại `wsjx_nameserver` thì đúng lúc đó không còn nhân
+		// vật nào cả, và luật đã chốt là "không còn trong nameserver ⇒ xoá khỏi
+		// state". Gộp nó vào nhánh lỗi (bản trước) chính là lý do lượt khởi
+		// động luôn fail-open và state lứa cũ nằm lại tới 5–9 phút sau.
+		if preferredQueried {
+			return map[string]struct{}{}, true, nil
+		}
 		return nil, false, fmt.Errorf("nameserver %s has no readable role names", store.cfg.NameserverDatabase)
 	}
 	return best, trusted, nil
@@ -149,7 +166,9 @@ func (store *Store) knownRoleNames(ctx context.Context) (map[string]struct{}, bo
 // bao giờ chạy lại trong cả đời tiến trình. Đó là lý do 264 role của lứa cũ
 // nằm lại qua nhiều lần khởi động.
 //
-// Trả (số role, tập dò có tin cậy không, lỗi).
+// Trả (số role, tập dò có tin cậy không, lỗi). [FIX_PURGE_EMPTY_NAMESERVER
+// 2026-09-07] (0, true, nil) = đọc được bảng chuẩn và nó RỖNG — đó là kết luận
+// "không còn nhân vật nào", không phải lỗi; người gọi phải dọn, không được chờ.
 func (store *Store) KnownRoleCount(ctx context.Context) (int, bool, error) {
 	if store == nil || store.closed.Load() {
 		return 0, false, fmt.Errorf("state store is closed")
@@ -176,7 +195,11 @@ func (store *Store) trackedRoleNames(ctx context.Context) ([]string, error) {
 			"UNION ALL SELECT `role_name` FROM `state_daily` "+
 			"UNION ALL SELECT `role_name` FROM `state_hourly` "+
 			"UNION ALL SELECT `role_name` FROM `state_monthly` "+
-			"UNION ALL SELECT `role_name` FROM `pending_op`"+
+			"UNION ALL SELECT `role_name` FROM `pending_op` "+
+			// [FIX_PURGE_EMPTY_NAMESERVER 2026-09-07] kin_member cũng khoá theo
+			// tên: role chỉ còn dấu vết ở đây (đã mất state) vẫn phải bị dọn,
+			// nếu không cái vỏ tộc của lứa cũ sống lại lúc hydrate roster.
+			"UNION ALL SELECT `role_name` FROM `kin_member`"+
 			") AS tracked_roles")
 	if err != nil {
 		return nil, fmt.Errorf("list tracked roles: %w", err)
@@ -234,9 +257,19 @@ func (store *Store) PurgeDeletedRoles(ctx context.Context) (int, bool, error) {
 	}
 
 	known, trusted, err := store.knownRoleNames(purgeCtx)
-	if err != nil || len(known) == 0 {
+	if err != nil {
 		store.notePurge(PurgeSummary{Tracked: len(tracked)})
 		return 0, false, err
+	}
+	// [FIX_PURGE_EMPTY_NAMESERVER 2026-09-07] Tập rỗng KHÔNG còn là lý do bỏ
+	// qua — nhưng chỉ khi nó đến từ bảng chuẩn `rolename`.`RoleName`. Tập rỗng
+	// đọc bằng heuristic vẫn fail-open: ở đó "rỗng" có thể chỉ là dò nhầm bảng.
+	if len(known) == 0 && !trusted {
+		store.notePurge(PurgeSummary{Tracked: len(tracked)})
+		return 0, false, fmt.Errorf(
+			"nameserver %s probe returned no role names from an untrusted table — "+
+				"refusing to treat that as 'every role deleted' (fail-safe, nothing deleted)",
+			store.cfg.NameserverDatabase)
 	}
 
 	orphaned := make([]string, 0, 16)
