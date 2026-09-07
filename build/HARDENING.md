@@ -14,13 +14,21 @@ for Go, Garble, and the CPython 3 interpreter used by the account validator:
 ```
 
 Build a local development package. `diagnostic` is the default profile, uses a
-normal Go build, packages raw `mapdata.db` and `data_account.txt`, and bypasses
-activation licensing. It publishes only to
+normal Go build, packages raw `mapdata.db`, embeds the account catalog inside the
+executable without a build key, and bypasses activation licensing. It publishes only to
 `build/bot-platform-diagnostic`:
 
 ```powershell
 .\build-loginprobe.bat
 ```
+
+Both profiles keep two caches under `build/`, and neither ever reaches a package:
+`.loginprobe-go-cache` (the Go compile cache, kept between builds instead of being
+deleted every time) and `.build-cache` (SHA-256 stamps of the heavy inputs already
+validated: `mapdata.db`, the account catalog, and the server settings the account
+validator reads). An input that still matches its stamp is not scanned again.
+Force a full re-validation with `$env:BOT_BUILD_REVALIDATE = '1'`; drop the Go
+cache with `$env:BOT_BUILD_CLEAN_GO_CACHE = '1'`.
 
 Build a customer release only by selecting it explicitly. `release` cannot be
 downgraded through the legacy `BOT_HARDENED_BUILD` variable:

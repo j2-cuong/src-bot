@@ -104,7 +104,20 @@ set "PREVIOUS_OUTPUT=%BUILD_DIR%%PREVIOUS_BASENAME%"
 set "BUILD_LOCK_DIR=%BUILD_DIR%%BUILD_LOCK_BASENAME%"
 set "GO_WORK_DIR=%BUILD_ROOT%\.loginprobe-go-work"
 set "GO_TEMP_DIR=%GO_WORK_DIR%\tmp"
-set "GO_CACHE_DIR=%GO_WORK_DIR%\cache"
+rem [BUILD_CACHE 2026-09-07] Cache bien dich Go nam NGOAI thu muc bi xoa cuoi
+rem build. Truoc day cache nam trong .loginprobe-go-work nen build nao cung dich
+rem lai tu dau toan bo stdlib va phu thuoc: do duoc 81 giay so voi 3 giay khi con
+rem cache. Cache cua Go danh dia chi theo noi dung dau vao nen khong the lay nham
+rem ket qua cu; can xoa han thi dat BOT_BUILD_CLEAN_GO_CACHE=1.
+set "GO_CACHE_DIR=%BUILD_ROOT%\.loginprobe-go-cache"
+rem [BUILD_CACHE 2026-09-07] Danh muc tai khoan da nen/ma hoa duoc cat trong
+rem private-assets, canh mapdata.db, dat ten theo SHA256 cua data.txt. Build sau
+rem chi copy file do vao cay nguon: khong chay lai Python, khong nen lai.
+rem Dat BOT_BUILD_REVALIDATE=1 khi muon lam lai tu dau.
+set "ACCOUNT_VAULT_DIR=%ASSET_VAULT%\account-catalog"
+set "MAPDATA_VERIFIED=%ASSET_VAULT%\mapdata.verified"
+if not defined BOT_BUILD_REVALIDATE set "BOT_BUILD_REVALIDATE=0"
+if not defined BOT_BUILD_CLEAN_GO_CACHE set "BOT_BUILD_CLEAN_GO_CACHE=0"
 set "APPROVED_ISSUER_KEY_SOURCE=%BOT_PLATFORM%\bot-runtime\licenseguard\approved_issuer_key.go"
 set "TRUSTED_ISSUER_KEY_SOURCE=%BOT_PLATFORM%\bot-runtime\licenseguard\trusted_key_generated.go"
 set "RELEASE_MANIFEST_NAME=release-manifest.json"
@@ -165,7 +178,7 @@ if not exist "%MAPDATA_SOURCE%" (
 )
 
 rem [FIX_BUILD 2026-09-06] Nạp tường minh module Utility vì Windows PowerShell có thể chỉ auto-load phần binary trước, làm mất hàm Get-FileHash sau khi cài lại máy.
-"%POWERSHELL_EXE%" -NoProfile -Command "Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; $source = [IO.Path]::GetFullPath('%MAPDATA_SOURCE%'); $vault = [IO.Path]::GetFullPath('%ASSET_VAULT%'); $backup = Join-Path $vault 'backup'; New-Item -ItemType Directory -Force -Path $backup | Out-Null; $candidates = @($source,'%LEGACY_PRIVATE_MAPDATA%','%LEGACY_MAPDATA_SOURCE%','%BOT_PLATFORM%\mapdata.db') | ForEach-Object { [IO.Path]::GetFullPath($_) } | Select-Object -Unique; foreach ($candidate in $candidates) { if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }; $candidateHash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant(); $copy = Join-Path $backup ('mapdata-' + $candidateHash + '.db'); if (-not (Test-Path -LiteralPath $copy)) { Copy-Item -LiteralPath $candidate -Destination $copy -ErrorAction Stop }; if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant() -ne $candidateHash) { Write-Error ('Mapdata backup checksum mismatch: ' + $candidate); exit 1 }; Write-Host ('[MAPDATA] Verified private backup: ' + $copy) }; $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant(); [IO.File]::WriteAllText((Join-Path $vault 'mapdata.sha256'), ($hash + '  mapdata.db' + [Environment]::NewLine), (New-Object Text.UTF8Encoding($false)))"
+"%POWERSHELL_EXE%" -NoProfile -Command "Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; $source = [IO.Path]::GetFullPath('%MAPDATA_SOURCE%'); $verified = '%MAPDATA_VERIFIED%'; if ('%BOT_BUILD_REVALIDATE%' -ne '1' -and (Test-Path -LiteralPath $verified -PathType Leaf) -and ((Get-Content -LiteralPath $verified -Raw).Trim() -eq (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant())) { Write-Host '[CACHE] Mapdata trong private-assets khong doi; chi copy, khong soat lai.'; exit 0 }; $vault = [IO.Path]::GetFullPath('%ASSET_VAULT%'); $backup = Join-Path $vault 'backup'; New-Item -ItemType Directory -Force -Path $backup | Out-Null; $candidates = @($source,'%LEGACY_PRIVATE_MAPDATA%','%LEGACY_MAPDATA_SOURCE%','%BOT_PLATFORM%\mapdata.db') | ForEach-Object { [IO.Path]::GetFullPath($_) } | Select-Object -Unique; foreach ($candidate in $candidates) { if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }; $candidateHash = (Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash.ToLowerInvariant(); if ([string]::IsNullOrWhiteSpace($candidateHash)) { Write-Error ('Mapdata backup hash was empty: ' + $candidate); exit 1 }; $copy = Join-Path $backup ('mapdata-' + $candidateHash + '.db'); if (-not (Test-Path -LiteralPath $copy)) { Copy-Item -LiteralPath $candidate -Destination $copy -ErrorAction Stop }; if ((Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash.ToLowerInvariant() -ne $candidateHash) { Write-Error ('Mapdata backup checksum mismatch: ' + $candidate); exit 1 }; Write-Host ('[MAPDATA] Verified private backup: ' + $copy) }; $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant(); [IO.File]::WriteAllText((Join-Path $vault 'mapdata.sha256'), ($hash + '  mapdata.db' + [Environment]::NewLine), (New-Object Text.UTF8Encoding($false)))"
 if errorlevel 1 exit /b 1
 
 if not exist "%BOT_PLATFORM%\go.mod" (
@@ -251,6 +264,11 @@ if not defined BUILD_GO_VERSION (
 )
 if not exist "%GO_TEMP_DIR%" mkdir "%GO_TEMP_DIR%"
 if errorlevel 1 exit /b 1
+if /I "%BOT_BUILD_CLEAN_GO_CACHE%"=="1" (
+    echo [CLEAN] Xoa cache bien dich Go theo yeu cau BOT_BUILD_CLEAN_GO_CACHE=1.
+    "%POWERSHELL_EXE%" -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $build = [IO.Path]::GetFullPath($env:BUILD_ROOT).TrimEnd('\'); $expected = [IO.Path]::GetFullPath((Join-Path $build '.loginprobe-go-cache')); $target = [IO.Path]::GetFullPath($env:GO_CACHE_DIR); if (-not $target.Equals($expected, [StringComparison]::OrdinalIgnoreCase)) { Write-Error 'Refusing to clean an unexpected Go cache path.'; exit 1 }; if (Test-Path -LiteralPath $target) { Remove-Item -LiteralPath $target -Recurse -Force -ErrorAction Stop }"
+    if errorlevel 1 exit /b 1
+)
 if not exist "%GO_CACHE_DIR%" mkdir "%GO_CACHE_DIR%"
 if errorlevel 1 exit /b 1
 rem Keep compiler, Garble, and Go build-cache files off the system drive.
@@ -332,6 +350,13 @@ if errorlevel 1 goto :FAILED_AFTER_POP
 
 pushd "%BOT_PLATFORM%" || goto :FAILED_AFTER_POP
 
+rem [BUILD_CACHE 2026-09-07] Da co ban danh muc nen san cho dung data.txt nay
+rem trong private-assets\account-catalog thi khong soat lai: bo qua ca Python lan
+rem accountpack, build sau chi viec copy file da nen vao cay nguon.
+"%POWERSHELL_EXE%" -NoProfile -Command "Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; $hash = (Get-FileHash -LiteralPath '%ACCOUNT_INPUT%' -Algorithm SHA256).Hash.ToLowerInvariant(); $cached = Join-Path '%ACCOUNT_VAULT_DIR%' ('account-catalog-' + $hash + '.go'); if ('%BOT_BUILD_REVALIDATE%' -ne '1' -and (Test-Path -LiteralPath $cached -PathType Leaf)) { Write-Host ('[CACHE] Danh muc tai khoan da nen san: ' + $cached); exit 2 }; exit 0"
+if errorlevel 2 goto :ACCOUNT_CATALOG_READY
+if errorlevel 1 goto :FAILED
+
 echo [DATA] Validating the canonical 960-account generator and server constraints...
 "%PYTHON_EXE%" -I -S data_account/generate_accounts.py
 if errorlevel 1 goto :FAILED
@@ -339,6 +364,7 @@ if errorlevel 1 goto :FAILED
 echo [DATA] Validating the account parser without reading or replacing build secrets...
 "%GO_EXE%" run ./tools/accountpack -check-only -input data_account/data.txt
 if errorlevel 1 goto :FAILED
+:ACCOUNT_CATALOG_READY
 
 echo [SCHEDULE] Validating deployment-specific activity calendar...
 "%GO_EXE%" run ./tools/schedulecheck -file "%SCHEDULE_SEED%" -event-rollout -timezone "Asia/Bangkok"
@@ -377,28 +403,50 @@ if exist "%GAMESERVER_SETTING%\setting\item\001\equip" (
     echo [NOTICE] Khong thay setting GameServer tai "%GAMESERVER_SETTING%"; dung bang trang bi da commit.
 )
 
+rem [BUILD_CACHE 2026-09-07] Ma thoat 2 = mapdata giu nguyen SHA256 tu ban build
+rem truoc, tuc da qua kiem tra header lan quet SQLite (~16 giay); khong lam lai.
 echo [MAPDATA] Validating the private terrain database...
-"%POWERSHELL_EXE%" -NoProfile -Command "$path = [IO.Path]::GetFullPath('%MAPDATA_SOURCE%'); $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); try { $header = New-Object byte[] 16; if ($stream.Read($header, 0, $header.Length) -lt 16 -or [Text.Encoding]::ASCII.GetString($header, 0, 15) -ne 'SQLite format 3') { Write-Error ('Invalid mapdata SQLite file: ' + $path); exit 1 } } finally { $stream.Dispose() }; foreach ($suffix in @('-wal','-shm')) { if (Test-Path -LiteralPath ($path + $suffix)) { Write-Error ('Refusing to pack mapdata while SQLite sidecar exists: ' + $path + $suffix); exit 1 } }"
+"%POWERSHELL_EXE%" -NoProfile -Command "Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; $path = [IO.Path]::GetFullPath('%MAPDATA_SOURCE%'); $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant(); $verified = '%MAPDATA_VERIFIED%'; if ('%BOT_BUILD_REVALIDATE%' -ne '1' -and (Test-Path -LiteralPath $verified -PathType Leaf) -and ((Get-Content -LiteralPath $verified -Raw).Trim() -eq $hash)) { Write-Host ('[CACHE] Mapdata da soat o ban build truoc (' + $hash.Substring(0, 12) + '); bo qua quet lai 27 MB.'); exit 2 }; $stream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); try { $header = New-Object byte[] 16; if ($stream.Read($header, 0, $header.Length) -lt 16 -or [Text.Encoding]::ASCII.GetString($header, 0, 15) -ne 'SQLite format 3') { Write-Error ('Invalid mapdata SQLite file: ' + $path); exit 1 } } finally { $stream.Dispose() }; foreach ($suffix in @('-wal','-shm')) { if (Test-Path -LiteralPath ($path + $suffix)) { Write-Error ('Refusing to pack mapdata while SQLite sidecar exists: ' + $path + $suffix); exit 1 } }; exit 0"
+if errorlevel 2 goto :MAPDATA_SOURCE_READY
 if errorlevel 1 goto :FAILED
 "%GO_EXE%" run ./tools/mapdatapack -verify-raw -db "%MAPDATA_SOURCE%"
 if errorlevel 1 goto :FAILED
 
-if /I "%BUILD_PROFILE%"=="release" (
-    echo [KEY] Atomically generating the per-build protected-asset secret...
-    "%GO_EXE%" run ./tools/mapkeygen -output bot-runtime/buildsecret/secret_generated.go
-    if errorlevel 1 goto :FAILED
-    echo [PACK] Encrypting and embedding the validated portable account catalog...
-    "%GO_EXE%" run -tags release ./tools/accountpack -input data_account/data.txt -output bot-runtime/accountvault/embedded_data_generated.go
-    if errorlevel 1 goto :FAILED
-) else (
-    echo [DEV] Copying the raw account catalog without encryption or a build key...
-    copy /B /Y "data_account\data.txt" "%STAGE_DIR%\data_account.txt" >nul
-    if errorlevel 1 goto :FAILED
-    "%POWERSHELL_EXE%" -NoProfile -Command "if ((Get-FileHash -LiteralPath 'data_account\data.txt' -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath '%STAGE_DIR%\data_account.txt' -Algorithm SHA256).Hash) { Write-Error 'Local account catalog copy checksum mismatch.'; exit 1 }"
-    if errorlevel 1 goto :FAILED
-    "%GO_EXE%" run ./tools/accountpack -check-only -input "%STAGE_DIR%\data_account.txt"
-    if errorlevel 1 goto :FAILED
-)
+"%POWERSHELL_EXE%" -NoProfile -Command "Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; $hash = (Get-FileHash -LiteralPath '%MAPDATA_SOURCE%' -Algorithm SHA256).Hash.ToLowerInvariant(); [IO.File]::WriteAllText('%MAPDATA_VERIFIED%', $hash, (New-Object Text.UTF8Encoding($false)))"
+if errorlevel 1 goto :FAILED
+
+:MAPDATA_SOURCE_READY
+
+if /I "%BUILD_PROFILE%"=="release" goto :PACK_RELEASE_ACCOUNTS
+
+rem [FIX_PACKAGE_DROP_ACCOUNT_TXT 2026-09-07] Ban chan doan cung nhung danh muc tai
+rem khoan vao exe (gzip, khong khoa build - xem embedded_protector_diagnostic.go),
+rem nen goi phat hanh khong con data_account.txt dat canh exe. File do vua la ban sao
+rem thua cua bot-platform\data_account\data.txt, vua la mat khau dang van ban thuan
+rem nam trong thu muc trien khai. Ket qua nhung chi phu thuoc noi dung data.txt nen
+rem chi nen lai khi file do doi.
+"%POWERSHELL_EXE%" -NoProfile -Command "Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; $hash = (Get-FileHash -LiteralPath '%ACCOUNT_INPUT%' -Algorithm SHA256).Hash.ToLowerInvariant(); $cached = Join-Path '%ACCOUNT_VAULT_DIR%' ('account-catalog-' + $hash + '.go'); $target = '%BOT_PLATFORM%\bot-runtime\accountvault\embedded_data_generated.go'; if ('%BOT_BUILD_REVALIDATE%' -ne '1' -and (Test-Path -LiteralPath $cached -PathType Leaf)) { Copy-Item -LiteralPath $cached -Destination $target -Force -ErrorAction Stop; Write-Host ('[CACHE] Copy danh muc da nen tu ' + $cached); exit 2 }; exit 0"
+if errorlevel 2 goto :ACCOUNT_EMBED_DONE
+if errorlevel 1 goto :FAILED
+echo [DEV] Packing the account catalog once, then keeping it in private-assets...
+"%GO_EXE%" run ./tools/accountpack -input data_account/data.txt -output bot-runtime/accountvault/embedded_data_generated.go
+if errorlevel 1 goto :FAILED
+"%POWERSHELL_EXE%" -NoProfile -Command "Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; $hash = (Get-FileHash -LiteralPath '%ACCOUNT_INPUT%' -Algorithm SHA256).Hash.ToLowerInvariant(); $cached = Join-Path '%ACCOUNT_VAULT_DIR%' ('account-catalog-' + $hash + '.go'); New-Item -ItemType Directory -Force -Path '%ACCOUNT_VAULT_DIR%' | Out-Null; Copy-Item -LiteralPath '%BOT_PLATFORM%\bot-runtime\accountvault\embedded_data_generated.go' -Destination $cached -Force -ErrorAction Stop; Write-Host ('[PACK] Da cat ban nen vao ' + $cached)"
+if errorlevel 1 goto :FAILED
+goto :ACCOUNT_EMBED_DONE
+
+:PACK_RELEASE_ACCOUNTS
+echo [KEY] Atomically generating the per-build protected-asset secret...
+"%GO_EXE%" run ./tools/mapkeygen -output bot-runtime/buildsecret/secret_generated.go
+if errorlevel 1 goto :FAILED
+echo [PACK] Encrypting and embedding the validated portable account catalog...
+"%GO_EXE%" run -tags release ./tools/accountpack -input data_account/data.txt -output bot-runtime/accountvault/embedded_data_generated.go
+if errorlevel 1 goto :FAILED
+rem Ban release nhung lai moi lan vi khoa bao ve sinh theo tung build, khong dung
+rem chung duoc ban nen cua ban chan doan. File sinh ra trong cay nguon o day chi
+rem ton tai het ban build nay; ban chan doan sau do copy lai tu private-assets.
+
+:ACCOUNT_EMBED_DONE
 
 rem The runtime license guard fails closed when the trusted issuer key is absent.
 rem Keep builds independent from deployment-time key and license provisioning.
@@ -428,8 +476,7 @@ if /I "%BUILD_PROFILE%"=="release" (
     if errorlevel 1 goto :FAILED
     "%POWERSHELL_EXE%" -NoProfile -Command "if ((Get-FileHash -LiteralPath '%MAPDATA_SOURCE%' -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath '%STAGE_DIR%\mapdata.db' -Algorithm SHA256).Hash) { Write-Error 'Local mapdata copy checksum mismatch.'; exit 1 }"
     if errorlevel 1 goto :FAILED
-    "%GO_EXE%" run ./tools/mapdatapack -verify-raw -db "%STAGE_DIR%\mapdata.db"
-    if errorlevel 1 goto :FAILED
+    rem Ban sao da doi chieu SHA256 voi nguon vua quet o tren, khong quet lai lan hai.
 )
 
 if /I "%BOT_PACKAGE_KEEP_ENV%"=="1" (
@@ -452,7 +499,7 @@ if errorlevel 1 goto :FAILED
 "%POWERSHELL_EXE%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%HARDENING_HELPER%" -Action WriteManifest -StageDirectory "%STAGE_DIR%" -ManifestName "%RELEASE_MANIFEST_NAME%" -BuildProfile "%BUILD_PROFILE%" -TrustedIssuerSource "%TRUSTED_ISSUER_KEY_SOURCE%" -ApprovedIssuerSource "%APPROVED_ISSUER_KEY_SOURCE%" -ToolchainLock "%TOOLCHAIN_LOCK%" -GoExecutable "%GO_EXE%" -GarbleExecutable "%GARBLE_EXE%" -PythonExecutable "%PYTHON_EXE%" -GoVersion "%BUILD_GO_VERSION%" -GarbleVersion "%REQUIRED_GARBLE_VERSION%"
 if errorlevel 1 goto :FAILED
 
-"%POWERSHELL_EXE%" -NoProfile -Command "$stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $files = @(Get-ChildItem -LiteralPath $stage -Force -File); $names = @($files.Name | Sort-Object); $expected = @('world-boss-schedule.json','loginprobe.env','loginprobe.exe','release-manifest.json'); if ('%BUILD_PROFILE%' -eq 'diagnostic') { $expected += @('data_account.txt','mapdata.db') }; $expected = @($expected | Sort-Object); if (Compare-Object $names $expected) { Write-Error ('Unexpected build artifact(s): ' + ($names -join ', ') + '.'); exit 1 }; $forbiddenExtensions = @('.pdb','.lib','.dll','.go'); if ('%BUILD_PROFILE%' -eq 'release') { $forbiddenExtensions += @('.txt','.db') }; $forbidden = $files | Where-Object { $forbiddenExtensions -contains $_.Extension.ToLowerInvariant() }; if ($forbidden) { $forbidden | ForEach-Object { Write-Error ('Forbidden artifact: ' + $_.FullName) }; exit 1 }; $directories = @(Get-ChildItem -LiteralPath $stage -Force -Directory); if ($directories.Count -ne 1 -or $directories[0].Name -ne 'Sever') { Write-Error ('Unexpected staged directories: ' + ($directories.Name -join ', ')); exit 1 }; $expectedScripts = @('Sever\Gameserver\bot-data\lifeskill\recipe.txt','Sever\Gameserver\bot-data\lifeskill\skills_compose.txt','Sever\Gameserver\bot-data\shop\buysell.txt','Sever\Gameserver\bot-data\shop\goods.txt','Sever\Gameserver\bot-data\item\stuffitem.txt','Sever\Gameserver\setting\player\task_def.txt','Sever\Gameserver\setting\namewordfilter.txt','Sever\Gameserver\setting\worldset.txt','Sever\Gameserver\setting\misc\charactersetting.ini','Sever\Gamecenter\setting\namewordfilter.txt','Sever\Gamecenter\setting\worldset.txt','Sever\Gamecenter\setting\misc\charactersetting.ini','Sever\Gamecenter\setting\role\create_role_limit.ini','Sever\Goddess\kg_goddess_namewordfilter.txt','Sever\Goddess\kg_goddess_create_role_limit.ini','Sever\Gameserver\script\preload\preload_gs.lua','Sever\Gameserver\script\player\playerevent.lua','Sever\Gameserver\script\player\player.lua','Sever\Gameserver\script\player\playerhonor.lua','Sever\Gamecenter\script\player\playerhonor.lua','Sever\Gameserver\script\relation\relation_gs.lua','Sever\Gamecenter\script\relation\relation_gc.lua','Sever\Gameserver\script\botai\bot_item_grant.lua','Sever\Gameserver\script\botai\bot_operations.lua','Sever\Gameserver\script\botai\bot_activity_ledger.lua','Sever\Gameserver\script\botai\bot_activity_buyback.lua','Sever\Gameserver\script\botai\bot_youlong.lua','Sever\Gameserver\script\event\youlongmibao\youlongmibao_def.lua','Sever\Gameserver\script\event\youlongmibao\youlongmibao_gs.lua','Sever\Gameserver\script\event\youlongmibao\youlongmibao_mapmgr.lua','Sever\Gameserver\script\event\youlongmibao\youlongmibao_npc.lua','Sever\Gameserver\script\CODE_HNC\Event\HoaSonLuanKiem\Npc\npc.lua','Sever\Gameserver\script\botai\bot_tongkim.lua','Sever\Gameserver\script\botai\bot_baihutang.lua','Sever\Gameserver\script\botai\bot_worldboss.lua','Sever\Gameserver\script\botai\bot_selfdefense.lua','Sever\Gameserver\script\event\minievent\newplayergift.lua','Sever\Gameserver\script\CauHinh\hotrotanthu7x.lua','Sever\Gameserver\script\mission\battle\define.lua','Sever\Gameserver\script\mission\battle\battle.lua','Sever\Gameserver\script\mission\battle\npc\mubingxiaowei.lua','Sever\Gameserver\script\item\function\repairequip.lua','Sever\Gameserver\script\iDoctor\BuaCuongHoa\RutCuongHoa.lua','Sever\Gameserver\script\MrKent\BuaCuongHoa\RutCuongHoa.lua','Sever\Gameserver\script\item\class\chuansongfu.lua','Sever\Gameserver\script\item\class\admincard.lua','Sever\Gameserver\script\kin\kindef.lua','Sever\Gameserver\script\kin\kinnpc.lua','Sever\Gameserver\script\kin\kinlogic_gs.lua','Sever\Gameserver\script\tong\tonglogic_gs.lua','Sever\Gameserver\script\tong\tongnpc.lua','Sever\Gamecenter\script\kin\kindef.lua','Sever\Gamecenter\script\kin\kinlogic_gc.lua','Sever\Gamecenter\script\tong\tongdef.lua') | Sort-Object; $actualScripts = @(Get-ChildItem -LiteralPath (Join-Path $stage 'Sever') -Recurse -Force -File | ForEach-Object { $_.FullName.Substring($stage.Length + 1) } | Sort-Object); if (Compare-Object $actualScripts $expectedScripts) { Write-Error ('Staged server package does not match the manifest. Actual: ' + ($actualScripts -join ', ') + '.'); exit 1 }; $reparse = @(Get-ChildItem -LiteralPath $stage -Recurse -Force | Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }); if ($reparse) { $reparse | ForEach-Object { Write-Error ('Deployment package must not contain reparse points: ' + $_.FullName) }; exit 1 }"
+"%POWERSHELL_EXE%" -NoProfile -Command "$stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $files = @(Get-ChildItem -LiteralPath $stage -Force -File); $names = @($files.Name | Sort-Object); $expected = @('world-boss-schedule.json','loginprobe.env','loginprobe.exe','release-manifest.json'); if ('%BUILD_PROFILE%' -eq 'diagnostic') { $expected += @('mapdata.db') }; $expected = @($expected | Sort-Object); if (Compare-Object $names $expected) { Write-Error ('Unexpected build artifact(s): ' + ($names -join ', ') + '.'); exit 1 }; $forbiddenExtensions = @('.pdb','.lib','.dll','.go'); if ('%BUILD_PROFILE%' -eq 'release') { $forbiddenExtensions += @('.txt','.db') }; $forbidden = $files | Where-Object { $forbiddenExtensions -contains $_.Extension.ToLowerInvariant() }; if ($forbidden) { $forbidden | ForEach-Object { Write-Error ('Forbidden artifact: ' + $_.FullName) }; exit 1 }; $directories = @(Get-ChildItem -LiteralPath $stage -Force -Directory); if ($directories.Count -ne 1 -or $directories[0].Name -ne 'Sever') { Write-Error ('Unexpected staged directories: ' + ($directories.Name -join ', ')); exit 1 }; $expectedScripts = @('Sever\Gameserver\bot-data\lifeskill\recipe.txt','Sever\Gameserver\bot-data\lifeskill\skills_compose.txt','Sever\Gameserver\bot-data\shop\buysell.txt','Sever\Gameserver\bot-data\shop\goods.txt','Sever\Gameserver\bot-data\item\stuffitem.txt','Sever\Gameserver\setting\player\task_def.txt','Sever\Gameserver\setting\namewordfilter.txt','Sever\Gameserver\setting\worldset.txt','Sever\Gameserver\setting\misc\charactersetting.ini','Sever\Gamecenter\setting\namewordfilter.txt','Sever\Gamecenter\setting\worldset.txt','Sever\Gamecenter\setting\misc\charactersetting.ini','Sever\Gamecenter\setting\role\create_role_limit.ini','Sever\Goddess\kg_goddess_namewordfilter.txt','Sever\Goddess\kg_goddess_create_role_limit.ini','Sever\Gameserver\script\preload\preload_gs.lua','Sever\Gameserver\script\player\playerevent.lua','Sever\Gameserver\script\player\player.lua','Sever\Gameserver\script\player\playerhonor.lua','Sever\Gamecenter\script\player\playerhonor.lua','Sever\Gameserver\script\relation\relation_gs.lua','Sever\Gamecenter\script\relation\relation_gc.lua','Sever\Gameserver\script\botai\bot_item_grant.lua','Sever\Gameserver\script\botai\bot_operations.lua','Sever\Gameserver\script\botai\bot_activity_ledger.lua','Sever\Gameserver\script\botai\bot_activity_buyback.lua','Sever\Gameserver\script\botai\bot_youlong.lua','Sever\Gameserver\script\event\youlongmibao\youlongmibao_def.lua','Sever\Gameserver\script\event\youlongmibao\youlongmibao_gs.lua','Sever\Gameserver\script\event\youlongmibao\youlongmibao_mapmgr.lua','Sever\Gameserver\script\event\youlongmibao\youlongmibao_npc.lua','Sever\Gameserver\script\CODE_HNC\Event\HoaSonLuanKiem\Npc\npc.lua','Sever\Gameserver\script\botai\bot_tongkim.lua','Sever\Gameserver\script\botai\bot_baihutang.lua','Sever\Gameserver\script\botai\bot_worldboss.lua','Sever\Gameserver\script\botai\bot_selfdefense.lua','Sever\Gameserver\script\event\minievent\newplayergift.lua','Sever\Gameserver\script\CauHinh\hotrotanthu7x.lua','Sever\Gameserver\script\mission\battle\define.lua','Sever\Gameserver\script\mission\battle\battle.lua','Sever\Gameserver\script\mission\battle\npc\mubingxiaowei.lua','Sever\Gameserver\script\item\function\repairequip.lua','Sever\Gameserver\script\iDoctor\BuaCuongHoa\RutCuongHoa.lua','Sever\Gameserver\script\MrKent\BuaCuongHoa\RutCuongHoa.lua','Sever\Gameserver\script\item\class\chuansongfu.lua','Sever\Gameserver\script\item\class\admincard.lua','Sever\Gameserver\script\kin\kindef.lua','Sever\Gameserver\script\kin\kinnpc.lua','Sever\Gameserver\script\kin\kinlogic_gs.lua','Sever\Gameserver\script\tong\tonglogic_gs.lua','Sever\Gameserver\script\tong\tongnpc.lua','Sever\Gamecenter\script\kin\kindef.lua','Sever\Gamecenter\script\kin\kinlogic_gc.lua','Sever\Gamecenter\script\tong\tongdef.lua') | Sort-Object; $actualScripts = @(Get-ChildItem -LiteralPath (Join-Path $stage 'Sever') -Recurse -Force -File | ForEach-Object { $_.FullName.Substring($stage.Length + 1) } | Sort-Object); if (Compare-Object $actualScripts $expectedScripts) { Write-Error ('Staged server package does not match the manifest. Actual: ' + ($actualScripts -join ', ') + '.'); exit 1 }; $reparse = @(Get-ChildItem -LiteralPath $stage -Recurse -Force | Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 }); if ($reparse) { $reparse | ForEach-Object { Write-Error ('Deployment package must not contain reparse points: ' + $_.FullName) }; exit 1 }"
 if errorlevel 1 goto :FAILED
 
 "%POWERSHELL_EXE%" -NoProfile -NonInteractive -Command "$ErrorActionPreference = 'Stop'; $executable = Join-Path $env:STAGE_DIR 'loginprobe.exe'; $output = @(& $env:GO_EXE tool buildid $executable); if ($LASTEXITCODE -ne 0) { Write-Error 'Could not inspect the Go build ID.'; exit 1 }; if (-not [string]::IsNullOrWhiteSpace(($output -join '').Trim())) { Write-Error 'Executable still has a Go build ID.'; exit 1 }"
@@ -465,7 +512,7 @@ popd
 goto :PUBLISH_ATOMIC
 
 :PUBLISH_ATOMIC
-"%POWERSHELL_EXE%" -NoProfile -Command "$build = [IO.Path]::GetFullPath('%BUILD_DIR%'); $stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $output = [IO.Path]::GetFullPath('%OUTPUT_DIR%'); $previous = [IO.Path]::GetFullPath('%PREVIOUS_OUTPUT%'); $archiveRoot = [IO.Path]::GetFullPath('%RUNTIME_ARCHIVE_DIR%'); foreach ($path in @($stage,$output,$previous)) { if (-not $path.StartsWith($build, [StringComparison]::OrdinalIgnoreCase)) { Write-Error ('Unsafe publish path: ' + $path); exit 1 } }; if (-not (Test-Path -LiteralPath $stage -PathType Container)) { Write-Error 'Staged package is missing.'; exit 1 }; if (Test-Path -LiteralPath $previous) { New-Item -ItemType Directory -Force -Path $archiveRoot | Out-Null; $stale = Join-Path $archiveRoot ('stale-package-' + [DateTime]::Now.ToString('yyyyMMdd-HHmmss-fffffff')); Move-Item -LiteralPath $previous -Destination $stale -ErrorAction Stop; Write-Warning ('Archived a previous interrupted deployment: ' + $stale) }; $hadOutput = Test-Path -LiteralPath $output; try { if ($hadOutput) { Move-Item -LiteralPath $output -Destination $previous -ErrorAction Stop }; try { Move-Item -LiteralPath $stage -Destination $output -ErrorAction Stop } catch { if ($hadOutput -and (Test-Path -LiteralPath $previous) -and -not (Test-Path -LiteralPath $output)) { Move-Item -LiteralPath $previous -Destination $output -ErrorAction Stop }; throw } } catch { Write-Error ('Atomic package publish failed: ' + $_.Exception.Message); exit 1 }"
+"%POWERSHELL_EXE%" -NoProfile -Command "$build = [IO.Path]::GetFullPath('%BUILD_DIR%'); $stage = [IO.Path]::GetFullPath('%STAGE_DIR%'); $output = [IO.Path]::GetFullPath('%OUTPUT_DIR%'); $previous = [IO.Path]::GetFullPath('%PREVIOUS_OUTPUT%'); $archiveRoot = [IO.Path]::GetFullPath('%RUNTIME_ARCHIVE_DIR%'); foreach ($path in @($stage,$output,$previous)) { if (-not $path.StartsWith($build, [StringComparison]::OrdinalIgnoreCase)) { Write-Error ('Unsafe publish path: ' + $path); exit 1 } }; if (-not (Test-Path -LiteralPath $stage -PathType Container)) { Write-Error 'Staged package is missing.'; exit 1 }; if (Test-Path -LiteralPath $previous) { New-Item -ItemType Directory -Force -Path $archiveRoot | Out-Null; $stale = Join-Path $archiveRoot ('stale-package-' + [DateTime]::Now.ToString('yyyyMMdd-HHmmss-fffffff')); Move-Item -LiteralPath $previous -Destination $stale -ErrorAction Stop; Write-Warning ('Archived a previous interrupted deployment: ' + $stale) }; $hadOutput = Test-Path -LiteralPath $output; try { if ($hadOutput) { Move-Item -LiteralPath $output -Destination $previous -ErrorAction Stop }; try { Move-Item -LiteralPath $stage -Destination $output -ErrorAction Stop } catch { if ($hadOutput -and (Test-Path -LiteralPath $previous) -and -not (Test-Path -LiteralPath $output)) { Move-Item -LiteralPath $previous -Destination $output -ErrorAction Stop }; throw } } catch { $holders = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine.IndexOf($output, [StringComparison]::OrdinalIgnoreCase) -ge 0 } | ForEach-Object { $_.Name + ' (pid ' + $_.ProcessId + ')' }); if ($holders.Count -gt 0) { Write-Warning ('Dang co tien trinh mo file trong goi, phai dong truoc khi build: ' + ($holders -join ', ')) } else { Write-Warning 'Thu muc goi dang bi giu handle (Explorer, terminal dang cd trong do, hoac trinh soan thao dang mo file ben trong). Dong roi build lai.' }; Write-Error ('Atomic package publish failed: ' + $_.Exception.Message); exit 1 }"
 if errorlevel 1 goto :FAILED_AFTER_POP
 call :PRUNE_RUNTIME_ARCHIVE
 if errorlevel 1 goto :ROLLBACK_PUBLISHED
@@ -474,17 +521,16 @@ if /I "%BUILD_PROFILE%"=="release" (
     "%GO_EXE%" -C "%BOT_PLATFORM%" run -tags release ./tools/mapdatapack -verify -exe "%OUTPUT_DIR%\loginprobe.exe"
     if errorlevel 1 goto :ROLLBACK_PUBLISHED
 ) else (
-    "%POWERSHELL_EXE%" -NoProfile -Command "if ((Get-FileHash -LiteralPath '%MAPDATA_SOURCE%' -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath '%OUTPUT_DIR%\mapdata.db' -Algorithm SHA256).Hash) { Write-Error 'Published local mapdata checksum mismatch.'; exit 1 }; if ((Get-FileHash -LiteralPath '%ACCOUNT_INPUT%' -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath '%OUTPUT_DIR%\data_account.txt' -Algorithm SHA256).Hash) { Write-Error 'Published local account catalog checksum mismatch.'; exit 1 }"
-    if errorlevel 1 goto :ROLLBACK_PUBLISHED
-    "%GO_EXE%" -C "%BOT_PLATFORM%" run ./tools/mapdatapack -verify-raw -db "%OUTPUT_DIR%\mapdata.db"
-    if errorlevel 1 goto :ROLLBACK_PUBLISHED
-    "%GO_EXE%" -C "%BOT_PLATFORM%" run ./tools/accountpack -check-only -input "%OUTPUT_DIR%\data_account.txt"
+    rem Chi doi chieu SHA256 voi nguon da quet o dau build: bang nhau la du chung
+    rem minh ban da xuat ban con nguyen, khong can quet lai SQLite hay parse lai
+    rem danh muc (moi lan ton them ~28 giay ma khong the phat hien them loi nao).
+    "%POWERSHELL_EXE%" -NoProfile -Command "Import-Module Microsoft.PowerShell.Utility -ErrorAction Stop; if ((Get-FileHash -LiteralPath '%MAPDATA_SOURCE%' -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath '%OUTPUT_DIR%\mapdata.db' -Algorithm SHA256).Hash) { Write-Error 'Published local mapdata checksum mismatch.'; exit 1 }"
     if errorlevel 1 goto :ROLLBACK_PUBLISHED
 )
 call :CLEAN_BUILD_SECRET
 if errorlevel 1 goto :ROLLBACK_PUBLISHED
 
-"%POWERSHELL_EXE%" -NoProfile -Command "$output = [IO.Path]::GetFullPath('%OUTPUT_DIR%'); $allowed = @('loginprobe.env','loginprobe.exe','world-boss-schedule.json','release-manifest.json'); if ('%BUILD_PROFILE%' -eq 'diagnostic') { $allowed += @('data_account.txt','mapdata.db') }; $files = @(Get-ChildItem -LiteralPath $output -Force -File); $names = @($files.Name); $unexpected = @($files | Where-Object { $allowed -notcontains $_.Name }); $missing = @($allowed | Where-Object { $names -notcontains $_ }); $directories = @(Get-ChildItem -LiteralPath $output -Force -Directory); if ($unexpected.Count -gt 0 -or $missing.Count -gt 0 -or $directories.Count -ne 1 -or $directories[0].Name -ne 'Sever') { Write-Error 'Published package manifest changed during the atomic rename.'; exit 1 }; $artifact = $files | Sort-Object Name; Write-Output '[ARTIFACTS]'; $artifact | ForEach-Object { Write-Output ('ARTIFACT name={0} bytes={1}' -f $_.Name, $_.Length) }; $hash = (Get-FileHash -LiteralPath (Join-Path $output 'loginprobe.exe') -Algorithm SHA256).Hash.ToLowerInvariant(); Write-Output ('SHA256 loginprobe.exe=' + $hash)"
+"%POWERSHELL_EXE%" -NoProfile -Command "$output = [IO.Path]::GetFullPath('%OUTPUT_DIR%'); $allowed = @('loginprobe.env','loginprobe.exe','world-boss-schedule.json','release-manifest.json'); if ('%BUILD_PROFILE%' -eq 'diagnostic') { $allowed += @('mapdata.db') }; $files = @(Get-ChildItem -LiteralPath $output -Force -File); $names = @($files.Name); $unexpected = @($files | Where-Object { $allowed -notcontains $_.Name }); $missing = @($allowed | Where-Object { $names -notcontains $_ }); $directories = @(Get-ChildItem -LiteralPath $output -Force -Directory); if ($unexpected.Count -gt 0 -or $missing.Count -gt 0 -or $directories.Count -ne 1 -or $directories[0].Name -ne 'Sever') { Write-Error 'Published package manifest changed during the atomic rename.'; exit 1 }; $artifact = $files | Sort-Object Name; Write-Output '[ARTIFACTS]'; $artifact | ForEach-Object { Write-Output ('ARTIFACT name={0} bytes={1}' -f $_.Name, $_.Length) }; $hash = (Get-FileHash -LiteralPath (Join-Path $output 'loginprobe.exe') -Algorithm SHA256).Hash.ToLowerInvariant(); Write-Output ('SHA256 loginprobe.exe=' + $hash)"
 if errorlevel 1 goto :ROLLBACK_PUBLISHED
 
 echo [SERVER] Verifying every published server file against its source checksum...

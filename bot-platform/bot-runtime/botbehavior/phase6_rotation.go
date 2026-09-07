@@ -467,7 +467,7 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 		return supportPlan, supportStatus, supportReason
 	}
 	weaponCategory, weaponKnown := phase6WeaponCategory(snapshot)
-	rules := b.phase6RotationRules(data, character.Faction, character.Route, character.Level)
+	rules, primaryRules := b.phase6RotationRules(data, character.Faction, character.Route, character.Level)
 	if len(rules) == 0 {
 		return Phase6CastPlan{}, TaskStatusNotApplicable, "rotation_route_unsupported"
 	}
@@ -483,7 +483,55 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 
 	blockedStatus := TaskStatusNotApplicable
 	blockedReason := "rotation_no_rule_ready"
-	for _, rule := range rules {
+	// [FIX_ROTATION_TIER_TRANSIENT 2026-09-07] LƯỚI ĐỠ ĐỜI TRƯỚC KHÔNG PHẢI LÀ
+	// CHIÊU DỰ BỊ CHO MỘT CỔNG TẠM.
+	//
+	// [FIX_ROTATION_TIER_FALLBACK 2026-09-07] thêm chiêu quá trần cấp vào cuối
+	// danh sách để lấp đúng MỘT lỗ hổng: nhân vật vừa lên cấp, chiêu đời mới
+	// chưa được cộng điểm nên chưa học, và vòng chiêu mất hẳn chiêu chính. Đó
+	// là một trạng thái kéo dài hàng phút và không tự hết.
+	//
+	// Nhưng vòng duyệt bên dưới `continue` cho CẢ những lý do chỉ sống vài trăm
+	// mili giây — hồi chiêu, thiếu nội lực, ngoài tầm, và nhất là CÁCH LY CHỮ
+	// KÝ 4 giây sau một biên nhận muộn. Với những lý do đó, rơi xuống chiêu đời
+	// trước là tự hạ sát thương của mình trong suốt cửa sổ ấy, trong khi chỉ
+	// cần chờ 0,45 giây là chiêu chính bắn lại được.
+	//
+	// Bằng chứng, log 07/09/2026 char 97780996c30e (Cái Bang, route 7:1, cấp
+	// 80; vòng chiêu giải ra là "131@p100/max89,128@p100/max49"):
+	//
+	//	15:18:54.369 attempt_id=161 skill_id=131 target=8888 TERMINAL TIMEOUT receipt_timeout
+	//	15:18:54.369 attempt_id=162 skill_id=128 target=8888 RECEIPT
+	//	15:18:54.989 attempt_id=163 skill_id=128 target=8888 RECEIPT
+	//	15:18:55.709 attempt_id=164 skill_id=128 target=8888 RECEIPT
+	//	15:18:56.xxx attempt_id=165 skill_id=131 target=8887 RECEIPT   (đổi mục tiêu ⇒ hết cách ly)
+	//
+	// Ba đòn liền bằng Kiến Nhân Thân Thủ — chiêu của cấp 10–49, ShotNumber=1 —
+	// thay cho Hàng Long Hữu Hối (ShotNumber=2, ChildSkillNum=15). Cả hai đều
+	// TimePerCast=0 nên KHÔNG chiêu nào có hồi, và nội lực lúc đó là 940/940
+	// trong khi chiêu đắt hơn chỉ tốn 128: không có lý do "chính đáng" nào để
+	// đổi chiêu, chỉ có cách ly. Cả phiên: 23/626 đòn của nhân vật này là chiêu
+	// đời trước. Đó đúng là "Hàng Long Hữu Hối làm gì có delay, sao nó lại mix
+	// cả Kiến Nhân Thân Thủ".
+	//
+	// Cùng khuôn ấy dính cả hạm đội vì mọi route đều xếp cặp max89/max49: đội
+	// trưởng DươngQuá (6:1) xen 111 vào giữa 114 đúng sau mỗi receipt_timeout.
+	//
+	// Luật đúng: chỉ rơi xuống lưới đỡ khi mọi luật CHÍNH bị loại vì lý do
+	// KHÔNG TỰ HẾT (chưa học, bị cấm, sai vũ khí). Còn một lý do tạm nào thì
+	// chờ nó hết, và trả về đúng tên lý do đó thay vì hạ cấp chiêu.
+	tierFallbackBlocked := false
+	for index, rule := range rules {
+		fallbackRule := index >= primaryRules
+		if fallbackRule && tierFallbackBlocked {
+			continue
+		}
+		// primaryRule = "luật này có ai ở dưới để mà chặn không". Mỗi lần một
+		// luật CHÍNH bị loại vì lý do TẠM, gán tierFallbackBlocked = primaryRule
+		// ngay tại chỗ loại. Không dùng closure: vòng này chạy mỗi nhịp Tick
+		// cho từng nhân vật, và một closure bắt biến theo vòng lặp là một cấp
+		// phát heap mỗi luật mỗi nhịp.
+		primaryRule := !fallbackRule
 		skillLevel, learned := b.phase6RotationSkillLevel(snapshot, rule.SkillID)
 		if !learned {
 			continue
@@ -527,6 +575,8 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 				blockedStatus = TaskStatusCooldown
 				blockedReason = "rotation_cooldown"
 			}
+			// Hồi chiêu TỰ HẾT: không phải lý do để hạ cấp chiêu.
+			tierFallbackBlocked = tierFallbackBlocked || primaryRule
 			continue
 		}
 		profile, valid := data.Profile(rule.SkillID)
@@ -547,6 +597,13 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 					blockedStatus = TaskStatusCooldown
 					blockedReason = reason
 				}
+				// Nội lực HỒI LẠI: cũng là lý do tạm.
+				//
+				// Đây là chỗ DUY NHẤT còn tranh cãi được — chiêu rẻ hơn thì
+				// đánh được ngay. Nhưng chiêu đời trước rẻ vì nó YẾU, và hạ cấp
+				// chiêu để tiêu nốt chỗ nội lực cuối cùng đổi lại một vòng chiêu
+				// vĩnh viễn ở đáy. Chờ hồi rồi bắn chiêu thật là hơn.
+				tierFallbackBlocked = tierFallbackBlocked || primaryRule
 				continue
 			}
 		}
@@ -582,6 +639,10 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 			if blockedStatus == TaskStatusNotApplicable && blockedReason == "rotation_no_rule_ready" {
 				blockedReason = "rotation_target_out_of_range"
 			}
+			// Ngoài tầm là chuyện của ĐÔI CHÂN, không phải của bảng chiêu: chiêu
+			// đời trước ở đây cùng tầm 520 nên hạ cấp cũng chẳng với tới. Để làn
+			// tiếp cận làm việc của nó.
+			tierFallbackBlocked = tierFallbackBlocked || primaryRule
 			continue
 		}
 		if target.ID > 0x7fffffff {
@@ -624,6 +685,15 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 					blockedStatus = TaskStatusCooldown
 					blockedReason = "cast_signature_quarantined"
 				}
+				// [FIX_ROTATION_TIER_TRANSIENT 2026-09-07] ĐÂY LÀ THỦ PHẠM
+				// CHÍNH của việc trộn nhầm chiêu — xem bằng chứng ở đầu vòng
+				// duyệt.
+				//
+				// Cách ly chỉ nói "đừng gửi lại ĐÚNG chữ ký này trong 4 giây".
+				// Rơi xuống một LUẬT KHÁC vẫn đúng và vẫn cần (Chùy Minh: 198
+				// bị cách ly thì còn 199) — nhưng rơi xuống chiêu ĐỜI TRƯỚC của
+				// chính mình là hạ cấp vòng chiêu, không phải đổi chiêu.
+				tierFallbackBlocked = tierFallbackBlocked || primaryRule
 				continue
 			}
 		}
@@ -785,13 +855,16 @@ func phase6SupportRange(radius int32) uint32 {
 
 // phase6RotationRules lọc rotation của route theo cấp nhân vật và nhóm hành
 // động sát thương/khống chế, sắp theo Priority tăng dần.
-func (b *Bot) phase6RotationRules(data *gsfightplan.Data, faction, route, playerLevel uint8) []gsfightplan.RotationRule {
+// Trả về danh sách luật ĐÃ XẾP và số luật CHÍNH ở đầu danh sách. Phần đuôi
+// (index >= primary) là lưới đỡ đời trước; nơi gọi phải tự quyết định khi nào
+// được rơi xuống đó — xem [FIX_ROTATION_TIER_TRANSIENT 2026-09-07].
+func (b *Bot) phase6RotationRules(data *gsfightplan.Data, faction, route, playerLevel uint8) ([]gsfightplan.RotationRule, int) {
 	if b == nil || data == nil {
-		return nil
+		return nil, 0
 	}
 	if b.phase6RotationRulesData == data && b.phase6RotationRulesFaction == faction &&
 		b.phase6RotationRulesRoute == route && b.phase6RotationRulesLevel == playerLevel {
-		return b.phase6RotationRulesCached
+		return b.phase6RotationRulesCached, b.phase6RotationRulesPrimary
 	}
 	routeKey := fmt.Sprintf("%d:%d", faction, route)
 	rules := make([]gsfightplan.RotationRule, 0, 8)
@@ -837,6 +910,7 @@ func (b *Bot) phase6RotationRules(data *gsfightplan.Data, faction, route, player
 	// Giữ 194 ở CUỐI danh sách sửa đúng lỗ đó mà không đổi thứ tự mong muốn:
 	// vòng duyệt luôn thử 202 trước, và chỉ rơi xuống 194 khi 202 chưa học được.
 	// Khi 202 đã học thì 194 không bao giờ tới lượt (202 không có hồi chiêu).
+	primary := len(rules)
 	for _, fallback := range superseded {
 		replaced := false
 		duplicate := false
@@ -859,6 +933,7 @@ func (b *Bot) phase6RotationRules(data *gsfightplan.Data, faction, route, player
 	b.phase6RotationRulesRoute = route
 	b.phase6RotationRulesLevel = playerLevel
 	b.phase6RotationRulesCached = rules
+	b.phase6RotationRulesPrimary = primary
 	// [PK_TRACE_FULL 2026-09-07] Công bố THỨ TỰ TRỘN CHIÊU đã giải ra, một dòng
 	// mỗi lần đổi (route, cấp) — tức vài dòng cho cả đời một nhân vật, không
 	// phải mỗi nhịp.
@@ -868,8 +943,10 @@ func (b *Bot) phase6RotationRules(data *gsfightplan.Data, faction, route, player
 	// được "luật xếp sai" với "luật đúng nhưng chiêu chưa học / ngoài tầm".
 	b.log.Event("PK_ROTATION_PLAN", "role", b.role,
 		"faction", faction, "route", route, "level", playerLevel,
-		"order", phase6RotationOrderDigest(rules), "outbound", false)
-	return rules
+		"order", phase6RotationOrderDigest(rules),
+		"primary_rules", primary, "tier_fallbacks", len(rules)-primary,
+		"outbound", false)
+	return rules, primary
 }
 
 // phase6RotationOrderDigest dựng "198@p10/cd10s,199@p20/cd3s,202@p30/cd?" —

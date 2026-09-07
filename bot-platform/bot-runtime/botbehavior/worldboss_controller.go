@@ -1443,12 +1443,82 @@ func (c *WorldBossController) reconcile(id TaskID, ctx TaskContext) TaskEvaluati
 		// TASK_STEP_OUTCOME chỉ ghi 4.006 lượt world_boss_travel thật sự chạy.
 		// Phần còn lại là reconcile tự lật với chính mình, và mỗi lần lật là
 		// một dòng TASK_STATE_CHANGE ghi ra đĩa.
+		//
+		// [FIX_BOSS_TRAVEL_WAKEUP 2026-09-07] NHƯNG CHỜ DI CHUYỂN PHẢI CÓ NHỊP
+		// ĐÁNH THỨC, nếu không chính nó khoá chết cả hạm đội.
+		//
+		// Bản trên chữa đúng chuyện lật trạng thái, rồi rơi thẳng vào cái bẫy
+		// đối xứng: HẠN CHỜ TỰ NẠP LẠI TRƯỚC KHI CÓ AI KỊP ĐỌC NÓ.
+		//
+		// Cơ chế chính xác, đọc theo thứ tự thật trong một nhịp Tick:
+		//
+		//	bot.go:2018  scheduler.Reconcile(...)      <- nhánh này chạy ở đây
+		//	bot.go:2090  scheduler.RunCombatLane(...)  <- readyTasks(now)
+		//	bot.go:2104  scheduler.RunOnePrepared(...) <- readyTasks(now)
+		//
+		// readyTasks (task_scheduler.go:1373) NHẬN cả WAITING_RECEIPT, nên
+		// "không trả READY" tự nó không khoá được gì. Cái khoá là dòng lọc kế
+		// bên: `!state.NextEligibleAt.IsZero() && now.Before(state.NextEligibleAt)`.
+		//
+		// preserveTaskWaitUntilWake (task_scheduler.go:1995) giữ hạn cũ để
+		// reconcile chạy mỗi 150 ms không biến hạn cố định thành hạn trượt —
+		// nhưng nó CHO PHÉP nạp lại một lần khi hạn đã tới:
+		//
+		//	if !now.Before(oldState.NextEligibleAt) && evaluation.NextEligibleAt.After(now) {
+		//		state.NextEligibleAt = evaluation.NextEligibleAt
+		//	}
+		//
+		// Nhánh cũ luôn trả NextEligibleAt = now + worldBossPoll. Nên đúng cái
+		// nhịp mà hạn tới, reconcile — chạy TRƯỚC readyTasks với cùng một `now`
+		// — đẩy hạn thêm 500 ms nữa. readyTasks ở cuối nhịp đó không bao giờ
+		// nhìn thấy một hạn đã hết. Task bị loại vĩnh viễn khỏi danh sách chạy
+		// trong khi vẫn ôm lease MOVEMENT, nên làn đánh cũng câm theo.
+		//
+		// Dấu vân tay của đúng thế này trong log là steps_since_progress=0 (KHÁC
+		// hẳn một task chạy hoài mà không tiến: USE_QIANKUN_TALISMAN cùng phiên
+		// ghi steps_since_progress=179).
+		//
+		// Trả READY với NextEligibleAt RỖNG phá được vòng đó: sameStatus sai nên
+		// preserveTaskWaitUntilWake không ghim, hạn về zero, và readyTasks ở cuối
+		// CHÍNH nhịp ấy chọn được task. Đây đúng khuôn taskMovementPollingWithLeases
+		// mà reconcileMoveRoute của tuyến luyện cấp đang dùng — và đó là lý do
+		// tuyến luyện cấp đi được còn chuyến đi boss thì không.
+		//
+		// Đo trên log 07/09/2026, cả 36 nhân vật:
+		//	15:25:05.831  FUTURE_BOSS_GATHER -> WAITING_RECEIPT
+		//	              pending_operation=world_boss_travel receipt=TRAVEL
+		//	              progress_revision=4
+		//	15:38:47      TASK_PROGRESS_SUMMARY status=WAITING_RECEIPT
+		//	              task_wake_reason=world_boss_travel_in_flight
+		//	              progress_revision=4 last_progress_at=15:25:05.831
+		//	              progress_age_ms=821.582 steps_since_progress=0
+		//	              lease_hold_duration=13m41.8s active_tasks=1 tracked_tasks=77
+		// Tức KHÔNG một bước nào chạy trong 13 phút 41 giây, và cả đồ thị 77 task
+		// chỉ còn đúng MỘT task "active" — chính nó, đang ôm lease. Cùng quãng đó:
+		// 6.024 dòng PK_IDLE_NO_TARGET mang
+		// block_reason=movement_transaction:FUTURE_BOSS_GATHER:world_boss_travel,
+		// BOT_STATS giữ nguyên map_id=1 (Vân Trung Trấn — vẫn đứng trong thành,
+		// chưa rời đi mét nào) trong khi boss ở map 66, và 0 dòng
+		// WORLD_MAP_CHANGED tới map 66 trong cả hai tệp log. Đó là "không thấy
+		// bot nào đi săn boss" của người vận hành, và nó cũng nuốt luôn nhịp
+		// đánh của các PT đang train.
+		//
+		// Nhịp đánh thức giữ NGUYÊN tính chống lật: chỉ đúng MỘT lần READI mỗi
+		// worldBossPoll (500 ms), thay vì mỗi nhịp Tick.
 		if c.travelling && c.bot != nil && c.bot.world != nil &&
 			c.bot.world.MapTemplateID() != c.spawn.MapID {
+			if ctx.State.Status == TaskStatusWaitingReceipt &&
+				!ctx.State.NextEligibleAt.IsZero() && !ctx.Now.Before(ctx.State.NextEligibleAt) {
+				return TaskEvaluation{Status: TaskStatusReady,
+					TriggerReason: "world_boss_travel_poll_due", PeriodKey: c.occurrence,
+					PendingOperation: "world_boss_travel",
+					RequiredLeases:   []LeaseKind{LeaseMovement}}
+			}
 			return TaskEvaluation{Status: TaskStatusWaitingReceipt,
 				TriggerReason:  "world_boss_travel_in_flight",
 				NextEligibleAt: ctx.Now.Add(worldBossPoll), PeriodKey: c.occurrence,
-				PendingOperation: "world_boss_travel", Receipt: "TRAVEL"}
+				PendingOperation: "world_boss_travel", Receipt: "TRAVEL",
+				RequiredLeases: []LeaseKind{LeaseMovement}}
 		}
 		return taskReadyWithLeases("world_boss_gather_due", []LeaseKind{LeaseMovement})
 	case TaskIDFutureBossFight:

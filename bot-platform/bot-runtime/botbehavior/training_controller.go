@@ -102,6 +102,47 @@ const (
 	// nó thì bãi nhiều chỗ đứng thoái hoá thành bãi một chỗ.
 	trainingSpotMaxDwell = 4 * time.Minute
 
+	// [FIX_SPOT_MIGRATION 2026-09-07] trainingSpotMigrateTimeout là ĐÁY của
+	// chuyến dời chỗ đứng: quá mốc này mà chưa tới nơi thì nhả chốt để nhân vật
+	// đánh lại như bình thường.
+	//
+	// Chốt dời chỗ TẮT cổng đánh của tuyến luyện cấp, nên nó bắt buộc phải có
+	// đáy. Đường hỏng, ô đích bị vật cản, hoặc server nuốt gói di chuyển đều
+	// biến "đang đi" thành "đứng im vĩnh viễn không được đánh" — đúng loại bế
+	// tắc mà mọi cổng không đáy trong file này đã từng gây ra.
+	//
+	// Chín mươi giây: chặng dài nhất trong một bãi là từ chỗ đứng này sang chỗ
+	// đứng kia, đo trên bãi thật của PT DươngQuá (map 112) là <59360,111072> →
+	// <57824,109696>, tức 2.062 MPS. Đi bộ (tốc độ chạy nền của server) mất
+	// khoảng 25 giây, cưỡi ngựa dưới 10 giây. Chín mươi giây phủ ba lần chặng
+	// dài nhất kể cả khi phải vòng tránh vật cản.
+	trainingSpotMigrateTimeout = 90 * time.Second
+
+	// [FIX_SPOT_RETURN 2026-09-07] trainingAnchorReturnRadius là quãng xa nhất
+	// nhân vật còn được coi là "đang đứng trên chỗ đứng của nó".
+	//
+	// Vượt mốc này thì việc lui về mốc bãi THẮNG mọi lý do ở lại, kể cả
+	// spotClusterEngaged. Vì sao đúng mốc này chứ không phải một con số mới:
+	// phase6TrainingMoveLeashRadius là vành mà bộ chọn mục tiêu được phép với
+	// tới, và tâm của vành đó là CHỖ ĐỨNG ĐƯỢC GIAO chứ không phải vị trí đội
+	// trưởng (xem phase6CombatLeaderAnchor). Đứng ngoài nó thì KHÔNG mục tiêu
+	// nào hợp lệ — nhân vật đứng đó không đánh được gì, và mọi giây ở lại là
+	// giây chết. Lấy đúng một thước đo với dây xích nên hai bên không thể kết
+	// luận ngược nhau.
+	//
+	// KHÔNG CẦN VÀNH TRỄ RIÊNG. Chuyến lui về kết thúc ở atRallyAnchor, tức
+	// trong ArriveRadius (mặc định 160 MPS) quanh mốc. Từ 160 ra tới 512 còn
+	// 352 MPS tự do, nên sau một chuyến về, chiến đấu phải kéo nhân vật đi hơn
+	// gấp đôi tầm chiêu nữa mới chạm lại ngưỡng này — không có vòng bật/tắt
+	// sát ngưỡng.
+	//
+	// Nếu chuyến về hỏng (không tìm được đường), chốt tự nhả sau
+	// trainingSpotMigrateTimeout rồi nhánh này lại mở một chuyến mới. Lặp lại
+	// là ĐÚNG: ngoài vành thì đánh cũng không được, đi về là việc có ích duy
+	// nhất còn lại — và mỗi vòng để lại một cặp TRAINING_SPOT_MIGRATE_BEGIN /
+	// _END detail=timeout nên nó không thể lặp trong im lặng.
+	trainingAnchorReturnRadius = phase6TrainingMoveLeashRadius
+
 	// trainingSpotScanLimit chặn trên số thực thể lấy về mỗi lần đếm quái. Một
 	// cụm bãi khoảng 19 con; lấy dư gấp đôi là đủ để biết "còn hay hết".
 	trainingSpotScanLimit = 48
@@ -369,6 +410,60 @@ type TrainingController struct {
 	spotEnteredAt          time.Time
 	spotClearSince         time.Time
 	spotHoldLogAt          time.Time
+
+	// [FIX_SPOT_MIGRATION 2026-09-07] CHUYẾN DỜI CHỖ ĐỨNG LÀ MỘT TRẠNG THÁI CÓ
+	// TÊN, không phải một tác dụng phụ của việc đổi con trỏ.
+	//
+	// Vì sao phải có: pha của máy trạng thái không phủ được chặng này. Chuyến
+	// sang MAP luyện cấp nằm ở pha `traveling`, còn chặng chạy từ chỗ đứng này
+	// sang chỗ đứng kia chạy TRONG pha `active` — advanceSpotIfClear dời mốc mà
+	// không đụng tới pha. TravellingToSpot trước đây phải đoán bằng vị trí
+	// (atRallyAnchor), rồi buộc phải tự vô hiệu hoá trong pha active/following
+	// để đội trưởng còn ra được đòn. Kết quả là trong đúng chặng dời chỗ, cổng
+	// đánh MỞ TOANG.
+	//
+	// Hậu quả đo được trên log 07/09/2026, đội trưởng DươngQuá (666a33e1d3fa),
+	// map 112, 15:20:08 → 15:20:20:
+	//
+	//	15:20:08.588  TRAINING_SPOT_ADVANCED  from_spot=1 to_spot=2  remaining_npcs=2
+	//	15:20:08.812  COMBAT_DISMOUNT_FOR_CAST
+	//	15:20:09.037  TRAINING_SPOT_HOLD cluster_clear_confirming remaining_npcs=0 dwell_ms=448
+	//	15:20:09.477  COMBAT_DISMOUNT_FOR_CAST      (rồi lặp lại mỗi 0,66 s)
+	//	15:20:15.043  TRAINING_SPOT_ADVANCED  from_spot=2 to_spot=0  remaining_npcs=0
+	//	...
+	//	15:20:19.477  COMBAT_DISMOUNT_FOR_CAST
+	//
+	// Hai lỗi trong một đoạn:
+	//
+	//  1. GIẰNG CO NGỰA. stepRepeat gọi Mover.GoTo tới chỗ đứng mới; chặng dài
+	//     hơn moverMountDistanceFloor nên goTo gọi ReleaseAllDismountHolds rồi
+	//     xin lên ngựa. Nhịp sau làn chiến đấu thấy "đang cưỡi + route không
+	//     đánh được trên ngựa" nên xuống ngựa. Cả hai bên cùng poll ở
+	//     taskPollInterval, nên chu kỳ đúng bằng 0,66 giây và không bên nào
+	//     thắng: 21 dòng COMBAT_DISMOUNT_FOR_CAST liên tiếp trong 36 giây và
+	//     KHÔNG một dòng COMBAT_CAST_SENT nào trong 12 giây.
+	//
+	//  2. CON TRỎ CHỖ ĐỨNG QUAY VÒNG TRONG KHI NHÂN VẬT ĐỨNG YÊN.
+	//     advanceSpotIfClear đếm quái quanh c.admission.target.Anchor — mà mốc
+	//     đó ĐÃ được dời sang chỗ mới ngay khi con trỏ nhảy. Nhân vật chưa tới
+	//     nơi nên không nhìn thấy cụm quái ở đó, hostileNPCsNearSpot trả 0, và
+	//     6 giây sau (trainingSpotClearDwell) "đã dọn sạch" lại đúng lần nữa.
+	//     Bãi 3 chỗ quay hết một vòng 1→2→0 trong 6,5 giây mà chân không nhích.
+	//     PT DioBrando (78ed763c77e8) dính đúng thế lúc 15:24:51,988 → 15:24:58,879,
+	//     và đó là "tự nhiên đứng im không đánh dù quái rất nhiều" của mục 5.
+	//
+	// Chốt này là câu trả lời cho cả hai: đã QUYẾT ĐỊNH đi thì đi cho xong —
+	// cổng đánh của tuyến luyện cấp đóng (TravellingToSpot), và con trỏ chỗ
+	// đứng KHÔNG được nhảy tiếp (advanceSpotIfClear). Luật của người vận hành:
+	// đi train thì chạy tới toạ độ rồi mới đánh; PK thì ngược lại, và PK không
+	// đi qua đây (phase6PriorityCombatOwner loại nó ra trước).
+	//
+	// Đáy chống kẹt: trainingSpotMigrateTimeout, cộng với việc mất admission /
+	// đổi map đều nhả chốt. Xem settleSpotMigration.
+	spotMigrating        bool
+	spotMigrateFrom      int
+	spotMigrateStartedAt time.Time
+	spotMigrateReason    string
 	// Cổng tập hợp đội, xem trainingRosterGatherGiveUp.
 	rosterGatherSince time.Time
 	// rosterGatheredSince là mốc đội hình bắt đầu đủ LIÊN TỤC. Đồng hồ chờ chỉ
@@ -469,6 +564,17 @@ func (c *TrainingController) Observe(snapshot ServerSnapshot, now time.Time) {
 			markTrainingAdmissionValid(c.bot.role, now)
 		}
 	}
+	// [FIX_SPOT_MIGRATION 2026-09-07] Đóng chốt dời chỗ đứng ở ĐÂY, không ở
+	// trong lane.
+	//
+	// Chốt tắt cổng đánh, nên việc nhả nó không được phụ thuộc vào lane nào có
+	// được lập lịch hay không. Đặt trong stepRepeat là dựng lại đúng cái bẫy
+	// "cái đáy nằm sau chính cánh cổng nó canh": FUTURE_TRAIN_REPEAT bị park vì
+	// bất kỳ lý do gì (lease bận, cách ly gói, planner giữ nhân vật) thì chốt
+	// không bao giờ được xét lại và nhân vật cấm đánh vĩnh viễn.
+	//
+	// Observe chạy mỗi nhịp Tick, nên đáy thời gian ở đây là đáy THẬT.
+	c.settleSpotMigration(snapshot, now)
 	if !admission.valid {
 		c.ready = false
 		if c.phase != trainingPhaseWaiting || c.phaseReason != admission.reason {
@@ -833,6 +939,22 @@ func (c *TrainingController) TravellingToSpot(snapshot ServerSnapshot) bool {
 	if c == nil || !c.Enabled() || !c.admission.valid || !c.admission.selfLeader {
 		return false
 	}
+	// [FIX_SPOT_MIGRATION 2026-09-07] ĐANG DỜI CHỖ ĐỨNG THÌ KHÔNG ĐÁNH, và vế
+	// này phải nằm TRƯỚC chốt pha ngay bên dưới.
+	//
+	// Chốt pha (active/following → false) sinh ra để đội trưởng đã tới bãi còn
+	// ra được đòn, và nó đúng cho việc đó. Nhưng chặng dời chỗ đứng chạy TRONG
+	// pha active, nên chốt pha nuốt luôn cả chặng ấy — đó chính là lỗ hổng đã
+	// đo được: 21 dòng COMBAT_DISMOUNT_FOR_CAST giằng co với lệnh lên ngựa của
+	// chuyến đi, 12 giây không ra một đòn nào. Xem trường spotMigrating.
+	//
+	// Vì sao hỏi bằng CHỐT chứ không bằng vị trí: atRallyAnchor bật/tắt theo
+	// từng bước chân, còn "đã quyết định đi sang chỗ khác" là một quyết định có
+	// điểm bắt đầu và điểm kết thúc rõ ràng. Chốt có đáy thời gian riêng nên nó
+	// không thể giữ cổng đóng vĩnh viễn.
+	if c.spotMigrating {
+		return true
+	}
 	// CHUYẾN ĐI TỚI BÃI đã kết thúc thì chốt này hết việc.
 	//
 	// Vì sao phải chốt theo PHA chứ không chỉ theo vị trí: atRallyAnchor hỏi
@@ -947,6 +1069,10 @@ func (c *TrainingController) OnMapChanged(now time.Time) {
 	}
 	c.ready = false
 	c.resetRosterGather()
+	// [FIX_SPOT_MIGRATION 2026-09-07] Đổi map thì chuyến dời chỗ đứng trong bãi
+	// cũ hết nghĩa. Không nhả ở đây thì chốt theo nhân vật sang map mới và cấm
+	// nó đánh cho tới khi hết hạn.
+	c.endSpotMigration(now, "map_changed")
 	if c.admission.valid && c.bot != nil && c.bot.world != nil &&
 		c.bot.world.MapTemplateID() != c.admission.target.MapID &&
 		(c.phase == trainingPhaseActive || c.phase == trainingPhaseFollowing) {
@@ -960,6 +1086,7 @@ func (c *TrainingController) Close(now time.Time) {
 	}
 	c.ready = false
 	c.clearPublishedRally()
+	c.endSpotMigration(now, "session_close")
 	// Đội trưởng rời cuộc thì cả PT không luyện được nữa: trả bãi ngay cho PT
 	// còn online thay vì để trống tới hết trainingGroundLeaseTTL. Thành viên
 	// thường thì không trả — PT vẫn đang đứng trên bãi đó.
@@ -1803,6 +1930,29 @@ func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now tim
 	if c == nil || c.bot == nil || !c.admission.valid || !c.admission.selfLeader {
 		return false
 	}
+	// [FIX_SPOT_MIGRATION 2026-09-07] ĐANG ĐI TỚI CHỖ ĐỨNG MỚI THÌ KHÔNG ĐƯỢC
+	// CHỌN THÊM MỘT CHỖ ĐỨNG NỮA.
+	//
+	// Đây là nửa thứ hai của lỗi ở trường spotMigrating, và nó tự nuôi chính
+	// nó: hostileNPCsNearSpot đếm quái quanh c.admission.target.Anchor, mà mốc
+	// đó nhảy sang chỗ mới NGAY khi con trỏ đổi. Nhân vật còn đứng ở chỗ cũ nên
+	// không nhìn thấy cụm quái của chỗ mới ⇒ remaining = 0 ⇒ nhánh "đã dọn
+	// sạch" ⇒ 6 giây sau lại nhảy tiếp. Con trỏ quay hết một vòng bãi trong
+	// khi chân chưa đi được mét nào.
+	//
+	// Bằng chứng, PT DioBrando (78ed763c77e8) ngày 07/09/2026:
+	//	15:24:45.726 TRAINING_SPOT_HOLD cluster_clear_confirming remaining_npcs=2 spot_index=1 dwell_ms=71306
+	//	15:24:51.988 TRAINING_SPOT_ADVANCED from_spot=1 to_spot=2 remaining_npcs=0
+	//	15:24:58.879 TRAINING_SPOT_ADVANCED from_spot=2 to_spot=0 remaining_npcs=0
+	// Hai lần nhảy cách nhau 6,9 giây, cả hai đều remaining_npcs=0 — con số của
+	// một chỗ đứng mà nhân vật chưa hề tới. Cùng cửa sổ đó nhịp đánh của nó tụt
+	// từ 44 xuống 17 gói/phút.
+	//
+	// Số đếm chỉ có nghĩa khi đứng ĐÚNG chỗ mà nó đang đếm.
+	if c.spotMigrating {
+		c.logSpotHold(now, "spot_migration_in_progress", -1, len(c.spots))
+		return false
+	}
 	if len(c.spots) <= 1 {
 		// PT chỉ được một chỗ đứng: đứng yên dọn cụm đó, quái hồi thì dọn tiếp.
 		c.logSpotHold(now, "single_spot_allocation", 0, len(c.spots))
@@ -1891,6 +2041,10 @@ func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now tim
 	if c.latchedValid && c.latchedTarget.MapID == destination.MapID {
 		c.latchedTarget = destination
 	}
+	// [FIX_SPOT_MIGRATION 2026-09-07] Con trỏ vừa nhảy = chuyến đi vừa bắt đầu.
+	// Từ đây tới lúc đặt chân lên mốc mới, cổng đánh của tuyến luyện cấp đóng
+	// và con trỏ không được nhảy tiếp.
+	c.beginSpotMigration(now, previous, next, "spot_advanced")
 	c.storeRally(now, "TRAINING_SPOT_ADVANCED")
 	if c.bot.log != nil {
 		c.bot.log.Event("TRAINING_SPOT_ADVANCED", "team_number", c.bot.config.TeamNumber,
@@ -1900,6 +2054,137 @@ func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now tim
 			"remaining_npcs", remaining, "outbound", false)
 	}
 	return true
+}
+
+// [FIX_SPOT_MIGRATION 2026-09-07] beginSpotMigration mở chốt "đang dời chỗ
+// đứng". Xem khối chú thích ở trường spotMigrating.
+func (c *TrainingController) beginSpotMigration(now time.Time, from, to int, reason string) {
+	if c == nil {
+		return
+	}
+	c.spotMigrating = true
+	c.spotMigrateFrom = from
+	c.spotMigrateStartedAt = now
+	c.spotMigrateReason = reason
+	if c.bot != nil && c.bot.log != nil {
+		c.bot.log.Event("TRAINING_SPOT_MIGRATE_BEGIN",
+			"team_number", c.bot.config.TeamNumber,
+			"reason", reason,
+			"from_spot", from, "to_spot", to,
+			"map_id", c.admission.target.MapID,
+			"anchor_x", c.admission.target.Anchor.X,
+			"anchor_y", c.admission.target.Anchor.Y,
+			"timeout_ms", trainingSpotMigrateTimeout.Milliseconds(),
+			"outbound", false)
+	}
+}
+
+// endSpotMigration nhả chốt và ghi VÌ SAO. detail là lý do kết thúc: tới nơi,
+// hết hạn, hay mất quyền.
+//
+// Ghi log ở đây chứ không ở nơi gọi: chốt này tắt cổng đánh, nên mỗi lần nó mở
+// và đóng đều phải để lại dấu vết. Một quãng "không được đánh" mà không có tên
+// thì không truy được — đúng bài học của logSpotHold ngay bên dưới.
+func (c *TrainingController) endSpotMigration(now time.Time, detail string) {
+	if c == nil || !c.spotMigrating {
+		return
+	}
+	elapsed := int64(-1)
+	if !c.spotMigrateStartedAt.IsZero() {
+		elapsed = now.Sub(c.spotMigrateStartedAt).Milliseconds()
+	}
+	from, reason := c.spotMigrateFrom, c.spotMigrateReason
+	c.spotMigrating = false
+	c.spotMigrateFrom = 0
+	c.spotMigrateStartedAt = time.Time{}
+	c.spotMigrateReason = ""
+	// Đồng hồ đứng bãi bắt đầu từ lúc TỚI NƠI, không phải từ lúc rời chỗ cũ:
+	// nếu không thì chặng đường bị tính vào hạn trainingSpotMaxDwell và một
+	// chuyến đi dài tự nó làm chỗ đứng mới hết hạn ngay khi vừa đặt chân tới.
+	c.spotEnteredAt = now
+	c.spotClearSince = time.Time{}
+	if c.bot != nil && c.bot.log != nil {
+		c.bot.log.Event("TRAINING_SPOT_MIGRATE_END",
+			"team_number", c.bot.config.TeamNumber,
+			"reason", reason, "detail", detail,
+			"from_spot", from, "to_spot", c.spotCursor,
+			"map_id", c.admission.target.MapID,
+			"elapsed_ms", elapsed,
+			"outbound", false)
+	}
+}
+
+// settleSpotMigration đóng chốt khi chuyến đi đã xong hoặc đã quá hạn. Chạy mỗi
+// nhịp trong Observe nên không phụ thuộc vào việc làn nào được lập lịch.
+func (c *TrainingController) settleSpotMigration(snapshot ServerSnapshot, now time.Time) {
+	if c == nil || !c.spotMigrating {
+		return
+	}
+	// Mất quyền dẫn tuyến thì chốt hết nghĩa ngay: một thành viên không tự lái
+	// chân mình tới mốc bãi, nó bám đội trưởng.
+	if !c.admission.valid || !c.admission.selfLeader {
+		c.endSpotMigration(now, "admission_lost")
+		return
+	}
+	if c.bot != nil && c.bot.world != nil &&
+		c.bot.world.MapTemplateID() != c.admission.target.MapID {
+		c.endSpotMigration(now, "map_changed")
+		return
+	}
+	if c.atRallyAnchor(snapshot) {
+		c.endSpotMigration(now, "arrived")
+		return
+	}
+	if !c.spotMigrateStartedAt.IsZero() &&
+		now.Sub(c.spotMigrateStartedAt) >= trainingSpotMigrateTimeout {
+		c.endSpotMigration(now, "timeout")
+	}
+}
+
+// MigratingToSpot cho biết đội trưởng đang dời sang chỗ đứng khác trong CÙNG
+// bãi và chưa tới nơi.
+func (c *TrainingController) MigratingToSpot() bool {
+	return c != nil && c.Enabled() && c.spotMigrating &&
+		c.admission.valid && c.admission.selfLeader
+}
+
+// [FIX_SPOT_RETURN 2026-09-07] offAnchorNeedsReturn cho biết nhân vật đã bị kéo
+// RA KHỎI chỗ đứng của nó và phải tự đi về.
+//
+// Vì sao cần một vị ngữ riêng, và vì sao thiếu nó thì bot đứng chết:
+//
+// Khi người chơi bật PK dụ cả PT rời bãi rồi chạy khuất tầm nhìn, không lane
+// nào đưa nhân vật về. Ba đường đều đóng cùng lúc:
+//
+//   - selfDefenseController.beginRetirement cố ý KHÔNG lui về thôn khi
+//     HasTrainingAssignment() đúng, và chú thích ở đó tin rằng
+//     "FUTURE_TRAIN_MOVE_ROUTE tự đưa nhân vật về chỗ đứng của nó".
+//   - Nhưng reconcileMoveRoute trả taskDone("training_map_reached") ngay khi
+//     pha là active và nhân vật CÒN Ở ĐÚNG MAP luyện cấp — mà bị dụ đi vài
+//     nghìn MPS thì vẫn cùng map. Task đó DONE-FOR-PERIOD, không chạy lại.
+//   - FUTURE_TRAIN_REPEAT là lane duy nhất còn lại, nhưng reconcileRepeat trả
+//     WAITING_EXTERNAL ngay khi spotClusterEngaged — mà hàm đó đếm quái quanh
+//     MỐC BÃI, và mốc bãi thì vẫn đầy quái vì chính nhân vật đã bỏ nó mà đi.
+//
+// Cộng thêm dây xích: bộ chọn mục tiêu chỉ với tới trong
+// phase6TrainingMoveLeashRadius quanh mốc. Đứng ngoài vành đó thì không mục
+// tiêu nào hợp lệ. Nhân vật vì thế đứng im đúng chỗ mất dấu, không đánh, không
+// đi — đúng triệu chứng ở mục 2.
+//
+// Vị ngữ này phá thế khoá bằng cách cho việc LUI VỀ MỐC thắng spotClusterEngaged.
+// Nó không nới lỏng gì: đích đến là chính mốc bãi đã được giao, và chuyến đi
+// chạy dưới chốt dời chỗ nên cổng đánh đóng trong lúc chạy — đi về xong mới
+// đánh tiếp.
+func (c *TrainingController) offAnchorNeedsReturn(snapshot ServerSnapshot) bool {
+	if c == nil || !c.Enabled() || !c.admission.valid || c.bot == nil {
+		return false
+	}
+	if !snapshot.Character.PositionKnown ||
+		snapshot.Character.MapID != c.admission.target.MapID {
+		return false
+	}
+	point := mapdata.Point{X: snapshot.Character.Position.X, Y: snapshot.Character.Position.Y}
+	return mapdata.Distance(point, c.admission.target.Anchor) > trainingAnchorReturnRadius
 }
 
 // logSpotHold nói VÌ SAO vòng bãi chưa xoay sang toạ độ kế tiếp.
@@ -2184,6 +2469,17 @@ func (c *TrainingController) reconcileClearMonsters(context TaskContext) TaskEva
 			return taskWaitingExternal("training_follower_waiting_for_rally")
 		}
 		if !c.followerRallyReady(context.Now) {
+			// [FIX_SPOT_RETURN 2026-09-07] followerRallied là cờ DÍNH: một khi
+			// đã đứng trên mốc, thành viên không bao giờ đi lại nữa. Bị dụ ra
+			// khỏi bãi rồi thì cờ ấy nói dối, và thành viên đứng lì ở chỗ mất
+			// dấu — cùng thế khoá với đội trưởng ở offAnchorNeedsReturn.
+			//
+			// Xoá cờ khi đã ra ngoài vành mốc để nhánh áp sát bên dưới nhận
+			// lại việc. FOLLOW_LEADER vẫn là đường chính khi đội trưởng còn
+			// nhìn thấy được; vế này là đáy cho lúc nó không thấy.
+			if c.offAnchorNeedsReturn(snapshot) {
+				c.followerRallied = false
+			}
 			if c.followerRallied || c.atRallyAnchor(snapshot) {
 				c.followerRallied = true
 				return taskWaitingExternal("training_follower_waiting_for_leader_at_rally")
@@ -2325,6 +2621,45 @@ func (c *TrainingController) reconcileRepeat(context TaskContext) TaskEvaluation
 	if c.phase != trainingPhaseActive {
 		return taskParked("training_combat_not_active")
 	}
+	// [FIX_SPOT_MIGRATION 2026-09-07] / [FIX_SPOT_RETURN 2026-09-07]
+	// HAI TRẠNG THÁI "PHẢI ĐI" THẮNG MỌI CỔNG CHỜ Ở DƯỚI.
+	//
+	// travelling = đã quyết định dời chỗ đứng và chưa tới nơi.
+	// returning  = đang đứng ngoài vành mốc bãi (bị dụ đi, bị đẩy văng, vừa
+	//              đuổi theo một con lạc đàn quá xa).
+	//
+	// Cả hai đều phải nằm TRƯỚC cổng spotClusterEngaged, vì cổng đó đếm quái
+	// quanh MỐC BÃI: đứng xa mốc thì cụm quanh mốc luôn còn nguyên ⇒ cổng luôn
+	// đóng ⇒ không lane nào đưa nhân vật về, và dây xích thì không cho nó đánh
+	// gì ở chỗ mới. Đó đúng là thế khoá ở mục 2 (bị dụ ra rồi đứng im tại chỗ
+	// mất dấu). Xem offAnchorNeedsReturn.
+	//
+	// Chúng cũng phải nằm trước cổng "một đòn đang bay": trong lúc dời chỗ thì
+	// làn đánh của tuyến luyện cấp đã đóng (TravellingToSpot), nên chờ một đòn
+	// bay xong là chờ một thứ sẽ không tới.
+	travelling := c.spotMigrating
+	returning := !travelling && c.offAnchorNeedsReturn(snapshot)
+	if travelling || returning {
+		if c.bot.mover == nil {
+			return taskParked("training_mover_unavailable")
+		}
+		owner := c.bot.scheduler.Leases().MovementLease.Owner
+		if c.bot.mover.Busy() && owner != "" && owner != TaskIDFutureTrainRepeat {
+			// Làn di chuyển đang thuộc về người khác (tiếp cận mục tiêu, tự vệ,
+			// chuyến hoạt động). Chờ, đừng giành — giành chân giữa chừng là
+			// đúng cái thói quen sinh ra vòng lên/xuống ngựa.
+			return taskParked("training_movement_owned_by_other_task")
+		}
+		if c.bot.mover.Busy() {
+			// Chuyến đang chạy: giữ lease và POLL, đừng nhấp nháy READY mỗi
+			// nhịp. Cùng khuôn với reconcileMoveRoute — trả READY liên tục ở
+			// đây là sinh ra cặp READY<->WAITING_RECEIPT mỗi 0,66 giây, đúng
+			// nguồn ngập log lớn nhất đã đo ở FOLLOW_LEADER.
+			return taskMovementPollingWithLeases(context, "training_spot_travel",
+				[]LeaseKind{LeaseMovement})
+		}
+		return taskReadyWithLeases("training_spot_travel_due", []LeaseKind{LeaseMovement})
+	}
 	// Cụm còn dày thì đánh tiếp; còn dưới ngưỡng thì vòng bãi được quyền chạy
 	// dù trên màn hình vẫn còn một hai con. Xem spotClusterEngaged.
 	//
@@ -2396,6 +2731,22 @@ func (c *TrainingController) stepRepeat(context TaskStepContext) TaskStepResult 
 			TriggerReason: "training_repeat_not_ready", BlockReason: c.AdmissionBlockReason()}
 	}
 	c.bot.claimMovementLease(TaskIDFutureTrainRepeat, context)
+	// [FIX_SPOT_MIGRATION 2026-09-07] / [FIX_SPOT_RETURN 2026-09-07] Cùng hai vị
+	// ngữ với reconcileRepeat, và phải xét TRƯỚC cụm quái.
+	//
+	// Đang trên đường thì việc duy nhất là ĐI CHO TỚI NƠI: không đếm cụm (số
+	// đếm quanh một mốc chưa tới nơi là số rác — xem advanceSpotIfClear), không
+	// buông làn giữa chừng (buông là mở cửa cho làn tiếp cận mục tiêu giành
+	// chân, rồi goTo nhả chốt xuống-ngựa và cả hai bên thay nhau lên/xuống
+	// ngựa mỗi 0,66 giây), và KHÔNG gọi advanceSpotIfClear.
+	if c.spotMigrating || c.offAnchorNeedsReturn(snapshot) {
+		if !c.spotMigrating {
+			// Bị kéo ra khỏi mốc: mở chốt để cổng đánh đóng trong lúc lui về,
+			// đúng luật "đi train thì tới nơi rồi mới đánh".
+			c.beginSpotMigration(context.Now, c.spotCursor, c.spotCursor, "off_anchor_return")
+		}
+		return c.driveToSpotAnchor(snapshot, context)
+	}
 	// Cùng một thước đo với reconcileRepeat. Xem spotClusterEngaged.
 	clusterEngaged := c.spotClusterEngaged(snapshot, context.Now)
 	if clusterEngaged {
@@ -2436,15 +2787,35 @@ func (c *TrainingController) stepRepeat(context TaskStepContext) TaskStepResult 
 	// thang quanh chỗ phù đưa tới. Đi ngẫu nhiên không bao giờ chạm được cụm
 	// quái nào nên FUTURE_COMBAT_TARGET_SELECT chỉ trả no_eligible_shadow_target
 	// và nhân vật đứng im tại toạ độ phù đến.
-	advanced := c.advanceSpotIfClear(snapshot, context.Now)
-	if c.bot.mover.Busy() {
-		if !advanced {
-			c.bot.mover.Tick(context.Now)
-			return c.bot.movementStepResult("training_spot_move", context.Now)
-		}
+	if c.advanceSpotIfClear(snapshot, context.Now) && c.bot.mover.Busy() {
+		// Chỗ đứng vừa đổi: cắt chuyến cũ để chuyến mới xuất phát từ đầu.
 		c.bot.mover.Stop(context.Now, "training_spot_changed")
 	}
+	return c.driveToSpotAnchor(snapshot, context)
+}
+
+// [FIX_SPOT_MIGRATION 2026-09-07] driveToSpotAnchor là ĐƯỜNG DUY NHẤT đưa đội
+// trưởng tới mốc bãi trong vòng chỗ đứng: tới nơi thì xuống ngựa và đứng lại,
+// chưa tới thì đi tiếp.
+//
+// Tách khỏi stepRepeat vì bây giờ có ba lối vào cùng cần đúng một hành vi:
+// vừa đổi chỗ đứng, đang dở chuyến dời chỗ, và lui về mốc sau khi bị kéo đi.
+// Ba lối mà ba bản chép tay thì chỉ cần một bản quên gọi Mover.Tick là chân
+// đứng lại giữa đường — đúng lỗi đã đo ở reconcileMoveRoute.
+func (c *TrainingController) driveToSpotAnchor(snapshot ServerSnapshot,
+	context TaskStepContext) TaskStepResult {
+	if c.bot.mover.Busy() && !c.atRallyAnchor(snapshot) {
+		// Chuyến đang chạy: chỉ đẩy chân, KHÔNG mở chuyến mới. Mỗi lần gọi
+		// Mover.GoTo cho một chuyến dài là một lần ReleaseAllDismountHolds +
+		// một lệnh lên ngựa; gọi lại mỗi nhịp poll chính là nguồn của vòng
+		// lên/xuống ngựa 0,66 giây.
+		c.bot.mover.Tick(context.Now)
+		return c.bot.movementStepResult("training_spot_move", context.Now)
+	}
 	if c.atRallyAnchor(snapshot) {
+		if c.bot.mover.Busy() {
+			c.bot.mover.Stop(context.Now, "training_spot_reached")
+		}
 		// XUỐNG NGỰA Ở MỌI BÃI — cùng một cổng với lần đến bãi đầu tiên ở
 		// stepMoveRoute ("training_rally_reached").
 		//
@@ -2476,6 +2847,12 @@ func (c *TrainingController) stepRepeat(context TaskStepContext) TaskStepResult 
 			snapshot.Character.MountedKnown = true
 			snapshot.Character.Mounted = false
 		}
+		// [FIX_SPOT_MIGRATION 2026-09-07] Đã đứng trên mốc VÀ đã ở dưới đất:
+		// chuyến kết thúc, mở lại cổng đánh ngay nhịp này.
+		//
+		// Đóng ở đây chứ không chỉ chờ Observe: nhả sớm một nhịp là ra đòn sớm
+		// một nhịp. Observe vẫn giữ vai đáy chống kẹt cho các lối khác.
+		c.endSpotMigration(context.Now, "arrived")
 		// Đứng đúng chỗ và cụm chưa hồi: giữ nguyên vị trí, KHÔNG giữ làn di
 		// chuyển — bộ điều khiển chiến đấu còn cần nó để áp sát mục tiêu mới.
 		return TaskStepResult{Status: TaskStatusCooldown,

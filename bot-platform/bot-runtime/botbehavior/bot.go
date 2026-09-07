@@ -328,6 +328,11 @@ type Bot struct {
 	phase6RotationRulesRoute   uint8
 	phase6RotationRulesLevel   uint8
 	phase6RotationRulesCached  []gsfightplan.RotationRule
+	// [FIX_ROTATION_TIER_TRANSIENT 2026-09-07] Số luật CHÍNH ở đầu
+	// phase6RotationRulesCached. Phần đuôi là lưới đỡ đời trước (chiêu đã quá
+	// trần cấp) và chỉ được dùng khi chiêu đời mới CHƯA HỌC — xem vòng duyệt
+	// trong phase6CombatCastPlanUncached.
+	phase6RotationRulesPrimary int
 	phase6RotationHoldNpcID    uint32
 	phase6RotationHoldSince    time.Time
 	phase6CombatPlanCache      phase6CombatPlanCache
@@ -1973,6 +1978,27 @@ func (b *Bot) Tick(now time.Time) {
 	b.logMovementLeaseStall(now)
 	b.settlePhase6CombatAttempts(snapshot, now)
 	b.observePhase6SurvivalEmergency(snapshot, now)
+	// [FIX_COMBAT_MOUNT_HOLD_RELEASE 2026-09-07] CHỐT ĐỨNG-DƯỚI-ĐẤT CỦA CHIẾN
+	// ĐẤU PHẢI CÓ NGƯỜI GỠ, VÀ NGƯỜI ĐÓ LÀ CHÍNH CHIẾN ĐẤU.
+	//
+	// Trước đây không nơi nào gọi ReleaseDismountHold(DismountOwnerCombat):
+	// chốt chỉ biến mất khi ReleaseAllDismountHolds chạy (mỗi hành trình dài)
+	// hoặc khi Reset (đổi map). Chính vì thiếu người gỡ mà goTo buộc phải nhả
+	// sạch mọi chốt, và đó là nửa còn lại của vòng lên/xuống ngựa đo được ở
+	// DươngQuá 15:20 ngày 07/09/2026 — xem [FIX_COMBAT_MOUNT_TUG] trong
+	// mover.go.
+	//
+	// Với người gỡ đúng, chốt sống đúng bằng trận đánh sinh ra nó: hết mục tiêu
+	// sống và không còn đòn nào đang bay thì nhả ngay, nên chuyến đi kế tiếp
+	// được lên ngựa bình thường mà không cần ai nhả hộ.
+	//
+	// combatActive tính MỘT LẦN mỗi nhịp: phase6FollowerCombatActive có tác
+	// dụng phụ (invalidatePhase6SurvivalCombat khi mục tiêu đã chết), gọi hai
+	// lần một nhịp là đếm hai lần cùng một sự kiện.
+	phase6CombatActive := b.phase6FollowerCombatActive(now)
+	if b.mover != nil && !phase6CombatActive && !b.phase6CombatAttemptPending() {
+		b.mover.ReleaseDismountHold(DismountOwnerCombat, "combat_target_cleared")
+	}
 	if b.follower != nil {
 		// Chính sách ngựa = thuộc tính route AND plan của session PT đang chạy
 		// (Tống Kim cấm đánh trên ngựa kể cả route cho phép; ngoài sự kiện giữ
@@ -1983,7 +2009,7 @@ func (b *Bot) Tick(now time.Time) {
 		b.follower.SetMountedCombatAllowed(
 			phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) &&
 				b.currentFlowPlan().Travel.AllowMountCombat)
-		b.follower.Observe(now, b.phase6FollowerCombatActive(now),
+		b.follower.Observe(now, phase6CombatActive,
 			phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level))
 	}
 	// Reconcile once before the standalone planner so a newly eligible item

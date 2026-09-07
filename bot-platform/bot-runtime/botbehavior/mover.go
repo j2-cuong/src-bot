@@ -111,6 +111,16 @@ const (
 	// nghĩa là server im lặng có hệ thống (thường là chưa mặc ngựa), và lúc đó
 	// đi bộ về đích còn hơn đứng yên.
 	moverRequiredMountAttemptCap = 3
+
+	// [FIX_COMBAT_MOUNT_TUG 2026-09-07] moverCombatHoldGrace là khoảng ân hạn
+	// của chốt đứng-dưới-đất do CHIẾN ĐẤU đặt: trong quãng này một hành trình
+	// dài không được nhả nó, chuyến đi chuyển sang đi bộ.
+	//
+	// Ba giây là bốn nhịp poll của làn đánh (taskPollInterval ~0,66 s) cộng
+	// biên. Ngắn hơn thì một khe im lặng giữa hai đòn đủ để chuyến đi giành
+	// được con ngựa và vòng giằng co sống lại; dài hơn thì một trận vừa kết
+	// thúc vẫn ghim nhân vật đi bộ lâu hơn cần thiết.
+	moverCombatHoldGrace = 3 * time.Second
 	// [FIX_MOUNT_RETRY_CAP 2026-09-04] Cú lên ngựa TÙY CHỌN (prepare_follow)
 	// dùng cùng trần 3 lần, rồi nghỉ 45 giây. Trước đây nó xin mỗi 5 giây vô
 	// hạn khi server im lặng (không có ngựa / server thấy đã cưỡi rồi) — vòng
@@ -916,9 +926,43 @@ func (m *Mover) goTo(now time.Time, destination mapdata.Point, keepMounted, requ
 	// Chốt này KHÔNG khoá được nhân vật dưới đất: chuyến dài hơn ngưỡng vẫn nhả
 	// chốt và lên ngựa như cũ, và Reset khi đổi map vẫn nhả.
 	if mapdata.Distance(current, destination) >= moverMountDistanceFloor {
-		// Một hành trình DÀI luôn thắng ý định đứng yên trước đó: lý do giữ bot
-		// dưới đất (đội trưởng ở gần) không còn đúng khi đã có đích mới.
-		m.ReleaseAllDismountHolds("journey_started")
+		// Một hành trình DÀI luôn thắng ý định ĐỨNG YÊN trước đó: lý do giữ bot
+		// dưới đất (đội trưởng ở gần, đang đỗ trước NPC, vừa tới đích cũ) không
+		// còn đúng khi đã có đích mới.
+		//
+		// [FIX_COMBAT_MOUNT_TUG 2026-09-07] NHƯNG CHỐT CỦA CHIẾN ĐẤU THÌ KHÁC
+		// HẲN, và gộp nó vào đây là nguồn của vòng lên/xuống ngựa.
+		//
+		// Ba chốt kia nói "tôi CHỌN đứng ở đây" — một đích mới bác bỏ được lựa
+		// chọn đó. Chốt chiến đấu nói "route của tôi KHÔNG THI TRIỂN ĐƯỢC trên
+		// lưng ngựa và tôi đang có mục tiêu sống" (HorseLimit=1, xem
+		// phase6CanFightMounted). Đó là một sự thật vật lý của bảng kỹ năng, và
+		// một cái đích mới không làm nó sai đi.
+		//
+		// Gộp chung thì hai bên thay nhau huỷ việc của nhau, mỗi bên poll ở
+		// taskPollInterval nên chu kỳ đúng 0,66 giây:
+		//
+		//	goTo               -> ReleaseAllDismountHolds + xin lên ngựa
+		//	FUTURE_COMBAT_CAST -> thấy đang cưỡi -> COMBAT_DISMOUNT_FOR_CAST
+		//	goTo (nhịp sau)    -> lại nhả chốt, lại lên ngựa
+		//
+		// Đo trên log 07/09/2026, đội trưởng DươngQuá (666a33e1d3fa) map 112:
+		// 21 dòng COMBAT_DISMOUNT_FOR_CAST liên tiếp 15:20:08,812 → 15:20:44,601
+		// (trung bình 1,7 s/dòng, cặp ngắn nhất 0,66 s) và KHÔNG một dòng
+		// COMBAT_CAST_SENT nào trong 12 giây giữa đoạn đó. Cùng phiên: 65 lệnh
+		// ngựa của riêng nó trong cửa sổ 15:18–15:23.
+		//
+		// Luật đúng: đi bộ. Chốt chiến đấu chỉ được nhả khi nó đã NGUỘI — tức
+		// một quãng moverCombatHoldGrace trôi qua mà làn đánh không đòi xuống
+		// ngựa thêm lần nào. Nguội thì đó là chốt sót lại của trận trước, nhả
+		// vô hại; còn nóng thì bot đang thật sự đánh, và một chuyến đi bộ chậm
+		// hơn vài giây vẫn hơn hẳn mười hai giây không ra đòn nào.
+		//
+		// Đáy chống kẹt vẫn nguyên: Reset (đổi map) nhả TẤT CẢ, và Bot.Tick nhả
+		// chốt chiến đấu ngay khi không còn mục tiêu sống — xem
+		// [FIX_COMBAT_MOUNT_HOLD_RELEASE 2026-09-07] trong bot.go. Nên không có
+		// đường nào để chốt này sống lâu hơn trận đánh sinh ra nó.
+		m.releaseJourneyDismountHolds(now, "journey_started")
 		m.shortJourney = false
 	} else {
 		m.shortJourney = true
@@ -1730,9 +1774,47 @@ func (m *Mover) ReleaseDismountHold(owner DismountOwner, reason string) {
 	m.log.Debug("MOUNT_HOLD_RELEASED", "owner", string(owner), "reason", reason)
 }
 
-// ReleaseAllDismountHolds gỡ MỌI ý định đứng dưới đất. Chỉ dành cho hai sự kiện
-// thật sự làm mọi lý do cũ hết hiệu lực: một hành trình DÀI bắt đầu, và cú đổi
-// map. Đây cũng chính là đáy chống kẹt của cơ chế chốt.
+// [FIX_COMBAT_MOUNT_TUG 2026-09-07] releaseJourneyDismountHolds gỡ chốt cho một
+// HÀNH TRÌNH DÀI: mọi chốt VỊ TRÍ đi hết, chốt CHIẾN ĐẤU chỉ đi khi đã nguội.
+//
+// Xem khối lập luận dài ở goTo để biết vì sao hai loại chốt này không được đối
+// xử như nhau.
+func (m *Mover) releaseJourneyDismountHolds(now time.Time, reason string) {
+	if m == nil || len(m.dismountHolds) == 0 {
+		return
+	}
+	for _, owner := range dismountOwnerOrder {
+		if owner == DismountOwnerCombat {
+			continue
+		}
+		m.ReleaseDismountHold(owner, reason)
+	}
+	for owner := range m.dismountHolds {
+		if owner == DismountOwnerCombat {
+			continue
+		}
+		m.ReleaseDismountHold(owner, reason)
+	}
+	if _, held := m.dismountHolds[DismountOwnerCombat]; !held {
+		return
+	}
+	// Chốt còn NÓNG nghĩa là làn đánh vừa đòi xuống ngựa trong khoảng ân hạn:
+	// giữ nguyên và đi bộ. Server không bao giờ báo lỗi cho một chuyến đi bộ,
+	// nên đây là nhánh an toàn tuyệt đối về mặt giao thức.
+	if !m.lastCombatDismountAt.IsZero() &&
+		now.Sub(m.lastCombatDismountAt) < moverCombatHoldGrace {
+		m.log.Debug("MOUNT_HOLD_KEPT", "owner", string(DismountOwnerCombat),
+			"reason", reason,
+			"age_ms", now.Sub(m.lastCombatDismountAt).Milliseconds(),
+			"grace_ms", moverCombatHoldGrace.Milliseconds())
+		return
+	}
+	m.ReleaseDismountHold(DismountOwnerCombat, reason+":combat_hold_cold")
+}
+
+// ReleaseAllDismountHolds gỡ MỌI ý định đứng dưới đất. Chỉ dành cho sự kiện
+// thật sự làm mọi lý do cũ hết hiệu lực: cú đổi map. Đây cũng chính là đáy
+// chống kẹt của cơ chế chốt.
 func (m *Mover) ReleaseAllDismountHolds(reason string) {
 	if m == nil || len(m.dismountHolds) == 0 {
 		return
