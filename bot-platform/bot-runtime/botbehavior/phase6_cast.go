@@ -167,9 +167,19 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 		Generation: snapshot.Character.CombatGeneration, LauncherID: snapshot.Character.NpcID,
 		SkillID: plan.SkillID, TargetNpcID: plan.Target.ID, MpsX: -1, MpsY: int32(plan.Target.ID),
 	}
-	if retryAt, blocked := b.phase6CastFSM.RetryAt(signature, context.Now); blocked {
+	if _, blocked := b.phase6CastFSM.RetryAt(signature, context.Now); blocked {
+		// [FIX_CAST_QUARANTINE_SCOPE 2026-09-07] Bản sao thứ ba của cùng cái
+		// cách ly, và là bản NGUY HIỂM NHẤT: applyTaskEvaluation gán thẳng
+		// NextEligibleAt vào state, còn readyTasks chỉ nhận Ready/WaitingReceipt
+		// nên tác vụ ra đòn bị loại khỏi làn; Reconcile thì có nhánh
+		// `oldState.Status == Cooldown && now.Before(NextEligibleAt)` với THÂN
+		// RỖNG, tức state được giữ nguyên và reconcile không chạy lại. Kết quả
+		// là hai khoá 4 giây chồng lên nhau cho MỘT cặp chiêu-mục tiêu.
+		//
+		// Hẹn một nhịp lịch: state vẫn Cooldown nên nhịp này không bắn, nhưng
+		// nhịp sau Reconcile chạy lại và bộ chọn đổi chiêu/mục tiêu.
 		return TaskEvaluation{Status: TaskStatusCooldown, TriggerReason: "cast_signature_quarantined",
-			BlockReason: "late_receipt_window", NextEligibleAt: retryAt,
+			BlockReason: "late_receipt_window", NextEligibleAt: context.Now.Add(taskPollInterval),
 			PeriodKey: phase6CastPeriod(signature)}
 	}
 	return TaskEvaluation{Status: TaskStatusReady, TriggerReason: "combat_cast_ready",
@@ -255,9 +265,15 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 		Generation: snapshot.Character.CombatGeneration, LauncherID: snapshot.Character.NpcID,
 		SkillID: plan.SkillID, TargetNpcID: plan.Target.ID, MpsX: -1, MpsY: int32(plan.Target.ID),
 	}
-	if retryAt, blocked := b.phase6CastFSM.RetryAt(signature, context.Now); blocked {
+	if _, blocked := b.phase6CastFSM.RetryAt(signature, context.Now); blocked {
+		// [FIX_CAST_QUARANTINE_SCOPE 2026-09-07] Lưới đỡ cuối, KHÔNG phải cổng
+		// nghỉ. Bộ chọn đã bỏ qua chữ ký bị cách ly (xem phase6RotationPlan);
+		// tới được đây nghĩa là một driver khác dựng đúng chữ ký đó. Hẹn lại
+		// đúng MỘT nhịp lịch để nhịp sau bộ chọn đổi chiêu/mục tiêu — hẹn tới
+		// lúc hết cách ly là park cả làn ra đòn 4 giây cho một cặp chiêu-mục
+		// tiêu duy nhất.
 		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "cast_signature_quarantined",
-			BlockReason: "late_receipt_window", NextEligibleAt: retryAt,
+			BlockReason: "late_receipt_window", NextEligibleAt: context.Now.Add(taskPollInterval),
 			PeriodKey: phase6CastPeriod(signature)}
 	}
 	// Claim the fleet slot only after all local signature fences pass. A late
@@ -342,6 +358,40 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 			BlockReason: "packet_sent_without_trackable_attempt", Result: "failed_safe"}
 	}
 	attempt = updated
+	// [FIX_COOLDOWN_ON_SEND 2026-09-07] ĐỒNG HỒ HỒI CHIÊU KHỞI ĐỘNG TỪ LÚC GỬI,
+	// không phải từ lúc nhận gói 93.
+	//
+	// Bản trước chỉ ghi hồi chiêu ở nhánh CastTerminalReceipt. Mất gói 93 ⇒
+	// KHÔNG ghi gì ⇒ chiêu lập tức "sẵn sàng" trở lại ⇒ bot bắn lại khi server
+	// vẫn còn khoá ⇒ __CheckCDTime của server hỏng ⇒ IM LẶNG bỏ (macro
+	// __PROCESS_USESKL_FAILED__ bản _SERVER không gửi gì) ⇒ bot timeout tiếp ⇒
+	// vòng lặp tự nuôi nó.
+	//
+	// Đo trên log 07/09/2026, ShangTsung, Phách Địa Thế (198): bảng khai
+	// skill_mintimepercast_v = {18*10} tức 180 khung = ĐÚNG 10 giây ở MỌI cấp,
+	// nhưng bot bắn lại sau 6,7 s — 3,3 giây SỚM hơn khoá của server — và ba
+	// trong bốn lượt đó kết thúc bằng receipt_timeout:
+	//
+	//	00:47:14.401 SENT 198 -> 00:47:17.068 TIMEOUT
+	//	00:47:21.070 SENT 198 (+6,7 s, còn trong khoá 10 s của server)
+	//	00:47:28.185 SENT 198 -> 00:47:30.851 TIMEOUT
+	//	00:47:35.069 SENT 198 -> 00:47:35.288 RECEIPT  (đã quá 10 s kể từ 14.401)
+	//
+	// Nhịp 6,7 s đó KHÔNG phải hồi chiêu mà là 4 s cách ly + 2,66 s chờ timeout.
+	// Gỡ cách ly (FIX_CAST_QUARANTINE_SCOPE) làm bot bắn lại sau ~2,7 s, tức
+	// SÂU HƠN vào vùng khoá — nếu không có sửa này thì bản vá kia làm lỗi nặng
+	// thêm chứ không nhẹ đi.
+	//
+	// Engine làm đúng như dòng dưới, ở CẢ hai phía: KNpc::DoSkill gọi
+	// SetNextCastTime(m_ActiveSkillID, dwCurrentTime, GetDelayPerCast(m_bRideHorse))
+	// ngay tại lúc phóng chiêu (knpc.cpp:3126-3131), và bản client chạy đúng
+	// dòng đó kể cả khi phóng hỏng.
+	//
+	// Lệch về phía an toàn: nếu server đã bỏ gói này thì server KHÔNG đặt khoá,
+	// còn bot thì có — bot chờ lâu hơn cần một nhịp, không bao giờ sinh CDERR.
+	// Nhánh CastTerminalReceipt vẫn ghi đè bằng mốc biên nhận (sát đồng hồ
+	// server hơn) nên đường thành công không bị chậm đi.
+	b.phase6RotationMarkCooldown(int32(attempt.Signature.SkillID), sentAt)
 	// [FLOW_SCAN_NO_EFFECT 2026-09-05] Đòn vừa chắc chắn RỜI NÒNG: ghi witness
 	// máu của mục tiêu. Đủ 5 đòn mà máu không nhích -> cấm mục tiêu 15s để bộ
 	// chọn chuyển đối thủ khác ngay nhịp sau (luật vận hành luồng quét).
@@ -383,7 +433,15 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 		"target_prot", plan.Target.Protected,
 		"target_kind", plan.Target.Kind,
 		"target_life", plan.Target.LifePermille,
+		// [FIX_CAST_MANA_GATE 2026-09-07] Nội lực CỦA CHÍNH BOT tại đúng lượt
+		// gửi, cộng chi phí bảng của chiêu này. Không có cặp số đó thì "server
+		// nuốt gói" và "bot bắn lúc cạn nội lực" là cùng một dòng
+		// receipt_timeout — đúng chỗ đã làm một phiên kết luận nhầm.
+		"self_mana", phase6SelfMana(b.world),
+		"self_mana_max", phase6SelfManaMax(b.world),
+		"skill_cost", phase6SkillCost(int32(plan.SkillID), plan.SkillLevel),
 		"anti_bot_key_zero", true, "outbound", true)
+	b.pkTraceNoteCast(attempt.Signature.TargetNpcID, attempt.Signature.SkillID, sentAt)
 	b.logFirstReaction(plan, inRangeLatencyMS, context.Now)
 	return TaskStepResult{
 		Status: TaskStatusWaitingReceipt, TriggerReason: "cast_packet_sent",
@@ -440,9 +498,35 @@ func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerm
 	trigger := "cast_receipt_confirmed"
 	result := "authoritative_receipt"
 	level := "summary"
-	if retryAt, blocked := b.phase6CastFSM.RetryAt(terminal.Attempt.Signature, now); blocked && retryAt.After(next) {
-		next = retryAt
-	}
+	// [FIX_CAST_QUARANTINE_SCOPE 2026-09-07] CÁCH LY CHỮ KÝ KHÔNG ĐƯỢC KHOÁ CẢ
+	// NHÂN VẬT.
+	//
+	// Bản trước lấy mốc cách ly của MỘT chữ ký (generation+chiêu+mục tiêu) rồi
+	// gán vào phase6CastNextAt — cổng CHUNG của toàn bộ làn ra đòn. Hậu quả:
+	// một đòn không nhận được biên nhận là bot ngồi im 4 giây, KHÔNG đánh được
+	// bất kỳ chiêu nào vào bất kỳ ai.
+	//
+	// Đo trên log 07/09/2026 (34 phút, 9.479 đòn): 1.211 đòn kết thúc
+	// ABORTED/target_invalid (12,8% — mục tiêu chết giữa lúc cast, chuyện xảy ra
+	// liên tục khi cả PT tập trung hoả lực) và 326 đòn TIMEOUT/receipt_timeout.
+	// Mỗi lần như vậy khoá 4 giây, đúng bằng CombatCastQuarantine. Chuỗi của
+	// ShangTsung là bằng chứng trực tiếp:
+	//
+	//	00:47:28.185 CAST_SENT   attempt=3 skill=198 target=7456
+	//	00:47:30.851 TERMINAL    TIMEOUT receipt_timeout      (2,67 s chờ)
+	//	00:47:35.069 CAST_SENT   attempt=4 skill=198 target=7443  (+4,218 s)
+	//
+	// và lặp lại y hệt ở 00:47:17→00:47:21 (+4,002 s), 00:47:51→00:47:56
+	// (+4,234 s). Đây chính là "npc đứng ngay chân mà 2–5 giây sau mới đánh", và
+	// cũng là lý do phản kháng (self_defense) nhanh hơn hẳn: đường tự vệ không
+	// đi qua cổng này.
+	//
+	// Cách ly VẪN NGUYÊN, chỉ đúng phạm vi của nó — một chữ ký dây:
+	//   - CastFSM.Begin từ chối chữ ký đang bị cách ly;
+	//   - stepPhase6Cast kiểm RetryAt ngay trước khi dựng gói và trả
+	//     cast_signature_quarantined.
+	// Hai cổng đó đủ để một biên nhận đến muộn không bị gán nhầm cho đòn mới,
+	// mà không bắt cả nhân vật ngừng đánh.
 	switch terminal.Kind {
 	case gscombat.CastTerminalReceipt:
 		// Gói 93 xác nhận cast — mốc khởi động đồng hồ hồi chiêu cục bộ
@@ -451,8 +535,8 @@ func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerm
 		// [FIX_CAST_SILENT_DROP 2026-09-05] Server đã nhận đòn vào mục tiêu
 		// này, nên chuỗi im lặng đứt tại đây. Xem phase6ClearCastTimeouts.
 		b.phase6ClearCastTimeouts(terminal.Attempt.Signature.TargetNpcID)
-		// Không bao giờ RÚT NGẮN mốc đã có: cách ly chữ ký (RetryAt ở trên) là
-		// chốt của lớp vận chuyển và nó phải thắng.
+		// Sàn nhịp là cổng CHUNG duy nhất còn lại ở đây, và nó là số của chính
+		// bot (CombatCastFloor), không phải mốc cách ly của một chữ ký.
 		if floorAt := b.phase6CastFloorFrom(terminal.Attempt.SentAt, now); floorAt.After(next) {
 			next = floorAt
 		}
@@ -547,6 +631,7 @@ func (b *Bot) finishPhase6CastTerminal(now time.Time, terminal gscombat.CastTerm
 		level = "error"
 	}
 	b.phase6CastNextAt = next
+	b.pkTraceNoteTerminal(terminal.Attempt.Signature.TargetNpcID, string(terminal.Kind))
 	fields := []any{
 		"attempt_id", terminal.Attempt.ID,
 		"skill_id", terminal.Attempt.Signature.SkillID,
@@ -1036,4 +1121,36 @@ func (b *Bot) logFirstReaction(plan Phase6CastPlan, inRangeLatencyMS int64, now 
 		"approach_ms", approachMS,
 		"last_sync_ms", ageMilliseconds(now, plan.Target.ObservedAt),
 		"outbound", false)
+}
+
+// phase6SelfMana / phase6SelfManaMax / phase6SkillCost là ba ô số cho log. Trả
+// -1 khi chưa biết, để "bằng 0" và "không có dữ liệu" không lẫn vào nhau.
+func phase6SelfMana(world *gsworld.World) int64 {
+	if world == nil {
+		return -1
+	}
+	self, known := world.Self()
+	if !known || !self.HasVitals {
+		return -1
+	}
+	return int64(self.CurrentMana)
+}
+
+func phase6SelfManaMax(world *gsworld.World) int64 {
+	if world == nil {
+		return -1
+	}
+	self, known := world.Self()
+	if !known || !self.HasVitals {
+		return -1
+	}
+	return int64(self.MaxMana)
+}
+
+func phase6SkillCost(skillID, skillLevel int32) int64 {
+	skill, found := gsfightplan.Skill(skillID)
+	if !found {
+		return -1
+	}
+	return skill.CostAt(clampSkillLevel(skillLevel))
 }

@@ -52,6 +52,9 @@ func (b *Bot) flowLogScanEngage(snapshot ServerSnapshot, plan Phase6CastPlan, no
 		return
 	}
 	b.flowLastEngageTarget = targetID
+	// [PK_TRACE_FULL 2026-09-07] Cùng một định nghĩa "mục tiêu MỚI" với dòng
+	// FLOW_SCAN_ENGAGE ngay dưới, nên hai log không bao giờ lệch nhau.
+	b.pkTraceOpen(snapshot, plan.Target, now)
 	seenMs := int64(-1)
 	kind := "unknown"
 	targetIsLeaderLock := false

@@ -275,6 +275,9 @@ type Bot struct {
 	phase6TargetPlanWorldRevision uint64
 	phase6CastFSM                 *gscombat.CastFSM
 	phase6CastNextAt              time.Time
+	// pkTrace là vết PK của MỤC TIÊU đang giao chiến — xem pk_target_trace.go.
+	// Nil khi không đánh ai; một con trỏ cho mỗi bot, không phải map theo npc.
+	pkTrace *pkTargetTrace
 	// [FIX_COMBAT_FIGHT_STATE 2026-09-05] Ngân sách xin bật cờ rút vũ khí để ra
 	// đòn: lần gửi gần nhất, số lần đã gửi trong lượt sống này, và lượt sống mà
 	// bộ đếm đang thuộc về. Xem ensureCombatFightState.

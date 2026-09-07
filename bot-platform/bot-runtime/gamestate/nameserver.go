@@ -3,7 +3,9 @@ package gamestate
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // nameserverPreferredTable/Column là bảng+cột tên nhân vật THẬT của Goddess
@@ -135,6 +137,32 @@ func (store *Store) knownRoleNames(ctx context.Context) (map[string]struct{}, bo
 	return best, trusted, nil
 }
 
+// KnownRoleCount đếm nhân vật nameserver đang quản lý, dùng cho bước ĐỢI
+// nameserver ổn định trước khi dọn.
+//
+// [FIX_PURGE_STARTUP_RACE 2026-09-07] Vì sao cần: đối soát chạy MỘT LẦN lúc mở
+// store, tức TRƯỚC khi con bot đầu tiên đăng nhập. Vận hành vừa xoá và tạo lại
+// `wsjx_nameserver` thì đúng lúc đó bảng `rolename` RỖNG — chính bot mới là
+// thứ tạo lại nhân vật sau đó (log 07/09/2026: bảng tạo lúc 00:23:23, bot chạy
+// 00:26:15, mọi dòng ONBOARD_ARMED mang role_created=true). Tập dò rỗng ⇒
+// knownRoleNames trả lỗi ⇒ fail-open ⇒ KHÔNG dọn gì, và lượt đối soát không
+// bao giờ chạy lại trong cả đời tiến trình. Đó là lý do 264 role của lứa cũ
+// nằm lại qua nhiều lần khởi động.
+//
+// Trả (số role, tập dò có tin cậy không, lỗi).
+func (store *Store) KnownRoleCount(ctx context.Context) (int, bool, error) {
+	if store == nil || store.closed.Load() {
+		return 0, false, fmt.Errorf("state store is closed")
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, store.cfg.Timeout)
+	defer cancel()
+	known, trusted, err := store.knownRoleNames(probeCtx)
+	if err != nil {
+		return 0, false, err
+	}
+	return len(known), trusted, nil
+}
+
 // trackedRoleNames đọc mọi tên nhân vật đang có DẤU VẾT trong DB state của bot.
 //
 // Không chỉ đọc state_permanent: nhân vật mới có thể mới phát sinh state
@@ -242,23 +270,32 @@ func (store *Store) PurgeDeletedRoles(ctx context.Context) (int, bool, error) {
 				"probed nameserver table/column looks wrong (fail-safe, nothing deleted)",
 			len(orphaned), len(tracked))
 	}
-	// [FIX_NAMESERVER_CHARSET 2026-09-06] Rào CHỐNG LỆCH BẢNG MÃ — độc lập với
-	// rào tỉ lệ ở trên và áp cho CẢ tập dò tin cậy.
+	// [FIX_PURGE_CHARSET_FALSE_POSITIVE 2026-09-07] Rào bảng mã nay KIỂM CHỨNG
+	// CHÍNH TẬP ĐỌC ĐƯỢC, không còn suy ra từ kết quả so khớp.
 	//
-	// Chữ ký của lỗi bảng mã rất riêng: tên thuần ASCII vẫn khớp bình thường
-	// (chuyển mã không đụng byte < 0x80) trong khi tên có dấu khớp ĐÚNG 0 dòng.
-	// Một đợt xóa nhân vật thật không bao giờ có hình dạng đó — vận hành xóa
-	// theo lô account, không xóa theo "có dấu hay không".
+	// Bản trước hỏi "có tên-có-dấu nào khớp không"; không có thì coi là đọc sai
+	// bảng mã và ABORT. Chữ ký đó SAI khi hạm đội thay lứa nhân vật: đo trên DB
+	// thật ngày 07/09/2026 — nameserver còn 37 nhân vật (13 tên tiếng Việt, đều
+	// MỚI nên chưa có dòng state nào), bot state còn 300 nhân vật của lứa cũ
+	// (49 tên tiếng Việt, đều đã bị xóa thật). Giao của hai tập tên-có-dấu là
+	// RỖNG một cách hợp lệ ⇒ rào nổ, 276 role rác nằm lại vĩnh viễn. Đây đúng
+	// là lỗi vận hành báo hai lần liên tiếp.
 	//
-	// Rào này bắt đúng ca đã xảy ra ngày 06/09/2026 (13 nhân vật tiếng Việt còn
-	// sống bị tính là orphan) và mọi ca tương tự trong tương lai: DB đổi
-	// collation, đổi driver, thêm shard đọc bằng charset khác. Xóa nhầm state là
-	// không phục hồi được, còn hoãn một đợt dọn thì lần chạy sau vẫn dọn được.
-	if nonASCII, matched := nameserverNonASCIIMatch(tracked, known); nonASCII > 0 && matched == 0 {
+	// Cách đúng để bắt lỗi đọc là NHÌN VÀO BYTE, không nhìn vào kết quả: mã hóa
+	// hai lần latin1→utf8 để lại chữ ký hình thức trong chính chuỗi đọc được
+	// (xem nameserverProbeDoubleEncoded). Phép thử đó không phụ thuộc bot state,
+	// nên nó không thể nhầm "hạm đội thay lứa" thành "đọc sai bảng mã".
+	if suspect, sample := nameserverProbeDoubleEncoded(known); suspect {
 		return 0, false, fmt.Errorf(
-			"nameserver purge aborted: %d tracked roles contain non-ASCII characters and NONE "+
-				"matched the probe set while ASCII roles did — nameserver column charset mismatch "+
-				"(fail-safe, nothing deleted)", nonASCII)
+			"nameserver purge aborted: probe set looks double-encoded (latin1→utf8), "+
+				"sample=%q — read the column as raw bytes before purging "+
+				"(fail-safe, nothing deleted)", sample)
+	}
+	if broken, sample := nameserverProbeInvalidUTF8(known); broken > 0 {
+		return 0, false, fmt.Errorf(
+			"nameserver purge aborted: %d probed role names are not valid UTF-8 (sample=%s) — "+
+				"the column holds text in another charset, comparison against wsjx_botstate "+
+				"would silently miss (fail-safe, nothing deleted)", broken, sample)
 	}
 
 	tx, err := store.db.BeginTx(purgeCtx, nil)
@@ -289,6 +326,31 @@ func (store *Store) PurgeDeletedRoles(ctx context.Context) (int, bool, error) {
 			}
 		}
 	}
+	// [FIX_PURGE_ORPHAN_GROUPS 2026-09-07] Dọn nốt TỘC/BANG rỗng.
+	//
+	// Xóa thành viên khỏi `kin_member` mà để nguyên `kin` là còn lại cái vỏ:
+	// đo trên DB thật 07/09/2026 có 7 dòng `kin` với 54 thành viên toàn nhân vật
+	// của lứa cũ. Vỏ đó không vô hại — cache tộc nạp lúc Open đọc thẳng bảng
+	// này, nên tên tộc chết vẫn được coi là "đã lập" ở lần chạy sau.
+	//
+	// Điều kiện xóa là "không còn thành viên nào", đo SAU khi đã xóa role mồ
+	// côi trong cùng transaction. Tộc còn dù chỉ một thành viên sống thì giữ
+	// nguyên — dọn theo bằng chứng, không theo phỏng đoán.
+	if _, err := tx.ExecContext(purgeCtx,
+		"DELETE FROM `kin` WHERE `kin_name` NOT IN (SELECT `kin_name` FROM `kin_member`)"); err != nil {
+		_ = tx.Rollback()
+		return 0, false, fmt.Errorf("purge empty kin: %w", err)
+	}
+	if _, err := tx.ExecContext(purgeCtx,
+		"DELETE FROM `tong_kin` WHERE `kin_name` NOT IN (SELECT `kin_name` FROM `kin_member`)"); err != nil {
+		_ = tx.Rollback()
+		return 0, false, fmt.Errorf("purge orphan tong_kin: %w", err)
+	}
+	if _, err := tx.ExecContext(purgeCtx,
+		"DELETE FROM `tong` WHERE `tong_name` NOT IN (SELECT `tong_name` FROM `tong_kin`)"); err != nil {
+		_ = tx.Rollback()
+		return 0, false, fmt.Errorf("purge empty tong: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, false, fmt.Errorf("purge commit: %w", err)
 	}
@@ -314,30 +376,132 @@ func (store *Store) PurgeDeletedRoles(ctx context.Context) (int, bool, error) {
 			store.kin[key] = info
 		}
 	}
+	for key, info := range store.kin {
+		if len(info.Members) == 0 {
+			delete(store.kin, key)
+		}
+	}
 	store.lastPurge = PurgeSummary{Tracked: len(tracked), Known: len(known),
-		Purged: len(orphaned), Trusted: trusted, Checked: true}
+		Purged: len(orphaned), Trusted: trusted, Checked: true,
+		PurgedRoles: nameserverSampleRoles(orphaned)}
 	store.mu.Unlock()
 	return len(orphaned), true, nil
 }
 
-// nameserverNonASCIIMatch đếm (số role tracked có ký tự ngoài ASCII, số role
-// trong đó CÓ mặt trong tập dò được).
+// nameserverProbeDoubleEncoded nói tập tên vừa đọc từ nameserver có phải là
+// bản MÃ HÓA HAI LẦN hay không — tức bot đọc sai bảng mã, không phải nameserver
+// thiếu nhân vật.
 //
-// [FIX_NAMESERVER_CHARSET 2026-09-06] Dùng làm chữ ký nhận diện lệch bảng mã:
-// khi MySQL chuyển latin1→utf8 cho client, phần ASCII đi qua nguyên vẹn còn mọi
-// tên có dấu bị mã hóa hai lần. Vì vậy "có tên-có-dấu nhưng khớp 0" là dấu hiệu
-// của lỗi ĐỌC, không phải của một đợt xóa nhân vật.
-func nameserverNonASCIIMatch(tracked []string, known map[string]struct{}) (nonASCII, matched int) {
-	for _, role := range tracked {
-		if !hasNonASCII(role) {
+// [FIX_PURGE_CHARSET_FALSE_POSITIVE 2026-09-07] Vì sao phép thử này thay cho
+// rào cũ: rào cũ hỏi "tên có dấu bên bot state có khớp cái nào không". Câu đó
+// trộn hai chuyện khác hẳn nhau — đọc sai byte, và hạm đội đã thay lứa nhân
+// vật — nên nó chặn luôn đợt dọn hợp lệ. Phép thử ở đây chỉ nhìn vào CHÍNH
+// chuỗi đọc được, nên nó không quan tâm bot state có gì.
+//
+// Chữ ký của lỗi: MySQL chuyển latin1→utf8 biến MỖI BYTE thành một ký tự
+// cp1252, nên chuỗi hỏng luôn ánh xạ ngược được về một dãy byte, và dãy byte đó
+// lại là UTF-8 hợp lệ (chính là tên gốc). Tên UTF-8 ĐÚNG không có tính chất đó:
+// tiếng Việt đầy ký tự ngoài U+00FF (ă ơ ư ị ệ …) nên ánh xạ ngược thất bại
+// ngay ký tự đầu tiên.
+//
+// Đòi ĐA SỐ tên có dấu cùng mang chữ ký để một trùng hợp lẻ không chặn được cả
+// đợt dọn.
+func nameserverProbeDoubleEncoded(known map[string]struct{}) (bool, string) {
+	nonASCII, suspect := 0, 0
+	sample := ""
+	for name := range known {
+		if !hasNonASCII(name) {
 			continue
 		}
 		nonASCII++
-		if _, exists := known[role]; exists {
-			matched++
+		decoded, doubled := nameserverDecodeDoubleEncoded(name)
+		if !doubled {
+			continue
+		}
+		suspect++
+		if sample == "" {
+			sample = name + " => " + decoded
 		}
 	}
-	return nonASCII, matched
+	return nonASCII > 0 && suspect*2 > nonASCII, sample
+}
+
+// nameserverProbeInvalidUTF8 đếm tên đọc về KHÔNG phải UTF-8 hợp lệ. Cột chứa
+// văn bản latin1 thật (không phải byte UTF-8) rơi vào đây: so khớp với
+// wsjx_botstate (utf8mb4) sẽ trượt âm thầm, nên thà hoãn dọn còn hơn xóa nhầm.
+func nameserverProbeInvalidUTF8(known map[string]struct{}) (int, string) {
+	count := 0
+	sample := ""
+	for name := range known {
+		if utf8.ValidString(name) {
+			continue
+		}
+		count++
+		if sample == "" {
+			sample = strconv.QuoteToASCII(name)
+		}
+	}
+	return count, sample
+}
+
+// nameserverDecodeDoubleEncoded thử gỡ một lần mã hóa thừa. Trả (tên gốc, true)
+// khi chuỗi mang đúng chữ ký mã hóa hai lần.
+func nameserverDecodeDoubleEncoded(value string) (string, bool) {
+	raw := make([]byte, 0, len(value))
+	multiByte := false
+	for _, symbol := range value {
+		mapped, ok := cp1252Byte(symbol)
+		if !ok {
+			return "", false
+		}
+		if mapped >= 0x80 {
+			multiByte = true
+		}
+		raw = append(raw, mapped)
+	}
+	// Không có byte cao nào thì chuỗi thuần ASCII — không thể là bản hỏng.
+	if !multiByte {
+		return "", false
+	}
+	decoded := string(raw)
+	if decoded == value || !utf8.ValidString(decoded) {
+		return "", false
+	}
+	// Bản gỡ ra phải THẬT SỰ là chữ: một dãy byte ngẫu nhiên hợp lệ UTF-8 vẫn
+	// có thể chứa ký tự điều khiển, còn tên nhân vật thì không bao giờ.
+	for _, symbol := range decoded {
+		if symbol < 0x20 || symbol == utf8.RuneError {
+			return "", false
+		}
+	}
+	return decoded, true
+}
+
+// cp1252High là dải 0x80–0x9F của cp1252 — bảng mã mà MySQL dùng khi nói
+// "latin1". Đây chính là chỗ latin1 thuần (ISO-8859-1) và latin1 của MySQL
+// khác nhau, và bỏ qua nó là bỏ sót đúng những byte hay gặp nhất trong UTF-8
+// tiếng Việt (0x89, 0x8F, 0x99…).
+var cp1252High = [32]rune{
+	0x20AC, 0xFFFD, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+	0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0xFFFD, 0x017D, 0xFFFD,
+	0xFFFD, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+	0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0xFFFD, 0x017E, 0x0178,
+}
+
+// cp1252Byte ánh xạ NGƯỢC một ký tự về byte cp1252 đã sinh ra nó.
+func cp1252Byte(symbol rune) (byte, bool) {
+	switch {
+	case symbol < 0x80:
+		return byte(symbol), true
+	case symbol >= 0xA0 && symbol <= 0xFF:
+		return byte(symbol), true
+	}
+	for offset, mapped := range cp1252High {
+		if mapped != 0xFFFD && mapped == symbol {
+			return byte(0x80 + offset), true
+		}
+	}
+	return 0, false
 }
 
 func hasNonASCII(value string) bool {
@@ -347,4 +511,19 @@ func hasNonASCII(value string) bool {
 		}
 	}
 	return false
+}
+
+// nameserverSampleRoles trả một mẫu tên đã dọn để log đọc được "đã xóa những
+// AI", không phải chỉ "đã xóa mấy con". Cắt ở 12 tên: một dòng log phải đọc
+// được, và số đầy đủ đã nằm ở PurgeSummary.Purged.
+func nameserverSampleRoles(roles []string) []string {
+	const cap = 12
+	if len(roles) <= cap {
+		sample := make([]string, len(roles))
+		copy(sample, roles)
+		return sample
+	}
+	sample := make([]string, cap)
+	copy(sample, roles[:cap])
+	return sample
 }

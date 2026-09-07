@@ -79,12 +79,32 @@ type SkillLevels struct {
 	BaseAttackRadiusMPS   int64
 	BaseCastFrames        int64
 	BaseCastFramesOnHorse int64
+	BaseCost              int64
 	IgnoreDistance        bool
 
 	// Ghi đè theo cấp, tính bằng FightSkill:GetLevelData của chính game.
 	AttackRadiusByLevel      []SkillLevelValue
 	CastFramesByLevel        []SkillLevelValue
 	CastFramesOnHorseByLevel []SkillLevelValue
+	CostByLevel              []SkillLevelValue
+}
+
+// CostAt trả chi phí (nội lực/nộ khí, theo SkillCostType) của MỘT lần thi triển
+// ở cấp chiêu đã cho.
+//
+// [FIX_CAST_MANA_GATE 2026-09-07] Engine trừ tài nguyên NGAY trên đường quyết
+// định có bắn hay không: KNpc::DoSkill (knpc.cpp:2677) chạy
+//
+//	if (CanCastOutSkill(...) && (m_Kind != kind_player || CostForCast(m_ActiveSkillID)))
+//
+// và CostForCast → KNpc::Cost(type, value) trả FALSE khi không đủ ⇒ cả khối if
+// hỏng ⇒ server `return` KHÔNG gửi gói 93, cũng không gửi gói báo lỗi nào. Bot
+// chờ hết CombatCastTimeout rồi tự kết luận receipt_timeout.
+//
+// Client không bao giờ rơi vào đó vì nó gọi CheckCastCost (knpcskill.cpp:979)
+// TRƯỚC khi gửi và im lặng đổi chiêu khác. Bot phải làm đúng như vậy.
+func (skill SkillLevels) CostAt(level uint8) int64 {
+	return valueAtLevel(skill.CostByLevel, skill.BaseCost, level)
 }
 
 // AttackRadiusMPS trả về tầm đánh THẬT của chiêu ở cấp đã cho.

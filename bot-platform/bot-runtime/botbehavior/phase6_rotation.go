@@ -475,6 +475,10 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 	// ghi ba lần một nhịp thì "vào tầm" mất nghĩa thời điểm.
 	if mode == phase6PlanCast {
 		b.phase6NoteTargetInRange(snapshot, now, data, rules)
+		// [PK_TRACE_FULL 2026-09-07] Đóng vết PK khi mục tiêu chết/rời bảng.
+		// Chỉ chạm world khi đang có vết mở, và chỉ trên đường CAST — approach
+		// và halt cùng chạy qua hàm này nên đặt ngoài là đếm ba lần một nhịp.
+		b.pkTraceObserve(now)
 	}
 
 	blockedStatus := TaskStatusNotApplicable
@@ -537,6 +541,15 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 				continue
 			}
 		}
+		if mode == phase6PlanCast {
+			if short, reason := b.phase6SkillCostShort(int32(rule.SkillID), skillLevel); short {
+				if blockedStatus == TaskStatusNotApplicable {
+					blockedStatus = TaskStatusCooldown
+					blockedReason = reason
+				}
+				continue
+			}
+		}
 		target, targetReady := b.phase6RotationTarget(snapshot, now)
 		if !targetReady {
 			if blockedStatus == TaskStatusNotApplicable {
@@ -573,6 +586,46 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 		}
 		if target.ID > 0x7fffffff {
 			return Phase6CastPlan{}, TaskStatusFailedSafe, "target_id_out_of_wire_range"
+		}
+		// [FIX_CAST_QUARANTINE_SCOPE 2026-09-07] Cặp (chiêu, mục tiêu) đang bị
+		// cách ly thì THỬ LUẬT KẾ TIẾP, đừng dựng gói rồi để cổng gửi park cả
+		// làn ra đòn.
+		//
+		// Cách ly là của lớp vận chuyển: nó chỉ nói "đừng gửi lại ĐÚNG chữ ký
+		// này trong 4 giây" (để một biên nhận tới muộn không bị gán nhầm cho đòn
+		// mới). Nó không nói gì về việc bot có được đánh hay không.
+		//
+		// Bản trước bộ chọn không biết chuyện đó: nó vẫn trả kế hoạch cũ, rồi
+		// stepPhase6Cast mới phát hiện và trả Cooldown với NextEligibleAt bằng
+		// hết hạn cách ly — tức scheduler park NGUYÊN tác vụ ra đòn 4 giây. Đo
+		// trên log 07/09/2026: sau một TERMINAL kiểu TIMEOUT/ABORTED, khoảng
+		// cách tới đòn kế tiếp có p50 = 4,2 s, trong khi sau một RECEIPT chỉ là
+		// 0,45 s. Đây là nửa còn lại của "npc ngay chân mà 2–5 giây mới đánh".
+		//
+		// Bỏ qua luật này thì vòng chiêu tự rơi xuống chiêu kế (Chùy Minh: 198
+		// bị cách ly thì còn 199, rồi 194/202), và nếu hết luật thì lý do trả về
+		// nói đúng tên chứ không núp dưới rotation_no_rule_ready.
+		//
+		// Cổng này CHỈ thuộc câu hỏi của CAST, đúng như cổng hồi chiêu ở trên:
+		// halt hỏi "dừng ngay đây thì tới nơi chưa" và approach hỏi "có đáng đi
+		// tới không", cách ly không trả lời được câu nào trong hai câu đó và nó
+		// tự hết trong lúc nhân vật đứng yên. Để nó chặn halt là dựng lại đúng
+		// vòng livelock đã ghi ở khối cổng hồi chiêu: halt trả non-Ready →
+		// phase6StopApproachWithinCastRange false → movement_in_progress → chân
+		// không dừng → nhịp sau lặp lại.
+		if mode == phase6PlanCast && b.phase6CastFSM != nil {
+			signature := gscombat.CastSignature{
+				Generation: character.CombatGeneration, LauncherID: character.NpcID,
+				SkillID: uint32(rule.SkillID), TargetNpcID: target.ID,
+				MpsX: -1, MpsY: int32(target.ID),
+			}
+			if _, blocked := b.phase6CastFSM.RetryAt(signature, now); blocked {
+				if blockedStatus == TaskStatusNotApplicable {
+					blockedStatus = TaskStatusCooldown
+					blockedReason = "cast_signature_quarantined"
+				}
+				continue
+			}
 		}
 		packet := gscombat.BuildCast(gscombat.CastRequest{
 			AntiBotKey: 0, MpsY: int32(target.ID), SkillID: int32(rule.SkillID), MpsX: -1,
@@ -742,6 +795,10 @@ func (b *Bot) phase6RotationRules(data *gsfightplan.Data, faction, route, player
 	}
 	routeKey := fmt.Sprintf("%d:%d", faction, route)
 	rules := make([]gsfightplan.RotationRule, 0, 8)
+	// superseded giữ các luật bị loại CHỈ vì đã quá trần cấp — tức chiêu đời
+	// trước của một chiêu thay thế. Xem khối [FIX_ROTATION_TIER_FALLBACK] bên
+	// dưới.
+	superseded := make([]gsfightplan.RotationRule, 0, 2)
 	for _, rule := range data.Rotations {
 		if rule.RouteKey != routeKey {
 			continue
@@ -749,7 +806,11 @@ func (b *Bot) phase6RotationRules(data *gsfightplan.Data, faction, route, player
 		if _, combat := phase6RotationCombatActions[rule.Action]; !combat {
 			continue
 		}
-		if playerLevel < rule.MinLevel || rule.MaxLevel != 0 && playerLevel > rule.MaxLevel {
+		if playerLevel < rule.MinLevel {
+			continue
+		}
+		if rule.MaxLevel != 0 && playerLevel > rule.MaxLevel {
+			superseded = append(superseded, rule)
 			continue
 		}
 		rules = append(rules, rule)
@@ -759,12 +820,76 @@ func (b *Bot) phase6RotationRules(data *gsfightplan.Data, faction, route, player
 			rules[cursor], rules[cursor-1] = rules[cursor-1], rules[cursor]
 		}
 	}
+	// [FIX_ROTATION_TIER_FALLBACK 2026-09-07] Chiêu đời trước được giữ làm LƯỚI
+	// ĐỠ, xếp sau cùng.
+	//
+	// Bảng vòng chiêu thay chiêu theo cấp bằng một cặp CÙNG độ ưu tiên: Chùy
+	// Minh (11:1) có Khai Thiên Thức (194, cấp 10–89) và Long Thôn Thức (202,
+	// từ cấp 90) cùng priority 30, và 202 mang StateGate "learned".
+	//
+	// Lỗ hổng: đúng lúc nhân vật lên 90, 194 bị trần cấp loại khỏi danh sách
+	// còn 202 thì CHƯA được cộng điểm (SkillPlanner cấp điểm theo lượt riêng,
+	// baseline_one). Trong khoảng đó vòng chiêu MẤT HẲN chiêu cận chiến lấp chỗ
+	// trống, nên trong lúc Phách Địa Thế (198, hồi 10 s) và Khốn Hổ Vân Tiếu
+	// (199, hồi 3 s) đang hồi thì bot không có gì để đánh — đúng triệu chứng
+	// "trộn chiêu không chạy" vận hành báo.
+	//
+	// Giữ 194 ở CUỐI danh sách sửa đúng lỗ đó mà không đổi thứ tự mong muốn:
+	// vòng duyệt luôn thử 202 trước, và chỉ rơi xuống 194 khi 202 chưa học được.
+	// Khi 202 đã học thì 194 không bao giờ tới lượt (202 không có hồi chiêu).
+	for _, fallback := range superseded {
+		replaced := false
+		duplicate := false
+		for _, rule := range rules {
+			if rule.SkillID == fallback.SkillID {
+				duplicate = true
+				break
+			}
+			if rule.Priority == fallback.Priority {
+				replaced = true
+			}
+		}
+		if duplicate || !replaced {
+			continue
+		}
+		rules = append(rules, fallback)
+	}
 	b.phase6RotationRulesData = data
 	b.phase6RotationRulesFaction = faction
 	b.phase6RotationRulesRoute = route
 	b.phase6RotationRulesLevel = playerLevel
 	b.phase6RotationRulesCached = rules
+	// [PK_TRACE_FULL 2026-09-07] Công bố THỨ TỰ TRỘN CHIÊU đã giải ra, một dòng
+	// mỗi lần đổi (route, cấp) — tức vài dòng cho cả đời một nhân vật, không
+	// phải mỗi nhịp.
+	//
+	// Không có dòng này thì "vòng chiêu có đúng thứ tự không" chỉ trả lời được
+	// bằng cách lọc COMBAT_CAST_SENT rồi suy ngược, và suy ngược không phân biệt
+	// được "luật xếp sai" với "luật đúng nhưng chiêu chưa học / ngoài tầm".
+	b.log.Event("PK_ROTATION_PLAN", "role", b.role,
+		"faction", faction, "route", route, "level", playerLevel,
+		"order", phase6RotationOrderDigest(rules), "outbound", false)
 	return rules
+}
+
+// phase6RotationOrderDigest dựng "198@p10/cd10s,199@p20/cd3s,202@p30/cd?" —
+// đọc một dòng là biết chiêu nào ưu tiên trước và hồi chiêu bảng khai bao nhiêu.
+func phase6RotationOrderDigest(rules []gsfightplan.RotationRule) string {
+	if len(rules) == 0 {
+		return ""
+	}
+	var builder strings.Builder
+	for index, rule := range rules {
+		if index > 0 {
+			builder.WriteByte(',')
+		}
+		fmt.Fprintf(&builder, "%d@p%d/r%d/cd%s", rule.SkillID, rule.Priority,
+			rule.AttackRadiusMPS, rule.EffectiveCooldown)
+		if rule.MaxLevel != 0 {
+			fmt.Fprintf(&builder, "/max%d", rule.MaxLevel)
+		}
+	}
+	return builder.String()
 }
 
 func (b *Bot) phase6RotationSkillLevel(snapshot ServerSnapshot, skillID int32) (int32, bool) {
@@ -1329,4 +1454,51 @@ func clampSkillLevel(level int32) uint8 {
 		return 255
 	}
 	return uint8(level)
+}
+
+// phase6SkillCostShort trả true khi BIẾT CHẮC không đủ tài nguyên để thi triển
+// chiêu này ở cấp hiện tại.
+//
+// [FIX_CAST_MANA_GATE 2026-09-07] Đây là cổng client mà bot đang thiếu, và là
+// một đường IM LẶNG THẬT của server chứ không phải suy đoán. Truy theo code:
+//
+//	knpc.cpp:2677  if (CanCastOutSkill(...) && (m_Kind != kind_player ||
+//	                   m_SkillList.CostForCast(m_ActiveSkillID)))
+//	knpcskill.cpp:994  CostForCast -> m_rNpc.Cost(GetSkillCostType(), GetSkillCost())
+//
+// Cost() trả FALSE khi thiếu ⇒ cả khối if hỏng ⇒ server `return`, KHÔNG gửi gói
+// 93 và cũng KHÔNG gửi gói báo lỗi (macro __PROCESS_USESKL_FAILED__ chỉ notify ở
+// bản client). Bot ngồi chờ hết CombatCastTimeout rồi ghi receipt_timeout.
+// Client không bao giờ rơi vào đó vì nó gọi CheckCastCost (knpcskill.cpp:979)
+// TRƯỚC khi gửi, và lặng lẽ dùng chiêu khác.
+//
+// Số thật, lấy từ skill_cost_v của script môn phái (KHÔNG phải cột CostValue
+// của skill.txt — cột đó bằng 0 ở cả 1.875 dòng): Chùy Minh cấp chiêu tối đa
+// tốn 250 nội lực cho Phách Địa Thế, 50 cho Khốn Hổ Vân Tiếu, 20 cho Khai Thiên
+// Thức. Một vòng chiêu đầy đủ là hơn 300 nội lực.
+//
+// Trả false khi CHƯA BIẾT (không có ảnh chụp sinh lực, chưa có MaxMana, hoặc
+// bảng không có số cho chiêu này) — thiếu dữ liệu thì cứ bắn như cũ, đúng
+// hướng an toàn: cùng lắm là mất một lượt như hiện nay, còn chặn nhầm là bot
+// đứng nhìn.
+func (b *Bot) phase6SkillCostShort(skillID, skillLevel int32) (bool, string) {
+	if b == nil || b.world == nil {
+		return false, ""
+	}
+	skill, found := gsfightplan.Skill(skillID)
+	if !found {
+		return false, ""
+	}
+	cost := skill.CostAt(clampSkillLevel(skillLevel))
+	if cost <= 0 {
+		return false, ""
+	}
+	self, known := b.world.Self()
+	if !known || !self.HasVitals || self.MaxMana == 0 {
+		return false, ""
+	}
+	if int64(self.CurrentMana) >= cost {
+		return false, ""
+	}
+	return true, "skill_cost_short"
 }

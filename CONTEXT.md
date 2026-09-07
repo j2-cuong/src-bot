@@ -276,6 +276,11 @@ mỗi thay đổi hành trang sinh thêm vòng xin ảnh chụp).
   3. dùng thẳng tài khoản trong config server.
   Log: `ACCOUNT_DB_SOURCE source="env"|"server_ini"`, `DB_AUTOPROVISION_OK`,
   `DB_AUTOPROVISION_SKIPPED` + `DB_AUTOPROVISION_HINT`.
+- `BOT_LOG_ROLE_NAMES` — **[PK_TRACE_FULL 2026-09-07]** mặc định tắt. `true` mở
+  khoá TÊN nhân vật/tài khoản trong log (mọi khoá tên vốn ghi thành
+  `redacted`). Bật khi cần đọc log PK theo tên; `char_id` vẫn có trên mọi dòng
+  nên tắt cờ vẫn lần được một nhân vật suốt phiên. Đã nằm trong allowlist nhờ
+  tiền tố `BOT_LOG_`.
 - **Cờ dòng lệnh `--gs-ini <đường dẫn>`** (alias `--server-config`) — ưu tiên
   CAO NHẤT cho nguồn ini, trên cả `BOT_GS_INI`. AutoStart tự truyền
   `GS<serverId>servercfg.ini` khi khởi động bot.
@@ -652,3 +657,326 @@ lượt đối soát gần như vô hình — không ai biết nó có so khớp
    chạy nữa để xác nhận đây là pathing bị chặn hay Mover kẹt cờ.
 3. **`TRAINING_SPOT_HOLD reason=roster_not_gathered_at_spot`** — sẽ tự đỡ khi
    FOLLOW_LEADER hết bị `event_formation_missing` chặn; cần đo lại sau đợt này.
+
+## 2026-09-07 — Đợt sửa theo phiên log 00:26–01:00 (36 nhân vật)
+
+Nguồn bằng chứng: `build/bot-platform-diagnostic/logs/bots.log` (100.078 dòng,
+34 phút) + DB thật `wsjx_botstate` / `wsjx_nameserver` (MySQL 5.5.15), query
+trực tiếp, không suy đoán.
+
+### FIX_PURGE_STARTUP_RACE — đối soát nameserver chạy sai THỜI ĐIỂM
+
+**Đây là nguyên nhân thật của "xóa nameserver, tạo lại 36 nhân vật mà
+wsjx_botstate vẫn còn 300 role cũ" — KHÔNG phải rào charset, không phải rào tỉ
+lệ.** Ba dữ kiện đo trực tiếp:
+
+| Đo được | Giá trị |
+|---|---|
+| `information_schema.TABLES.CREATE_TIME` của `wsjx_nameserver.rolename` | `2026-09-07 00:23:23` |
+| Dòng log đầu tiên của tiến trình bot | `2026-09-07 00:26:15` |
+| Mọi dòng `ONBOARD_ARMED` | `role_created=true` |
+
+Nghĩa là: vận hành tạo lại DB (bảng RỖNG) → bot khởi động → `PurgeDeletedRoles`
+chạy MỘT LẦN trong `openGameStateStore`, lúc đó `rolename` chưa có dòng nào →
+`knownRoleNames` trả lỗi → fail-open (đúng: tập rỗng thì cấm xóa) → **không dọn
+gì** → chính bot mới tạo lại 36 nhân vật sau đó → không có lượt đối soát thứ hai
+nào trong cả đời tiến trình.
+
+Sửa (`tools/loginprobe/nameserver_reconcile.go`, MỚI): lượt đối soát được thử
+lại từ poller 30 giây cho tới khi KẾT LUẬN được đúng một lần rồi dừng. Ba điều
+kiện cho lượt hoãn (fleet đang online nên phải chặt hơn lúc khởi động): tập dò
+không rỗng, tập dò TIN CẬY (`rolename`.`RoleName`), và kích thước tập dò ĐỨNG
+YÊN qua hai lần đo liên tiếp (fleet còn tạo nhân vật thì con số còn nhảy).
+
+**Kiểm chứng:** chạy chính `gamestate.PurgeDeletedRoles` trên một bản sao
+`wsjx_botstate_dryrun` của DB thật → `tracked=300 known=37 purged=264
+trusted=true`; bảng sau khi dọn: `state_permanent` 300→36, `state_hourly`
+300→36, `state_daily` 333→72, `state_monthly` 892→108, `pending_op` 1210→152,
+`kin` 7→6, `kin_member` 54→36. Schema thử đã DROP.
+
+### FIX_PURGE_CHARSET_FALSE_POSITIVE — rào bảng mã kiểm sai thứ
+
+Rào cũ hỏi "tên có dấu bên bot state có khớp cái nào trong tập dò không"; không
+có thì kết luận đọc sai bảng mã và ABORT. Câu đó trộn hai chuyện khác hẳn nhau —
+đọc sai byte, và hạm đội đã thay lứa nhân vật — nên nó sẽ chặn đúng đợt dọn hợp
+lệ khi lứa mới không giao tên với lứa cũ. Nay kiểm CHÍNH TẬP ĐỌC ĐƯỢC:
+`nameserverProbeDoubleEncoded` gỡ ngược cp1252 rồi hỏi "có ra UTF-8 hợp lệ
+không" (chữ ký của mã hoá hai lần), cộng `nameserverProbeInvalidUTF8`. Hai phép
+thử này không phụ thuộc bot state nên không thể nhầm.
+
+### FIX_PURGE_ORPHAN_GROUPS — dọn cả vỏ tộc/bang
+
+`kin_member` bị dọn mà `kin` để nguyên là còn lại cái vỏ (đo: 7 dòng `kin`, 54
+thành viên toàn lứa cũ). Nay xoá `kin` không còn thành viên nào, `tong_kin` trỏ
+tới kin đã mất, `tong` không còn kin nào — đo SAU khi xoá role mồ côi, trong
+cùng transaction. Cache RAM trôi theo.
+
+### FIX_PURGE_LOG_SINK — kết quả đối soát vào FILE LOG
+
+Hai dòng `GAMESTATE_NAMESERVER_SYNC_OK|WARN` trước đây chỉ đi ra stdout/stderr.
+Bot chạy qua AutoStart thì không ai giữ được cửa sổ đó, nên trong `bots.log`
+KHÔNG có một dòng nào trả lời "sao state cũ vẫn còn" — đã mất trọn hai phiên
+điều tra vì đúng chỗ này. Nay ghi qua `botlog` (cùng tệp với mọi dòng bot), kèm
+`stage=startup|deferred_after_fleet_online`, `purged_sample` (12 tên đầu) và
+`GAMESTATE_NAMESERVER_SYNC_WAIT` khi đang chờ nameserver có dữ liệu.
+
+### FIX_CAST_QUARANTINE_SCOPE — nguyên nhân "npc ngay chân mà 2–5 giây mới đánh"
+
+`CombatCastQuarantine` (4 giây) là cách ly của MỘT chữ ký dây
+(generation+chiêu+mục tiêu), để một biên nhận tới muộn không bị gán nhầm cho đòn
+mới. Nó bị rò ra thành cổng CHUNG của cả nhân vật ở BA chỗ (rà theo luồng code,
+không theo comment):
+
+1. `finishPhase6CastTerminal` gán mốc cách ly vào `phase6CastNextAt` — cổng chung
+   của làn ra đòn;
+2. `stepPhase6Cast` trả `NextEligibleAt = hết hạn cách ly`;
+3. **`reconcilePhase6Cast`** — bản sao thứ ba, bị bỏ sót ở lượt sửa đầu vì nó nằm
+   ở đường reconcile chứ không phải đường step.
+
+Cơ chế khoá, xác minh bằng code trong `task_scheduler.go`:
+`applyTaskEvaluation` (:1797) gán thẳng `state.NextEligibleAt = evaluation.NextEligibleAt`;
+`readyTasks` (:1373–1380) chỉ nhận `Ready`/`WaitingReceipt` và loại mọi state có
+`now.Before(NextEligibleAt)`; còn `Reconcile` có nhánh
+`oldState.Status == Cooldown && now.Before(oldState.NextEligibleAt)` với **THÂN RỖNG**
+(:475–477) nên state được giữ nguyên và reconcile KHÔNG chạy lại. Tức hai khoá
+4 giây chồng lên nhau, và trong suốt quãng đó `phase6NoteTargetInRange` cũng không
+chạy — nên `in_range_latency_ms` TỰ GIẤU mất chính quãng này (sau ABORTED nó chỉ
+p50 = 217 ms, nhìn như không có vấn đề gì).
+
+**Số đo trên log 07/09/2026** (9.479 đòn) — khoảng cách từ TERMINAL tới đòn kế
+tiếp của cùng nhân vật:
+
+| TERMINAL trước đó | số lần | p50 | p90 |
+|---|---|---|---|
+| RECEIPT | 7.915 | **451 ms** | 2.219 ms |
+| ABORTED (`target_invalid`) | 1.198 | **4.227 ms** | 6.226 ms |
+| TIMEOUT (`receipt_timeout`) | 326 | **4.211 ms** | 6.256 ms |
+
+1.524 lượt × ~3,8 giây đông cứng vô cớ ≈ 5.800 giây chết trong một log 34 phút.
+`ABORTED/target_invalid` chiếm 12,8% số đòn — mục tiêu chết giữa lúc cast là
+chuyện xảy ra liên tục khi cả PT tập trung hoả lực, nên đây là đường thường
+xuyên chứ không phải ca hiếm. Chuỗi ShangTsung là bằng chứng trực tiếp:
+`00:47:28.185 SENT` → `00:47:30.851 TIMEOUT` → `00:47:35.069 SENT` (+4,218 s),
+lặp y hệt ở +4,002 s và +4,234 s.
+
+Đây cũng là lý do vận hành thấy **phản kháng thì tức thì** còn đánh quái thì
+chậm: `self_defense` không đi qua `phase6CastNextAt` (đo:
+`FLOW_SELF_DEFENSE_ATTACKED` 00:49:09.108 → `SELF_DEFENSE_RETALIATION_PK_SENT`
+00:49:09.109).
+
+Sửa: (a) bỏ hẳn việc gán mốc cách ly vào `phase6CastNextAt` — sàn nhịp
+`CombatCastFloor` là cổng chung duy nhất còn lại; (b) `phase6RotationPlan` tự
+BỎ QUA luật có chữ ký đang bị cách ly để rơi xuống chiêu kế (chỉ ở `phase6PlanCast`,
+không đụng halt/approach); (c) cả `stepPhase6Cast` lẫn `reconcilePhase6Cast` hẹn lại
+đúng một nhịp lịch thay vì tới hết hạn cách ly. Cách ly vẫn nguyên hiệu lực trong
+`CastFSM.Begin`.
+
+**Đường buff KHÔNG sửa** dù `phase6_buff.go:719, 776, 897` có đúng ba bản sao của
+cùng khiếm khuyết: chữ ký buff luôn `TargetNpcID = self` nên không có đường thoát
+"đổi mục tiêu", và hoãn một lượt buff 4 giây không đổi hành vi đánh nhau. Ghi lại để
+không ai tưởng là đã sót.
+
+### FIX_ROTATION_TIER_FALLBACK — lỗ hổng trộn chiêu đúng lúc lên cấp 90
+
+Bảng vòng chiêu thay chiêu theo cấp bằng một cặp CÙNG priority. Chùy Minh
+(`11:1`): `194 Khai Thiên Thức` (cấp 10–89) và `202 Long Thôn Thức` (từ cấp 90),
+cùng priority 30, `202` mang `StateGate=learned`. Đúng lúc nhân vật lên 90,
+`194` bị trần cấp loại còn `202` CHƯA được cộng điểm (`baseline_one`,
+SkillPlanner cấp điểm theo lượt riêng) ⇒ vòng chiêu mất hẳn chiêu cận chiến lấp
+chỗ trống, nên trong lúc `198` (hồi 10 s) và `199` (hồi 3 s) đang hồi thì không
+có gì để đánh. Nay luật bị trần cấp được giữ ở CUỐI danh sách làm lưới đỡ:
+`202` luôn được thử trước, chỉ rơi xuống `194` khi `202` chưa học.
+
+Thứ tự giải ra (kiểm chứng bằng `gsfightplan.Canonical()`):
+
+| Cấp | Thứ tự vòng chiêu Chùy Minh |
+|---|---|
+| 50–89 | `198` (p10, 520 MPS, cd 10s) → `199` (p20, 520) → `194` (p30, 80) |
+| ≥ 90 | `198` → `199` → `202` (p30, 80) → *(lưới đỡ)* `194` |
+
+Đúng luật vận hành yêu cầu: Phách Địa Thế → chờ hồi → Khốn Hổ Vân Tiếu → chờ
+hồi → trong lúc hai chiêu trên hồi thì Khai Thiên Thức (<90) / Long Thôn Thức
+(≥90).
+
+### PK_TRACE_FULL — log PK đầy đủ theo vòng đời từng mục tiêu
+
+`botbehavior/pk_target_trace.go` (MỚI). Bốn dòng cũ (`WORLD_ENEMY_SCAN`,
+`FLOW_SCAN_ENGAGE`, `COMBAT_CAST_SENT`, `COMBAT_CAST_TERMINAL`) nằm rải rác và
+KHÔNG dòng nào biết mục tiêu chết lúc nào, nên mỗi lần điều tra phải viết script
+nối tay theo `char_id` + npc.
+
+- `PK_TARGET_TRACE` — MỘT dòng khi kết thúc giao chiến với một mục tiêu:
+  `role`, `target_npc_id`, `target_kind`, `map_id`,
+  `npc_first_seen_at` / `engaged_at` / `first_cast_at` / `ended_at` (mốc tuyệt
+  đối), `seen_to_engage_ms` / `engage_to_first_cast_ms` /
+  `seen_to_first_cast_ms` / `first_cast_to_end_ms`, `casts` / `receipts` /
+  `timeouts` / `aborts` / `failures`, `skills` (dạng `198x3,199x2,194x5`),
+  `life_permille_open|end`, `end_reason` (`killed` / `left_world` /
+  `target_switched`).
+- `PK_ROTATION_PLAN` — thứ tự trộn chiêu đã giải ra, một dòng mỗi lần đổi
+  (route, cấp): `order=198@p10/r520/cd10s,199@p20/r520/cd3s,194@p30/r80/...`.
+- `BOT_LOG_ROLE_NAMES=true` (MỚI, mặc định tắt, đã có sẵn trong allowlist tiền
+  tố `BOT_LOG_`) mở khoá TÊN nhân vật trong log — `char_id` vẫn luôn có nên tắt
+  cờ thì log vẫn lần được một nhân vật suốt phiên.
+
+Khối lượng: `PK_TARGET_TRACE` là một dòng cho mỗi lần giao chiến CÓ ra đòn
+(~5.000 dòng/34 phút ở phiên đo, ít hơn `WORLD_ENEMY_SCAN` 14.409), không phải
+một dòng mỗi nhịp Tick.
+
+### Cổng "sao chép client" — một cổng THẬT, hai cổng loại (2026-09-07)
+
+Đường thi triển chiêu là **client gác cổng, server câm có chủ đích**. `coregroup`
+biên dịch hai lần; bản client `KNpc::DoSkill(nFrameDelta, nX, nY)`
+(`knpc.cpp:2750`) chạy TRỌN bộ kiểm rồi mới gọi `SendClientCmdSkill`, còn bản
+server (`knpc.cpp:2651`) kiểm lại như anti-cheat và bỏ im lặng. Macro
+`__PROCESS_USESKL_FAILED__` (`kfightskillsetting.h:16-33`) chỉ notify ở nhánh
+`#ifndef _SERVER` vì nó bắn vào UI cục bộ, KHÔNG phải vào mạng.
+
+⇒ **Không được vá GameServer để trả gói báo lỗi.** Đó là thêm một protocol mà
+không client thật nào chờ. Việc phải làm nằm hết ở bot.
+
+| Cổng client | Đo được | Kết luận |
+|---|---|---|
+| `CheckCastCost` (nội lực) | `skill_cost_v` trong script môn phái: Phách Địa Thế 100→**250** theo cấp chiêu, Khốn Hổ Vân Tiếu 10→50, Long Thôn Thức 27→54. 150 chiêu ở 12/13 môn phái có bảng này | **THẬT — đã làm**, xem FIX_CAST_MANA_GATE |
+| `!m_FightMode && !PeaceCanUse()` | `fight_mode=0` (biết chắc TẮT) = 235/30.023 dòng toàn log, **0 lần** trên `COMBAT_CAST_TERMINAL` | Chưa đủ căn cứ; thêm vào còn tạo nguy cơ khoá 45 s vì `ensureCombatFightState` chỉ chạy SAU khi plan đã Ready |
+| `HorseLimit` theo từng chiêu | 11 chiêu `HorseLimit=1` được tung thật (2.831 đòn), timeout **2,58%** so với **3,81%** của nhóm không ràng buộc | Ngược dấu với giả thuyết; cổng route-level hiện có đã gánh đủ |
+
+**BẪY ĐÃ MẮC, ghi lại để không lặp:** lượt đầu tôi kết luận cổng nội lực "không
+tồn tại" vì cột `CostValue` của `gamedata/setting/fightskill/skill.txt` bằng 0 ở
+**cả 1.875 dòng**. Sai. Chi phí là ĐƯỜNG CONG THEO CẤP nằm trong
+`script/fightskill/faction/*.lua`, đúng cùng cơ chế `GetLevelData` mà chính bot
+đang dùng cho thời gian hồi chiêu (`skill_mintimepercast_v`). Bằng chứng bác bỏ
+nằm ngay trong code của mình mà không đối chiếu. **Cột nền bằng 0 không có
+nghĩa là giá trị bằng 0 — luôn hỏi có đường cong Lua không.**
+
+### FIX_CAST_MANA_GATE — cổng nội lực (2026-09-07)
+
+Đường im lặng, truy theo code chứ không suy đoán:
+
+```
+knpc.cpp:2677   if (CanCastOutSkill(...) && (m_Kind != kind_player ||
+                    m_SkillList.CostForCast(m_ActiveSkillID)))
+knpcskill.cpp:994  CostForCast -> m_rNpc.Cost(GetSkillCostType(), GetSkillCost())
+```
+
+`Cost()` trả FALSE khi thiếu ⇒ khối `if` hỏng ⇒ server `return`, KHÔNG gói 93 và
+KHÔNG gói báo lỗi ⇒ bot chờ hết `CombatCastTimeout` 2,5 s rồi ghi
+`receipt_timeout`. Client không bao giờ rơi vào đó vì gọi `CheckCastCost`
+(`knpcskill.cpp:979`) TRƯỚC khi gửi rồi lặng lẽ đổi chiêu.
+
+Bot **chưa từng đọc nội lực của chính nó**: `CurrentMana`/`MaxMana` chỉ xuất
+hiện trong `gsworld/tracker.go` (giải mã gói), không có một chỗ nào trong
+`botbehavior` dùng tới.
+
+Đã làm:
+- `tools/skilldatagen` bắt thêm `skill_cost_v` → `SkillLevels.CostByLevel` +
+  `BaseCost`; sinh lại `skilltable_generated.go` (**176 dòng THÊM, 0 dòng đổi** —
+  không đụng giá trị cũ nào).
+- `SkillLevels.CostAt(level)` trả chi phí một lần thi triển ở cấp chiêu đó.
+- `phase6SkillCostShort` gắn vào vòng duyệt luật của `phase6RotationPlan` (chỉ
+  `phase6PlanCast`): biết chắc thiếu thì `continue` sang chiêu RẺ HƠN thay vì
+  gửi rồi chờ 2,5 s. Chùy Minh cạn nội lực sẽ tự rơi 198 (250) → 199 (50) →
+  194 (20). Chưa biết (không có ảnh chụp sinh lực / `MaxMana == 0` / bảng không
+  có số) thì **cứ bắn như cũ** — fail-open, cùng lắm mất một lượt như hiện nay.
+- `COMBAT_CAST_SENT` thêm `self_mana`, `self_mana_max`, `skill_cost`;
+  `PK_TARGET_TRACE` thêm `self_mana_end`, `self_mana_max`. Không có cặp số đó
+  thì "server nuốt gói" và "bot bắn lúc cạn nội lực" là cùng một dòng
+  `receipt_timeout`.
+
+**Chưa đo được trong game.** Cơ chế thì chắc chắn (truy code server), nhưng nội
+lực có thật sự cạn trong lúc luyện công hay không thì phải nhìn `self_mana` của
+lượt chạy sau. Nếu `self_mana` luôn cao thì cổng này là no-op và 326 lượt
+`receipt_timeout` có nguyên nhân khác.
+
+### FIX_COOLDOWN_ON_SEND — đồng hồ hồi chiêu khởi động sai mốc (2026-09-07)
+
+**Vòng lặp tự nuôi, và là nguyên nhân của phần lớn 326 lượt `receipt_timeout`.**
+
+`phase6RotationMarkCooldown` chỉ được gọi ở hai chỗ, cả hai nằm trong
+`finishPhase6CastTerminal`: nhánh `CastTerminalReceipt` và nhánh
+`CastTerminalFailure` + `SkillFailureCooldown`. **Không có chỗ nào trên đường
+GỬI, và không có chỗ nào ở nhánh TIMEOUT.**
+
+Hệ quả:
+
+1. Bot gửi chiêu → không nhận được gói 93 → `receipt_timeout` sau 2,5 s.
+2. Không ghi hồi chiêu ⇒ chiêu lập tức "sẵn sàng" trở lại.
+3. Bot bắn lại khi server VẪN CÒN KHOÁ ⇒ `__CheckCDTime` (`knpcskill.cpp:1683`)
+   hỏng ⇒ macro `__PROCESS_USESKL_FAILED__` bản `_SERVER` **im lặng bỏ**, không
+   gói 93, không gói báo lỗi ⇒ bot timeout tiếp.
+4. Quay lại bước 2. Vòng chỉ thoát khi khoá của server tự hết.
+
+Bằng chứng đo trên log 07/09/2026, ShangTsung, Phách Địa Thế (198) — bảng khai
+`skill_mintimepercast_v = {18*10}`, tức **180 khung = đúng 10 giây ở MỌI cấp**:
+
+```
+00:47:14.401 SENT 198 -> 00:47:17.068 TIMEOUT
+00:47:21.070 SENT 198   (+6,7 s — còn trong khoá 10 s của server)
+00:47:28.185 SENT 198 -> 00:47:30.851 TIMEOUT
+00:47:35.069 SENT 198 -> 00:47:35.288 RECEIPT   (đã quá 10 s kể từ 14.401)
+```
+
+Nhịp 6,7 s đó KHÔNG phải hồi chiêu — nó là 4 s cách ly + 2,66 s chờ timeout.
+**Nghĩa là FIX_CAST_QUARANTINE_SCOPE nếu đứng một mình sẽ làm lỗi NẶNG THÊM**:
+bỏ 4 s cách ly thì bot bắn lại sau ~2,7 s, tức sâu hơn nữa vào vùng khoá. Hai
+bản vá này phải đi cùng nhau.
+
+Sửa: ghi hồi chiêu ngay sau khi `MarkSent` thành công, đúng như engine làm ở CẢ
+hai phía — `KNpc::DoSkill` gọi `SetNextCastTime(m_ActiveSkillID, dwCurrentTime,
+GetDelayPerCast(m_bRideHorse))` tại lúc phóng chiêu (`knpc.cpp:3126-3131`), và
+bản client chạy đúng dòng đó kể cả khi phóng hỏng. Nhánh `CastTerminalReceipt`
+vẫn ghi đè bằng mốc biên nhận (sát đồng hồ server hơn) nên đường thành công
+không chậm đi. Lệch về phía an toàn: server bỏ gói thì server không đặt khoá còn
+bot có — chờ dư một nhịp, không bao giờ sinh CDERR.
+
+### Đối soát hồi chiêu toàn bộ 14 route (2026-09-07)
+
+Cột `EffectiveCooldown` của bảng vòng chiêu so với giá trị bot THẬT SỰ tính từ
+`gsfightplan.Skill(id).CastFrames(maxLevel, onHorse)`:
+
+| Route | Chiêu có hồi | Bảng | Bot tính | Khớp |
+|---|---|---|---|---|
+| 10:2 Kiếm Côn | 1260 / 192 / 190 | 45s / 5s / 2s | 45.00 / 5.00 / 2.00 | ✔ |
+| 11:1 Chùy Minh | 198 / 199 | 10s / 3s | 10.00 / 3.00 | ✔ |
+| 11:2 Kiếm Minh | 211 / 208 / 205 | 3.5s / 2.5s / 2s | 3.50 / 2.50 / 2.00 | ✔ |
+| 2:1 Thương Thiên | 823 | 20s | 20.00 (ngựa 3.00) | ✔ |
+| 6:2 Đao Thúy | 1252 | 90s | 90.00 | ✔ |
+| 8:2 Ma Nhẫn | 151 / 153 | 2s / 3.5s | 2.00 / 3.50 | ✔ |
+| 9:1 Khí Võ | 852 | 30s | 30.00 | ✔ |
+| **7:2 Côn Cái** | **845** | **"0s; GlobalCastInterval only"** | **4.00** | **✘ lệch** |
+
+Mọi route còn lại chỉ có chiêu `data-driven` = 0 khung, tức KHÔNG có hồi chiêu
+riêng — đúng bảng gốc.
+
+Hai điểm cần biết:
+
+- **7:2 Côn Cái, Đả Cẩu Trận Pháp (845)** là chỗ lệch duy nhất: ghi chú nói
+  không có hồi chiêu, bảng game nói 4 giây. Bot theo bảng game nên chờ 4 giây —
+  lệch về phía an toàn, không sinh CDERR. Chưa sửa; cần vận hành chốt xem ghi
+  chú hay bảng mới đúng.
+- **Hồi chiêu TRÊN NGỰA khác hẳn** ở nhiều chiêu (211: 3.5s dưới đất / 0s trên
+  ngựa; 823: 20s / 3s; 205, 151, 153 đều 0s trên ngựa).
+  `phase6RotationMarkCooldown` đã tra đúng cột theo `mounted`.
+
+**Kiếm Minh (11:2) không có chiêu lấp chỗ trống.** Cả route chỉ có ba chiêu sát
+thương (205, 208, 211 — đã nằm đủ trong vòng chiêu), và cả ba đều có hồi chiêu
+thật. Nên nhịp đánh tốt nhất của Kiếm Minh là một đòn mỗi ~2 giây, chậm hơn hẳn
+Chùy Minh (có Khai Thiên Thức 0 khung đánh liên tục). Đây là thiết kế của game,
+không phải lỗi bot — đừng "sửa" bằng cách nhét chiêu không sát thương vào vòng
+chiêu.
+
+### Còn bỏ ngỏ sau đợt 07/09
+
+1. **`TIMEOUT/receipt_timeout` còn 326/9.479 đòn (3,4%)**, mỗi lần treo đúng
+   `CombatCastTimeout` = 2,5 s trước khi FSM kết luận. Tỉ lệ cao gấp đôi khi
+   `fight_mode=-1` (6,7% so với 2,7%). Chưa truy được vì sao server nuốt gói 93;
+   `PK_TARGET_TRACE.timeouts` giờ đếm sẵn theo từng mục tiêu để phiên sau soi.
+2. **`movement_in_progress` là block_reason đứng đầu khi ĐÃ có mục tiêu** (729
+   dòng `PK_IDLE_WITH_TARGET`) — chân đang chạy trong lúc mục tiêu đã trong tầm.
+   Nằm ngoài phạm vi đợt này, chưa sửa.
+3. **Nhân vật tạo lại TRÙNG TÊN vẫn thừa kế `state_permanent` của lứa trước** —
+   đúng luật vận hành đã chốt ("còn trong nameserver thì GIỮ"), và log phiên này
+   có 265 dòng `ONBOARD_FENCE_EVIDENCE_OVERRIDE
+   reason=db_record_says_done_but_server_evidence_says_pending` cho thấy đường
+   "bằng chứng server thắng chốt DB" đang gánh đúng ca đó. Nếu vận hành muốn dọn
+   sạch cả nhóm này thì phải chốt luật khác (mục 1 của đợt 06/09 vẫn mở).

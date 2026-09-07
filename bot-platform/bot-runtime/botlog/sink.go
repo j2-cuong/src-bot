@@ -37,12 +37,21 @@ var allGroups = []logGroup{
 }
 
 type logConfig struct {
-	directory       string
-	maxFileBytes    int64
-	maxTotalBytes   int64
-	queueLines      int
-	runID           string
-	shardIndex      int
+	directory     string
+	maxFileBytes  int64
+	maxTotalBytes int64
+	queueLines    int
+	runID         string
+	shardIndex    int
+	// roleNames mở khoá tên nhân vật/tài khoản trong log. MẶC ĐỊNH TẮT.
+	//
+	// [PK_TRACE_FULL 2026-09-07] Vận hành cần đọc log PK theo TÊN nhân vật
+	// ("ShangTsung đánh chậm"), nhưng redactedLogValue che mọi khoá tên để một
+	// gói log gửi đi không kéo theo danh sách tài khoản. Cờ này là lối mở có
+	// chủ đích cho máy vận hành, không phải mặc định: bật bằng
+	// BOT_LOG_ROLE_NAMES=true. char_id vẫn luôn có trên mọi dòng nên tắt cờ
+	// thì log vẫn lần được một nhân vật từ đầu tới cuối phiên.
+	roleNames       bool
 	levels          map[logGroup]logLevel
 	taskTransitions taskTransitionMode
 	console         consoleMode
@@ -178,6 +187,7 @@ func configFromEnvironment() logConfig {
 		console:         envConsoleMode("BOT_LOG_CONSOLE", consoleSummary),
 		sampleSize:      envInteger("BOT_LOG_SAMPLE_SIZE", 2, 0, 32),
 		sampleStates:    parseStringSet(envString("BOT_LOG_SAMPLE_STATES", logFleetSampleStates)),
+		roleNames:       envString("BOT_LOG_ROLE_NAMES", "") == "true",
 	}
 	return clampLogVolumeToFleetSize(config, envInteger("BOT_FLEET_MAX_ACTIVE_BOTS", 0, 0, 1<<20))
 }

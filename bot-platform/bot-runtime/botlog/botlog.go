@@ -401,7 +401,7 @@ func (l *Logger) write(target *os.File, level string, group logGroup, event stri
 		builder.WriteByte(' ')
 		builder.WriteString(key)
 		builder.WriteByte('=')
-		appendLogValue(&builder, redactedLogValue(key, keyValues[index+1]))
+		appendLogValue(&builder, redactedLogValue(key, keyValues[index+1], configuration.roleNames))
 	}
 	builder.WriteByte('\n')
 	line := builder.String()
@@ -518,7 +518,10 @@ func findLogValue(keyValues []any, key string) (any, bool) {
 	return nil, false
 }
 
-func redactedLogValue(key string, value any) any {
+func redactedLogValue(key string, value any, allowRoleNames bool) any {
+	if allowRoleNames {
+		return value
+	}
 	switch strings.ToLower(strings.TrimSpace(key)) {
 	case "account", "account_name", "admin_account",
 		"role", "role_name", "admin_role",

@@ -110,29 +110,8 @@ func openGameStateStore(shardIndex int) (*gamestate.Store, error) {
 	}
 
 	if shardIndex == 0 {
-		purgeCtx, purgeCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		purged, checked, purgeErr := store.PurgeDeletedRoles(purgeCtx)
-		purgeCancel()
-		// [FIX_PURGE_VISIBILITY 2026-09-06] Vận hành dựa vào ĐÚNG bước này ở mỗi
-		// lần khởi động để biết "chạy lại từ đầu hay chạy tiếp, và nhân vật nào
-		// đã bị xóa thì state có được dọn theo không". Một dòng phải trả lời
-		// được cả ba câu, nếu không thì lượt đối soát vô hình: bản trước chỉ in
-		// purged_roles và không ai biết nó có so khớp được gì hay không.
-		summary := store.LastPurge()
-		mode := "continue"
-		if summary.Tracked == 0 {
-			mode = "fresh_start"
-		}
-		switch {
-		case purgeErr != nil:
-			fmt.Fprintf(os.Stderr,
-				"GAMESTATE_NAMESERVER_SYNC_WARN mode=%s tracked_roles=%d error=%q (giữ nguyên state, thử lại lần chạy sau)\n",
-				mode, summary.Tracked, purgeErr)
-		case checked:
-			fmt.Printf("GAMESTATE_NAMESERVER_SYNC_OK mode=%s tracked_roles=%d nameserver_roles=%d purged_roles=%d kept_roles=%d trusted_probe=%v\n",
-				mode, summary.Tracked, summary.Known, purged,
-				summary.Tracked-purged, summary.Trusted)
-		}
+		nameserverReconcileOwner = true
+		reconcileNameserverOnce(store, "startup")
 
 		// [FIX_SCHEDULE_FROM_DB 2026-09-06] Không import lịch ở đây nữa. Trước
 		// đây mỗi lần revision của activity-schedule.json đổi là XÓA SẠCH bảng
@@ -194,6 +173,9 @@ func runGameStateCalendarPoller(ctx context.Context, store *gamestate.Store) {
 			firstPoll = false
 		}
 		now := time.Now().In(location)
+		// [FIX_PURGE_STARTUP_RACE 2026-09-07] Lượt đối soát nameserver hoãn lại —
+		// xem nameserver_reconcile.go. Tự tắt sau lần đầu kết luận được.
+		pollNameserverReconcile(ctx, store, now)
 		// Shard non-zero có thể khởi động trước lần import của shard 0. Đọc lại
 		// cache khi rỗng để mọi tiến trình cuối cùng đều nhận cùng schedule mà
 		// không cần import/delete cạnh tranh giữa các shard.

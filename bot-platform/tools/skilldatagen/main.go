@@ -46,6 +46,14 @@ const (
 	magicAttackRadius = "skill_attackradius"
 	magicCastTime     = "skill_mintimepercast_v"
 	magicCastOnHorse  = "skill_mintimepercastonhorse_v"
+	// [FIX_CAST_MANA_GATE 2026-09-07] Chi phí nội lực cũng là ĐƯỜNG CONG THEO
+	// CẤP, y hệt thời gian hồi chiêu — không phải cột tĩnh của skill.txt.
+	//
+	// Cột CostValue của skill.txt bằng 0 ở CẢ 1.875 dòng, nên đọc mỗi cột đó
+	// rồi kết luận "chiêu không tốn gì" là sai. Số thật nằm ở skill_cost_v
+	// trong script môn phái: Phách Địa Thế {{1,100},{20,250}} — 250 nội lực
+	// một đòn ở cấp chiêu 20. 12/13 môn phái có bảng này, 150 chiêu tất cả.
+	magicCost = "skill_cost_v"
 )
 
 type levelValue struct {
@@ -60,11 +68,13 @@ type skillRow struct {
 	baseRadius     int64
 	baseCast       int64
 	baseHorse      int64
+	baseCost       int64
 	ignoreDistance bool
 	maxLevel       int
 	radius         []levelValue
 	cast           []levelValue
 	horse          []levelValue
+	cost           []levelValue
 }
 
 func main() {
@@ -126,7 +136,8 @@ func build(gamedata string) ([]skillRow, string, error) {
 		if levels <= 0 || levels > maxSkillLevel {
 			levels = maxSkillLevel
 		}
-		var lastRadius, lastCast, lastHorse int64 = row.baseRadius, row.baseCast, row.baseHorse
+		var lastRadius, lastCast, lastHorse, lastCost int64 = row.baseRadius, row.baseCast,
+			row.baseHorse, row.baseCost
 		for level := 1; level <= levels; level++ {
 			data, err := env.levelData(row.className, level)
 			if err != nil {
@@ -143,6 +154,10 @@ func build(gamedata string) ([]skillRow, string, error) {
 			if values, ok := data[magicCastOnHorse]; ok && values[0] != lastHorse {
 				row.horse = append(row.horse, levelValue{level: level, value: values[0]})
 				lastHorse = values[0]
+			}
+			if values, ok := data[magicCost]; ok && values[0] != lastCost {
+				row.cost = append(row.cost, levelValue{level: level, value: values[0]})
+				lastCost = values[0]
 			}
 		}
 		result = append(result, row)
@@ -215,6 +230,7 @@ func readSkillTxt(path string) ([]skillRow, string, error) {
 			baseRadius:     mustInt(get("AttackRadius")),
 			baseCast:       mustInt(get("TimePerCast")),
 			baseHorse:      mustInt(get("TimePerCastOnHorse")),
+			baseCost:       mustInt(get("CostValue")),
 			ignoreDistance: mustInt(get("IgnoreDistance")) != 0,
 			maxLevel:       int(maxLevel),
 		}
@@ -304,11 +320,12 @@ var SkillTable = []SkillLevels{
 	for _, row := range table {
 		fmt.Fprintf(&buffer, "\t{ID: %d, Name: %q, ClassName: %q, MaxLevel: %d,\n",
 			row.id, row.name, row.className, clampLevel(row.maxLevel))
-		fmt.Fprintf(&buffer, "\t\tBaseAttackRadiusMPS: %d, BaseCastFrames: %d, BaseCastFramesOnHorse: %d, IgnoreDistance: %t,\n",
-			row.baseRadius, row.baseCast, row.baseHorse, row.ignoreDistance)
+		fmt.Fprintf(&buffer, "\t\tBaseAttackRadiusMPS: %d, BaseCastFrames: %d, BaseCastFramesOnHorse: %d, BaseCost: %d, IgnoreDistance: %t,\n",
+			row.baseRadius, row.baseCast, row.baseHorse, row.baseCost, row.ignoreDistance)
 		writeLevels(&buffer, "AttackRadiusByLevel", row.radius)
 		writeLevels(&buffer, "CastFramesByLevel", row.cast)
 		writeLevels(&buffer, "CastFramesOnHorseByLevel", row.horse)
+		writeLevels(&buffer, "CostByLevel", row.cost)
 		buffer.WriteString("\t},\n")
 	}
 	buffer.WriteString("}\n")

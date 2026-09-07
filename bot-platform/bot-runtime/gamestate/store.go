@@ -133,6 +133,11 @@ type PurgeSummary struct {
 	Purged  int  // số role đã dọn trong lượt này
 	Trusted bool // đã đọc đúng cặp bảng/cột chuẩn của Goddess
 	Checked bool // lượt đối soát có kết luận được hay không
+	// PurgedRoles là MẪU tên đã dọn (tối đa 12). [FIX_PURGE_ORPHAN_GROUPS
+	// 2026-09-07] Vận hành hỏi "nó xóa mất nhân vật nào" chứ không hỏi "nó xóa
+	// mấy dòng"; một con số không trả lời được câu đó, và đúng chỗ này đã làm
+	// hai phiên điều tra phải đi query tay.
+	PurgedRoles []string
 }
 
 // LastPurge trả về kết quả lượt đối soát gần nhất (zero value nếu chưa chạy).
