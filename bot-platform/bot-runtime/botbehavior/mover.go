@@ -268,7 +268,7 @@ type Mover struct {
 	// moverRunSpeedFloor. Đây là hiểu biết cục bộ mà ảnh chụp round-robin chưa
 	// có — chính là thứ client thật dùng để chuyển sang tư thế đứng ngay khi
 	// dừng chân. Chỉ có nghĩa khi đã đẩy hết chặng.
-	journeyArriveBy time.Time
+	journeyArriveBy  time.Time
 	deferredLeg      bool
 	deferredLegSince time.Time
 	sendRetryAt      time.Time
@@ -384,8 +384,8 @@ type Mover struct {
 	visitedRegions    map[mapdata.RegionIndex]bool
 
 	// Bộ đếm để in ra định kỳ, phục vụ đo tải thật thay vì đoán.
-	legsSent      int
-	stuckCount    int
+	legsSent   int
+	stuckCount int
 	// stuckAt / stuckStrikes đếm số lần kẹt LIÊN TIẾP tại cùng một toạ độ. Xem
 	// noteStuckAt.
 	stuckAt       mapdata.Point

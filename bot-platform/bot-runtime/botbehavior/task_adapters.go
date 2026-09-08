@@ -262,7 +262,7 @@ func (b *Bot) registerPhase8TaskAdapters() error {
 				if b.youlong.Active() || evaluation.Status != TaskStatusReady {
 					return evaluation
 				}
-				if reason := b.youlongAdmissionBlock(); reason != "" {
+				if reason := b.youlongAdmissionBlock(context.Now); reason != "" {
 					return taskParked(reason)
 				}
 				if !b.SkillPlannerCastSettled() {
@@ -283,9 +283,15 @@ func (b *Bot) registerPhase8TaskAdapters() error {
 // youlongAdmissionBlock fences only a fresh INSPECT/ENTER boundary. Once the
 // controller is inside, its own recovery path must keep running so it can
 // always release the room.
-func (b *Bot) youlongAdmissionBlock() string {
+func (b *Bot) youlongAdmissionBlock(now time.Time) string {
 	if b == nil {
 		return "youlong_bot_unavailable"
+	}
+	// [FIX_YOULONG_EVENT_ENTRY 2026-09-09] Không mở lượt Du Long mới khi
+	// sự kiện đã làm chủ; phòng/biên nhận đang dở vẫn đi qua đường recovery.
+	if (b.youlong == nil || !b.youlong.InsideRoom()) &&
+		(b.phase7ActivityOwnsRole() || b.phase7ActivityReservedLocally(now)) {
+		return "youlong_event_owns_role"
 	}
 	if b.itemWorkflowInFlight() {
 		return "youlong_item_workflow_in_flight"
@@ -1014,6 +1020,9 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		return taskReady("formation_step_due")
 	case TaskIDFollowLeader:
+		if _, regroup := b.tongKim.leaderRegroupPoint(context.Now); regroup {
+			return taskNotApplicable("tong_kim_leader_regroup_owns_movement")
+		}
 		// [FIX_TK_START_CLOCK 2026-09-08] Follow không được kéo khỏi đại doanh
 		// trước giờ mở trận, hoặc tự đi qua cổng trước khi đủ 5 giây nghỉ.
 		if reason := b.tongKim.battlefieldCampHoldReason(context.Now); reason != "" {
@@ -1849,6 +1858,9 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		return b.movementStepResult("formation", context.Now)
 	case TaskIDFollowLeader:
+		if _, regroup := b.tongKim.leaderRegroupPoint(context.Now); regroup {
+			return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "tong_kim_leader_regroup_owns_movement"}
+		}
 		if reason := b.tongKim.battlefieldCampHoldReason(context.Now); reason != "" {
 			return TaskStepResult{Status: TaskStatusNotApplicable, BlockReason: reason}
 		}
@@ -3315,6 +3327,11 @@ func (b *Bot) followLeaderOutranksTrainingRoute(now time.Time) bool {
 	if b.training != nil && b.training.LeadsRoute() {
 		return false
 	}
+	// [FLOW_ALL_MEMBERS_FOLLOW 2026-09-09] Cùng map cũng bám leader;
+	// không giao lại cho tuyến train tự lái từng member.
+	if b.training != nil && b.training.HasTrainingAssignment() {
+		return true
+	}
 	if b.follower != nil && b.follower.phase != phaseIdle {
 		return true
 	}
@@ -3329,16 +3346,11 @@ func (b *Bot) shouldTeleportToLeader(now time.Time) bool {
 	// activity_schedule trong DB + party_session.go) chặn phù khi hoạt động
 	// cấm: Tống Kim thuần chạy bộ/ngựa, Bạch Hổ Đường cấm cả truyền tống lẫn
 	// càn khôn. Ngoài sự kiện policy thoáng nên hành vi giữ nguyên.
-	if !b.flowTeleportAllowed() {
+	if !b.flowQiankunAllowed() {
 		return false
 	}
-	// [FIX_TALISMAN_FIGHT_OFF 2026-09-04] Đang chiến đấu thì hạ cờ trước rồi mới
-	// niệm phù hồi đội trưởng: script niệm 10 giây và huỷ nếu nhân vật đang giao
-	// tranh (TELEPORT_TIMEOUT lặp trên log 03/09/2026), còn nFightState == 0 thì
-	// đi tức thì. Đáy đếm số lần gửi FIGHT_OFF, xem fightStateBlocksTeleport.
-	if b.fightStateBlocksTeleport(now) {
-		return false
-	}
+	// [FIX_TELEPORT_CLIENT_STATE 2026-09-09] Chỉ quyết định có cần phù;
+	// client ApplyUseItem không tự hạ FightState khi hỏi vị trí đội trưởng.
 	if b.baiHuTang != nil && b.baiHuTang.TransportRestricted() {
 		return false
 	}
@@ -3347,7 +3359,8 @@ func (b *Bot) shouldTeleportToLeader(now time.Time) bool {
 		return false
 	}
 	selfMapID := uint32(b.world.MapIndex())
-	return known && leaderName != "" && leaderMapID != 0 && selfMapID != 0 && leaderMapID != selfMapID
+	return known && leaderName != "" && leaderMapID != 0 && selfMapID != 0 &&
+		(leaderMapID != selfMapID || b.follower != nil && b.follower.sameMapRecallDue(now))
 }
 
 func (b *Bot) shouldPrefetchTalisman(now time.Time) bool {

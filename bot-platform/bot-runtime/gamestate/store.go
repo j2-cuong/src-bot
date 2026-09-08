@@ -114,6 +114,7 @@ type Store struct {
 	// gọi BeginOp để chạy lại hành động sau crash.
 	recoveredPending map[string]struct{}
 	hydrated         map[string]string // role -> day đã hydrate
+	partyActivities  map[partyActivityCacheKey]PartyActivityState
 
 	// lastPurge là kết quả lượt đối soát nameserver gần nhất, để tiến trình
 	// ghi ĐÚNG MỘT dòng log trả lời được "lần chạy này bắt đầu lại từ đầu hay
@@ -199,6 +200,7 @@ func Open(ctx context.Context, config Config) (*Store, error) {
 		configKV:         make(map[string]string),
 		recoveredPending: make(map[string]struct{}),
 		hydrated:         make(map[string]string),
+		partyActivities:  make(map[partyActivityCacheKey]PartyActivityState),
 	}
 	setGlobalDB(db)
 
@@ -260,6 +262,9 @@ func migrate(db *sql.DB, config Config, timeout time.Duration) error {
 // lý do bot không phải đợi MySQL ở đường nóng: sau Open, mọi quyết định trong
 // Tick chỉ chạm RAM.
 func (store *Store) loadCacheAll(ctx context.Context) error {
+	if err := store.ReloadPartyActivities(ctx, time.Now()); err != nil {
+		return err
+	}
 	if err := store.loadPermanent(ctx); err != nil {
 		return err
 	}

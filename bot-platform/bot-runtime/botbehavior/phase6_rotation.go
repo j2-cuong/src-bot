@@ -223,8 +223,11 @@ func phase6RouteEngageRangeMPS(faction, route, level uint8) uint32 {
 // 241 trong 872 dòng PK_IDLE_NO_TARGET mang block_reason=combat_mounted, và
 // trong PT của ShaoKahn chỉ Nga My Phụ Trợ (5:2) vào đánh ngay — đúng hai hiện
 // tượng người vận hành mô tả ở mục 4 và mục 9.
-func phase6CanFightMounted(faction, route, level uint8) bool {
-	return phase6RouteCombatPolicyFor(faction, route, level).mounted
+func phase6CanFightMounted(faction, route, _ uint8) bool {
+	// [FIX_MOUNT_POLICY 2026-09-09] Luật vận hành chỉ cho bốn hệ giữ
+	// ngựa khi đánh; khả năng của từng chiêu vẫn được kiểm riêng bên dưới.
+	return faction == 1 && route == 1 || faction == 3 && route == 2 ||
+		faction == 5 && route == 2 || faction == 11 && route == 1
 }
 
 // phase6RouteCastRangeMPS là tầm thi triển XA NHẤT của route, dùng làm bán kính
@@ -333,6 +336,12 @@ func (b *Bot) phase6RotationHaltPlan(snapshot ServerSnapshot, now time.Time) (Ph
 	return b.phase6RotationPlan(snapshot, now, phase6PlanHalt)
 }
 
+// [FIX_EXECUTABLE_COMBAT_INTENT 2026-09-09] Muốn giành chân/ngựa phải có
+// chiêu khả thi. Bỏ đúng điều kiện chân đã dừng, không bỏ mana/CD/cách ly.
+func (b *Bot) phase6EngagementIntent(snapshot ServerSnapshot, now time.Time) (Phase6CastPlan, TaskStatus, string) {
+	return b.phase6RotationPlan(snapshot, now, phase6PlanIntent)
+}
+
 // phase6PlanMode nói rõ CÂU HỎI mà một lượt duyệt vòng chiêu đang trả lời.
 //
 // Trước đây chỗ này là một biến bool tên allowOutOfRange, và nó gộp ba nới
@@ -352,7 +361,12 @@ const (
 	// phase6PlanHalt: "chân đang chạy, dừng lại ngay đây thì bắn được chưa?"
 	// — bỏ đúng cổng đứng yên.
 	phase6PlanHalt
+	phase6PlanIntent
 )
+
+func (mode phase6PlanMode) checksSkillReadiness() bool {
+	return mode == phase6PlanCast || mode == phase6PlanIntent
+}
 
 func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode phase6PlanMode) (Phase6CastPlan, TaskStatus, string) {
 	if b == nil {
@@ -469,10 +483,13 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 	data := gsfightplan.Canonical()
 	// Incomplete ally telemetry disables this support pass, not the whole Nga My
 	// rotation. Crowded regions cannot refresh every party member within 2s.
-	if supportPlan, supportStatus, supportReason := b.phase6EmeiSupportPlan(snapshot, now); supportStatus == TaskStatusReady ||
-		supportStatus == TaskStatusFailedSafe {
-
-		return supportPlan, supportStatus, supportReason
+	if mode != phase6PlanIntent {
+		// Luồng hỗ trợ giữ nguyên; radar di chuyển chỉ xét địch, không lấy
+		// mục tiêu hồi máu làm lý do giành quyền chân của Follow.
+		if supportPlan, supportStatus, supportReason := b.phase6EmeiSupportPlan(snapshot, now); supportStatus == TaskStatusReady ||
+			supportStatus == TaskStatusFailedSafe {
+			return supportPlan, supportStatus, supportReason
+		}
 	}
 	weaponCategory, weaponKnown := phase6WeaponCategory(snapshot)
 	rules, primaryRules := b.phase6RotationRules(data, character.Faction, character.Route, character.Level)
@@ -611,7 +628,7 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 		// đường bắn thật vẫn là phase6PlanCast, và nó giữ nguyên cổng hồi chiêu.
 		// Cái thay đổi là nhân vật ĐỨNG LẠI cạnh mục tiêu để chờ hồi chiêu, thay
 		// vì chạy tiếp rồi bỏ lỡ cả cửa sổ.
-		if mode == phase6PlanCast && b.phase6RotationSkillCooldown(rule.SkillID, now) {
+		if mode.checksSkillReadiness() && b.phase6RotationSkillCooldown(rule.SkillID, now) {
 			if blockedStatus == TaskStatusNotApplicable {
 				blockedStatus = TaskStatusCooldown
 				blockedReason = "rotation_cooldown"
@@ -626,6 +643,28 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 		if !valid {
 			continue
 		}
+		requiresDismount := character.MountedKnown && character.Mounted &&
+			!phase6CanFightMounted(character.Faction, character.Route, character.Level)
+		if mode.checksSkillReadiness() {
+			if profile.HorseLimit != 0 && !character.MountedKnown {
+				blockedStatus, blockedReason = TaskStatusWaitingData, "mounted_state_unknown"
+				continue
+			}
+			if profile.HorseLimit == 1 && character.Mounted {
+				requiresDismount = true
+				if mode == phase6PlanCast {
+					blockedStatus, blockedReason = TaskStatusParked, "combat_mounted"
+					continue
+				}
+			}
+			if profile.HorseLimit == 2 && (!character.Mounted || requiresDismount) {
+				blockedStatus, blockedReason = TaskStatusParked, "skill_requires_mount"
+				continue
+			}
+			if profile.HorseLimit < 0 || profile.HorseLimit > 2 {
+				continue
+			}
+		}
 		if profile.WeaponLimit != 0 {
 			if !weaponKnown {
 				return Phase6CastPlan{}, TaskStatusWaitingData, "weapon_state_unknown"
@@ -634,21 +673,16 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 				continue
 			}
 		}
-		if mode == phase6PlanCast {
+		if mode.checksSkillReadiness() {
 			if short, reason := b.phase6SkillCostShort(int32(rule.SkillID), skillLevel); short {
 				if blockedStatus == TaskStatusNotApplicable {
 					blockedStatus = TaskStatusCooldown
 					blockedReason = reason
 				}
-				// Nội lực HỒI LẠI: cũng là lý do tạm.
-				//
-				// Đây là chỗ DUY NHẤT còn tranh cãi được — chiêu rẻ hơn thì
-				// đánh được ngay. Nhưng chiêu đời trước rẻ vì nó YẾU, và hạ cấp
-				// chiêu để tiêu nốt chỗ nội lực cuối cùng đổi lại một vòng chiêu
-				// vĩnh viễn ở đáy. Chờ hồi rồi bắn chiêu thật là hơn.
-				if primaryRule {
-					blockTierFallback(rulePriority)
-				}
+				// [FIX_MANA_TIER_FALLBACK 2026-09-09] Thiếu mana của chiêu
+				// chính không có nghĩa mọi chiêu đều thiếu. Thor 62->59 bị
+				// khóa ở đây 185 lần/10 phút; cho thử chiêu rẻ đã học theo
+				// vòng sẵn có, vẫn kiểm mana/vũ khí/tầm của chính chiêu đó.
 				continue
 			}
 		}
@@ -721,7 +755,7 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 		// vòng livelock đã ghi ở khối cổng hồi chiêu: halt trả non-Ready →
 		// phase6StopApproachWithinCastRange false → movement_in_progress → chân
 		// không dừng → nhịp sau lặp lại.
-		if mode == phase6PlanCast && b.phase6CastFSM != nil {
+		if mode.checksSkillReadiness() && b.phase6CastFSM != nil {
 			signature := gscombat.CastSignature{
 				Generation: character.CombatGeneration, LauncherID: character.NpcID,
 				SkillID: uint32(rule.SkillID), TargetNpcID: target.ID,
@@ -749,11 +783,13 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 		packet := gscombat.BuildCast(gscombat.CastRequest{
 			AntiBotKey: 0, MpsY: int32(target.ID), SkillID: int32(rule.SkillID), MpsX: -1,
 		})
-		b.phase6RotationRecordCastLevel(int32(rule.SkillID), skillLevel, snapshot.Character.Mounted)
+		if mode == phase6PlanCast {
+			b.phase6RotationRecordCastLevel(int32(rule.SkillID), skillLevel, snapshot.Character.Mounted)
+		}
 		return Phase6CastPlan{
 			Driver: "rotation", SkillID: uint32(rule.SkillID), SkillLevel: skillLevel,
 			RangeMPS: rangeMPS, IgnoreDistance: rule.IgnoreDistance,
-			Target: target, Packet: packet,
+			Target: target, Packet: packet, RequiresDismount: requiresDismount,
 		}, TaskStatusReady, ""
 	}
 	return Phase6CastPlan{}, blockedStatus, blockedReason
@@ -1389,7 +1425,9 @@ func (b *Bot) phase6RotationTarget(snapshot ServerSnapshot, now time.Time) (gswo
 		// mục tiêu. Một nhân vật đang bị đánh thì đã có sẵn mục tiêu của riêng
 		// nó — kẻ đang đánh nó — nên chẳng còn gì để tiết kiệm.
 		underAttack := b.selfDefense != nil && b.selfDefense.retaliationFresh(now)
-		if !trainingScan && !underAttack &&
+		// [FLOW_MOVING_RADAR 2026-09-09] TK/BHD tự quét ngay khi leader
+		// chưa có target; không đứng chờ khoảng trống target của cả PT.
+		if !trainingScan && !underAttack && !b.radarWhileMoving() &&
 			now.Sub(b.phase6PartyTargetGapSince) < phase6PartyTargetGapGiveUp {
 			return b.cachePhase6RotationTarget(key, gsworld.Entity{}, false)
 		}

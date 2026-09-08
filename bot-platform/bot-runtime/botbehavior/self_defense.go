@@ -605,12 +605,11 @@ func (d *selfDefenseController) retirementEvaluation(context TaskContext) TaskEv
 	if d == nil || !d.ownsScheduler || d.retiringGeneration == 0 {
 		return taskNotApplicable("defense_retirement_inactive")
 	}
-	if d.stage == selfDefenseReleasePK && d.pkModeKnown && d.pkMode == gspk.StatePractice {
-		if d.retireToHome && d.bot != nil && d.bot.config.HomeMapID > 0 && d.bot.world != nil &&
-			d.bot.world.MapTemplateID() != d.bot.config.HomeMapID {
-			d.transition(context.Now, selfDefenseReturnHome, "pk_mode_released")
-		} else {
-			d.finishRetirement(context.Now, "pk_mode_released")
+	// [FIX_PK_CLIENT_OWNERSHIP 2026-09-09] Reconcile và step phải nhả cùng
+	// một quyền; chờ mode PRACTISE ở đây sẽ giữ FSM mãi dù không còn gửi PK.
+	if d.stage == selfDefenseReleasePK {
+		d.releasePKOwnership(context.Now)
+		if d.retiringGeneration == 0 {
 			return taskNotApplicable("defense_retirement_complete")
 		}
 	}
@@ -740,6 +739,14 @@ func (d *selfDefenseController) stepFormation(context TaskStepContext) TaskStepR
 }
 
 func (d *selfDefenseController) stepEnablePK(context TaskStepContext) TaskStepResult {
+	// [FIX_PK_CLIENT_OWNERSHIP 2026-09-09] Không chen lệnh PK vào sự kiện,
+	// kể cả khi nhịp reconcile vừa chạy bằng snapshot của map trước.
+	if d.bot.pkModeOwnedByEvent() {
+		d.transition(context.Now, selfDefenseCombat, "event_owns_pk_mode")
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
+			TriggerReason: "defense_combat_active", NextEligibleAt: context.Now.Add(selfDefensePollInterval),
+			PeriodKey: d.periodKey()}
+	}
 	if d.defensePKModeConfirmed() {
 		d.transition(context.Now, selfDefenseCombat, "pk_mode_already_confirmed")
 		return TaskStepResult{Status: TaskStatusWaitingExternal,
@@ -771,6 +778,15 @@ func (d *selfDefenseController) stepEnablePK(context TaskStepContext) TaskStepRe
 		"pk_state", want, "attempt", d.pkSendAttempts, "bytes", len(packet), "outbound", true)
 	return d.waitStep("defense:pk_ack", "packet_sent",
 		context.Now.Add(selfDefensePollInterval), true)
+}
+
+// [FIX_PK_CLIENT_OWNERSHIP 2026-09-09] Chỉ đọc sát khí đã đồng bộ;
+// không suy từ nó ra một chế độ PK nền để tự ép nhân vật.
+func (d *selfDefenseController) ObservedPKValue() (int32, bool) {
+	if d == nil || !d.pkValueKnown {
+		return 0, false
+	}
+	return d.pkValue, true
 }
 
 func (d *selfDefenseController) stepPKReset(context TaskStepContext) TaskStepResult {
@@ -837,49 +853,25 @@ func (d *selfDefenseController) stepPKReset(context TaskStepContext) TaskStepRes
 		PendingOperation: requestID, Receipt: requestID}
 }
 
+// [FIX_PK_CLIENT_OWNERSHIP 2026-09-09] Kết thúc tự vệ không đồng nghĩa chọn
+// Luyện Công/Đồ Sát. Nhả quyền của FSM, giữ nguyên mode mà client/server đã chọn.
+func (d *selfDefenseController) releasePKOwnership(now time.Time) {
+	if d.retireToHome && d.bot != nil && d.bot.world != nil && d.bot.config.HomeMapID > 0 &&
+		d.bot.world.MapTemplateID() != d.bot.config.HomeMapID {
+		d.transition(now, selfDefenseReturnHome, "pk_mode_preserved")
+		return
+	}
+	d.finishRetirement(now, "pk_mode_preserved")
+}
+
 func (d *selfDefenseController) stepReleasePK(context TaskStepContext) TaskStepResult {
-	if d.pkModeKnown && d.pkMode == gspk.StatePractice {
+	d.releasePKOwnership(context.Now)
+	if d.stage == selfDefenseReturnHome {
 		return TaskStepResult{Status: TaskStatusReady,
-			TriggerReason: "defense_pk_mode_released", PeriodKey: d.periodKey()}
+			TriggerReason: "defense_return_home_required", PeriodKey: d.periodKey()}
 	}
-	if !d.pkAckDeadline.IsZero() && context.Now.Before(d.pkAckDeadline) {
-		return d.waitStep("defense:release_pk_ack", "waiting_practice_mode_ack",
-			minTime(context.Now.Add(selfDefensePollInterval), d.pkAckDeadline), true)
-	}
-	if d.pkSendAttempts >= 3 {
-		d.bot.log.Event("SELF_DEFENSE_PK_RELEASE_TIMEOUT",
-			"generation", d.retiringGeneration, "attempts", d.pkSendAttempts,
-			"map_id", d.bot.world.MapTemplateID(), "outbound", false)
-		if d.retireToHome && d.bot.config.HomeMapID > 0 &&
-			d.bot.world.MapTemplateID() != d.bot.config.HomeMapID {
-			d.transition(context.Now, selfDefenseReturnHome, "pk_release_timeout_bounded")
-			return TaskStepResult{Status: TaskStatusReady,
-				TriggerReason: "defense_return_home_required", PeriodKey: d.periodKey()}
-		}
-		d.finishRetirement(context.Now, "pk_release_timeout_bounded")
-		return TaskStepResult{Status: TaskStatusNotApplicable,
-			TriggerReason: "defense_retirement_complete"}
-	}
-	packet := gspk.BuildFlag(gspk.StatePractice)
-	if err := d.bot.send.Send(packet); err != nil {
-		if SendThrottled(err) {
-			return TaskStepResult{Status: TaskStatusCooldown,
-				TriggerReason:  "defense_pk_release_throttled",
-				NextEligibleAt: context.Now.Add(250 * time.Millisecond), PeriodKey: d.periodKey()}
-		}
-		d.pkSendAttempts++
-		d.bot.log.Error("SELF_DEFENSE_PK_RELEASE_FAIL", "generation", d.retiringGeneration,
-			"attempt", d.pkSendAttempts, "error", err)
-		return TaskStepResult{Status: TaskStatusFailedRetryable,
-			TriggerReason: "defense_pk_release_failed", BlockReason: err.Error(),
-			NextEligibleAt: context.Now.Add(selfDefensePKRetryGap), PeriodKey: d.periodKey()}
-	}
-	d.pkSendAttempts++
-	d.pkAckDeadline = context.Now.Add(selfDefensePKAckWait)
-	d.bot.log.Event("SELF_DEFENSE_PK_PRACTICE_SENT", "generation", d.retiringGeneration,
-		"attempt", d.pkSendAttempts, "outbound", true)
-	return d.waitStep("defense:release_pk_ack", "packet_sent",
-		context.Now.Add(selfDefensePollInterval), true)
+	return TaskStepResult{Status: TaskStatusNotApplicable,
+		TriggerReason: "defense_retirement_complete"}
 }
 
 func (d *selfDefenseController) stepReturnHome(context TaskStepContext) TaskStepResult {
@@ -1345,6 +1337,11 @@ func (d *selfDefenseController) defensePKModeConfirmed() bool {
 func (d *selfDefenseController) desiredPKState() uint8 {
 	if d == nil {
 		return gspk.StateTong
+	}
+	// [FIX_PK_CLIENT_OWNERSHIP 2026-09-09] Quan sát hiện tại thắng ý định
+	// đã cache; không đổi mode người chơi đã chọn khi bắt đầu tự vệ.
+	if d.pkModeKnown && (d.pkMode != gspk.StatePractice || d.bot != nil && d.bot.pkModeOwnedByEvent()) {
+		return d.pkMode
 	}
 	if d.pkWantState != 0 {
 		return d.pkWantState

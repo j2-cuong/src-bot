@@ -120,7 +120,7 @@ type secureSender struct {
 	writeUntil   time.Time
 	capture      *gscapture.Recorder
 	captureErr   func(error)
-	throttled    func(uint8)
+	throttled    func(uint8, string)
 	licenseCheck func() error
 }
 
@@ -161,7 +161,7 @@ func (s *secureSender) Send(packet []byte) error {
 				s.metrics.packetThrottled(lane, false)
 			}
 			if s.throttled != nil {
-				s.throttled(packet[0])
+				s.throttled(packet[0], "session_packet_limit")
 			}
 			return botbehavior.ErrSendThrottled
 		}
@@ -170,7 +170,7 @@ func (s *secureSender) Send(packet []byte) error {
 				s.metrics.packetThrottled(lane, true)
 			}
 			if s.throttled != nil {
-				s.throttled(packet[0])
+				s.throttled(packet[0], "gs_packet_limit")
 			}
 			return botbehavior.ErrSendThrottled
 		}
@@ -185,7 +185,7 @@ func (s *secureSender) Send(packet []byte) error {
 						s.metrics.combatCostResult(throttle.WorkUnits, throttle.ScheduleUnits, false)
 					}
 					if s.throttled != nil {
-						s.throttled(packet[0])
+						s.throttled(packet[0], "gs_combat_cost")
 					}
 				} else if s.metrics != nil {
 					s.metrics.sendRejected.Add(1)
@@ -339,6 +339,9 @@ func newGameSession(account, role string, conn net.Conn, stream *securityStream,
 	// qua mọi lần chuyển GameServer — khác bot_id, vốn là mới ở mỗi kết nối.
 	characterHash := md5Sum(strings.ToLower(account) + "|" + strings.ToLower(role))
 	log.SetCharacterID(hexString(characterHash[:6]))
+	// [FIX_LOG_ROLE_NAME 2026-09-09] Tên role đi kèm hash, mặc định bật và
+	// có thể tắt bằng BOT_LOG_ROLE_NAMES=false. Account/credential luôn che.
+	log.SetRoleName(role)
 
 	capture := gscapture.New(log.BotID())
 	if capture != nil {
@@ -474,7 +477,7 @@ func (s *gameSession) run() (runErr error) {
 					}
 					lastBrain = now
 				}
-				readWakeAt = now.Add(sessionReadWakeInterval)
+				readWakeAt = s.nextDecisionReadWake(now, lastBrain, false)
 				if err := s.conn.SetReadDeadline(readWakeAt); err != nil {
 					return fmt.Errorf("refresh GS read deadline: %w", err)
 				}
@@ -522,7 +525,43 @@ func (s *gameSession) run() (runErr error) {
 			}
 			lastBrain = now
 		}
+		// [FIX_COMBAT_DEADLINE_WAKE 2026-09-09] Packet thường vừa cập nhật
+		// radar mà chưa tới nhịp brain phải được thức lại khi đến hạn, kể cả
+		// sau đó mạng im lặng. Không biến mọi packet xung quanh thành full Tick.
+		nextWake := s.nextDecisionReadWake(time.Now(), lastBrain, !urgent && lastBrain.Before(now))
+		if !readWakeAt.After(time.Now()) || nextWake.Before(readWakeAt) {
+			readWakeAt = nextWake
+			if err := s.conn.SetReadDeadline(readWakeAt); err != nil {
+				return fmt.Errorf("schedule GS decision deadline: %w", err)
+			}
+		}
 	}
+}
+
+func (s *gameSession) nextDecisionReadWake(now, lastBrain time.Time, pendingPacketDecision bool) time.Time {
+	combatAt, _ := s.bot.NextCombatDecisionAt(now)
+	return nextDecisionReadWake(now, lastBrain, combatAt, pendingPacketDecision)
+}
+
+func nextDecisionReadWake(now, lastBrain, combatAt time.Time, pendingPacketDecision bool) time.Time {
+	next := now.Add(sessionReadWakeInterval)
+	if pendingPacketDecision && !lastBrain.IsZero() {
+		if at := lastBrain.Add(minBrainInterval); at.Before(next) {
+			next = at
+		}
+	}
+	if !combatAt.IsZero() && combatAt.Before(next) {
+		next = combatAt
+	}
+	// Hạn task bị lease chặn không được làm full Tick chạy 40Hz/role.
+	if earliest := lastBrain.Add(minBrainInterval); !lastBrain.IsZero() && next.Before(earliest) {
+		next = earliest
+	}
+	// Hạn cũ chưa chạy được do lease không được tạo vòng recv-timeout nóng.
+	if floor := now.Add(25 * time.Millisecond); next.Before(floor) {
+		next = floor
+	}
+	return next
 }
 
 // observeProtocolAnomalies counts dropped/misaligned protocol buffers in a
@@ -650,12 +689,15 @@ func (s *gameSession) reportCaptureError(err error) {
 	s.log.Error("PHASE6_CAPTURE_ERROR", "error", err)
 }
 
-func (s *gameSession) reportSendThrottled(protocol uint8) {
+func (s *gameSession) reportSendThrottled(protocol uint8, scope string) {
 	now := time.Now()
 	if !claimRateLimitedLog(&s.lastThrottleLog, now, sendThrottleLogInterval) {
 		return
 	}
 	s.log.Error("PACKET_CIRCUIT_BREAKER_OPEN", "protocol", protocol,
+		// [FIX_COMBAT_THROTTLE_TRACE 2026-09-09] Ba budget khác nhau từng
+		// mang cùng một log, không thể quy delay cho đúng cổng khi thiếu scope.
+		"scope", scope,
 		"lane", botbehavior.OutboundProtocolLane(protocol),
 		"sent", false, "retry", true)
 }

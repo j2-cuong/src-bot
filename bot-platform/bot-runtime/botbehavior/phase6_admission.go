@@ -53,6 +53,13 @@ func (b *Bot) phase6ContextBlockReasonAt(snapshot ServerSnapshot, now time.Time,
 	if b.phase6SurvivalBlocksCombat(snapshot, now) {
 		return "combat_survival_active"
 	}
+	if b.world != nil && baiHuTangHallMap(b.world.MapTemplateID()) {
+		return "bhd_hall_no_combat"
+	}
+	if !stationary && b.world != nil && baiHuTangMap(b.world.MapTemplateID()) &&
+		b.baiHuTang != nil && b.baiHuTang.partyRetreatRequested() {
+		return "bhd_party_retreat_no_chase"
+	}
 	// Formation recovery is stronger than the activity-owner/visible-target
 	// fast path: regroup movement must finish before normal PK casting resumes.
 	// [FIX_REGROUP_BLOCKS_CAST 2026-09-05] stationary đi xuyên qua tới cổng tập
@@ -84,6 +91,9 @@ func (b *Bot) phase6ContextBlockReasonAt(snapshot ServerSnapshot, now time.Time,
 	// mục tiêu ngoài vành quanh đội trưởng, nên "được đánh" không bao giờ biến
 	// thành "được chạy lung tung".
 	combatOwner := b.phase6PriorityCombatOwner(now)
+	if b.trainingFollowInTransit(snapshot, now) {
+		return "follow_leader_in_transit"
+	}
 	// ĐỘI TRƯỞNG ĐANG TRÊN ĐƯỜNG tới toạ độ luyện cấp thì không đánh, chấm hết.
 	//
 	// Đây là luật riêng của LUYỆN CẤP: đi train là phải chạy lên tới toạ độ rồi
@@ -97,7 +107,7 @@ func (b *Bot) phase6ContextBlockReasonAt(snapshot ServerSnapshot, now time.Time,
 	// PK thì NGƯỢC LẠI và không được đụng tới: thấy địch là đánh ngay. Tống Kim,
 	// world boss, rally và tự vệ đều nằm trong phase6PriorityCombatOwner, nên
 	// chốt này không với tới chúng.
-	if !combatOwner && b.training != nil && b.training.TravellingToSpot(snapshot) {
+	if !combatOwner && !b.radarWhileMoving() && b.training != nil && b.training.TravellingToSpot(snapshot) {
 		return "training_travel_to_spot"
 	}
 	// ĐI SĂN BOSS: chạy lên tới toạ độ boss xong mới đánh nhau.
@@ -112,7 +122,7 @@ func (b *Bot) phase6ContextBlockReasonAt(snapshot ServerSnapshot, now time.Time,
 	// tuyến để đuổi theo ai. Nhánh ra đòn hỏi bằng stationary=true nên vẫn mở:
 	// đứng tại chỗ mà có địch trong tầm thì vẫn bắn. Giữa hai chặng đường Mover
 	// rảnh, nhân vật đứng yên, và đó chính là lúc nó được phép đánh trả.
-	if !stationary && b.worldBoss != nil && b.worldBoss.TravellingToBoss(snapshot) {
+	if !b.radarWhileMoving() && b.worldBoss != nil && b.worldBoss.TravellingToBoss(snapshot) {
 		return "world_boss_travel_to_spawn"
 	}
 	engaged := stationary || b.phase6InFormationCombatTarget(snapshot, now)

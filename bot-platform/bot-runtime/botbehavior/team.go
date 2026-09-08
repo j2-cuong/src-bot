@@ -20,15 +20,15 @@ type TeamState struct {
 	send   Sender
 	random *rand.Rand
 
-	teamID              uint32
-	leaderID            uint32
-	members             []gsteam.Member
+	teamID   uint32
+	leaderID uint32
+	members  []gsteam.Member
 	// leaderMapObserved/leaderMapOwner/leaderMapChangedAt là mốc thời điểm gói
 	// tổ đội bắt đầu nói đội trưởng đứng ở map hiện tại. Xem
 	// noteLeaderMapObservation.
-	leaderMapObserved  uint32
-	leaderMapOwner     uint32
-	leaderMapChangedAt time.Time
+	leaderMapObserved   uint32
+	leaderMapOwner      uint32
+	leaderMapChangedAt  time.Time
 	selfName            string
 	snapshotKnown       bool
 	membershipPendingAt time.Time

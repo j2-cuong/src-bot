@@ -103,15 +103,19 @@ var tongKimTaskIDs = [...]TaskID{
 }
 
 type TongKimController struct {
-	bot  *Bot
-	send Sender
-
-	// followerLeaderLostSince là mốc MẤT DẤU đội trưởng gần nhất của thành viên
-	// đang nhường làn di chuyển cho hệ follow. Dùng làm đáy chống kẹt: quá
-	// tongKimLeaderLostGrace mà vẫn không thấy đội trưởng thì trả lane về cho
-	// tuyến của chính nó (bản vá đầu nhường hẳn, đội trưởng khuất khỏi vùng
-	// đồng bộ là thành viên đứng im — đúng kiểu đứng im mà lỗi 11/13 cần sửa).
-	followerLeaderLostSince time.Time
+	bot                     *Bot
+	send                    Sender
+	reward                  tongKimRewardState
+	leaderRegroupRun        string
+	leaderRegroupSeq        uint64
+	leaderRegroupObservedAt time.Time
+	// [FIX_TK_RANDOM_SIDE 2026-09-09] Phe nhiệm vụ không phải hướng bản đồ:
+	// mỗi trận đảo 1/3 ngẫu nhiên. Cache này có bản lưu daily.extra theo run.
+	movementSide             uint8
+	movementSideRun          string
+	movementSideEpoch        uint64
+	movementSidePersistedKey string
+	movementSideSource       string
 
 	window            gsactivity.Window
 	callback          gsscript.TongKimCallback
@@ -249,7 +253,7 @@ func (controller *TongKimController) HandleScriptCallback(event gsscript.Callbac
 			return true
 		}
 	}
-	if controller.waiting != "" && callback.Action != controller.waiting {
+	if controller.waiting != "" && callback.Action != controller.waiting && !callback.AutomaticRewardReady {
 		controller.event("TONG_KIM_CALLBACK_IGNORED", "reason", "action_mismatch",
 			"waiting_action", controller.waiting, "callback_action", callback.Action)
 		return true
@@ -260,6 +264,7 @@ func (controller *TongKimController) HandleScriptCallback(event gsscript.Callbac
 	// thoại còn sót; mỗi câu trả lời BUSY cho phép đúng một lần hủy bằng gói client.
 	controller.staleSignupDialog = callback.Status == "BUSY" && callback.Reason == "dialog_transaction_in_flight"
 	controller.hasReply = true
+	controller.observeRewardCallback(callback, now)
 	controller.waiting = ""
 	controller.waitingTask = ""
 	controller.deadline = time.Time{}
@@ -423,6 +428,9 @@ func (controller *TongKimController) register() error {
 		definition.SafeZoneRequired = false
 		definition.WatchdogTimeout = tongKimWatchdog
 		definition.Priority = tongKimPriority(id)
+		if id == TaskIDFutureTKReward {
+			definition.RequiredLeases = []LeaseKind{LeaseAction, LeaseItem}
+		}
 		if id == TaskIDFutureTKCreateTeam || id == TaskIDFutureTKRegister || id == TaskIDFutureTKMove {
 			// Bootstrap query/register runs from the selected calendar occurrence;
 			// the exact activity binding only exists after the authoritative reply.
@@ -453,6 +461,11 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 	owned := controller.bindingOwned()
 	if !selected {
 		return taskNotApplicable("tong_kim_occurrence_inactive")
+	}
+	if id == TaskIDFutureTKReward && controller.hasReply && controller.callback.Phase == "RELEASED" &&
+		(controller.reward.uncertain || controller.reward.fence != "") {
+		return TaskEvaluation{Status: TaskStatusFailedSafe, TriggerReason: "tong_kim_reward_requires_reconcile",
+			BlockReason: "native_completion_not_proven", PeriodKey: window.OccurrenceID}
 	}
 	// [FIX_TK_MAP_MOVEMENT_AUTHORITY 2026-09-08] Sau đổi GS, gói map đã về
 	// nhưng callback binding có thể chưa về. Đi bộ ra cổng không cần đợi INSPECT.
@@ -711,6 +724,8 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 		return taskParked("tong_kim_combat_not_active")
 	case TaskIDFutureTKReward:
 		if controller.phase() == "CLOSING" {
+			return controller.reconcileReward(window, context)
+			/* Luồng cũ gửi REWARD thẳng, thay bằng NPC + xác nhận có fence.
 			if controller.callback.Status == "REWARD_BLOCKED" &&
 				!controller.retryAt.IsZero() && context.Now.Before(controller.retryAt) {
 				return TaskEvaluation{Status: TaskStatusWaitingExternal,
@@ -719,8 +734,13 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 					NextEligibleAt: controller.retryAt, PeriodKey: window.OccurrenceID}
 			}
 			return controller.readyAction(window, "tong_kim_reward_required", "REWARD")
+			*/
 		}
 		if controller.phase() == "RELEASED" {
+			if controller.reward.uncertain || controller.reward.fence != "" {
+				return TaskEvaluation{Status: TaskStatusFailedSafe, TriggerReason: "tong_kim_reward_requires_reconcile",
+					BlockReason: "native_completion_not_proven", PeriodKey: window.OccurrenceID}
+			}
 			return taskDone(window.OccurrenceID, "tong_kim_released")
 		}
 		return taskParked("tong_kim_reward_not_ready")
@@ -778,8 +798,8 @@ func (controller *TongKimController) step(id TaskID, context TaskStepContext) Ta
 	// này trả cờ trước, lượt nhận thưởng sang nhịp kế (nhịp hỏi thưởng có
 	// retryAt riêng nên không mất).
 	if id == TaskIDFutureTKReward {
-		if want, due, reason := controller.battlefieldPKModeDue(context.Now); due {
-			return controller.stepBattlefieldPKMode(context.Now, want, reason)
+		if result, handled := controller.stepReward(context, window, action); handled {
+			return result
 		}
 	}
 	// FUTURE_TK_MOVE là task DI CHUYỂN, không gửi lệnh script nào. Nó phải rẽ
@@ -960,8 +980,8 @@ func (controller *TongKimController) nativeBattleStarted() bool {
 	if bot.world.MapTemplateID() != tongKimBattleMapID {
 		return false
 	}
-	camp := controller.authoritativeCamp()
-	if camp != tongKimCampSong && camp != tongKimCampJin {
+	camp := controller.battlefieldSide()
+	if camp != tongKimSideNorth && camp != tongKimSideSouth {
 		return false
 	}
 	self, known := bot.world.Self()
@@ -1327,6 +1347,17 @@ func (controller *TongKimController) bindingOwned() bool {
 }
 
 func (controller *TongKimController) reset(window gsactivity.Window) {
+	controller.movementSide = 0
+	controller.reward = tongKimRewardState{}
+	controller.leaderRegroupRun = ""
+	controller.leaderRegroupSeq = 0
+	controller.leaderRegroupObservedAt = time.Time{}
+	controller.movementSideRun = ""
+	controller.movementSideEpoch = 0
+	controller.movementSidePersistedKey = ""
+	controller.movementSideSource = ""
+	controller.rearCampSince = time.Time{}
+	controller.tongKimResetLaneProgress()
 	controller.window = window
 	controller.callback = gsscript.TongKimCallback{}
 	controller.hasReply = false

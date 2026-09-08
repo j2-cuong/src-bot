@@ -216,7 +216,12 @@ func (c *ForgeController) WorkPending(now time.Time) bool {
 	if c.Active() || c.InFlight() || c.AwaitingSnapshot() {
 		return true
 	}
-	if c.inventory == nil {
+	if c.inventory == nil || c.operations == nil {
+		return false
+	}
+	// [FIX_PERSONAL_WORK_DEPARTURE 2026-09-09] Không giữ chân vì kế hoạch
+	// đã bị từ chối/suppressed; chỉ giữ lượt còn khả năng tiếp tục thực tế.
+	if c.enhanceStateSuppressed(c.inventory.Snapshot(), now) {
 		return false
 	}
 	// Bậc thang lùi THẬT (enhanceRetryAt/exchangeRetryAt sau một lần server từ

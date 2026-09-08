@@ -73,6 +73,10 @@ func (b *Bot) reconcilePhase6Regroup(context TaskContext) TaskEvaluation {
 	if b.rallyOwnsMovement() {
 		return taskNotApplicable("rally_controller_owns_regroup")
 	}
+	if b.tongKim != nil && b.tongKim.Active() {
+		b.pkRegroupPending = false
+		return taskNotApplicable("tong_kim_controller_owns_regroup")
+	}
 	// BHD floor/gate movement is native and death is terminal for the occurrence;
 	// its controller will take the coach/exit path instead.
 	if b.baiHuTang != nil && (b.baiHuTang.TransportRestricted() || b.baiHuTang.ownsActiveOccurrence()) {
@@ -104,7 +108,7 @@ func (b *Bot) stepPhase6Regroup(context TaskStepContext) TaskStepResult {
 		}
 		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "pk_regroup_inactive"}
 	}
-	if b.rallyOwnsMovement() || b.baiHuTang != nil &&
+	if b.rallyOwnsMovement() || b.tongKim != nil && b.tongKim.Active() || b.baiHuTang != nil &&
 		(b.baiHuTang.TransportRestricted() || b.baiHuTang.ownsActiveOccurrence()) {
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "native_movement_controller_owns_regroup"}
@@ -332,6 +336,9 @@ func (b *Bot) phase6RegroupPlan(snapshot ServerSnapshot, now time.Time) phase6Re
 
 func (b *Bot) phase6RegroupSupported(now time.Time) bool {
 	if b == nil || !b.pkTransportRestricted(now) || b.rallyOwnsMovement() {
+		return false
+	}
+	if b.tongKim != nil && b.tongKim.Active() {
 		return false
 	}
 	return b.baiHuTang == nil ||

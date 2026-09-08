@@ -187,7 +187,9 @@ func configFromEnvironment() logConfig {
 		console:         envConsoleMode("BOT_LOG_CONSOLE", consoleSummary),
 		sampleSize:      envInteger("BOT_LOG_SAMPLE_SIZE", 2, 0, 32),
 		sampleStates:    parseStringSet(envString("BOT_LOG_SAMPLE_STATES", logFleetSampleStates)),
-		roleNames:       envString("BOT_LOG_ROLE_NAMES", "") == "true",
+		// [FIX_LOG_ROLE_PRIVACY 2026-09-09] Mặc định có tên role; account và
+		// credential vẫn bị redactedLogValue che độc lập ở cả hai chế độ.
+		roleNames: envString("BOT_LOG_ROLE_NAMES", "true") == "true",
 	}
 	return clampLogVolumeToFleetSize(config, envInteger("BOT_FLEET_MAX_ACTIVE_BOTS", 0, 0, 1<<20))
 }

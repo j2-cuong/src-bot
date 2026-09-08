@@ -701,9 +701,11 @@ func baseConfig() Config {
 		// tác vụ mỗi 500 ms nên một sàn mịn hơn không thể tôn trọng được, còn
 		// sàn thô hơn thì lãng phí đúng những nhịp đã đánh thức. Xem
 		// castFloorDuration để biết vì sao 1 giây cũ là con số ghìm tốc độ thật.
-		CombatCastFloor:                 500 * time.Millisecond,
-		CombatCanaryPartyMax:            3,
-		AuraDamageQuota:                 60,
+		CombatCastFloor:      500 * time.Millisecond,
+		CombatCanaryPartyMax: 3,
+		// [FIX_PK_CLIENT_OWNERSHIP 2026-09-09] Không tự ép PK nền;
+		// giữ nguyên chế độ đồng bộ/người dùng đã chọn.
+		AuraDamageQuota: 60,
 		// Every bot may gather and enable PK, while only a fair rotating subset
 		// can create active combat work on the 32-bit GameServer at once.
 		//

@@ -508,6 +508,13 @@ func requiredCombatProfileBlockReasonForTask(bot *Bot, now time.Time, allowedOwn
 	if bot == nil || bot.snapshots == nil {
 		return "snapshot_builder_unavailable"
 	}
+	// [FIX_PERSONAL_WORK_DEPARTURE 2026-09-09] Cùng một cổng cho cả
+	// reconcile và step, không để phù vượt qua khe nghỉ của craft/forge.
+	if allowedOwner == TaskIDFollowLeader || allowedOwner == TaskIDUseQianKunTalisman {
+		if reason := bot.normalDeparturePersonalWorkReason(now); reason != "" {
+			return reason
+		}
+	}
 	snapshot := bot.snapshots.Capture(bot, now, bot.generation)
 	return activityReadinessBlockReasonForTask(snapshot, bot, now, allowedOwner)
 }

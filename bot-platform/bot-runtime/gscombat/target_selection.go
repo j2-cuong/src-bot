@@ -866,9 +866,10 @@ func playerRelationAllowsTarget(self, target PlayerRelationObservation, generati
 		!observationFresh(target.Meta, generation, builtAt, maxAge) {
 		return false
 	}
-	// Practice mode is never a legal player target in the original relation
-	// table. Group IDs use zero as authoritative "not a member".
-	if self.PKMode == 0 || target.PKMode == 0 {
+	// [FIX_PK_CLIENT_RELATION 2026-09-09] Client cho Đồ Sát đánh Luyện Công
+	// (knpcrelation.cpp:514); chỉ CAMP/TONG/UNION loại mục tiêu PRACTISE.
+	// Các rào bảo vệ, tân thủ và tổ chức bên dưới vẫn giữ nguyên.
+	if self.PKMode == 0 || (target.PKMode == 0 && self.PKMode != 3) {
 		return false
 	}
 	if self.PKMode > 4 {

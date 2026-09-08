@@ -4,7 +4,6 @@ import (
 	"strings"
 	"time"
 
-	"kiemthe/bot-platform/bot-runtime/gspk"
 	"kiemthe/bot-platform/bot-runtime/gsteam"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
@@ -102,8 +101,8 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 	if bot == nil || bot.world == nil || bot.mover == nil {
 		return taskParked("tong_kim_move_runtime_unavailable")
 	}
-	camp := controller.authoritativeCamp()
-	if camp != tongKimCampSong && camp != tongKimCampJin {
+	camp := controller.battlefieldSide()
+	if camp != tongKimSideNorth && camp != tongKimSideSouth {
 		// [FIX_TK_SILENT_GATE_TRACE 2026-09-08] HAI CỔNG NÀY PHẢI LÊN TIẾNG.
 		//
 		// WaitingData và NotApplicable đều là trạng thái ỔN ĐỊNH: scheduler
@@ -123,8 +122,8 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 		//
 		// Dùng lại bộ đếm tiết chế của noteRearCampGateBlocked nên tối đa một
 		// dòng mỗi tongKimGateLogInterval cho mỗi nhân vật.
-		controller.noteRearCampGateBlocked(context.Now, "tong_kim_camp_unknown")
-		return taskWaitingData("tong_kim_camp_unknown")
+		controller.noteRearCampGateBlocked(context.Now, "tong_kim_movement_side_unknown")
+		return taskWaitingData("tong_kim_movement_side_unknown")
 	}
 	if bot.world.MapTemplateID() != tongKimBattleMapID {
 		// Chưa vào chiến trường: nhiệm vụ gốc lo việc đưa vào, không phải bot.
@@ -234,6 +233,9 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 	position := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
 
 	if tongKimInRearCamp(camp, position) {
+		// [FIX_TK_REST_ORIGIN 2026-09-09] Thấy vào hậu doanh là tính nghỉ,
+		// không phụ thuộc nhánh tạo/mời PT đã xong hay chưa.
+		controller.tongKimGateRestReady(context.Now)
 		// [FIX_TK_LANE_PROGRESS 2026-09-03] Về tới Hậu Doanh là đi lại tuyến từ
 		// điểm đầu. Đứng ở đây chỉ có hai lý do — vừa vào trận, hoặc vừa chết
 		// và bị server thả về — và cả hai đều đưa nhân vật về sau vạch xuất
@@ -340,6 +342,13 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 			NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
 	}
 	// Thành viên có đội ra tới Đại Doanh sau giờ mở PK thì dừng lái: bám đội
+	if point, regroup := controller.leaderRegroupPoint(context.Now); regroup {
+		if mapdata.Distance(position, point) <= 2*mapdata.CellSize {
+			return taskWaitingExternal("tong_kim_leader_regroup_wait")
+		}
+		return taskReady("tong_kim_leader_regroup_move")
+	}
+	// Thành viên có đội ra tới Đại Doanh sau giờ mở PK thì dừng lái: bám đội
 	// trưởng qua hệ thống follow. Cổng giờ nằm TRƯỚC guard này nên thành viên
 	// vẫn bị giữ ở Đại Doanh tới đúng 21h00 như mọi người. Xem
 	// tongKimLaneEvaluation.
@@ -353,108 +362,12 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 	return controller.tongKimLaneEvaluation(context, camp, position)
 }
 
-// tongKimLeaderFallbackAfter là nhịp nhớ đội trưởng khi thành viên nhường làn
-// cho hệ follow: đội trưởng có toạ độ tươi trong khoảng này thì coi là còn
-// bám được. Đủ rộng cho round-robin đồng bộ 2-10s của region đông, đủ hẹp để
-// một đội trưởng khuất thật sự không treo thành viên cả trận.
-const tongKimLeaderFallbackAfter = 15 * time.Second
-
-// tongKimLeaderLostGrace là quãng nthêm sau khi hết nhịp nhớ trước khi trả
-// lane về tuyến của chính thành viên — hysteresis chống nhấp nháy giữa hai
-// chế độ theo từng gói sync.
-const tongKimLeaderLostGrace = 20 * time.Second
-
-// tongKimFollowOwnsMovement trả lời "thành viên có đội vẫn nên nhường làn di
-// chuyển cho hệ follow không".
-//
-// Đội trưởng còn thấy được (toạ độ tươi trong tongKimLeaderFallbackAfter) →
-// follow sở hữu. Mất dấu thì cho follow thêm một quãng grace (nó tự đi tới
-// toạ độ cuối và tự hồi), rồi mới trả lane về tuyến của chính thành viên —
-// đứng im là kết quả tệ nhất, và đây là đáy chống đúng kết quả đó. Thấy lại
-// đội trưởng là follow nhận lại ngay.
-func (controller *TongKimController) tongKimFollowOwnsMovement(now time.Time) bool {
-	bot := controller.bot
-	if bot.team == nil || bot.world == nil {
-		return false
-	}
-	// [FIX_TK_FOLLOW_NOT_RUNNING 2026-09-03] KHÔNG NHƯỜNG LÀN CHO MỘT TASK
-	// KHÔNG CHẠY.
-	//
-	// Đây là hai thước đo lệch nhau (§5.2): nhánh này tuyên bố "hệ follow sở
-	// hữu việc di chuyển", trong khi bộ lập lịch KHÔNG chạy FOLLOW_LEADER trong
-	// giờ hoạt động. Thành viên buông tuyến của mình, không ai lái, nằm im.
-	//
-	// Đo trên log 03/09/2026, cửa sổ trận đã mở (21:00–21:02):
-	//   - FOLLOW_LEADER sinh ĐÚNG 0 dòng log;
-	//   - bot có đội trên map 1638 có 149 dòng BOT_STATS mang movement_owner
-	//     RỖNG (chỉ 46 dòng có FUTURE_TK_MOVE);
-	//   - và bảng chéo nói hết: không-đội thì 207/207 (100%) đi được tuyến,
-	//     có-đội thì 50/91 đứng im.
-	// Nghĩa là chính CÁI ĐỘI làm thành viên đứng im, không phải địa hình hay
-	// cổng giờ.
-	//
-	// Hỏi thẳng bộ lập lịch thay vì đoán: task không đăng ký, hoặc đang ở
-	// NOT_APPLICABLE/PARKED, thì nó sẽ không đưa ai đi đâu cả — lúc đó thành
-	// viên phải tự lái tuyến của mình. Còn khi follow thật sự chạy thì luật cũ
-	// giữ nguyên: bám đội trưởng, không xé đội hình.
-	if !controller.followLeaderTaskRunnable() {
-		return false
-	}
-	if leader, ok := visibleTeamLeader(bot.world, bot.team,
-		tongKimLeaderFallbackAfter, now); ok && leader.ID != 0 {
-		controller.followerLeaderLostSince = time.Time{}
-		return true
-	}
-	// [FIX_TK_FOLLOW_LAST_SEEN 2026-09-08] MẤT DẤU KHÔNG PHẢI LÝ DO ĐI LẺ.
-	//
-	// Luật vận hành chốt 08/09: thành viên bám đội trưởng 100%, không được đi
-	// lẻ (xem task/LUAT-BAM-DOI-2026-09-08.md — luật cũ "trên chiến trường
-	// KHÔNG bám đội trưởng" đã bỏ).
-	//
-	// Bản trước cho thêm tongKimLeaderLostGrace = 20 giây rồi TRẢ LÀN VỀ TUYẾN.
-	// Trên map 1638 với 300 người, đội trưởng gần như luôn nằm ngoài tầm đồng
-	// bộ, nên 20 giây đó hết ngay và mọi thành viên quay lại tự lái tuyến của
-	// số hiệu PT. Đo trận 21:00-21:45: movement_owner=FUTURE_TK_MOVE 14.841
-	// dòng (98,1%) so với FOLLOW_LEADER 287 dòng (1,9%), trong khi 206/272
-	// nhân vật CÓ chạy FOLLOW_LEADER — task không chết, nó chỉ thua.
-	//
-	// Toạ độ cuối vẫn còn: world tracker giữ thực thể đội trưởng, chính
-	// visibleTeamLeader chặn ở cổng ĐỘ TƯƠI chứ không phải vì mất dữ liệu
-	// (follow.go:501). Hỏi lại với memory = 0 là bỏ đúng cổng độ tươi và giữ
-	// nguyên cổng thẩm quyền (đúng đội trưởng, đúng bản đồ sau khi đổi map).
-	//
-	// Đáy chống đứng im vẫn còn, chỉ hạ xuống mức thấp nhất: CHƯA TỪNG thấy
-	// đội trưởng trên bản đồ này thì không có vết nào để bám, lúc đó mới tự
-	// lái tuyến.
-	if leader, ok := visibleTeamLeader(bot.world, bot.team, 0, now); ok && leader.ID != 0 {
-		if controller.followerLeaderLostSince.IsZero() {
-			controller.followerLeaderLostSince = now
-		}
-		return true
-	}
-	controller.followerLeaderLostSince = time.Time{}
-	return false
-}
-
-// followLeaderTaskRunnable cho biết task FOLLOW_LEADER có thật sự đưa nhân vật
-// đi được trong nhịp này không.
-//
-// [FIX_TK_FOLLOW_NOT_RUNNING 2026-09-03] Chưa đăng ký thì chắc chắn không.
-// Đăng ký rồi mà đang NOT_APPLICABLE hoặc PARKED thì nó cũng không nhận lượt —
-// và nhường làn cho nó lúc đó là tự khoá chân mình.
-func (controller *TongKimController) followLeaderTaskRunnable() bool {
-	if controller == nil || controller.bot == nil || controller.bot.scheduler == nil {
-		return false
-	}
-	state, registered := controller.bot.scheduler.State(TaskIDFollowLeader)
-	if !registered {
-		return false
-	}
-	switch state.Status {
-	case TaskStatusNotApplicable, TaskStatusParked:
-		return false
-	}
-	return true
+// [FIX_TK_FOLLOW_OWNER 2026-09-09] Member có PT không được tự chạy tuyến
+// vì FOLLOW đang tạm nhường combat hoặc chờ vị trí leader. Quyền bám đội
+// thuộc vai trò trong PT, không thuộc trạng thái runnable của một nhịp.
+func (controller *TongKimController) tongKimFollowOwnsMovement(_ time.Time) bool {
+	return controller != nil && controller.bot != nil && controller.tongKimInParty() &&
+		!controller.tongKimIsTeamLeader()
 }
 
 // tongKimIsTeamLeader cho biết nhân vật này có phải ĐỘI TRƯỞNG cấu hình không.
@@ -567,7 +480,11 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 		return TaskStepResult{Status: TaskStatusParked,
 			TriggerReason: "tong_kim_move_runtime_unavailable"}
 	}
-	camp := controller.authoritativeCamp()
+	camp := controller.battlefieldSide()
+	if camp == 0 {
+		return TaskStepResult{Status: TaskStatusWaitingData,
+			BlockReason: "tong_kim_movement_side_unknown", NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
+	}
 	// [FIX_TK_TEAM_REBUILD 2026-09-04] Gửi gói lập đội TRƯỚC cổng `Self()`, đúng
 	// cặp với nhánh cùng nhãn trong tongKimMoveEvaluation. Hai tầng phải hỏi
 	// CÙNG một câu, nếu không reconcile bảo "có việc" mà step bảo "chưa biết
@@ -628,6 +545,19 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 			NextEligibleAt: context.Now.Add(100 * time.Millisecond)}
 	}
 	bot.claimMovementLease(TaskIDFutureTKMove, context)
+	if !tongKimInRearCamp(camp, position) {
+		if point, regroup := controller.leaderRegroupPoint(context.Now); regroup {
+			if goal, known := bot.mover.Goal(); known && mapdata.Distance(goal, point) > 2*mapdata.CellSize {
+				bot.mover.Stop(context.Now, "tong_kim_regroup_retarget")
+			}
+			if bot.mover.Busy() {
+				bot.mover.Tick(context.Now)
+			} else {
+				bot.mover.GoToWithin(context.Now, point, false, 2*mapdata.CellSize)
+			}
+			return bot.movementStepResult("tong_kim_leader_regroup", context.Now)
+		}
+	}
 	if bot.mover.Busy() {
 		bot.mover.Tick(context.Now)
 		return bot.movementStepResult("tong_kim_move", context.Now)
@@ -666,7 +596,7 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 				NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
 		}
 		bot.log.Event("TONG_KIM_LEAVE_REAR_CAMP", append([]any{
-			"camp", camp,
+			"camp", controller.authoritativeCamp(), "movement_side", camp,
 			"x", gate.X, "y", gate.Y, "target", "gate_trap", "outbound", true,
 		}, append(enemySightFields(bot.world), pkTraceFields(bot.world)...)...)...)
 		return bot.movementStepResult("tong_kim_move", context.Now)
@@ -757,7 +687,7 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 			} else {
 				controller.laneProgress = index + 1
 			}
-			bot.log.Event("TONG_KIM_LANE_WAYPOINT_SKIPPED", "camp", camp,
+			bot.log.Event("TONG_KIM_LANE_WAYPOINT_SKIPPED", "camp", controller.authoritativeCamp(), "movement_side", camp,
 				"lane", lane.Name, "waypoint_index", index,
 				"waypoint_total", len(lane.Waypoints),
 				"reason", "route_unavailable", "outbound", false)
@@ -777,7 +707,7 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 	// nên không phân biệt được "đi qua chỗ trống" với "chạy ngang qua địch mà
 	// không đánh". Thêm cột, không thêm dòng.
 	bot.log.Event("TONG_KIM_LANE_ADVANCE", append([]any{
-		"camp", camp, "lane", lane.Name,
+		"camp", controller.authoritativeCamp(), "movement_side", camp, "lane", lane.Name,
 		"waypoint_index", index, "waypoint_total", len(lane.Waypoints),
 		"direction", sweep, "x", waypoint.X, "y", waypoint.Y, "outbound", true,
 	}, append(enemySightFields(bot.world), pkTraceFields(bot.world)...)...)...)
@@ -911,8 +841,12 @@ func (controller *TongKimController) noteRearCampGateBlocked(now time.Time, reas
 	if !controller.rearCampSince.IsZero() {
 		waited = now.Sub(controller.rearCampSince)
 	}
+	self, _ := controller.bot.world.Self()
 	controller.bot.log.Event("TONG_KIM_REAR_CAMP_GATE_BLOCKED",
 		"reason", reason,
+		"camp", controller.authoritativeCamp(), "movement_side", controller.movementSide,
+		"side_source", controller.movementSideSource,
+		"self_x", self.Position.X, "self_y", self.Position.Y,
 		"team_size", teamSize, "members_here", membersHere,
 		"waited_seconds", int64(waited.Seconds()),
 		"map_id", controller.bot.world.MapTemplateID(),
@@ -1199,162 +1133,17 @@ func (controller *TongKimController) stepRearCampCreateTeam(now time.Time) TaskS
 		PendingOperation: "tong_kim:rear_camp_team_create"}
 }
 
-// [FIX_TK_CAMP_PK 2026-09-04] battlefieldPKModeDue trả lời: cờ PK Chiến
-// Trường của nhân vật có cần gửi không, và muốn mode nào.
-//
-//   - ACTIVE: muốn CAMP, trừ khi server đã xác nhận CAMP (PKModeConfirmed đọc
-//     đúng cờ 3 bit thấp của PLAYER_SYNC — knpc.cpp:5637-5642) hoặc lượt đánh
-//     trả đang giữ cờ (hai bên cùng gửi là đá nhau — cùng luật với
-//     ensureBossPKMode của worldboss).
-//   - Hết trận (campPKConfirmedAt đã đặt từ lần ACTIVE, mode chưa về Practice):
-//     muốn PRACTICE, nhưng chỉ sau floor 185 giây vì server từ chối trả sớm hơn
-//     (kplayerpk.cpp:476, mặc định 180 s).
-//
-// Gọi ở CẢ reconcile lẫn step để hai bên không tự mâu thuẫn (một sự thật, một
-// hàm — bẫy số 2 trong CLAUDE.md §5).
-func (controller *TongKimController) battlefieldPKModeDue(now time.Time) (uint8, bool, string) {
-	if controller == nil || controller.bot == nil || controller.bot.send == nil ||
-		controller.bot.world == nil {
-		return 0, false, ""
-	}
-	self, known := controller.bot.world.Self()
-	if !known || self.ID == 0 {
-		return 0, false, ""
-	}
-	// [FIX_TK_CLOCK_FAIL_OPEN 2026-09-08] Chưa tới giờ thì chưa bật cờ Doanh
-	// Trại — nhưng KHÔNG BIẾT giờ thì vẫn phải bật.
-	//
-	// Đây là cổng đắt nhất trong cả luồng Tống Kim. Chừng nào cờ PK còn ở
-	// Luyện Công thì knpcrelation.cpp:465 trả FALSE cho MỌI cặp người chơi,
-	// tức cả trận không ai đánh được ai. Đo trên log 2026-09-07: tổng
-	// `players_pk_on` = 0 trên 2.848.876 lượt quan sát người chơi trong tệp
-	// 018, và `TONG_KIM_PK_MODE_SENT` chỉ 238 dòng cho 300 nhân vật.
-	//
-	// nativeBattleClockReachedAt trả false cả khi thiếu cửa sổ lịch lẫn khi
-	// đồng hồ server chưa về, nên chốt theo nó là biến một ảnh chụp thiếu
-	// thành "cấm PK suốt trận". Chỉ chặn khi BIẾT CHẮC là chưa tới giờ.
-	if controller.bot.world.MapTemplateID() == tongKimBattleMapID {
-		if reached, clockKnown := controller.nativeBattleClockState(now); clockKnown && !reached {
-			return 0, false, ""
-		}
-	}
-	// [FIX_TK_CAMP_PK_MAP_AUTHORITY 2026-09-08] ĐỨNG TRÊN BẢN ĐỒ CHIẾN TRƯỜNG
-	// LÀ BẰNG CHỨNG ĐỦ, không cần chờ callback nói ACTIVE.
-	//
-	// Chỉ có đúng một đường vào map 1638 và nó đi qua Battle:SignUp, nên vị trí
-	// là sự thật MẠNH HƠN pha do script trả về — pha đó tới theo gói callback,
-	// trễ và có lúc không tới. Bản cũ chốt cứng `phase() == "ACTIVE"`: nhân vật
-	// đã đứng giữa chiến trường mà callback còn kẹt ở ADMISSION/SELECTED thì
-	// không gửi cờ Doanh Trại lần nào, và cả trận không đánh được ai.
-	if controller.phase() == "ACTIVE" ||
-		controller.bot.world.MapTemplateID() == tongKimBattleMapID {
-		if controller.bot.selfDefense != nil &&
-			controller.bot.selfDefense.PKModeConfirmed(gspk.StateCamp) {
-			if controller.campPKConfirmedAt.IsZero() {
-				controller.campPKConfirmedAt = now
-			}
-			return 0, false, ""
-		}
-		if controller.bot.selfDefense != nil && controller.bot.selfDefense.retaliationFresh(now) {
-			return 0, false, ""
-		}
-		mapID := controller.bot.world.MapTemplateID()
-		if mapID != controller.campPKMapID {
-			controller.campPKMapID = mapID
-			controller.campPKAttempts = 0
-			controller.campPKSentAt = time.Time{}
-		}
-		// [FIX_TK_CAMP_PK_NO_CAP 2026-09-08] ĐỨNG TRÊN CHIẾN TRƯỜNG THÌ KHÔNG
-		// CÓ TRẦN, CHỈ CÓ NHỊP CHẬM LẠI.
-		//
-		// Cờ Doanh Trại không phải một việc "thử vài lần rồi thôi": chừng nào
-		// nó chưa bật thì bảng quan hệ của engine xếp mọi người chơi là ĐỒNG
-		// MINH (knpcrelation.cpp:464 — một bên còn Luyện Công là hết địch), tức
-		// nhân vật không đánh được ai suốt trận. Hết trần mà bỏ cuộc là tự khoá
-		// mình.
-		//
-		// Vẫn giữ trần ở NGOÀI map chiến trường: ở đó script bản đồ có quyền
-		// nuốt yêu cầu đổi PK và gửi lại vô hạn chỉ tốn gói.
-		retry := tongKimPKModeRetry
-		onBattleMap := controller.bot.world.MapTemplateID() == tongKimBattleMapID
-		if controller.campPKAttempts >= tongKimPKModeAttempts {
-			if !onBattleMap {
-				return 0, false, ""
-			}
-			retry = tongKimPKModeSlowRetry
-		}
-		if !controller.campPKSentAt.IsZero() && now.Sub(controller.campPKSentAt) < retry {
-			return 0, false, ""
-		}
-		return gspk.StateCamp, true, "tong_kim_pk_camp_due"
-	}
-	// Hết trận: chỉ lo trả cờ khi chính bot đã bật CAMP cho trận này.
-	if controller.campPKConfirmedAt.IsZero() {
-		return 0, false, ""
-	}
-	if !self.HasPKMode || self.PKMode == gspk.StatePractice {
-		// Đã về Luyện Công (server tự trả hoặc người khác gửi): xoá trạng thái
-		// để sự kiện kế tiếp mở vòng mới.
-		controller.campPKConfirmedAt = time.Time{}
-		controller.campPKAttempts = 0
-		controller.campPKSentAt = time.Time{}
-		controller.campPKRestoreAttempts = 0
-		controller.campPKRestoreSentAt = time.Time{}
-		return 0, false, ""
-	}
-	if controller.bot.selfDefense != nil && controller.bot.selfDefense.retaliationFresh(now) {
-		return 0, false, ""
-	}
-	if now.Sub(controller.campPKConfirmedAt) < tongKimPKRestoreFloor {
-		return 0, false, ""
-	}
-	if controller.campPKRestoreAttempts >= tongKimPKRestoreAttempt {
-		return 0, false, ""
-	}
-	if !controller.campPKRestoreSentAt.IsZero() &&
-		now.Sub(controller.campPKRestoreSentAt) < tongKimPKRestoreRetry {
-		return 0, false, ""
-	}
-	return gspk.StatePractice, true, "tong_kim_pk_restore_due"
+// [FIX_PK_CLIENT_OWNERSHIP 2026-09-09] Mode Tống Kim do sự kiện đồng bộ.
+// Không giả lập thao tác chọn CAMP hay tự chọn mode khác lúc hết trận.
+func (controller *TongKimController) battlefieldPKModeDue(_ time.Time) (uint8, bool, string) {
+	return 0, false, ""
 }
 
-// stepBattlefieldPKMode gửi đúng MỘT gói c2s_playerpk_extend cho lượt này.
-// Server trả lời mọi yêu cầu bằng PK_NORMAL_FLAG_SYNC (kplayerpk.cpp:508-518),
-// nên trạng thái xác nhận nằm ở PKModeConfirmed của nhịp sau, không phải ở đây.
-func (controller *TongKimController) stepBattlefieldPKMode(now time.Time, want uint8,
-	reason string) TaskStepResult {
-	packet := gspk.BuildFlag(want)
-	if packet == nil {
-		return TaskStepResult{Status: TaskStatusParked,
-			TriggerReason: "tong_kim_pk_mode_invalid"}
-	}
-	if err := controller.bot.send.Send(packet); err != nil {
-		if SendThrottled(err) {
-			return TaskStepResult{Status: TaskStatusCooldown,
-				TriggerReason:  "tong_kim_pk_mode_throttled",
-				NextEligibleAt: now.Add(tongKimPKModeRetry)}
-		}
-		if want == gspk.StateCamp {
-			controller.campPKAttempts++
-		} else {
-			controller.campPKRestoreAttempts++
-		}
-		return TaskStepResult{Status: TaskStatusFailedRetryable,
-			TriggerReason: "tong_kim_pk_mode_failed", BlockReason: err.Error(),
-			NextEligibleAt: now.Add(tongKimPKModeRetry)}
-	}
-	if want == gspk.StateCamp {
-		controller.campPKSentAt = now
-		controller.campPKAttempts++
-	} else {
-		controller.campPKRestoreSentAt = now
-		controller.campPKRestoreAttempts++
-	}
-	controller.bot.log.Event("TONG_KIM_PK_MODE_SENT", "want", want, "reason", reason,
-		"outbound", true)
-	return TaskStepResult{Status: TaskStatusCooldown,
-		TriggerReason:  "tong_kim_pk_mode_sent",
-		NextEligibleAt: now.Add(tongKimPKModeRetry)}
+// Giữ hàng rào ở biên gửi để một lượt Ready từ trước cũng không đổi mode.
+func (controller *TongKimController) stepBattlefieldPKMode(_ time.Time, _ uint8,
+	_ string) TaskStepResult {
+	return TaskStepResult{Status: TaskStatusNotApplicable,
+		TriggerReason: "tong_kim_server_owns_pk_mode"}
 }
 
 func (controller *TongKimController) tongKimInParty() bool {
@@ -1382,7 +1171,10 @@ func (controller *TongKimController) battlefieldCampHoldReason(now time.Time) st
 	if !known || self.PositionRevision == 0 {
 		return "tong_kim_self_position_unknown"
 	}
-	if tongKimInRearCamp(controller.authoritativeCamp(), mapdata.Point{X: self.Position.X, Y: self.Position.Y}) {
+	if tongKimInRearCamp(controller.battlefieldSide(), mapdata.Point{X: self.Position.X, Y: self.Position.Y}) {
+		// [FIX_TK_REST_ORIGIN 2026-09-09] Đếm từ lần quan sát vào hậu doanh,
+		// không đợi lập đủ PT mới bắt đầu thêm một cửa sổ nghỉ.
+		controller.tongKimGateRestReady(now)
 		return "tong_kim_rear_camp"
 	}
 	if !controller.nativeBattleClockReachedAt(now) {
@@ -1410,7 +1202,7 @@ func (controller *TongKimController) battlefieldCombatHoldReason(now time.Time) 
 	if !known || self.PositionRevision == 0 {
 		return ""
 	}
-	if tongKimInRearCamp(controller.authoritativeCamp(), mapdata.Point{X: self.Position.X, Y: self.Position.Y}) {
+	if tongKimInRearCamp(controller.battlefieldSide(), mapdata.Point{X: self.Position.X, Y: self.Position.Y}) {
 		return "tong_kim_rear_camp"
 	}
 	if reached, clockKnown := controller.nativeBattleClockState(now); clockKnown && !reached {
@@ -1472,7 +1264,7 @@ func (controller *TongKimController) tongKimEngageableTargetNearby(now time.Time
 	// phase6PlanHalt hỏi ĐÚNG câu cần hỏi ở đây — "chân đang chạy, dừng lại
 	// ngay tại đây thì bắn được chưa?" — nên nó bỏ cổng đứng yên mà vẫn giữ
 	// nguyên cổng tầm, cổng ngựa và cổng mục tiêu.
-	plan, status, _ := bot.phase6RotationHaltPlan(bot.snapshots.Capture(bot, now, bot.generation), now)
+	plan, status, _ := bot.phase6EngagementIntent(bot.snapshots.Capture(bot, now, bot.generation), now)
 	if status != TaskStatusReady || plan.Target.ID == 0 {
 		return false
 	}

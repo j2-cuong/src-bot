@@ -4,6 +4,77 @@ Mọi thay đổi file Lua trong `server/Gameserver/script` PHẢI được ghi 
 file nào, sửa gì, vì sao. Nguyên tắc: **không xóa logic — chỉ comment + thêm**,
 mỗi chỗ sửa đánh dấu `[BOT_LUA_EDIT ngày]` để còn điểm backup.
 
+## 2026-09-09 — Tự nhận thưởng Tống Kim cho BOT, mọi trận, chờ tối thiểu10s
+
+Luật cuối cùng của vận hành: bot tự nhận qua Lua, KHÔNG đi/click NPC;
+người chơi thường VẪN bấm NPC. Áp theo native OnClose cho mọi trận11h/21h/23h,
+không dựa mốc21:55 hay chỉ một khung giờ. Sau finalize chờ ít nhất10s, xử lý
+tuần tự khoảng2role/s/GS; đoàn đông sẽ nhận dần, không phát300role cùng frame.
+
+### File và mục đích
+
+- `server/Gameserver/script/mission/battle/mission.lua`: thêm hook sau
+  `AwardPlayerList` và log/`RoundEnd_GS`, trước KickPlayer. Chỉ nhánh trận đã
+  từng ACTIVE mới phát tín hiệu. `NativeRewardReady` chỉ thông báo role có
+  binding bot đúng native run; không tự nhận hộ người chơi thường.
+- `server/Gameserver/script/botai/bot_tongkim.lua`: thêm hàng đợi auto reward,
+  không giữ userdata player qua timer, tra lại ID+tên+native epoch+camp trước
+  khi phát. Dùng battle level từ battle key, không dùng cấp hiện tại sau EXP.
+  Đọc lại task thưởng còn chờ; thiếu túi lùi30s; exception/kết quả chưa rõ thành
+  UNKNOWN và không replay. Cache DONE/UNKNOWN dọn sau6h; fence bền ở DB bot.
+  REWARD dispatch vào queue, không vào luồng NPC/menu. Các hàm cũ giữ để đối
+  chiếu, không còn được dispatch gọi. INSPECT/REWARD cho phép trận ngày trước
+  để xử lý lượt23h/túi đầy qua0h; REGISTER vẫn chỉ ngày hiện tại.
+- `server/Gameserver/script/mission/battle/npc/mubingxiaowei.lua`: comment
+  cổng giờ cứng cũ; giữ kiểm native trận đang ACTIVE, battle key và phe. Người
+  chơi thường vẫn mở menu/Đồng ý; thêm chờ10s theo kết thúc trận. Nếu vừa sang
+  GS khác thiếu cache thời điểm kết thúc, NPC dùng lần đầu thấy pending làm
+  mốc chờ an toàn (có thể chờ thêm10s), không đoán đã đủ thời gian.
+
+Go đi kèm: nhận `BotTongKim:RewardReady`, ghi PENDING theo role+native run
+trước một yêu cầu Lua REWARD; không chọn UI/NPC. Lua giữ delay và rate limit.
+Go chỉ gửi REWARD sau khi nhận callback RewardReady hoặc reason auto_reward_*
+chứng minh Lua mới hỗ trợ queue; Lua cũ chỉ được INSPECT theo hạn một phút,
+tránh gửi sang handler cũ phát ngay không qua delay10s. Đây là kiểm phiên bản
+khả năng, KHÔNG tự nó chứng minh trận trên GS khác đã finalize.
+Chỉ `auto_reward_complete` hoặc empty an toàn trước mutation mới complete
+fence. PENDING sau gián đoạn mà không có bằng chứng đủ phải đối soát/manual,
+không tự báo xong hoặc tự nhận lại. Không có bảo đảm chống crash bằng cache
+Lua; cache chỉ chống reentry và cung cấp bằng chứng trong phiên GS hiện tại.
+
+[FIX_REPORT_SCOPE 2026-09-09] Còn mở khi đổi GS trước kết trận: fallback Query
+CLOSING/QueueAutoReward hiện kiểm mission ACTIVE ở GS hiện tại; việc không
+thấy mission không đủ chứng minh native run ở GS khác đã kết thúc. Đường
+OnClose bình thường có finalize thật, nhưng nhánh dự phòng này chưa được
+chứng minh an toàn cho tình huống liên GS. Chưa sửa thêm gameplay trong lượt
+dọn file/báo cáo; không tuyên bố toàn bộ ngoại lệ nhận thưởng đã khép kín.
+
+### Backup trước sửa
+
+- [bot_tongkim.lua.bak-20260909-native-officer](D:/Soucre/dev_kiemthe/server/Gameserver/script/botai/bot_tongkim.lua.bak-20260909-native-officer)
+- [mubingxiaowei.lua.bak-20260909-native-officer](D:/Soucre/dev_kiemthe/server/Gameserver/script/mission/battle/npc/mubingxiaowei.lua.bak-20260909-native-officer)
+- [mission.lua.bak-20260909-auto-reward](D:/Soucre/dev_kiemthe/server/Gameserver/script/mission/battle/mission.lua.bak-20260909-auto-reward)
+
+Tên hai backup đầu lấy lúc còn phương án NPC, nhưng nội dung là nguyên bản
+TRƯỚC mọi sửa của lượt này. Luật mới đã thay phương án đó bằng auto Lua.
+
+### Đóng gói / xác nhận
+
+[FIX_REPORT_CLEANUP 2026-09-09] Trong quá trình sửa đã đóng gói3file vào
+Sever/ và so SHA256 với nguồn. Sau đó theo yêu cầu dọn build/task, đã xóa các
+thư mục lua-updates-20260909-031923/032105/032622, hai zip032105/032622 và
+helper package-lua-updates.ps1; bỏ nhánh --lua-only khỏi build-loginprobe.bat.
+Không còn gói riêng để tải, không dùng lệnh --lua-only nữa. Giữ
+mission/battle/mission.lua trong đủ bốn danh sách kiểm/copy/hash của build
+đầy đủ (trước đây thiếu file này). Source và ba backup server vẫn còn;
+executable, config và log đang vận hành không bị thay/xóa.
+
+Đã kiểm cú pháp3file bằng luaparse chế độ5.2 (native mission có `break;` từ
+trước, parser5.1 của công cụ không nhận); không sửa token cũ chỉ để chiều
+parser. Đây KHÔNG phải chạy GS. Chưa reload Lua, chưa nhận thưởng trong game.
+Cần dùng đồng bộ bản Go mới và3file Lua. Không tạo/giữ file test mới theo yêu
+cầu vận hành; các test cũ của repo không bị xóa.
+
 ## 2026-09-08 — Tống Kim: lỗi `tonumber` khi kiểm tra ô túi nhận thưởng
 
 **File sửa:** [bot_tongkim.lua:712](D:/Soucre/dev_kiemthe/server/Gameserver/script/botai/bot_tongkim.lua:712), hàm `AwardPendingReward`.

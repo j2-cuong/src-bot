@@ -84,10 +84,6 @@ type Traveler struct {
 	// cú ORG_TRAVEL_MAP_TIMEOUT. Xem tryUnlimitedTeleport.
 	nextTeleportAt time.Time
 
-	// [FIX_TALISMAN_FIGHT_OFF 2026-09-04] Cổng hạ cờ chiến đấu trước khi niệm
-	// Truyền Tống Phù. Xem teleportFightStateGate ở pk_transport.go.
-	fightState teleportFightStateGate
-
 	// [FIX_BHD_TRANSPORT_TRAP 2026-09-07] "Lượt Bạch Hổ Đường có đang chạy
 	// không". Nil nghĩa là chưa nối — coi như KHÔNG chạy. Xem TickTo.
 	baiHuTangRunActive func() bool
@@ -340,16 +336,8 @@ func (t *Traveler) tryUnlimitedTeleport(now time.Time) bool {
 		}
 		t.nextTeleportAt = time.Time{}
 	}
-	// [FIX_TALISMAN_FIGHT_OFF 2026-09-04] Truyền Tống Phù vô hạn đi qua đúng cơ
-	// chế của Càn Khôn Phù: item/class/chuansongfu.lua nTime = 5 giây, cùng bảng
-	// tbEvent huỷ (emEVENT_MOVE/ATTACK/ATTACKED/CHANGEFIGHTSTATE…), và cũng đi
-	// TỨC THÌ khi nFightState == 0. Vòng trước chỉ gắn cổng cho home_return và
-	// task_adapters nên đường này vẫn niệm giữa lúc đang đánh rồi ăn
-	// ORG_TRAVEL_MAP_TIMEOUT — 2 bot bị 12 và 6 lần TELEPORT_TIMEOUT trên log
-	// 03/09/2026. Cùng một hàm quyết định với Bot, không phải bản sao.
-	if t.fightState.blocks(now, t.world, t.send, t.log, true, "org_travel") {
-		return true
-	}
+	// [FIX_TELEPORT_CLIENT_STATE 2026-09-09] Dùng phù rồi chờ xác nhận như
+	// client; giữ timeout/retry hiện có, không dùng FIGHT_OFF để bỏ qua niệm.
 	if t.inventory == nil {
 		return t.waitForTalisman(now)
 	}

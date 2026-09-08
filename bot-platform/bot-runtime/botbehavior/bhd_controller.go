@@ -290,6 +290,10 @@ func (controller *BaiHuTangController) HandleScriptCallback(event gsscript.Callb
 	controller.waitingTask = ""
 	controller.deadline = time.Time{}
 	controller.nextPoll = now.Add(bhdInspectInterval)
+	if callback.Status == "SACRIFICED" {
+		controller.diedInRun = true
+		controller.bot.observePartyActivityLifecycle(now)
+	}
 	if callback.Status == "NOT_NEAR" || callback.Status == "WAIT_BOSS" ||
 		baiHuTangTransferPendingReason(callback.Reason) {
 		// [FIX_BHD_TRANSFER_RACE 2026-09-07] Chuyến chuyển map chưa quan sát
@@ -397,7 +401,7 @@ func (controller *BaiHuTangController) reconcile(id TaskID, context TaskContext)
 			controller.tongKimGateOverrideLogged = false
 		}
 	}
-	if controller.sacrificed() && id != TaskIDFutureBHDExit {
+	if controller.sacrificed() && id != TaskIDFutureBHDExit && id != controller.waitingTask {
 		return taskNotApplicable("bhd_sacrificed_terminal")
 	}
 	if id == TaskIDFutureBHDCreateTeam {
@@ -454,6 +458,12 @@ func (controller *BaiHuTangController) reconcile(id TaskID, context TaskContext)
 			return controller.readyAction(window, "bhd_stranded_state_query", "QUERY")
 		}
 		return taskParked("bhd_server_state_pending")
+	}
+	if controller.partyRetreatRequested() {
+		if id != TaskIDFutureBHDExit {
+			return taskNotApplicable("bhd_party_retreat_owns_movement")
+		}
+		return controller.retreatEvaluation(window, context)
 	}
 	switch id {
 	case TaskIDFutureBHDRegister:
@@ -623,6 +633,9 @@ func (controller *BaiHuTangController) reconcileFloor(window gsactivity.Window,
 			TriggerReason:  "bhd_phase6_combat_active",
 			NextEligibleAt: context.Now.Add(bhdPollInterval), PeriodKey: window.OccurrenceID}
 	}
+	if controller.bot.shouldFollowLeader() {
+		return taskNotApplicable("bhd_member_follows_leader")
+	}
 	return controller.readyAction(window, "bhd_guild_patrol_required", "MOVE_PATROL")
 }
 
@@ -785,6 +798,15 @@ func (controller *BaiHuTangController) step(id TaskID, context TaskStepContext) 
 			TriggerReason: "bhd_admission_rejected", BlockReason: controller.admissionRejectReason}
 	}
 	action := context.State.Result
+	// [FLOW_BHD_PARTY_RETREAT 2026-09-09] Recheck ở biên gửi: tín hiệu
+	// chết của PT có thể vừa đến sau Reconcile. Không phát lại báo danh/patrol.
+	if controller.partyRetreatRequested() && id != TaskIDFutureBHDExit && action != "QUERY" {
+		return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "bhd_party_retreat_owns_movement"}
+	}
+	if action == "EXIT" && !baiHuTangHallMap(controller.bot.world.MapTemplateID()) {
+		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "bhd_exit_requires_hall",
+			NextEligibleAt: context.Now.Add(bhdPollInterval)}
+	}
 	switch action {
 	case "QUERY", "REGISTER_HALL", "ENTER_GATE", "ADVANCE", "EXIT":
 		return controller.sendAction(id, window, action, context.Now)
@@ -797,6 +819,9 @@ func (controller *BaiHuTangController) step(id TaskID, context TaskStepContext) 
 	case "MOVE_COACH":
 		return controller.moveTo(context.Now, mapdata.Point{X: 51520, Y: 101600}, "bhd_coach_move")
 	case "MOVE_PATROL":
+		if controller.bot.shouldFollowLeader() {
+			return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "bhd_member_follows_leader"}
+		}
 		return controller.movePatrol(context)
 	default:
 		return TaskStepResult{Status: TaskStatusCooldown,
@@ -1108,6 +1133,10 @@ func (controller *BaiHuTangController) moveTo(now time.Time, target mapdata.Poin
 		return TaskStepResult{Status: TaskStatusFailedSafe,
 			TriggerReason: reason + "_target_missing"}
 	}
+	if goal, known := controller.bot.mover.Goal(); known && controller.bot.mover.Busy() &&
+		mapdata.Distance(goal, target) > 2*mapdata.CellSize {
+		controller.bot.mover.Stop(now, reason+"_retarget")
+	}
 	if controller.bot.mover.Busy() {
 		controller.bot.mover.Tick(now)
 	} else {
@@ -1188,45 +1217,14 @@ func bhdNear(position gsworld.Position, point mapdata.Point) bool {
 }
 
 func (controller *BaiHuTangController) combatVisible() bool {
-	if controller == nil || controller.bot == nil || controller.bot.world == nil {
+	if controller == nil || controller.bot == nil || controller.bot.snapshots == nil {
 		return false
 	}
-	self, known := controller.bot.world.Self()
-	if !known {
-		return false
-	}
-	for _, entity := range controller.bot.world.Entities() {
-		if entity.ID == self.ID || entity.Dead {
-			continue
-		}
-		if entity.Kind == 0 && bhdCombatTemplates[entity.TemplateID] {
-			return true
-		}
-		// [FIX_BHD_ENGAGE_FIGHTMODE 2026-09-08] BỎ CỔNG FightMode.
-		//
-		// fnEnemy của client (knpcrelation.cpp:275-500) KHÔNG hỏi FightMode ở
-		// bất kỳ nhánh nào — cờ quyết định là PK flag, camp, tổ chức,
-		// m_bProtected và IsFreshPlayer. Đòi FightMode ở đây là dựng một cổng
-		// không có trong engine.
-		//
-		// Và nó là cổng ĐẮT: đo trên log 2026-09-07 tệp 005, chỉ 54,69% người
-		// chơi quanh bot có FightMode ĐƯỢC BIẾT, slot n*_fight=-1 chiếm 48,98%.
-		// Tức gần một nửa số người đi ngang bị coi như không tồn tại, và đội
-		// trưởng chạy tiếp thay vì dừng đánh — trái luật vận hành chốt 08/09
-		// "vừa đi vừa dò địch, có là đánh luôn".
-		if entity.Kind != 1 || controller.bot.phase6PartyMemberNpcID(entity.ID) {
-			continue
-		}
-		if self.TongID != 0 && entity.TongID == self.TongID {
-			continue
-		}
-		return true
-	}
-	return false
+	now := time.Now()
+	snapshot := controller.bot.snapshots.Capture(controller.bot, now, controller.bot.generation)
+	plan, status, _ := controller.bot.phase6EngagementIntent(snapshot, now)
+	return status == TaskStatusReady && plan.Target.ID != 0
 }
-
-// strandedInsideBaiHuTang cho biết task ĐANG XÉT là task thoát và nhân vật đang
-// thật sự đứng trong một bản đồ Bạch Hổ Đường. Xem occurrenceWindow.
 func (controller *BaiHuTangController) strandedInsideBaiHuTang(id TaskID) bool {
 	return id == TaskIDFutureBHDExit && controller != nil && controller.bot != nil &&
 		controller.bot.world != nil && baiHuTangMap(controller.bot.world.MapTemplateID())
@@ -1332,10 +1330,12 @@ func (controller *BaiHuTangController) sacrificed() bool {
 // chuẩn bị báo danh Tống Kim. Task thoát vẫn chạy được vì mọi nhánh chặn đều
 // chừa TaskIDFutureBHDExit.
 func (controller *BaiHuTangController) NoteSelfDeath() {
-	if controller == nil || controller.diedInRun || !controller.ownsOccurrence() {
+	if controller == nil || controller.diedInRun || controller.bot == nil || controller.bot.world == nil ||
+		!baiHuTangMap(controller.bot.world.MapTemplateID()) || !controller.ownsActiveOccurrence() {
 		return
 	}
 	controller.diedInRun = true
+	controller.bot.observePartyActivityLifecycle(time.Now())
 	if controller.bot != nil && controller.bot.log != nil {
 		controller.bot.log.Event("BHD_SELF_DEATH_TERMINAL",
 			"occurrence_id", controller.window.OccurrenceID,

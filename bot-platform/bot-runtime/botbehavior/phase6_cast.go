@@ -92,6 +92,10 @@ func (b *Bot) registerPhase6CastTask() error {
 // Chỉ mở khi phase6FreshCastBlockReason đã đi qua — tức chắc chắn đang đứng yên,
 // không giữ lease di chuyển, không ở vùng an toàn — nên không cắt ngang được
 // hành trình nào.
+// phase6DismountLogInterval tiết chế dòng COMBAT_DISMOUNT_FOR_CAST cho mỗi
+// nhân vật. Một dòng/giây đủ thấy giằng co, và × 300 bot thì không lụt.
+const phase6DismountLogInterval = time.Minute
+
 func (b *Bot) phase6CastNeedsDismount(snapshot ServerSnapshot, now time.Time, reason string) bool {
 	if b == nil || reason != "combat_mounted" || b.mover == nil {
 		return false
@@ -99,14 +103,35 @@ func (b *Bot) phase6CastNeedsDismount(snapshot ServerSnapshot, now time.Time, re
 	if b.mover.FeetCommitted() {
 		return false
 	}
+	// [FIX_MOUNT_THRASH 2026-09-08] KHI ĐỘI TRƯỞNG ĐANG DỜI BÃI, ĐI TRƯỚC ĐÁNH
+	// SAU — KHÔNG GIẰNG CO CON NGỰA.
+	//
+	// Hai làn cùng đòi con ngựa theo hai hướng ngược nhau: FOLLOW_LEADER lên
+	// ngựa để bám đội trưởng, còn làn ra đòn xuống ngựa để thi triển. Không
+	// bên nào biết bên kia tồn tại, nên chúng đổi qua lại theo từng nhịp lịch.
+	//
+	// Số đo trên log 08/09/2026, cửa sổ 20:47:30-20:49:30 (chính lúc đội
+	// trưởng TiêuViêm dời bãi), PT007:
+	//	MỹĐỗToa   57 dòng COMBAT_DISMOUNT_FOR_CAST trong 120 giây
+	//	TiểuYTiên 35 dòng, xen kẽ COMBAT_CAST_SENT và PK_IDLE_* mang
+	//	          movement_owner=FOLLOW_LEADER, mounted nhảy true/false
+	// và cả hai nhân vật đi kèm block_reason=self_not_stably_stationary. Đúng
+	// nguyên văn báo cáo vận hành: "nửa muốn di chuyển, nửa muốn đánh NPC, dẫn
+	// tới lên xuống ngựa, skill thay phiên nhau".
+	//
+	// Ưu tiên đúng là DI CHUYỂN: quái ở bãi cũ sẽ bị bỏ lại sau vài giây, còn
+	// mất đội hình thì phải chạy bộ cả map để bắt lại. Nhường làn cho follow
+	// khi nó ĐANG THẬT SỰ LÁI (giữ lease VÀ mover đang bận) — follow đứng yên
+	// thì không nhường, nếu không lại thành "đứng im vì nhường một task không
+	// chạy" mà FIX_TK_FOLLOW_NOT_RUNNING đã bắt được ở tongkim_movement.go.
+	if b.trainingFollowInTransit(snapshot, now) {
+		return false
+	}
 	if !snapshot.Character.MountedKnown || !snapshot.Character.Mounted {
 		return false
 	}
-	if phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) {
-		return false
-	}
-	target, found := b.phase6RotationTarget(snapshot, now)
-	return found && target.ID != 0
+	plan, status, _ := b.phase6EngagementIntent(snapshot, now)
+	return status == TaskStatusReady && plan.Target.ID != 0 && plan.RequiresDismount
 }
 
 // stepPhase6CastDismount gửi lệnh xuống ngựa rồi trả lượt. Đòn đánh đi ở nhịp
@@ -118,9 +143,24 @@ func (b *Bot) stepPhase6CastDismount(snapshot ServerSnapshot, now time.Time) Tas
 			TriggerReason: "combat_dismount_failed", BlockReason: err.Error(),
 			NextEligibleAt: now.Add(taskPollInterval)}
 	}
-	b.log.Event("COMBAT_DISMOUNT_FOR_CAST",
-		"faction", snapshot.Character.Faction, "route", snapshot.Character.Route,
-		"outbound", true)
+	// [FIX_MOUNT_THRASH 2026-09-08] Dòng này TỪNG NÓI DỐI và nó đã làm lệch cả
+	// một phiên chẩn đoán: nó ghi outbound=true ở MỌI lượt step, trong khi
+	// Mover.Dismount có giãn cách riêng (mountRetryDelay) nên phần lớn lượt
+	// không gửi gói nào. 57 dòng trong 120 giây của MỹĐỗToa vì thế đọc thành
+	// "57 gói xuống ngựa", còn sự thật là 57 lượt QUYẾT ĐỊNH xuống ngựa.
+	//
+	// Nay: tiết chế một dòng mỗi giây cho mỗi nhân vật, và in kèm chủ sở hữu
+	// làn di chuyển để lần sau nhìn một dòng là thấy ngay hai làn đang giằng
+	// co con ngựa hay không.
+	if b.phase6DismountLogAt.IsZero() ||
+		now.Sub(b.phase6DismountLogAt) >= phase6DismountLogInterval {
+		b.phase6DismountLogAt = now
+		b.log.Event("COMBAT_DISMOUNT_FOR_CAST",
+			"faction", snapshot.Character.Faction, "route", snapshot.Character.Route,
+			"movement_owner", b.phase6MovementLeaseOwner(),
+			"mover_busy", b.mover.Busy(),
+			"mounted", snapshot.Character.Mounted, "decision_only", true, "outbound", false)
+	}
 	return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "combat_dismount_pending",
 		BlockReason: "mounted_snapshot_pending", NextEligibleAt: now.Add(taskPollInterval)}
 }
@@ -160,6 +200,10 @@ func (b *Bot) reconcilePhase6Cast(context TaskContext) TaskEvaluation {
 		if b.phase6CastNeedsDismount(snapshot, context.Now, reason) {
 			return taskReady("combat_dismount_for_cast_due")
 		}
+		// [FIX_FIGHT_STATE_DEADLOCK 2026-09-08] Đây là nhánh mà vòng khoá
+		// "cờ tắt -> chiêu bị nuốt -> cách ly chữ ký -> không tới biên gửi"
+		// đi qua. Xem ensureCombatFightStateWhenEngaging.
+		b.ensureCombatFightStateWhenEngaging(snapshot, context.Now)
 		b.phase6LogPKIdle(snapshot, context.Now, "cast_plan", reason)
 		return TaskEvaluation{Status: status, TriggerReason: "combat_cast_guard", BlockReason: reason}
 	}
@@ -207,7 +251,15 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 		}
 	}
 	if terminal, exists := b.phase6CastFSM.TakeTerminal(); exists {
-		return b.finishPhase6CastTerminal(context.Now, terminal)
+		result := b.finishPhase6CastTerminal(context.Now, terminal)
+		if terminal.Kind != gscombat.CastTerminalReceipt || result.Status != TaskStatusCooldown ||
+			result.NextEligibleAt.After(context.Now) {
+			return result
+		}
+		// [FIX_COMBAT_TERMINAL_CONTINUE 2026-09-09] ACK đã giải quyết và
+		// mọi hạn cũ đã tới: xét tối đa MỘT đòn mới trong cùng lượt. Phải bỏ
+		// cache vì CD/cách ly/no-effect vừa đổi mà snapshot revision chưa đổi.
+		b.phase6CombatPlanCache = phase6CombatPlanCache{}
 	}
 	if reason := b.phase6FreshCastBlockReason(snapshot, context.Now); reason != "" {
 		return TaskStepResult{Status: TaskStatusParked, TriggerReason: "combat_context_blocked",
@@ -228,6 +280,10 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 		if b.phase6CastNeedsDismount(snapshot, context.Now, reason) {
 			return b.stepPhase6CastDismount(snapshot, context.Now)
 		}
+		// [FIX_FIGHT_STATE_DEADLOCK 2026-09-08] Bản sao thứ hai của cùng lối
+		// thoát: step cũng phải mở được vòng khoá, vì reconcile có thể trả
+		// Cooldown (một trạng thái ỔN ĐỊNH) mà không gọi lại chính nó.
+		b.ensureCombatFightStateWhenEngaging(snapshot, context.Now)
 		// [FLOW_LOG 2026-09-05] Đang MUỐN đánh mà bị chặn: lý do đưa vào log
 		// flow (throttle 5s) để debug "thấy mà sao không đánh". Riêng
 		// NotApplicable+no_driver là idle thuần (không có gì quanh bot) — bỏ
@@ -261,6 +317,16 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	// Xem ensureCombatFightState: luật engine knpc.cpp:2666, và số đo 85,2%
 	// vào đòn khi cờ đã bật so với 60,4% khi bot chưa biết cờ.
 	b.ensureCombatFightState(context.Now)
+	// [FIX_CAST_FIGHT_ACK 2026-09-09] DoSkill của CLIENT (knpc.cpp:2762)
+	// kiểm cờ trước SendClientCmdSkill. Gửi yêu cầu bật không phải bằng chứng
+	// đã bật: chờ sync khi biết chắc cờ tắt, không tạo cast/timeout/cách ly.
+	// Đường ensure nằm TRƯỚC cổng này để việc chờ không tự khóa lối mở cờ.
+	if self, known := b.world.Self(); known && self.HasFightMode && !self.FightMode {
+		b.phase6LogPKIdle(snapshot, context.Now, "fight_state", "fight_mode_off")
+		return TaskStepResult{Status: TaskStatusCooldown,
+			TriggerReason: "combat_fight_state_pending", BlockReason: "fight_mode_off",
+			NextEligibleAt: context.Now.Add(taskPollInterval)}
+	}
 	signature := gscombat.CastSignature{
 		Generation: snapshot.Character.CombatGeneration, LauncherID: snapshot.Character.NpcID,
 		SkillID: plan.SkillID, TargetNpcID: plan.Target.ID, MpsX: -1, MpsY: int32(plan.Target.ID),
@@ -311,7 +377,9 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 				"budget_retry_at", throttle.RetryAt.UTC().Format(time.RFC3339Nano),
 				"bot_retry_at", retryAt.UTC().Format(time.RFC3339Nano), "outbound", false)
 			return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "cast_cost_throttled",
-				BlockReason: "gs_combat_cost_budget", NextEligibleAt: retryAt,
+				// [FIX_COST_FALLBACK_SCOPE 2026-09-09] Hạn chỉ thuộc chiêu bị
+				// chặn; nhịp kế phải được thử chiêu khác thay vì ngủ cả nhân vật.
+				BlockReason: "gs_combat_cost_budget", NextEligibleAt: context.Now.Add(combatDecisionInterval),
 				PeriodKey: phase6CastPeriod(signature), Result: "skill_deferred_fallback"}
 		}
 		if SendThrottled(err) {
@@ -403,7 +471,7 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 	if latency, ok := b.phase6TargetInRangeLatency(attempt.Signature.TargetNpcID, sentAt); ok {
 		inRangeLatencyMS = latency.Milliseconds()
 	}
-	b.log.Event("COMBAT_CAST_SENT",
+	b.log.Event("COMBAT_CAST_SENT", append([]any{
 		"attempt_id", attempt.ID, "driver", plan.Driver,
 		"skill_id", plan.SkillID, "skill_level", plan.SkillLevel,
 		"target_npc_id", attempt.Signature.TargetNpcID, "combat_generation", attempt.Signature.Generation,
@@ -440,7 +508,7 @@ func (b *Bot) stepPhase6Cast(context TaskStepContext) TaskStepResult {
 		"self_mana", phase6SelfMana(b.world),
 		"self_mana_max", phase6SelfManaMax(b.world),
 		"skill_cost", phase6SkillCost(int32(plan.SkillID), plan.SkillLevel),
-		"anti_bot_key_zero", true, "outbound", true)
+		"anti_bot_key_zero", true, "outbound", true}, pkTraceFields(b.world)...)...)
 	b.pkTraceNoteCast(attempt.Signature.TargetNpcID, attempt.Signature.SkillID, sentAt)
 	b.logFirstReaction(plan, inRangeLatencyMS, context.Now)
 	return TaskStepResult{

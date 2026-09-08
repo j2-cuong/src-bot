@@ -115,10 +115,13 @@ const (
 	youlongGrantWait
 	youlongLeaveSend
 	youlongLeaveWait
+	youlongTravelTown
 )
 
 func (phase youlongPhase) String() string {
 	switch phase {
+	case youlongTravelTown:
+		return "PREPARE_TOWN"
 	case youlongInspectSend:
 		return "INSPECT_LEDGER"
 	case youlongInspectWait:
@@ -142,6 +145,8 @@ func (phase youlongPhase) String() string {
 
 func parseYoulongPhase(value string) (youlongPhase, bool) {
 	switch strings.TrimSpace(value) {
+	case "PREPARE_TOWN":
+		return youlongTravelTown, true
 	case "", "IDLE":
 		return youlongIdle, true
 	case "INSPECT_LEDGER":
@@ -266,7 +271,7 @@ func YoulongTaskDefinition() TaskDefinition {
 		RequiredSnapshots:   []SnapshotKind{SnapshotLogin, SnapshotCharacter},
 		RecheckSnapshots:    []SnapshotKind{SnapshotInventory, SnapshotServerTime},
 		EventConflictPolicy: EventConflictAllow,
-		RequiredLeases:      []LeaseKind{LeaseAction, LeaseMovement, LeaseItem},
+		RequiredLeases:      []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog},
 		WatchdogTimeout:     youlongWatchdogTimeout,
 		Description:         "run one Youlong room visit and credit the day's rewards",
 	}
@@ -494,47 +499,8 @@ func (controller *YoulongController) Reconcile(context TaskContext) TaskEvaluati
 			return youlongEvaluation(TaskStatusDoneForPeriod, "youlong_daily_budget_spent", "",
 				time.Time{}, day)
 		}
-		// THÀNH PHỐ NGÕ CỤT PHẢI KẾT THÚC, KHÔNG ĐƯỢC THỬ LẠI MÃI.
-		//
-		// Kiểm lại từ chính cấu hình máy chủ, không từ tài liệu
-		// (Gamecenter/setting/worldset.txt cột GAMESVR_SET_9 + youlongmibao_mapid.txt):
-		// 28 map Du Long 1665–1692 chia đúng 4 map cho mỗi GS1..GS7, GS8 và GS9
-		// không nhận map nào; mà map 8 (Ba Lăng Huyện) và map 22 (Thiên Vương
-		// Bang) là hai thành phố DUY NHẤT nằm trên GS8. Mọi thành phố còn lại
-		// (1..7, 23..29) đều nằm trên một GS có map Du Long.
-		//
-		// Vì Battle/tbYouManager:FindMap chỉ nhận map thoả SubWorldID2Idx >= 0 —
-		// tức map phải nằm trên CHÍNH GameServer nhân vật đang đứng — nhân vật
-		// trú ở map 8 bị từ chối VĨNH VIỄN, không phải vì hết chỗ.
-		//
-		// Bản trước biết điều đó (nó ghi hẳn YOULONG_TOWN_HAS_NO_ROOMS kèm gợi ý
-		// "doi thanh pho xuat phat") nhưng vẫn chỉ lùi hạn rồi thử lại, nên
-		// nhiệm vụ không bao giờ rời trạng thái "đang dở". Hậu quả KHÔNG dừng ở
-		// Du Long: nó là một cổng tiến trình cá nhân, nên luyện cấp bị chặn bằng
-		// training_admission_invalid:personal_progression_pending_YOULONG_FAST_COMPLETE
-		// và DAILY_BLESSING_PRAY bị park bằng
-		// item_workflow_owned_by:YOULONG_FAST_COMPLETE.
-		//
-		// Đo trên log 02/09/2026: 18 nhân vật của ba PT (PT008, PT098, PT128)
-		// đứng nguyên ở map 8 suốt phiên với 0 dòng TRAINING_SPOT_PLAN — đúng
-		// "một đám bang Hắc Minh ở tiền trang Ba Lăng Huyện mà không làm gì
-		// luôn" (mục 6) và "VânSơn không đi du long luôn" (mục 5).
-		//
-		// Chốt theo HomeMapID chứ không theo map đang đứng: câu hỏi là "chỗ xuất
-		// phát của nhân vật này có cửa không", và nó phải trả lời được cả khi
-		// nhân vật đang ở bãi luyện cấp — nếu không thì mỗi lần về thành lại thử
-		// lại từ đầu.
-		if name, dead := youlongTownHasNoRooms(controller.homeTownMapID()); dead {
-			controller.markDeadEndTown(day, name)
-			// [FIX_YOULONG_DAY_LATCH 2026-09-06] Cùng lý do như nhánh hết ngân
-			// sách: thành phố không có cửa Du Long là câu trả lời CUỐI cho ngày
-			// hôm nay, nên chuỗi theo giờ phải được mở. Không chốt doneFor ở đây
-			// thì nhân vật trú ở map 8/22 vĩnh viễn không check hành trang và
-			// không cường hóa được — đúng lỗi cũ, chỉ đổi nguyên nhân.
-			controller.finishDay(day, "home_town_has_no_rooms")
-			return youlongEvaluation(TaskStatusDoneForPeriod, "youlong_home_town_has_no_rooms",
-				"", time.Time{}, day)
-		}
+		// [FIX_YOULONG_TOWN_ROUTE 2026-09-09] Không có phòng tại thành nhà
+		// thì đi thành hỗ trợ; tuyệt đối không chốt done khi chưa vào Du Long.
 	}
 	if controller.phase != youlongIdle {
 		return youlongEvaluation(TaskStatusReady,
@@ -561,7 +527,18 @@ func (controller *YoulongController) Step(context TaskStepContext) TaskStepResul
 	}
 	controller.rollDay(day)
 
+	// [FIX_YOULONG_TOWN_ROUTE 2026-09-09] Chỉ chuẩn bị nơi vào trước lệnh
+	// mới; wait/credit/leave vẫn giải quyết biên nhận và phòng cũ như trước.
+	if controller.doneFor != day && (controller.phase == youlongIdle ||
+		controller.phase == youlongInspectSend || controller.phase == youlongEnterSend ||
+		controller.phase == youlongTravelTown) {
+		if result, ready := controller.prepareTown(context, day); !ready {
+			return result
+		}
+	}
 	switch controller.phase {
+	case youlongTravelTown:
+		return controller.stepInspect(now, day)
 	case youlongIdle:
 		if controller.doneFor == day {
 			return youlongStep(TaskStatusDoneForPeriod, "youlong_day_complete", "",
@@ -660,7 +637,7 @@ func (controller *YoulongController) Restore(checkpoint YoulongCheckpoint, _ uin
 
 func (controller *YoulongController) stepInspect(now time.Time, day string) TaskStepResult {
 	if controller.bot != nil {
-		if reason := controller.bot.youlongAdmissionBlock(); reason != "" {
+		if reason := controller.bot.youlongAdmissionBlock(now); reason != "" {
 			return youlongStep(TaskStatusCooldown, "youlong_inspect_admission_wait",
 				reason, now.Add(taskPollInterval), day, nil)
 		}
@@ -733,7 +710,7 @@ func (controller *YoulongController) stepInspectWait(now time.Time, day string) 
 
 func (controller *YoulongController) stepEnter(now time.Time, day string) TaskStepResult {
 	if controller.bot != nil {
-		if reason := controller.bot.youlongAdmissionBlock(); reason != "" {
+		if reason := controller.bot.youlongAdmissionBlock(now); reason != "" {
 			return youlongStep(TaskStatusCooldown, "youlong_enter_admission_wait",
 				reason, now.Add(taskPollInterval), day, nil)
 		}
@@ -1360,7 +1337,7 @@ const youlongRetryJitterRatio = 0.4
 
 func (controller *YoulongController) deferRetry(now time.Time, reason string) {
 	delay := youlongRetryDelay
-	if strings.Contains(reason, youlongJoinRejectedDetail) {
+	if strings.Contains(reason, youlongJoinRejectedDetail) || strings.Contains(reason, "entry_guard_rejected") {
 		controller.rejectStreak++
 		// Nhân đôi theo số lần bị từ chối liên tiếp, chặn trên ở
 		// youlongRejectBackoffCap.
@@ -1436,7 +1413,7 @@ func youlongEvaluation(status TaskStatus, reason, block string, next time.Time,
 	return TaskEvaluation{
 		Status: status, TriggerReason: reason, BlockReason: block,
 		NextEligibleAt: next, PeriodKey: period,
-		RequiredLeases: []LeaseKind{LeaseAction, LeaseMovement, LeaseItem},
+		RequiredLeases: []LeaseKind{LeaseAction, LeaseMovement, LeaseItem, LeaseDialog},
 	}
 }
 

@@ -1273,12 +1273,14 @@ func (o *Onboarder) tickSignet(now time.Time) {
 func (o *Onboarder) startHorse(now time.Time) {
 	if o.bestHorseAlreadyAvailable() {
 		o.log.Event("ONBOARD_HORSE_SKIP", "reason", "better_horse_already_available")
+		o.closeHorseStage("better_horse_already_available")
 		o.startEquip(now)
 		return
 	}
 	reins, ok := o.inventory.Find(MysticReins...)
 	if !ok || !gsitem.IsBagRoom(reins.Room) {
 		o.log.Event("ONBOARD_HORSE_SKIP", "reason", "no_reins")
+		o.closeHorseStage("no_reins")
 		o.startEquip(now)
 		return
 	}
@@ -1414,7 +1416,30 @@ func (o *Onboarder) abandonHorse(now time.Time, closeDialog bool, reason string,
 func (o *Onboarder) finishAbandonHorse(now time.Time, reason string, keyValues ...any) {
 	fields := append([]any{"state", o.state.name(), "reason", reason}, keyValues...)
 	o.log.Event("ONBOARD_HORSE_SKIPPED", fields...)
+	o.closeHorseStage(reason)
 	o.startEquip(now)
+}
+
+// [FIX_HORSE_COMPLETION_EVIDENCE 2026-09-09] Các lối tắt phải đối soát ngựa
+// đã có với inventory; timeout/không có dây cương không tự đóng bước một lần.
+func (o *Onboarder) closeHorseStage(reason string) {
+	if o == nil || o.role == "" || o.inventory == nil {
+		return
+	}
+	// [FIX_HORSE_COMPLETION_EVIDENCE 2026-09-09] Timeout/không có dây
+	// cương không phải ACK nhận ngựa. Chỉ đóng fence khi túi/trang bị chứng minh.
+	items := o.inventory.Snapshot()
+	proven := wornHorseAvailability(items).state == horseAvailabilityEquipped
+	if !proven && o.character != nil {
+		_, proven, _ = bestEligibleBagHorse(items, characterFor(o.character.State()), o.craftCatalog)
+	}
+	if !proven {
+		return
+	}
+	gameStateMarkPermanent(o.role, "horse_done")
+	gameStateCompleteFenceRole(o.role, gameStateFenceHorse)
+	o.log.Event("ONBOARD_HORSE_STAGE_CLOSED", "reason", reason,
+		"fence", gameStateFenceHorse)
 }
 
 // bagHorseCount đếm số ngựa đang nằm trong túi.
@@ -3317,8 +3342,7 @@ func (o *Onboarder) notePermanentStage(previous, next onboardState) {
 		gameStateMarkPermanent(o.role, "signet_done")
 		gameStateCompleteFenceRole(o.role, gameStateFenceSignet)
 	case onboardHorseWait:
-		gameStateMarkPermanent(o.role, "horse_done")
-		gameStateCompleteFenceRole(o.role, gameStateFenceHorse)
+		o.closeHorseStage("horse_wait_finished")
 	case onboardEquip:
 		gameStateMarkPermanent(o.role, "newbie_gear_done")
 		gameStateCompleteFenceRole(o.role, gameStateFenceGear)

@@ -1,6 +1,7 @@
 package botbehavior
 
 import (
+	"math"
 	"math/rand"
 	"strings"
 	"time"
@@ -111,7 +112,8 @@ type Follower struct {
 	//
 	// Nó CHỈ đóng nhánh vượt map (recall/niệm phù). Nhánh cùng map vẫn chạy:
 	// đó là hành vi vận hành yêu cầu trong Tống Kim và Bạch Hổ Đường.
-	transportRestricted bool
+	transportRestricted  bool
+	sameMapRecallAllowed bool
 	// leaderNear tạo hysteresis cho việc lên/xuống ngựa: sau khi đã tới gần, đội
 	// trưởng phải ra khỏi một vòng rộng hơn mới khiến bot lên ngựa đuổi tiếp.
 	leaderNear bool
@@ -374,7 +376,7 @@ func (f *Follower) Tick(now time.Time) bool {
 		f.followSameMap(now, leaderName, true)
 		return true
 	}
-	if leaderMapID != selfMapID {
+	if leaderMapID != selfMapID || f.sameMapRecallDue(now) {
 		// [FIX_TK_FOLLOW_LEADER 2026-09-05] Sự kiện cấm phù thì buông hẳn quyền
 		// điều khiển, đừng niệm và cũng đừng giữ làn. Đội trưởng ở map khác
 		// giữa Tống Kim nghĩa là nó vừa chết hoặc vừa ra khỏi trận; lối về đúng
@@ -390,7 +392,11 @@ func (f *Follower) Tick(now time.Time) bool {
 			f.refreshTeamInfo(now, "leader_name_unknown")
 			return true
 		}
-		f.recall(now, leaderName, "khác map",
+		reason := "khác map"
+		if leaderMapID == selfMapID {
+			reason = "mất dấu cùng map"
+		}
+		f.recall(now, leaderName, reason,
 			"leader_map", leaderMapID, "self_map", selfMapID)
 		return true
 	}
@@ -1303,6 +1309,9 @@ func (b *Bot) followLeaderYieldsToEngagedCombat(snapshot ServerSnapshot, now tim
 	if b == nil || b.world == nil {
 		return false
 	}
+	if b.trainingFollowInTransit(snapshot, now) {
+		return false
+	}
 	// Đang rút lui vì sắp chết thì chỗ đứng do phase6Survival quyết định.
 	if b.phase6SurvivalBlocksCombat(snapshot, now) {
 		return false
@@ -1314,6 +1323,14 @@ func (b *Bot) followLeaderYieldsToEngagedCombat(snapshot ServerSnapshot, now tim
 	target, found := b.phase6RotationTarget(snapshot, now)
 	if !found || target.ID == 0 {
 		return false
+	}
+	// [FIX_EXECUTABLE_COMBAT_INTENT 2026-09-09] Không nhả Follow chỉ vì
+	// thấy địch trong tầm nhưng toàn bộ chiêu còn CD/thiếu mana/bị cách ly.
+	if !b.phase6CombatAttemptPending() {
+		plan, status, _ := b.phase6EngagementIntent(snapshot, now)
+		if status != TaskStatusReady || plan.Target.ID != target.ID {
+			return false
+		}
 	}
 	// Cùng một thước với cổng ra đòn (90% tầm chiêu): nhường làn ở 100% tầm mà
 	// tay chỉ bắn ở 90% là nhân vật đứng chết ở vành ngoài không làm gì cả.
@@ -1330,4 +1347,90 @@ func (b *Bot) followLeaderYieldsToEngagedCombat(snapshot ServerSnapshot, now tim
 	}
 	return phase6DistanceSquared(self.Position, anchor) <=
 		phase6DistanceSquaredLimit(uint32(b.phase6MoveLeashRadius(snapshot, now)))
+}
+
+// [FIX_FOLLOW_TRANSIT_OWNER 2026-09-09] Quái ven đường không được giành chân
+// khi member còn đang đuổi đội trưởng tới bãi. Dùng vị trí hiện tại và vành
+// đội hình, không dùng Busy sau khi combat đã Stop (lúc đó luôn là false).
+// PK sự kiện/tự vệ giữ nguyên quyền ưu tiên; tới gần leader thì lại đánh ngay.
+func (b *Bot) trainingFollowInTransit(snapshot ServerSnapshot, now time.Time) bool {
+	if b.radarWhileMoving() {
+		return false
+	}
+	if b != nil && b.worldBoss != nil && b.worldBoss.OwnsMovement(now) &&
+		b.worldBoss.TravellingToBoss(snapshot) {
+		return true
+	}
+	if b == nil || b.follower == nil || b.training == nil || !b.training.HasTrainingAssignment() ||
+		!b.shouldFollowLeader() || b.phase6PriorityCombatOwner(now) || !snapshot.Character.PositionKnown {
+		return false
+	}
+	if b.selfDefense != nil && b.selfDefense.retaliationFresh(now) {
+		return false
+	}
+	if b.training.admission.valid && !b.training.admission.selfLeader &&
+		!b.training.followerRallyReady(now) && !b.training.followerAtLeaderPost(now) {
+		return true
+	}
+	leader, visible := b.follower.visibleLeader(now)
+	if !visible {
+		return b.mover != nil && b.mover.Busy() &&
+			b.phase6MovementLeaseOwner() == string(TaskIDFollowLeader)
+	}
+	selfPoint := mapdata.Point{X: snapshot.Character.Position.X, Y: snapshot.Character.Position.Y}
+	leaderPoint := mapdata.Point{X: leader.Position.X, Y: leader.Position.Y}
+	slack := max(16.0, min(b.follower.config.ArriveRadius, float64(mapdata.CellSize)))
+	formationRadius := max(b.follower.config.FollowDistance, formationCombatStandoff) +
+		math.Abs(b.follower.lateral) + 2*slack
+	if mapdata.Distance(selfPoint, leaderPoint) > formationRadius {
+		return true
+	}
+	if !leader.Moving() {
+		return false
+	}
+	// Leader đang di chuyển: hỏi đúng slot và hysteresis như followSameMap,
+	// tránh khe gần leader nhưng Follow vẫn đuổi còn combat đã giành ngựa.
+	distance := b.follower.config.FollowDistance
+	if b.follower.combatActive && b.follower.combatRadius > uint32(distance) {
+		distance = min(float64(b.follower.combatRadius), formationCombatStandoff)
+	}
+	slot := b.follower.formationPointAtDistance(selfPoint, leaderPoint,
+		mapdata.Point{X: int32(leader.DeltaX), Y: int32(leader.DeltaY)}, mapdata.Point{}, true, distance, 0)
+	if b.mover != nil {
+		if fixed, reachable := b.mover.normalizedNearbyDestination(b.world.MapTemplateID(), slot, max(slack, distance/2)); reachable {
+			slot = fixed
+		}
+	}
+	gap := mapdata.Distance(selfPoint, slot)
+	return !(gap <= slack || b.follower.leaderNear && gap <= 2*slack)
+}
+
+func (f *Follower) atLeaderPost(now time.Time) bool {
+	if f == nil || !f.leaderNear || f.world == nil {
+		return false
+	}
+	leader, known := f.visibleLeader(now)
+	self, selfKnown := f.world.Self()
+	if !known || !selfKnown || leader.Dead || leader.Reviving {
+		return false
+	}
+	radius := max(f.config.FollowDistance, formationCombatStandoff) + math.Abs(f.lateral) +
+		2*max(16.0, min(f.config.ArriveRadius, float64(mapdata.CellSize)))
+	return mapdata.Distance(mapdata.Point{X: self.Position.X, Y: self.Position.Y},
+		mapdata.Point{X: leader.Position.X, Y: leader.Position.Y}) <= radius
+}
+
+// [FLOW_REVIVE_FOLLOW_RECALL 2026-09-09] Mất dấu ở cùng map có thể phù,
+// chỉ train/boss, giữ cooldown/fail-cap của recall và cấm phù TK/BHD.
+func (f *Follower) sameMapRecallDue(now time.Time) bool {
+	if f == nil || !f.sameMapRecallAllowed || f.transportRestricted || f.world == nil ||
+		f.team == nil || f.blindSince.IsZero() || now.Sub(f.blindSince) < 10*time.Second ||
+		f.teleportFail >= followTeleportFailCap {
+		return false
+	}
+	if _, seen := f.visibleLeader(now); seen {
+		return false
+	}
+	leaderMap, name, known := f.team.LeaderMapID()
+	return known && name != "" && leaderMap != 0 && leaderMap == uint32(f.world.MapIndex())
 }

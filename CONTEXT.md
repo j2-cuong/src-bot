@@ -27,10 +27,12 @@ PT)** → snapshot → progression → scheduler.Reconcile → làn chiến đ�
 UserName/Password/Database) — cùng port, cùng user/pass với DB server.
 Env `BOT_GS_INI` khai báo đường dẫn ini (thiếu thì tự quét thư mục Gameserver).
 
-**DB tự tạo:** `wsjx_botstate` (utf8mb4) + 12 bảng, idempotent:
+**DB tự tạo:** `wsjx_botstate` (utf8mb4) + 13 bảng, idempotent:
 `bot_config`, `kin`, `kin_member`, `kin_friend`, `tong`, `tong_kin`,
 `state_permanent`, `state_monthly`, `state_daily`, `state_hourly`,
-`pending_op`, `activity_schedule`.
+`pending_op`, `activity_schedule`, `state_party_activity`.
+`state_party_activity` được thêm trong source09/09 cho tín hiệu PT liên shard;
+chưa apply/kiểm chứng migration này trên DB vận hành trong phiên agent.
 
 ### ⚠️ 2.0 MySQL của server là 5.5.15 — bốn ràng buộc BẮT BUỘC
 
@@ -194,10 +196,17 @@ hình chạy session key 0 (solo).
 | Buff thời hạn | `timed_buff` | phase6 buff (refresh theo ExpiresAt) |
 
 Bộ luồng theo hoạt động: Tống Kim = aura+follow+pk_team+scan+timed_buff,
-KHÔNG phù nào, cấm đánh trên ngựa. Săn Boss = bộ trên + càn khôn phù lên cùng
+KHÔNG phù nào, đánh trên ngựa theo bốn hệ đã chốt09/09. Săn Boss = bộ trên + càn khôn phù lên cùng
 leader, đi tới boss không PK, tới nơi ưu tiên người rồi boss. BHD = bộ trên,
 cấm truyền tống/càn khôn, chỉ xa phu về thôn. Train/idle = aura+follow+
 pk_single+self_defense+scan+timed_buff, thoáng mọi loại di chuyển.
+
+**Luật mới09/09:** TK/BHD radar luôn chạy trên đường; có đòn khả thi thì
+giao chiến, hết địch tiếp luồng di chuyển của hoạt động. Train/boss tới điểm
+mới đánh; leader không chờ tập hợp để mở combat. Member luôn Follow. Chỉ
+1:1 Đao Thiếu,3:2 Tụ Tiễn,5:2 Nga My Kiếm,11:1 Chùy Minh được giữ ngựa khi
+đánh; HorseLimit của từng chiêu vẫn là rào riêng. Mask ngựa cũ của DB traffic
+TK/BHD được chuẩn hóa theo luật này, không sửa DB vận hành bằng tay.
 
 ### 5.3 Log flow — debug được toàn bộ bằng log
 
@@ -276,11 +285,10 @@ mỗi thay đổi hành trang sinh thêm vòng xin ảnh chụp).
   3. dùng thẳng tài khoản trong config server.
   Log: `ACCOUNT_DB_SOURCE source="env"|"server_ini"`, `DB_AUTOPROVISION_OK`,
   `DB_AUTOPROVISION_SKIPPED` + `DB_AUTOPROVISION_HINT`.
-- `BOT_LOG_ROLE_NAMES` — **[PK_TRACE_FULL 2026-09-07]** mặc định tắt. `true` mở
-  khoá TÊN nhân vật/tài khoản trong log (mọi khoá tên vốn ghi thành
-  `redacted`). Bật khi cần đọc log PK theo tên; `char_id` vẫn có trên mọi dòng
-  nên tắt cờ vẫn lần được một nhân vật suốt phiên. Đã nằm trong allowlist nhờ
-  tiền tố `BOT_LOG_`.
+- `BOT_LOG_ROLE_NAMES` — **[FIX_LOG_ROLE_PRIVACY 2026-09-09]** mặc định bật
+  TÊN NHÂN VẬT (`role_name` cạnh `char_id`). `false` ẩn tên khi chia sẻ log.
+  Account và các trường credential luôn che, độc lập cờ tên role. Đã có trong
+  allowlist `tools/loginprobe/main.go` nhờ tiền tố `BOT_LOG_`; không thêm env.
 - **Cờ dòng lệnh `--gs-ini <đường dẫn>`** (alias `--server-config`) — ưu tiên
   CAO NHẤT cho nguồn ini, trên cả `BOT_GS_INI`. AutoStart tự truyền
   `GS<serverId>servercfg.ini` khi khởi động bot.
@@ -389,6 +397,18 @@ Log liên quan: `GAMESTATE_DB_SOURCE`, `GAMESTATE_SCHEDULE_SEED_OK`, `PHASE7_SCH
 16. [FIX_PENDING_COMPLETED_GUARD 2026-09-05]: BeginOp rejects a fence already marked COMPLETED; recovery must reconcile server evidence before any one-shot action.
 17. [GAMESTATE_KIN_FRIEND_CACHE 2026-09-05]: Kin cache hydrates kin_friend rows and Kin returns defensive copies, preserving friendship state across restart without map races.
 18. [FIX_PURGE_KIN_FRIEND 2026-09-05]: Nameserver purge removes deleted roles from both kin_friend.role_name and kin_friend.friend_role, including the in-memory friend sets.
+
+19. [GAMESTATE_PARTY_ACTIVITY 2026-09-09]: Tín hiệu rút BHD/chết-hồi sinh/đã
+    tới boss lưu cache + queue MySQL theo PT/native run, merge monotone. Poll
+    1s/shard có thêm độ trễ queue/DB; không phải đồng bộ tức thì. Migration
+    MySQL5.5 và khôi phục khi kill-process cần kiểm game/DB thật; chưa triển
+    khai trong phiên agent. Fence thưởng UNKNOWN cần đối soát, không replay.
+20. [FIX_REPORT_SCOPE 2026-09-09]: Nhánh dự phòng thưởng khi đổi GS trước
+    kết trận chưa chứng minh positive-finalized của native run ở GS khác.
+    Không lấy “không có mission ACTIVE trên GS hiện tại” làm bằng chứng toàn
+    trận đã xong. Luồng OnClose bình thường có mốc finalize; ngoại lệ liên GS
+    còn mở, xem báo cáo GPT-report mục giới hạn. Chưa sửa thêm gameplay trong
+    lượt chỉ dọn file/hoàn thiện báo cáo.
 
 ## 2026-09-05 - Follow-up verification after GLM core rewrite
 
@@ -1027,3 +1047,188 @@ chiêu.
    reason=db_record_says_done_but_server_evidence_says_pending` cho thấy đường
    "bằng chứng server thắng chốt DB" đang gánh đúng ca đó. Nếu vận hành muốn dọn
    sạch cả nhóm này thì phải chốt luật khác (mục 1 của đợt 06/09 vẫn mở).
+
+## 2026-09-08 (tối) — Đợt sửa theo log 20:34–21:07 + DB thật (300 bot)
+
+**Hiệu chỉnh 09/09:** mục này là lịch sử điều tra. Nhận định "mặc định Đồ Sát",
+"Luyện Công không bị Đồ Sát đánh" và "wait_battle_start chứng minh đã ra hậu"
+không đúng; bản vá PK nền đã bỏ. Xem mục 09/09 bên dưới và báo cáo 17 role.
+
+Nguồn số: 5 tệp log đã xoay vòng (`bots-...-010` → `-013` + bản đông lạnh của
+`bots.log`), DB `wsjx_botstate`, và `old_src` (engine client). Mọi con số dưới
+đây đo được, không suy đoán.
+
+### 7.1 Vòng khoá cờ chiến đấu ↔ cách ly chữ ký chiêu (gốc của "đứng im")
+
+Chuỗi nhân quả, mỗi mắt có số đo:
+
+| Mắt xích | Bằng chứng |
+|---|---|
+| `m_FightMode == 0` | 90% mẫu quan sát (22.032/23.281 ở tệp -010) |
+| engine nuốt chiêu (`knpc.cpp:2666`) | `fight_mode=1 → terminal=RECEIPT`, `fight_mode=0 → TIMEOUT`, đối chiếu trên CÙNG nhân vật |
+| cách ly chữ ký | `block_reason=cast_signature_quarantined` 115/139 lượt của Atreus |
+| không tới biên gửi | `ensureCombatFightState` chỉ được gọi ở `phase6_cast.go` sau khi kế hoạch chiêu READY |
+| cờ vẫn tắt | `SELF_DEFENSE_FIGHT_STATE_SENT` 377 gói / 33 phút / 300 nhân vật |
+
+Đã sửa: `ensureCombatFightStateWhenEngaging` (pk_transport.go) đặt đường bật cờ
+ở NHÁNH BỊ CHẶN của cả `reconcilePhase6Cast` lẫn `stepPhase6Cast`; trần 3 lần
+đổi từ "mỗi lượt sống" thành "mỗi chùm", nghỉ `combatFightStateRearmGap` (90s)
+rồi nạp lại. Bỏ `sendRetaliationFightState(false)` trong `stepPKRestore` — hạ
+cờ giữa trận là tự tắt PvP cả hai chiều (`knpcrelation.cpp:275`).
+
+### 7.2 Chế độ PK nền — hạm đội tự đặt mình về Luyện Công
+
+- `pk_mode=3` (Đồ Sát): **0 nhân vật, cả phiên**. `gspk.BuildButcherFlag` không
+  có người gọi nào trong cây nguồn.
+- `pk_mode=0` (Luyện Công): 300 nhân vật; ~94% mẫu trước 20:50.
+- `SELF_DEFENSE_PK_RESTORE_ARMED` 201 lượt; `..._DONE pk_mode=0
+  reason=server_confirmed_practice`.
+- `TONG_KIM_LANE_ADVANCE`: `fight_mode=0` 3.283 / `fight_mode=1` 1.279 → **72%
+  số bước tiến quân giữa trận đi với cờ chiến đấu đã tắt** (= "PK phe mà không
+  PK được nhau").
+
+Đã sửa: `pk_baseline.go` (mới) giữ chế độ nền, mặc định **Đồ Sát**
+(`Config.PKBaselineEnabled/PKBaselineState`). Ba đường "trả cờ" cũ
+(`stepReleasePK`, `stepPKRestore`, `battlefieldPKModeDue` của Tống Kim) nay trả
+về CHẾ ĐỘ NỀN chứ không về Luyện Công.
+
+**CÒN BỎ NGỎ — cần vận hành chốt:** Đồ Sát cộng SÁT KHÍ, và
+`knpc.cpp:2670` khoá TOÀN BỘ kỹ năng khi `GetPKValue() >= PkValueForbidSkill`
+(mặc định 99, `kglobalvalue.cpp:94`). Đường tẩy sát khí hiện có nằm trong FSM
+tự vệ (`stepPKReset`) nên chỉ chạy lúc kết thúc một vụ — bằng chứng:
+`state_hourly.last_pkreset_at` NULL cho **300/300** nhân vật. Đã đặt đáy tạm:
+chạm `pkBaselinePKValueCeiling` (66) thì hạ xuống PK Bang. Việc còn phải làm là
+một bộ DUY TRÌ tẩy sát khí thường trực, hoặc chốt lấy PK Bang làm nền.
+
+### 7.3 Giằng co con ngựa giữa FOLLOW_LEADER và làn ra đòn
+
+`COMBAT_DISMOUNT_FOR_CAST` 15.279 dòng toàn cửa sổ; riêng MỹĐỗToa 57 dòng /120
+giây lúc đội trưởng TiêuViêm dời bãi, `movement_owner=FOLLOW_LEADER`. Đã sửa:
+`phase6CastNeedsDismount` nhường làn khi follow ĐANG THẬT SỰ lái (giữ lease VÀ
+`mover.Busy()`); dòng log tiết chế 1s và thôi ghi `outbound=true` khi Mover đã
+chặn gói.
+
+### 7.4 Hàng rào `perm.horse` rò — 300/300 PENDING vĩnh viễn
+
+`pending_op` có 300 dòng `perm.horse` PENDING (mọi kind khác COMPLETED 920/920)
+và `state_permanent.horse_done = 0` cho 300/300, trong khi log có
+`ONBOARD_HORSE_SKIP` 300 lần + `HORSE_EQUIP_CONFIRMED` 300 lần và
+`mounted=true` trên 22.728/26.660 mẫu. Gốc: hàng rào mở ở `onboardHorseStart`
+nhưng chỉ đóng khi RỜI `onboardHorseWait`; ba lối tắt (đã có ngựa xịn, không có
+dây cương, hết hạn) nhảy thẳng sang `startEquip`. Đã sửa: `closeHorseStage`.
+
+### 7.5 Timestamp lệch 7 giờ giữa hai cột cùng một dòng
+
+DSN dùng `loc=UTC` (`gamestate/dsn.go:22`) nên `last_enhance_at` v.v. ghi theo
+UTC, còn `updated_at` do MySQL sinh (`CURRENT_TIMESTAMP`) theo giờ máy (+07:00).
+Round-trip qua driver Go VẪN ĐÚNG — nhưng mọi câu SQL tay so hai cột này, hoặc
+so với `NOW()`, đều sai đúng 7 giờ. Đây là lý do "cường hóa chết từ 13:50" đọc
+ra từ DB là ẢO: `MAX(last_enhance_at)=13:50 UTC` = 20:50 giờ máy. **Chưa sửa** —
+đổi `loc` là đổi ngữ nghĩa mọi cột đã ghi, cần vận hành chốt.
+
+### 7.6 Điều KHÔNG khớp với báo cáo vận hành (báo cáo trung thực)
+
+- "Không 1 bot nào ra khỏi Hậu Doanh": log đo được **3.017** dòng
+  `TONG_KIM_LANE_ADVANCE direction=outbound`, waypoint chạy 0→10, và
+  `TONG_KIM_REAR_CAMP_GATE_BLOCKED` giảm dần 144 → 104 → 0. Cổng nghỉ 5 giây
+  (`tongKimGateRestReady`) và luật "chỉ cần ra khỏi Hậu Doanh" đã đúng như mô
+  tả. Có 248 lượt bị chặn thật, lý do `rear_camp_gate_needs_team`.
+- Phần lớn "đứng im ở Đại Doanh" trong cửa sổ này là ĐÚNG THIẾT KẾ:
+  `block_reason=tong_kim_wait_battle_start` 11.244 lượt (42%) và
+  `training_detail=activity_gate_EVENT_*` 21.229/26.660 (80%) — trận mở lúc
+  21:00:00, trước đó cả hạm đội chờ theo luật.
+
+## 2026-09-09 — Client engine, hai nhóm 7 PvP + 10 PvE và sửa tiếp
+
+- [FIX_PK_CLIENT_OWNERSHIP 2026-09-09] Client Init/Release đặt PK0 cục bộ;
+  SetNormalPKState local không phải ApplySetNormalPKState gửi packet. Bỏ tự ép
+  PK nền/login, restore PRACTISE/Butcher và chọn CAMP tự động trong Tống Kim.
+  Tự vệ không ghi đè mode khác0 đã biết; không sửa ruột aura/buff.
+- [FIX_TELEPORT_CLIENT_STATE 2026-09-09] Bỏ FIGHT_OFF trước predicate phù/home;
+  giữ thao tác dùng phù và chờ niệm/đổi map. Đã biết Fight0 thì không tạo cast
+  để rồi timeout/cách ly; bridge FIGHT_ON cũ vẫn có dedup và giới hạn.
+- [FIX_MANA_TIER_FALLBACK 2026-09-09] Thor 62 thiếu mana không còn khóa59 rẻ;
+  giữ learned/weapon/mana/range và suppression cooldown/quarantine.
+- [FIX_FOLLOW_TRANSIT_OWNER 2026-09-09] Kiểm transit trước combat Stop bằng
+  vị trí/slot của leader; member TK có đội không tự lane vì Follow nhường tạm.
+- [FIX_TK_RANDOM_SIDE 2026-09-09] Phe Tống/Kim được ghép hướng1/3 ngẫu nhiên
+  mỗi native run (mission.lua:42). Phía quan sát dùng đồng bộ cho hậu/cổng/
+  đại doanh/tuyến; không hard-swap hoặc đổi phía khi đã sang doanh địch.
+  State: daily.extra `tongkim.movement_side.<RunID>.<Epoch>` =1(Bắc)/2(Nam),
+  qua Store.SetDailyExtra idempotent + queue; cache có hydrate guard và reset
+  theo native run. Chưa có bằng chứng phía thì không đoán đường qua bên kia.
+  Nghỉ5s từ quan sát vào hậu, trước hết10p chỉ ra Đại Doanh rồi chờ.
+- [FIX_PERSONAL_WORK_DEPARTURE 2026-09-09] Follow/QianKun dùng chung gate
+  reconcile/step, giữ forge còn làm được và dependency nguyên liệu hữu hạn;
+  không giữ vì backoff/suppression dài.
+- [FIX_YOULONG_TOWN_ROUTE 2026-09-09] Map8/22 không còn finishDay giả; phase
+  PREPARE_TOWN dùng Traveler đến thành hỗ trợ. Daily.extra `youlong.travel_target`
+  lưu map đích idempotent; HomeMap/PT không đổi. Room/ACK recovery giữ nguyên,
+  fresh start nhường sự kiện bằng reset IDLE sau khi drain phù đã gửi.
+- [FIX_COMBAT_THROTTLE_TRACE 2026-09-09] Thêm scope vào breaker hiện có;
+  PK_IDLE có self_mana/max, SENT có self/target PK/Fight. Không tăng budget.
+
+Báo cáo baseline: [audit-fix-2026-09-09.md](D:/Soucre/dev_kiemthe/src-bot/task/GPT-report/attachments/audit-fix-2026-09-09.md).
+Ma trận riêng7PvP/10NPC (170/1.886 SENT, matched đầy đủ) và DB SELECT kèm trong
+thư mục task/GPT-report/attachments. DB08/09:134craft0,19youlong0,7enhanceNULL; giờ hourly UTC khác
+NOW/updated_at +07, không đổi DSN/dữ liệu lịch sử.
+
+Còn bỏ ngỏ: chưa kiểm game sau vá; chưa có đo riêng respawn vì first_seen là
+lifetime entity; Fight1 vẫn có timeout, không gán mọi lỗi cho Fight0; chưa có
+trigger thuốc theo mana được đối chiếu template/effect đầy đủ. Không viết thêm
+Lua tại thời điểm baseline này/không sửa DB/không bật bot. Sau đó có đợt Lua
+thưởng riêng bên dưới; không dùng đoạn lịch sử này làm trạng thái hiện tại.
+go build, go vet, go test ./... sạch.
+
+## 2026-09-09 — Triển khai luật di chuyển/hồi sinh và thưởng tự động
+
+- [FLOW_MOVING_RADAR] TK/BHD không chờ target của leader1s khi chưa có target;
+  radar riêng vẫn quét khi đi. Cast/approach dùng intent có CD/mana/quarantine
+  trước khi giành chân/ngựa; không dựng lại vòng “phải đứng mới được dừng”.
+- [FIX_COMBAT_DEADLINE_WAKE] Session thức theo hạn combat/pending input thay
+  vì chỉ500ms read wake, vẫn giữ minBrainInterval cho full Tick tránh vòng
+  nóng khi lease chặn. Terminal RECEIPT có thể xét tối đa1cast mới trong cùng
+  lượt nếu mọi hạn đã tới, clear cache trước replan. Không hạ legal cast floor
+  và không giả lập animation khi chưa có self effective-speed.
+- [FLOW_TRAIN_NEARBY_LOOP] Sạch0NPC có bằng chứng thì đổi spot ngay trong
+  allocation cùng ground/map, bỏ dwell6s. Member dùng leader-arrived + vị trí
+  tươi, không dùng ảnh leader cũ/đứng giữa hành trình để mở combat.
+- [FLOW_BOSS_ARRIVAL] Leader đến điểm mở đánh ngay, không đợi roster. Movement
+  và arrival cùng radius64MPS. Member dùng điểm dừng thật của FOLLOW, không
+  bị buộc tới một formation target khác. Arrival chia sẻ theo PT/selection,
+  death sequence vô hiệu lượt-arrival cũ, để member tới muộn/hồi sinh không
+  buộc leader quay về tọa độ boss sau khi đã vào đánh.
+- [FLOW_REVIVE_FOLLOW_RECALL] Train/boss có đường phù bám leader khi khác map
+  hoặc thật sự mất dấu cùng map sau thời gian nhớ/grace; giữ cooldown/fail-cap.
+  Leader không phù tới chính mình: resume destination của controller.
+- [FLOW_PARTY_LIFECYCLE] TK leader chết: member theo leader sống tươi hoặc về
+  đại doanh đúng phía để đón, không xuyên tường vào hậu. Leader hồi sinh chờ5s,
+  ra đại rồi tiếp route, không thêm hàng rào chờPT. Regroup Busy thì Tick tiếp,
+  không dựng lại journey mỗi nhịp.
+- [FLOW_BHD_PARTY_RETREAT] Bất kỳ member chết/SACRIFICED đúng run đều bật rút
+  PT. Người chết qua hall/xa phu về thôn; người sống đi exit/chờ mở/advance rồi
+  về thôn. Không EXIT trên floor, không đăng ký lại/patrol ngược khi đã rút;
+  chỉ phòng vệ trong tầm, không đuổi ngược. Rút BHD không chặn boss ở map khác.
+- [GAMESTATE_PARTY_ACTIVITY] Bảng mới state_party_activity, PK(team_number,
+  SHA256(activity|occurrence|run|epoch)), MySQL5.5-safe. Cache+upsert monotone
+  retreat_requested/leader_death_seq/leader_revived_seq/leader_arrived_seq.
+  Một poller1s/shard, không SQL trên mỗi Tick/role; reload merge không đè state
+  đang chờ ghi. Poller cancel/join trước Flush/Close. Queue pending chưa commit
+  không được tuyên bố đã bền khi kill-process; native SACRIFICED/life snapshot
+  là lối đối soát khởi động lại.
+- [FLOW_TK_AUTO_REWARD] Xem Lua.md: BOT tự nhận, người thường click NPC. Mọi
+  native trận11/21/23 kết thúc/finalize mới mở queue, chờ ít nhất10s và rải
+  khoảng2role/s/GS. Không giới hạn riêng21h/21:55. Go fence trước yêu cầu Lua,
+  UNKNOWN giữ đối soát không nhận lặp. Go chỉ gửi REWARD khi Lua công bố
+  khả năng auto_reward, Lua cũ chỉ INSPECT. Ngoại lệ đổi GS trước kết trận
+  còn cần positive-finalized evidence (§7). Chi tiết backup ở Lua.md.
+
+Không thêm env runtime. [FIX_REPORT_CLEANUP 2026-09-09] Đã xóa các gói Lua
+tạm và helper package-lua-updates.ps1, bỏ nhánh --lua-only theo yêu cầu dọn
+build/task. Giữ mission.lua trong đủ bốn danh sách của build đầy đủ; không
+thay executable đang vận hành. Báo cáo đầy đủ và bảng đo đọc trực tiếp:
+[GPT-report-2026-09-09.md](D:/Soucre/dev_kiemthe/src-bot/task/GPT-report/GPT-report-2026-09-09.md),
+[BANG-DO-2026-09-08.md](D:/Soucre/dev_kiemthe/src-bot/task/GPT-report/attachments/BANG-DO-2026-09-08.md).
+Chưa chạy lại game, chưa reload GS, chưa apply migration DB trong phiên agent.
+Không còn file kiểm thử mới do agent tạo theo yêu cầu người dùng. Cần đối chiếu
+log thực sau triển khai; không lấy build/vet/cú pháp thay cho nghiệm thu game.

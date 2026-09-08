@@ -429,7 +429,10 @@ func (d *selfDefenseController) stepRetaliation(context TaskStepContext) (TaskSt
 		return TaskStepResult{}, false
 	}
 	if d.retaliation.releasing {
-		return d.sendRetaliationFlag(context, gspk.StatePractice), true
+		// [FIX_PK_CLIENT_OWNERSHIP 2026-09-09] Nhả lượt, không hạ mode/cờ.
+		d.clearPKRestore(context.Now, "preserve_server_pk_mode")
+		d.clearRetaliation()
+		return TaskStepResult{}, false
 	}
 	if !d.retaliationFresh(context.Now) {
 		return TaskStepResult{}, false
@@ -451,6 +454,13 @@ func (d *selfDefenseController) stepRetaliation(context TaskStepContext) (TaskSt
 func (d *selfDefenseController) sendRetaliationFlag(context TaskStepContext,
 	state uint8) TaskStepResult {
 
+	// [FIX_PK_CLIENT_OWNERSHIP 2026-09-09] Sự kiện sở hữu mode: nhả làn
+	// kể cả khi sync mode còn thiếu, không phát lệnh chọn PK thay sự kiện.
+	if d.bot.pkModeOwnedByEvent() {
+		return TaskStepResult{Status: TaskStatusWaitingExternal,
+			TriggerReason:  "self_defense_event_owns_pk_mode",
+			NextEligibleAt: context.Now.Add(selfDefensePollInterval)}
+	}
 	packet := gspk.BuildFlag(state)
 	if packet == nil {
 		d.clearRetaliation()
@@ -506,13 +516,8 @@ func (d *selfDefenseController) sendRetaliationFlag(context TaskStepContext,
 	}
 	if state == gspk.StatePractice {
 		d.retaliation.releaseAttempts++
-		// Về Hoà Bình: tắt trạng thái chiến đấu theo đúng nghĩa "hết lượt tự
-		// vệ thì về luyện công". CHỈ TẮT khi chính lượt này đã BẬT — server đã
-		// bật sẵn từ trước (map.lua khung giờ PK) thì giữ nguyên như một người
-		// chơi để nút chiến đấu bật, không đốt thêm một scriptcall vô ích.
-		if d.retaliation.fightStateArmed {
-			d.sendRetaliationFightState(false, "retaliation_release_pk")
-		}
+		// [FIX_FIGHT_STATE_OWNER 2026-09-09] Mode PK và FightState độc lập;
+		// không tắt khả năng đánh quái/PvP khi kết thúc lượt tự vệ.
 	} else {
 		d.retaliation.pkSendAttempts++
 		// BẬT TRẠNG THÁI CHIẾN ĐẤU — mắt xích mà bản trước thiếu hẳn.
@@ -582,7 +587,9 @@ func (d *selfDefenseController) retaliationPKState() uint8 {
 	// Trả về chế độ HIỆN TẠI của server làm cả hai vế khớp ngay: không gói nào
 	// được gửi, và lượt đánh trả đi thẳng tới việc bật cờ chiến đấu — thứ duy
 	// nhất còn thật sự cần cho fnEnemy (knpcrelation.cpp:275).
-	if d.bot != nil && d.pkModeKnown && d.pkMode != 0 && d.bot.pkModeOwnedByEvent() {
+	// [FIX_PK_CLIENT_OWNERSHIP 2026-09-09] Chọn Đồ Sát/Bang/Phe rồi thì
+	// không bị cached retaliation muốn Bang ghi đè; trong event giữ cả mode0.
+	if d.pkModeKnown && (d.pkMode != gspk.StatePractice || d.bot != nil && d.bot.pkModeOwnedByEvent()) {
 		return d.pkMode
 	}
 	if d.retaliation.pkWantState != 0 {
@@ -695,48 +702,16 @@ func (d *selfDefenseController) sendRetaliationFightState(on bool, reason string
 //
 // Xem khối chú thích ở pkRestoreDue (self_defense.go) để biết vì sao không thể
 // để việc này chết cùng bản ghi đánh trả.
-func (d *selfDefenseController) armPKRestore(now time.Time, reason string) {
-	if d == nil || d.bot == nil || d.pkRestoreDue {
-		return
-	}
-	// Đã ở Luyện Công rồi thì không có gì để trả.
-	if d.pkModeKnown && d.pkMode == gspk.StatePractice {
-		return
-	}
-	d.pkRestoreDue = true
-	d.pkRestoreAttempts = 0
-	d.pkRestoreNextAt = now
-	// [FIX_PK_RESTORE_SURVIVES_RECONNECT 2026-09-03] Ghi vào sổ nợ mức tiến
-	// trình để một lần đăng nhập lại không xoá mất việc. Xem
-	// processPKRestoreDebts.
-	storePKRestoreDebt(d.bot.role, now)
-	d.bot.log.Event("SELF_DEFENSE_PK_RESTORE_ARMED", "reason", reason,
-		"pk_mode", d.pkMode, "pk_mode_known", d.pkModeKnown, "outbound", false)
-	if d.bot.scheduler != nil {
-		d.bot.scheduler.RearmTask(TaskIDSelfDefense, "self_defense_pk_restore_armed")
-	}
+// [FIX_PK_CLIENT_OWNERSHIP 2026-09-09] Hết lượt đánh trả chỉ trả quyền điều
+// khiển, không tạo nợ đổi mode. Dọn nợ cũ nhưng không gửi một gói PK nào.
+func (d *selfDefenseController) armPKRestore(now time.Time, _ string) {
+	d.clearPKRestore(now, "preserve_server_pk_mode")
 }
 
-// adoptPKRestoreDebt nhặt lại việc trả chế độ PK mà một PHIÊN TRƯỚC của chính
-// nhân vật này còn nợ.
-//
-// Idempotent và im lặng khi không có nợ: chạy mỗi nhịp reconcileRetaliation nên
-// không được sinh gói, không được ghi log theo nhịp. Sự kiện duy nhất phát ra là
-// SELF_DEFENSE_PK_RESTORE_ARMED của armPKRestore, và nó chỉ phát một lần vì
-// armPKRestore tự chặn khi pkRestoreDue đã true.
 func (d *selfDefenseController) adoptPKRestoreDebt(now time.Time) {
-	if d == nil || d.bot == nil || d.pkRestoreDue {
-		return
+	if d != nil && d.bot != nil && (d.pkRestoreDue || loadPKRestoreDebt(d.bot.role, now)) {
+		d.clearPKRestore(now, "preserve_server_pk_mode")
 	}
-	if !loadPKRestoreDebt(d.bot.role, now) {
-		return
-	}
-	// Server đã báo đang ở Luyện Công thì nợ này đã trả xong ở phiên trước.
-	if d.pkModeKnown && d.pkMode == gspk.StatePractice {
-		clearPKRestoreDebt(d.bot.role)
-		return
-	}
-	d.armPKRestore(now, "pk_restore_debt_from_previous_session")
 }
 
 func (d *selfDefenseController) clearPKRestore(now time.Time, reason string) {
@@ -773,126 +748,20 @@ func (d *selfDefenseController) pkRestoreGap() time.Duration {
 	return gap
 }
 
-// reconcilePKRestore quyết định lượt cho đường trả chế độ PK. Trả (đánh giá,
-// true) khi nó cầm lượt.
-//
-// Nó KHÔNG bao giờ chen ngang một lượt đánh trả đang hiệu lực: bị đánh lại thì
-// noteLocalAttack chạy trước và nhánh này tự nhường (kiểm retaliationFresh).
+// [FIX_PK_CLIENT_OWNERSHIP 2026-09-09] Nợ restore của phiên cũ không được
+// ghi đè mode người chơi/server hiện tại, kể cả khi reconcile/step đã xếp lượt.
 func (d *selfDefenseController) reconcilePKRestore(context TaskContext) (TaskEvaluation, bool) {
-	if d == nil || d.bot == nil || !d.pkRestoreDue {
-		return TaskEvaluation{}, false
+	if d != nil && d.pkRestoreDue {
+		d.clearPKRestore(context.Now, "preserve_server_pk_mode")
 	}
-	// Đang có lượt đánh trả mới thì để lượt đó làm chủ; trả chế độ tính sau.
-	if d.retaliationFresh(context.Now) {
-		return TaskEvaluation{}, false
-	}
-	// [FIX_EVENT_OWNS_PK_MODE 2026-09-05] TRONG SỰ KIỆN, CHẾ ĐỘ PK KHÔNG PHẢI
-	// VIỆC CỦA TỰ VỆ.
-	//
-	// Nhánh này gửi PK Luyện Công và, ở stepPKRestore, HẠ LUÔN CỜ CHIẾN ĐẤU.
-	// Giữa Tống Kim hay Bạch Hổ Đường đó là tự loại mình khỏi trận: engine coi
-	// PRACTISE và FightMode == 0 là "không phải địch" ở cả hai chiều
-	// (knpcrelation.cpp:464 và :275). Xem pkModeOwnedByEvent để biết số đo.
-	//
-	// KHÔNG xoá món nợ trả chế độ ở đây — chỉ HOÃN. Việc trả PK về Luyện Công
-	// là một việc BỀN phải sống tới khi server nhận (CLAUDE.md §5.8), nên nó
-	// phải còn nguyên để chạy khi sự kiện đóng.
-	if d.bot.pkModeOwnedByEvent() {
-		return TaskEvaluation{Status: TaskStatusWaitingExternal,
-			TriggerReason:  "self_defense_pk_restore_event_owns_mode",
-			BlockReason:    "event_owns_pk_mode",
-			NextEligibleAt: context.Now.Add(selfDefensePollInterval)}, true
-	}
-	if !d.pkModeKnown {
-		return TaskEvaluation{Status: TaskStatusWaitingData,
-			TriggerReason:  "self_defense_pk_restore_mode_unknown",
-			BlockReason:    "pk_mode_snapshot_pending",
-			NextEligibleAt: context.Now.Add(selfDefensePollInterval)}, true
-	}
-	if d.pkMode == gspk.StatePractice {
-		d.clearPKRestore(context.Now, "server_confirmed_practice")
-		return TaskEvaluation{}, false
-	}
-	// MỐC 180 GIÂY CỦA SERVER, đọc từ engine chứ không đoán:
-	// KPlayerPk::SetNormalPKState chỉ nhận nhánh emKPK_STATE_PRACTISE khi
-	// m_nNormalPKTime >= PKStateChangeLimitTime (kplayerpk.cpp:476). Xin sớm
-	// hơn mốc đó chỉ nhận về enumMSG_ID_PK_ERROR_8, không đổi được gì.
-	if !d.pkModeSince.IsZero() {
-		if ready := d.pkModeSince.Add(selfDefensePKPracticeFloor); context.Now.Before(ready) {
-			return TaskEvaluation{Status: TaskStatusWaitingExternal,
-				TriggerReason:  "self_defense_pk_restore_floor",
-				BlockReason:    "pk_state_change_limit_time",
-				NextEligibleAt: ready}, true
-		}
-	}
-	if !d.pkRestoreNextAt.IsZero() && context.Now.Before(d.pkRestoreNextAt) {
-		return TaskEvaluation{Status: TaskStatusCooldown,
-			TriggerReason:  "self_defense_pk_restore_backoff",
-			BlockReason:    "pk_restore_retry_gap",
-			NextEligibleAt: d.pkRestoreNextAt}, true
-	}
-	return TaskEvaluation{Status: TaskStatusReady,
-		TriggerReason:  "self_defense_pk_restore_due",
-		RequiredLeases: []LeaseKind{LeaseAction}}, true
+	return TaskEvaluation{}, false
 }
 
-// stepPKRestore gửi đúng một gói trả chế độ mỗi lượt rồi lùi nhịp.
-//
-// Không dùng chung sendRetaliationFlag: hàm đó đếm vào ngân sách của lượt đánh
-// trả và bắn sự kiện RETALIATION_*, mà ở đây không còn lượt đánh trả nào.
 func (d *selfDefenseController) stepPKRestore(context TaskStepContext) (TaskStepResult, bool) {
-	if d == nil || d.bot == nil || d.bot.send == nil || !d.pkRestoreDue {
-		return TaskStepResult{}, false
+	if d != nil && d.pkRestoreDue {
+		d.clearPKRestore(context.Now, "preserve_server_pk_mode")
 	}
-	if d.retaliationFresh(context.Now) {
-		return TaskStepResult{}, false
-	}
-	// [FIX_EVENT_OWNS_PK_MODE 2026-09-05] Cùng vị ngữ với reconcilePKRestore.
-	// Hai tầng phải hỏi CÙNG một câu, nếu không reconcile hoãn còn step vẫn gửi
-	// (CLAUDE.md §5.2).
-	if d.bot.pkModeOwnedByEvent() {
-		return TaskStepResult{Status: TaskStatusWaitingExternal,
-			TriggerReason:  "self_defense_pk_restore_event_owns_mode",
-			BlockReason:    "event_owns_pk_mode",
-			NextEligibleAt: context.Now.Add(selfDefensePollInterval)}, true
-	}
-	if d.pkModeKnown && d.pkMode == gspk.StatePractice {
-		d.clearPKRestore(context.Now, "server_confirmed_practice")
-		return TaskStepResult{}, false
-	}
-	packet := gspk.BuildFlag(gspk.StatePractice)
-	if packet == nil {
-		d.clearPKRestore(context.Now, "invalid_practice_packet")
-		return TaskStepResult{}, false
-	}
-	if err := d.bot.send.Send(packet); err != nil {
-		if SendThrottled(err) {
-			return TaskStepResult{Status: TaskStatusCooldown,
-				TriggerReason:  "self_defense_pk_restore_send_throttled",
-				NextEligibleAt: context.Now.Add(selfDefensePKRetryGap)}, true
-		}
-		d.pkRestoreAttempts++
-		d.pkRestoreNextAt = context.Now.Add(d.pkRestoreGap())
-		return TaskStepResult{Status: TaskStatusFailedRetryable,
-			TriggerReason:  "self_defense_pk_restore_send_failed",
-			BlockReason:    err.Error(),
-			NextEligibleAt: d.pkRestoreNextAt}, true
-	}
-	// Trạng thái chiến đấu tắt cùng lúc, nếu chính hạm đội đã bật nó.
-	if d.retaliation.fightStateArmed {
-		d.sendRetaliationFightState(false, "pk_restore_practice")
-		d.retaliation.fightStateArmed = false
-	}
-	d.pkRestoreAttempts++
-	d.pkRestoreNextAt = context.Now.Add(d.pkRestoreGap())
-	d.bot.log.Event("SELF_DEFENSE_PK_RESTORE_SENT", "attempt", d.pkRestoreAttempts,
-		"pk_mode", d.pkMode, "next_retry_at", d.pkRestoreNextAt.Format(time.RFC3339),
-		"bytes", len(packet), "outbound", true)
-	return TaskStepResult{Status: TaskStatusWaitingReceipt,
-		TriggerReason:    "self_defense_pk_restore_ack_pending",
-		BlockReason:      "pk_mode_ack_pending",
-		NextEligibleAt:   minTime(context.Now.Add(selfDefensePKAckWait), d.pkRestoreNextAt),
-		PendingOperation: "defense:pk_restore_ack"}, true
+	return TaskStepResult{}, false
 }
 
 // adoptPartyAttacker nhận kẻ tấn công mà ĐỒNG ĐỘI đã ghi nhận, khi chính bot

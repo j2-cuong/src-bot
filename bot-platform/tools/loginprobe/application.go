@@ -333,6 +333,8 @@ func runApplication() error {
 	if stateStore != nil {
 		go runGameStateCalendarPoller(ctx, stateStore)
 	}
+	stopPartyActivityPoller := startPartyActivityPoller(ctx, stateStore)
+	defer stopPartyActivityPoller()
 	if bridgeClient != nil {
 		go bridgeClient.Run(ctx)
 	}

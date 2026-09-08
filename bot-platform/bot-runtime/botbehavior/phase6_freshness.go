@@ -307,7 +307,7 @@ func (b *Bot) phase6StopApproachWithinCastRange(snapshot ServerSnapshot, now tim
 	// không đòn nào đi. Ví dụ nguyên văn: distance_sq=195464
 	// client_cast_range_mps=468 (468² = 219.024), movement_owner=FOLLOW_LEADER.
 	// Đó là "quái sinh ra tại chân không thấy đánh" và "cả đội đứng nhìn".
-	plan, status, _ := b.phase6RotationHaltPlan(snapshot, now)
+	plan, status, _ := b.phase6EngagementIntent(snapshot, now)
 	if status != TaskStatusReady || plan.Target.ID == 0 || plan.RangeMPS == 0 {
 		return false, false
 	}
@@ -346,6 +346,7 @@ func (b *Bot) phase6StopApproachWithinCastRange(snapshot ServerSnapshot, now tim
 	// bẫy SKILL_ALLOC_GUARD_SUMMARY từng mắc.
 	feetHalted := b.mover.FeetCommitted()
 	b.mover.Stop(now, "combat_in_cast_range")
+	b.phase6CombatPlanCache = phase6CombatPlanCache{}
 	if feetHalted {
 		b.log.Event("COMBAT_APPROACH_HALTED_IN_RANGE",
 			"target_npc_id", plan.Target.ID, "range_mps", plan.RangeMPS,
@@ -370,6 +371,16 @@ func (b *Bot) phase6FreshCastBlockReason(snapshot ServerSnapshot, now time.Time)
 	b.observePhase6AuraState(snapshot, now)
 	if b.phase6SurvivalBlocksCombat(snapshot, now) {
 		return "combat_survival_active"
+	}
+	// [FIX_FOLLOW_TRANSIT_OWNER 2026-09-09] Phải hỏi TRƯỚC hàm Stop bên
+	// dưới, nếu không chính làn combat xóa bằng chứng follow còn đang lái.
+	if b.trainingFollowInTransit(snapshot, now) {
+		return "follow_leader_in_transit"
+	}
+	// [FLOW_ARRIVE_BEFORE_FIGHT 2026-09-09] Chặn trước Stop, không để
+	// quái ven đường kéo leader dừng khi chưa tới bãi đã chia.
+	if b.training != nil && !b.radarWhileMoving() && !b.phase6PriorityCombatOwner(now) && b.training.TravellingToSpot(snapshot) {
+		return "training_travel_to_spot"
 	}
 	// [FIX_REGROUP_BLOCKS_CAST 2026-09-05] Cổng tập hợp PK chuyển XUỐNG DƯỚI
 	// phép đo tầm — xem khối gọi phase6RegroupCombatBlockReasonAt sau khi đã
@@ -526,6 +537,9 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 		noTargetFields := []any{
 			"stage", stage,
 			"block_reason", reason,
+			// [FIX_MANA_IDLE_TRACE 2026-09-09] Ca không gửi được chiêu
+			// cũng cần số mana, không chỉ các lượt đã SENT thành công.
+			"self_mana", phase6SelfMana(b.world), "self_mana_max", phase6SelfManaMax(b.world),
 			"training_detail", b.phase6TrainingDetail(),
 			"map_id", snapshot.Character.MapID,
 			"position_known", snapshot.Character.PositionKnown,
@@ -610,6 +624,7 @@ func (b *Bot) phase6LogPKIdle(snapshot ServerSnapshot, now time.Time, stage, rea
 	b.log.Event("PK_IDLE_WITH_TARGET",
 		"stage", stage,
 		"block_reason", reason,
+		"self_mana", phase6SelfMana(b.world), "self_mana_max", phase6SelfManaMax(b.world),
 		"training_detail", b.phase6TrainingDetail(),
 		"target_npc_id", target.ID,
 		"distance_sq", phase6DistanceSquared(snapshot.Character.Position, target.Position),

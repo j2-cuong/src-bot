@@ -70,6 +70,20 @@ func (config Config) normalize() Config {
 //   - activity_schedule: toàn bộ config của activity-schedule.json + cột luật
 //     di chuyển (càn khôn phù / truyền tống phù / xa phu / chạy bộ / ngựa).
 var schemaDDL = []string{
+	// [GAMESTATE_PARTY_ACTIVITY 2026-09-09] Khóa hash tránh giới hạn index
+	// 767 byte của MySQL5.5. Signal chung PT phải sống qua đổi shard/reconnect.
+	"CREATE TABLE IF NOT EXISTS `state_party_activity` (" +
+		"`team_number` SMALLINT UNSIGNED NOT NULL, `run_key` BINARY(32) NOT NULL, " +
+		"`activity` VARCHAR(32) NOT NULL, `occurrence_id` VARCHAR(160) NOT NULL, " +
+		"`native_run_id` VARCHAR(160) NOT NULL, `native_epoch` BIGINT UNSIGNED NOT NULL, " +
+		"`retreat_requested` TINYINT UNSIGNED NOT NULL DEFAULT 0, " +
+		"`leader_death_seq` BIGINT UNSIGNED NOT NULL DEFAULT 0, " +
+		"`leader_revived_seq` BIGINT UNSIGNED NOT NULL DEFAULT 0, " +
+		"`leader_arrived_seq` BIGINT UNSIGNED NOT NULL DEFAULT 0, " +
+		"`trigger_role` VARCHAR(32) NOT NULL DEFAULT '', `expires_at` DATETIME NOT NULL, " +
+		"`updated_at` TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, " +
+		"PRIMARY KEY (`team_number`, `run_key`), KEY `party_activity_expiry` (`expires_at`)" +
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
 	"CREATE TABLE IF NOT EXISTS `bot_config` (" +
 		"`config_key` VARCHAR(64) NOT NULL, " +
 		"`config_value` TEXT NOT NULL, " +
@@ -237,6 +251,8 @@ var schemaColumns = []struct {
 	Column string
 	DDL    string
 }{
+	{"state_party_activity", "leader_arrived_seq",
+		"ALTER TABLE `state_party_activity` ADD COLUMN `leader_arrived_seq` BIGINT UNSIGNED NOT NULL DEFAULT 0"},
 	// [FIX_SCHEDULE_FROM_DB 2026-09-06] Bổ sung cho DB tạo trước bản này.
 	{"activity_schedule", "dates",
 		"ALTER TABLE `activity_schedule` ADD COLUMN `dates` VARCHAR(255) NOT NULL DEFAULT '' AFTER `days`"},

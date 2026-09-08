@@ -264,6 +264,7 @@ type trainingRallyState struct {
 	spotRevision uint64
 	spotIndex    int
 	publishedAt  time.Time
+	combatReady  bool
 }
 
 var processTrainingRallies = struct {
@@ -631,7 +632,7 @@ func (c *TrainingController) Observe(snapshot ServerSnapshot, now time.Time) {
 			// Rally vẫn được dùng khi có: nó là bằng chứng mạnh hơn (đội trưởng
 			// đã tới đúng mốc bãi). Đứng cạnh đội trưởng là bằng chứng yếu hơn
 			// nhưng đủ, và quan trọng là nó KHÔNG phụ thuộc vào ai khác.
-			c.ready = c.followerRallyReady(now) || c.followerAtLeaderPost()
+			c.ready = c.followerRallyReady(now) || c.followerAtLeaderPost(now)
 			return
 		}
 		c.ready = false
@@ -1991,71 +1992,12 @@ func (c *TrainingController) advanceSpotIfClear(snapshot ServerSnapshot, now tim
 		c.spotEnteredAt = now
 	}
 	remaining, counted := c.hostileNPCsNearSpot(snapshot, now)
-	switch {
-	case !counted:
-		c.logSpotHold(now, "npc_count_unavailable", remaining, len(c.spots))
-		return false
-	case remaining >= trainingSpotClearThreshold:
+	// [FLOW_TRAIN_NEARBY_LOOP 2026-09-09] Chỉ đổi khi đã tới bãi và có
+	// bằng chứng hết quái; không nghỉ thêm6s, không bỏ lại1–2 con còn sống.
+	if !counted || remaining > 0 {
 		c.spotClearSince = time.Time{}
-		if !c.spotDwellExpired(now) {
-			c.logSpotHold(now, "cluster_not_cleared", remaining, len(c.spots))
-			return false
-		}
-		// CÒN QUÁI mà vẫn đổi chỗ thì chỉ có một lý do: đã đứng quá
-		// trainingSpotMaxDwell. Đúng ở ĐÂY — và chỉ ở đây — cổng tập hợp mới có
-		// nghĩa.
-		//
-		// Chỗ đứng là điểm hẹn của cả tổ đội. Bỏ đi khi bãi CHƯA dọn xong và đội
-		// hình chưa tới nơi thì PT bị xé làm hai: thành viên đuổi theo một mốc
-		// đang chạy, và không ai đánh được gì trên đường. Đo trên log
-		// 30/08/2026, PT của TâyĐộc: TRAINING_RALLY_READY lúc 12:46:31,4 rồi
-		// TRAINING_SPOT_ADVANCED 0→1 lúc 12:46:31,8 với remaining_npcs=13, rồi
-		// TRAINING_ROSTER_GATHER_ABANDONED lúc 12:55:02 ghi chờ 4 phút 5 giây mà
-		// không đủ 6 người. Đó là "nó chạy đi tận toạ độ thứ 2 trong khi team vẫn
-		// ở toạ độ 1".
-		//
-		// Nhưng cổng này TUYỆT ĐỐI không được gác nhánh "đã dọn sạch". Bãi hết
-		// quái mà vẫn đứng chờ đội hình là cả PT đứng nhìn chỗ trống: không còn
-		// việc gì để làm tại đây, và chính việc đội trưởng dịch sang chỗ mới
-		// (kèm storeRally) mới là thứ kéo đội hình đi theo. Đo trên log
-		// 31/08/2026, PT TâyĐộc: TRAINING_SPOT_HOLD reason=
-		// roster_not_gathered_at_spot remaining_npcs=1..2 với dwell_ms bò tới
-		// 1.061.054 — 17 phút 41 giây tại một chỗ đã sạch, gấp bốn lần
-		// trainingSpotMaxDwell — và PT chỉ xoay bãi đúng ba lần cả phiên, mỗi
-		// lần ngay sau một TRAINING_ROSTER_GATHER_ABANDONED. Tức nhịp xoay bãi
-		// thật sự bị hạ xuống bằng nhịp bỏ cuộc ba phút của cổng tập hợp.
-		//
-		// Dùng đúng kết quả đã chốt ở observe: cùng một thước đo với đáy bỏ cuộc,
-		// nên cổng tập hợp và đáy của nó không thể kết luận ngược nhau.
-		if !c.rosterGatheredForAdvance {
-			c.logSpotHold(now, "roster_not_gathered_at_spot", remaining, len(c.spots))
-			return false
-		}
-	default:
-		// Cụm đã sạch. Quãng chờ xác nhận dưới đây PHẢI ghi log.
-		//
-		// Bản cũ trả false lặng lẽ ở cả hai nhánh, nên sáu giây đứng nhìn bãi
-		// trống không để lại một dòng nào — người vận hành thấy "clear xong hết
-		// quái mà nó không di chuyển" và trong log không có gì giải thích. Một
-		// quãng đứng im không có tên thì không truy được.
-		//
-		// Hạn đứng bãi phải gác CẢ nhánh này, không chỉ nhánh "còn quái".
-		// spotClearSince có thể bị đặt lại bởi một con quái hồi lẻ tẻ, nên chỉ
-		// dựa vào nó thì hai trạng thái thay nhau reset đồng hồ và không nhánh
-		// nào đếm hết được — vòng bãi đứng im vô hạn mà vẫn đúng luật ở từng
-		// bước. Đáy này đo từ spotEnteredAt nên không một tổ hợp reset nào ghim
-		// được một PT quá trainingSpotMaxDwell tại một chỗ.
-		if !c.spotDwellExpired(now) {
-			if c.spotClearSince.IsZero() {
-				c.spotClearSince = now
-				c.logSpotHold(now, "cluster_clear_confirming", remaining, len(c.spots))
-				return false
-			}
-			if now.Sub(c.spotClearSince) < trainingSpotClearDwell {
-				c.logSpotHold(now, "cluster_clear_confirming", remaining, len(c.spots))
-				return false
-			}
-		}
+		c.logSpotHold(now, "cluster_not_cleared", remaining, len(c.spots))
+		return false
 	}
 	previous := c.spotCursor
 	next := (previous + 1) % len(c.spots)
@@ -2940,7 +2882,14 @@ func (c *TrainingController) followerRallyAvailable(now time.Time) bool {
 }
 
 func (c *TrainingController) followerRallyReady(now time.Time) bool {
-	return c.followerRallyAvailable(now) && c.configuredRosterWithinLeaderLeash()
+	if !c.followerRallyAvailable(now) {
+		return false
+	}
+	processTrainingRallies.RLock()
+	rally := processTrainingRallies.byTeam[c.bot.config.TeamNumber]
+	processTrainingRallies.RUnlock()
+	return rally.combatReady && rally.spotRevision == c.spotRevision &&
+		rally.spotIndex == c.admission.target.SpotIndex && c.followerNearLiveLeader(now)
 }
 
 // followerAtLeaderPost cho biết CHÍNH nhân vật này đã đứng đúng chỗ của nó:
@@ -2950,7 +2899,25 @@ func (c *TrainingController) followerRallyReady(now time.Time) bool {
 // Chỉ đo bản thân với đội trưởng, không đo cả đội. Đây là chủ ý: một thành viên
 // đã tới nơi không được phụ thuộc vào việc người thứ sáu có tới hay không —
 // cổng đội hình đầy đủ là configuredRosterWithinLeaderLeash và nó có đáy riêng.
-func (c *TrainingController) followerAtLeaderPost() bool {
+func (c *TrainingController) followerAtLeaderPost(now time.Time) bool {
+	if !c.followerNearLiveLeader(now) {
+		return false
+	}
+	processTrainingRallies.RLock()
+	rally, exists := processTrainingRallies.byTeam[c.bot.config.TeamNumber]
+	processTrainingRallies.RUnlock()
+	if exists && c.rallyMatchesAdmission(rally) && !rally.combatReady {
+		return false
+	}
+	leader, _ := c.bot.visibleTeamLeader(now)
+	radius := c.bot.config.ArriveRadius
+	if radius <= 0 {
+		radius = 160
+	}
+	return mapdata.Distance(mapdata.Point{X: leader.Position.X, Y: leader.Position.Y}, c.admission.target.Anchor) <= radius
+}
+
+func (c *TrainingController) followerNearLiveLeader(now time.Time) bool {
 	if c == nil || c.bot == nil || c.bot.world == nil ||
 		!c.admission.valid || c.admission.selfLeader || c.admission.leaderID == 0 {
 		return false
@@ -2959,8 +2926,8 @@ func (c *TrainingController) followerAtLeaderPost() bool {
 	if !selfKnown || self.ID == 0 {
 		return false
 	}
-	leader, leaderKnown := c.bot.world.EntityByPlayerID(c.admission.leaderID)
-	if !leaderKnown || leader.ID == 0 {
+	leader, leaderKnown := c.bot.visibleTeamLeader(now)
+	if !leaderKnown || leader.ID == 0 || leader.Dead || leader.Reviving {
 		return false
 	}
 	return mapdata.Distance(
@@ -3176,7 +3143,7 @@ func (c *TrainingController) refreshRally(now time.Time) {
 	processTrainingRallies.RLock()
 	current, exists := processTrainingRallies.byTeam[c.bot.config.TeamNumber]
 	processTrainingRallies.RUnlock()
-	if exists && c.rallyMatchesAdmission(current) && !current.publishedAt.IsZero() &&
+	if exists && c.rallyMatchesAdmission(current) && current.combatReady == (!c.spotMigrating && c.selfAtTrainingAnchor()) && !current.publishedAt.IsZero() &&
 		now.Sub(current.publishedAt) < trainingRallyRefresh {
 		// Adopt a matching rally after reconnect/controller reconstruction.
 		c.rallyKey = current
@@ -3198,6 +3165,7 @@ func (c *TrainingController) storeRally(now time.Time, event string) {
 		teamID: c.admission.teamID, leaderID: c.admission.leaderID,
 		mapID: c.admission.target.MapID, spotRevision: c.spotRevision,
 		spotIndex: c.admission.target.SpotIndex, publishedAt: now,
+		combatReady: !c.spotMigrating && c.selfAtTrainingAnchor(),
 	}
 	processTrainingRallies.Lock()
 	processTrainingRallies.byTeam[c.bot.config.TeamNumber] = rally
@@ -3207,6 +3175,7 @@ func (c *TrainingController) storeRally(now time.Time, event string) {
 		c.bot.log.Event(event, "team_number", c.bot.config.TeamNumber,
 			"team_id", rally.teamID, "leader_id", rally.leaderID, "map_id", rally.mapID,
 			"spot_revision", rally.spotRevision, "spot_index", rally.spotIndex,
+			"combat_ready", rally.combatReady,
 			"spot_count", c.admission.target.SpotCount,
 			"x", c.admission.target.Anchor.X, "y", c.admission.target.Anchor.Y, "outbound", false)
 	}

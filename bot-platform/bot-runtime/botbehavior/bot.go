@@ -128,11 +128,6 @@ type Bot struct {
 	movementLease             TaskLease
 	normalTeamBinding         TeamBindingToken
 	homeReturnSuppressedUntil time.Time
-	// [FIX_TALISMAN_FIGHT_OFF 2026-09-04] Tiến độ cổng hạ cờ chiến đấu trước khi
-	// niệm phù. Thay cho teleportFightStateSince của lượt trước — mốc đó chỉ
-	// NGỒI CHỜ cờ tự tắt rồi bỏ chặn sau 60 giây bằng đồng hồ, mà engine không
-	// có đường nào tự tắt m_FightMode của người chơi. Xem fightStateBlocksTeleport.
-	teleportFightState teleportFightStateGate
 	// [FIX_PK_TRACE 2026-09-04] Sườn của trạng thái PK: chữ ký gần nhất đã ghi
 	// và số lần đã đổi. Ghi theo sườn nên 300 bot đứng yên không tốn dòng nào;
 	// bộ đếm changes đi kèm để một chuỗi nhấp nháy không bị đọc nhầm thành
@@ -290,15 +285,17 @@ type Bot struct {
 	combatFightStateAt         time.Time
 	combatFightStateAttempts   int
 	combatFightStateGeneration uint64
-	phase6CastGeneration       uint64
-	phase6CastDrivers          []phase6CastDriver
-	phase6BuffFSM              *gscombat.CastFSM
-	phase6BuffReadyAt          map[int32]time.Time
-	phase6BuffPendingSkillID   int32
-	phase6BuffPendingCooldown  time.Duration
-	phase6BuffNextAt           time.Time
-	phase6BuffHoldLogAt        time.Time
-	phase6Banned               map[uint32]time.Time
+	// [FIX_MOUNT_THRASH 2026-09-08] Mốc tiết chế dòng COMBAT_DISMOUNT_FOR_CAST.
+	phase6DismountLogAt       time.Time
+	phase6CastGeneration      uint64
+	phase6CastDrivers         []phase6CastDriver
+	phase6BuffFSM             *gscombat.CastFSM
+	phase6BuffReadyAt         map[int32]time.Time
+	phase6BuffPendingSkillID  int32
+	phase6BuffPendingCooldown time.Duration
+	phase6BuffNextAt          time.Time
+	phase6BuffHoldLogAt       time.Time
+	phase6Banned              map[uint32]time.Time
 	// [FIX_CAST_SILENT_DROP 2026-09-05] Đếm số lượt LIÊN TIẾP mà server nuốt
 	// gói ra chiêu trong im lặng, theo TỪNG mục tiêu. Xem
 	// phase6NoteCastTimeout.
@@ -895,6 +892,7 @@ func (b *Bot) Handle(packet gsprotocol.Packet, now time.Time) {
 		return
 	}
 	b.observePhase6Lifecycle(now)
+	b.observePartyActivityLifecycle(now)
 	if worldHandled {
 		if self, known := b.world.Self(); known && self.PlayerID != 0 {
 			b.team.SetSelfPlayerID(self.PlayerID)
@@ -1591,7 +1589,10 @@ func (b *Bot) onDialog(payload []byte, now time.Time) {
 	// Xa Phu đứng sau Càn Khôn Phù nhưng trước phần khởi tạo nhân vật: hai bên
 	// chỉ nhận hộp thoại khi đang thực sự chờ đúng nó, nên thứ tự ở đây chỉ
 	// quyết định ai được hỏi trước chứ không ai nhận nhầm của ai.
-	if organizationDialogOwner(owner) && b.traveler.HandleDialog(script, now) {
+	// [FIX_YOULONG_TOWN_ROUTE 2026-09-09] Traveler cũng nhận thoại xa phu
+	// của hành trình chuẩn bị Du Long, nhưng chỉ khi chính task giữ Dialog.
+	if (organizationDialogOwner(owner) || owner == TaskIDYoulongVisit &&
+		b.youlong != nil && b.youlong.phase == youlongTravelTown) && b.traveler.HandleDialog(script, now) {
 		return
 	}
 	// Lệnh bài chúc phúc mở hộp thoại hai lựa chọn. Chỉ nhận khi task đó ĐANG
@@ -2029,8 +2030,12 @@ func (b *Bot) Tick(now time.Time) {
 		// chiến trường mọi nhân vật đều bị lùa xuống ngựa mỗi lần đứng cạnh đội
 		// trưởng trong lúc giao tranh, kể cả Ngũ Độc Đao và Minh Giáo Chùy.
 		b.follower.SetMountedCombatAllowed(
+			// [FLOW_MOUNT_POLICY 2026-09-09] Mask event đã được chuẩn hóa
+			// theo luật mới; từng chiêu vẫn có HorseLimit riêng.
 			phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) &&
 				b.currentFlowPlan().Travel.AllowMountCombat)
+		b.follower.sameMapRecallAllowed = b.flowQiankunAllowed() &&
+			(b.training != nil && b.training.HasTrainingAssignment() || b.worldBoss != nil && b.worldBoss.OwnsMovement(now))
 		b.follower.Observe(now, phase6CombatActive,
 			phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level))
 	}

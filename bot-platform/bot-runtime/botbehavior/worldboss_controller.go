@@ -713,7 +713,9 @@ func worldBossTestSpawn(now time.Time) (worldBossSpawn, uint64, bool) {
 }
 
 type WorldBossController struct {
-	bot *Bot
+	bot          *Bot
+	arrival      worldBossArrivalIdentity
+	arrivalKnown bool
 
 	spawn          worldBossSpawn
 	candidates     []worldBossSpawn
@@ -1373,6 +1375,7 @@ func (c *WorldBossController) clearSelection() {
 	if c == nil {
 		return
 	}
+	c.arrivalKnown = false
 	c.spawn = worldBossSpawn{}
 	c.candidates = nil
 	c.candidate, c.probe, c.foundNpcID = 0, 0, 0
@@ -1390,6 +1393,7 @@ func (c *WorldBossController) markSelectionExhausted(now, observedAt time.Time, 
 		return
 	}
 	c.exhaustedAt = observedAt
+	c.arrivalKnown = false
 	c.missingSince = time.Time{}
 	if c.bot == nil {
 		return
@@ -1575,6 +1579,9 @@ func (c *WorldBossController) reconcile(id TaskID, ctx TaskContext) TaskEvaluati
 		}
 		if entity, visible := c.visibleBoss(); visible && c.teamGathered(snapshot, entity) {
 			return taskDone(c.observedAt.Format(time.RFC3339), "world_boss_gathered")
+		}
+		if c.bot.shouldFollowLeader() {
+			return taskNotApplicable("world_boss_member_follows_leader")
 		}
 		// CHUYẾN ĐI ĐANG BAY THÌ ĐỪNG ĐÒI ĐI LẠI TỪ ĐẦU.
 		//
@@ -1778,6 +1785,12 @@ func (c *WorldBossController) step(id TaskID, ctx TaskStepContext) TaskStepResul
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "world_boss_readiness_not_accepted"}
 	}
+	// [FLOW_ALL_MEMBERS_FOLLOW 2026-09-09] Chỉ leader tự chọn đường/bãi;
+	// member dùng Follow/Càn Khôn, kể cả một lượt Gather đã Ready từ trước.
+	if c.bot.shouldFollowLeader() {
+		return TaskStepResult{Status: TaskStatusNotApplicable,
+			TriggerReason: "world_boss_member_follows_leader"}
+	}
 	if !c.exhaustedAt.IsZero() {
 		return TaskStepResult{Status: TaskStatusCooldown,
 			TriggerReason:  "world_boss_candidates_exhausted",
@@ -1851,6 +1864,7 @@ func (c *WorldBossController) step(id TaskID, ctx TaskStepContext) TaskStepResul
 					NextEligibleAt: ctx.Now.Add(worldBossMissingGrace)}
 			}
 			c.spawn = c.candidates[c.candidate]
+			c.arrivalKnown = false
 		}
 		target = c.probePoint()
 	}
@@ -1921,45 +1935,17 @@ func (c *WorldBossController) HuntTemplateID() uint16 {
 // Thấy boss là kết thúc chuyến đi: từ đó formationTarget cầm lái, và dây xích
 // đội hình mới là thứ giới hạn chân, không phải một lệnh cấm đánh.
 func (c *WorldBossController) TravellingToBoss(snapshot ServerSnapshot) bool {
-	if c == nil || c.bot == nil || c.bot.world == nil {
+	if c == nil || c.bot == nil || c.spawn.MapID == 0 || c.occurrence == "" || !c.exhaustedAt.IsZero() {
 		return false
 	}
-	if c.spawn.MapID == 0 || c.occurrence == "" {
+	if !snapshot.CapturedAt.IsZero() && !c.OwnsMovement(snapshot.CapturedAt) {
 		return false
 	}
-	// Đã bỏ cuộc thì không còn chuyến đi nào để bảo vệ. Trạng thái tận cùng
-	// không được tiếp tục cấm đánh — xem trang-thai-bo-cuoc-khong-duoc-khoa-tien-do.
-	if !c.exhaustedAt.IsZero() {
-		return false
-	}
-	if c.travelling {
-		return true
-	}
-	if c.bot.world.MapTemplateID() != c.spawn.MapID {
-		return false
-	}
-	if c.bossVisible() {
-		return false
-	}
-	if !snapshot.Character.PositionKnown {
-		return false
-	}
-	target := c.probePoint()
-	return phase6DistanceSquared(snapshot.Character.Position,
-		gsworld.Position{X: target.X, Y: target.Y}) >
-		uint64(worldBossArriveRadius*worldBossArriveRadius)
+	return !c.selfArrivedAtBoss(snapshot)
 }
 
-func (c *WorldBossController) teamGathered(snapshot ServerSnapshot, boss gsworld.Entity) bool {
-	if !snapshot.Organization.Team.InTeam {
-		return true
-	}
-	if !c.bot.phase6TeamGathered(snapshot) || !snapshot.Character.PositionKnown {
-		return false
-	}
-	target := c.formationTarget(snapshot, mapdata.Point{X: boss.Position.X, Y: boss.Position.Y})
-	return phase6DistanceSquared(snapshot.Character.Position,
-		gsworld.Position{X: target.X, Y: target.Y}) <= uint64(worldBossArriveRadius*worldBossArriveRadius)
+func (c *WorldBossController) teamGathered(snapshot ServerSnapshot, _ gsworld.Entity) bool {
+	return c.selfArrivedAtBoss(snapshot)
 }
 
 func (c *WorldBossController) formationTarget(snapshot ServerSnapshot, boss mapdata.Point) mapdata.Point {
@@ -1991,7 +1977,9 @@ func (c *WorldBossController) moveTo(now time.Time, target mapdata.Point, reason
 	if c.bot.mover.Busy() {
 		c.bot.mover.Tick(now)
 	} else {
-		c.bot.mover.GoTo(now, target, true)
+		// [FIX_BOSS_ARRIVAL_RADIUS 2026-09-09] Đi và kiểm tới nơi phải
+		// cùng64MPS; GoTo mặc định96 sẽ dừng ở80 rồi khóa combat mãi.
+		c.bot.mover.GoToWithin(now, target, true, float64(worldBossArriveRadius))
 	}
 	return TaskStepResult{Status: TaskStatusWaitingReceipt, TriggerReason: reason, NextEligibleAt: now.Add(worldBossPoll), PendingOperation: reason, RetainLeases: []LeaseKind{LeaseMovement}}
 }

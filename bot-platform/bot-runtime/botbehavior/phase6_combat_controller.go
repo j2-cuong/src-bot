@@ -222,10 +222,11 @@ func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation 
 	if b.phase6SurvivalBlocksCombat(snapshot, context.Now) {
 		return taskParked("combat_survival_active")
 	}
-	if context.State.PendingOperation == "" {
-		if reason := b.phase6ContextBlockReason(snapshot, context.Now); reason != "" {
-			return taskParked(reason)
+	if reason := b.phase6ContextBlockReason(snapshot, context.Now); reason != "" {
+		if context.State.PendingOperation == "combat_approach" && b.mover != nil {
+			b.mover.Stop(context.Now, reason)
 		}
+		return taskParked(reason)
 	}
 	if b.onboardingProgressionBlocked() &&
 		!b.phase6PriorityCombatOwner(context.Now) && !b.phase6ImmediateCombatTarget(snapshot, context.Now) &&
@@ -258,6 +259,10 @@ func (b *Bot) reconcilePhase6CombatApproach(context TaskContext) TaskEvaluation 
 	// nhánh tiến vào thoát ra ngay từ dòng này nên không có một lệnh đi nào được
 	// phát.
 	if distance <= phase6DistanceSquaredLimit(approachRange) {
+		if _, intentStatus, _ := b.phase6EngagementIntent(snapshot, context.Now); intentStatus != TaskStatusReady &&
+			context.State.PendingOperation != "combat_approach" {
+			return taskNotApplicable("combat_skill_not_ready_in_range")
+		}
 		if snapshot.Character.MountedKnown && snapshot.Character.Mounted &&
 			!phase6CanFightMounted(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level) {
 			return taskReadyWithLeases("combat_dismount_due", []LeaseKind{LeaseMovement})
@@ -313,11 +318,12 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 			BlockReason: "combat_survival_active"}
 	}
 	now := context.Now
-	if context.State.PendingOperation == "" {
-		if reason := b.phase6ContextBlockReason(snapshot, context.Now); reason != "" {
-			return TaskStepResult{Status: TaskStatusParked,
-				TriggerReason: "combat_approach_context_blocked", BlockReason: reason}
+	if reason := b.phase6ContextBlockReason(snapshot, context.Now); reason != "" {
+		if context.State.PendingOperation == "combat_approach" && b.mover != nil {
+			b.mover.Stop(context.Now, reason)
 		}
+		return TaskStepResult{Status: TaskStatusParked,
+			TriggerReason: "combat_approach_context_blocked", BlockReason: reason}
 	}
 	if b.onboardingProgressionBlocked() &&
 		!b.phase6PriorityCombatOwner(context.Now) && !b.phase6ImmediateCombatTarget(snapshot, context.Now) &&
@@ -344,6 +350,14 @@ func (b *Bot) stepPhase6CombatApproach(context TaskStepContext) TaskStepResult {
 	approachRange := phase6ApproachRangeMPS(plan, snapshot.Character.Faction,
 		snapshot.Character.Route, snapshot.Character.Level)
 	if distance <= phase6DistanceSquaredLimit(approachRange) {
+		if _, intentStatus, _ := b.phase6EngagementIntent(snapshot, now); intentStatus != TaskStatusReady {
+			// Chỉ kết thúc hành trình approach của chính task; không giành
+			// Follow/ngựa để rồi không có chiêu nào thi triển được.
+			if context.State.PendingOperation == "combat_approach" && b.mover != nil {
+				b.mover.Stop(now, "combat_approach_arrived_without_ready_skill")
+			}
+			return TaskStepResult{Status: TaskStatusNotApplicable, TriggerReason: "combat_skill_not_ready_in_range"}
+		}
 		// VÀO TỚI TẦM LÀ DỪNG CHÂN, không đi nốt chặng còn lại.
 		//
 		// Bản cũ bắt đi hết hành trình đã nhận rồi mới cho bắn, với một đáy chờ

@@ -1,6 +1,9 @@
 package botbehavior
 
 import (
+	"fmt"
+	"time"
+
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
 
@@ -10,7 +13,9 @@ import (
 //
 //   - Toạ độ doanh trại: $GS\setting\battle\map\pingyuan\{houying,daying}%d.txt.
 //     Battle:_LoadMapData (mission/battle/battle.lua) nạp bốn khe camp rồi
-//     assert(tbMapData[1] and tbMapData[3]), nên khe 1 là Tống và khe 3 là Kim.
+//     assert(tbMapData[1] and tbMapData[3]): đó là HAI PHÍA, không phải phe.
+//     [FIX_TK_RANDOM_SIDE 2026-09-09] mission.lua bốc thăm Tống/Kim vào 1/3
+//     mỗi trận; cả hậu/cổng/đại doanh/tuyến phải dùng cùng phía đã quan sát.
 //   - Toạ độ Đại Tướng / Nguyên Soái: dajiang%d.txt và yuanshuaidian%d.txt.
 //   - Mã bản mẫu NPC: $GS\setting\battle\songjin\battlenpc.txt, dòng
 //     BATTLE_LEVEL=2 (bản đồ 1638) — cùng bản đồ với toạ độ vận hành cung cấp.
@@ -66,7 +71,89 @@ func (controller *TongKimController) tongKimOnSignupMap() bool {
 const (
 	tongKimCampSong uint8 = 1
 	tongKimCampJin  uint8 = 2
+	// [FIX_TK_RANDOM_SIDE 2026-09-09] Hai khóa hình học tương ứng map index
+	// 1/3 trong dữ liệu cổng, KHÔNG tương ứng cố định Tống/Kim.
+	tongKimSideNorth uint8 = 1
+	tongKimSideSouth uint8 = 2
 )
+
+// [FIX_TK_RANDOM_SIDE 2026-09-09] mission.lua bốc thăm hướng mỗi trận.
+// Quan sát phía xuất hiện, không suy từ enum PK và không đổi theo vị trí khi
+// đã sang doanh địch. DB khóa bằng native RunID/Epoch, không bằng revision lịch.
+func (controller *TongKimController) battlefieldSide() uint8 {
+	if controller == nil || controller.bot == nil || controller.bot.world == nil {
+		return 0
+	}
+	window := controller.window
+	if window.OccurrenceID == "" || window.ReserveAt.IsZero() {
+		return 0
+	}
+	day := window.ReserveAt.Format("2006-01-02")
+	if store := gameStateStore(); store != nil && controller.bot.loginSeq.hydratedDay != day {
+		// Đường refresh activity chạy trước hydrate: không ghi đè Extra bằng
+		// cache rỗng ở nhịp đầu. Login sequence sẽ nạp và mở ở nhịp kế.
+		return 0
+	}
+	callback := controller.callback
+	if controller.hasReply && callback.Occurrence == window.OccurrenceID &&
+		callback.RunID != "" && callback.Epoch != 0 {
+		if controller.movementSideRun != "" &&
+			(controller.movementSideRun != callback.RunID || controller.movementSideEpoch != callback.Epoch) {
+			controller.movementSide = 0
+			controller.movementSideSource = ""
+			controller.movementSidePersistedKey = ""
+			controller.rearCampSince = time.Time{}
+			controller.tongKimResetLaneProgress()
+		}
+		controller.movementSideRun = callback.RunID
+		controller.movementSideEpoch = callback.Epoch
+	}
+	key := ""
+	if controller.movementSideRun != "" {
+		key = fmt.Sprintf("tongkim.movement_side.%s.%d", controller.movementSideRun, controller.movementSideEpoch)
+	}
+	if controller.movementSide == 0 && key != "" {
+		if store := gameStateStore(); store != nil {
+			value := store.DailyState(controller.bot.role, day).Extra[key]
+			if value == int32(tongKimSideNorth) || value == int32(tongKimSideSouth) {
+				controller.movementSide = uint8(value)
+				controller.movementSideSource = "db_native_run"
+				controller.movementSidePersistedKey = key
+			}
+		}
+	}
+	if controller.movementSide == 0 && controller.bot.world.MapTemplateID() == tongKimBattleMapID {
+		self, known := controller.bot.world.Self()
+		if !known || self.PositionRevision == 0 {
+			return 0
+		}
+		position := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+		reached, clockKnown := controller.nativeBattleClockState(time.Now())
+		for _, side := range []uint8{tongKimSideNorth, tongKimSideSouth} {
+			rear, found := tongKimNearestCell(tongKimRearCamp[side], position)
+			if found && mapdata.Distance(position, rear) <= tongKimCampRadiusMPS &&
+				tongKimInRearCamp(side, position) {
+				controller.movementSide = side
+				controller.movementSideSource = "rear_spawn"
+				break
+			}
+			// Trước giờ mở trận, Đại Doanh đang đứng mới chắc là của mình.
+			if clockKnown && !reached {
+				main, found := tongKimNearestCell(tongKimMainCamp[side], position)
+				if found && mapdata.Distance(position, main) <= tongKimCampRadiusMPS {
+					controller.movementSide = side
+					controller.movementSideSource = "main_before_start"
+					break
+				}
+			}
+		}
+	}
+	if controller.movementSide != 0 && key != "" && controller.movementSidePersistedKey != key {
+		gameStateSetDailyExtra(controller.bot.role, day, key, int32(controller.movementSide))
+		controller.movementSidePersistedKey = key
+	}
+	return controller.movementSide
+}
 
 // tongKimDeathWaitSeconds là số giây phải nghỉ ở Hậu Doanh trước khi cổng ra
 // Đại Doanh chịu mở.
@@ -92,19 +179,19 @@ const tongKimDeathWaitSeconds = 5
 
 // tongKimRearCamp là các điểm xuất hiện ở Hậu Doanh (houying%d.txt).
 var tongKimRearCamp = map[uint8][]mapdata.Cell{
-	tongKimCampSong: {{X: 2020, Y: 2715}, {X: 2021, Y: 2732}, {X: 2032, Y: 2717}, {X: 2035, Y: 2732}},
-	tongKimCampJin:  {{X: 1577, Y: 3176}, {X: 1579, Y: 3197}, {X: 1594, Y: 3175}, {X: 1593, Y: 3197}},
+	tongKimSideNorth: {{X: 2020, Y: 2715}, {X: 2021, Y: 2732}, {X: 2032, Y: 2717}, {X: 2035, Y: 2732}},
+	tongKimSideSouth: {{X: 1577, Y: 3176}, {X: 1579, Y: 3197}, {X: 1594, Y: 3175}, {X: 1593, Y: 3197}},
 }
 
 // tongKimMainCamp là các điểm xuất hiện ở Đại Doanh (daying%d.txt). Đây là nơi
 // server đặt nhân vật xuống SAU khi cổng Hậu Doanh sang Đại Doanh mở, nên bot
 // dùng chúng để biết mình đã ra tới nơi.
 var tongKimMainCamp = map[uint8][]mapdata.Cell{
-	tongKimCampSong: {
+	tongKimSideNorth: {
 		{X: 1922, Y: 2800}, {X: 1933, Y: 2828}, {X: 1941, Y: 2784}, {X: 1950, Y: 2837},
 		{X: 1960, Y: 2778}, {X: 1980, Y: 2805}, {X: 1968, Y: 2829},
 	},
-	tongKimCampJin: {
+	tongKimSideSouth: {
 		{X: 1636, Y: 3093}, {X: 1642, Y: 3114}, {X: 1655, Y: 3077}, {X: 1660, Y: 3132},
 		{X: 1679, Y: 3077}, {X: 1682, Y: 3119}, {X: 1696, Y: 3096},
 	},
@@ -130,7 +217,7 @@ var tongKimMainCamp = map[uint8][]mapdata.Cell{
 // Nhắm vào trap thì không còn phụ thuộc vào hình dạng đường đi nữa: đích ĐÚNG LÀ
 // ô phải giẫm.
 var tongKimGateTrap = map[uint8][]mapdata.Cell{
-	tongKimCampSong: {
+	tongKimSideNorth: {
 		{X: 2001, Y: 2741}, {X: 2002, Y: 2741}, {X: 2003, Y: 2741}, {X: 2002, Y: 2740},
 		{X: 2003, Y: 2740}, {X: 2004, Y: 2741}, {X: 2004, Y: 2742}, {X: 2004, Y: 2743},
 		{X: 2005, Y: 2742}, {X: 2005, Y: 2743}, {X: 2005, Y: 2744}, {X: 2005, Y: 2745},
@@ -140,7 +227,7 @@ var tongKimGateTrap = map[uint8][]mapdata.Cell{
 		{X: 2008, Y: 2750}, {X: 2008, Y: 2751}, {X: 2009, Y: 2751}, {X: 2010, Y: 2750},
 		{X: 2010, Y: 2751}, {X: 2011, Y: 2750},
 	},
-	tongKimCampJin: {
+	tongKimSideSouth: {
 		{X: 1605, Y: 3163}, {X: 1605, Y: 3164}, {X: 1605, Y: 3165}, {X: 1606, Y: 3164},
 		{X: 1606, Y: 3165}, {X: 1606, Y: 3166}, {X: 1607, Y: 3165}, {X: 1607, Y: 3166},
 		{X: 1607, Y: 3167}, {X: 1608, Y: 3166}, {X: 1608, Y: 3167}, {X: 1608, Y: 3168},
@@ -180,7 +267,7 @@ type tongKimLane struct {
 //
 // Tổng Weight của mỗi phe nay là 3, tức 1/3 mỗi cánh.
 var tongKimLanes = map[uint8][]tongKimLane{
-	tongKimCampSong: {
+	tongKimSideNorth: {
 		{Name: "ngach_1", Weight: 1, Waypoints: []mapdata.Cell{
 			{X: 1920, Y: 2774}, {X: 1858, Y: 2785}, {X: 1812, Y: 2834}, {X: 1813, Y: 2908},
 			{X: 1793, Y: 2941}, {X: 1744, Y: 2939}, {X: 1697, Y: 2959}, {X: 1664, Y: 2991},
@@ -197,7 +284,7 @@ var tongKimLanes = map[uint8][]tongKimLane{
 			{X: 1761, Y: 3114}, {X: 1700, Y: 3135}, {X: 1662, Y: 3096},
 		}},
 	},
-	tongKimCampJin: {
+	tongKimSideSouth: {
 		{Name: "ngach_1", Weight: 1, Waypoints: []mapdata.Cell{
 			{X: 1632, Y: 3051}, {X: 1655, Y: 2999}, {X: 1691, Y: 2964}, {X: 1744, Y: 2939},
 			{X: 1782, Y: 2950}, {X: 1812, Y: 2915}, {X: 1800, Y: 2849}, {X: 1838, Y: 2803},
@@ -225,8 +312,8 @@ var tongKimLanes = map[uint8][]tongKimLane{
 //
 // Vành 4 cho ra đúng 1/4, 2/4, 1/4 và ổn định qua mọi lần đăng nhập lại vì nó
 // chỉ phụ thuộc số hiệu PT.
-func tongKimLaneForTeam(camp uint8, teamNumber uint16) (tongKimLane, bool) {
-	lanes := tongKimLanes[camp]
+func tongKimLaneForTeam(side uint8, teamNumber uint16) (tongKimLane, bool) {
+	lanes := tongKimLanes[side]
 	if len(lanes) == 0 {
 		return tongKimLane{}, false
 	}
@@ -315,12 +402,12 @@ const tongKimCampRadiusMPS = 1024.0
 // và cách Đại Doanh 61,6 ô -> còn trong Hậu Doanh, đúng. Một nhân vật vừa được
 // cổng thả xuống điểm Đại Doanh có khoảng cách 0 tới cụm Đại Doanh -> đã ra,
 // đúng. Một nhân vật đang ở giữa tuyến tiến quân luôn gần Đại Doanh hơn.
-func tongKimInRearCamp(camp uint8, position mapdata.Point) bool {
-	rear, rearFound := tongKimNearestCell(tongKimRearCamp[camp], position)
+func tongKimInRearCamp(side uint8, position mapdata.Point) bool {
+	rear, rearFound := tongKimNearestCell(tongKimRearCamp[side], position)
 	if !rearFound {
 		return false
 	}
-	main, mainFound := tongKimNearestCell(tongKimMainCamp[camp], position)
+	main, mainFound := tongKimNearestCell(tongKimMainCamp[side], position)
 	if !mainFound {
 		return true
 	}

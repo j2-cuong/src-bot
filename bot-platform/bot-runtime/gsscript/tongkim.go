@@ -69,26 +69,27 @@ func buildTongKimCommand(action, occurrence string, scheduleRevision uint64, cam
 // TongKimCallback is the authoritative GS view of one native battlefield run.
 // MapID is the role's current map, not a client-computed destination.
 type TongKimCallback struct {
-	Action           string
-	Occurrence       string
-	Status           string
-	ScheduleRevision uint64
-	RunID            string
-	Epoch            uint64
-	Revision         uint64
-	Phase            string
-	MapID            int32
-	MissionState     int32
-	Camp             uint8
-	Faction          uint8
-	Route            uint8
-	EquipmentReady   bool
-	Reason           string
+	AutomaticRewardReady bool
+	Action               string
+	Occurrence           string
+	Status               string
+	ScheduleRevision     uint64
+	RunID                string
+	Epoch                uint64
+	Revision             uint64
+	Phase                string
+	MapID                int32
+	MissionState         int32
+	Camp                 uint8
+	Faction              uint8
+	Route                uint8
+	EquipmentReady       bool
+	Reason               string
 }
 
 // ParseTongKimCallback copies only typed scalar fields from BotTongKim:Receipt.
 func ParseTongKimCallback(event CallbackEvent) (TongKimCallback, bool, error) {
-	if event.callback.Name != "BotTongKim:Receipt" {
+	if event.callback.Name != "BotTongKim:Receipt" && event.callback.Name != "BotTongKim:RewardReady" {
 		return TongKimCallback{}, false, nil
 	}
 	args := event.callback.Args
@@ -98,6 +99,7 @@ func ParseTongKimCallback(event CallbackEvent) (TongKimCallback, bool, error) {
 	}
 
 	var callback TongKimCallback
+	callback.AutomaticRewardReady = event.callback.Name == "BotTongKim:RewardReady"
 	var ok bool
 	if callback.Action, ok = callbackString(args, 0); !ok || !validTongKimAction(callback.Action) {
 		return TongKimCallback{}, true, fmt.Errorf("gsscript: invalid Tong Kim receipt action")
@@ -152,6 +154,10 @@ func ParseTongKimCallback(event CallbackEvent) (TongKimCallback, bool, error) {
 	}
 	if (callback.Epoch == 0) != (callback.RunID == "") {
 		return TongKimCallback{}, true, fmt.Errorf("gsscript: incomplete Tong Kim run binding")
+	}
+	if callback.AutomaticRewardReady && (callback.Action != "INSPECT" || callback.Phase != "CLOSING" ||
+		callback.MissionState != 3 || callback.Reason != "native_reward_finalized") {
+		return TongKimCallback{}, true, fmt.Errorf("gsscript: invalid automatic reward signal")
 	}
 	return callback, true, nil
 }

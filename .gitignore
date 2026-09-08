@@ -6,6 +6,7 @@
 *.log.*
 generated/
 docs/
+task/
 report/
 old_src/
 auto-example/

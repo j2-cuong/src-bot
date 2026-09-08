@@ -33,7 +33,19 @@ type loggerIdentity struct {
 	// khác là một Logger mới), nên chỉ với bot_id thì không thể lần được một
 	// nhân vật qua các lần chuyển GS — đúng chỗ mọi tiến độ dở dang biến mất
 	// trong log.
-	charID        string
+	charID string
+	// [FIX_LOG_ROLE_NAME 2026-09-08] roleName in kèm char_id trên MỌI dòng khi
+	// BOT_LOG_ROLE_NAMES=true.
+	//
+	// Vận hành báo lỗi theo TÊN ("Atreus không đánh NPC", "HoắcĐô không PK
+	// lại"), còn log chỉ có hash. Mỗi phiên chẩn đoán vì thế phải dựng lại
+	// bảng tra char_id -> tên từ data_account trước khi đọc được một dòng nào
+	// — đúng chi phí mà chốt này xoá bỏ.
+	//
+	// Vẫn nằm sau công tắc cũ: vận hành đặt cờ tắt
+	// thì không một tên nào ra log, và `account` thì redactedLogValue che
+	// trong mọi trường hợp vì nó không đi qua đường này.
+	roleName      string
 	scope         atomic.Pointer[taskScope]
 	sampled       atomic.Bool
 	closed        atomic.Bool
@@ -96,6 +108,15 @@ func (l *Logger) SetCharacterID(id string) {
 		return
 	}
 	l.identity.charID = id
+}
+
+// SetRoleName gắn TÊN nhân vật vào logger. Chỉ được in ra khi
+// BOT_LOG_ROLE_NAMES=true; xem loggerIdentity.roleName.
+func (l *Logger) SetRoleName(name string) {
+	if l == nil || l.identity == nil {
+		return
+	}
+	l.identity.roleName = name
 }
 
 // CharacterID trả về danh tính bền đã gắn, rỗng nếu chưa gắn.
@@ -376,6 +397,12 @@ func (l *Logger) write(target *os.File, level string, group logGroup, event stri
 	builder.WriteString(" level=")
 	builder.WriteString(level)
 	configuration := activeConfig()
+	// [FIX_LOG_ROLE_NAME 2026-09-08] Tên nhân vật đi ngay sau char_id, sau
+	// cùng một công tắc BOT_LOG_ROLE_NAMES đã có.
+	if configuration.roleNames && l.identity.roleName != "" {
+		builder.WriteString(" role_name=")
+		appendLogValue(&builder, l.identity.roleName)
+	}
 	if configuration.runID != "" {
 		builder.WriteString(" run_id=")
 		builder.WriteString(configuration.runID)
@@ -519,12 +546,23 @@ func findLogValue(keyValues []any, key string) (any, bool) {
 }
 
 func redactedLogValue(key string, value any, allowRoleNames bool) any {
+	// [FIX_LOG_ROLE_PRIVACY 2026-09-09] Mở tên nhân vật để điều tra không
+	// đồng nghĩa mở tài khoản/credential; các trường này luôn phải che.
+	normalized := strings.ToLower(strings.TrimSpace(key))
+	if strings.Contains(normalized, "password") || strings.Contains(normalized, "passwd") ||
+		strings.Contains(normalized, "secret") || strings.Contains(normalized, "credential") {
+		return "redacted"
+	}
+	switch normalized {
+	case "account", "account_name", "admin_account", "token", "access_token",
+		"refresh_token", "api_key", "authorization", "dsn", "db_dsn", "connection_string":
+		return "redacted"
+	}
 	if allowRoleNames {
 		return value
 	}
-	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "account", "account_name", "admin_account",
-		"role", "role_name", "admin_role",
+	switch normalized {
+	case "role", "role_name", "admin_role",
 		"character", "character_name", "name",
 		"leader", "leader_name", "member_name",
 		"player", "player_name", "target_name", "from":

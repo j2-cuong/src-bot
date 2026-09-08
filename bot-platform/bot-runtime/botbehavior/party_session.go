@@ -113,11 +113,11 @@ func partyPlanForActivity(activity gsactivity.ActivityID) (partyFlowPlan, bool) 
 		return partyFlowPlan{
 			Activity:      string(gsactivity.ActivityTongKim),
 			Flows:         []partyFlowID{partyFlowAura, partyFlowFollow, partyFlowPKTeam, partyFlowScan, partyFlowTimedBuff},
-			Travel:        partyTravelPolicy{AllowMount: true},
+			Travel:        partyTravelPolicy{AllowMount: true, AllowMountCombat: true},
 			PartyRequired: true,
 			Source:        "plan_table",
 			Notes: "tong_kim: aura+follow+pk_team+scan+timed_buff; không phù nào; " +
-				"chạy bộ/ngựa, CẤM đánh trên ngựa",
+				"chạy bộ/ngựa, đánh trên ngựa theo bốn hệ đã chốt",
 		}, true
 	case gsactivity.ActivityWorldBoss, gsactivity.ActivityWorldBoss55,
 		gsactivity.ActivityWorldBoss75, gsactivity.ActivityWorldBoss95:
@@ -134,7 +134,7 @@ func partyPlanForActivity(activity gsactivity.ActivityID) (partyFlowPlan, bool) 
 		return partyFlowPlan{
 			Activity:      string(gsactivity.ActivityBachHoDuong),
 			Flows:         []partyFlowID{partyFlowAura, partyFlowFollow, partyFlowPKTeam, partyFlowScan, partyFlowTimedBuff},
-			Travel:        partyTravelPolicy{AllowCarriage: true},
+			Travel:        partyTravelPolicy{AllowCarriage: true, AllowMount: true, AllowMountCombat: true},
 			PartyRequired: true,
 			Source:        "plan_table",
 			Notes: "bhd: aura+follow+pk_team+scan+timed_buff; cấm truyền tống/càn khôn; " +
@@ -163,6 +163,12 @@ func partyPlanFromTraffic(entry activityTrafficEntry, active bool) (partyFlowPla
 		AllowCarriage:    entry.AllowCarriage,
 		AllowMount:       entry.AllowMount,
 		AllowMountCombat: entry.AllowMountCombat,
+	}
+	// [FLOW_MOUNT_POLICY 2026-09-09] Chốt mới thay mask cũ của lịch:
+	// event không phủ quyết bốn hệ cưỡi ngựa; vẫn kiểm HorseLimit của chiêu.
+	if plan.Activity == string(gsactivity.ActivityTongKim) || plan.Activity == string(gsactivity.ActivityBachHoDuong) {
+		plan.Travel.AllowMount = true
+		plan.Travel.AllowMountCombat = true
 	}
 	if active {
 		plan.Source = "db_traffic_active"

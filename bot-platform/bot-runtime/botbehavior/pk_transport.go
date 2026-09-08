@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"time"
 
-	"kiemthe/bot-platform/bot-runtime/botlog"
 	"kiemthe/bot-platform/bot-runtime/gsactivity"
 	"kiemthe/bot-platform/bot-runtime/gsscript"
 	"kiemthe/bot-platform/bot-runtime/gsworld"
@@ -60,43 +59,9 @@ func (b *Bot) pkTransportRestricted(now time.Time) bool {
 		b.activityOccurrenceAccepted(state.Candidate)
 }
 
-// [FIX_EVENT_OWNS_PK_MODE 2026-09-05] pkModeOwnedByEvent trả lời: chế độ PK
-// của nhân vật này ĐANG do một bộ điều khiển sự kiện làm chủ hay không.
-//
-// Vì sao phải có: chế độ PK trong sự kiện là do SERVER đặt và server CẤM đổi
-// (CLAUDE.md §6.15, đã kiểm nguyên văn script):
-//
-//	mission/battle/mission.lua:308-309  JoinPlayer -> ép emKPK_STATE_CAMP,
-//	                                    nForbidChangePK = 1
-//	pvp/baihutang_gs.lua:130-140        ProcessFightStart -> ép TONG/UNION
-//
-// và phía engine, m_bForbidClientChangePKFlag làm mọi gói đổi chế độ của client
-// thành vô nghĩa (kprotocolmgr.cpp:4588 c2sPKApplyChangeNormalFlag).
-//
-// Nhưng selfDefenseController vẫn giữ đường riêng của nó: mỗi lượt đánh trả gửi
-// PK Bang, và khi lượt đó hết hạn thì stepPKRestore gửi PK Luyện Công KÈM
-// sendRetaliationFightState(false) — tức HẠ CỜ CHIẾN ĐẤU giữa chiến trường.
-// Hai hậu quả, cả hai đều là luật của engine chứ không phải suy đoán:
-//
-//	knpcrelation.cpp:275  m_FightMode == 0 ở BẤT KỲ bên nào -> không phải địch
-//	knpcrelation.cpp:464  m_nPKFlag == PRACTISE            -> không phải địch
-//
-// Nghĩa là nhân vật vừa không đánh được ai, vừa không ai đánh được nó.
-//
-// Đo trên log 04/09/2026, cửa sổ trận Tống Kim 21:00-21:11 (map 1638):
-//
-//	SELF_DEFENSE_RETALIATION_PK_SENT  1.852 gói cho 631 lượt đánh trả (~3/lượt)
-//	SELF_DEFENSE_PK_RESTORE_SENT        342 gói TRẢ VỀ LUYỆN CÔNG giữa trận
-//	SELF_DEFENSE_FIGHT_STATE_SENT       218 gói
-//
-// HoắcĐô (char_id ae97a334633a) là ví dụ nguyên văn: từ 21:02:48 tới 21:03:45
-// nó bắn ĐÚNG 2 đòn và gửi 8 gói đổi chế độ PK. Đúng báo cáo vận hành "tôi pk
-// chết HoắcĐô lúc 21h03p14 mà nó không đánh lại".
-//
-// Chủ sở hữu đúng đã có sẵn và làm đúng luật: TongKimController.
-// battlefieldPKModeDue giữ CAMP suốt trận rồi trả PRACTICE sau mốc 185 giây,
-// và BaiHuTang/WorldBoss có đường tương đương. Hàm này chỉ nói cho self-defense
-// biết hãy đứng ngoài — một sự thật, một chủ sở hữu (CLAUDE.md §5.2).
+// [FIX_PK_CLIENT_OWNERSHIP 2026-09-09] Các flow tự vệ không được chọn mode
+// thay hoạt động. Init/SetNormalPKState của client là cập nhật local; chỉ
+// ApplySetNormalPKState mới là thao tác gửi yêu cầu chọn mode.
 func (b *Bot) pkModeOwnedByEvent() bool {
 	if b == nil {
 		return false
@@ -115,71 +80,19 @@ func (b *Bot) pkModeOwnedByEvent() bool {
 		b.activityBindingReadinessAccepted(state.Binding)
 }
 
-// [FIX_COMBAT_FIGHT_STATE 2026-09-05] HAI ĐÁY CHO ĐƯỜNG BẬT CỜ CHỦ ĐỘNG, và
-// đáy quan trọng hơn là đáy ĐẾM VIỆC chứ không phải đáy đếm thời gian.
-//
-// Vì sao đếm việc là đúng ở đây: cờ rút vũ khí KHÔNG tự tắt theo thời gian.
-// Census SetFightMode trên toàn old_src chỉ có 5 đường và không đường nào là
-// hẹn giờ (xem khối FIX_TALISMAN_FIGHT_OFF ở trên). Nghĩa là một nhân vật chỉ
-// cần bật cờ MỘT LẦN cho mỗi lần sống — sau đó server giữ nguyên. Một cổng đo
-// bằng đồng hồ ở đây sẽ biến thành đường gửi định kỳ vĩnh viễn, đúng cái bẫy
-// CLAUDE.md §5.6.
-//
-// Tính theo §4 (nhân với 300, không nhân với 1): với trần 3 lần cho mỗi lượt
-// sống, cả hạm đội 300 nhân vật sinh tối đa 900 gói cho một vòng hồi sinh
-// toàn bộ, chứ không phải một dòng chảy liên tục. Cổng toàn tiến trình
-// fightStateSendSlotAvailable (200 ms) vẫn kẹp đỉnh ở 5 gói/giây.
+// [FIX_FIGHT_STATE_CLIENT_GATE 2026-09-09] Cờ chiến đấu KHÁC mode PK.
+// Client KNpc::DoSkill (knpc.cpp:2762) tự kiểm cờ trước SendClientCmdSkill.
+// Bỏ các đường bot tự FIGHT_OFF/ép PK; giữ bridge FIGHT_ON đã có như đường
+// phục hồi hữu hạn khi muốn giao chiến, không thêm yêu cầu PK lúc login.
 const (
-	// combatFightStateRetryGap giãn hai lần thử của CÙNG một nhân vật, đủ rộng
-	// để gói PLAYER_SYNC quay về xác nhận (vòng đồng bộ npc theo region đo được
-	// 2-10 giây trên bộ log này) trước khi tiêu một lần thử nữa.
-	combatFightStateRetryGap = 15 * time.Second
-	// combatFightStateMaxAttempts là ĐÁY THẬT: hết ngần này lần trong cùng một
-	// lượt sống mà server vẫn không xác nhận cờ thì thôi, đừng gửi nữa. Bộ đếm
-	// nạp lại khi combat generation đổi — tức khi nhân vật chết và sống lại,
-	// đúng lúc engine thật sự đặt lại cờ (kplayer.cpp:3487).
+	combatFightStateRetryGap    = 15 * time.Second
 	combatFightStateMaxAttempts = 3
+	combatFightStateRearmGap    = 90 * time.Second
 )
 
-// [FIX_COMBAT_FIGHT_STATE 2026-09-05] ensureCombatFightState bật cờ rút vũ khí
-// TRƯỚC khi ra đòn, không chỉ khi đang bị đánh.
-//
-// ĐÂY LÀ CÂU TRẢ LỜI CHO "BOT KHÔNG ĐÁNH QUÁI" VÀ CHO 4.581 LƯỢT RA CHIÊU BỊ
-// SERVER NUỐT IM LẶNG.
-//
-// Luật engine, nguyên văn (knpc.cpp:2666, KNpc::DoSkill nhánh IsPlayer):
-//
-//	if (!m_FightMode && !spSkill->PeaceCanUse())
-//		return;
-//
-// Không phát s2c_skillcast, không gửi mã lỗi — bản _SERVER của macro báo lỗi là
-// nhánh im lặng (kfightskillsetting.h:26-33). Phía bot đó đúng là
-// COMBAT_CAST_TERMINAL terminal=TIMEOUT reason=receipt_timeout failure=0.
-//
-// Số đo trên log 04/09/2026, cắt theo cờ của CHÍNH bot tại lượt ra đòn:
-//
-//	fight_mode=1  (bot biết cờ đã bật) : 983 nhận / 171 mất -> 85,2% vào đòn
-//	fight_mode=-1 (bot chưa biết cờ)   : 6.714 / 4.410      -> 60,4% vào đòn
-//
-// và nhánh -1 chiếm 11.124/12.278 lượt (91%). Không một lượt nào quan sát được
-// fight_mode=0: bot hoặc thấy cờ đã bật, hoặc không thấy gì cả.
-//
-// Đường bật cờ ĐÃ CÓ và đã được kiểm chứng — selfDefenseController dùng nó mỗi
-// lượt đánh trả (sendRetaliationFightState) — nhưng nó chỉ chạy khi bot BỊ
-// ĐÁNH. Nhân vật chủ động đánh quái trên bãi luyện, hay đi tuyến Tống Kim, thì
-// không có đường nào bật cờ cho mình.
-//
-// Không có gói c2s nào đặt m_FightMode: census SetFightMode trên toàn old_src
-// chỉ có 5 đường và đường duy nhất do client kích hoạt là Lua me.SetFightState
-// (kluaplayer.cpp:11530). Vì vậy phải đi qua cầu bot_selfdefense.lua, và vì vậy
-// phải chịu đủ ba lớp tiết chế của §4: dedup theo ẢNH CHỤP (server nói đã bật
-// thì không gửi), giãn cách theo NGƯỜI (combatFightStateRetryGap), và cổng
-// TOÀN TIẾN TRÌNH (fightStateSendSlotAvailable, 200 ms).
-//
-// Fail-CLOSED có chủ đích ở nhánh "chưa biết cờ": gói FIGHT_ON buộc server phát
-// lại PLAYER_SYNC, nên chính nó là đường TỰ XIN LẠI DỮ LIỆU mà CLAUDE.md §5.3
-// đòi cho mọi cổng chờ dữ liệu. Đây là lý do nhánh -1 không phải là một vòng
-// chờ kín.
+// ensureCombatFightState không tự sửa snapshot thành Fight1. Chỉ sync thật
+// xác nhận cờ; stepPhase6Cast chặn gói chiêu khi đã biết Fight0. Đây là bridge
+// tùy chỉnh hiện có, KHÔNG phải API SetFightState của client (API đó chỉ server).
 func (b *Bot) ensureCombatFightState(now time.Time) {
 	if b == nil || b.send == nil || b.world == nil || !b.config.CombatShadow {
 		return
@@ -198,8 +111,15 @@ func (b *Bot) ensureCombatFightState(now time.Time) {
 		b.combatFightStateAt = time.Time{}
 		return
 	}
+	// [FIX_FIGHT_STATE_STICKY 2026-09-08] Hết chùm thì NGHỈ, không bỏ cuộc.
+	// Xem khối số đo ở combatFightStateMaxAttempts.
 	if b.combatFightStateAttempts >= combatFightStateMaxAttempts {
-		return
+		if b.combatFightStateAt.IsZero() ||
+			now.Sub(b.combatFightStateAt) < combatFightStateRearmGap {
+			return
+		}
+		b.combatFightStateAttempts = 0
+		b.combatFightStateAt = time.Time{}
 	}
 	if !b.combatFightStateAt.IsZero() && now.Sub(b.combatFightStateAt) < combatFightStateRetryGap {
 		return
@@ -223,6 +143,23 @@ func (b *Bot) ensureCombatFightState(now time.Time) {
 	b.log.Event("COMBAT_FIGHT_STATE_SENT", "reason", "combat_engage",
 		"attempt", b.combatFightStateAttempts,
 		"combat_generation", b.combatFightStateGeneration, "outbound", true)
+}
+
+// [FIX_FIGHT_STATE_DEADLOCK 2026-09-09] Đường phục hồi cũng chạy được khi
+// kế hoạch đang cooldown/quarantine, không nằm sau chính cổng cờ đang khóa.
+// Không có target và không có event thì không phát lệnh; đã Fight1 thì im lặng.
+func (b *Bot) ensureCombatFightStateWhenEngaging(snapshot ServerSnapshot, now time.Time) {
+	if b == nil || b.send == nil || b.world == nil || !b.config.CombatShadow {
+		return
+	}
+	// Rẻ trước, đắt sau: ảnh chụp nói cờ đã bật thì không phải hỏi gì thêm.
+	if self, known := b.world.Self(); known && self.HasFightMode && self.FightMode {
+		return
+	}
+	if _, found := b.phase6RotationTarget(snapshot, now); !found && !b.pkModeOwnedByEvent() {
+		return
+	}
+	b.ensureCombatFightState(now)
 }
 
 // pkRegroupDestinationMap returns only map-template IDs owned by a native
@@ -250,57 +187,6 @@ func (b *Bot) pkRegroupDestinationMap(now time.Time) (int32, bool) {
 	}
 	return 0, false
 }
-
-// [FIX_TALISMAN_FIGHT_OFF 2026-09-04] CỔNG "PHẢI RA KHỎI TRẠNG THÁI CHIẾN ĐẤU
-// MỚI NIỆM PHÙ" — viết lại từ FIX_TALISMAN_FIGHTMODE của lượt trước.
-//
-// Luật server (đã kiểm nguyên văn, item/class/qiankunfu.lua):
-//
-//	:11  tbItem.nTime = 10                       -- niệm 10 giây
-//	:65-79 tbEvent = { emEVENT_MOVE, emEVENT_ATTACK, emEVENT_SITE, emEVENT_USEITEM,
-//	                   emEVENT_ARRANGEITEM, emEVENT_DROPITEM, emEVENT_SENDMAIL,
-//	                   emEVENT_TRADE, emEVENT_CHANGEFIGHTSTATE, emEVENT_CLIENTCOMMAND,
-//	                   emEVENT_LOGOUT, emEVENT_DEATH, emEVENT_ATTACKED }
-//	:80-83 if (0 == pPlayer.nFightState) then DoSelectMember(...) return 0; end
-//	       -- NGOÀI trạng thái chiến đấu thì đi TỨC THÌ, không niệm giây nào
-//	:84   GeneralProcess:StartProcess(..., self.nTime * Env.GAME_FPS, ..., tbEvent)
-//
-// item/class/chuansongfu.lua nTime = 5, cùng cơ chế (Truyền Tống Phù của
-// Traveler) — nên cổng này phải gắn cho CẢ hai đường, không riêng Càn Khôn Phù.
-//
-// BA KHIẾM KHUYẾT CỦA BẢN TRƯỚC, ĐÃ SỬA:
-//
-//  1. Fail-OPEN khi chưa biết cờ (`!known || !HasFightMode` ⇒ cho qua). Gói sync
-//     đầy đủ của chính mình thiếu khá thường xuyên (801 lần mount_state_unknown
-//     trên cùng bộ log), nên "chưa biết" là trạng thái hay gặp chứ không hiếm.
-//     Nay FAIL-CLOSED: chưa biết thì coi như đang đánh.
-//
-//  2. Chỉ NGỒI CHỜ cờ tự tắt. Không có đường nào trong engine tự tắt
-//     m_FightMode của người chơi theo thời gian — census SetFightMode trên toàn
-//     old_src chỉ có 5 đường: Lua me.SetFightState (kluaplayer.cpp:11530), hồi
-//     sinh (kplayer.cpp:3487), Hồi Thành (kplayer.cpp:3463), nạp DB
-//     (kplayerdbfuns.cpp:1328), khôi phục bàn giao GS (kplayer.cpp:4288). Hai
-//     chỗ còn lại (kprotocolmgr.cpp:2447, :2510) là handler PHÍA CLIENT đọc cờ
-//     0x08 của gói PLAYER_SYNC, tức nhận chứ không phát. Nay bot TỰ GỬI
-//     FIGHT_OFF qua cầu bot_selfdefense.lua rồi mới niệm — và vì lúc đó
-//     nFightState đã về 0 nên phù đi TỨC THÌ theo nhánh :80-83, không còn 10
-//     giây nào để mà bị huỷ.
-//
-//  3. Đáy 60 giây bằng ĐỒNG HỒ (CLAUDE.md §5.6: cổng đo bằng đồng hồ luôn
-//     thủng). Hết 60 giây là cổng tự mở lại giữa lúc đang đánh — đúng cái vòng
-//     phù-về-thôn-rồi-phù-lên mà nó sinh ra để chặn. Nay đáy đếm SỐ LẦN ĐÃ THỬ:
-//     gửi đủ teleportFightOffMaxAttempts lần mà server vẫn báo còn cờ thì thôi
-//     chặn, nhường cho nhịp lùi của từng luồng.
-const (
-	// teleportFightOffMaxAttempts là ĐÁY của cổng: hết ngần này lần gửi
-	// FIGHT_OFF mà server vẫn chưa hạ cờ thì không chặn nữa. Đáy đếm việc, không
-	// đếm thời gian, nên nó không tự mở ra khi bot đang bị đánh liên tục.
-	teleportFightOffMaxAttempts = 5
-	// teleportFightOffRetryGap giãn hai lần gửi của CÙNG một nhân vật. Cổng
-	// fightStateSendSlotAvailable (200 ms) đã giãn theo toàn tiến trình; cái này
-	// là để chờ gói PLAYER_SYNC xác nhận trước khi gửi lại.
-	teleportFightOffRetryGap = 3 * time.Second
-)
 
 // [FIX_PK_TRACE 2026-09-04] pkTraceFields chụp TOÀN BỘ trạng thái mà engine
 // dùng để trả lời "nhân vật này đánh được / bị đánh được không", để mọi sự kiện
@@ -655,77 +541,4 @@ func ageMilliseconds(now, observedAt time.Time) int64 {
 		return -1
 	}
 	return now.Sub(observedAt).Milliseconds()
-}
-
-// teleportFightStateGate giữ tiến độ của cổng cho MỘT đường niệm phù. Bot và
-// Traveler mỗi bên một bản, nhưng dùng chung đúng một hàm quyết định — một sự
-// thật một hàm (CLAUDE.md §5.2).
-type teleportFightStateGate struct {
-	attempts int
-	lastAt   time.Time
-}
-
-// blocks trả true khi CHƯA được niệm phù. Nó cũng là nơi GỬI FIGHT_OFF, vì câu
-// hỏi "còn cờ không" và việc "hạ cờ xuống" là cùng một việc: tách ra hai nơi thì
-// lại thành hai thước đo cho một sự thật.
-func (g *teleportFightStateGate) blocks(now time.Time, world *gsworld.World, send Sender,
-	log *botlog.Logger, enabled bool, reason string) bool {
-
-	if g == nil || world == nil {
-		return false
-	}
-	self, known := world.Self()
-	if known && self.HasFightMode && !self.FightMode {
-		g.attempts = 0
-		g.lastAt = time.Time{}
-		return false
-	}
-	// Từ đây: hoặc server báo ĐANG có cờ, hoặc bot chưa biết. Cả hai đều xử như
-	// đang đánh (fail-closed), và cả hai đều thoát ra bằng cùng một việc: gửi
-	// FIGHT_OFF. Gói đó buộc server phát lại PLAYER_SYNC nên nó cũng chính là
-	// đường TỰ XIN LẠI DỮ LIỆU mà CLAUDE.md §5.3 đòi cho mọi cổng chờ dữ liệu.
-	if g.attempts >= teleportFightOffMaxAttempts {
-		return false
-	}
-	if !enabled || send == nil {
-		return false
-	}
-	if !g.lastAt.IsZero() && now.Sub(g.lastAt) < teleportFightOffRetryGap {
-		return true
-	}
-	if !fightStateSendSlotAvailable(now) {
-		return true
-	}
-	packet, err := gsscript.BuildSelfDefenseFightState(false, reason)
-	if err != nil {
-		if log != nil {
-			log.Error("TELEPORT_FIGHT_OFF_BUILD_FAIL", "reason", reason, "error", err)
-		}
-		return false
-	}
-	if err := send.Send(packet); err != nil {
-		if SendThrottled(err) {
-			return true
-		}
-		if log != nil {
-			log.Error("TELEPORT_FIGHT_OFF_SEND_FAIL", "reason", reason, "error", err)
-		}
-		return true
-	}
-	g.attempts++
-	g.lastAt = now
-	if log != nil {
-		log.Event("TELEPORT_FIGHT_OFF_SENT", "reason", reason,
-			"attempt", g.attempts, "fight_mode_known", known && self.HasFightMode,
-			"outbound", true)
-	}
-	return true
-}
-
-func (b *Bot) fightStateBlocksTeleport(now time.Time) bool {
-	if b == nil {
-		return false
-	}
-	return b.teleportFightState.blocks(now, b.world, b.send, b.log,
-		b.config.CombatShadow, "teleport")
 }
