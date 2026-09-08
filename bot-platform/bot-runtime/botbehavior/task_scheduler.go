@@ -43,15 +43,15 @@ type TaskScheduler struct {
 	character string
 	log       TaskTransitionLogger
 
-	registrations    map[TaskID]TaskRegistration
-	states           map[TaskID]TaskRuntimeState
-	order            []TaskID
-	orderIndex       map[TaskID]int
-	priorityOrder    []TaskID
-	priorityDirty    bool
-	readyScratch     []TaskID
-	combatScratch    []TaskID
-	oldStateScratch  []TaskRuntimeState
+	registrations   map[TaskID]TaskRegistration
+	states          map[TaskID]TaskRuntimeState
+	order           []TaskID
+	orderIndex      map[TaskID]int
+	priorityOrder   []TaskID
+	priorityDirty   bool
+	readyScratch    []TaskID
+	combatScratch   []TaskID
+	oldStateScratch []TaskRuntimeState
 	// combatLane là tập tác vụ chạy ở LÀN RIÊNG: mỗi nhịp, trước việc vặt, và
 	// không tiêu suất một-task-mỗi-nhịp. Xem TaskRegistration.CombatLane.
 	combatLane       map[TaskID]bool
@@ -2236,15 +2236,18 @@ func effectiveTaskWatchdogTimeout(definition TaskDefinition, _ TaskRuntimeState)
 // fence is intentionally discarded; the next reconcile creates a fresh bounded
 // fence while the request ID remains the single source of truth.
 //
-// Trần tuyệt đối craftAdminReceiptGiveUp KHÔNG nằm ở đây mà ở nhánh reconcile
-// (task_adapters.go, craft material và craft recipe): mốc chờ neo theo
-// PendingOperation nên reconcile là nơi duy nhất biết "đã chờ request NÀY bao
-// lâu". Nhân bản trần đó vào watchdog chỉ tạo ra hai nguồn sự thật cho cùng một
-// quyết định.
+// [FIX_MATERIAL_WATCHDOG_CAP 2026-09-08] Dùng cùng vị ngữ hết hạn với
+// reconcile: cổng safe-zone/event có thể giữ lại wait cũ sau reconcile, nên
+// watchdog không được gia hạn vô hạn request đã quá trần (UdaiTaxim: 98 phút).
 func preserveCraftMaterialWatchdogCorrelation(oldState TaskRuntimeState,
 	state *TaskRuntimeState, now time.Time) bool {
 	if state == nil || oldState.PendingOperation == "" ||
 		oldState.Generation != state.Generation || now.IsZero() {
+		return false
+	}
+	if oldState.PendingOperation == craftMaterialStationOperation || taskAdminReceiptExhausted(oldState, now) {
+		// Request theo số lượng đích là idempotent; lượt sau đối soát túi và
+		// chỉ xin phần còn thiếu. Không giữ lease/correlation đã hết thời hạn.
 		return false
 	}
 	status := TaskStatusWaitingReceipt

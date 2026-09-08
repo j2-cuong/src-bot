@@ -1264,12 +1264,12 @@ func (c *TrainingController) personalProgressionBlock(snapshot ServerSnapshot) s
 		return "personal_item_work_actionable:" + reason
 	}
 	if c.bot.progressionWaveStage != 0 {
-		// Chưa tới bước Du Long thì chặn theo bước.
-		if c.bot.progressionWaveStage < progressionWaveYoulong {
+		// [FIX_INFO_COMPLETION_PROOF 2026-09-08] Phải xong cả cường hóa và
+		// lượt phi phong sau Du Long mới được rời thành đi train.
+		if c.bot.progressionWaveStage < progressionWaveComplete {
 			return "personal_progression_pending:" + c.bot.progressionWaveStage.String()
 		}
-		// Từ bước Du Long trở đi thì CHÍNH CỔNG DU LONG quyết định, không phải
-		// bậc của làn sóng.
+		// Sau lượt info đầu tiên vẫn đối soát Du Long khi chuyển ngày.
 		//
 		// Bản cũ trả rỗng ngay khi làn sóng tới bậc complete. Mà làn sóng đi tiếp
 		// được cả khi bước chưa xong — nó có hạn chờ riêng — nên chỉ cần bước

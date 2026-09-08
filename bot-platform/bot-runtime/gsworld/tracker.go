@@ -95,6 +95,7 @@ type Entity struct {
 	TongID         uint32
 	UnionID        uint32
 	HasPlayerSync  bool
+	SyncBits       uint32
 	Dead           bool
 	Reviving       bool
 	ReviveType     uint8
@@ -155,17 +156,26 @@ type NearbyEntityQuery struct {
 	MatchKind       bool
 	Kind            uint8
 	ExcludeIDs      []uint32
+	// [FIX_COMBAT_SCAN_CAP 2026-09-08] Lọc trước giới hạn để đồng minh/xác
+	// không chiếm hết chỗ của địch. Accept không được gọi lại World (đang giữ khóa).
+	Accept        func(Entity) bool
+	PreferKind    bool
+	PreferredKind uint8
 }
 
 type nearbyEntity struct {
 	id              uint32
 	distanceSquared uint64
+	priority        uint8
 }
 
 type nearbyEntityMaxHeap []nearbyEntity
 
 func (h nearbyEntityMaxHeap) Len() int { return len(h) }
 func nearbyEntityWorse(left, right nearbyEntity) bool {
+	if left.priority != right.priority {
+		return left.priority > right.priority
+	}
 	if left.distanceSquared != right.distanceSquared {
 		return left.distanceSquared > right.distanceSquared
 	}
@@ -219,6 +229,7 @@ type World struct {
 	templateID int32
 	region     int32
 	mapName    string
+	gameState  uint32
 	entities   map[uint32]Entity
 	fullSynced map[uint32]struct{}
 	// players và owners là HAI CHIỀU của cùng một liên kết PlayerID <-> npc id.
@@ -305,7 +316,18 @@ func (w *World) ApplyAt(packet gsprotocol.Packet, observedAt time.Time) bool {
 		return w.setSelfID(gsprotocol.U32(packet.Payload, 1))
 	case ProtocolSyncWorld:
 		return w.applyWorldSync(packet.Payload)
-	case ProtocolSyncPlayer:
+	case gsprotocol.S2CGamestate:
+		if len(packet.Payload) != 5 {
+			return false
+		}
+		w.mu.Lock()
+		w.gameState = gsprotocol.U32(packet.Payload, 1)
+		w.nextRevisionLocked()
+		w.mu.Unlock()
+		return true
+	case gsprotocol.S2CReplyreuniondata:
+		return w.applyReunionSync(packet.Payload, observedAt)
+	case ProtocolSyncPlayer, gsprotocol.S2CSyncplayermin, gsprotocol.S2CSyncplayermin2, gsprotocol.S2CSyncplayermin3:
 		return w.applyPlayerSync(packet.Payload, observedAt)
 	case ProtocolSyncNpc:
 		return w.applyNpcSync(packet.Payload, observedAt)
@@ -338,7 +360,11 @@ func (w *World) ApplyAt(packet gsprotocol.Packet, observedAt time.Time) bool {
 }
 
 func (w *World) applyPlayerSync(payload []byte, observedAt time.Time) bool {
-	sync, err := gsprotocol.ParsePlayerSync(payload)
+	parse := gsprotocol.ParsePlayerSync
+	if len(payload) > 0 && payload[0] != ProtocolSyncPlayer {
+		parse = gsprotocol.ParsePlayerNormalSync
+	}
+	sync, err := parse(payload)
 	if err != nil || sync.NpcID == 0 {
 		return false
 	}
@@ -355,9 +381,12 @@ func (w *World) applyPlayerSync(payload []byte, observedAt time.Time) bool {
 	entity.Kind = 1
 	entity.PKMode = sync.PKMode
 	entity.HasPKMode = sync.PKModeKnown
-	entity.KinID = sync.KinID
-	entity.TongID = sync.TongID
-	entity.UnionID = sync.UnionID
+	// [FIX_PLAYER_MINI_PK 2026-09-08] Gói rút gọn chỉ đổi cờ; giữ danh tính đã học.
+	if sync.OrganizationKnown {
+		entity.KinID = sync.KinID
+		entity.TongID = sync.TongID
+		entity.UnionID = sync.UnionID
+	}
 	entity.HasPlayerSync = true
 	entity.FightMode = sync.FightMode
 	entity.HasFightMode = true
@@ -591,6 +620,8 @@ func (w *World) applyNpcSync(payload []byte, observedAt time.Time) bool {
 	entity.CurrentMana = gsprotocol.Bits(manaAndFaction, 0, 28)
 	entity.MaxMana = gsprotocol.Bits(maxManaAndMenu, 0, 28)
 	entity.Protected = gsprotocol.Bits(gsprotocol.U32(payload, 34), 0, 1) != 0
+	// [FIX_CLIENT_BATTLE_RELATION 2026-09-08] KNPC_SYNC.dwBitsSolt, offset 46.
+	entity.SyncBits = gsprotocol.U32(payload, 46)
 	entity.HasVitals = entity.MaxLife > 0
 	entity.LifePermille = 0
 	if entity.MaxLife > 0 {
@@ -601,18 +632,9 @@ func (w *World) applyNpcSync(payload []byte, observedAt time.Time) bool {
 		entity.ManaPermille = uint16(uint64(entity.CurrentMana) * 1000 / uint64(entity.MaxMana))
 	}
 	w.applyVitalsLifecycleLocked(&entity, id)
-	// Opcode 80 is sent only for players in fight mode. If it arrived before
-	// the identity-bearing opcode 78, promote that still-current observation
-	// now that Kind proves the entity is a player.
-	sameObservedIdentity := previousKind == 0 ||
-		(previousKind == 1 && (previousPlayerID == 0 || previousPlayerID == playerID))
-	if kind == 1 && sameObservedIdentity && !entity.HasFightMode &&
-		entity.LastMiniProtocol == ProtocolSyncNpcMin2 && entity.LastMiniRevision >= entity.FightModeRevision {
-		entity.FightMode = true
-		entity.HasFightMode = true
-		entity.FightModeRevision = entity.LastMiniRevision
-		entity.FightModeObservedAt = entity.LastMiniSyncAt
-	} else if kind != 1 {
+	// [FIX_CLIENT_NPC_DELTA 2026-09-08] SyncNpc không mang FightMode; chỉ gói
+	// player được đổi cờ này, giống KProtocolMgr::SyncNpc/SyncPlayerMin.
+	if kind != 1 {
 		entity.FightMode = false
 		entity.HasFightMode = false
 		entity.FightModeRevision = revision
@@ -655,6 +677,11 @@ func clearPlayerSyncObservation(entity *Entity) {
 	entity.HasPlayerSync = false
 	entity.PlayerSyncRevision = 0
 	entity.PlayerSyncObservedAt = time.Time{}
+	// [FIX_PLAYER_MINI_PK 2026-09-08] ID tái sử dụng không được giữ cờ của người cũ.
+	entity.FightMode = false
+	entity.HasFightMode = false
+	entity.FightModeRevision = 0
+	entity.FightModeObservedAt = time.Time{}
 }
 
 // validNpcSyncPayload checks KNPC_SYNC's 54-byte fixed prefix and the dynamic
@@ -697,16 +724,8 @@ func (w *World) applyNpcMini(payload []byte, observedAt time.Time) {
 		entity.FirstObservedAt = observedAt
 	}
 	w.applyMiniPrefixLocked(&entity, id, first, second, payload, revision, observedAt, ProtocolSyncNpcMin)
-	// Packet 79 carries no HP/MP tail. A newer 79 therefore invalidates the
-	// combat confidence established by an older 80 instead of retaining it.
-	entity.HasVitals = false
-	entity.VitalsRevision = revision
-	entity.VitalsObservedAt = observedAt
-	// Opcode 79 does not prove that a player left fight mode. It only makes
-	// newer opcode-80 fight-mode evidence stale.
-	entity.HasFightMode = false
-	entity.FightModeRevision = revision
-	entity.FightModeObservedAt = observedAt
+	// [FIX_CLIENT_NPC_DELTA 2026-09-08] SyncNpcMin giữ trường không có trong
+	// gói (kprotocolmgr.cpp:1984). Tọa độ mới không làm mất máu/PK đã biết.
 	w.entities[id] = entity
 	if id == w.selfID {
 		w.self = entity
@@ -751,15 +770,8 @@ func (w *World) applyNpcNormal(payload []byte, observedAt time.Time) {
 	entity.Generation = w.combatGeneration
 	entity.VitalsRevision = revision
 	entity.VitalsObservedAt = observedAt
-	if entity.Kind == 1 {
-		entity.FightMode = true
-		entity.HasFightMode = true
-	} else {
-		// Normal NPCs always use opcode 80, so it is not fight-mode evidence.
-		entity.HasFightMode = false
-	}
-	entity.FightModeRevision = revision
-	entity.FightModeObservedAt = observedAt
+	// [FIX_CLIENT_NPC_DELTA 2026-09-08] Gói máu không thay thế cờ FightMode
+	// nhận từ PLAYER_NORMAL_SYNC; nhận tọa độ không có nghĩa là bật chiến đấu.
 	w.entities[id] = entity
 	if id == w.selfID {
 		w.self = entity
@@ -935,6 +947,43 @@ func (w *World) nextRevisionLocked() uint64 {
 // bộ đầy đủ" sẽ cho bộ chọn mục tiêu một ứng viên không biết Kind, không biết
 // máu. Với thực thể đã biết thì nó là bằng chứng MỚI NHẤT và mạnh hơn hẳn gói
 // 78 cũ, nên mốc danh tính được đẩy lên theo.
+// [FIX_CLIENT_BATTLE_RELATION 2026-09-08] s2cGameState và s2cReplyReunionData
+// là hai nguồn client dùng để quyết định có lọc quan hệ tộc/bang trong trận.
+func (w *World) InBattle() bool {
+	if w == nil {
+		return false
+	}
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.gameState&1 != 0
+}
+
+func (w *World) applyReunionSync(payload []byte, observedAt time.Time) bool {
+	if len(payload) != 15 {
+		return false
+	}
+	id := gsprotocol.U32(payload, 1)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	entity, tracked := w.entities[id]
+	if !tracked || entity.FullSyncRevision == 0 {
+		return false
+	}
+	revision := w.nextRevisionLocked()
+	entity.Protected = payload[5]&0x7f != 0
+	entity.SyncBits = gsprotocol.U32(payload, 11)
+	entity.Revision = revision
+	entity.FullSyncRevision = revision
+	entity.Generation = w.combatGeneration
+	entity.ObservedAt = observedAt
+	entity.LastFullSyncAt = observedAt
+	w.entities[id] = entity
+	if id == w.selfID {
+		w.self = entity
+	}
+	return true
+}
+
 func (w *World) applyProtectedState(payload []byte, observedAt time.Time) bool {
 	if len(payload) < 6 {
 		return false
@@ -1371,7 +1420,13 @@ func (w *World) NearbyEntities(query NearbyEntityQuery) []Entity {
 		if distanceSquared > radiusSquared {
 			continue
 		}
+		if query.Accept != nil && !query.Accept(entity) {
+			continue
+		}
 		entry := nearbyEntity{id: id, distanceSquared: distanceSquared}
+		if query.PreferKind && entity.Kind != query.PreferredKind {
+			entry.priority = 1
+		}
 		if bounded.Len() < limit {
 			bounded.Push(entry)
 			continue
@@ -1434,7 +1489,13 @@ func (w *World) NearbyEntitiesByKindPairInto(query NearbyEntityQuery, firstKind,
 		if distanceSquared > radiusSquared {
 			continue
 		}
+		if query.Accept != nil && !query.Accept(entity) {
+			continue
+		}
 		entry := nearbyEntity{id: id, distanceSquared: distanceSquared}
+		if query.PreferKind && entity.Kind != query.PreferredKind {
+			entry.priority = 1
+		}
 		if bounded.Len() < limit {
 			bounded.Push(entry)
 		} else if nearbyEntityCloser(entry, bounded[0]) {
@@ -1484,6 +1545,9 @@ func nearbyExcluded(ids []uint32, candidate uint32) bool {
 }
 
 func nearbyEntityCloser(left, right nearbyEntity) bool {
+	if left.priority != right.priority {
+		return left.priority < right.priority
+	}
 	if left.distanceSquared != right.distanceSquared {
 		return left.distanceSquared < right.distanceSquared
 	}

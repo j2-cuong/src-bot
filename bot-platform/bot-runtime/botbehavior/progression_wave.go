@@ -127,9 +127,11 @@ const (
 	progressionWaveBook
 	progressionWaveFormation
 	progressionWaveCraftEquip
+	// [FIX_INFO_CHAIN_ORDER 2026-09-08] Lò rèn chờ Du Long và kiểm hành trang;
+	// đặt Du Long sau lò rèn khiến forge chỉ thoát bằng timeout (Kitana, Zamasu).
+	progressionWaveYoulong
 	progressionWaveForge
 	progressionWaveMantleSecond
-	progressionWaveYoulong
 	progressionWaveComplete
 )
 
@@ -182,6 +184,11 @@ func (b *Bot) updateProgressionWave(snapshot ServerSnapshot, now time.Time) {
 		// tiếp chỉ MỞ thêm việc, không đóng việc nào đang dở — task của bước cũ
 		// vẫn chạy được ở mọi bước sau.
 		if !b.progressionWaveStageStalled(stage, now) {
+			break
+		}
+		// [FIX_INFO_COMPLETION_PROOF 2026-09-08] Timeout chỉ mở thêm công việc,
+		// không được công nhận toàn bộ info đã xong rồi cho nhân vật đi train.
+		if stage.next() == progressionWaveComplete {
 			break
 		}
 		b.setProgressionWaveStageStalled(stage.next(), now, stage)
@@ -394,10 +401,26 @@ func (b *Bot) progressionWaveStageTerminal(stage progressionWaveStage, stageSinc
 	case progressionWaveForge:
 		return b.forgeWorkSettled(snapshot, now)
 	case progressionWaveMantleSecond:
+		// [FIX_INFO_COMPLETION_PROOF 2026-09-08] Bước từng timeout vẫn phải
+		// có bằng chứng hoàn tất trước khi đóng cổng info.
+		for _, required := range []progressionWaveStage{progressionWaveMantleFirst, progressionWaveBook, progressionWaveFormation} {
+			if !b.progressionWaveStageTerminal(required, stageSince, snapshot, now) {
+				return false
+			}
+		}
+		if pending, _ := b.currentEquipmentWorkPending(snapshot); pending {
+			return false
+		}
+		if b.forge != nil && !b.forgeWorkSettled(snapshot, now) || !b.youlongSettledForDay() {
+			return false
+		}
+		if b.hourlyChainBlocked(now) != "" {
+			return false
+		}
 		if !b.config.allowsTask(taskCapabilityMantle) {
 			return true
 		}
-		return b.mantleSecondRunSucceeded(stageSince)
+		return b.mantleSecondRunSucceeded(stageSince) && !b.mantleUpgradeDue(snapshot)
 	case progressionWaveYoulong:
 		return b.youlongSettledForDay()
 	case progressionWaveComplete:
@@ -518,7 +541,7 @@ func (b *Bot) progressionWaveAllowsMantleController() bool {
 		return false
 	}
 	return b.progressionWaveStage == progressionWaveMantleFirst ||
-		b.progressionWaveStage == progressionWaveMantleSecond
+		b.progressionWaveStage >= progressionWaveMantleSecond
 }
 
 func (b *Bot) progressionWaveCraftExhaustive() bool {
@@ -528,7 +551,7 @@ func (b *Bot) progressionWaveCraftExhaustive() bool {
 
 func (b *Bot) progressionWavePersonalWorkSettled() bool {
 	return b != nil && b.progressionWaveStage != 0 &&
-		b.progressionWaveStage >= progressionWaveYoulong
+		b.progressionWaveStage == progressionWaveComplete
 }
 
 // onboardingProgressionBlocked là cổng khởi tạo dành cho CHIẾN ĐẤU và di

@@ -298,6 +298,19 @@ func (b *Bot) reconcileBuyMantle(snapshot ServerSnapshot, context TaskContext) T
 		return taskWaitingData("inventory_snapshot_unknown")
 	}
 	forcedSecond := b.progressionMantleSecondForced()
+	// [FIX_INFO_CHAIN_ORDER 2026-09-08] Timeout của forge chỉ mở task phi phong;
+	// chưa xong đồ thì chưa được hỏi lại tài phú hoặc dùng kết quả hỏi quá sớm.
+	if forcedSecond {
+		if pending, reason := b.currentEquipmentWorkPending(snapshot); pending {
+			return taskWaitingExternal("mantle_wait_equipment:" + reason)
+		}
+		if b.forge != nil && !b.forgeWorkSettled(snapshot, context.Now) {
+			return taskWaitingExternal("mantle_wait_forge")
+		}
+		if reason := b.hourlyChainBlocked(context.Now); reason != "" {
+			return taskWaitingExternal("mantle_wait_hourly_chain:" + reason)
+		}
+	}
 	if !equipped || forcedSecond {
 		if retryAt, terminalReason, terminal := b.mantle.terminalRetryAt(); terminal &&
 			(!forcedSecond || !b.mantle.lastTerminalAt.Before(b.progressionWaveStageSince)) &&

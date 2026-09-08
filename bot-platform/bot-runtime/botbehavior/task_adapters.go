@@ -810,6 +810,13 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if b.forge == nil {
 			return taskParked("forge_controller_unavailable")
 		}
+		// [FIX_INFO_CHAIN_ORDER 2026-09-08] Scheduler gọi thẳng startEnhance,
+		// nên phải giữ cùng cổng Du Long -> hành trang như tryStartForge.
+		if !b.forge.Active() && !b.forge.InFlight() {
+			if reason := b.hourlyChainBlocked(context.Now); reason != "" {
+				return taskWaitingExternal("hourly_chain_blocked:" + reason)
+			}
+		}
 		if evaluation, waiting := reconcileForgeStationWait(b, id, context); waiting {
 			return evaluation
 		}
@@ -846,6 +853,11 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 	case TaskIDConvertCrystals:
 		if b.forge == nil {
 			return taskParked("forge_controller_unavailable")
+		}
+		if !b.forge.Active() && !b.forge.InFlight() {
+			if reason := b.hourlyChainBlocked(context.Now); reason != "" {
+				return taskWaitingExternal("hourly_chain_blocked:" + reason)
+			}
 		}
 		if evaluation, waiting := reconcileForgeStationWait(b, id, context); waiting {
 			return evaluation
@@ -1002,6 +1014,11 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		}
 		return taskReady("formation_step_due")
 	case TaskIDFollowLeader:
+		// [FIX_TK_START_CLOCK 2026-09-08] Follow không được kéo khỏi đại doanh
+		// trước giờ mở trận, hoặc tự đi qua cổng trước khi đủ 5 giây nghỉ.
+		if reason := b.tongKim.battlefieldCampHoldReason(context.Now); reason != "" {
+			return taskNotApplicable(reason)
+		}
 		// [FIX_TK_FOLLOW_LEADER 2026-09-05] CẤM NIỆM PHÙ KHÁC CẤM ĐI BỘ THEO
 		// ĐỘI TRƯỞNG. Bản trước gộp hai việc đó vào một vị ngữ.
 		//
@@ -1671,6 +1688,12 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			"enhancement_transfer", context.Now,
 			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 	case TaskIDEnhanceEquipment:
+		if !b.forge.Active() && !b.forge.InFlight() {
+			if reason := b.hourlyChainBlocked(context.Now); reason != "" {
+				return TaskStepResult{Status: TaskStatusWaitingExternal,
+					BlockReason: "hourly_chain_blocked:" + reason}
+			}
+		}
 		if !b.forge.Active() {
 			if result, waiting := b.ensureForgeStation(id, context.Now); waiting {
 				return result
@@ -1694,6 +1717,12 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 			"equipment_enhancement", context.Now,
 			[]LeaseKind{LeaseItem}, b.taskWatchdogProgress(id))
 	case TaskIDConvertCrystals:
+		if !b.forge.Active() && !b.forge.InFlight() {
+			if reason := b.hourlyChainBlocked(context.Now); reason != "" {
+				return TaskStepResult{Status: TaskStatusWaitingExternal,
+					BlockReason: "hourly_chain_blocked:" + reason}
+			}
+		}
 		if b.forge.operations == nil {
 			return TaskStepResult{Status: TaskStatusParked,
 				TriggerReason: "crystal_exchange_admin_unavailable"}
@@ -1807,6 +1836,9 @@ func (b *Bot) stepTask(id TaskID, context TaskStepContext) TaskStepResult {
 		}
 		return b.movementStepResult("formation", context.Now)
 	case TaskIDFollowLeader:
+		if reason := b.tongKim.battlefieldCampHoldReason(context.Now); reason != "" {
+			return TaskStepResult{Status: TaskStatusNotApplicable, BlockReason: reason}
+		}
 		// [FIX_TK_FOLLOW_LEADER 2026-09-05] Cùng vị ngữ với nhánh reconcile ở
 		// trên — hai tầng phải hỏi CÙNG một câu, nếu không reconcile bảo "có
 		// việc" mà step bảo "không làm được" và task quay vòng vĩnh viễn

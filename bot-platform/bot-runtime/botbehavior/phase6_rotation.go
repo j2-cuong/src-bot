@@ -358,6 +358,11 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 	if b == nil {
 		return Phase6CastPlan{}, TaskStatusFailedSafe, "rotation_unconfigured"
 	}
+	// [FIX_TK_START_CLOCK 2026-09-08] Cả đánh, đuổi và dừng tuyến dùng cùng
+	// cổng giờ; địch hiện gần đại doanh không được kéo bot đi sớm.
+	if reason := b.tongKim.battlefieldCampHoldReason(now); reason != "" {
+		return Phase6CastPlan{}, TaskStatusParked, reason
+	}
 	if b.phase6SurvivalBlocksCombat(snapshot, now) {
 		return Phase6CastPlan{}, TaskStatusParked, "combat_survival_active"
 	}

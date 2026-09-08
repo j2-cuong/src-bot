@@ -278,6 +278,7 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 		}
 		// NGHỈ ĐỦ 5 GIÂY RỒI MỚI RA CỔNG. Xem tongKimDeathWaitSeconds.
 		if ready, remaining := controller.tongKimGateRestReady(context.Now); !ready {
+			bot.mover.Stop(context.Now, "tong_kim_rear_camp_rest")
 			return TaskEvaluation{Status: TaskStatusCooldown,
 				TriggerReason:  "tong_kim_gate_rest",
 				BlockReason:    "rear_camp_death_wait",
@@ -306,7 +307,8 @@ func (controller *TongKimController) tongKimMoveEvaluation(context TaskContext) 
 	// Chốt đặt ở đây, TRƯỚC cả hai nhánh, nên nó là một điều kiện của việc ĐI
 	// chứ không phải một thuộc tính của chỗ đang đứng. Cổng Hậu Doanh nằm ở
 	// trên và không bị chặn: ra Đại Doanh để xếp chỗ là việc phải làm trước giờ.
-	if controller.phase() != "ACTIVE" {
+	if !controller.nativeBattleClockReachedAt(context.Now) ||
+		(controller.phase() != "ACTIVE" && !controller.nativeBattleStarted()) {
 		if bot.mover.Busy() {
 			bot.mover.Stop(context.Now, "tong_kim_pk_not_open")
 		}
@@ -518,6 +520,22 @@ func (controller *TongKimController) tongKimMoveStep(context TaskStepContext) Ta
 			TriggerReason: "tong_kim_self_position_unknown"}
 	}
 	position := mapdata.Point{X: self.Position.X, Y: self.Position.Y}
+	// [FIX_TK_START_CLOCK 2026-09-08] Kiểm lại tại biên gửi lệnh: một READY
+	// từ trước khi hồi sinh không được bỏ qua 5 giây nghỉ hoặc giờ mở tuyến.
+	if tongKimInRearCamp(camp, position) {
+		if ready, remaining := controller.tongKimGateRestReady(context.Now); !ready {
+			bot.mover.Stop(context.Now, "tong_kim_rear_camp_rest")
+			return TaskStepResult{Status: TaskStatusCooldown,
+				BlockReason: "rear_camp_death_wait", NextEligibleAt: context.Now.Add(remaining)}
+		}
+	} else {
+		controller.rearCampSince = time.Time{}
+		if !controller.nativeBattleClockReachedAt(context.Now) {
+			bot.mover.Stop(context.Now, "tong_kim_wait_battle_start")
+			return TaskStepResult{Status: TaskStatusWaitingExternal,
+				BlockReason: "pk_not_open", NextEligibleAt: context.Now.Add(tongKimMovePollInterval)}
+		}
+	}
 	// [FIX_TK_CAMP_PK 2026-09-04] Lượt READY từ battlefieldPKModeDue tới đây:
 	// gửi gói cờ và trả lượt ngay. Đặt TRƯỚC claimMovementLease để lượt gửi cờ
 	// không chiếm làn di chuyển của bot.
@@ -1115,6 +1133,10 @@ func (controller *TongKimController) battlefieldPKModeDue(now time.Time) (uint8,
 	if !known || self.ID == 0 {
 		return 0, false, ""
 	}
+	if controller.bot.world.MapTemplateID() == tongKimBattleMapID &&
+		!controller.nativeBattleClockReachedAt(now) {
+		return 0, false, ""
+	}
 	// [FIX_TK_CAMP_PK_MAP_AUTHORITY 2026-09-08] ĐỨNG TRÊN BẢN ĐỒ CHIẾN TRƯỜNG
 	// LÀ BẰNG CHỨNG ĐỦ, không cần chờ callback nói ACTIVE.
 	//
@@ -1248,6 +1270,26 @@ func (controller *TongKimController) tongKimInParty() bool {
 // Mốc đo là lần đầu tiên bot THẤY mình đứng trong Hậu Doanh, chứ không phải một
 // đồng hồ riêng: server tính nBackTime từ lúc nó đặt nhân vật xuống đó, và đó
 // đúng là lúc bot bắt đầu quan sát thấy mình ở trong vành.
+// [FIX_TK_START_CLOCK 2026-09-08] Follow và đuổi địch phải nhường hậu doanh
+// cho task qua cổng; đứng ở đại doanh thì chờ hết mười phút báo danh.
+func (controller *TongKimController) battlefieldCampHoldReason(now time.Time) string {
+	if controller == nil || controller.bot == nil || controller.bot.world == nil ||
+		controller.bot.world.MapTemplateID() != tongKimBattleMapID {
+		return ""
+	}
+	self, known := controller.bot.world.Self()
+	if !known || self.PositionRevision == 0 {
+		return "tong_kim_self_position_unknown"
+	}
+	if tongKimInRearCamp(controller.authoritativeCamp(), mapdata.Point{X: self.Position.X, Y: self.Position.Y}) {
+		return "tong_kim_rear_camp"
+	}
+	if !controller.nativeBattleClockReachedAt(now) {
+		return "tong_kim_wait_battle_start"
+	}
+	return ""
+}
+
 func (controller *TongKimController) tongKimGateRestReady(now time.Time) (bool, time.Duration) {
 	if controller.rearCampSince.IsZero() {
 		controller.rearCampSince = now

@@ -679,6 +679,11 @@ func (b *Bot) movementTransactionBlockReason() string {
 	if !lease.Held() {
 		return ""
 	}
+	// [FIX_PURSUIT_TRANSACTION 2026-09-08] Chặng đi đã dừng vẫn có thể giữ
+	// lease tới nhịp scheduler sau. Nó không phải giao dịch phù/xa phu.
+	if phase6PursuitMovementOwner(lease.Owner) && b.phase6MovementHaltAllowed(lease.Owner) {
+		return ""
+	}
 	state, known := b.scheduler.State(lease.Owner)
 	if !known || state.PendingOperation == "" {
 		return ""

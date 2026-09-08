@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"kiemthe/bot-platform/bot-runtime/gsactivity"
+	"kiemthe/bot-platform/bot-runtime/gsitem"
 	"kiemthe/bot-platform/bot-runtime/gsscript"
 	"kiemthe/bot-platform/bot-runtime/mapdata"
 )
@@ -47,11 +48,11 @@ const (
 	// không phải 10, và 25-40 giây cho 297 nhân vật ra 297/32 = 9,3 lệnh/giây
 	// trong 4 phút = ~1.700 lệnh, so với 11.436 lệnh của bản cũ. Bằng chứng
 	// nguyên bản vẫn là đường chính; đây chỉ là lưới đỡ.
-	tongKimStartWatchBefore  = 1 * time.Minute
-	tongKimStartWatchAfter   = 3 * time.Minute
-	tongKimSignupDuration    = 10 * time.Minute
-	tongKimStartInspectMin   = 25 * time.Second
-	tongKimStartInspectMax   = 40 * time.Second
+	tongKimStartWatchBefore = 1 * time.Minute
+	tongKimStartWatchAfter  = 3 * time.Minute
+	tongKimSignupDuration   = 10 * time.Minute
+	tongKimStartInspectMin  = 25 * time.Second
+	tongKimStartInspectMax  = 40 * time.Second
 
 	// tongKimBattleInspectMin/Max là nhịp hỏi lại KHI TRẬN ĐÃ ĐÁNH (pha ACTIVE).
 	// Việc duy nhất còn lại của nó là nhận ra trận đóng, nên nhịp phải thưa hơn
@@ -112,15 +113,16 @@ type TongKimController struct {
 	// đồng bộ là thành viên đứng im — đúng kiểu đứng im mà lỗi 11/13 cần sửa).
 	followerLeaderLostSince time.Time
 
-	window      gsactivity.Window
-	callback    gsscript.TongKimCallback
-	hasReply    bool
-	waiting     string
-	waitingTask TaskID
-	deadline    time.Time
-	nextPoll    time.Time
-	retryAt     time.Time
-	retries     int
+	window            gsactivity.Window
+	callback          gsscript.TongKimCallback
+	hasReply          bool
+	waiting           string
+	waitingTask       TaskID
+	deadline          time.Time
+	nextPoll          time.Time
+	retryAt           time.Time
+	retries           int
+	staleSignupDialog bool
 
 	// travelAt là đồng hồ RIÊNG của lượt đi tới điểm báo danh.
 	//
@@ -254,6 +256,9 @@ func (controller *TongKimController) HandleScriptCallback(event gsscript.Callbac
 	}
 	controller.window = window
 	controller.callback = callback
+	// [FIX_TK_STALE_DIALOG 2026-09-08] Chỉ đóng khi server xác nhận callback
+	// thoại còn sót; mỗi câu trả lời BUSY cho phép đúng một lần hủy bằng gói client.
+	controller.staleSignupDialog = callback.Status == "BUSY" && callback.Reason == "dialog_transaction_in_flight"
 	controller.hasReply = true
 	controller.waiting = ""
 	controller.waitingTask = ""
@@ -418,7 +423,7 @@ func (controller *TongKimController) register() error {
 		definition.SafeZoneRequired = false
 		definition.WatchdogTimeout = tongKimWatchdog
 		definition.Priority = tongKimPriority(id)
-		if id == TaskIDFutureTKCreateTeam || id == TaskIDFutureTKRegister {
+		if id == TaskIDFutureTKCreateTeam || id == TaskIDFutureTKRegister || id == TaskIDFutureTKMove {
 			// Bootstrap query/register runs from the selected calendar occurrence;
 			// the exact activity binding only exists after the authoritative reply.
 			definition.RequiredActivityType = ActivityNone
@@ -448,6 +453,11 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 	owned := controller.bindingOwned()
 	if !selected {
 		return taskNotApplicable("tong_kim_occurrence_inactive")
+	}
+	// [FIX_TK_MAP_MOVEMENT_AUTHORITY 2026-09-08] Sau đổi GS, gói map đã về
+	// nhưng callback binding có thể chưa về. Đi bộ ra cổng không cần đợi INSPECT.
+	if id == TaskIDFutureTKMove && controller.battlefieldMovementActive(window, context.Now) {
+		return controller.tongKimMoveEvaluation(context)
 	}
 	if !owned {
 		serverNow, clockReason := controller.authoritativeServerNow(context.Now)
@@ -535,6 +545,12 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 	case TaskIDFutureTKRegister:
 		if !controller.hasReply {
 			return taskParked("tong_kim_query_pending")
+		}
+		if controller.staleSignupDialog && !controller.signupTalismanBusy(context.Now) &&
+			controller.bot.phase7ReserveReadyFor(TaskIDFutureTKRegister) {
+			return TaskEvaluation{Status: TaskStatusReady,
+				TriggerReason: "tong_kim_stale_dialog_close", Result: "CLOSE_STALE_DIALOG",
+				PeriodKey: window.OccurrenceID, RequiredLeases: []LeaseKind{LeaseAction, LeaseDialog}}
 		}
 		if controller.terminalFailure(window, context.Now) {
 			return taskNotApplicable("tong_kim_admission_rejected:" + controller.callback.Status)
@@ -715,6 +731,9 @@ func (controller *TongKimController) reconcile(id TaskID, context TaskContext) T
 
 func (controller *TongKimController) step(id TaskID, context TaskStepContext) TaskStepResult {
 	window, selected := controller.occurrenceWindow()
+	if selected && id == TaskIDFutureTKMove && controller.battlefieldMovementActive(window, context.Now) {
+		return controller.tongKimMoveStep(context)
+	}
 	if !selected || !controller.bot.activityOccurrenceAccepted(window) {
 		return TaskStepResult{Status: TaskStatusNotApplicable,
 			TriggerReason: "tong_kim_occurrence_not_accepted"}
@@ -736,6 +755,22 @@ func (controller *TongKimController) step(id TaskID, context TaskStepContext) Ta
 			NextEligibleAt: context.Now.Add(tongKimPollInterval)}
 	}
 	action := context.State.Result
+	if id == TaskIDFutureTKRegister && action == "CLOSE_STALE_DIALOG" {
+		if !controller.staleSignupDialog || !controller.bot.phase7ReserveReadyFor(id) ||
+			controller.signupTalismanBusy(context.Now) {
+			return TaskStepResult{Status: TaskStatusWaitingExternal, BlockReason: "dialog_owner_pending"}
+		}
+		// KPlayer::ProcessPlayerSelectFromUI(-1) -> Dialog:OnSelect(0), không
+		// gọi lựa chọn nào và xóa bảng callback còn sót của hộp thoại cũ.
+		if err := controller.send.Send(gsitem.BuildSelectUI(-1, 0, 0, 0)); err != nil {
+			return TaskStepResult{Status: TaskStatusCooldown, BlockReason: err.Error(),
+				NextEligibleAt: context.Now.Add(tongKimRetryInterval)}
+		}
+		controller.staleSignupDialog = false
+		controller.retryAt = context.Now.Add(tongKimPollInterval)
+		return TaskStepResult{Status: TaskStatusCooldown, TriggerReason: "tong_kim_stale_dialog_closed",
+			NextEligibleAt: controller.retryAt, Result: "reconcile_required"}
+	}
 	// [FIX_TK_CAMP_PK 2026-09-04] Pha CLOSING là lúc duy nhất task Tống Kim còn
 	// chạy đều (FUTURE_TK_MOVE đã parked vì reconcile chỉ mở cho
 	// ADMISSION/ACTIVE). Cờ PK CAMP bật trong trận phải trả về LUYỆN CÔNG sau
@@ -867,6 +902,11 @@ func (controller *TongKimController) phase() string {
 		return ""
 	}
 	reported := controller.callback.Phase
+	// [FIX_TK_START_CLOCK 2026-09-08] Callback ACTIVE không được mở tuyến
+	// trước giờ bắt đầu trong lịch (mặc định 11h, 21h, 23h).
+	if reported == "ACTIVE" && !controller.nativeBattleClockReached() {
+		return "ADMISSION"
+	}
 	if reported != "ADMISSION" {
 		return reported
 	}
@@ -960,14 +1000,24 @@ func (controller *TongKimController) nativeBattleStarted() bool {
 // (tongKimStartInspectMin/Max), nên kể cả khi hàm này trả false mãi thì phase
 // vẫn tự sang ACTIVE bằng mission_state == 2 của Lua.
 func (controller *TongKimController) nativeBattleClockReached() bool {
+	return controller.nativeBattleClockReachedAt(time.Now())
+}
+
+func (controller *TongKimController) nativeBattleClockReachedAt(now time.Time) bool {
 	if controller == nil {
 		return false
 	}
-	window, known := controller.occurrenceWindow()
-	if !known || window.ReserveAt.IsZero() {
+	// Không gọi occurrenceWindow ở đây: đường giữ binding của nó gọi lại phase().
+	window := controller.window
+	if controller.bot != nil {
+		if selected, known := controller.bot.selectedActivityWindow(gsactivity.ActivityTongKim); known {
+			window = selected
+		}
+	}
+	if window.Activity != gsactivity.ActivityTongKim || window.ReserveAt.IsZero() {
 		return false
 	}
-	serverNow, reason := controller.authoritativeServerNow(time.Now())
+	serverNow, reason := controller.authoritativeServerNow(now)
 	if reason != "" || serverNow.IsZero() {
 		return false
 	}
@@ -1022,6 +1072,22 @@ func (controller *TongKimController) occurrenceWindow() (gsactivity.Window, bool
 		return controller.window, true
 	}
 	return gsactivity.Window{}, false
+}
+
+// [FIX_TK_MAP_MOVEMENT_AUTHORITY 2026-09-08] Chỉ mở đi bộ khi thật sự ở
+// chiến trường trong cửa sổ trận; không dùng vị trí để tự công nhận báo danh/thưởng.
+func (controller *TongKimController) battlefieldMovementActive(window gsactivity.Window, now time.Time) bool {
+	if controller == nil || controller.bot == nil || controller.bot.world == nil ||
+		controller.bot.world.MapTemplateID() != tongKimBattleMapID {
+		return false
+	}
+	if controller.hasReply && controller.callback.Occurrence == window.OccurrenceID &&
+		(controller.callback.Phase == "CLOSING" || controller.callback.Phase == "RELEASED") {
+		return false
+	}
+	serverNow, reason := controller.authoritativeServerNow(now)
+	return reason == "" && !window.ReserveAt.IsZero() && !window.EndAt.IsZero() &&
+		!serverNow.Before(window.ReserveAt) && serverNow.Before(window.EndAt)
 }
 
 func tongKimWindowAdmissionOpen(window gsactivity.Window, now time.Time) bool {
@@ -1255,6 +1321,7 @@ func (controller *TongKimController) reset(window gsactivity.Window) {
 	controller.nextPoll = time.Time{}
 	controller.retryAt = time.Time{}
 	controller.retries = 0
+	controller.staleSignupDialog = false
 	controller.travelAt = time.Time{}
 	controller.travelBackoff = 0
 }

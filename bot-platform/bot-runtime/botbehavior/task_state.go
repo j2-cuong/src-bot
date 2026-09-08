@@ -774,7 +774,9 @@ func currentTask(id TaskID, group TaskGroup, priority int, snapshots []SnapshotK
 	// Tác vụ này ĐÃ khai báo EventConflictAllow ở nơi định nghĩa — ý định của
 	// tác giả là cho chạy trong sự kiện — nhưng luật ép kiểu bên dưới ghi đè
 	// mất vì nó thuộc TaskGroupNormal.
-	if id != TaskIDEnsureMounted && id != TaskIDAutoAcceptNormalTeam &&
+	// [FIX_EVENT_FOLLOW_POLICY 2026-09-08] Đi bộ theo đội trưởng vẫn chạy trong
+	// sự kiện; đổi ALLOW thành PARK ở đây làm mất toàn bộ lượt FOLLOW_LEADER.
+	if id != TaskIDEnsureMounted && id != TaskIDAutoAcceptNormalTeam && id != TaskIDFollowLeader &&
 		eventPolicy == EventConflictAllow && group != TaskGroupSnapshot &&
 		(group == TaskGroupOnboarding || group == TaskGroupClan ||
 			group == TaskGroupGuild || group == TaskGroupNormal) {

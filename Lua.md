@@ -4,6 +4,34 @@ Mọi thay đổi file Lua trong `server/Gameserver/script` PHẢI được ghi 
 file nào, sửa gì, vì sao. Nguyên tắc: **không xóa logic — chỉ comment + thêm**,
 mỗi chỗ sửa đánh dấu `[BOT_LUA_EDIT ngày]` để còn điểm backup.
 
+## 2026-09-08 — Tống Kim: lỗi `tonumber` khi kiểm tra ô túi nhận thưởng
+
+**File sửa:** [bot_tongkim.lua:712](D:/Soucre/dev_kiemthe/server/Gameserver/script/botai/bot_tongkim.lua:712), hàm `AwardPendingReward`.
+
+**Dẫn chứng:** traceback GS9 do người dùng cung cấp trỏ tới `tonumber` trong
+`AwardPendingReward`, dòng 712 trước sửa. Hàm
+[ExtendAward:DoCheck](D:/Soucre/dev_kiemthe/server/Gameserver/script/event/extendaward/extendaward.lua:103)
+trả nhiều giá trị; nhánh Battle tại dòng 140 trả
+`nFreeCount, tbFunExecute, szExtendInfo, tbProductSet`.
+
+**Nguyên nhân:** lời gọi `DoCheck(...)` nằm ở vị trí đối số cuối của
+`tonumber(...)`, nên Lua truyền cả kết quả thứ hai (bảng callback) vào tham số
+cơ số của `tonumber`, gây lỗi. Đây là lỗi xử lý thưởng trong Lua đã có
+traceback cụ thể; không có đường client thay thế phép tính này.
+
+**Sửa:** giữ hai dòng cũ dưới dạng comment, thêm biến local `nCheckedCells`
+để nhận đúng kết quả đầu tiên rồi gọi `tonumber(nCheckedCells) or 0`.
+Không đổi công thức số ô túi hoặc lời gọi phát thưởng. Marker tại chỗ:
+`[BOT_LUA_EDIT 2026-09-08]`.
+
+**Backup:** [bot_tongkim.lua.bak-20260908-reward](D:/Soucre/dev_kiemthe/server/Gameserver/script/botai/bot_tongkim.lua.bak-20260908-reward), nằm cạnh file Lua. Có thể đối chiếu bản này hoặc hai dòng cũ đã comment để xem chính xác thay đổi.
+
+**Trạng thái:** đã sửa source, chưa đóng gói/nạp lại Lua, chưa nhận thưởng
+trong game để kiểm chứng. Không build hoặc khởi động lại tiến trình theo
+yêu cầu người dùng. Lỗi GC `KGC_MySqlDatabase::EncodeString(351)` là mục
+riêng, chưa điều tra và chưa sửa. Tiến độ đầy đủ nằm trong
+[task/gpt.md](D:/Soucre/dev_kiemthe/src-bot/task/gpt.md), mục 12.
+
 ## 2026-09-05 — Bỏ "vào Tống Kim tự out đội"
 
 ### 1. `server/Gameserver/script/mission/battle/mission.lua` — `tbMSBase:OnJoin` (dòng ~235)

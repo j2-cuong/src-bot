@@ -58,6 +58,10 @@ type VitalsObservation struct {
 
 type PlayerRelationObservation struct {
 	PKMode uint8
+	// [FIX_CLIENT_BATTLE_RELATION 2026-09-08] Trong trận chỉ lọc tộc/bang
+	// khi NPC bật FLITERTONG, theo nhánh client knpcrelation.cpp:410.
+	InBattle           bool
+	FilterOrganization bool
 	// Protected là m_bProtected của server. fnEnemy loại cặp ngay khi một trong
 	// hai bên đang được bảo vệ (knpcrelation.cpp):
 	//
@@ -876,9 +880,7 @@ func playerRelationAllowsTarget(self, target PlayerRelationObservation, generati
 	if self.freshPlayer() || target.freshPlayer() {
 		return false
 	}
-	if self.KinID != 0 && self.KinID == target.KinID ||
-		self.TongID != 0 && self.TongID == target.TongID ||
-		self.UnionID != 0 && self.UnionID == target.UnionID {
+	if playerOrganizationFriendly(self, target) {
 		return false
 	}
 	return true
@@ -897,15 +899,22 @@ func playerOrganizationAllowsTarget(self, target PlayerRelationObservation) bool
 	if self.freshPlayer() || target.freshPlayer() {
 		return false
 	}
-	if self.KinID != 0 && self.KinID == target.KinID ||
-		self.TongID != 0 && self.TongID == target.TongID ||
-		self.UnionID != 0 && self.UnionID == target.UnionID {
+	if playerOrganizationFriendly(self, target) {
 		return false
 	}
 	if target.ProtectedKnown && target.Protected {
 		return false
 	}
 	return true
+}
+
+func playerOrganizationFriendly(self, target PlayerRelationObservation) bool {
+	if self.InBattle && !self.FilterOrganization {
+		return false
+	}
+	return self.KinID != 0 && self.KinID == target.KinID ||
+		self.TongID != 0 && self.TongID == target.TongID ||
+		self.UnionID != 0 && self.UnionID == target.UnionID
 }
 
 func prepareTargetKeys(targets []rankedTarget, input TargetSelectionInput, workspace *TargetSelectionWorkspace) {

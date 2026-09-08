@@ -146,6 +146,12 @@ func (state *loginSequenceState) observeHourly(b *Bot, snapshot ServerSnapshot, 
 		// "Check hành trang" = ghi nhận số liệu hành trang hiện có trong
 		// snapshot (đã Capture ở Tick) và dấu thời gian lên DB. Không gửi gói
 		// nào mới: builder chụp inventory mỗi nhịp rồi.
+		// [FIX_INFO_INVENTORY_PROOF 2026-09-08] Không ghi mốc 3 giờ từ ảnh
+		// hành trang chưa đủ dữ liệu ngay sau chuyến đổi GS của Du Long.
+		if !snapshot.Inventory.Meta.Known || !snapshot.Equipment.Meta.Known ||
+			!snapshot.Equipment.FieldsKnown {
+			return
+		}
 		gameStateMarkHourly(b.role, "last_inventory_check_at", now)
 		if state.lastMaintenanceLog.IsZero() || now.Sub(state.lastMaintenanceLog) >= time.Hour {
 			state.lastMaintenanceLog = now

@@ -1005,6 +1005,8 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 	castRange := phase6RouteCastRangeMPS(snapshot.Character.Faction, snapshot.Character.Route, snapshot.Character.Level)
 	approachBudget := phase6CombatApproachBudget(snapshot.Character.Faction,
 		snapshot.Character.Route, snapshot.Character.Level)
+	selfRelation := phase6SelfPlayerRelationObservation(self, snapshot)
+	selfRelation.InBattle = b.world.InBattle()
 	input := gscombat.TargetSelectionInput{
 		Generation: generation, SnapshotRevision: worldRevision, BuiltAt: now,
 		MapID: snapshot.Character.MapID, SubWorldID: snapshot.Character.SubWorldID,
@@ -1021,7 +1023,7 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 		// Cấp của CHÍNH bot lấy từ ảnh chụp nhân vật, không lấy từ entity thế
 		// giới: entity của bản thân học được từ gói đồng bộ npc nên thường
 		// thiếu, mà cổng IsFreshPlayer cần biết chắc cấp mới kết luận được.
-		SelfPlayerRelation: phase6SelfPlayerRelationObservation(self, snapshot),
+		SelfPlayerRelation: selfRelation,
 		AnchorX:            leaderPosition.X, AnchorY: leaderPosition.Y,
 		HardLeashRadius: b.phase6LeashRadius(snapshot), SafeCastMax: castRange,
 		ApproachBudget:  approachBudget,
@@ -1094,10 +1096,33 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 		if scanRadius < input.HardLeashRadius {
 			scanRadius = input.HardLeashRadius
 		}
+		// [FIX_COMBAT_SCAN_CAP 2026-09-08] Một lần quét, vẫn giữ giới hạn 64:
+		// bỏ đối tượng chắc chắn không đánh được trước heap; Tống Kim ưu tiên người.
+		battlefield := b.world.MapTemplateID() == tongKimBattleMapID
+		accept := func(entity gsworld.Entity) bool {
+			if entity.Dead || entity.Protected || !entity.HasVitals || entity.CurrentLife == 0 {
+				return false
+			}
+			if until, banned := b.phase6Banned[entity.ID]; banned && now.Before(until) {
+				return false
+			}
+			if entity.Kind == 1 {
+				if !entity.HasFightMode || !entity.FightMode {
+					return false
+				}
+				if !battlefield {
+					// Chính sách tự vệ sẽ xét người cùng camp vừa tấn công mình.
+					return true
+				}
+			}
+			hostile, known := phase6CurrentCampHostility(input.LeaderCurrentCamp.Value, entity.CurrentCamp)
+			return entity.HasCurrentCamp && known && hostile
+		}
 		entities = b.world.NearbyEntitiesByKindPairInto(gsworld.NearbyEntityQuery{
 			Anchor: gsworld.Position{X: self.Position.X, Y: self.Position.Y}, Radius: scanRadius,
 			Limit: candidateLimit, Generation: generation, RequireFullSync: true,
 			ExcludeIDs: memberNpcIDs,
+			Accept:     accept, PreferKind: battlefield, PreferredKind: 1,
 		}, 0, secondKind, b.phase6EntityScratch[:0])
 		b.phase6EntityScratch = entities
 	}
@@ -1186,10 +1211,11 @@ func phase6SelfPlayerRelationObservation(entity gsworld.Entity,
 
 func phase6PlayerRelationObservation(entity gsworld.Entity) gscombat.PlayerRelationObservation {
 	return gscombat.PlayerRelationObservation{
-		PKMode:         entity.PKMode,
-		Protected:      entity.Protected,
-		ProtectedKnown: entity.HasVitals,
-		KinID:          entity.KinID, TongID: entity.TongID, UnionID: entity.UnionID,
+		FilterOrganization: entity.SyncBits&2 != 0,
+		PKMode:             entity.PKMode,
+		Protected:          entity.Protected,
+		ProtectedKnown:     entity.HasVitals,
+		KinID:              entity.KinID, TongID: entity.TongID, UnionID: entity.UnionID,
 		Level:            entity.Level,
 		LevelKnown:       entity.Level > 0,
 		CurrentCamp:      entity.CurrentCamp,

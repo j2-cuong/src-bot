@@ -1833,6 +1833,12 @@ func (b *Bot) phase7ActivityEnabled(activity gsactivity.ActivityID) bool {
 }
 
 func (b *Bot) phase7ReserveReady() bool {
+	return b.phase7ReserveReadyFor("")
+}
+
+// [FIX_TK_DIALOG_OWNER 2026-09-08] Step da lay lease cua chinh task;
+// van phai doi soat cong viec khac nhu luc reconcile truoc khi huy thoai.
+func (b *Bot) phase7ReserveReadyFor(owner TaskID) bool {
 	if b == nil || b.scheduler == nil || b.itemWorkflowInFlight() ||
 		b.phase8CheckpointPendingSet || b.youlong != nil && b.youlong.Active() ||
 		b.onboardingProgressionBlocked() ||
@@ -1841,8 +1847,13 @@ func (b *Bot) phase7ReserveReady() bool {
 		return false
 	}
 	leases := b.scheduler.Leases()
-	return !leases.ActionLease.Held() && !leases.MovementLease.Held() &&
-		!leases.ItemLease.Held() && !leases.DialogLease.Held()
+	for _, lease := range []TaskLease{leases.ActionLease, leases.MovementLease,
+		leases.ItemLease, leases.DialogLease} {
+		if lease.Held() && (owner == "" || lease.Owner != owner) {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *Bot) phase7ActivityOwnsRole() bool {

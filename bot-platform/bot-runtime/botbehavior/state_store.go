@@ -306,7 +306,13 @@ func (b *Bot) gameStateHourlyMaintenanceDue(column string, now time.Time,
 	// [FIX_HOURLY_EVENT_GATE 2026-09-06] Event gate phải được ưu tiên ngay cả
 	// khi store chưa mở; nếu return true theo chế độ không DB trước,
 	// maintenance vẫn chen vào lane sự kiện.
-	if b.activityWindowNear(now) {
+	// [FIX_INFO_EVENT_SELF_LOCK 2026-09-08] Vai chưa xong info được miễn sự
+	// kiện và phải hoàn tất lượt kiểm túi đầu tiên, nếu không chính lịch chung
+	// khóa chuỗi cường hóa của vai chưa được nhận vào sự kiện.
+	initialInventoryCheck := column == "last_inventory_check_at" &&
+		b.progressionWaveStage != 0 && b.progressionWaveStage < progressionWaveComplete &&
+		!b.phase7ActivityOwnsRole() && !b.phase7ActivityReservedLocally(now)
+	if b.activityWindowNear(now) && !initialInventoryCheck {
 		return false
 	}
 	store := gameStateStore()

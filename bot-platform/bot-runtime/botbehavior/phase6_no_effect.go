@@ -72,6 +72,11 @@ func (b *Bot) notePhase6CastEffect(npcID uint32, now time.Time) {
 		// Không có bằng chứng máu thì không kết án: chỉ sổ lại đếm để chờ vitals.
 		return
 	}
+	// [FIX_NO_EFFECT_NIL_MAP 2026-09-08] Lượt không mất máu có thể tới trước
+	// lỗi NOTARGET đầu tiên; sổ loại mục tiêu chưa chắc đã được khởi tạo.
+	if b.phase6Banned == nil {
+		b.phase6Banned = make(map[uint32]time.Time)
+	}
 	b.phase6Banned[npcID] = now.Add(phase6NoEffectBanDuration)
 	b.flowLogScanWitness(npcID, witness.casts, now)
 	delete(b.phase6NoEffect, npcID)
