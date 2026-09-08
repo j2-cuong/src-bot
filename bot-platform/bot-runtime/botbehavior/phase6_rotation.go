@@ -360,7 +360,10 @@ func (b *Bot) phase6RotationPlan(snapshot ServerSnapshot, now time.Time, mode ph
 	}
 	// [FIX_TK_START_CLOCK 2026-09-08] Cả đánh, đuổi và dừng tuyến dùng cùng
 	// cổng giờ; địch hiện gần đại doanh không được kéo bot đi sớm.
-	if reason := b.tongKim.battlefieldCampHoldReason(now); reason != "" {
+	// [FIX_TK_CLOCK_FAIL_OPEN 2026-09-08] Nhưng dùng bản CHIẾN ĐẤU của cổng:
+	// thiếu ảnh chụp vị trí hoặc thiếu đồng hồ server không được biến thành
+	// lệnh cấm đánh suốt trận.
+	if reason := b.tongKim.battlefieldCombatHoldReason(now); reason != "" {
 		return Phase6CastPlan{}, TaskStatusParked, reason
 	}
 	if b.phase6SurvivalBlocksCombat(snapshot, now) {

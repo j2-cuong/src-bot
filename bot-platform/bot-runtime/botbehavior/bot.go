@@ -259,7 +259,13 @@ type Bot struct {
 	// occurrence. It is cleared only after the authoritative leader/team anchor
 	// is reached; a transient map or NPC snapshot gap must not drop the request.
 	pkRegroupPending bool
-	phase6Survival   phase6SurvivalRuntime
+	// [FIX_REGROUP_SNAPSHOT_GIVEUP 2026-09-08] Mốc bắt đầu chờ ảnh chụp đội
+	// trưởng khi hai bên CÙNG bản đồ mà không nhìn thấy nhau.
+	pkRegroupBlindSince time.Time
+	// [FIX_LEADER_WAITS_FOR_TEAM 2026-09-08] Mốc đội trưởng bắt đầu dừng chờ
+	// đồng đội tụt lại, dùng cho trần chờ. Xem party_follow_wait.go.
+	partyLeaderWaitSince time.Time
+	phase6Survival       phase6SurvivalRuntime
 
 	// loginStateAudited/loginStateAuditDueAt bao bước soát trạng thái một lần mỗi
 	// lần đăng nhập. Xem login_state_audit.go.

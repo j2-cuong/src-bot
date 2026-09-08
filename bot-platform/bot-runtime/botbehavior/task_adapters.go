@@ -1047,13 +1047,26 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 		if transportRestricted && b.follower != nil && b.follower.phase != phaseIdle {
 			b.follower.cancelTeleport(context.Now, "pk_event_transport_restricted")
 		}
-		// Trên chiến trường KHÔNG bám đội trưởng.
+		// [FIX_FOLLOW_RULE_2026_09_08] LUẬT CŨ Ở ĐÂY ĐÃ BỎ.
 		//
-		// Yêu cầu vận hành: "đội trưởng chết thì thành viên đứng im tại đó và pk
-		// tiếp, đội trưởng tự chạy ra điểm tập hợp". Bám theo là đi ngược lại — đội
-		// trưởng chết rồi hồi sinh ở chỗ khác sẽ kéo cả đội rời khỏi vòng giao
-		// tranh. Toạ độ tập kết đã chia theo BANG và theo TeamPosition, nên mỗi con
-		// tự biết chỗ của mình mà không cần nhìn đội trưởng.
+		// Comment cũ ghi: "Trên chiến trường KHÔNG bám đội trưởng — đội trưởng
+		// chết thì thành viên đứng im tại đó, toạ độ tập kết đã chia theo BANG
+		// và TeamPosition nên mỗi con tự biết chỗ của mình". Vận hành đã bỏ luật
+		// đó ngày 08/09/2026 (core đã đổi từ khi một phần state chuyển sang DB).
+		//
+		// Luật hiện hành, áp cho CẢ BA sự kiện PK — Tống Kim, Bạch Hổ Đường,
+		// boss thế giới:
+		//
+		//	1. Thành viên bám đội trưởng 100%, KHÔNG được đi lẻ.
+		//	2. Đội trưởng chết thì thành viên VẪN di chuyển về hướng đội trưởng.
+		//
+		// Khác biệt giữa ba sự kiện chỉ nằm ở cách di chuyển và lúc nào đánh —
+		// bảng đầy đủ ở task/LUAT-BAM-DOI-2026-09-08.md. Luyện công thì NGƯỢC
+		// LẠI và phải giữ nguyên: đội trưởng tới nơi là đánh ngay, không chờ ai.
+		//
+		// rallyOwnsMovement giữ nguyên: nó chỉ bật trên bản đồ tập kết Hàn Thuỷ
+		// (rallyOnBattlefield) hoặc khi vận hành bấm rally thủ công, hai trường
+		// hợp mà chỗ đứng do lệnh tập kết quyết định chứ không do đội trưởng.
 		if b.rallyOwnsMovement() {
 			return taskNotApplicable("rally_owns_movement")
 		}

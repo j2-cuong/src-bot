@@ -78,30 +78,17 @@ const (
 // chỉ tốn một lượt và một hộp thoại, nên bot chờ đủ rồi mới đi.
 const tongKimDeathWaitSeconds = 5
 
-// tongKimPriorityNpcTemplates là những NPC ĐÁNG đánh trên chiến trường.
+// [FIX_TK_ENGAGE_ANY_ENEMY 2026-09-08] tongKimPriorityNpcTemplates và
+// tongKimPriorityNpc ĐÃ XOÁ.
 //
-// battlenpc.txt cấp 2 xếp sáu bậc: 2509/2515 sĩ tốt, 2510/2516 hiệu uý,
-// 2511/2517 thống lĩnh, 2512/2518 phó tướng, 2513/2519 ĐẠI TƯỚNG, 2514/2520
-// NGUYÊN SOÁI (cột SONGNPC_ID / JINNPC_ID). marshal.lua chấm điểm
-// RANKID_DAJIANG = 200 và RANKID_YUANSHUAI = 500, còn bốn bậc dưới không có
-// dòng điểm nào — nên chỉ hai bậc này đáng đổi lấy thời gian.
+// Bảng đó lọc mục tiêu dừng-đánh xuống còn Đại Tướng (2513/2519) và Nguyên Soái
+// (2514/2520), lấy lý do từ marshal.lua: RANKID_DAJIANG = 200,
+// RANKID_YUANSHUAI = 500, còn sĩ tốt/hiệu uý/thống lĩnh/phó tướng không có dòng
+// điểm nào. Vận hành đã bỏ luật đó ngày 08/09/2026: "vừa đi vừa dò địch, có là
+// đánh luôn, không cần tới toạ độ cần đến, đánh hết địch xong mới tiến tiếp".
 //
-// Khoá theo phe của CHÍNH BOT và chứa NPC của phe ĐỊCH: một bot Tống đi giết
-// Đại Tướng và Nguyên Soái Kim.
-var tongKimPriorityNpcTemplates = map[uint8][]uint16{
-	tongKimCampSong: {2519, 2520},
-	tongKimCampJin:  {2513, 2514},
-}
-
-// tongKimPriorityNpc cho biết một bản mẫu NPC có đáng dừng lại để giết không.
-func tongKimPriorityNpc(camp uint8, templateID uint16) bool {
-	for _, candidate := range tongKimPriorityNpcTemplates[camp] {
-		if candidate == templateID {
-			return true
-		}
-	}
-	return false
-}
+// Ghi lại ở đây để phiên sau không dựng lại bảng lọc rồi tưởng là tối ưu — nếu
+// cần quay về lối cũ thì đó là một QUYẾT ĐỊNH VẬN HÀNH, không phải một bản vá.
 
 // tongKimRearCamp là các điểm xuất hiện ở Hậu Doanh (houying%d.txt).
 var tongKimRearCamp = map[uint8][]mapdata.Cell{

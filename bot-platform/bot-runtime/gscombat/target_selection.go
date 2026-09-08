@@ -789,7 +789,25 @@ func validTargetCandidate(input TargetSelectionInput, policy TargetFreshnessPoli
 		tally.noteStale(reason)
 		return 0, 0, false
 	}
-	if !candidate.ForceHostile {
+	// [FIX_PVP_CAMP_TABLE 2026-09-08] BẢNG CAMP LÀ LUẬT CỦA QUÁI, KHÔNG PHẢI
+	// CỦA NGƯỜI.
+	//
+	// knpcrelation.cpp chia fnEnemy thành ba nhánh. Chỉ hai nhánh có quái mới
+	// dùng ms_RelationTable[kind][kind][camp][camp]. Nhánh NGƯỜI ↔ NGƯỜI
+	// (:378-500) không hỏi bảng đó một lần nào: nó đi thẳng vào chuỗi PK flag,
+	// và camp chỉ được hỏi qua fnCamp (:85-92, so m_CurrentCamp bằng nhau) khi
+	// CẢ HAI bên đang ở emKPK_STATE_CAMP.
+	//
+	// Áp bảng camp cho người là cấm PK ngay khi hai bên cùng giá trị camp — mà
+	// trong Tống Kim đó là mặc định. Đo trên log 2026-09-07, AChâu lúc
+	// 21:39:50.661 sau khi vừa giết KhangMẫn:
+	//
+	//	enemy_seen=106 allies_seen=129 scan_examined=64 scan_eligible=0
+	//	reject_hostility=31 reject_relation=23 enemy_pk=0 enemy_fight=1
+	//
+	// Thấy 106 người, xét 64, lọt 0 — 31 người bị gạch ở đúng cổng camp này.
+	// Đó là 159,5 giây đứng im mà vận hành nhìn thấy trong game.
+	if !candidate.ForceHostile && candidate.Kind != 1 {
 		hostile, known := input.ResolveHostility(input.LeaderCurrentCamp.Value, candidate.CurrentCamp.Value)
 		if !known || !hostile {
 			tally.Hostility++
@@ -883,7 +901,45 @@ func playerRelationAllowsTarget(self, target PlayerRelationObservation, generati
 	if playerOrganizationFriendly(self, target) {
 		return false
 	}
-	return true
+	return playerPKFlagAllowsTarget(self, target)
+}
+
+// playerPKFlagAllowsTarget sao chép CHUỖI CỜ PK của engine, knpcrelation.cpp
+// :465-500 — đoạn quyết định cuối cùng của nhánh người ↔ người:
+//
+//	PRACTISE      -> FALSE (đã chặn ở trên, giữ lại cho đủ bảng)
+//	CAMP  + tag CAMP     -> địch KHI VÀ CHỈ KHI m_CurrentCamp khác nhau (fnCamp)
+//	CAMP  + tag khác     -> địch
+//	TONG / UNION         -> địch (tag PRACTISE đã bị chặn ở trên)
+//	BUTCHER              -> địch với mọi ai
+//
+// Vế camp chỉ xuất hiện ở ĐÚNG một ô của bảng này. Chưa biết camp của một
+// trong hai bên thì KHÔNG kết luận là bạn: coi thiếu dữ liệu là cùng doanh
+// trại chính là cách tập mục tiêu người bị làm rỗng trong Tống Kim.
+func playerPKFlagAllowsTarget(self, target PlayerRelationObservation) bool {
+	const (
+		pkPractise = 0
+		pkCamp     = 1
+		pkTong     = 2
+		pkButcher  = 3
+		pkUnion    = 4
+	)
+	switch self.PKMode {
+	case pkPractise:
+		return false
+	case pkCamp:
+		if target.PKMode != pkCamp {
+			return true
+		}
+		if !self.CurrentCampKnown || !target.CurrentCampKnown {
+			return true
+		}
+		return self.CurrentCamp != target.CurrentCamp
+	case pkTong, pkUnion, pkButcher:
+		return true
+	default:
+		return false
+	}
 }
 
 // playerOrganizationAllowsTarget là rào cản tổ chức TĨNH cho mục tiêu

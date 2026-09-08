@@ -603,6 +603,14 @@ func (e *Equipper) scan(now time.Time, state gschar.State, allowedSlots map[uint
 						"level", item.Template.Level,
 						"custom_type", item.CustomType,
 						"custom_synced", item.HasSyncFields(gsitem.SyncCustom),
+						// [FIX_ORANGE_4PC_DIAG 2026-09-08] series của MÓN và các
+						// series mà catalog đăng ký cho ĐÚNG template này. Hai cột
+						// khác nhau = khoá tra cứu lệch ở vế Series, tức món 4%
+						// thật bị gạch nhầm; catalog_series rỗng = món này thật sự
+						// không phải sản phẩm 4%.
+						"series", item.Series,
+						"catalog_series", formatUint8List(
+							e.craftCatalog.OrangeFourPercentTemplateSeries(item.Template)),
 						"enhance", item.Enhance)
 				}
 				continue

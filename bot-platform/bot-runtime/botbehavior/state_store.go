@@ -309,8 +309,29 @@ func (b *Bot) gameStateHourlyMaintenanceDue(column string, now time.Time,
 	// [FIX_INFO_EVENT_SELF_LOCK 2026-09-08] Vai chưa xong info được miễn sự
 	// kiện và phải hoàn tất lượt kiểm túi đầu tiên, nếu không chính lịch chung
 	// khóa chuỗi cường hóa của vai chưa được nhận vào sự kiện.
+	//
+	// [FIX_INVENTORY_MARK_NEVER_SET 2026-09-08] ĐIỀU KIỆN LÀ "MỐC CHƯA CÓ",
+	// KHÔNG PHẢI "BẬC CHƯA XONG".
+	//
+	// Bản trước gắn ngoại lệ vào `progressionWaveStage < complete`. Kitana
+	// (char 3ec62f8435cd) chốt `stage=complete` lúc 19:56:07 rồi mới đụng tới
+	// lò rèn, nên ngoại lệ đó không bao giờ áp cho đúng nhân vật nó được viết
+	// ra để cứu. Vết kẹt thật đọc thẳng trên log:
+	//
+	//	ts=2026-09-07T19:57:23.664 FLOW_EVENT_EXEMPT char_id=3ec62f8435cd
+	//	  exempt_activity=WORLD_BOSS window=active
+	//	  reason=hourly_chain_pending:inventory_check_stale
+	//
+	// Dây chuyền: cửa sổ sự kiện chặn lượt kiểm túi -> last_inventory_check_at
+	// còn trống -> hourlyChainBlocked "inventory_check_stale" -> tryStartForge
+	// defer -> Kitana có ĐÚNG 0 dòng FORGE_ENHANCE_OK trong cả phiên, trong khi
+	// 298/300 nhân vật khác cường hoá được.
+	//
+	// Lượt kiểm túi đầu tiên không gửi gói game nào (nó chỉ ghi số liệu ảnh
+	// chụp đã có), nên cho nó chen vào cửa sổ sự kiện là an toàn. Chỉ chen khi
+	// mốc CHƯA TỪNG được ghi và vai chưa bị sự kiện sở hữu.
 	initialInventoryCheck := column == "last_inventory_check_at" &&
-		b.progressionWaveStage != 0 && b.progressionWaveStage < progressionWaveComplete &&
+		!b.inventoryCheckMarkExists() &&
 		!b.phase7ActivityOwnsRole() && !b.phase7ActivityReservedLocally(now)
 	if b.activityWindowNear(now) && !initialInventoryCheck {
 		return false

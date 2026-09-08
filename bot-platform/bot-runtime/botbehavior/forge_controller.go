@@ -31,7 +31,7 @@ const (
 	// vật. 15 giây: đủ dựng lại toàn bộ quá trình tới quầy, mà 500 bot cũng chỉ
 	// thêm khoảng 33 dòng mỗi giây cho cả hạm đội.
 	forgeStationWaitLogInterval = 15 * time.Second
-	forgeStationBackoffBase          = 1 * time.Second
+	forgeStationBackoffBase     = 1 * time.Second
 	// Trần bậc thang chờ chỗ đứng ở quầy. Hạ 30 -> 8 giây: đĩa dịch vụ giờ có 832
 	// ô nên "hết chỗ" gần như không còn xảy ra, và một lần trượt không đáng để bot
 	// nằm chờ nửa phút. Ngân sách khung hình cho phép — xem forgeEnhancementSliceYield.
@@ -180,31 +180,31 @@ func (state forgeState) name() string {
 // standalone crystal exchange. Replacement equips the candidate first, then
 // asks the internal GameServer bridge to transfer the old enhancement.
 type ForgeController struct {
-	config                    ForgeControllerConfig
-	log                       *botlog.Logger
-	send                      Sender
-	character                 *gschar.Tracker
-	inventory                 *gsitem.Inventory
-	operations                AdminOperations
-	arbiter                   *ItemOperationArbiter
-	limiter                   *OperationLimiter
-	craftCatalog              *CraftCatalog
-	world                     *gsworld.World
-	mover                     *Mover
-	stationSpots              map[int32][]mapdata.Point
-	stationToken              uint64
-	stationMapID              int32
-	stationMapIndex           int32
-	stationNPCPoint           mapdata.Point
-	stationStandPoint         mapdata.Point
-	stationReservation        craftStationCellKey
-	stationHasReservation     bool
-	stationReady              bool
-	stationErrorAt            time.Time
-	stationWaitStartedAt      time.Time
-	stationWaitBackoffIndex   int
+	config                  ForgeControllerConfig
+	log                     *botlog.Logger
+	send                    Sender
+	character               *gschar.Tracker
+	inventory               *gsitem.Inventory
+	operations              AdminOperations
+	arbiter                 *ItemOperationArbiter
+	limiter                 *OperationLimiter
+	craftCatalog            *CraftCatalog
+	world                   *gsworld.World
+	mover                   *Mover
+	stationSpots            map[int32][]mapdata.Point
+	stationToken            uint64
+	stationMapID            int32
+	stationMapIndex         int32
+	stationNPCPoint         mapdata.Point
+	stationStandPoint       mapdata.Point
+	stationReservation      craftStationCellKey
+	stationHasReservation   bool
+	stationReady            bool
+	stationErrorAt          time.Time
+	stationWaitStartedAt    time.Time
+	stationWaitBackoffIndex int
 	// stationWaitLogAt giới hạn nhịp ghi FORGE_STATION_WAIT.
-	stationWaitLogAt time.Time
+	stationWaitLogAt          time.Time
 	stationProofAt            time.Time
 	stationProofMapGeneration uint64
 	stationProofMapTemplateID int32
@@ -1651,7 +1651,12 @@ func (c *ForgeController) findReplacementAllowed(now time.Time, state gschar.Sta
 					"particular", item.Template.Particular,
 					"level", item.Template.Level,
 					"custom_type", item.CustomType,
-					"custom_synced", item.HasSyncFields(gsitem.SyncCustom))
+					"custom_synced", item.HasSyncFields(gsitem.SyncCustom),
+					// [FIX_ORANGE_4PC_DIAG 2026-09-08] Cùng cặp cột với
+					// EQUIP_CRAFTED_SKIPPED, xem chú thích ở equipper.go.
+					"series", item.Series,
+					"catalog_series", formatUint8List(
+						c.craftCatalog.OrangeFourPercentTemplateSeries(item.Template)))
 			}
 			continue
 		}

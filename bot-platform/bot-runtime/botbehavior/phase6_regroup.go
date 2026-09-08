@@ -10,8 +10,14 @@ import (
 
 const (
 	// Regroup wins over approach/cast. Aura maintenance stays ahead at 2250.
-	phase6RegroupPriority   = 2245
-	phase6RegroupRadius     = 260
+	phase6RegroupPriority = 2245
+	phase6RegroupRadius   = 260
+	// [FIX_REGROUP_SNAPSHOT_GIVEUP 2026-09-08] Quãng chờ ảnh chụp đội trưởng
+	// khi cùng bản đồ mà không nhìn thấy. Vòng đồng bộ npc của server là
+	// round-robin mỗi khung hình một npc mỗi region, đo được 13-15 giây cho một
+	// vòng, nên 20 giây phủ được một vòng đầy đủ cộng dự phòng. Dài hơn nữa thì
+	// không còn là "hụt đồng bộ" mà là "đội trưởng đã đi khỏi tầm".
+	phase6RegroupBlindGrace = 20 * time.Second
 	phase6RegroupSlotRadius = 2 * mapdata.CellSize
 )
 
@@ -229,6 +235,11 @@ func (b *Bot) phase6RegroupPlan(snapshot ServerSnapshot, now time.Time) phase6Re
 		return phase6RegroupPlan{kind: phase6RegroupNone, reason: "pk_regroup_leader_is_anchor"}
 	}
 	leader, visible := b.world.EntityByPlayerID(leaderID)
+	if visible {
+		// [FIX_REGROUP_SNAPSHOT_GIVEUP 2026-09-08] Nhìn thấy lại thì đồng hồ mù
+		// đặt lại từ đầu, để một lần mất dấu sau đó vẫn được trọn quãng chờ.
+		b.pkRegroupBlindSince = time.Time{}
+	}
 	leaderDown := visible &&
 		(leader.Dead || leader.Reviving || leader.HasVitals && leader.CurrentLife == 0)
 	if leaderDown && !b.pkRegroupPending {
@@ -284,7 +295,36 @@ func (b *Bot) phase6RegroupPlan(snapshot ServerSnapshot, now time.Time) phase6Re
 		return phase6RegroupPlan{kind: phase6RegroupWait, reason: "pk_regroup_leader_map_unknown"}
 	}
 	if b.world.MapTemplateID() == mapID {
-		return phase6RegroupPlan{kind: phase6RegroupWait, reason: "pk_regroup_leader_snapshot_pending"}
+		// [FIX_REGROUP_SNAPSHOT_GIVEUP 2026-09-08] CHỜ ẢNH CHỤP LÀ CÓ HẠN.
+		//
+		// Nhánh này nghĩa là "đội trưởng cùng bản đồ nhưng không nằm trong tầm
+		// đồng bộ của mình". Trên bãi luyện đó là chuyện vài giây; trên chiến
+		// trường Tống Kim thì đội trưởng chạy lên tuyến đầu và KHÔNG BAO GIỜ
+		// quay lại tầm nhìn, nên Wait ở đây là án chung thân.
+		//
+		// Đo trên log 2026-09-07, cửa sổ 21:00-21:45 trên map 1638:
+		//   272 nhân vật vào trận, 30 nhân vật có toạ độ KHÔNG ĐỔI MỘT ĐƠN VỊ
+		//   suốt 45 phút (462/462 mẫu WORLD_ENEMY_SCAN trùng nhau), 0 lượt
+		//   TONG_KIM_LANE_ADVANCE, và 715 dòng mang
+		//   block_reason=pk_regroup_pending:pk_regroup_leader_snapshot_pending.
+		//   Đội trưởng của cả 30 nhân vật đó ĐỀU di chuyển bình thường
+		//   (Vegeta đứng yên delta=0 trong khi NgộKhôngR đi 16.504 đơn vị).
+		//
+		// Chính khối chú thích ở pk_regroup_self_unknown phía trên đã chốt luật
+		// cho đúng lớp tình huống này: "Trả Wait ở đây là sai loại: Wait nghĩa
+		// là 'đang trên đường tập hợp, đừng đánh', còn tình huống này là 'ảnh
+		// chụp chưa tới'." Nhánh này cùng loại mà lại trả Wait.
+		//
+		// Nên: giữ Wait trong một quãng ngắn để một khoảng hụt đồng bộ thật sự
+		// không phá đội hình, hết hạn thì NHẢ — làn tuyến/chiến đấu tự chạy,
+		// và tập hợp sẽ bắt lại ngay nhịp nào đội trưởng vào lại tầm nhìn.
+		if b.pkRegroupBlindSince.IsZero() {
+			b.pkRegroupBlindSince = now
+		}
+		if now.Sub(b.pkRegroupBlindSince) < phase6RegroupBlindGrace {
+			return phase6RegroupPlan{kind: phase6RegroupWait, reason: "pk_regroup_leader_snapshot_pending"}
+		}
+		return phase6RegroupPlan{kind: phase6RegroupNone, reason: "pk_regroup_leader_snapshot_gave_up"}
 	}
 	return phase6RegroupPlan{kind: phase6RegroupMove, mapID: mapID,
 		reason: "pk_regroup_member_transport_to_leader_map"}

@@ -128,6 +128,31 @@ func (c *CraftCatalog) IsOrangeFourPercentProduct(template gsitem.Template, seri
 	return ok
 }
 
+// [FIX_ORANGE_4PC_DIAG 2026-09-08] OrangeFourPercentTemplateSeries trả các hệ
+// mà catalog CÓ đăng ký cho đúng template này, bỏ qua hệ của món trong túi.
+//
+// Vì sao cần: vận hành báo "Zamasu có đồ 4% chế được mà không thấy thay", còn
+// log chỉ có `reason=not_f8_orange_4_percent` — không phân biệt được hai khả
+// năng hoàn toàn khác nhau: (a) món đó thật sự không phải sản phẩm 4%, hay
+// (b) đúng template 4% nhưng KHÓA TRA CỨU lệch ở vế Series. Khoá là cặp
+// (Template, Series), nên chỉ cần server trả Series khác với Series ghi trong
+// công thức là món hợp lệ bị gạch âm thầm.
+//
+// Trả về danh sách để dòng log tự nói ra sự lệch, thay vì phải đoán ở vòng sau.
+func (c *CraftCatalog) OrangeFourPercentTemplateSeries(template gsitem.Template) []uint8 {
+	if c == nil {
+		return nil
+	}
+	var found []uint8
+	for key := range c.orangeFourPercentProducts {
+		if key.Template == template {
+			found = append(found, key.Series)
+		}
+	}
+	sort.Slice(found, func(i, j int) bool { return found[i] < found[j] })
+	return found
+}
+
 // CraftShopItem is one exact goods-table entry and its zero-based position in
 // the corresponding material shop.
 type CraftShopItem struct {
@@ -3017,4 +3042,17 @@ func (c *CraftController) error(name string, err error, fields ...any) {
 	}
 	fields = append(fields, "error", err)
 	c.log.Error(name, fields...)
+}
+
+// formatUint8List in danh sách hệ thành chuỗi gọn cho một cột log, rỗng thì trả
+// "-" để cột không biến mất khi ghép dòng.
+func formatUint8List(values []uint8) string {
+	if len(values) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(values))
+	for _, value := range values {
+		parts = append(parts, strconv.Itoa(int(value)))
+	}
+	return strings.Join(parts, "/")
 }

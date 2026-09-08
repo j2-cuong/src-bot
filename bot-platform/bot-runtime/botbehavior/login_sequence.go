@@ -31,6 +31,9 @@ type loginSequenceState struct {
 	// chuỗi theo giờ bị chặn là trạng thái kéo dài hàng chục phút, in mỗi nhịp
 	// là lụt log (bài học SKILL_ALLOC_GUARD_SUMMARY).
 	lastChainBlockLog time.Time
+	// [FIX_INVENTORY_PROOF_FLOOR 2026-09-08] Mốc bắt đầu chờ ảnh chụp hành
+	// trang/trang bị đủ trường, để cổng bằng chứng có đáy thay vì chờ vô hạn.
+	inventoryProofWaitSince time.Time
 }
 
 const loginSequenceRosterSyncInterval = 5 * time.Minute
@@ -148,10 +151,34 @@ func (state *loginSequenceState) observeHourly(b *Bot, snapshot ServerSnapshot, 
 		// nào mới: builder chụp inventory mỗi nhịp rồi.
 		// [FIX_INFO_INVENTORY_PROOF 2026-09-08] Không ghi mốc 3 giờ từ ảnh
 		// hành trang chưa đủ dữ liệu ngay sau chuyến đổi GS của Du Long.
+		//
+		// [FIX_INVENTORY_PROOF_FLOOR 2026-09-08] Có ĐÁY, vì cổng này nằm ngay
+		// trước mắt xích mà cả dây chuyền rèn phụ thuộc vào: mốc không ghi
+		// được -> inventoryCheckFresh false -> hourlyChainBlocked
+		// "inventory_check_stale" -> tryStartForge defer -> không cường hoá
+		// -> (từ bản 08/09) không hoàn tất info -> không đi train. Đúng vòng
+		// khoá mà FIX_HOURLY_CHAIN_SELF_LOCK 06/09 đã gỡ một lần, chỉ khác chỗ
+		// bấu víu. Đo hôm đó: 300/300 dòng state_hourly.last_inventory_check_at
+		// còn NULL.
+		//
+		// Nên: chờ ảnh chụp đủ trường, nhưng chỉ chờ trong hạn. Quá hạn thì ghi
+		// mốc bằng ảnh đang có và để lại một dòng nói rõ đã ghi thiếu gì.
 		if !snapshot.Inventory.Meta.Known || !snapshot.Equipment.Meta.Known ||
 			!snapshot.Equipment.FieldsKnown {
-			return
+			if state.inventoryProofWaitSince.IsZero() {
+				state.inventoryProofWaitSince = now
+			}
+			if now.Sub(state.inventoryProofWaitSince) < inventoryCheckProofGrace {
+				return
+			}
+			b.log.Event("LOGIN_SEQUENCE_INVENTORY_PROOF_FORCED",
+				"inventory_known", snapshot.Inventory.Meta.Known,
+				"equipment_known", snapshot.Equipment.Meta.Known,
+				"equipment_fields_known", snapshot.Equipment.FieldsKnown,
+				"waited_ms", int(now.Sub(state.inventoryProofWaitSince).Milliseconds()),
+				"outbound", false)
 		}
+		state.inventoryProofWaitSince = time.Time{}
 		gameStateMarkHourly(b.role, "last_inventory_check_at", now)
 		if state.lastMaintenanceLog.IsZero() || now.Sub(state.lastMaintenanceLog) >= time.Hour {
 			state.lastMaintenanceLog = now
@@ -165,6 +192,13 @@ func (state *loginSequenceState) observeHourly(b *Bot, snapshot ServerSnapshot, 
 
 // hourlyMaintenanceInterval là chu kỳ chuẩn của các việc theo giờ.
 const hourlyMaintenanceInterval = 3 * time.Hour
+
+// [FIX_INVENTORY_PROOF_FLOOR 2026-09-08] inventoryCheckProofGrace là hạn chờ
+// ảnh chụp hành trang/trang bị đủ trường trước khi ghi mốc kiểm túi bằng ảnh
+// đang có. Đủ dài để đi qua một chuyến đổi GameServer (đo ngày 07/09: hai lần
+// gs_exchange của Gothmog cách nhau 59 giây), đủ ngắn để không nuốt mất một
+// chu kỳ rèn.
+const inventoryCheckProofGrace = 5 * time.Minute
 
 // gameStateSetHourlyLevel wrapper nil-safe cho store.
 func gameStateSetHourlyLevel(role string, level int32, at time.Time) {

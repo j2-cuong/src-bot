@@ -40,6 +40,14 @@ const progressionWaveStageStall = 120 * time.Second
 // lại ở giữa. Quá mốc đó thì thứ hỏng nằm ngoài Du Long.
 const progressionWaveYoulongStall = 30 * time.Minute
 
+// [FIX_INFO_COMPLETION_ESCAPE 2026-09-08] progressionWaveCompleteGrace là hạn
+// chót của bậc CUỐI trước khi nhả sang complete dù chưa đủ bằng chứng.
+//
+// Dài hơn hẳn hạn thường vì bậc cuối phải chờ cả dây chuyền rèn: mỗi món cường
+// hoá là một lượt xin trạm, mà trạm có thể vắng NPC vài phút. Nhưng hữu hạn:
+// nhân vật không được đứng im hết đêm vì một trạm rèn không có ai.
+const progressionWaveCompleteGrace = 20 * time.Minute
+
 func progressionWaveStallBudget(stage progressionWaveStage) time.Duration {
 	if stage == progressionWaveYoulong {
 		return progressionWaveYoulongStall
@@ -188,8 +196,32 @@ func (b *Bot) updateProgressionWave(snapshot ServerSnapshot, now time.Time) {
 		}
 		// [FIX_INFO_COMPLETION_PROOF 2026-09-08] Timeout chỉ mở thêm công việc,
 		// không được công nhận toàn bộ info đã xong rồi cho nhân vật đi train.
+		//
+		// [FIX_INFO_COMPLETION_ESCAPE 2026-09-08] NHƯNG PHẢI CÓ ĐƯỜNG RA.
+		//
+		// Cổng luyện công giờ đòi đúng `complete` (personalProgressionBlock),
+		// nên "không bao giờ tới complete" đồng nghĩa "không bao giờ đi train".
+		// Đó không phải giả thuyết: Kitana (char 3ec62f8435cd) chỉ có ĐÚNG một
+		// FORGE_ENHANCE_START lúc 19:56:17 ngày 07/09/2026, bị trạm rèn từ chối
+		// (`FORGE_STATION_REJECTED detail="forge_master_absent:seen=-2"`) và
+		// không bao giờ chạy lại, nên snapshot.Crafting.NextEnhancement còn khác
+		// nil vĩnh viễn -> forgeWorkSettled mãi false -> bậc mantle_second không
+		// bao giờ terminal. Chặn cứng ở đây biến một trạm rèn vắng NPC thành
+		// một nhân vật đứng im cả đêm.
+		//
+		// Nên: vẫn không cho timeout THƯỜNG đẩy sang complete, nhưng sau hạn
+		// dài riêng thì nhả, và ghi lại đúng việc còn dở để vận hành đọc được.
 		if stage.next() == progressionWaveComplete {
-			break
+			if now.Sub(b.progressionWaveStageSince) < progressionWaveCompleteGrace {
+				break
+			}
+			b.log.Event("PROGRESSION_WAVE_COMPLETE_FORCED",
+				"stage", stage.String(),
+				"waited_ms", int(now.Sub(b.progressionWaveStageSince).Milliseconds()),
+				"forge_settled", b.forge == nil || b.forgeWorkSettled(snapshot, now),
+				"youlong_settled", b.youlongSettledForDay(),
+				"hourly_chain", b.hourlyChainBlocked(now),
+				"outbound", false)
 		}
 		b.setProgressionWaveStageStalled(stage.next(), now, stage)
 	}
@@ -411,10 +443,13 @@ func (b *Bot) progressionWaveStageTerminal(stage progressionWaveStage, stageSinc
 		if pending, _ := b.currentEquipmentWorkPending(snapshot); pending {
 			return false
 		}
+		// [FIX_INFO_COMPLETION_ESCAPE 2026-09-08] KHÔNG hỏi hourlyChainBlocked ở
+		// đây. Nó là cổng CHU KỲ (Du Long trong ngày + mốc kiểm túi 3 giờ), tức
+		// nó đóng theo lịch chứ không theo việc còn dở; đưa nó vào điều kiện
+		// terminal biến một mốc DB chưa ghi được thành cấm hoàn tất info vĩnh
+		// viễn — đúng vòng khoá mà FIX_HOURLY_CHAIN_SELF_LOCK 06/09 đã gỡ.
+		// Du Long thì vẫn hỏi: nó là một bậc thật của chuỗi.
 		if b.forge != nil && !b.forgeWorkSettled(snapshot, now) || !b.youlongSettledForDay() {
-			return false
-		}
-		if b.hourlyChainBlocked(now) != "" {
 			return false
 		}
 		if !b.config.allowsTask(taskCapabilityMantle) {
@@ -554,6 +589,37 @@ func (b *Bot) progressionWavePersonalWorkSettled() bool {
 		b.progressionWaveStage == progressionWaveComplete
 }
 
+// [FIX_HOME_RETURN_SETTLE_SCOPE 2026-09-08] progressionWaveOnboardingSettled là
+// MỐC RIÊNG cho cổng "về thôn", tách khỏi mốc của cổng luyện công.
+//
+// Vì sao phải tách: bản 2026-09-08 nâng progressionWavePersonalWorkSettled từ
+// ">= youlong" lên "== complete" để bắt nhân vật cường hoá xong mới đi train.
+// Đúng cho cổng train, nhưng nó cũng là ruột của onboardingProgressionBlocked,
+// mà hàm đó là CHÌA KHOÁ MỞ CỬA cho RETURN_TO_HOME_MAP: home_return.go:370 bỏ
+// qua cổng training_route_owns_destination, và :403 bỏ qua cả khoảng lặng 45
+// giây homeReturnMapSettle, khi onboardingProgressionBlocked() trả true.
+//
+// Hệ quả nếu để chung một mốc: mọi nhân vật chưa "complete" — tức gần như cả
+// hạm đội trong cả tiếng đầu — đều mở sẵn cửa cho chuyến về thôn giật khỏi bãi
+// luyện. Chú thích ngay tại home_return.go:387-397 đã đo đúng vòng này:
+// "tuyến luyện cấp kéo ra bãi, vừa tới nơi thì RETURN_TO_HOME_MAP kéo về thôn,
+// và vì bãi luyện với thôn nhà nằm trên hai GameServer khác nhau nên mỗi vòng
+// là hai phiên TCP mới."
+//
+// Đo trên log 2026-09-07 (bản CŨ, mốc còn là ">= youlong"): 168 lượt
+// onboarding_safe_zone_recovery_due + 66 lượt idle_home_return_due, và Kitana
+// (3ec62f8435cd) dính 5 lần SOAK_SESSION_END reason=gs_exchange trong 8 phút
+// (123s, 34s, 22s, 133s, 36s) — một trong số đó cắt ngang đúng lượt
+// FORGE_STATION_PROBE_REQUESTED lúc 20:04:15. Nâng mốc lên "complete" chỉ làm
+// cửa đó mở rộng hơn.
+//
+// Câu hỏi của cổng về thôn là "nhân vật đã có đồ để sống ngoài bãi chưa",
+// KHÔNG phải "đã cường hoá xong chưa", nên nó giữ nguyên mốc cũ.
+func (b *Bot) progressionWaveOnboardingSettled() bool {
+	return b != nil && b.progressionWaveStage != 0 &&
+		b.progressionWaveStage >= progressionWaveYoulong
+}
+
 // onboardingProgressionBlocked là cổng khởi tạo dành cho CHIẾN ĐẤU và di
 // chuyển (phase6_cast, phase6_buff, phase6_combat_controller, home_return).
 //
@@ -581,7 +647,9 @@ func (b *Bot) onboardingProgressionBlocked() bool {
 	if b.onboarder.WaitingForSnapshot() {
 		return false
 	}
-	return !b.progressionWavePersonalWorkSettled()
+	// [FIX_HOME_RETURN_SETTLE_SCOPE 2026-09-08] Dùng mốc nhập môn, không dùng
+	// mốc cường hoá — xem progressionWaveOnboardingSettled.
+	return !b.progressionWaveOnboardingSettled()
 }
 
 func (b *Bot) currentEquipmentCraftReadiness(snapshot ServerSnapshot) craftReadiness {

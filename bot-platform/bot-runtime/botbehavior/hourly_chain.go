@@ -121,6 +121,23 @@ func (b *Bot) hourlyChainYoulongBlocked(now time.Time) string {
 
 // inventoryCheckFresh báo lượt check hành trang gần nhất còn trong chu kỳ hiện
 // hành (3 tiếng). Chưa từng check (mốc zero) là chưa fresh — cường hóa chờ.
+// [FIX_INVENTORY_MARK_NEVER_SET 2026-09-08] inventoryCheckMarkExists chỉ hỏi
+// "cột này đã từng được ghi chưa", tách khỏi câu hỏi "còn hạn không". Cổng sự
+// kiện dùng vế đầu, chuỗi theo giờ dùng vế sau.
+func (b *Bot) inventoryCheckMarkExists() bool {
+	if b == nil {
+		return false
+	}
+	store := gameStateStore()
+	if store == nil || b.role == "" {
+		// Không có DB thì không có mốc nào để chờ; giữ hành vi cũ là không mở
+		// ngoại lệ, vì inventoryCheckFresh cũng đã trả true ở chế độ đó.
+		return true
+	}
+	last := store.HourlyState(b.role).LastInventoryCheck
+	return !last.IsZero() && !last.Before(time.Unix(0, 0).Add(48*time.Hour))
+}
+
 func (b *Bot) inventoryCheckFresh(now time.Time) bool {
 	if b == nil {
 		return false

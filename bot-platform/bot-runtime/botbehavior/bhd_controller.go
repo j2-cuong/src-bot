@@ -35,6 +35,11 @@ const (
 	// chuyến chuyển map do NPC thực hiện. Gói đổi map về sau callback của chính
 	// lệnh gây ra nó, nên mọi kết luận "đang ở ngoài" phải đợi hết quãng này.
 	bhdTransferSettle = 10 * time.Second
+	// [FIX_BHD_DEAD_HALL_REGROUP 2026-09-08] Trần đợi đồng đội ra khỏi tầng khi
+	// mình đã chết và đang đứng ở đại điện. Một tầng Bạch Hổ Đường chạy vài
+	// phút, nên 4 phút phủ được quãng còn lại của tầng đang dở mà vẫn kịp cửa
+	// sổ boss võ lâm cao thủ lúc 22:30.
+	bhdHallRegroupCeiling = 4 * time.Minute
 )
 
 // Bai Hu Tang has several native hall families.  The standard event admits
@@ -173,6 +178,11 @@ type BaiHuTangController struct {
 	patrolCenterReady  bool
 	leaderDeathRetryAt time.Time
 	leaderDeathLogged  bool
+	// [FIX_LEADER_WAITS_FOR_TEAM 2026-09-08] Tiết chế dòng BHD_LEADER_WAITS_FOR_TEAM.
+	leaderWaitLogged bool
+	// [FIX_BHD_DEAD_HALL_REGROUP 2026-09-08] Mốc bắt đầu đợi đồng đội ra khỏi
+	// tầng khi chính mình đã chết và đang đứng ở đại điện.
+	hallRegroupSince time.Time
 }
 
 func NewBaiHuTangController(bot *Bot, send Sender) *BaiHuTangController {
@@ -680,7 +690,78 @@ func (controller *BaiHuTangController) reconcileExit(window gsactivity.Window,
 			return controller.readyAction(window, "bhd_release_refresh", "QUERY")
 		}
 	}
+	// [FIX_BHD_DEAD_HALL_REGROUP 2026-09-08] CHẾT LÀ RA ĐẠI ĐIỆN, KHÔNG PHẢI
+	// ĐỨNG ĐÓ TỚI HẾT CỬA SỔ.
+	//
+	// Luật vận hành chốt 08/09: "trong bạch hổ đường chết bị bắn ra đại điện,
+	// đại điện dùng xa phu đi đâu cũng được, đợi team ra hết rồi tự pt nhau đi
+	// săn boss luôn, vì lúc đó cũng là 22h30 có boss cao thủ rồi".
+	//
+	// Đường cũ dừng ở đây: mọi nhánh thoát phía trên đều đòi
+	// callback.Phase == "RELEASED", mà một nhân vật CHẾT GIỮA LƯỢT thì server
+	// chưa RELEASED cả tổ đội — nên nó rơi xuống taskParked và nằm lại đại điện
+	// cho tới khi cửa sổ đóng. Đúng lúc đó là cửa sổ boss võ lâm cao thủ.
+	//
+	// Nhánh này chỉ mở khi cả ba điều kiện cùng đúng: đã chết trong lượt
+	// (sacrificed), đang đứng ở BẢN ĐỒ ĐẠI ĐIỆN, và không còn đồng đội nào kẹt
+	// trong tầng. Chốt xong lượt thì activity director tự do nhận hoạt động kế
+	// tiếp, còn xa phu ở đại điện là đường đi chung sẵn có.
+	if controller.sacrificed() &&
+		baiHuTangHallMap(controller.bot.world.MapTemplateID()) {
+		if reason := controller.bhdHallRegroupWaitReason(context.Now); reason != "" {
+			return TaskEvaluation{Status: TaskStatusWaitingExternal,
+				TriggerReason: "bhd_dead_hall_waiting_team", BlockReason: reason,
+				NextEligibleAt: context.Now.Add(bhdPollInterval), PeriodKey: window.OccurrenceID}
+		}
+		controller.event("BHD_DEAD_HALL_TEAM_OUT", "floor", callback.Floor,
+			"map_id", controller.bot.world.MapTemplateID(), "outbound", false)
+		return taskDone(window.OccurrenceID, "bhd_dead_hall_team_regrouped")
+	}
 	return taskParked("bhd_release_not_ready")
+}
+
+// bhdHallRegroupWaitReason trả lý do còn phải đợi ở đại điện, rỗng khi cả đội đã
+// ra khỏi tầng.
+//
+// Dùng Member.MapID chứ không dùng toạ độ — và đó là ĐÚNG NGUỒN chứ không phải
+// cho gọn: S2C_TEAM_MEMBER_STATE (kprotocol.h:686) mang đúng
+// nPlayerId/btOnline/btLevel/dwMapId, nên "đồng đội còn ở trong tầng không" là
+// câu DUY NHẤT về vị trí đồng đội mà server trả lời được ở khoảng cách bất kỳ.
+//
+// Có trần: một đồng đội mất kết nối hoặc kẹt trong tầng không được giữ cả đội ở
+// đại điện tới hết cửa sổ boss.
+func (controller *BaiHuTangController) bhdHallRegroupWaitReason(now time.Time) string {
+	bot := controller.bot
+	if bot == nil || bot.team == nil {
+		return ""
+	}
+	members := bot.team.Members()
+	if len(members) <= 1 {
+		return ""
+	}
+	selfPlayerID := bot.team.SelfPlayerID()
+	inside := 0
+	for _, member := range members {
+		if member.PlayerID == 0 || member.PlayerID == selfPlayerID || !member.Online {
+			continue
+		}
+		mapID := int32(member.MapID)
+		if mapID != 0 && baiHuTangMap(mapID) && !baiHuTangHallMap(mapID) {
+			inside++
+		}
+	}
+	if inside == 0 {
+		controller.hallRegroupSince = time.Time{}
+		return ""
+	}
+	if controller.hallRegroupSince.IsZero() {
+		controller.hallRegroupSince = now
+	}
+	if now.Sub(controller.hallRegroupSince) >= bhdHallRegroupCeiling {
+		controller.hallRegroupSince = time.Time{}
+		return ""
+	}
+	return "bhd_team_still_inside_floor"
 }
 
 func (controller *BaiHuTangController) step(id TaskID, context TaskStepContext) TaskStepResult {
@@ -857,6 +938,25 @@ func (controller *BaiHuTangController) patrolTarget(snapshot ServerSnapshot, now
 		}
 		return mapdata.Point{}
 	}
+	// [FIX_LEADER_WAITS_FOR_TEAM 2026-09-08] Từ đây trở xuống là đường của ĐỘI
+	// TRƯỞNG/anchor (thành viên đã early-return ở nhánh bám đội hình trên).
+	//
+	// Bạch Hổ Đường CẤM Càn Khôn Phù, mà client không có nguồn toạ độ đồng đội
+	// nào ngoài world sync, nên đội trưởng chạy khỏi tầm đồng bộ là thành viên
+	// mất dấu hẳn. Luật vận hành chốt 08/09: đội trưởng dừng chờ để cả PT luôn
+	// trong tầm. Trả điểm rỗng = "đứng lại, vẫn đánh" — đúng nhánh
+	// bhd_member_hold_for_leader đã có ở movePatrol.
+	//
+	// Xem party_follow_wait.go và task/LUAT-BAM-DOI-2026-09-08.md.
+	if reason := controller.bot.partyLeaderWaitForTeamReason(now); reason != "" {
+		if !controller.leaderWaitLogged {
+			controller.leaderWaitLogged = true
+			controller.event("BHD_LEADER_WAITS_FOR_TEAM", "reason", reason,
+				"floor", controller.callback.Floor, "outbound", false)
+		}
+		return mapdata.Point{}
+	}
+	controller.leaderWaitLogged = false
 	if controller.patrolMapID != controller.bot.world.MapTemplateID() ||
 		controller.patrolOccurrence != controller.window.OccurrenceID ||
 		controller.patrolFloor != controller.callback.Floor {
@@ -1102,7 +1202,19 @@ func (controller *BaiHuTangController) combatVisible() bool {
 		if entity.Kind == 0 && bhdCombatTemplates[entity.TemplateID] {
 			return true
 		}
-		if entity.Kind != 1 || !entity.FightMode || controller.bot.phase6PartyMemberNpcID(entity.ID) {
+		// [FIX_BHD_ENGAGE_FIGHTMODE 2026-09-08] BỎ CỔNG FightMode.
+		//
+		// fnEnemy của client (knpcrelation.cpp:275-500) KHÔNG hỏi FightMode ở
+		// bất kỳ nhánh nào — cờ quyết định là PK flag, camp, tổ chức,
+		// m_bProtected và IsFreshPlayer. Đòi FightMode ở đây là dựng một cổng
+		// không có trong engine.
+		//
+		// Và nó là cổng ĐẮT: đo trên log 2026-09-07 tệp 005, chỉ 54,69% người
+		// chơi quanh bot có FightMode ĐƯỢC BIẾT, slot n*_fight=-1 chiếm 48,98%.
+		// Tức gần một nửa số người đi ngang bị coi như không tồn tại, và đội
+		// trưởng chạy tiếp thay vì dừng đánh — trái luật vận hành chốt 08/09
+		// "vừa đi vừa dò địch, có là đánh luôn".
+		if entity.Kind != 1 || controller.bot.phase6PartyMemberNpcID(entity.ID) {
 			continue
 		}
 		if self.TongID != 0 && entity.TongID == self.TongID {

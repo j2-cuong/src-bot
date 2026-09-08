@@ -1097,26 +1097,42 @@ func (b *Bot) phase6TargetSelectionInput(snapshot ServerSnapshot, now time.Time,
 			scanRadius = input.HardLeashRadius
 		}
 		// [FIX_COMBAT_SCAN_CAP 2026-09-08] Một lần quét, vẫn giữ giới hạn 64:
-		// bỏ đối tượng chắc chắn không đánh được trước heap; Tống Kim ưu tiên người.
+		// bỏ TRƯỚC HEAP đúng những thứ mà tầng dưới đã loại VÔ ĐIỀU KIỆN, để
+		// chỗ trong tập hữu hạn không bị xác chết chiếm.
+		//
+		// [FIX_SCAN_PREFILTER_SAFE 2026-09-08] BỘ LỌC QUÉT KHÔNG ĐƯỢC BIẾT
+		// NHIỀU HƠN TẦNG CHỌN MỤC TIÊU.
+		//
+		// Bản 2026-09-08 trước đó loại ở đây cả (a) người chơi chưa biết/không
+		// bật FightMode và (b) mọi thực thể không có quan hệ camp địch. Cả hai
+		// đều SAI so với tầng dưới:
+		//
+		//   - validTargetCandidate bỏ QUA phép thử camp cho ứng viên
+		//     ForceHostile (target_selection.go:792) — đó chính là kẻ đang ra
+		//     tay đánh mình. Lọc nó ở vòng quét thì cả chính sách tự vệ lẫn
+		//     phản đòn không còn gì để mở, đúng lỗi "cả team bị giết mà không
+		//     đánh lại" đã đo ngày 01/09/2026 và ghi ngay khối chú thích trên.
+		//   - fnEnemy của client (knpcrelation.cpp:275-470) KHÔNG hỏi FightMode
+		//     ở bất kỳ nhánh nào; cờ quyết định là PK flag, camp, tổ chức,
+		//     protected và IsFreshPlayer. Thêm điều kiện FightMode ở đây là
+		//     dựng một cổng không có trong engine.
+		//
+		// Đo trên log 2026-09-07: trong tệp 005 (luyện công) chỉ 54,69% người
+		// chơi quanh bot có FightMode ĐƯỢC BIẾT, và slot n*_fight=-1 chiếm
+		// 48,98%. Lọc theo cờ đó là tự bịt mắt trên một nửa số người.
+		//
+		// Chỉ giữ lại ba vế mà tầng dưới cũng loại vô điều kiện, kể cả với
+		// ForceHostile: đã chết, đang được bảo vệ, và đang trong sổ cấm (sổ cấm
+		// đi tiếp thành ExcludedNpcIDs, bị gạch ở nhánh tally.Identity).
 		battlefield := b.world.MapTemplateID() == tongKimBattleMapID
 		accept := func(entity gsworld.Entity) bool {
-			if entity.Dead || entity.Protected || !entity.HasVitals || entity.CurrentLife == 0 {
+			if entity.Dead || entity.Protected {
 				return false
 			}
 			if until, banned := b.phase6Banned[entity.ID]; banned && now.Before(until) {
 				return false
 			}
-			if entity.Kind == 1 {
-				if !entity.HasFightMode || !entity.FightMode {
-					return false
-				}
-				if !battlefield {
-					// Chính sách tự vệ sẽ xét người cùng camp vừa tấn công mình.
-					return true
-				}
-			}
-			hostile, known := phase6CurrentCampHostility(input.LeaderCurrentCamp.Value, entity.CurrentCamp)
-			return entity.HasCurrentCamp && known && hostile
+			return true
 		}
 		entities = b.world.NearbyEntitiesByKindPairInto(gsworld.NearbyEntityQuery{
 			Anchor: gsworld.Position{X: self.Position.X, Y: self.Position.Y}, Radius: scanRadius,

@@ -1004,8 +1004,23 @@ func (controller *TongKimController) nativeBattleClockReached() bool {
 }
 
 func (controller *TongKimController) nativeBattleClockReachedAt(now time.Time) bool {
+	reached, _ := controller.nativeBattleClockState(now)
+	return reached
+}
+
+// [FIX_TK_CLOCK_FAIL_OPEN 2026-09-08] nativeBattleClockState tách "CHƯA TỚI
+// GIỜ" khỏi "KHÔNG BIẾT GIỜ".
+//
+// nativeBattleClockReachedAt trả false cho cả hai, và bản 2026-09-08 trước đó
+// đem nguyên giá trị đó đi chặn phase6RotationPlan — tức mọi đòn đánh trên bản
+// đồ 1638. Thiếu cửa sổ lịch hoặc thiếu đồng hồ server là chuyện đo được: log
+// 2026-09-07 có 13.267/22.794 dòng WORLD_ENEMY_SCAN trong tệp 018 mang
+// fight_mode=-1, tức ảnh chụp bản thân thường xuyên không về. Biến một ảnh chụp
+// thiếu thành "cấm đánh cả trận" là đổi một lỗi dữ liệu lấy một nhân vật đứng
+// im, đúng thứ vận hành đang phàn nàn.
+func (controller *TongKimController) nativeBattleClockState(now time.Time) (reached, known bool) {
 	if controller == nil {
-		return false
+		return false, false
 	}
 	// Không gọi occurrenceWindow ở đây: đường giữ binding của nó gọi lại phase().
 	window := controller.window
@@ -1015,13 +1030,13 @@ func (controller *TongKimController) nativeBattleClockReachedAt(now time.Time) b
 		}
 	}
 	if window.Activity != gsactivity.ActivityTongKim || window.ReserveAt.IsZero() {
-		return false
+		return false, false
 	}
 	serverNow, reason := controller.authoritativeServerNow(now)
 	if reason != "" || serverNow.IsZero() {
-		return false
+		return false, false
 	}
-	return !serverNow.Before(window.ReserveAt.Add(tongKimSignupDuration))
+	return !serverNow.Before(window.ReserveAt.Add(tongKimSignupDuration)), true
 }
 
 func (controller *TongKimController) authoritativeCamp() uint8 {
