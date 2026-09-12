@@ -266,6 +266,13 @@ func (b *Bot) reconcileHomeReturn(context TaskContext) TaskEvaluation {
 	if activity, provided := activityStateFromSnapshot(context.Snapshot); provided && activity.Known && !activity.Normal() {
 		return taskParked("activity_gate:" + string(activity.Gate))
 	}
+	// [FIX_COMBAT_HOME_PREEMPT 2026-09-12] Activity admission/transition is
+	// checked first. Once that gate is normal, RETURN_TO_HOME_MAP is still a
+	// background task and must not take movement between two combat casts.
+	if b.phase6EngagedClaimed || b.phase6CombatAttemptPending() ||
+		b.phase6FollowerCombatActive(context.Now) || b.phase6UnderLocalAttack(context.Now) {
+		return taskParked("combat_active_home_return_deferred")
+	}
 	if b.lifecycleBlocked {
 		return taskParked("character_lifecycle_blocked")
 	}

@@ -630,6 +630,14 @@ func (b *Bot) reconcileTask(id TaskID, context TaskContext) TaskEvaluation {
 			if b.phase6UnderLocalAttack(context.Now) {
 				return taskNotApplicable("combat_under_local_attack")
 			}
+			// [FIX_NPC_MOUNT_OSCILLATION 2026-09-12] Khoảng trống giữa hai
+			// đòn không đồng nghĩa combat đã kết thúc. Combat movement plan
+			// vẫn giữ target/cast intent; không cho EnsureMounted chen vào rồi
+			// nhịp kế tiếp lại phải dismount để đánh.
+			_, _, combatReason := b.phase6CombatMovementPlan(snapshot, context.Now)
+			if combatReason == "combat_mounted" {
+				return taskNotApplicable("combat_target_present:" + combatReason)
+			}
 		}
 		horse := snapshotHorseAvailability(snapshot, craftCatalogFor(b))
 		switch horse.state {

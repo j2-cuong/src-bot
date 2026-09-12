@@ -23,6 +23,7 @@ import (
 	"kiemthe/bot-platform/bot-runtime/gsscript"
 	"kiemthe/bot-platform/bot-runtime/gsteam"
 	"kiemthe/bot-platform/bot-runtime/gstrade"
+	"kiemthe/bot-platform/bot-runtime/gsworld"
 )
 
 // Id các protocol phiên phải tự trả lời để giữ kết nối. Những cái này không
@@ -440,6 +441,7 @@ func (s *gameSession) run() (runErr error) {
 	}()
 
 	lastBrain := time.Time{}
+	combatWakePending := false
 	readWakeAt := time.Now().Add(s.initialReadWake)
 	if err := s.conn.SetReadDeadline(readWakeAt); err != nil {
 		return fmt.Errorf("set GS read deadline: %w", err)
@@ -471,11 +473,14 @@ func (s *gameSession) run() (runErr error) {
 				}
 				// Hết thời gian chờ đọc là bình thường: server chỉ gửi khi có
 				// việc. Dùng nhịp này để chạy các quyết định theo thời gian.
-				if partialFrameAge == 0 && (lastBrain.IsZero() || now.Sub(lastBrain) >= minBrainInterval) {
+				if partialFrameAge == 0 && (lastBrain.IsZero() ||
+					(combatWakePending && now.Sub(lastBrain) >= npcCombatWakeInterval) ||
+					(!combatWakePending && now.Sub(lastBrain) >= minBrainInterval)) {
 					if err := s.tickBot(now); err != nil {
 						return err
 					}
 					lastBrain = now
+					combatWakePending = false
 				}
 				readWakeAt = s.nextDecisionReadWake(now, lastBrain, false)
 				if err := s.conn.SetReadDeadline(readWakeAt); err != nil {
@@ -509,6 +514,7 @@ func (s *gameSession) run() (runErr error) {
 			s.metrics.maybeReport(s.log, now)
 		}
 		urgent := false
+		combatWake := false
 		for _, packet := range packets {
 			if err := s.dispatch(packet, now); err != nil {
 				return err
@@ -518,17 +524,33 @@ func (s *gameSession) run() (runErr error) {
 				s.reportCaptureError(s.capture.Record(gscapture.DirectionS2C, packet.Payload, now))
 			}
 			urgent = urgent || urgentBrainPacket(packet)
+			combatWake = combatWake || combatWakePacket(packet)
 		}
-		if urgent || lastBrain.IsZero() || now.Sub(lastBrain) >= minBrainInterval {
+		combatWakePending = combatWakePending || combatWake
+		// [FIX_NPC_COMBAT_WAKE 2026-09-12] Đồng bộ NPC cập nhật target sau khi
+		// dispatch xong nhưng trước đây phải chờ read-wake; chỉ đánh thức ở
+		// nhịp brain kế tiếp để không tạo full Tick cho từng NPC packet.
+		normalWake := lastBrain.IsZero() || now.Sub(lastBrain) >= minBrainInterval
+		npcWake := combatWake && (lastBrain.IsZero() ||
+			now.Sub(lastBrain) >= npcCombatWakeInterval)
+		brainWake := urgent || npcWake || (!combatWake && normalWake)
+		if brainWake {
 			if err := s.tickBot(now); err != nil {
 				return err
 			}
 			lastBrain = now
+			combatWakePending = false
 		}
 		// [FIX_COMBAT_DEADLINE_WAKE 2026-09-09] Packet thường vừa cập nhật
 		// radar mà chưa tới nhịp brain phải được thức lại khi đến hạn, kể cả
 		// sau đó mạng im lặng. Không biến mọi packet xung quanh thành full Tick.
-		nextWake := s.nextDecisionReadWake(time.Now(), lastBrain, !urgent && lastBrain.Before(now))
+		nextWake := s.nextDecisionReadWake(time.Now(), lastBrain, !brainWake && lastBrain.Before(now))
+		if combatWakePending && !lastBrain.IsZero() {
+			combatWakeAt := lastBrain.Add(npcCombatWakeInterval)
+			if combatWakeAt.Before(nextWake) {
+				nextWake = combatWakeAt
+			}
+		}
 		if !readWakeAt.After(time.Now()) || nextWake.Before(readWakeAt) {
 			readWakeAt = nextWake
 			if err := s.conn.SetReadDeadline(readWakeAt); err != nil {
@@ -734,6 +756,22 @@ func urgentBrainPacket(packet gsprotocol.Packet) bool {
 		return false
 	}
 }
+
+// combatWakePacket đánh thức combat sau khi world tracker đã nhận entity mới.
+// Không đánh thức tức thì như tự vệ: minBrainInterval vẫn là hàng rào chống
+// full Tick theo từng NPC sync trong vùng đông quái.
+func combatWakePacket(packet gsprotocol.Packet) bool {
+	switch packet.Protocol {
+	case gsworld.ProtocolSyncNpc, gsworld.ProtocolSyncNpcMin,
+		gsworld.ProtocolSyncNpcMin2, gsprotocol.S2CNpcwalk,
+		gsprotocol.S2CNpcrun, gsprotocol.S2CNpcjump, gsworld.ProtocolNpcPos:
+		return true
+	default:
+		return false
+	}
+}
+
+const npcCombatWakeInterval = 50 * time.Millisecond
 
 // dispatch xử lý một gói: tự trả lời các gói giữ kết nối, còn lại đẩy cho bot.
 func (s *gameSession) dispatch(packet gsprotocol.Packet, now time.Time) error {
