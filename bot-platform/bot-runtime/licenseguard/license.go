@@ -1,7 +1,12 @@
 package licenseguard
 
 import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -12,11 +17,18 @@ import (
 	"time"
 )
 
+const (
+	sealedDomain      = "kiemthe-license-sealed-v1\x00"
+	sealedInfo        = "kiemthe-license-wrap-v1\x00"
+	sealedBoxOverhead = 32 + 12 + 16
+)
+
 type verifiedLicense struct {
 	payload     LicensePayload
 	payloadHash [32]byte
 	machineCode string
 	issuerKeyID string
+	encrypted   bool
 }
 
 func verifyLicenseFile(path string, issuerPublicKey, installationPublicKey ed25519.PublicKey,
@@ -29,24 +41,134 @@ func verifyLicenseFile(path string, issuerPublicKey, installationPublicKey ed255
 	if err != nil {
 		return verifiedLicense{}, fmt.Errorf("read license: %w", err)
 	}
+	return verifyLicenseBytes(encoded, issuerPublicKey, installationPublicKey, nil, signals, appVersion, false)
+}
+
+func verifyInstallationLicenseFile(path string, issuerPublicKey, installationPublicKey ed25519.PublicKey,
+	installationEncryptionPrivate *ecdh.PrivateKey, signals map[string]string, appVersion uint32,
+	requireEncrypted bool) (verifiedLicense, error) {
+	encoded, err := readLimited(path, maximumEnvelopeSize)
+	if errors.Is(err, os.ErrNotExist) {
+		return verifiedLicense{}, ErrLicenseMissing
+	}
+	if err != nil {
+		return verifiedLicense{}, fmt.Errorf("read license: %w", err)
+	}
+	return verifyLicenseBytes(encoded, issuerPublicKey, installationPublicKey, installationEncryptionPrivate, signals, appVersion, requireEncrypted)
+}
+
+// [FIX_LICENSE_X25519 2026-09-12] Xác thực KTLIC2 và giải mã chỉ sau khi đã
+// kiểm chữ ký issuer, tránh oracle ECDH cho dữ liệu chưa được cấp phép.
+func verifyLicenseBytes(encoded []byte, issuerPublicKey, installationPublicKey ed25519.PublicKey,
+	installationEncryptionPrivate *ecdh.PrivateKey, signals map[string]string, appVersion uint32,
+	requireEncrypted bool) (verifiedLicense, error) {
 	var envelope LicenseEnvelope
 	if err := decodeStrict(encoded, &envelope); err != nil {
 		return verifiedLicense{}, fmt.Errorf("%w: decode envelope: %v", ErrInvalidEnvelope, err)
 	}
-	if envelope.Format != LicenseEnvelopeFormat {
+	if envelope.Format != LicenseEnvelopeFormat && envelope.Format != LicenseEnvelopeFormatSealed {
 		return verifiedLicense{}, fmt.Errorf("%w: format %q", ErrInvalidEnvelope, envelope.Format)
+	}
+	if requireEncrypted && envelope.Format != LicenseEnvelopeFormatSealed {
+		return verifiedLicense{}, fmt.Errorf("%w: encrypted license required", ErrInvalidEnvelope)
 	}
 	wantedKeyID := IssuerKeyID(issuerPublicKey)
 	if envelope.IssuerKeyID != wantedKeyID {
 		return verifiedLicense{}, fmt.Errorf("%w: issuer key id %q", ErrInvalidSignature, envelope.IssuerKeyID)
 	}
-	rawPayload, err := decodeBase64Field("license payload", envelope.Payload, -1)
-	if err != nil || len(rawPayload) == 0 || len(rawPayload) > maximumEnvelopeSize {
+	box, err := decodeBase64Field("license payload", envelope.Payload, -1)
+	if err != nil || len(box) == 0 || len(box) > maximumEnvelopeSize {
 		return verifiedLicense{}, fmt.Errorf("%w: invalid payload", ErrInvalidEnvelope)
 	}
 	signature, err := decodeBase64Field("license signature", envelope.Signature, ed25519.SignatureSize)
 	if err != nil {
 		return verifiedLicense{}, fmt.Errorf("%w: %v", ErrInvalidEnvelope, err)
+	}
+	var rawPayload []byte
+	if envelope.Format == LicenseEnvelopeFormatSealed {
+		if requireEncrypted == false && installationEncryptionPrivate == nil {
+			return verifiedLicense{}, ErrInvalidEnvelope
+		}
+		if requireEncrypted && installationEncryptionPrivate == nil {
+			return verifiedLicense{}, ErrInvalidEnvelope
+		}
+		if installationEncryptionPrivate == nil {
+			return verifiedLicense{}, ErrInvalidEnvelope
+		}
+		// Hỗ trợ cả KTLIC2 dạng box gọn và dạng envelope tách trường để web dễ kiểm tra.
+		if envelope.EphemeralPublicKey != "" {
+			eph, e1 := decodeBase64Field("ephemeral public key", envelope.EphemeralPublicKey, 32)
+			nonce, e2 := decodeBase64Field("license nonce", envelope.Nonce, 12)
+			if e1 != nil || e2 != nil {
+				return verifiedLicense{}, ErrInvalidEnvelope
+			}
+			if envelope.RecipientPublicKey != "" {
+				rec, e3 := decodeBase64Field("recipient public key", envelope.RecipientPublicKey, 32)
+				if e3 != nil || !bytes.Equal(rec, installationEncryptionPrivate.PublicKey().Bytes()) {
+					return verifiedLicense{}, ErrInstallationMismatch
+				}
+			}
+			if envelope.InstallationPublicKey != "" {
+				inst, e4 := decodeBase64Field("installation public key", envelope.InstallationPublicKey, ed25519.PublicKeySize)
+				if e4 != nil || !bytes.Equal(inst, installationPublicKey) {
+					return verifiedLicense{}, ErrInstallationMismatch
+				}
+			}
+			box = append(append(eph, nonce...), box...)
+		}
+		outer := append([]byte(sealedDomain), box...)
+		validOuter := ed25519.Verify(issuerPublicKey, outer, signature)
+		if !validOuter && envelope.EphemeralPublicKey != "" {
+			eph, _ := decodeBase64Field("ephemeral public key", envelope.EphemeralPublicKey, 32)
+			nonce, _ := decodeBase64Field("license nonce", envelope.Nonce, 12)
+			recipient := installationEncryptionPrivate.PublicKey().Bytes()
+			install := installationPublicKey
+			alt := append([]byte(sealedDomain), eph...)
+			alt = append(alt, recipient...)
+			alt = append(alt, install...)
+			alt = append(alt, nonce...)
+			alt = append(alt, box[44:]...)
+			validOuter = ed25519.Verify(issuerPublicKey, alt, signature)
+			clear(alt)
+		}
+		if !validOuter {
+			clear(outer)
+			return verifiedLicense{}, ErrInvalidSignature
+		}
+		clear(outer)
+		if len(box) < sealedBoxOverhead || len(box) > maximumEnvelopeSize {
+			return verifiedLicense{}, ErrInvalidEnvelope
+		}
+		rawPayload, err = openSealedBox(box, installationEncryptionPrivate, installationPublicKey)
+		if err != nil {
+			return verifiedLicense{}, err
+		}
+		defer clear(rawPayload)
+		var inner LicenseEnvelope
+		if err := decodeStrict(rawPayload, &inner); err != nil || inner.Format != LicenseEnvelopeFormat {
+			return verifiedLicense{}, fmt.Errorf("%w: sealed inner envelope", ErrInvalidEnvelope)
+		}
+		innerBytes, err := jsonMarshal(inner)
+		if err != nil {
+			return verifiedLicense{}, err
+		}
+		verified, err := verifyLicenseBytes(innerBytes, issuerPublicKey, installationPublicKey, nil, signals, appVersion, false)
+		if err != nil {
+			return verifiedLicense{}, err
+		}
+		if verified.payload.InstallationEncryptionPublicKey == "" {
+			return verifiedLicense{}, ErrInstallationMismatch
+		}
+		decoded, err := decodeBase64Field("license installation encryption public key", verified.payload.InstallationEncryptionPublicKey, 32)
+		if err != nil || !bytes.Equal(decoded, installationEncryptionPrivate.PublicKey().Bytes()) {
+			return verifiedLicense{}, ErrInstallationMismatch
+		}
+		verified.encrypted = true
+		return verified, nil
+	}
+	rawPayload = box
+	if len(rawPayload) == 0 || len(rawPayload) > maximumEnvelopeSize {
+		return verifiedLicense{}, fmt.Errorf("%w: invalid payload", ErrInvalidEnvelope)
 	}
 	if !ed25519.Verify(issuerPublicKey, rawPayload, signature) {
 		return verifiedLicense{}, ErrInvalidSignature
@@ -63,7 +185,63 @@ func verifyLicenseFile(path string, issuerPublicKey, installationPublicKey ed255
 		payloadHash: sha256.Sum256(rawPayload),
 		machineCode: payload.MachineCode,
 		issuerKeyID: wantedKeyID,
+		encrypted:   false,
 	}, nil
+}
+
+func openSealedBox(box []byte, private *ecdh.PrivateKey, installationEd ed25519.PublicKey) ([]byte, error) {
+	if len(box) < sealedBoxOverhead {
+		return nil, ErrInvalidEnvelope
+	}
+	eph, err := ecdh.X25519().NewPublicKey(box[:32])
+	if err != nil {
+		return nil, ErrInvalidEnvelope
+	}
+	shared, err := private.ECDH(eph)
+	if err != nil {
+		return nil, ErrInvalidSignature
+	}
+	defer clear(shared)
+	recipient := private.PublicKey().Bytes()
+	salt := append(append([]byte(nil), box[:32]...), recipient...)
+	key := hkdfSHA256(shared, salt, []byte(sealedInfo), 32)
+	defer clear(key)
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce, ciphertext := box[32:44], box[44:]
+	aad := append([]byte(sealedDomain), box[:32]...)
+	aad = append(aad, recipient...)
+	aad = append(aad, installationEd...)
+	plaintext, err := gcm.Open(nil, nonce, ciphertext, aad)
+	clear(aad)
+	if err != nil {
+		return nil, ErrInvalidSignature
+	}
+	return plaintext, nil
+}
+
+func hkdfSHA256(secret, salt, info []byte, length int) []byte {
+	prkMac := hmac.New(sha256.New, salt)
+	_, _ = prkMac.Write(secret)
+	prk := prkMac.Sum(nil)
+	defer clear(prk)
+	out := make([]byte, 0, length)
+	var prev []byte
+	for counter := byte(1); len(out) < length; counter++ {
+		m := hmac.New(sha256.New, prk)
+		m.Write(prev)
+		m.Write(info)
+		m.Write([]byte{counter})
+		prev = m.Sum(nil)
+		out = append(out, prev...)
+	}
+	return out[:length]
 }
 
 func validateLicensePayload(payload LicensePayload, installationPublicKey ed25519.PublicKey,
@@ -199,24 +377,12 @@ func validBotLimit(maxBots uint32) bool {
 }
 
 func validateFeatures(features []string) error {
-	if len(features) > 128 {
-		return errors.New("too many license features")
-	}
-	seen := make(map[string]struct{}, len(features))
-	for _, feature := range features {
-		if feature == "" || len(feature) > 64 || strings.TrimSpace(feature) != feature {
-			return fmt.Errorf("invalid feature %q", feature)
-		}
-		for _, char := range feature {
-			if char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9' || char == '.' || char == '_' || char == '-' {
-				continue
-			}
-			return fmt.Errorf("invalid feature %q", feature)
-		}
-		if _, exists := seen[feature]; exists {
-			return fmt.Errorf("duplicate feature %q", feature)
-		}
-		seen[feature] = struct{}{}
+	// [FIX_LICENSE_FEATURES 2026-09-12] Release runtime chỉ có một capability
+	// duy nhất. Cho phép feature tùy ý biến payload ký thành một cổng cấp quyền
+	// mới: kẻ phát hành (hoặc bản vá parser) có thể lách sang FULL/ADMIN mà các
+	// hot path không hề hiểu. Giữ policy khớp web: đúng một BOT_RUNTIME.
+	if len(features) != 1 || features[0] != "BOT_RUNTIME" {
+		return errors.New("features must contain exactly BOT_RUNTIME")
 	}
 	return nil
 }

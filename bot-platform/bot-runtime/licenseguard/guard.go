@@ -1,6 +1,7 @@
 package licenseguard
 
 import (
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
@@ -151,6 +152,21 @@ func (guard *Guard) verifyAt(now time.Time) (Snapshot, error) {
 	}
 	publicKey := installationPublicKey(privateKey)
 	clear(privateKey)
+	var encryptionPrivate *ecdh.PrivateKey
+	if installation.EncryptionPrivateKey != "" {
+		raw, decodeErr := decodeBase64Field("installation encryption private key", installation.EncryptionPrivateKey, 32)
+		if decodeErr != nil {
+			return Snapshot{}, fmt.Errorf("%w: %v", ErrProtectedStateInvalid, decodeErr)
+		}
+		encryptionPrivate, decodeErr = ecdh.X25519().NewPrivateKey(raw)
+		clear(raw)
+		if decodeErr != nil {
+			return Snapshot{}, fmt.Errorf("%w: invalid installation encryption key", ErrProtectedStateInvalid)
+		}
+	}
+	if installation.EncryptedLicenseRequired && encryptionPrivate == nil {
+		return Snapshot{}, ErrProtectedStateInvalid
+	}
 	signals, err := collectMachineSignals()
 	if err != nil {
 		return Snapshot{}, err
@@ -166,8 +182,8 @@ func (guard *Guard) verifyAt(now time.Time) (Snapshot, error) {
 	if installation.Activated && !stateExists {
 		return Snapshot{}, ErrLicenseStateMissing
 	}
-	license, err := verifyLicenseFile(guard.paths.license, guard.issuerPublicKey, publicKey,
-		signals, guard.appVersion)
+	license, err := verifyInstallationLicenseFile(guard.paths.license, guard.issuerPublicKey, publicKey,
+		encryptionPrivate, signals, guard.appVersion, installation.EncryptedLicenseRequired)
 	if err != nil {
 		return Snapshot{}, err
 	}

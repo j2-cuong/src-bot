@@ -232,6 +232,9 @@ func acceptLicense(paths filePaths, anchorPath string, installation installation
 		UptimeMilliseconds:     uptimeMilliseconds,
 	}
 	nextInstallation := installation
+	if license.encrypted {
+		nextInstallation.EncryptedLicenseRequired = true
+	}
 	nextInstallation.Activated = true
 	nextInstallation.HighestGeneration = license.payload.Generation
 	nextInstallation.HighestQuotaGeneration = license.payload.QuotaGeneration

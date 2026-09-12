@@ -294,6 +294,14 @@ mỗi thay đổi hành trang sinh thêm vòng xin ảnh chụp).
   `GS<serverId>servercfg.ini` khi khởi động bot.
 - Các khoá shard/fleet cũ giữ nguyên; chỉ khoá trong allowlist
   `localEnvironmentKeyAllowed` mới có hiệu lực từ `loginprobe.env`.
+- **`BOT_LICENSE_BYPASS_KEY` — [FIX_DIAGNOSTIC_BYPASS 2026-09-12]** chỉ có tác
+  dụng trong binary diagnostic (`!release`) khi đúng giá trị dev nội bộ; bản
+  release biên dịch stub luôn trả về false. Không đưa biến này vào gói prod;
+  kế hoạch phát hành chính thức phải xóa cả khóa và các file bypass diagnostic.
+- **Checkpoint license phân tán — [FIX_LICENSE_CHECKPOINT 2026-09-12]** chỉ nằm
+  trong monitor license, dùng site-id/jitter và payload hash/quota; không gắn
+  thêm vào FSM hay đổi thứ tự luồng bot. Nếu phát hiện lỗi thì chặn cấp slot
+  mới, không đá session đang chạy.
 
 ### 6.1 Lịch hoạt động — DB là nguồn chính (2026-09-06)
 
@@ -337,6 +345,12 @@ Log liên quan: `GAMESTATE_DB_SOURCE`, `GAMESTATE_SCHEDULE_SEED_OK`, `PHASE7_SCH
 `COMBAT_TARGET_NO_EFFECT_SWITCH`.
 
 ## 7. Các mục còn bỏ ngỏ — CẦN VẬN HÀNH CHỐT SAU (note theo yêu cầu)
+
+0. **License asset-material v5** (`newLogic` §A) chưa bật: KTLIC2/X25519 hiện
+  mới bọc envelope license theo installation; v4 vẫn dùng khóa tài sản theo
+  build. Muốn chuyển khóa account/map vào license cần chốt registry cấp
+  `S_build` và pipeline đóng gói frame; không được thêm trường giả rồi coi là
+  đã chống patch.
 
 1. **Mốc nạp**: cột DB có sẵn (`milestone_claimed`, `milestone_value`) nhưng
    CHƯA có luồng nhận — đề bài "để mô tả sau". Khi có mô tả: thêm gate trong

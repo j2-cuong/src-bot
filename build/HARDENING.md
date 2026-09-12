@@ -13,12 +13,15 @@ for Go, Garble, and the CPython 3 interpreter used by the account validator:
 .\install-hardening-tools.ps1
 ```
 
-Build a local development package. `diagnostic` is the default profile, uses a
-normal Go build, packages raw `mapdata.db`, embeds the account catalog inside the
-executable without a build key, and bypasses activation licensing. It publishes only to
+Build a local development package explicitly. `diagnostic` uses a normal Go
+build, packages raw `mapdata.db`, embeds the account catalog inside the
+executable without a build key, and can bypass activation licensing only when
+`BOT_LICENSE_BYPASS_KEY=KTDEV-BYPASS-2026-LOCAL` is set. It publishes only to
 `build/bot-platform-diagnostic`:
 
 ```powershell
+$env:BOT_BUILD_PROFILE = 'diagnostic'
+$env:BOT_LICENSE_BYPASS_KEY = 'KTDEV-BYPASS-2026-LOCAL'
 .\build-loginprobe.bat
 ```
 
@@ -76,6 +79,10 @@ Release binaries also carry the `release` build tag. The runtime rejects
 `BOT_FLEET_ALLOW_UNBOUNDED` and clamps fleet, per-GS packet, and combat-cost
 budgets so environment changes cannot silently remove the x86 GS address-space
 guard. The diagnostic profile keeps those controls tunable for investigation.
+
+License monitoring also performs jittered checkpoints with site-specific input
+in the license layer. These checkpoints deliberately do not enter the bot FSM;
+on failure they stop admitting new slots and leave existing sessions untouched.
 
 The local diagnostic package is intentionally separate from production output:
 

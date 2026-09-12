@@ -10,6 +10,7 @@ import (
 )
 
 func TestDiagnosticLicenseBypass(t *testing.T) {
+	t.Setenv("BOT_LICENSE_BYPASS_KEY", diagnosticLicenseBypassKey)
 	if err := openRuntimeLicense(); err != nil {
 		t.Fatal(err)
 	}

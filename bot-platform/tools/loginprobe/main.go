@@ -78,7 +78,7 @@ func localEnvironmentKeyAllowed(key string) bool {
 		// [FIX_GAMESTATE_OPTIONAL 2026-09-06] Công tắc chạy suy giảm khi DB
 		// state hỏng. Khóa TRIỂN KHAI (có/không dùng DB), không phải hành vi FSM.
 		"BOT_GS_STATE_OPTIONAL",
-		"BOT_GAMESERVER_DIR", "BOT_LICENSE_DIR",
+		"BOT_GAMESERVER_DIR", "BOT_LICENSE_DIR", "BOT_LICENSE_BYPASS_KEY",
 		"BOT_SHARD_COUNT", "BOT_SHARD_INDEX", "BOT_ADMIN_BASE_PORT",
 		// Số nhân vật là ĐẦU VÀO CHẨN ĐOÁN của botlog, không phải hành vi FSM:
 		// clampLogVolumeToFleetSize hạ mức log theo đúng con số này và chỉ đọc

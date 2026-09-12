@@ -2,8 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,10 +28,11 @@ const (
 )
 
 type runtimeLicenseVerdict struct {
-	err        error
-	quotaScope string
-	maxBots    uint32
-	expiresAt  time.Time
+	err         error
+	quotaScope  string
+	maxBots     uint32
+	payloadHash [32]byte
+	expiresAt   time.Time
 	// These deadlines retain time.Now's monotonic component so wall-clock rollback cannot extend grace.
 	published  time.Time
 	validUntil time.Time
@@ -49,7 +54,7 @@ func handleLicenseCommand(arguments []string) (bool, error) {
 		if len(arguments) != 1 {
 			return true, errors.New("--machine-request does not accept additional arguments")
 		}
-		if !releaseBuild {
+		if !releaseBuild && diagnosticLicenseBypassEnabled() {
 			fmt.Printf("LICENSE_BYPASS_OK profile=diagnostic max_bots=%d activation_required=false\n", diagnosticMaxBots)
 			return true, nil
 		}
@@ -83,7 +88,7 @@ func handleLicenseCommand(arguments []string) (bool, error) {
 }
 
 func openRuntimeLicense() error {
-	if !releaseBuild {
+	if !releaseBuild && diagnosticLicenseBypassEnabled() {
 		fmt.Printf("LICENSE_BYPASS_OK profile=diagnostic max_bots=%d activation_required=false\n", diagnosticMaxBots)
 		return nil
 	}
@@ -132,7 +137,7 @@ func openRuntimeLicense() error {
 }
 
 func closeRuntimeLicense() {
-	if !releaseBuild {
+	if !releaseBuild && diagnosticLicenseBypassEnabled() {
 		return
 	}
 	if runtimeLicenseMonitorCancel != nil {
@@ -148,15 +153,58 @@ func closeRuntimeLicense() {
 }
 
 func runtimeLicenseAllowed() error {
-	if !releaseBuild {
+	if !releaseBuild && diagnosticLicenseBypassEnabled() {
 		return nil
 	}
 	_, err := currentRuntimeLicenseVerdict(time.Now())
 	return err
 }
 
+// runtimeLicenseCheckpoint tạo các điểm kiểm khác nhau thay vì để mọi hot
+// path chỉ gọi một nhánh giống hệt nhau. Payload hash và quota thật sự đi vào
+// phép trộn; nhánh được chọn theo digest khiến patch một callsite không tự mở
+// toàn bộ các callsite còn lại.
+// [FIX_LICENSE_CHECKPOINT 2026-09-12]
+func runtimeLicenseCheckpoint(site uint32) error {
+	if !releaseBuild && diagnosticLicenseBypassEnabled() {
+		return nil
+	}
+	verdict, err := currentRuntimeLicenseVerdict(time.Now())
+	if err != nil {
+		return err
+	}
+	var siteBytes [4]byte
+	binary.BigEndian.PutUint32(siteBytes[:], site)
+	hashInput := make([]byte, 0, len(siteBytes)+len(verdict.quotaScope)+4+sha256.Size)
+	hashInput = append(hashInput, siteBytes[:]...)
+	hashInput = append(hashInput, []byte(verdict.quotaScope)...)
+	var quotaBytes [4]byte
+	binary.BigEndian.PutUint32(quotaBytes[:], verdict.maxBots)
+	hashInput = append(hashInput, quotaBytes[:]...)
+	hashInput = append(hashInput, verdict.payloadHash[:]...)
+	digest := sha256.Sum256(hashInput)
+	if digest[site%uint32(len(digest))]&1 == 0 {
+		if !licenseguard.ValidBotLimit(verdict.maxBots) {
+			return licenseguard.ErrBotLimitExceeded
+		}
+	} else if len(verdict.quotaScope) < 5 || verdict.quotaScope[:5] != "KTQ1-" {
+		return licenseguard.ErrLicenseChanged
+	}
+	return nil
+}
+
+func nextRuntimeLicenseProbe(now time.Time) time.Time {
+	// Jitter 17–47 giây làm thời điểm kiểm tra khó đoán, nhưng vẫn đủ thưa để
+	// không tạo thêm tải đáng kể cho fleet.
+	span, err := rand.Int(rand.Reader, big.NewInt(31))
+	if err != nil {
+		return now.Add(31 * time.Second)
+	}
+	return now.Add(17*time.Second + time.Duration(span.Int64())*time.Second)
+}
+
 func runtimeLicenseBotQuota() (string, uint32, error) {
-	if !releaseBuild {
+	if !releaseBuild && diagnosticLicenseBypassEnabled() {
 		return "diagnostic-local", diagnosticMaxBots, nil
 	}
 	verdict, err := currentRuntimeLicenseVerdict(time.Now())
@@ -167,7 +215,7 @@ func runtimeLicenseBotQuota() (string, uint32, error) {
 }
 
 func runtimeLicenseAllowsBotSlot(quotaScope string, slot uint32) error {
-	if !releaseBuild {
+	if !releaseBuild && diagnosticLicenseBypassEnabled() {
 		if quotaScope != "diagnostic-local" {
 			return licenseguard.ErrLicenseChanged
 		}
@@ -213,7 +261,10 @@ func currentRuntimeLicenseVerdict(now time.Time) (*runtimeLicenseVerdict, error)
 func runtimeLicenseVerdictFromSnapshot(snapshot licenseguard.Snapshot, now time.Time) (*runtimeLicenseVerdict, error) {
 	allowed := false
 	for _, feature := range snapshot.Features {
-		if feature == "FULL" || feature == "BOT_RUNTIME" {
+		// [FIX_LICENSE_FEATURE 2026-09-12] Chỉ capability BOT_RUNTIME được phép mở runtime. Không chấp nhận
+		// alias FULL vì đó là quyền tổng quát, dễ biến thành đường nâng quyền
+		// ngoài ý muốn khi payload bị phát hành sai chính sách.
+		if feature == "BOT_RUNTIME" {
 			allowed = true
 			break
 		}
@@ -228,11 +279,12 @@ func runtimeLicenseVerdictFromSnapshot(snapshot licenseguard.Snapshot, now time.
 		return nil, licenseguard.ErrLicenseExpired
 	}
 	return &runtimeLicenseVerdict{
-		quotaScope: snapshot.QuotaScope,
-		maxBots:    snapshot.MaxBots,
-		expiresAt:  snapshot.ExpiresAt,
-		published:  now,
-		validUntil: now.Add(licenseTransientGrace),
+		quotaScope:  snapshot.QuotaScope,
+		maxBots:     snapshot.MaxBots,
+		payloadHash: snapshot.PayloadSHA256,
+		expiresAt:   snapshot.ExpiresAt,
+		published:   now,
+		validUntil:  now.Add(licenseTransientGrace),
 	}, nil
 }
 
@@ -284,6 +336,8 @@ func monitorRuntimeLicense(ctx context.Context, done chan<- struct{}, guard *lic
 
 	var transientSince time.Time
 	var nextRetry time.Time
+	nextProbe := nextRuntimeLicenseProbe(time.Now())
+	var probeSite uint32 = 0x6D5A0001
 	denied := false
 	for {
 		select {
@@ -293,6 +347,35 @@ func monitorRuntimeLicense(ctx context.Context, done chan<- struct{}, guard *lic
 		}
 
 		now := time.Now()
+		if !now.Before(nextProbe) {
+			if probeErr := guard.Check(); probeErr != nil {
+				if definitiveLicenseFailure(probeErr) {
+					runtimeLicenseVerdictState.Store(&runtimeLicenseVerdict{err: probeErr})
+					fmt.Fprintf(os.Stderr, "LICENSE_RUNTIME_CHECKPOINT_DENIED error=%q\n", clean(probeErr))
+					continue
+				}
+			} else {
+				// Guard.Check đã nạp snapshot mới; cập nhật verdict trước khi
+				// checkpoint để không coi cache cũ là lỗi stale.
+				refreshed, refreshErr := runtimeLicenseVerdictFromGuard(guard, now)
+				if refreshErr != nil {
+					if definitiveLicenseFailure(refreshErr) {
+						runtimeLicenseVerdictState.Store(&runtimeLicenseVerdict{err: refreshErr})
+						fmt.Fprintf(os.Stderr, "LICENSE_RUNTIME_CHECKPOINT_DENIED error=%q\n", clean(refreshErr))
+						continue
+					}
+				} else {
+					runtimeLicenseVerdictState.Store(refreshed)
+					if checkpointErr := runtimeLicenseCheckpoint(probeSite); checkpointErr != nil && definitiveLicenseFailure(checkpointErr) {
+						runtimeLicenseVerdictState.Store(&runtimeLicenseVerdict{err: checkpointErr})
+						fmt.Fprintf(os.Stderr, "LICENSE_RUNTIME_CHECKPOINT_DENIED error=%q\n", clean(checkpointErr))
+						continue
+					}
+				}
+			}
+			probeSite += 0x9E3779B9
+			nextProbe = nextRuntimeLicenseProbe(now)
+		}
 		candidate, err := runtimeLicenseVerdictFromGuard(guard, now)
 		if err != nil && (nextRetry.IsZero() || !now.Before(nextRetry)) {
 			// Confirm failures outside bot goroutines. This absorbs one-off DPAPI,

@@ -1,5 +1,9 @@
+//go:build !release
+
 package main
 
+// [FIX_PPROF_RELEASE 2026-09-12] Chỉ biên dịch listener chẩn đoán cho profile
+// !release; artifact release dùng stub no-op trong pprof_release.go.
 import (
 	"fmt"
 	"net"

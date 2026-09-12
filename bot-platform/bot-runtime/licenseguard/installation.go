@@ -1,6 +1,7 @@
 package licenseguard
 
 import (
+	"crypto/ecdh"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -12,16 +13,18 @@ import (
 )
 
 type installationRecord struct {
-	FormatVersion          int    `json:"format_version"`
-	PrivateKey             string `json:"private_key"`
-	Activated              bool   `json:"activated"`
-	HighestGeneration      uint64 `json:"highest_generation"`
-	HighestQuotaGeneration uint64 `json:"highest_quota_generation,omitempty"`
-	QuotaScope             string `json:"quota_scope,omitempty"`
-	LicenseID              string `json:"license_id,omitempty"`
-	LicensePayloadSHA256   string `json:"license_payload_sha256,omitempty"`
-	AcceptedExpiresAt      int64  `json:"accepted_expires_at,omitempty"`
-	LastSeenAt             int64  `json:"last_seen_at,omitempty"`
+	FormatVersion            int    `json:"format_version"`
+	PrivateKey               string `json:"private_key"`
+	Activated                bool   `json:"activated"`
+	HighestGeneration        uint64 `json:"highest_generation"`
+	HighestQuotaGeneration   uint64 `json:"highest_quota_generation,omitempty"`
+	QuotaScope               string `json:"quota_scope,omitempty"`
+	LicenseID                string `json:"license_id,omitempty"`
+	LicensePayloadSHA256     string `json:"license_payload_sha256,omitempty"`
+	EncryptionPrivateKey     string `json:"encryption_private_key,omitempty"`
+	EncryptedLicenseRequired bool   `json:"encrypted_license_required,omitempty"`
+	AcceptedExpiresAt        int64  `json:"accepted_expires_at,omitempty"`
+	LastSeenAt               int64  `json:"last_seen_at,omitempty"`
 }
 
 func loadOrCreateInstallation(path string) (installationRecord, ed25519.PrivateKey, bool, error) {
@@ -37,15 +40,50 @@ func loadOrCreateInstallation(path string) (installationRecord, ed25519.PrivateK
 		return installationRecord{}, nil, false, fmt.Errorf("generate installation key: %w", err)
 	}
 	_ = publicKey
+	encryptionKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		clear(privateKey)
+		return installationRecord{}, nil, false, fmt.Errorf("generate installation encryption key: %w", err)
+	}
 	record = installationRecord{
 		FormatVersion: CurrentFormatVersion,
 		PrivateKey:    rawBase64.EncodeToString(privateKey),
+		// Installation mới chỉ nhận license đã bọc; bản ghi cũ không có trường này
+		// được phép chuyển tiếp một lần để không làm mất các máy đã kích hoạt.
+		EncryptedLicenseRequired: true,
+		EncryptionPrivateKey:     rawBase64.EncodeToString(encryptionKey.Bytes()),
 	}
 	if err := saveInstallation(path, record); err != nil {
 		clear(privateKey)
 		return installationRecord{}, nil, false, fmt.Errorf("save installation key: %w", err)
 	}
 	return record, privateKey, true, nil
+}
+
+// ensureInstallationEncryptionKey bổ sung khóa X25519 cho installation cũ mà
+// không thay Ed25519 identity/rollback anchor. Gọi dưới installation lock.
+func ensureInstallationEncryptionKey(path string, record installationRecord) (installationRecord, *ecdh.PrivateKey, error) {
+	if strings.TrimSpace(record.EncryptionPrivateKey) != "" {
+		raw, err := decodeBase64Field("installation encryption private key", record.EncryptionPrivateKey, 32)
+		if err != nil {
+			return installationRecord{}, nil, fmt.Errorf("%w: %v", ErrProtectedStateInvalid, err)
+		}
+		key, err := ecdh.X25519().NewPrivateKey(raw)
+		clear(raw)
+		if err != nil {
+			return installationRecord{}, nil, fmt.Errorf("%w: invalid X25519 private key", ErrProtectedStateInvalid)
+		}
+		return record, key, nil
+	}
+	key, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return installationRecord{}, nil, fmt.Errorf("generate installation encryption key: %w", err)
+	}
+	record.EncryptionPrivateKey = rawBase64.EncodeToString(key.Bytes())
+	if err := saveInstallation(path, record); err != nil {
+		return installationRecord{}, nil, fmt.Errorf("save installation encryption key: %w", err)
+	}
+	return record, key, nil
 }
 
 func loadInstallation(path string) (installationRecord, ed25519.PrivateKey, error) {
@@ -70,6 +108,22 @@ func loadInstallation(path string) (installationRecord, ed25519.PrivateKey, erro
 			ErrProtectedStateInvalid)
 	}
 	clear(derived)
+	if strings.TrimSpace(record.EncryptionPrivateKey) != "" {
+		raw, keyErr := decodeBase64Field("installation encryption private key", record.EncryptionPrivateKey, 32)
+		if keyErr != nil {
+			clear(privateKey)
+			return installationRecord{}, nil, fmt.Errorf("%w: %v", ErrProtectedStateInvalid, keyErr)
+		}
+		if _, keyErr = ecdh.X25519().NewPrivateKey(raw); keyErr != nil {
+			clear(raw)
+			clear(privateKey)
+			return installationRecord{}, nil, fmt.Errorf("%w: invalid installation encryption key", ErrProtectedStateInvalid)
+		}
+		clear(raw)
+	} else if record.EncryptedLicenseRequired {
+		clear(privateKey)
+		return installationRecord{}, nil, fmt.Errorf("%w: encrypted license key missing", ErrProtectedStateInvalid)
+	}
 	if record.Activated {
 		if record.HighestGeneration == 0 || record.LicenseID == "" || record.LicensePayloadSHA256 == "" {
 			clear(privateKey)

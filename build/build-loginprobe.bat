@@ -42,7 +42,12 @@ set "GARBLE_EXE=%BUILD_DIR%.tools\garble.exe"
 set "LOCAL_PYTHON_EXE="
 if defined LOCALAPPDATA set "LOCAL_PYTHON_EXE=%LOCALAPPDATA%\Python\bin\python.exe"
 set "BUILD_PROFILE=%BOT_BUILD_PROFILE%"
-if not defined BUILD_PROFILE set "BUILD_PROFILE=diagnostic"
+rem [FIX_RELEASE_PROFILE 2026-09-12] Không tự rơi về diagnostic: một phiên
+rem phát hành thiếu biến môi trường không được phép tạo artifact bypass license.
+if not defined BUILD_PROFILE (
+    echo [ERROR] BOT_BUILD_PROFILE is required; choose release or diagnostic explicitly.
+    exit /b 1
+)
 set "OUTPUT_BASENAME="
 set "STAGE_BASENAME="
 set "PREVIOUS_BASENAME="
