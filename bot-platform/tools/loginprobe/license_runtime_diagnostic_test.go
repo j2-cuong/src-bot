@@ -10,7 +10,9 @@ import (
 )
 
 func TestDiagnosticLicenseBypass(t *testing.T) {
-	t.Setenv("BOT_LICENSE_BYPASS_KEY", diagnosticLicenseBypassKey)
+	// [FIX_DIAGNOSTIC_BYPASS 2026-09-13] Bypass nằm ở build tag !release,
+	// không phụ thuộc khóa ENV nên chạy trực tiếp binary Dev cũng phải qua.
+	t.Setenv("BOT_LICENSE_BYPASS_KEY", "")
 	if err := openRuntimeLicense(); err != nil {
 		t.Fatal(err)
 	}

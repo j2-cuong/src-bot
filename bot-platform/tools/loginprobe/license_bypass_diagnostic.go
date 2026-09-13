@@ -2,13 +2,8 @@
 
 package main
 
-import "os"
-
-// [FIX_DIAGNOSTIC_BYPASS 2026-09-12] Dev vẫn cần chạy không license để test
-// luồng game. Giữ khóa ở file build !release để nó không xuất hiện trong
-// artifact production; khi lên prod chỉ cần xóa file này và biến môi trường.
-const diagnosticLicenseBypassKey = "KTDEV-BYPASS-2026-LOCAL"
-
-func diagnosticLicenseBypassEnabled() bool {
-	return os.Getenv("BOT_LICENSE_BYPASS_KEY") == diagnosticLicenseBypassKey
-}
+// [FIX_DIAGNOSTIC_BYPASS 2026-09-13] Bản diagnostic là binary !release được
+// chọn riêng từ menu build, nên bypass là đặc tính compile-time của bản Dev.
+// Không đọc khóa từ ENV nữa: tránh lộ tên/giá trị bypass và tránh việc build
+// xong nhưng chạy trực tiếp loginprobe.exe lại rơi vào license production.
+func diagnosticLicenseBypassEnabled() bool { return true }

@@ -15,13 +15,11 @@ for Go, Garble, and the CPython 3 interpreter used by the account validator:
 
 Build a local development package explicitly. `diagnostic` uses a normal Go
 build, packages raw `mapdata.db`, embeds the account catalog inside the
-executable without a build key, and can bypass activation licensing only when
-`BOT_LICENSE_BYPASS_KEY=KTDEV-BYPASS-2026-LOCAL` is set. It publishes only to
-`build/bot-platform-diagnostic`:
+executable without a build key, and bypasses activation licensing in the
+diagnostic binary itself. It publishes only to `build/bot-platform-diagnostic`:
 
 ```powershell
 $env:BOT_BUILD_PROFILE = 'diagnostic'
-$env:BOT_LICENSE_BYPASS_KEY = 'KTDEV-BYPASS-2026-LOCAL'
 .\build-loginprobe.bat
 ```
 
@@ -40,6 +38,11 @@ downgraded through the legacy `BOT_HARDENED_BUILD` variable:
 $env:BOT_BUILD_PROFILE = 'release'
 .\build-loginprobe.bat
 ```
+
+Khi click đúp `build-loginprobe.bat` mà chưa có `BOT_BUILD_PROFILE`, script sẽ
+hiện menu chọn **Dev/Diagnostic** hoặc **Production/Release** và mô tả rõ
+đầu ra của từng loại. Lệnh tự động vẫn nên đặt biến môi trường hoặc truyền đối
+số tường minh, ví dụ `build-loginprobe.bat diagnostic`.
 
 ## Issuer trust root
 

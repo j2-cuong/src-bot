@@ -32,8 +32,11 @@ func loadLocalEnvironment() {
 		fmt.Fprintf(os.Stderr, "ENV_FILE_SKIP path=%q reason=%q\n", path, "không đọc được, dùng biến môi trường của tiến trình")
 		return
 	}
-	applied := make([]string, 0, 32)
-	skipped := make([]string, 0, 4)
+	// [FIX_ENV_LOG_PRIVACY 2026-09-13] Chỉ cần số lượng để chẩn đoán file có
+	// được nạp hay không; tên khóa (đặc biệt khóa credential/bypass) không cần
+	// xuất hiện trong log vận hành.
+	appliedCount := 0
+	skippedCount := 0
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -45,7 +48,7 @@ func loadLocalEnvironment() {
 			continue
 		}
 		if !localEnvironmentKeyAllowed(key) {
-			skipped = append(skipped, key)
+			skippedCount++
 			continue
 		}
 		// Process overrides are accepted only for the same narrow allowlist. The
@@ -54,14 +57,13 @@ func loadLocalEnvironment() {
 			continue
 		}
 		_ = os.Setenv(key, strings.TrimSpace(value))
-		applied = append(applied, key)
+		appliedCount++
 	}
-	// Chỉ in TÊN khoá, không bao giờ in giá trị: file này chứa mật khẩu cơ sở dữ
-	// liệu. Có dòng này thì lần sau nhìn log là biết ngay tham số nào đã vào.
-	fmt.Printf("ENV_FILE_OK path=%q applied=%d keys=%s\n", path, len(applied), strings.Join(applied, ","))
-	if len(skipped) > 0 {
-		fmt.Fprintf(os.Stderr, "ENV_FILE_IGNORED keys=%s reason=%q\n",
-			strings.Join(skipped, ","), "key is not deployment or diagnostics configuration")
+	// Không in key hoặc value: cả tên khóa cũng đủ làm lộ cấu hình triển khai.
+	fmt.Printf("ENV_FILE_OK path=%q applied=%d\n", path, appliedCount)
+	if skippedCount > 0 {
+		fmt.Fprintf(os.Stderr, "ENV_FILE_IGNORED count=%d reason=%q\n",
+			skippedCount, "key is not deployment or diagnostics configuration")
 	}
 }
 
@@ -78,7 +80,7 @@ func localEnvironmentKeyAllowed(key string) bool {
 		// [FIX_GAMESTATE_OPTIONAL 2026-09-06] Công tắc chạy suy giảm khi DB
 		// state hỏng. Khóa TRIỂN KHAI (có/không dùng DB), không phải hành vi FSM.
 		"BOT_GS_STATE_OPTIONAL",
-		"BOT_GAMESERVER_DIR", "BOT_LICENSE_DIR", "BOT_LICENSE_BYPASS_KEY",
+		"BOT_GAMESERVER_DIR", "BOT_LICENSE_DIR",
 		"BOT_SHARD_COUNT", "BOT_SHARD_INDEX", "BOT_ADMIN_BASE_PORT",
 		// Số nhân vật là ĐẦU VÀO CHẨN ĐOÁN của botlog, không phải hành vi FSM:
 		// clampLogVolumeToFleetSize hạ mức log theo đúng con số này và chỉ đọc

@@ -12,12 +12,13 @@
 | Installation Ed25519 private | `license.install`, DPAPI LocalMachine | Không export | Tự sinh một lần trên từng máy; không copy giữa máy |
 | Installation X25519 private | `license.install`, DPAPI LocalMachine | Không export | Tự sinh một lần trên từng máy; không tự thay khi gia hạn |
 | Installation X25519 public | `activation-request.ktact` và payload license | Có trong metadata | Sinh lại chỉ khi tạo installation mới |
-| Dev bypass key | `BOT_LICENSE_BYPASS_KEY` + file `license_bypass_diagnostic.go` | Chỉ diagnostic | Xóa cả biến và hai file bypass trước khi phát hành prod |
+| Diagnostic bypass | Build tag `!release` + file `license_bypass_diagnostic.go` | Chỉ diagnostic | Giữ tách biệt build tag; release dùng stub license bắt buộc |
 | `S_build`/asset material v5 | Chưa bật; cần registry cấp riêng và pipeline pack account/map | Chưa có | Chỉ triển khai cùng migration license v5, không tự thêm trường giả |
 
 ## Quy trình build phát hành
 
-1. Không đặt `BOT_LICENSE_BYPASS_KEY` trong môi trường build release.
+1. Không build bằng profile diagnostic để phát hành production; profile release
+   luôn biên dịch stub bypass và bắt buộc license.
 2. Nếu rotate issuer: sinh key trên web, backup private key ngoài repo, tải lại
    hai file public/shards vào `licenseguard/`, rồi đối chiếu digest độc lập.
 3. Giữ nguyên `license.install` của máy khách khi gia hạn; không xóa để “reset”.

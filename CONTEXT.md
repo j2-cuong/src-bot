@@ -294,10 +294,10 @@ mỗi thay đổi hành trang sinh thêm vòng xin ảnh chụp).
   `GS<serverId>servercfg.ini` khi khởi động bot.
 - Các khoá shard/fleet cũ giữ nguyên; chỉ khoá trong allowlist
   `localEnvironmentKeyAllowed` mới có hiệu lực từ `loginprobe.env`.
-- **`BOT_LICENSE_BYPASS_KEY` — [FIX_DIAGNOSTIC_BYPASS 2026-09-12]** chỉ có tác
-  dụng trong binary diagnostic (`!release`) khi đúng giá trị dev nội bộ; bản
-  release biên dịch stub luôn trả về false. Không đưa biến này vào gói prod;
-  kế hoạch phát hành chính thức phải xóa cả khóa và các file bypass diagnostic.
+- **Bypass license diagnostic — [FIX_DIAGNOSTIC_BYPASS 2026-09-13]** chỉ có tác
+  dụng trong binary diagnostic (`!release`) do người vận hành chọn ở profile
+  Dev; bản release biên dịch stub luôn trả về false. Không còn đọc khóa bypass
+  từ ENV, nên log và package không chứa thông tin điều khiển bypass.
 - **Checkpoint license phân tán — [FIX_LICENSE_CHECKPOINT 2026-09-12]** chỉ nằm
   trong monitor license, dùng site-id/jitter và payload hash/quota; không gắn
   thêm vào FSM hay đổi thứ tự luồng bot. Nếu phát hiện lỗi thì chặn cấp slot

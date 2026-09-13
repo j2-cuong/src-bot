@@ -5,6 +5,14 @@ chcp 65001
 rem Run the build as a subroutine so every exit path returns to the console
 rem wrapper and keeps its diagnostics visible when launched by double-click.
 set "SCRIPT_DIR=%~dp0"
+rem [FIX_BUILD_PROFILE_MENU 2026-09-13] Khi click dup khong co shell nao de
+rem nap BOT_BUILD_PROFILE, vi vay cho phep chon ro profile truoc khi build.
+rem Van giu doi so dong lenh cho CI/PowerShell; khong tu dong chon diagnostic.
+if not defined BOT_BUILD_PROFILE (
+    if /I "%~1"=="diagnostic" set "BOT_BUILD_PROFILE=diagnostic"
+    if /I "%~1"=="release" set "BOT_BUILD_PROFILE=release"
+)
+if not defined BOT_BUILD_PROFILE call :SELECT_BUILD_PROFILE
 call :BUILD_ENTRY
 set "BUILD_RESULT=%ERRORLEVEL%"
 if not defined BUILD_RESULT set "BUILD_RESULT=1"
@@ -16,6 +24,36 @@ if "%BUILD_RESULT%"=="0" (
 )
 if /I not "%BOT_BUILD_NO_PAUSE%"=="1" pause
 endlocal & exit /b %BUILD_RESULT%
+
+:SELECT_BUILD_PROFILE
+echo.
+echo ================================================================
+echo   LOGINPROBE BUILD PROFILE
+echo ================================================================
+echo   [1] DEV / DIAGNOSTIC
+echo       Build Go thuong, khong Garble, khong ma hoa mapdata,
+echo       khong dong goi license production; runtime Dev bypass license.
+echo       Output: bot-platform-diagnostic
+echo   [2] PRODUCTION / RELEASE
+echo       Build hardened + Garble + asset bao ve + license activation.
+echo       Output: bot-platform
+echo ================================================================
+choice /C 12 /N /M "Chon profile [1=Dev, 2=Production]: "
+if errorlevel 2 (
+    set "BOT_BUILD_PROFILE=release"
+    rem Lua chon release la y dinh ro rang; xoa gia tri legacy cu de
+    rem phan release tu dat BOT_HARDENED_BUILD=1 o buoc kiem tra profile.
+    set "BOT_HARDENED_BUILD="
+    exit /b 0
+)
+if errorlevel 1 (
+    set "BOT_BUILD_PROFILE=diagnostic"
+    rem Khong de gia tri legacy BOT_HARDENED_BUILD tu shell cu lam menu
+    rem diagnostic that bai sau khi nguoi dung da chon dung profile.
+    set "BOT_HARDENED_BUILD="
+    exit /b 0
+)
+exit /b 1
 
 :BUILD_ENTRY
 
@@ -42,8 +80,6 @@ set "GARBLE_EXE=%BUILD_DIR%.tools\garble.exe"
 set "LOCAL_PYTHON_EXE="
 if defined LOCALAPPDATA set "LOCAL_PYTHON_EXE=%LOCALAPPDATA%\Python\bin\python.exe"
 set "BUILD_PROFILE=%BOT_BUILD_PROFILE%"
-rem [FIX_RELEASE_PROFILE 2026-09-12] Không tự rơi về diagnostic: một phiên
-rem phát hành thiếu biến môi trường không được phép tạo artifact bypass license.
 if not defined BUILD_PROFILE (
     echo [ERROR] BOT_BUILD_PROFILE is required; choose release or diagnostic explicitly.
     exit /b 1
